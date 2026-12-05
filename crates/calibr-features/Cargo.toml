@@ -1,0 +1,24 @@
+[package]
+name = "calibr-features"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Multi-body 3D feature modeling, direct-edit delta ops, and V-die sheet metal for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+calibr-model = { workspace = true }
+calibr-sketch = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["cadr/rayon", "calibr-sketch/rayon"]
+cuda = ["cadr/cuda", "calibr-sketch/cuda"]
+wgpu = ["cadr/wgpu", "calibr-sketch/wgpu"]
+
+[lints]
+workspace = true

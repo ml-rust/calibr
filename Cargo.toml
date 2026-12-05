@@ -1,0 +1,111 @@
+[workspace]
+members = ["crates/*"]
+default-members = [".", "crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ml-rust/calibr"
+publish = true
+
+[workspace.dependencies]
+cadr = { version = "0.2", default-features = false }
+femr = { version = "0.2", default-features = false }
+numr = { version = "1.0", default-features = false }
+solvr = { version = "0.6", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0"
+calibr-model = { path = "crates/calibr-model", version = "=0.1.0" }
+calibr-sketch = { path = "crates/calibr-sketch", version = "=0.1.0", default-features = false }
+calibr-features = { path = "crates/calibr-features", version = "=0.1.0", default-features = false }
+calibr-step = { path = "crates/calibr-step", version = "=0.1.0" }
+calibr-io = { path = "crates/calibr-io", version = "=0.1.0" }
+calibr-draw = { path = "crates/calibr-draw", version = "=0.1.0" }
+calibr-assembly = { path = "crates/calibr-assembly", version = "=0.1.0", default-features = false }
+calibr-sim = { path = "crates/calibr-sim", version = "=0.1.0", default-features = false }
+calibr-ai = { path = "crates/calibr-ai", version = "=0.1.0" }
+calibr-view = { path = "crates/calibr-view", version = "=0.1.0" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+[package]
+name = "calibr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust parametric 3D CAD, assembly, drawing, and FEA studio built on cadr, femr, solvr, and numr"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["cad", "mcad", "brep", "step", "fea"]
+categories = ["science", "simulation", "graphics"]
+publish.workspace = true
+exclude = [".agents/", ".claude/", "resource/", ".github/", "crates/"]
+
+[dependencies]
+calibr-model = { workspace = true }
+calibr-sketch = { workspace = true, default-features = false }
+calibr-features = { workspace = true, default-features = false }
+calibr-step = { workspace = true }
+calibr-io = { workspace = true }
+calibr-draw = { workspace = true }
+calibr-assembly = { workspace = true, default-features = false }
+calibr-sim = { workspace = true, default-features = false }
+calibr-ai = { workspace = true }
+calibr-view = { workspace = true }
+cadr = { workspace = true, default-features = false }
+femr = { workspace = true, default-features = false }
+
+[features]
+default = ["rayon"]
+rayon = [
+    "cadr/rayon",
+    "femr/rayon",
+    "calibr-sketch/rayon",
+    "calibr-features/rayon",
+    "calibr-assembly/rayon",
+    "calibr-sim/rayon",
+]
+cuda = [
+    "cadr/cuda",
+    "femr/cuda",
+    "calibr-sketch/cuda",
+    "calibr-features/cuda",
+    "calibr-assembly/cuda",
+    "calibr-sim/cuda",
+]
+wgpu = [
+    "cadr/wgpu",
+    "femr/wgpu",
+    "calibr-sketch/wgpu",
+    "calibr-features/wgpu",
+    "calibr-assembly/wgpu",
+    "calibr-sim/wgpu",
+]
+
+[lints]
+workspace = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

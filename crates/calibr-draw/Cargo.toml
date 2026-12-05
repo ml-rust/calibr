@@ -1,0 +1,17 @@
+[package]
+name = "calibr-draw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Associative 2D manufacturing drawings, hole tables, GD&T/MBD, and PDF/A-2b + DXF export for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+calibr-model = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

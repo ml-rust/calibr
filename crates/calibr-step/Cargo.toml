@@ -1,0 +1,16 @@
+[package]
+name = "calibr-step"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust STEP AP214/AP242 (ISO 10303-21) reader, writer, and vendor geometry healer for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "calibr-sketch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "2D parametric constraint sketcher and planar half-edge profile extractor for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+calibr-model = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["cadr/rayon"]
+cuda = ["cadr/cuda"]
+wgpu = ["cadr/wgpu"]
+
+[lints]
+workspace = true

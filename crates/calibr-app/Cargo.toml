@@ -1,0 +1,20 @@
+[package]
+name = "calibr-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust native desktop workbench for Calibr Studio"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "calibr-app"
+path = "src/main.rs"
+
+[dependencies]
+calibr = { path = "../..", default-features = false }
+calibr-view = { workspace = true }
+
+[lints]
+workspace = true

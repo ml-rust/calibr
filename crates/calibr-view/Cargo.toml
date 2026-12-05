@@ -1,0 +1,17 @@
+[package]
+name = "calibr-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "120 Hz CAD viewport controller, CAD shading modes, SAH BVH sub-element picking, and generic diff overlays for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+numr = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

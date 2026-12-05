@@ -1,0 +1,17 @@
+[package]
+name = "calibr-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Canonical parametric CST IR, multi-body/configuration feature DAG, and persistent topological naming for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

@@ -1282,7 +1282,7 @@ where
     })
 }
 
-fn validate_mesh_for_fea(mesh: &TetMesh) -> Result<(), SimError> {
+pub(crate) fn validate_mesh_for_fea(mesh: &TetMesh) -> Result<(), SimError> {
     if mesh.nodes.is_empty() || mesh.elements.is_empty() {
         return Err(SimError::MeshQuality(
             "mesh contains zero nodes or elements".to_string(),
@@ -1443,7 +1443,7 @@ where
     Ok((l, a_sym))
 }
 
-fn gather_elem_u(elem: &[usize], full_u: &[f64], u_e: &mut [f64]) {
+pub(crate) fn gather_elem_u(elem: &[usize], full_u: &[f64], u_e: &mut [f64]) {
     for (a, &ni) in elem.iter().enumerate() {
         u_e[3 * a] = full_u[3 * ni];
         u_e[3 * a + 1] = full_u[3 * ni + 1];
@@ -1471,7 +1471,7 @@ fn finalize_nodal_stress_average(nodal_sum: Vec<[f64; 6]>, nodal_cnt: Vec<usize>
     nodal_stress_mpa
 }
 
-fn tet4_linear_grads(coords: &[[f64; 3]; 4]) -> Result<(f64, [[f64; 3]; 4]), SimError> {
+pub(crate) fn tet4_linear_grads(coords: &[[f64; 3]; 4]) -> Result<(f64, [[f64; 3]; 4]), SimError> {
     let det6 = tet_det4(coords[0], coords[1], coords[2], coords[3]);
     let vol = det6 / 6.0;
     if !vol.is_finite() || vol <= 0.0 {
@@ -1513,7 +1513,7 @@ pub(crate) fn b_matrix_at_grads(grads: &[[f64; 3]], b_out: &mut [f64]) {
     }
 }
 
-fn add_bt_d_b(b: &[f64], d_mat: &[[f64; 6]; 6], dv: f64, edof: usize, ke: &mut [f64]) {
+pub(crate) fn add_bt_d_b(b: &[f64], d_mat: &[[f64; 6]; 6], dv: f64, edof: usize, ke: &mut [f64]) {
     let mut db = vec![0.0_f64; 6 * edof];
     for (r, d_row) in d_mat.iter().enumerate() {
         let db_off = r * edof;
@@ -1894,7 +1894,7 @@ fn accumulate_geom_stiff_gp(
     }
 }
 
-fn assemble_structural_loads(
+pub(crate) fn assemble_structural_loads(
     mesh: &TetMesh,
     loads: &[NodalLoad],
     tractions: &[SurfaceTraction],
@@ -2096,7 +2096,7 @@ fn stress_from_b(b: &[f64], d_mat: &[[f64; 6]; 6], u_e: &[f64], edof: usize) -> 
     sig
 }
 
-fn recover_tet_stresses(
+pub(crate) fn recover_tet_stresses(
     mesh: &TetMesh,
     d_mat: &[[f64; 6]; 6],
     full_u: &[f64],

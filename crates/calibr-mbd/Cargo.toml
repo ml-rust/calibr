@@ -1,0 +1,24 @@
+[package]
+name = "calibr-mbd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Rigid-body multi-body dynamics (RK4 DAE solver, joint reactions) and collision-aware exploded assembly storyboards for Calibr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+calibr-assembly = { workspace = true, default-features = false }
+calibr-sim = { workspace = true, default-features = false }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["calibr-assembly/rayon", "calibr-sim/rayon"]
+cuda = ["calibr-assembly/cuda", "calibr-sim/cuda"]
+wgpu = ["calibr-assembly/wgpu", "calibr-sim/wgpu"]
+
+[lints]
+workspace = true

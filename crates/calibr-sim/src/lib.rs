@@ -8,6 +8,7 @@ pub mod fcm;
 pub mod fea;
 pub mod handoff;
 pub mod mesher;
+pub mod multiphysics;
 pub mod tolerance;
 
 pub use dfm::{DfmConfig, DfmFinding, DfmFindingKind, DfmReport, run_dfm_check};
@@ -24,6 +25,13 @@ pub use handoff::{export_gmsh_msh41, export_inp};
 pub use mesher::{
     ElementOrder, MeshQualityReport, StudyKind, TetMesh, defeature_for_fea,
     generate_tet_mesh_from_box, generate_tet_mesh_from_solid,
+};
+pub use multiphysics::{
+    Beam3dElement, BeamShellStaticResult, BoltPreloadResult, BoltPreloadSpec, ContactPairResult,
+    ContactPairSpec, ContactSolverConfig, ContactStaticResult, ContactStatus, DirichletBc6,
+    ElastoplasticConfig, ElastoplasticFeaResult, LoadStepSummary, NodalLoad6, PlasticMaterial,
+    ShellPressureLoad, ShellTri3Element, solve_beam_shell_static, solve_bolt_preload_static,
+    solve_contact_static, solve_tet_elastoplastic,
 };
 pub use tolerance::{
     DistributionKind, MonteCarloResult, RssResult, StackDimension, StackSpec, compute_rss,

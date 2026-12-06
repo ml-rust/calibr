@@ -12,7 +12,7 @@ repository = "https://github.com/ml-rust/calibr"
 publish = true
 
 [workspace.dependencies]
-cadr = { version = "0.3.1", default-features = false }
+cadr = { version = "0.4", default-features = false }
 femr = { version = "0.2", default-features = false }
 numr = { version = "1.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

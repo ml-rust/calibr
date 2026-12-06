@@ -1,38 +1,30 @@
-//! Watertight Tet4/Tet10 meshing, [`femr`] FEA bridge, live GPU DFM linter,
-//! and Monte Carlo tolerance stack-up for Calibr.
+//! Three-tier CAD-to-FEA simulation suite for Calibr: immersed GPU Finite Cell Method (FCM),
+//! body-fitted `Tet4`/`Tet10` static, modal, thermal, buckling, and SIMP topology solvers on `numr`,
+//! `femr` Hex8 bridge, Gmsh/Inp analyst handoff, live GPU DFM linter, and Monte Carlo tolerance stack-up.
 
-use thiserror::Error;
+pub mod dfm;
+pub mod error;
+pub mod fcm;
+pub mod fea;
+pub mod handoff;
+pub mod mesher;
+pub mod tolerance;
 
-/// Errors returned during meshing, FEA solving, or DFM checks.
-#[derive(Debug, Error)]
-pub enum SimError {
-    /// Input solid is not watertight for volume meshing.
-    #[error("non-watertight solid: {0}")]
-    NonWatertight(String),
-    /// Solver failed to converge or encountered a singular stiffness matrix.
-    #[error("solver error: {0}")]
-    Solver(String),
-}
-
-/// Supported finite-element study types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StudyKind {
-    /// Linear static structural stress and displacement.
-    LinearStatic,
-    /// Undamped natural frequency modal analysis.
-    Modal,
-    /// Linear eigenvalue buckling analysis.
-    Buckling,
-    /// Steady-state thermal conduction.
-    Thermal,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn study_kind_variants_are_distinct() {
-        assert_ne!(StudyKind::LinearStatic, StudyKind::Modal);
-    }
-}
+pub use dfm::{DfmConfig, DfmFinding, DfmFindingKind, DfmReport, run_dfm_check};
+pub use error::SimError;
+pub use fcm::{FcmBoundaryCondition, FcmConfig, FcmResult, solve_immersed_fcm};
+pub use fea::{
+    BucklingFeaResult, DirichletBc, FixedTemperatureBc, IsotropicMaterial, ModalFeaResult,
+    NodalLoad, SimpConfig, SimpResult, StaticFeaResult, SurfaceHeatFlux, SurfaceTraction,
+    ThermalFeaResult, bridge_hex8_static_femr, check_boundary_conditions, solve_simp_topology,
+    solve_tet_buckling, solve_tet_modal, solve_tet_static, solve_tet_thermal,
+};
+pub use handoff::{export_gmsh_msh41, export_inp};
+pub use mesher::{
+    ElementOrder, MeshQualityReport, StudyKind, TetMesh, defeature_for_fea,
+    generate_tet_mesh_from_box, generate_tet_mesh_from_solid,
+};
+pub use tolerance::{
+    DistributionKind, MonteCarloResult, RssResult, StackDimension, StackSpec, compute_rss,
+    run_monte_carlo,
+};

@@ -1,0 +1,660 @@
+//! Live vectorized `numr` GPU/CPU Design-for-Manufacturing (DFM) linter over raw B-Rep solids.
+
+use std::collections::BTreeMap;
+
+use cadr::brep::{
+    BrepError, BrepModel, FaceId, SolidId, Surface, TessellationLod, tessellate_solid,
+};
+use numr::dtype::DType;
+use numr::ops::{
+    BinaryOps, CompareOps, DistanceMetric, DistanceOps, MatmulOps, ReduceOps, ScalarOps, TensorOps,
+};
+use numr::runtime::{Runtime, RuntimeClient};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{
+    SimError, check_float_dtype, cross3, dot3, norm3, point_triangle_dist_sq, scale3,
+    solid_angle_winding, sub3, tensor_from_f64, tensor_to_f64,
+};
+
+/// Configuration limits for live B-Rep manufacturability checks.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DfmConfig {
+    /// Minimum allowed internal concave fillet or corner radius in millimeters (`> 0`).
+    pub min_internal_radius_mm: f64,
+    /// Maximum allowed pocket depth-to-width or hole length-to-diameter ratio (`> 0`).
+    pub max_pocket_ld_ratio: f64,
+    /// Minimum allowed solid wall thickness between opposing faces in millimeters (`> 0`).
+    pub min_wall_mm: f64,
+    /// Minimum required wall draft angle in degrees relative to `pull_direction` (`>= 0`).
+    pub min_draft_deg: f64,
+    /// Primary tooling / mold pull direction vector `[dx, dy, dz]` (points toward tool side).
+    pub pull_direction: [f64; 3],
+    /// When `true`, allows multi-axis undercuts without flagging 3-axis tool-access obstruction.
+    pub five_axis: bool,
+}
+
+impl Default for DfmConfig {
+    fn default() -> Self {
+        Self {
+            min_internal_radius_mm: 1.0,
+            max_pocket_ld_ratio: 4.0,
+            min_wall_mm: 1.5,
+            min_draft_deg: 1.0,
+            pull_direction: [0.0, 0.0, 1.0],
+            five_axis: false,
+        }
+    }
+}
+
+/// Classification of a detected manufacturability violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DfmFindingKind {
+    /// Concave internal corner or cylindrical radius falls below minimum tool radius.
+    SmallInternalRadius,
+    /// Pocket or hole aspect ratio `L / D` exceeds tooling reach / stiffness limit.
+    DeepPocketLd,
+    /// Opposing walls fall below minimum structural wall thickness.
+    ThinWall,
+    /// Side wall draft angle relative to `pull_direction` falls below minimum threshold.
+    InsufficientDraft,
+    /// Face lies in shadow/overhang relative to `pull_direction` for 3-axis machining.
+    UndercutToolAccess,
+}
+
+/// Single DFM finding associated with a specific B-Rep [`FaceId`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DfmFinding {
+    /// Violation category.
+    pub kind: DfmFindingKind,
+    /// Offending B-Rep face identifier.
+    pub face: FaceId,
+    /// Measured geometric metric (radius mm, L/D ratio, wall mm, draft deg, or overhang cos).
+    pub measured: f64,
+    /// Configured limit threshold that was violated.
+    pub limit: f64,
+    /// Human-readable actionable diagnostic message.
+    pub message: String,
+}
+
+/// Complete manufacturability lint report for a solid body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DfmReport {
+    /// Deterministic list of detected manufacturability findings.
+    pub findings: Vec<DfmFinding>,
+    /// `true` when zero findings were triggered.
+    pub passed: bool,
+    /// Total number of B-Rep faces inspected on the solid.
+    pub faces_checked: usize,
+}
+
+/// Runs vectorized `numr::Tensor<R>` DFM checks (thin wall, draft angle, tool access) and exact
+/// B-Rep surface curvature inspection (`Cylinder`, `Torus`, `Nurbs`) across all faces of `solid`.
+pub fn run_dfm_check<R>(
+    model: &BrepModel,
+    solid: SolidId,
+    cfg: &DfmConfig,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<DfmReport, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + CompareOps<R>,
+{
+    check_float_dtype::<R>(dtype)?;
+    validate_dfm_config(cfg)?;
+
+    match model.check_manifold_and_euler(solid) {
+        Ok(_) => {}
+        Err(
+            e @ (BrepError::OpenShell(_)
+            | BrepError::NonManifoldEdge(_)
+            | BrepError::EulerMismatch(_)),
+        ) => {
+            return Err(SimError::NonWatertight(e.to_string()));
+        }
+        Err(other) => return Err(SimError::Brep(other)),
+    }
+
+    let solid_ref = model.solids.get(solid).ok_or_else(|| {
+        SimError::Brep(BrepError::InvalidEntityId(format!(
+            "missing solid {solid:?}"
+        )))
+    })?;
+    let mut face_ids = Vec::new();
+    for &sh_id in std::iter::once(&solid_ref.outer_shell).chain(solid_ref.inner_shells.iter()) {
+        if let Some(sh) = model.shells.get(sh_id) {
+            face_ids.extend(sh.faces.iter().copied());
+        }
+    }
+    let faces_checked = face_ids.len();
+
+    let pull_len = norm3(cfg.pull_direction);
+    let pull_dir = scale3(cfg.pull_direction, pull_len.recip());
+
+    let tess = tessellate_solid(model, solid, TessellationLod::Drag)?;
+    let pts = &tess.welded_positions;
+    let tris = &tess.welded_triangles;
+    let tri_faces = &tess.triangle_faces;
+    if pts.is_empty() || tris.is_empty() {
+        return Err(SimError::Dfm(
+            "tessellated solid produced no triangles for DFM inspection".to_string(),
+        ));
+    }
+
+    // Group triangles per FaceId and compute axial extent along pull_direction.
+    let mut face_tris: BTreeMap<FaceId, Vec<[usize; 3]>> = BTreeMap::new();
+    let mut d_min = f64::INFINITY;
+    let mut d_max = f64::NEG_INFINITY;
+    for &p in pts {
+        let proj = dot3(p, pull_dir);
+        d_min = d_min.min(proj);
+        d_max = d_max.max(proj);
+    }
+    for (&tri, &fid) in tris.iter().zip(tri_faces.iter()) {
+        face_tris.entry(fid).or_default().push(tri);
+    }
+
+    let mut findings = Vec::new();
+
+    // 1. Exact internal radius and cylindrical pocket L/D checks on B-Rep analytic/NURBS surfaces.
+    for &fid in &face_ids {
+        let Some(face) = model.faces.get(fid) else {
+            continue;
+        };
+        let tris_f = face_tris.get(&fid).map(Vec::as_slice).unwrap_or(&[]);
+
+        match &face.surface {
+            Surface::Cylinder { radius, axis, .. } if !face.sense => {
+                if *radius < cfg.min_internal_radius_mm {
+                    findings.push(DfmFinding {
+                        kind: DfmFindingKind::SmallInternalRadius,
+                        face: fid,
+                        measured: *radius,
+                        limit: cfg.min_internal_radius_mm,
+                        message: format!(
+                            "internal concave radius {radius:.3} mm is below limit {:.3} mm",
+                            cfg.min_internal_radius_mm
+                        ),
+                    });
+                }
+
+                // Estimate axial length along cylinder axis from face vertices.
+                let mut a_min = f64::INFINITY;
+                let mut a_max = f64::NEG_INFINITY;
+                for &tri in tris_f {
+                    for &vi in &tri {
+                        let proj = dot3(pts[vi], *axis);
+                        a_min = a_min.min(proj);
+                        a_max = a_max.max(proj);
+                    }
+                }
+                let span = a_max - a_min;
+                let diam = 2.0 * *radius;
+                if span.is_finite() && span > 0.0 && diam > 0.0 {
+                    let ld = span / diam;
+                    if ld > cfg.max_pocket_ld_ratio {
+                        findings.push(DfmFinding {
+                            kind: DfmFindingKind::DeepPocketLd,
+                            face: fid,
+                            measured: ld,
+                            limit: cfg.max_pocket_ld_ratio,
+                            message: format!(
+                                "cylindrical pocket L/D ratio {ld:.2} exceeds limit {:.2}",
+                                cfg.max_pocket_ld_ratio
+                            ),
+                        });
+                    }
+                }
+            }
+            Surface::Torus { minor_radius, .. } if !face.sense => {
+                if *minor_radius < cfg.min_internal_radius_mm {
+                    findings.push(DfmFinding {
+                        kind: DfmFindingKind::SmallInternalRadius,
+                        face: fid,
+                        measured: *minor_radius,
+                        limit: cfg.min_internal_radius_mm,
+                        message: format!(
+                            "internal toroidal fillet radius {minor_radius:.3} mm is below limit {:.3} mm",
+                            cfg.min_internal_radius_mm
+                        ),
+                    });
+                }
+            }
+            Surface::Nurbs(ns) => {
+                let (u0, u1) = ns.domain_u();
+                let (v0, v1) = ns.domain_v();
+                if let Some(r_conc) =
+                    nurbs_min_concave_radius(face, 0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                    && r_conc < cfg.min_internal_radius_mm
+                {
+                    findings.push(DfmFinding {
+                        kind: DfmFindingKind::SmallInternalRadius,
+                        face: fid,
+                        measured: r_conc,
+                        limit: cfg.min_internal_radius_mm,
+                        message: format!(
+                            "NURBS internal radius {r_conc:.3} mm is below limit {:.3} mm",
+                            cfg.min_internal_radius_mm
+                        ),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Build stratified sample set across all faces (capped cleanly so tensor ops stay < 2 ms).
+    let (sample_pts, sample_normals, sample_faces) =
+        collect_face_samples(&face_ids, &face_tris, pts, 192);
+    let m = sample_pts.len();
+    if m == 0 {
+        return Ok(DfmReport {
+            passed: findings.is_empty(),
+            findings,
+            faces_checked,
+        });
+    }
+
+    let device = client.device();
+    let p_flat: Vec<f64> = sample_pts.iter().flat_map(|p| *p).collect();
+    let n_flat: Vec<f64> = sample_normals.iter().flat_map(|n| *n).collect();
+
+    let p_t = tensor_from_f64::<R>(&p_flat, &[m, 3], dtype, device)?;
+    let n_t = tensor_from_f64::<R>(&n_flat, &[m, 3], dtype, device)?;
+    let pull_t = tensor_from_f64::<R>(&pull_dir, &[3, 1], dtype, device)?;
+
+    // Vectorized draft alignment: pull_dots = N @ d  ([M, 1]).
+    let pull_dots_t = client.matmul(&n_t.contiguous()?, &pull_t.contiguous()?)?;
+    let pull_dots = tensor_to_f64(&pull_dots_t)?;
+
+    // Vectorized pairwise Euclidean distances & opposing normal products ([M, M]).
+    let dist_t = client.cdist(
+        &p_t.contiguous()?,
+        &p_t.contiguous()?,
+        DistanceMetric::Euclidean,
+    )?;
+    let n_dot_t = client.matmul(&n_t.contiguous()?, &n_t.t()?.contiguous()?)?;
+    let pn_t = client.matmul(&n_t.contiguous()?, &p_t.t()?.contiguous()?)?;
+    let p_dot_n_t = client.sum(&client.mul(&p_t, &n_t)?, &[1], true)?;
+    // delta_n[i, j] = (P[j] - P[i]) . N[i]; strictly negative when sample j lies inside solid behind i.
+    let delta_n_t = client.sub(&pn_t, &p_dot_n_t)?;
+
+    // Vectorized mask on R filtering candidate opposing wall pairs within perpendicular thickness threshold.
+    let neg_delta_n_t = client.mul_scalar(&delta_n_t, -1.0)?;
+    let min_dist_t = tensor_from_f64::<R>(&vec![1e-3_f64; m * m], &[m, m], dtype, device)?;
+    let max_dist_t = tensor_from_f64::<R>(&vec![cfg.min_wall_mm; m * m], &[m, m], dtype, device)?;
+    let opp_thresh_t = tensor_from_f64::<R>(&vec![-0.7_f64; m * m], &[m, m], dtype, device)?;
+
+    let m_gt = client.gt(&neg_delta_n_t, &min_dist_t)?;
+    let m_lt = client.lt(&neg_delta_n_t, &max_dist_t)?;
+    let m_opp = client.lt(&n_dot_t, &opp_thresh_t)?;
+    let wall_mask_t = client.mul(&client.mul(&m_gt, &m_lt)?, &m_opp)?;
+
+    let wall_mask = tensor_to_f64(&wall_mask_t)?;
+    let dists = tensor_to_f64(&dist_t)?;
+    let n_dots = tensor_to_f64(&n_dot_t)?;
+    let neg_delta_n = tensor_to_f64(&neg_delta_n_t)?;
+
+    // Aggregate per-face minimum wall thickness verified inside the solid.
+    let mut min_wall_per_face: BTreeMap<FaceId, f64> = BTreeMap::new();
+    for i in 0..m {
+        let row_off = i * m;
+        for j in 0..m {
+            if wall_mask[row_off + j] <= 0.5 || sample_faces[i] == sample_faces[j] {
+                continue;
+            }
+            let d = dists[row_off + j];
+            let t_perp = neg_delta_n[row_off + j];
+            let n_dot = n_dots[row_off + j];
+            let fid_j = sample_faces[j];
+
+            let measured_opt = if d > 1e-3 && d < cfg.min_wall_mm && t_perp >= 0.65 * d {
+                let mid = scale3(
+                    [
+                        sample_pts[i][0] + sample_pts[j][0],
+                        sample_pts[i][1] + sample_pts[j][1],
+                        sample_pts[i][2] + sample_pts[j][2],
+                    ],
+                    0.5,
+                );
+                (solid_angle_winding(mid, pts, tris.iter().copied()) > 0.5).then_some(d)
+            } else if n_dot < -0.95 && t_perp > 1e-3 && t_perp < cfg.min_wall_mm {
+                // Parallel opposing planar/wall overlap even when surface triangles are wide.
+                let p_hit = sub3(sample_pts[i], scale3(sample_normals[i], t_perp));
+                let hit_on_j = face_tris.get(&fid_j).is_some_and(|tris_j| {
+                    tris_j.iter().any(|&tri| {
+                        point_triangle_dist_sq(p_hit, pts[tri[0]], pts[tri[1]], pts[tri[2]]) <= 1e-4
+                    })
+                });
+                let mid = sub3(sample_pts[i], scale3(sample_normals[i], 0.5 * t_perp));
+                (hit_on_j && solid_angle_winding(mid, pts, tris.iter().copied()) > 0.5)
+                    .then_some(t_perp)
+            } else {
+                None
+            };
+
+            if let Some(measured_t) = measured_opt {
+                let fid = sample_faces[i];
+                min_wall_per_face
+                    .entry(fid)
+                    .and_modify(|cur| *cur = cur.min(measured_t))
+                    .or_insert(measured_t);
+            }
+        }
+    }
+
+    for (fid, measured) in min_wall_per_face {
+        if measured < cfg.min_wall_mm {
+            findings.push(DfmFinding {
+                kind: DfmFindingKind::ThinWall,
+                face: fid,
+                measured,
+                limit: cfg.min_wall_mm,
+                message: format!(
+                    "solid wall thickness {measured:.3} mm is below minimum {:.3} mm",
+                    cfg.min_wall_mm
+                ),
+            });
+        }
+    }
+
+    // 3. Aggregate per-face draft angles and 3-axis tool-access checks.
+    let tol_z = 1e-3 * (d_max - d_min).max(1.0);
+    let mut draft_per_face: BTreeMap<FaceId, f64> = BTreeMap::new();
+    let mut undercut_per_face: BTreeMap<FaceId, f64> = BTreeMap::new();
+
+    for i in 0..m {
+        let fid = sample_faces[i];
+        let nd = pull_dots[i];
+        let p = sample_pts[i];
+        let proj = dot3(p, pull_dir);
+
+        // Side/angled walls (not horizontal caps/floors).
+        if nd.abs() < 0.985 {
+            let draft_deg = nd.abs().clamp(0.0, 1.0).asin().to_degrees();
+            if draft_deg + 1e-6 < cfg.min_draft_deg {
+                draft_per_face
+                    .entry(fid)
+                    .and_modify(|cur| *cur = cur.min(draft_deg))
+                    .or_insert(draft_deg);
+            }
+        }
+
+        if !cfg.five_axis {
+            let is_bottom_base = nd <= -0.985 && (proj - d_min).abs() <= tol_z;
+            if !is_bottom_base
+                && (nd < -1e-3
+                    || ray_hits_overhang(p, sample_normals[i], fid, pull_dir, pts, tris, tri_faces))
+            {
+                undercut_per_face
+                    .entry(fid)
+                    .and_modify(|cur| *cur = cur.min(nd))
+                    .or_insert(nd);
+            }
+        }
+    }
+
+    for (fid, measured) in draft_per_face {
+        findings.push(DfmFinding {
+            kind: DfmFindingKind::InsufficientDraft,
+            face: fid,
+            measured,
+            limit: cfg.min_draft_deg,
+            message: format!(
+                "wall draft angle {measured:.2} deg is below minimum {:.2} deg",
+                cfg.min_draft_deg
+            ),
+        });
+    }
+
+    for (fid, measured) in undercut_per_face {
+        findings.push(DfmFinding {
+            kind: DfmFindingKind::UndercutToolAccess,
+            face: fid,
+            measured,
+            limit: 0.0,
+            message: format!(
+                "face is inaccessible or shadowed along 3-axis pull direction (cos = {measured:.3})"
+            ),
+        });
+    }
+
+    // 4. Planar recessed pocket depth-to-width check.
+    for &fid in &face_ids {
+        let Some(face) = model.faces.get(fid) else {
+            continue;
+        };
+        if !matches!(face.surface, Surface::Plane { .. }) {
+            continue;
+        }
+        let n = face.face_normal_at(0.0, 0.0);
+        if dot3(n, pull_dir) < 0.9 {
+            continue;
+        }
+        let Some(tris_f) = face_tris.get(&fid) else {
+            continue;
+        };
+        let Some(&first_tri) = tris_f.first() else {
+            continue;
+        };
+        let floor_d = dot3(pts[first_tri[0]], pull_dir);
+        let depth = d_max - floor_d;
+        if depth <= tol_z {
+            continue;
+        }
+
+        // Compute planar face bounding width perpendicular to pull_dir.
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &tri in tris_f {
+            for &vi in &tri {
+                let v = pts[vi];
+                let p = sub3(v, scale3(pull_dir, dot3(v, pull_dir)));
+                for d_idx in 0..3 {
+                    lo[d_idx] = lo[d_idx].min(p[d_idx]);
+                    hi[d_idx] = hi[d_idx].max(p[d_idx]);
+                }
+            }
+        }
+        let mut max_span = 0.0_f64;
+        let mut min_span = f64::INFINITY;
+        for d_idx in 0..3 {
+            let s = hi[d_idx] - lo[d_idx];
+            if s > 1e-4 {
+                max_span = max_span.max(s);
+                min_span = min_span.min(s);
+            }
+        }
+        let eff_w = if min_span.is_finite() {
+            min_span
+        } else {
+            max_span
+        };
+        if eff_w > 1e-4 {
+            let ld = depth / eff_w;
+            if ld > cfg.max_pocket_ld_ratio {
+                findings.push(DfmFinding {
+                    kind: DfmFindingKind::DeepPocketLd,
+                    face: fid,
+                    measured: ld,
+                    limit: cfg.max_pocket_ld_ratio,
+                    message: format!(
+                        "recessed pocket L/D ratio {ld:.2} exceeds limit {:.2}",
+                        cfg.max_pocket_ld_ratio
+                    ),
+                });
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| a.face.cmp(&b.face).then_with(|| a.kind.cmp(&b.kind)));
+
+    Ok(DfmReport {
+        passed: findings.is_empty(),
+        findings,
+        faces_checked,
+    })
+}
+
+fn validate_dfm_config(cfg: &DfmConfig) -> Result<(), SimError> {
+    if !cfg.min_internal_radius_mm.is_finite() || cfg.min_internal_radius_mm <= 0.0 {
+        return Err(SimError::InvalidParameter(
+            "min_internal_radius_mm must be finite and > 0".to_string(),
+        ));
+    }
+    if !cfg.max_pocket_ld_ratio.is_finite() || cfg.max_pocket_ld_ratio <= 0.0 {
+        return Err(SimError::InvalidParameter(
+            "max_pocket_ld_ratio must be finite and > 0".to_string(),
+        ));
+    }
+    if !cfg.min_wall_mm.is_finite() || cfg.min_wall_mm <= 0.0 {
+        return Err(SimError::InvalidParameter(
+            "min_wall_mm must be finite and > 0".to_string(),
+        ));
+    }
+    if !cfg.min_draft_deg.is_finite() || cfg.min_draft_deg < 0.0 || cfg.min_draft_deg >= 90.0 {
+        return Err(SimError::InvalidParameter(
+            "min_draft_deg must be finite and in [0, 90)".to_string(),
+        ));
+    }
+    if norm3(cfg.pull_direction) <= 1e-12 {
+        return Err(SimError::InvalidParameter(
+            "pull_direction must have non-zero norm".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn collect_face_samples(
+    face_ids: &[FaceId],
+    face_tris: &BTreeMap<FaceId, Vec<[usize; 3]>>,
+    pts: &[[f64; 3]],
+    max_total: usize,
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<FaceId>) {
+    let per_face_cap = (max_total / face_ids.len().max(1)).clamp(2, 16);
+    let mut sample_pts = Vec::new();
+    let mut sample_normals = Vec::new();
+    let mut sample_faces = Vec::new();
+
+    for &fid in face_ids {
+        let Some(tris) = face_tris.get(&fid) else {
+            continue;
+        };
+        if tris.is_empty() {
+            continue;
+        }
+        let step = (tris.len() / per_face_cap).max(1);
+        let mut taken = 0usize;
+        for tri in tris.iter().step_by(step) {
+            if taken >= per_face_cap {
+                break;
+            }
+            let p0 = pts[tri[0]];
+            let p1 = pts[tri[1]];
+            let p2 = pts[tri[2]];
+            let n_raw = cross3(sub3(p1, p0), sub3(p2, p0));
+            let n_len = norm3(n_raw);
+            if n_len <= 1e-15 {
+                continue;
+            }
+            let n = scale3(n_raw, n_len.recip());
+            let c = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            sample_pts.push(c);
+            sample_normals.push(n);
+            sample_faces.push(fid);
+            taken += 1;
+        }
+    }
+    (sample_pts, sample_normals, sample_faces)
+}
+
+fn nurbs_min_concave_radius(face: &cadr::brep::Face, u: f64, v: f64) -> Option<f64> {
+    let d = face.surface.derivatives(u, v).ok()?;
+    let n_cross = cross3(d.du, d.dv);
+    let n_len = norm3(n_cross);
+    if !n_len.is_finite() || n_len <= 1e-12 {
+        return None;
+    }
+    let sign = if face.sense { 1.0 } else { -1.0 };
+    let n = scale3(n_cross, sign / n_len);
+
+    // Shape operator determinant & trace give principal normal curvatures k1, k2.
+    let e_1 = dot3(d.du, d.du);
+    let f_1 = dot3(d.du, d.dv);
+    let g_1 = dot3(d.dv, d.dv);
+    let det1 = e_1 * g_1 - f_1 * f_1;
+    if det1 <= 1e-18 {
+        return None;
+    }
+
+    let l_2 = dot3(d.duu, n);
+    let m_2 = dot3(d.duv, n);
+    let n_2 = dot3(d.dvv, n);
+
+    let mean_k = 0.5 * (e_1 * n_2 - 2.0 * f_1 * m_2 + g_1 * l_2) / det1;
+    let gauss_k = (l_2 * n_2 - m_2 * m_2) / det1;
+    let disc = (mean_k * mean_k - gauss_k).max(0.0).sqrt();
+    let max_pos_k = (mean_k + disc).max(mean_k - disc);
+    if max_pos_k > 1e-6 {
+        Some(max_pos_k.recip())
+    } else {
+        None
+    }
+}
+
+fn ray_hits_overhang(
+    origin: [f64; 3],
+    origin_normal: [f64; 3],
+    origin_face: FaceId,
+    dir: [f64; 3],
+    pts: &[[f64; 3]],
+    tris: &[[usize; 3]],
+    tri_faces: &[FaceId],
+) -> bool {
+    let start = [
+        origin[0] + 1e-3 * dir[0] + 1e-3 * origin_normal[0],
+        origin[1] + 1e-3 * dir[1] + 1e-3 * origin_normal[1],
+        origin[2] + 1e-3 * dir[2] + 1e-3 * origin_normal[2],
+    ];
+    for (&[i0, i1, i2], &fid) in tris.iter().zip(tri_faces.iter()) {
+        if fid == origin_face {
+            continue;
+        }
+        let v0 = pts[i0];
+        let v1 = pts[i1];
+        let v2 = pts[i2];
+        let e1 = sub3(v1, v0);
+        let e2 = sub3(v2, v0);
+        let tri_n = cross3(e1, e2);
+        let tri_n_len = norm3(tri_n);
+        if tri_n_len <= 1e-15 || dot3(tri_n, dir) >= -1e-4 * tri_n_len {
+            continue;
+        }
+        let h = cross3(dir, e2);
+        let a = dot3(e1, h);
+        if a.abs() <= 1e-9 * tri_n_len {
+            continue;
+        }
+        let f = a.recip();
+        let s = sub3(start, v0);
+        let u = f * dot3(s, h);
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = cross3(s, e1);
+        let v = f * dot3(dir, q);
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = f * dot3(e2, q);
+        if t > 1e-3 {
+            return true;
+        }
+    }
+    false
+}

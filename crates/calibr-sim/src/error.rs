@@ -700,7 +700,7 @@ fn solve_pcg_csr_numr<R>(
 ) -> Result<Vec<f64>, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
 {
     let n = a_hat.n_rows;
     let device = client.device();
@@ -815,6 +815,12 @@ where
     let fallback_tol = if dtype == DType::F64 { 1e-12 } else { 0.25 };
     if true_sq.is_finite() && true_sq <= b_sq * fallback_tol {
         Ok(x_host)
+    } else if n <= 2_400 {
+        let a_dense = a_hat.to_dense();
+        let a_t = tensor_from_f64::<R>(&a_dense, &[n, n], dtype, device)?;
+        let b_t = tensor_from_f64::<R>(b_hat, &[n, 1], dtype, device)?;
+        let x_t = client.solve(&a_t.contiguous()?, &b_t.contiguous()?)?;
+        tensor_to_f64(&x_t)
     } else {
         Err(SimError::Solver(format!(
             "CSR PCG failed to converge within {max_iters} iterations (rel_res={:.3e})",

@@ -11,13 +11,15 @@ publish.workspace = true
 [dependencies]
 cadr = { workspace = true, default-features = false }
 calibr-model = { workspace = true }
+numr = { workspace = true, default-features = false }
+serde = { workspace = true }
 thiserror = { workspace = true }
 
 [features]
 default = ["rayon"]
-rayon = ["cadr/rayon"]
-cuda = ["cadr/cuda"]
-wgpu = ["cadr/wgpu"]
+rayon = ["cadr/rayon", "numr/rayon"]
+cuda = ["cadr/cuda", "numr/cuda"]
+wgpu = ["cadr/wgpu", "numr/wgpu"]
 
 [lints]
 workspace = true

@@ -5,15 +5,20 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::time::Instant;
 
-use cadr::brep::{ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, TessellationLod};
+use cadr::brep::{
+    ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, Surface, TessellationLod,
+};
 use calibr_assembly::ids::ComponentId;
 use calibr_assembly::{
-    AssemblyScene, ComponentDef, CotsMassOverride, ExplodedStep, ExplodedStepId, ExplodedView,
-    HardwareKind, HardwareSpec, InstanceId, InstanceNode, InterferenceConfig, JointId,
-    KinematicJoint, KinematicJointKind, MateFrame, MateId, MateKind, MateSolverConfig, MateSpec,
-    PartMetadata, Se3, auto_size_shcs_for_hole, check_interference_and_clearance,
-    compute_exploded_view, diff_boms, export_assembly_urdf, generate_ebom, generate_hardware_solid,
-    generate_mbom, solve_assembly,
+    AssemblyScene, AutoDropConfig, ComponentDef, CotsMassOverride, ExplodedStep, ExplodedStepId,
+    ExplodedView, HardwareKind, HardwareSpec, ImperialFastenerSize, InstanceId, InstanceNode,
+    InterferenceConfig, JointId, KinematicJoint, KinematicJointKind, MateFrame, MateId, MateKind,
+    MateSolverConfig, MateSpec, PartMetadata, Se3, SimplifyConfig, SimplifyStrategy,
+    asme_hex_nut_spec, asme_plain_washer_spec, asme_shcs_spec, auto_drop_fastener_stack,
+    auto_size_shcs_for_hole, check_interference_and_clearance, circlip_spec, compute_exploded_view,
+    diff_boms, din_countersunk_screw_spec, export_assembly_urdf, flanged_pipe_fitting_spec,
+    generate_ebom, generate_hardware_solid, generate_mbom, multi_ring_bearing_spec,
+    simplify_solid_shrinkwrap, solve_assembly,
 };
 use calibr_features::{KernelSolid, kernel_extrude};
 use numr::dtype::DType;
@@ -777,5 +782,293 @@ fn standard_hardware_cots_mass_exploded_and_urdf_export() -> Result<(), Box<dyn 
 
     assert_eq!(bundle.meshes.len(), 3);
 
+    Ok(())
+}
+
+#[test]
+fn expanded_imperial_and_din_hardware_catalog_solids() -> Result<(), Box<dyn std::error::Error>> {
+    // All 7 ANSI/ASME imperial fastener sizes (#6 through 1/2"): SHCS, nut, and washer.
+    assert_eq!(ImperialFastenerSize::all().len(), 7);
+    for (idx, &size) in ImperialFastenerSize::all().iter().enumerate() {
+        let base_id = (idx as u64 + 1) * 10;
+        let shcs_spec = asme_shcs_spec(size, 1.0);
+        let (shcs_solid, shcs_mp) =
+            generate_hardware_solid(&shcs_spec, OriginFeature::new(base_id, 0))?;
+        shcs_solid.validate()?;
+        assert!(shcs_mp.volume > 0.0 && shcs_mp.mass > 0.0);
+
+        let nut_spec = asme_hex_nut_spec(size);
+        let (nut_solid, nut_mp) =
+            generate_hardware_solid(&nut_spec, OriginFeature::new(base_id + 1, 0))?;
+        nut_solid.validate()?;
+        assert!(nut_mp.volume > 0.0 && nut_mp.mass > 0.0);
+
+        let washer_spec = asme_plain_washer_spec(size);
+        let (washer_solid, washer_mp) =
+            generate_hardware_solid(&washer_spec, OriginFeature::new(base_id + 2, 0))?;
+        washer_solid.validate()?;
+        assert!(washer_mp.volume > 0.0 && washer_mp.mass > 0.0);
+    }
+
+    // DIN 7991 flat-head countersunk screw.
+    let csk = din_countersunk_screw_spec(6.0, 20.0);
+    let (csk_solid, csk_mp) = generate_hardware_solid(&csk, OriginFeature::new(200, 0))?;
+    csk_solid.validate()?;
+    assert!(csk_mp.volume > 0.0 && csk_mp.mass > 0.0);
+
+    // DIN 471 external and DIN 472 internal retaining rings (Circlip).
+    let ext_clip = circlip_spec(20.0, 1.2, 2.5, false);
+    let (ext_solid, ext_mp) = generate_hardware_solid(&ext_clip, OriginFeature::new(201, 0))?;
+    ext_solid.validate()?;
+    assert!(ext_mp.volume > 0.0);
+
+    let int_clip = circlip_spec(32.0, 1.5, 3.0, true);
+    let (int_solid, int_mp) = generate_hardware_solid(&int_clip, OriginFeature::new(202, 0))?;
+    int_solid.validate()?;
+    assert!(int_mp.volume > 0.0);
+
+    // ASME B16.5 flanged pipe fitting.
+    let flange = flanged_pipe_fitting_spec(33.4, 26.6, 108.0, 14.2, 35.0);
+    let (flange_solid, flange_mp) = generate_hardware_solid(&flange, OriginFeature::new(203, 0))?;
+    flange_solid.validate()?;
+    assert!(flange_mp.volume > 0.0 && flange_mp.mass > 0.0);
+
+    // ISO 15 multi-ring radial ball bearing.
+    let bearing = multi_ring_bearing_spec(20.0, 47.0, 14.0, 4.5, 1.5);
+    let (bearing_solid, bearing_mp) =
+        generate_hardware_solid(&bearing, OriginFeature::new(204, 0))?;
+    bearing_solid.validate()?;
+    assert!(bearing_mp.volume > 0.0 && bearing_mp.mass > 0.0);
+
+    Ok(())
+}
+
+#[test]
+fn auto_drop_fastener_stack_on_drilled_m6_plate_and_se3_mate_convergence()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Build a real 40x40x10 mm plate with an M6 close-clearance bore (D = 6.4 mm, R = 3.2 mm) at (20, 20).
+    let outer = ProfileLoop2d::polygon(&[[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]])?;
+    let hole = ProfileLoop2d::circle([20.0, 20.0], 3.2)?;
+    let prof = Profile2d::xy(outer, vec![hole])?;
+    let (plate_solid, _) = kernel_extrude(
+        &prof,
+        ExtrudeConfig::new(10.0, false, OriginFeature::new(1, 0)),
+    )?;
+
+    let hole_face = plate_solid
+        .model
+        .faces
+        .iter()
+        .find_map(|(fid, f)| matches!(f.surface, Surface::Cylinder { .. }).then_some(fid))
+        .ok_or("missing cylindrical bore face on drilled plate")?;
+
+    let cfg = AutoDropConfig {
+        host_instance: InstanceId(1),
+        bolt_instance: InstanceId(2),
+        washer_instance: InstanceId(3),
+        nut_instance: InstanceId(4),
+        first_mate_id: MateId(10),
+        imperial: false,
+        use_hex_bolt: false,
+        flip_direction: false,
+    };
+    let stack = auto_drop_fastener_stack(&plate_solid.model, plate_solid.solid, hole_face, cfg)?;
+
+    assert!((stack.hole_diameter_mm - 6.4).abs() < 1e-9);
+    assert!((stack.hole_depth_mm - 10.0).abs() < 1e-9);
+    assert!(matches!(
+        stack.bolt_spec.kind,
+        HardwareKind::SocketHeadCapScrew { thread_d_mm, .. } if (thread_d_mm - 6.0).abs() < 1e-9
+    ));
+    assert!(matches!(
+        stack.washer_spec.kind,
+        HardwareKind::PlainWasher { nominal_d_mm } if (nominal_d_mm - 6.0).abs() < 1e-9
+    ));
+    assert!(matches!(
+        stack.nut_spec.kind,
+        HardwareKind::HexNut { thread_d_mm } if (thread_d_mm - 6.0).abs() < 1e-9
+    ));
+    assert_eq!(stack.mates.len(), 6);
+
+    // Assemble plate + perturbed bolt/washer/nut and verify SE(3) solver converges all 6 mates.
+    let mut scene = AssemblyScene::new();
+    scene.add_component(ComponentDef::from_solid(
+        ComponentId(1),
+        PartMetadata {
+            part_number: "PLT-M6".to_string(),
+            name: "DrilledPlate".to_string(),
+            revision: "A".to_string(),
+            material: "6061-T6".to_string(),
+            is_buy_cots: false,
+            vendor_sku: None,
+            bom_excluded: false,
+        },
+        plate_solid,
+        2700.0,
+        false,
+    )?);
+    scene.add_component(ComponentDef::from_solid(
+        ComponentId(2),
+        PartMetadata {
+            part_number: stack.bolt_spec.part_number.clone(),
+            name: "M6-SHCS".to_string(),
+            revision: "A".to_string(),
+            material: stack.bolt_spec.material.clone(),
+            is_buy_cots: true,
+            vendor_sku: Some(stack.bolt_spec.part_number.clone()),
+            bom_excluded: false,
+        },
+        stack.bolt_solid,
+        stack.bolt_spec.density_kg_m3,
+        true,
+    )?);
+    scene.add_component(ComponentDef::from_solid(
+        ComponentId(3),
+        PartMetadata {
+            part_number: stack.washer_spec.part_number.clone(),
+            name: "M6-Washer".to_string(),
+            revision: "A".to_string(),
+            material: stack.washer_spec.material.clone(),
+            is_buy_cots: true,
+            vendor_sku: Some(stack.washer_spec.part_number.clone()),
+            bom_excluded: false,
+        },
+        stack.washer_solid,
+        stack.washer_spec.density_kg_m3,
+        true,
+    )?);
+    scene.add_component(ComponentDef::from_solid(
+        ComponentId(4),
+        PartMetadata {
+            part_number: stack.nut_spec.part_number.clone(),
+            name: "M6-Nut".to_string(),
+            revision: "A".to_string(),
+            material: stack.nut_spec.material.clone(),
+            is_buy_cots: true,
+            vendor_sku: Some(stack.nut_spec.part_number.clone()),
+            bom_excluded: false,
+        },
+        stack.nut_solid,
+        stack.nut_spec.density_kg_m3,
+        true,
+    )?);
+
+    scene.add_instance(InstanceNode {
+        id: InstanceId(1),
+        component: ComponentId(1),
+        parent: None,
+        local_se3: Se3::identity(),
+        grounded: true,
+        suppressed: false,
+        name: "plate".to_string(),
+    });
+    // Perturb initial poses away from the exact solution to verify solver convergence.
+    let perturb = Se3::translation([2.5, -1.5, 3.0])
+        .compose(&Se3::rotation_axis_angle([1.0, 0.5, 0.0], 0.15)?);
+    scene.add_instance(InstanceNode {
+        id: InstanceId(2),
+        component: ComponentId(2),
+        parent: None,
+        local_se3: perturb.compose(&stack.bolt_se3),
+        grounded: false,
+        suppressed: false,
+        name: "bolt".to_string(),
+    });
+    scene.add_instance(InstanceNode {
+        id: InstanceId(3),
+        component: ComponentId(3),
+        parent: None,
+        local_se3: perturb.compose(&stack.washer_se3),
+        grounded: false,
+        suppressed: false,
+        name: "washer".to_string(),
+    });
+    scene.add_instance(InstanceNode {
+        id: InstanceId(4),
+        component: ComponentId(4),
+        parent: None,
+        local_se3: perturb.compose(&stack.nut_se3),
+        grounded: false,
+        suppressed: false,
+        name: "nut".to_string(),
+    });
+    for mate in stack.mates {
+        scene.add_mate(mate);
+    }
+
+    let client = CpuRuntime::default_client(&CpuDevice::new());
+    let report = solve_assembly::<CpuRuntime>(
+        &mut scene,
+        &client,
+        DType::F64,
+        &MateSolverConfig::default(),
+    )?;
+    assert!(
+        report.converged,
+        "AutoDrop fastener stack mates failed to converge: residual={:.3e}",
+        report.residual_norm
+    );
+    assert!(report.residual_norm < 1e-8);
+
+    let world_poses = scene.world_transforms()?;
+    let bolt_pose = world_poses
+        .get(&InstanceId(2))
+        .ok_or("missing solved bolt pose")?;
+    let washer_pose = world_poses
+        .get(&InstanceId(3))
+        .ok_or("missing solved washer pose")?;
+    let nut_pose = world_poses
+        .get(&InstanceId(4))
+        .ok_or("missing solved nut pose")?;
+
+    // All three components must be coaxial on (20, 20) and seated flush on the plate/washer faces.
+    assert!((washer_pose.trans[0] - 20.0).abs() < 1e-6);
+    assert!((washer_pose.trans[1] - 20.0).abs() < 1e-6);
+    assert!((washer_pose.trans[2] - 10.0).abs() < 1e-6);
+    assert!((bolt_pose.trans[0] - 20.0).abs() < 1e-6);
+    assert!((bolt_pose.trans[1] - 20.0).abs() < 1e-6);
+    assert!((bolt_pose.trans[2] - 11.6).abs() < 1e-6);
+    assert!((nut_pose.trans[0] - 20.0).abs() < 1e-6);
+    assert!((nut_pose.trans[1] - 20.0).abs() < 1e-6);
+    assert!((nut_pose.trans[2] - (-5.2)).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn simplify_solid_shrinkwrap_bounding_obb_and_convex_prism()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Build a complex multi-hole plate (10 faces, high triangle count).
+    let outer = ProfileLoop2d::polygon(&[[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]])?;
+    let holes = vec![
+        ProfileLoop2d::circle([12.0, 12.0], 3.5)?,
+        ProfileLoop2d::circle([48.0, 12.0], 3.5)?,
+        ProfileLoop2d::circle([48.0, 28.0], 3.5)?,
+        ProfileLoop2d::circle([12.0, 28.0], 3.5)?,
+    ];
+    let prof = Profile2d::xy(outer, holes)?;
+    let (plate, _) = kernel_extrude(
+        &prof,
+        ExtrudeConfig::new(8.0, false, OriginFeature::new(1, 0)),
+    )?;
+
+    for strategy in [
+        SimplifyStrategy::BoundingBox,
+        SimplifyStrategy::OrientedBox,
+        SimplifyStrategy::ConvexPrismEnvelope,
+    ] {
+        let cfg = SimplifyConfig {
+            strategy,
+            envelope_padding_mm: 0.0,
+            remove_cavities_below_mm: 10.0,
+        };
+        let (simp_model, simp_solid, report) =
+            simplify_solid_shrinkwrap(&plate.model, plate.solid, &cfg)?;
+        let _ = simp_model.check_manifold_and_euler(simp_solid)?;
+        assert_eq!(report.original_faces, 10);
+        assert_eq!(report.simplified_faces, 6);
+        assert!(report.face_reduction_ratio >= 0.39);
+        assert!(report.triangle_reduction_ratio > 0.5);
+        assert!(report.simplified_volume_mm3 >= report.original_volume_mm3);
+    }
     Ok(())
 }

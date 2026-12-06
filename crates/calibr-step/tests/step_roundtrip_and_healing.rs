@@ -12,7 +12,7 @@ use cadr::nurbs::NurbsCurve2d;
 use calibr_step::{
     StepBody, StepBodyKind, StepError, StepExportConfig, StepImportConfig, StepLengthUnit,
     StepPlacement, StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb, export_solid_step,
-    export_step, import_step,
+    export_step, extract_solid_face_signatures, import_step, rebind_external_step_solids,
 };
 
 fn assert_roundtrip_solid(
@@ -1026,5 +1026,100 @@ fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
             && a.name == "FINISH_NOTE"
             && a.description == "BREAK ALL SHARP EDGES 0.5 MAX"
     }));
+    Ok(())
+}
+
+#[test]
+fn anycad_step_rebind_15_percent_revision_and_zero_silent_flips() -> Result<(), StepError> {
+    let build_bracket_step = |scale: f64| -> Result<String, StepError> {
+        let w = 40.0 * scale;
+        let h = 24.0 * scale;
+        let t = 8.0 * scale;
+        let outer = ProfileLoop2d::polygon(&[[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]])?;
+        let hole_a = ProfileLoop2d::circle([10.0 * scale, 12.0 * scale], 3.2 * scale)?;
+        let hole_b = ProfileLoop2d::circle([30.0 * scale, 12.0 * scale], 2.5 * scale)?;
+        let prof = Profile2d::xy(outer, vec![hole_a, hole_b])?;
+        let mut model = BrepModel::new();
+        let (solid, _) = extrude_profile(
+            &mut model,
+            &prof,
+            ExtrudeConfig::new(t, false, OriginFeature::new(1, 0)),
+        )?;
+        let cfg = StepExportConfig {
+            protocol: StepProtocol::Ap242,
+            unit: StepLengthUnit::Millimetre,
+            name: "bracket_rev".to_string(),
+            ..StepExportConfig::default()
+        };
+        export_solid_step(&model, solid, &cfg)
+    };
+
+    let rev_a_step = build_bracket_step(1.0)?;
+    let rev_b_step = build_bracket_step(1.15)?;
+    let doc_a = import_step(&rev_a_step, &StepImportConfig::default())?;
+    let doc_b = import_step(&rev_b_step, &StepImportConfig::default())?;
+
+    let StepBodyKind::ClosedSolid(solid_a) = doc_a.bodies[0].kind else {
+        return Err(StepError::Healing(
+            "expected ClosedSolid in rev A".to_string(),
+        ));
+    };
+    let StepBodyKind::ClosedSolid(solid_b) = doc_b.bodies[0].kind else {
+        return Err(StepError::Healing(
+            "expected ClosedSolid in rev B".to_string(),
+        ));
+    };
+
+    let report = rebind_external_step_solids(&doc_a.model, solid_a, &doc_b.model, solid_b);
+    assert!(report.total_faces >= 8);
+    assert!(
+        report.match_ratio() >= 0.95,
+        "expected >= 95% face rebinding on +15% revision, got {}/{} ({:.1}%)",
+        report.matched_faces,
+        report.total_faces,
+        report.match_ratio() * 100.0
+    );
+    assert_eq!(report.flipped_normals, 0);
+    assert!(report.unmatched.is_empty());
+
+    let sigs_a = extract_solid_face_signatures(&doc_a.model, solid_a);
+    let sigs_b = extract_solid_face_signatures(&doc_b.model, solid_b);
+    for (old_fid, new_fid) in &report.rebind_map {
+        let sa = sigs_a
+            .get(old_fid)
+            .ok_or_else(|| StepError::Healing("missing old face signature".to_string()))?;
+        let sb = sigs_b
+            .get(new_fid)
+            .ok_or_else(|| StepError::Healing("missing new face signature".to_string()))?;
+        assert_eq!(sa.surface_kind, sb.surface_kind);
+        let dot = sa.unit_normal[0] * sb.unit_normal[0]
+            + sa.unit_normal[1] * sb.unit_normal[1]
+            + sa.unit_normal[2] * sb.unit_normal[2];
+        assert!(dot > 0.5, "silent normal flip detected: dot={dot}");
+    }
+
+    // Verify flipped face normal is strictly rejected (never silently bound).
+    let mut flipped_model = doc_b.model.clone();
+    let target_fid = report
+        .rebind_map
+        .values()
+        .next()
+        .copied()
+        .ok_or_else(|| StepError::Healing("expected at least one rebound face".to_string()))?;
+    if let Some(face) = flipped_model.faces.get_mut(target_fid) {
+        face.sense = !face.sense;
+    }
+    let flip_report = rebind_external_step_solids(&doc_a.model, solid_a, &flipped_model, solid_b);
+    assert_eq!(
+        flip_report.flipped_normals, 1,
+        "flip_report={flip_report:?}, target_fid={target_fid:?}"
+    );
+    assert_eq!(flip_report.matched_faces, report.total_faces - 1);
+    assert!(
+        !flip_report
+            .rebind_map
+            .values()
+            .any(|&fid| fid == target_fid)
+    );
     Ok(())
 }

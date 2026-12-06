@@ -1,6 +1,7 @@
 //! Pure-Rust ISO 10303-21 STEP AP214/AP242 parser, writer, and tolerant
 //! vendor geometry healing pipeline for Calibr.
 
+pub mod anycad;
 pub mod error;
 pub mod export;
 pub mod heal;
@@ -10,6 +11,10 @@ pub mod model;
 pub mod nurbs_norm;
 pub mod p21;
 
+pub use anycad::{
+    AnyCadFaceSignature, AnyCadRebindReport, NORMAL_CONSISTENCY_DOT_MIN,
+    extract_solid_face_signatures, rebind_external_step_solids,
+};
 pub use error::StepError;
 pub use export::{export_solid_step, export_step, export_step_assembly};
 pub use heal::{HealResult, heal_imported_faces};

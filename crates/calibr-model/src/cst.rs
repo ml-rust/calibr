@@ -975,6 +975,94 @@ impl ModelStateDecl {
     }
 }
 
+/// External associative CAD reference declaration (`external_link <id> <format> "<name>" "<path>" [blake3=<hex>] [{ ... }]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalLinkDecl {
+    /// Stable numeric external-link identifier.
+    pub id: u64,
+    /// User-visible external reference name.
+    pub name: String,
+    /// Relative or workspace path to the referenced external CAD asset.
+    pub path: String,
+    /// Interchange format tag (for example `step`, `iges`, `stl`, `obj`).
+    pub format: String,
+    /// Optional BLAKE3 hex digest of the referenced external asset for associative change detection.
+    pub content_blake3: Option<String>,
+    /// Optional key-value import and rebinding parameters inside the link block.
+    pub params: BTreeMap<String, String>,
+    /// Exact original text including internal comments and formatting.
+    pub raw: String,
+    /// Source byte span.
+    pub span: RawSpan,
+    meta: BlockMeta,
+}
+
+impl ExternalLinkDecl {
+    /// Creates a new canonical [`ExternalLinkDecl`] with no digest and empty parameters.
+    pub fn new(
+        id: u64,
+        format: impl Into<String>,
+        name: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        let mut decl = Self {
+            id,
+            name: name.into(),
+            path: path.into(),
+            format: format.into(),
+            content_blake3: None,
+            params: BTreeMap::new(),
+            raw: String::new(),
+            span: RawSpan::default(),
+            meta: BlockMeta::new_empty(false),
+        };
+        decl.rerender_all();
+        decl
+    }
+
+    /// Sets or clears the optional BLAKE3 content digest on this external link declaration.
+    pub fn with_content_blake3(mut self, content_blake3: Option<String>) -> Self {
+        self.content_blake3 = content_blake3;
+        self.rerender_all();
+        self
+    }
+
+    /// Inserts or replaces a key-value parameter inside this external link block.
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.insert(key.into(), value.into());
+        self.meta.lines.clear();
+        self.meta.style = BlockStyle::MultiLine;
+        self.rerender_all();
+        self
+    }
+
+    fn format_header_prefix(&self) -> String {
+        let mut out = format!(
+            "{}external_link {} {} {} {}",
+            self.meta.indent,
+            self.id,
+            self.format,
+            format_quoted_string(&self.name),
+            format_quoted_string(&self.path)
+        );
+        if let Some(ref digest) = self.content_blake3 {
+            out.push_str(&format!(" blake3={digest}"));
+        }
+        out
+    }
+
+    fn rerender_all(&mut self) {
+        let prefix = self.format_header_prefix();
+        self.raw = render_kv_block(&prefix, &self.params, &mut self.meta);
+    }
+
+    pub(crate) fn ensure_eol(&mut self, default_eol: &str) {
+        if self.meta.ensure_eol(default_eol).is_some() {
+            self.rerender_all();
+        }
+    }
+}
+
 fn render_kv_block(
     prefix: &str,
     entries: &BTreeMap<String, String>,
@@ -1050,6 +1138,8 @@ pub enum CstItem {
     Mate(MateDecl),
     /// Declarative assembly model state (`model_state ...`).
     ModelState(ModelStateDecl),
+    /// External associative CAD reference (`external_link ...`).
+    ExternalLink(ExternalLinkDecl),
 }
 
 impl CstItem {
@@ -1065,6 +1155,7 @@ impl CstItem {
             Self::Component(c) => &c.raw,
             Self::Mate(m) => &m.raw,
             Self::ModelState(ms) => &ms.raw,
+            Self::ExternalLink(el) => &el.raw,
         }
     }
 
@@ -1083,6 +1174,7 @@ impl CstItem {
             Self::Component(c) => c.ensure_eol(default_eol),
             Self::Mate(m) => m.ensure_eol(default_eol),
             Self::ModelState(ms) => ms.ensure_eol(default_eol),
+            Self::ExternalLink(el) => el.ensure_eol(default_eol),
         }
     }
 }
@@ -1134,6 +1226,7 @@ impl CstDocument {
         let mut seen_components = BTreeSet::new();
         let mut seen_mates = BTreeSet::new();
         let mut seen_model_states = BTreeSet::new();
+        let mut seen_external_links = BTreeSet::new();
 
         let mut idx = 0usize;
         while idx < lines.len() {
@@ -1370,6 +1463,18 @@ impl CstDocument {
                     items.push(CstItem::ModelState(decl));
                     idx = next_idx;
                 }
+                "external_link" => {
+                    let (decl, next_idx) =
+                        parse_external_link_decl(&lines, idx, indent, code, comment_suffix, eol)?;
+                    if !seen_external_links.insert(decl.id) {
+                        return Err(parse_err(
+                            line_no,
+                            format!("duplicate external_link id `{}`", decl.id),
+                        ));
+                    }
+                    items.push(CstItem::ExternalLink(decl));
+                    idx = next_idx;
+                }
                 other => {
                     return Err(parse_err(
                         line_no,
@@ -1544,6 +1649,27 @@ impl CstDocument {
                 out.push_str("}\n");
             }
         }
+        for link in self.external_links() {
+            out.push_str(&format!(
+                "external_link {} {} {} {}",
+                link.id,
+                link.format,
+                format_quoted_string(&link.name),
+                format_quoted_string(&link.path)
+            ));
+            if let Some(ref digest) = link.content_blake3 {
+                out.push_str(&format!(" blake3={digest}"));
+            }
+            if link.params.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(" {\n");
+                for (k, v) in &link.params {
+                    out.push_str(&format!("    {k} = {v}\n"));
+                }
+                out.push_str("}\n");
+            }
+        }
         out
     }
 
@@ -1634,6 +1760,17 @@ impl CstDocument {
             .iter()
             .filter_map(|item| match item {
                 CstItem::ModelState(ms) => Some(ms),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all external associative CAD link declarations in document order.
+    pub fn external_links(&self) -> Vec<&ExternalLinkDecl> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::ExternalLink(el) => Some(el),
                 _ => None,
             })
             .collect()
@@ -2868,6 +3005,78 @@ fn parse_model_state_decl(
     ))
 }
 
+fn parse_external_link_decl(
+    lines: &[(usize, usize, &str)],
+    start_idx: usize,
+    indent: &str,
+    code: &str,
+    comment_suffix: &str,
+    eol: &str,
+) -> Result<(ExternalLinkDecl, usize), ModelError> {
+    let line_no = start_idx + 1;
+    let (_, rest) = split_first_token(code);
+    let (id_str, rest) = split_first_token(rest.trim());
+    let id = id_str
+        .parse::<u64>()
+        .map_err(|_| parse_err(line_no, "invalid `external_link` id"))?;
+    let (format_str, rest) = split_first_token(rest.trim());
+    if format_str.is_empty() {
+        return Err(parse_err(line_no, "missing `external_link` format"));
+    }
+    let format = format_str.to_string();
+    let (name, after_name) =
+        parse_quoted_string(rest.trim()).map_err(|msg| parse_err(line_no, msg))?;
+    let (path, after_path) =
+        parse_quoted_string(after_name.trim()).map_err(|msg| parse_err(line_no, msg))?;
+
+    let (modifiers_str, brace_tail) = split_block_open(after_path);
+    let mut content_blake3: Option<String> = None;
+    let mut mod_rest = modifiers_str;
+    while !mod_rest.is_empty() {
+        let (tok, next_rest) = split_first_token(mod_rest);
+        if let Some(hex) = tok.strip_prefix("blake3=") {
+            if content_blake3.is_some() {
+                return Err(parse_err(line_no, "duplicate `blake3=` modifier"));
+            }
+            if hex.is_empty() {
+                return Err(parse_err(line_no, "empty `blake3=` digest"));
+            }
+            content_blake3 = Some(hex.to_string());
+        } else {
+            return Err(parse_err(
+                line_no,
+                format!("unknown external_link modifier `{tok}`"),
+            ));
+        }
+        mod_rest = next_rest.trim();
+    }
+
+    let label = format!("external_link `{id}`");
+    let block = parse_optional_kv_block(
+        lines,
+        start_idx,
+        indent,
+        comment_suffix,
+        eol,
+        brace_tail,
+        &label,
+    )?;
+    Ok((
+        ExternalLinkDecl {
+            id,
+            name,
+            path,
+            format,
+            content_blake3,
+            params: block.entries,
+            raw: block.raw,
+            span: block.span,
+            meta: block.meta,
+        },
+        block.next_idx,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3029,6 +3238,75 @@ mod tests {
         );
         let rebuilt_doc = CstDocument::parse(&rebuilt_src)?;
         assert_eq!(rebuilt_doc.to_text(), rebuilt_src);
+        Ok(())
+    }
+
+    #[test]
+    fn cst_external_link_round_trip_and_canonical_format() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "\n",
+            "external_link 1 step \"VendorHousing\" \"vendor/housing_rev_a.step\" blake3=deadbeef01234567 {\n",
+            "    # preserve associative link options\n",
+            "    heal_tol = 0.02 mm\n",
+            "    unit_override = mm\n",
+            "}\n",
+            "external_link 2 ap242 \"ActuatorBody\" \"vendor/actuator.stp\" { rebind_mode = signature }\n",
+            "external_link 3 iges \"LegacyBracket\" \"vendor/bracket.igs\"\n",
+        );
+
+        let doc = CstDocument::parse(src)?;
+        assert_eq!(doc.to_text(), src);
+        let links = doc.external_links();
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].id, 1);
+        assert_eq!(links[0].format, "step");
+        assert_eq!(links[0].name, "VendorHousing");
+        assert_eq!(links[0].path, "vendor/housing_rev_a.step");
+        assert_eq!(links[0].content_blake3.as_deref(), Some("deadbeef01234567"));
+        assert_eq!(
+            links[0].params.get("heal_tol").map(String::as_str),
+            Some("0.02 mm")
+        );
+        assert_eq!(links[1].id, 2);
+        assert_eq!(links[1].format, "ap242");
+        assert_eq!(links[1].content_blake3, None);
+        assert_eq!(
+            links[1].params.get("rebind_mode").map(String::as_str),
+            Some("signature")
+        );
+        assert_eq!(links[2].id, 3);
+        assert!(links[2].params.is_empty());
+
+        let canonical = doc.to_canonical_text();
+        let reparsed = CstDocument::parse(&canonical)?;
+        assert_eq!(reparsed.content_hash(), doc.content_hash());
+        assert_eq!(reparsed.external_links().len(), 3);
+        assert_eq!(
+            reparsed.external_links()[0].content_blake3.as_deref(),
+            Some("deadbeef01234567")
+        );
+
+        let built = ExternalLinkDecl::new(10, "step", "Gearbox", "external/gearbox.step")
+            .with_content_blake3(Some("0123456789abcdef".to_string()))
+            .with_param("heal_tol", "0.01 mm");
+        let built_src = format!("calibr 1\nunits mm\nlifecycle in_work\n{}", built.raw);
+        let built_doc = CstDocument::parse(&built_src)?;
+        assert_eq!(built_doc.to_text(), built_src);
+        assert_eq!(built_doc.external_links().len(), 1);
+        assert_eq!(built_doc.external_links()[0].id, 10);
+
+        let dup_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "external_link 1 step \"A\" \"a.step\"\n",
+            "external_link 1 step \"B\" \"b.step\"\n",
+        );
+        assert!(CstDocument::parse(dup_src).is_err());
         Ok(())
     }
 }

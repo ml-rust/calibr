@@ -1,0 +1,24 @@
+[package]
+name = "calibr-cam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "CNC CAM toolpath generation (2.5D milling, 3+2/5-axis surface finishing, lathe turning), dexel stock removal verification, and G-code post-processors for Calibr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+numr = { workspace = true, default-features = false }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["cadr/rayon", "numr/rayon"]
+cuda = ["cadr/cuda", "numr/cuda"]
+wgpu = ["cadr/wgpu", "numr/wgpu"]
+
+[lints]
+workspace = true

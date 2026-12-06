@@ -19,10 +19,12 @@ use crate::checkpoint::{decode_eval_output, encode_eval_output, hash_feature_op}
 use crate::direct_edit::apply_direct_edit;
 use crate::error::FeatureError;
 use crate::kernel::{
-    HistoryRoleKind, KernelSolid, enrich_step_history, hash_mass_properties, kernel_boolean,
-    kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_draft, kernel_extrude,
-    kernel_fillet, kernel_helix_thread, kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep,
-    kernel_offset_solid, kernel_revolve, kernel_rib, kernel_shell, kernel_variable_fillet,
+    HistoryRoleKind, KernelSolid, KernelTransform, enrich_step_history, hash_mass_properties,
+    kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_cone,
+    kernel_draft, kernel_extrude, kernel_fillet, kernel_helix_thread, kernel_hole,
+    kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve,
+    kernel_rib, kernel_shell, kernel_sphere, kernel_text3d, kernel_torus, kernel_variable_fillet,
+    kernel_wedge, transform_solid,
 };
 use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
 use crate::sheet_metal::{
@@ -30,12 +32,13 @@ use crate::sheet_metal::{
     build_sheet_metal_model_solid, unfold_sheet_metal_model,
 };
 use crate::spec::{
-    BooleanKind, BooleanOpSpec, CircularPatternOp, DatumAxisSource, DatumAxisSpec, DatumPlaneRef,
-    DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec, EdgeSelection, EdgeSelector,
-    ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, HelixThreadSpec, HoleKindSpec,
-    HoleOp, LinearPatternOp, MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec,
-    OffsetSolidSpec, ProfileSource, RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec,
-    SheetHemSpec, SheetJogSpec, ShellSpec, SketchPlaneSpec, VariableFilletSpec, parse_feature_op,
+    AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, CircularPatternOp, DatumAxisSource,
+    DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec,
+    DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeOp, FaceSelector, FeatureOp,
+    FeatureTargetBody, FilletOp, GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp,
+    MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
+    RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
+    ShellSpec, SketchPlaneSpec, VariableFilletSpec, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -122,6 +125,8 @@ pub struct BodyState {
     pub id: BodyId,
     /// Human-readable body name.
     pub name: String,
+    /// Semantic solid or hole role for grouping workflows.
+    pub role: BodyRole,
     /// Live closed manifold B-Rep solid and its arena.
     pub solid: KernelSolid,
     /// Exact mass properties (`volume` in `mm^3`, `surface_area` in `mm^2`, `mass` in `kg`).
@@ -383,6 +388,7 @@ fn build_sketch_registry(
 #[derive(Debug, Clone)]
 struct LiveBodySlot {
     name: String,
+    role: BodyRole,
     solid: KernelSolid,
     history: Vec<EvolutionHistory>,
 }
@@ -390,6 +396,7 @@ struct LiveBodySlot {
 pub(crate) struct UpdatedBody {
     pub(crate) id: BodyId,
     pub(crate) name: Option<String>,
+    pub(crate) role: Option<BodyRole>,
     pub(crate) solid: KernelSolid,
     pub(crate) history: Vec<EvolutionHistory>,
 }
@@ -486,6 +493,42 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
         }
         FeatureOp::Extrude(ex) => touch.touch_target(ex.target),
         FeatureOp::Revolve(rev) => touch.touch_target(rev.target),
+        FeatureOp::Sphere(s) => {
+            touch.writes.insert(s.body);
+        }
+        FeatureOp::Cone(c) => {
+            touch.writes.insert(c.body);
+        }
+        FeatureOp::Torus(t) => {
+            touch.writes.insert(t.body);
+        }
+        FeatureOp::Wedge(w) => {
+            touch.writes.insert(w.body);
+        }
+        FeatureOp::Prism(p) => {
+            touch.writes.insert(p.body);
+        }
+        FeatureOp::Text3d(t) => {
+            touch.writes.insert(t.body);
+        }
+        FeatureOp::Group(g) => {
+            for &bid in &g.target_bodies {
+                touch.reads.insert(bid);
+                touch.writes.insert(bid);
+            }
+            touch.writes.insert(g.body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::Align(a) => {
+            for &bid in &a.bodies {
+                touch.reads.insert(bid);
+                touch.writes.insert(bid);
+            }
+        }
+        FeatureOp::DropToWorkplane(d) => {
+            touch.reads.insert(d.body);
+            touch.writes.insert(d.body);
+        }
         FeatureOp::Hole(h) => {
             touch.reads.insert(h.target_body);
             touch.writes.insert(h.target_body);
@@ -793,12 +836,18 @@ fn evaluate_dag_waves(
                 let bid = body.id;
                 let resolved_name = body
                     .name
+                    .or_else(|| slots.get(&bid).map(|prev| prev.name.clone()))
                     .or_else(|| body_names.get(&bid).cloned())
                     .unwrap_or_else(|| format!("Body {bid}"));
+                let resolved_role = body
+                    .role
+                    .or_else(|| slots.get(&bid).map(|prev| prev.role))
+                    .unwrap_or(BodyRole::Solid);
                 slots.insert(
                     bid,
                     LiveBodySlot {
                         name: resolved_name,
+                        role: resolved_role,
                         solid: body.solid,
                         history: body.history,
                     },
@@ -886,6 +935,33 @@ fn evaluate_single_feature(
         FeatureOp::DatumPoint(dp) => eval_datum_point_feature(fid, dp, slots, ctx.datums),
         FeatureOp::Extrude(ex) => eval_extrude_feature(fid, ex, ctx),
         FeatureOp::Revolve(rev) => eval_revolve_feature(fid, rev, ctx),
+        FeatureOp::Sphere(s) => {
+            let (solid, hist) = kernel_sphere(s, origin)?;
+            Ok(eval_primitive_output(fid, s.body, s.role, solid, hist))
+        }
+        FeatureOp::Cone(c) => {
+            let (solid, hist) = kernel_cone(c, origin)?;
+            Ok(eval_primitive_output(fid, c.body, c.role, solid, hist))
+        }
+        FeatureOp::Torus(t) => {
+            let (solid, hist) = kernel_torus(t, origin)?;
+            Ok(eval_primitive_output(fid, t.body, t.role, solid, hist))
+        }
+        FeatureOp::Wedge(w) => {
+            let (solid, hist) = kernel_wedge(w, origin)?;
+            Ok(eval_primitive_output(fid, w.body, w.role, solid, hist))
+        }
+        FeatureOp::Prism(p) => {
+            let (solid, hist) = kernel_prism(p, origin)?;
+            Ok(eval_primitive_output(fid, p.body, p.role, solid, hist))
+        }
+        FeatureOp::Text3d(t) => {
+            let (solid, hist) = kernel_text3d(t, origin)?;
+            Ok(eval_primitive_output(fid, t.body, t.role, solid, hist))
+        }
+        FeatureOp::Group(g) => eval_group_feature(fid, g, slots, origin),
+        FeatureOp::Align(a) => eval_align_feature(fid, a, slots, origin),
+        FeatureOp::DropToWorkplane(d) => eval_drop_to_workplane_feature(fid, d, slots, origin),
         FeatureOp::Hole(h) => eval_hole_feature(fid, h, slots, origin),
         FeatureOp::Fillet(fil) => eval_fillet_feature(fid, fil, slots, origin),
         FeatureOp::Chamfer(ch) => eval_chamfer_feature(
@@ -933,6 +1009,7 @@ fn evaluate_single_feature(
                 updated_bodies: vec![UpdatedBody {
                     id: *target_body,
                     name: None,
+                    role: None,
                     solid: out_solid,
                     history: next_hist,
                 }],
@@ -941,6 +1018,242 @@ fn evaluate_single_feature(
             })
         }
     }
+}
+
+fn eval_primitive_output(
+    fid: FeatureId,
+    body: BodyId,
+    role: BodyRole,
+    solid: KernelSolid,
+    hist: EvolutionHistory,
+) -> EvalOutput {
+    EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: body,
+            name: None,
+            role: Some(role),
+            solid,
+            history: vec![hist.clone()],
+        }],
+        emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    }
+}
+
+fn eval_group_feature(
+    fid: FeatureId,
+    g: &GroupSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    if g.target_bodies.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "group feature {fid} requires at least one target body"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered_ids = Vec::with_capacity(g.target_bodies.len());
+    for &bid in &g.target_bodies {
+        if seen.insert(bid) {
+            ordered_ids.push(bid);
+        }
+    }
+
+    let mut solid_slots: Vec<(BodyId, &LiveBodySlot)> = Vec::new();
+    let mut hole_slots: Vec<(BodyId, &LiveBodySlot)> = Vec::new();
+    for &bid in &ordered_ids {
+        let slot = slots.get(&bid).ok_or(FeatureError::MissingBody(bid))?;
+        match slot.role {
+            BodyRole::Solid => solid_slots.push((bid, slot)),
+            BodyRole::Hole => hole_slots.push((bid, slot)),
+        }
+    }
+    if solid_slots.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "group feature {fid} requires at least one Solid body"
+        )));
+    }
+
+    let mut acc_solid = solid_slots[0].1.solid.clone();
+    let mut acc_history = solid_slots[0].1.history.clone();
+    let mut emitted_histories = Vec::new();
+    let mut step_counter = origin.step;
+
+    for &(_, s_slot) in &solid_slots[1..] {
+        let (next_solid, mut hist) = kernel_boolean(&acc_solid, &s_slot.solid, BooleanOp::Union)?;
+        let step_origin = OriginFeature::new(origin.feature_id, step_counter);
+        step_counter = step_counter.saturating_add(1);
+        enrich_step_history(
+            Some((&acc_solid, &acc_history)),
+            Some((&s_slot.solid, &s_slot.history)),
+            &next_solid,
+            step_origin,
+            HistoryRoleKind::Boolean,
+            &mut hist,
+        )?;
+        acc_history.push(hist.clone());
+        emitted_histories.push(hist);
+        acc_solid = next_solid;
+    }
+
+    for &(_, h_slot) in &hole_slots {
+        let (next_solid, mut hist) =
+            kernel_boolean(&acc_solid, &h_slot.solid, BooleanOp::Difference)?;
+        let step_origin = OriginFeature::new(origin.feature_id, step_counter);
+        step_counter = step_counter.saturating_add(1);
+        enrich_step_history(
+            Some((&acc_solid, &acc_history)),
+            Some((&h_slot.solid, &h_slot.history)),
+            &next_solid,
+            step_origin,
+            HistoryRoleKind::Boolean,
+            &mut hist,
+        )?;
+        acc_history.push(hist.clone());
+        emitted_histories.push(hist);
+        acc_solid = next_solid;
+    }
+
+    let removed_bodies: Vec<BodyId> = ordered_ids
+        .into_iter()
+        .filter(|&bid| bid != g.body)
+        .collect();
+    let group_name = (!g.name.trim().is_empty()).then(|| g.name.clone());
+
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: g.body,
+            name: group_name,
+            role: Some(BodyRole::Solid),
+            solid: acc_solid,
+            history: acc_history,
+        }],
+        removed_bodies,
+        emitted_histories,
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_align_feature(
+    fid: FeatureId,
+    a: &AlignSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    if a.bodies.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "align feature {fid} requires at least one body"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered_ids = Vec::with_capacity(a.bodies.len());
+    for &bid in &a.bodies {
+        if seen.insert(bid) {
+            ordered_ids.push(bid);
+        }
+    }
+
+    let mut bboxes: Vec<(BodyId, [f64; 3], [f64; 3])> = Vec::with_capacity(ordered_ids.len());
+    let mut group_min = [f64::INFINITY; 3];
+    let mut group_max = [f64::NEG_INFINITY; 3];
+    for &bid in &ordered_ids {
+        let slot = slots.get(&bid).ok_or(FeatureError::MissingBody(bid))?;
+        let (bmin, bmax) = slot.solid.bounding_box()?;
+        for k in 0..3 {
+            group_min[k] = group_min[k].min(bmin[k]);
+            group_max[k] = group_max[k].max(bmax[k]);
+        }
+        bboxes.push((bid, bmin, bmax));
+    }
+
+    let group_center = [
+        0.5 * (group_min[0] + group_max[0]),
+        0.5 * (group_min[1] + group_max[1]),
+        0.5 * (group_min[2] + group_max[2]),
+    ];
+    let modes = [a.axis_x, a.axis_y, a.axis_z];
+
+    let mut updated_bodies = Vec::new();
+    let mut emitted_histories = Vec::new();
+    for (idx, (bid, bmin, bmax)) in bboxes.into_iter().enumerate() {
+        let mut delta = [0.0; 3];
+        for k in 0..3 {
+            if let Some(mode) = modes[k] {
+                delta[k] = match mode {
+                    AlignMode::Min => group_min[k] - bmin[k],
+                    AlignMode::Center => group_center[k] - 0.5 * (bmin[k] + bmax[k]),
+                    AlignMode::Max => group_max[k] - bmax[k],
+                };
+            }
+        }
+        if delta[0].abs() <= 1e-12 && delta[1].abs() <= 1e-12 && delta[2].abs() <= 1e-12 {
+            continue;
+        }
+        let slot = slots.get(&bid).ok_or(FeatureError::MissingBody(bid))?;
+        let step_origin =
+            OriginFeature::new(origin.feature_id, origin.step.saturating_add(idx as u32));
+        let (out_solid, hist) = transform_solid(
+            &slot.solid,
+            &KernelTransform::translation(delta),
+            step_origin,
+        )?;
+        let mut next_hist = slot.history.clone();
+        next_hist.push(hist.clone());
+        updated_bodies.push(UpdatedBody {
+            id: bid,
+            name: None,
+            role: None,
+            solid: out_solid,
+            history: next_hist,
+        });
+        emitted_histories.push(hist);
+    }
+
+    Ok(EvalOutput {
+        updated_bodies,
+        emitted_histories,
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_drop_to_workplane_feature(
+    fid: FeatureId,
+    d: &DropToWorkplaneSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    if !d.plane_z.is_finite() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "drop_to_workplane feature {fid} plane_z must be finite, got {}",
+            d.plane_z
+        )));
+    }
+    let slot = slots
+        .get(&d.body)
+        .ok_or(FeatureError::MissingBody(d.body))?;
+    let (bmin, _) = slot.solid.bounding_box()?;
+    let dz = d.plane_z - bmin[2];
+    if dz.abs() <= 1e-12 {
+        return Ok(EvalOutput::empty(fid));
+    }
+    let (out_solid, hist) = transform_solid(
+        &slot.solid,
+        &KernelTransform::translation([0.0, 0.0, dz]),
+        origin,
+    )?;
+    let mut next_hist = slot.history.clone();
+    next_hist.push(hist.clone());
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: d.body,
+            name: None,
+            role: None,
+            solid: out_solid,
+            history: next_hist,
+        }],
+        emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    })
 }
 
 fn eval_extrude_feature(
@@ -956,7 +1269,7 @@ fn eval_extrude_feature(
     )?;
 
     apply_generative_target(
-        ex.target, ex.cut, fid, origin, tool_solid, tool_hist, ctx.slots,
+        ex.target, ex.cut, ex.role, fid, origin, tool_solid, tool_hist, ctx.slots,
     )
 }
 
@@ -973,13 +1286,15 @@ fn eval_revolve_feature(
     )?;
 
     apply_generative_target(
-        rev.target, rev.cut, fid, origin, tool_solid, tool_hist, ctx.slots,
+        rev.target, rev.cut, rev.role, fid, origin, tool_solid, tool_hist, ctx.slots,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_generative_target(
     target: FeatureTargetBody,
     cut: bool,
+    role: BodyRole,
     fid: FeatureId,
     origin: OriginFeature,
     tool_solid: KernelSolid,
@@ -997,6 +1312,7 @@ fn apply_generative_target(
                 updated_bodies: vec![UpdatedBody {
                     id: bid,
                     name: None,
+                    role: Some(role),
                     solid: tool_solid,
                     history: vec![tool_hist.clone()],
                 }],
@@ -1013,6 +1329,7 @@ fn apply_generative_target(
                     updated_bodies: vec![UpdatedBody {
                         id: bid,
                         name: None,
+                        role: Some(role),
                         solid: tool_solid,
                         history: vec![tool_hist.clone()],
                     }],
@@ -1043,6 +1360,7 @@ fn apply_generative_target(
                 updated_bodies: vec![UpdatedBody {
                     id: bid,
                     name: None,
+                    role: None,
                     solid: out_solid,
                     history: next_chain,
                 }],
@@ -1287,7 +1605,16 @@ fn eval_nurbs_sweep_feature(
         HistoryRoleKind::Sweep,
         &mut tool_hist,
     )?;
-    apply_generative_target(sw.target, sw.cut, fid, origin, tool_solid, tool_hist, slots)
+    apply_generative_target(
+        sw.target,
+        sw.cut,
+        BodyRole::Solid,
+        fid,
+        origin,
+        tool_solid,
+        tool_hist,
+        slots,
+    )
 }
 
 fn eval_nurbs_loft_feature(
@@ -1305,7 +1632,16 @@ fn eval_nurbs_loft_feature(
         HistoryRoleKind::Loft,
         &mut tool_hist,
     )?;
-    apply_generative_target(lf.target, lf.cut, fid, origin, tool_solid, tool_hist, slots)
+    apply_generative_target(
+        lf.target,
+        lf.cut,
+        BodyRole::Solid,
+        fid,
+        origin,
+        tool_solid,
+        tool_hist,
+        slots,
+    )
 }
 
 fn finalize_single_body_edit(
@@ -1331,6 +1667,7 @@ fn finalize_single_body_edit(
         updated_bodies: vec![UpdatedBody {
             id: target_body,
             name: None,
+            role: None,
             solid: out_solid,
             history: next_chain,
         }],
@@ -1587,6 +1924,7 @@ fn eval_rib_feature(
         updated_bodies: vec![UpdatedBody {
             id: rb.target_body,
             name: None,
+            role: None,
             solid: out_solid,
             history: next_chain,
         }],
@@ -1610,7 +1948,16 @@ fn eval_helix_thread_feature(
         HistoryRoleKind::Helix,
         &mut tool_hist,
     )?;
-    apply_generative_target(ht.target, ht.cut, fid, origin, tool_solid, tool_hist, slots)
+    apply_generative_target(
+        ht.target,
+        ht.cut,
+        BodyRole::Solid,
+        fid,
+        origin,
+        tool_solid,
+        tool_hist,
+        slots,
+    )
 }
 
 fn eval_sheet_base_flange_feature(
@@ -1641,6 +1988,7 @@ fn eval_sheet_base_flange_feature(
         updated_bodies: vec![UpdatedBody {
             id: sb.body,
             name: Some(sb.name.clone()),
+            role: Some(BodyRole::Solid),
             solid,
             history: vec![hist.clone()],
         }],
@@ -1772,6 +2120,7 @@ fn rebuild_sheet_metal_body(
         updated_bodies: vec![UpdatedBody {
             id: target_body,
             name: None,
+            role: None,
             solid,
             history: next_chain,
         }],
@@ -1827,6 +2176,7 @@ fn eval_boolean_feature(
         updated_bodies: vec![UpdatedBody {
             id: b.target_body,
             name: None,
+            role: None,
             solid: out_solid,
             history: next_chain,
         }],
@@ -2036,6 +2386,7 @@ fn finalize_pattern_target(
                 updated_bodies: vec![UpdatedBody {
                     id: target_bid,
                     name: None,
+                    role: None,
                     solid: cur_solid,
                     history: cur_history,
                 }],
@@ -2058,6 +2409,7 @@ fn finalize_pattern_target(
                     updated_bodies: vec![UpdatedBody {
                         id: primary_bid,
                         name: None,
+                        role: None,
                         solid: only_solid,
                         history: next_hist,
                     }],
@@ -2068,6 +2420,7 @@ fn finalize_pattern_target(
 
             let mut updated = Vec::with_capacity(pat.solids.len());
             let mut emitted = Vec::new();
+            let source_role = slots.get(&spec.source_body).map(|s| s.role);
             for (idx, (solid, inst_hist)) in pat
                 .solids
                 .into_iter()
@@ -2090,6 +2443,7 @@ fn finalize_pattern_target(
                 updated.push(UpdatedBody {
                     id,
                     name,
+                    role: source_role,
                     solid,
                     history: inst_hist,
                 });
@@ -2355,10 +2709,18 @@ fn build_body_state(
         slot.solid.validate()?;
     }
     let mass = slot.solid.mass_properties(density_mm)?;
-    let name = body_names.get(&bid).cloned().unwrap_or(slot.name);
+    let name = if slot.name.is_empty() {
+        body_names
+            .get(&bid)
+            .cloned()
+            .unwrap_or_else(|| format!("Body {bid}"))
+    } else {
+        slot.name
+    };
     Ok(BodyState {
         id: bid,
         name,
+        role: slot.role,
         solid: slot.solid,
         mass,
         history: slot.history,
@@ -2400,6 +2762,10 @@ fn compute_evaluation_digest(
         hasher.update(&bid.0.to_le_bytes());
         hasher.update(&(body.name.len() as u64).to_le_bytes());
         hasher.update(body.name.as_bytes());
+        hasher.update(&[match body.role {
+            BodyRole::Solid => 0,
+            BodyRole::Hole => 1,
+        }]);
         let solid_hash = body.solid.canonical_hash(density_mm)?;
         hasher.update(&solid_hash.0);
     }

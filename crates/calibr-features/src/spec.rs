@@ -14,6 +14,18 @@ use crate::direct_edit::DirectEditOp;
 use crate::error::FeatureError;
 use crate::sheet_metal::{BendAllowanceModel, BendDirection, FlangeEdge, HemKind, ReliefKind};
 
+/// Semantic role of a body in solid/hole grouping workflows.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum BodyRole {
+    /// Additive solid volume (default).
+    #[default]
+    Solid,
+    /// Subtractive hole volume applied during [`GroupSpec`] evaluation.
+    Hole,
+}
+
 /// Body destination policy for generative or patterned features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FeatureTargetBody {
@@ -271,6 +283,9 @@ pub struct ExtrudeOp {
     pub cut: bool,
     /// Body creation or merge policy.
     pub target: FeatureTargetBody,
+    /// Semantic solid or hole role assigned when creating a new body.
+    #[serde(default)]
+    pub role: BodyRole,
 }
 
 /// Parametric solid revolution feature specification.
@@ -288,6 +303,9 @@ pub struct RevolveOp {
     pub cut: bool,
     /// Body creation or merge policy.
     pub target: FeatureTargetBody,
+    /// Semantic solid or hole role assigned when creating a new body.
+    #[serde(default)]
+    pub role: BodyRole,
 }
 
 /// Hole geometry family and dimensions in millimeters / radians.
@@ -884,6 +902,157 @@ pub struct SheetJogSpec {
     pub direction: BendDirection,
 }
 
+/// Parametric analytic sphere primitive specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SphereSpec {
+    /// Target body identifier created or replaced by this primitive.
+    pub body: BodyId,
+    /// Sphere center `[x, y, z]` in millimeters.
+    pub center: [f64; 3],
+    /// Sphere radius in millimeters (`> 0`).
+    pub radius: f64,
+    /// Semantic solid or hole role.
+    #[serde(default)]
+    pub role: BodyRole,
+}
+
+/// Parametric analytic cone or circular frustum primitive specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ConeSpec {
+    /// Target body identifier created or replaced by this primitive.
+    pub body: BodyId,
+    /// Center of the bottom base circle `[x, y, z]` in millimeters.
+    pub base_center: [f64; 3],
+    /// Non-zero cone axis direction pointing from base to top.
+    pub axis: [f64; 3],
+    /// Bottom base radius in millimeters (`>= 0`).
+    pub bottom_radius: f64,
+    /// Top cap radius in millimeters (`>= 0`, `0.0` produces a pointed cone).
+    pub top_radius: f64,
+    /// Axial height in millimeters (`> 0`).
+    pub height: f64,
+    /// Semantic solid or hole role.
+    #[serde(default)]
+    pub role: BodyRole,
+}
+
+/// Parametric analytic torus primitive specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TorusSpec {
+    /// Target body identifier created or replaced by this primitive.
+    pub body: BodyId,
+    /// Torus center `[x, y, z]` in millimeters.
+    pub center: [f64; 3],
+    /// Symmetry axis direction vector.
+    pub axis: [f64; 3],
+    /// Major radius from center to tube centerline in millimeters (`> minor_radius`).
+    pub major_radius: f64,
+    /// Minor tube cross-section radius in millimeters (`> 0`).
+    pub minor_radius: f64,
+    /// Semantic solid or hole role.
+    #[serde(default)]
+    pub role: BodyRole,
+}
+
+/// Parametric right-triangular wedge primitive specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WedgeSpec {
+    /// Target body identifier created or replaced by this primitive.
+    pub body: BodyId,
+    /// Minimum AABB corner `[x, y, z]` in millimeters.
+    pub origin: [f64; 3],
+    /// Extent along `+X` in millimeters (`> 0`).
+    pub size_x: f64,
+    /// Extent along `+Y` in millimeters (`> 0`).
+    pub size_y: f64,
+    /// Extent along `+Z` in millimeters (`> 0`).
+    pub size_z: f64,
+    /// Semantic solid or hole role.
+    #[serde(default)]
+    pub role: BodyRole,
+}
+
+/// Parametric regular polygonal prism primitive specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PrismSpec {
+    /// Target body identifier created or replaced by this primitive.
+    pub body: BodyId,
+    /// Center of the bottom base polygon `[x, y, z]` in millimeters.
+    pub center: [f64; 3],
+    /// Circumradius of the regular base polygon in millimeters (`> 0`).
+    pub radius: f64,
+    /// Number of polygon sides (`>= 3`).
+    pub sides: usize,
+    /// Extrusion height along `+Z` in millimeters (`> 0`).
+    pub height: f64,
+    /// Semantic solid or hole role.
+    #[serde(default)]
+    pub role: BodyRole,
+}
+
+/// Parametric extruded 3D geometric block-letter text primitive specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Text3dSpec {
+    /// Target body identifier created or replaced by this primitive.
+    pub body: BodyId,
+    /// ASCII text string to extrude into geometric block-letter solids.
+    pub text: String,
+    /// Baseline-left origin `[x, y, z]` in millimeters.
+    pub origin: [f64; 3],
+    /// Total letter height along `+Y` in millimeters (`> 0`).
+    pub height_mm: f64,
+    /// Extrusion depth along `+Z` in millimeters (`> 0`).
+    pub depth_mm: f64,
+    /// Semantic solid or hole role.
+    #[serde(default)]
+    pub role: BodyRole,
+}
+
+/// Spatial group operation unioning all [`BodyRole::Solid`] bodies and subtracting all
+/// [`BodyRole::Hole`] bodies into a single manifold solid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSpec {
+    /// Output body identifier receiving the combined manifold solid.
+    pub body: BodyId,
+    /// Ordered list of input bodies to group.
+    pub target_bodies: Vec<BodyId>,
+    /// Human-readable name assigned to the grouped solid body.
+    pub name: String,
+}
+
+/// Axis-aligned bounding box alignment mode for [`AlignSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum AlignMode {
+    /// Align minimum AABB coordinates (`min_i`).
+    Min,
+    /// Align AABB midpoints (`0.5 * (min_i + max_i)`).
+    Center,
+    /// Align maximum AABB coordinates (`max_i`).
+    Max,
+}
+
+/// Spatial alignment operation translating selected bodies to align their exact AABBs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlignSpec {
+    /// Ordered list of bodies to align.
+    pub bodies: Vec<BodyId>,
+    /// Optional alignment mode along the global X axis.
+    pub axis_x: Option<AlignMode>,
+    /// Optional alignment mode along the global Y axis.
+    pub axis_y: Option<AlignMode>,
+    /// Optional alignment mode along the global Z axis.
+    pub axis_z: Option<AlignMode>,
+}
+
+/// Spatial operation translating a body along Z so its exact `z_min` rests on `plane_z`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DropToWorkplaneSpec {
+    /// Target body to translate onto the workplane.
+    pub body: BodyId,
+    /// Target workplane elevation `z` in millimeters.
+    pub plane_z: f64,
+}
+
 /// Typed parametric 3D feature operation supported by the Calibr feature evaluator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FeatureOp {
@@ -899,6 +1068,24 @@ pub enum FeatureOp {
     Extrude(ExtrudeOp),
     /// Solid boss or cut revolution.
     Revolve(RevolveOp),
+    /// Analytic sphere primitive.
+    Sphere(SphereSpec),
+    /// Analytic cone or circular frustum primitive.
+    Cone(ConeSpec),
+    /// Analytic torus primitive.
+    Torus(TorusSpec),
+    /// Right-triangular wedge primitive.
+    Wedge(WedgeSpec),
+    /// Regular polygonal prism primitive.
+    Prism(PrismSpec),
+    /// Extruded 3D geometric block-letter text primitive.
+    Text3d(Text3dSpec),
+    /// Solid/hole boolean group combination.
+    Group(GroupSpec),
+    /// Exact AABB spatial alignment of multiple bodies.
+    Align(AlignSpec),
+    /// Drop a body along Z so its exact `z_min` equals `plane_z`.
+    DropToWorkplane(DropToWorkplaneSpec),
     /// Simple, counterbored, or countersunk hole feature.
     Hole(HoleOp),
     /// Constant-radius rolling-ball edge fillet.
@@ -986,12 +1173,14 @@ pub fn parse_feature_op(
             let symmetric = opt_bool(decl, "symmetric")?.unwrap_or(false);
             let profile = parse_profile_source(decl, params, Some(decl.name.clone()))?;
             let target = resolve_generative_target(decl, default_body, cut)?;
+            let role = opt_body_role(decl)?;
             Ok(FeatureOp::Extrude(ExtrudeOp {
                 profile,
                 distance_mm,
                 symmetric,
                 cut,
                 target,
+                role,
             }))
         }
         "revolve" => {
@@ -1003,6 +1192,7 @@ pub fn parse_feature_op(
                 opt_dir_vec3(decl, params, &["axis_dir", "axis"])?.unwrap_or([0.0, 1.0, 0.0]);
             let angle_rad = opt_angle(decl, params, &["angle", "sweep"])?.unwrap_or(TAU);
             let target = resolve_generative_target(decl, default_body, cut)?;
+            let role = opt_body_role(decl)?;
             Ok(FeatureOp::Revolve(RevolveOp {
                 profile,
                 axis_origin_mm,
@@ -1010,8 +1200,18 @@ pub fn parse_feature_op(
                 angle_rad,
                 cut,
                 target,
+                role,
             }))
         }
+        "sphere" => parse_sphere_op(decl, params, default_body),
+        "cone" | "frustum" => parse_cone_op(decl, params, default_body),
+        "torus" => parse_torus_op(decl, params, default_body),
+        "wedge" => parse_wedge_op(decl, params, default_body),
+        "prism" | "polygon_prism" => parse_prism_op(decl, params, default_body),
+        "text3d" | "text_3d" | "text" => parse_text3d_op(decl, params, default_body),
+        "group" => parse_group_op(decl, default_body),
+        "align" => parse_align_op(decl),
+        "drop_to_workplane" | "drop" => parse_drop_to_workplane_op(decl, params, default_body),
         "hole" => parse_hole_op(decl, params, default_body),
         "fillet" => {
             let radius_mm = req_len(decl, params, &["radius", "r"])?;
@@ -2346,6 +2546,7 @@ fn parse_box_op(
         v_axis: [0.0, 1.0, 0.0],
     };
     let target = resolve_generative_target(decl, default_body, cut)?;
+    let role = opt_body_role(decl)?;
 
     Ok(FeatureOp::Extrude(ExtrudeOp {
         profile: ProfileSource::Rect {
@@ -2358,6 +2559,7 @@ fn parse_box_op(
         symmetric,
         cut,
         target,
+        role,
     }))
 }
 
@@ -2377,6 +2579,7 @@ fn parse_cylinder_op(
     let symmetric = opt_bool(decl, "symmetric")?.unwrap_or(false);
     let cut = opt_bool(decl, "cut")?.unwrap_or(false);
     let target = resolve_generative_target(decl, default_body, cut)?;
+    let role = opt_body_role(decl)?;
 
     Ok(FeatureOp::Extrude(ExtrudeOp {
         profile: ProfileSource::Circle {
@@ -2388,6 +2591,7 @@ fn parse_cylinder_op(
         symmetric,
         cut,
         target,
+        role,
     }))
 }
 
@@ -2410,6 +2614,7 @@ fn parse_extrude_rect_op(
     let symmetric = opt_bool(decl, "symmetric")?.unwrap_or(false);
     let cut = opt_bool(decl, "cut")?.unwrap_or(false);
     let target = resolve_generative_target(decl, default_body, cut)?;
+    let role = opt_body_role(decl)?;
 
     Ok(FeatureOp::Extrude(ExtrudeOp {
         profile: ProfileSource::Rect {
@@ -2422,7 +2627,314 @@ fn parse_extrude_rect_op(
         symmetric,
         cut,
         target,
+        role,
     }))
+}
+
+fn parse_sphere_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let center = opt_len_vec3(decl, params, &["center", "origin"])?.unwrap_or([0.0, 0.0, 0.0]);
+    let radius = if let Some(r) = opt_len(decl, params, &["radius", "r"])? {
+        r
+    } else {
+        0.5 * req_len(decl, params, &["diameter", "d"])?
+    };
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "sphere feature {} `{}` radius must be finite and positive, got {radius}",
+            decl.id, decl.name
+        )));
+    }
+    let role = opt_body_role(decl)?;
+    Ok(FeatureOp::Sphere(SphereSpec {
+        body,
+        center,
+        radius,
+        role,
+    }))
+}
+
+fn parse_cone_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let base_center = opt_len_vec3(decl, params, &["base_center", "center", "origin"])?
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let axis = opt_dir_vec3(decl, params, &["axis", "axis_dir"])?.unwrap_or([0.0, 0.0, 1.0]);
+    let bottom_radius = opt_len(decl, params, &["bottom_radius", "r1", "radius", "r"])?;
+    let top_radius = opt_len(decl, params, &["top_radius", "r2"])?.unwrap_or(0.0);
+    let bottom_radius = match bottom_radius {
+        Some(r) => r,
+        None if top_radius > 0.0 => 0.0,
+        None => {
+            return Err(missing_param(
+                decl,
+                "length",
+                &["bottom_radius", "r1", "radius", "r"],
+            ));
+        }
+    };
+    let height = req_len(decl, params, &["height", "h"])?;
+    if !bottom_radius.is_finite()
+        || !top_radius.is_finite()
+        || !height.is_finite()
+        || bottom_radius < 0.0
+        || top_radius < 0.0
+        || (bottom_radius == 0.0 && top_radius == 0.0)
+        || height <= 0.0
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "cone feature {} `{}` requires finite height > 0 and non-negative radii with at least one positive",
+            decl.id, decl.name
+        )));
+    }
+    let role = opt_body_role(decl)?;
+    Ok(FeatureOp::Cone(ConeSpec {
+        body,
+        base_center,
+        axis,
+        bottom_radius,
+        top_radius,
+        height,
+        role,
+    }))
+}
+
+fn parse_torus_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let center = opt_len_vec3(decl, params, &["center", "origin"])?.unwrap_or([0.0, 0.0, 0.0]);
+    let axis = opt_dir_vec3(decl, params, &["axis", "axis_dir"])?.unwrap_or([0.0, 0.0, 1.0]);
+    let major_radius = req_len(decl, params, &["major_radius", "major_r"])?;
+    let minor_radius = req_len(decl, params, &["minor_radius", "minor_r", "tube_radius"])?;
+    if !major_radius.is_finite()
+        || !minor_radius.is_finite()
+        || minor_radius <= 0.0
+        || major_radius <= minor_radius
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "torus feature {} `{}` requires 0 < minor_radius < major_radius, got R={major_radius}, r={minor_radius}",
+            decl.id, decl.name
+        )));
+    }
+    let role = opt_body_role(decl)?;
+    Ok(FeatureOp::Torus(TorusSpec {
+        body,
+        center,
+        axis,
+        major_radius,
+        minor_radius,
+        role,
+    }))
+}
+
+fn parse_wedge_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let origin = opt_len_vec3(decl, params, &["origin", "min"])?.unwrap_or([0.0, 0.0, 0.0]);
+    let size_x = req_len(decl, params, &["size_x", "dx", "width", "w"])?;
+    let size_y = req_len(decl, params, &["size_y", "dy", "depth", "d"])?;
+    let size_z = req_len(decl, params, &["size_z", "dz", "height", "h"])?;
+    if !size_x.is_finite()
+        || !size_y.is_finite()
+        || !size_z.is_finite()
+        || size_x <= 0.0
+        || size_y <= 0.0
+        || size_z <= 0.0
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "wedge feature {} `{}` requires finite positive dimensions, got ({size_x}, {size_y}, {size_z})",
+            decl.id, decl.name
+        )));
+    }
+    let role = opt_body_role(decl)?;
+    Ok(FeatureOp::Wedge(WedgeSpec {
+        body,
+        origin,
+        size_x,
+        size_y,
+        size_z,
+        role,
+    }))
+}
+
+fn parse_prism_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let center = opt_len_vec3(decl, params, &["center", "origin"])?.unwrap_or([0.0, 0.0, 0.0]);
+    let radius = if let Some(r) = opt_len(decl, params, &["radius", "r"])? {
+        r
+    } else {
+        0.5 * req_len(decl, params, &["diameter", "d"])?
+    };
+    let sides = req_usize(decl, params, &["sides", "n"])?;
+    let height = req_len(decl, params, &["height", "h"])?;
+    if sides < 3 || !radius.is_finite() || radius <= 0.0 || !height.is_finite() || height <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "prism feature {} `{}` requires sides >= 3, radius > 0, height > 0",
+            decl.id, decl.name
+        )));
+    }
+    let role = opt_body_role(decl)?;
+    Ok(FeatureOp::Prism(PrismSpec {
+        body,
+        center,
+        radius,
+        sides,
+        height,
+        role,
+    }))
+}
+
+fn parse_text3d_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let text = req_string(decl, &["text", "label", "content"])?;
+    let origin = opt_len_vec3(decl, params, &["origin", "position"])?.unwrap_or([0.0, 0.0, 0.0]);
+    let height_mm = req_len(decl, params, &["height_mm", "height", "size"])?;
+    let depth_mm = req_len(decl, params, &["depth_mm", "depth", "thickness", "extrude"])?;
+    if !height_mm.is_finite() || height_mm <= 0.0 || !depth_mm.is_finite() || depth_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "text3d feature {} `{}` requires positive height_mm and depth_mm",
+            decl.id, decl.name
+        )));
+    }
+    let role = opt_body_role(decl)?;
+    Ok(FeatureOp::Text3d(Text3dSpec {
+        body,
+        text,
+        origin,
+        height_mm,
+        depth_mm,
+        role,
+    }))
+}
+
+fn parse_group_op(decl: &FeatureDecl, default_body: BodyId) -> Result<FeatureOp, FeatureError> {
+    let target_bodies = req_body_ids(decl, &["target_bodies", "bodies"])?;
+    let body = opt_body_id(decl, &["body", "output", "output_body"])?
+        .or(decl.body)
+        .unwrap_or_else(|| target_bodies.first().copied().unwrap_or(default_body));
+    let name = opt_string(decl, "name").unwrap_or_else(|| decl.name.clone());
+    Ok(FeatureOp::Group(GroupSpec {
+        body,
+        target_bodies,
+        name,
+    }))
+}
+
+fn parse_align_op(decl: &FeatureDecl) -> Result<FeatureOp, FeatureError> {
+    let bodies = req_body_ids(decl, &["bodies", "target_bodies"])?;
+    let axis_x = opt_align_mode(decl, &["axis_x", "x"])?;
+    let axis_y = opt_align_mode(decl, &["axis_y", "y"])?;
+    let axis_z = opt_align_mode(decl, &["axis_z", "z"])?;
+    Ok(FeatureOp::Align(AlignSpec {
+        bodies,
+        axis_x,
+        axis_y,
+        axis_z,
+    }))
+}
+
+fn parse_drop_to_workplane_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let plane_z = opt_len(decl, params, &["plane_z", "z"])?.unwrap_or(0.0);
+    if !plane_z.is_finite() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "drop_to_workplane feature {} `{}` plane_z must be finite, got {plane_z}",
+            decl.id, decl.name
+        )));
+    }
+    Ok(FeatureOp::DropToWorkplane(DropToWorkplaneSpec {
+        body,
+        plane_z,
+    }))
+}
+
+fn opt_body_role(decl: &FeatureDecl) -> Result<BodyRole, FeatureError> {
+    let Some(raw) = opt_string(decl, "role") else {
+        return Ok(BodyRole::Solid);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "solid" => Ok(BodyRole::Solid),
+        "hole" => Ok(BodyRole::Hole),
+        other => Err(FeatureError::InvalidParameter(format!(
+            "invalid body role `{other}` in feature {} `{}` (expected `solid` or `hole`)",
+            decl.id, decl.name
+        ))),
+    }
+}
+
+fn req_body_ids(decl: &FeatureDecl, keys: &[&str]) -> Result<Vec<BodyId>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = decl.params.get(*k) {
+            let items = parse_bracket_items(raw);
+            if items.is_empty() {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "parameter `{k}` in feature {} `{}` requires at least one body id",
+                    decl.id, decl.name
+                )));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let clean = strip_quotes(item.trim());
+                let clean = clean.strip_prefix("body:").unwrap_or(clean);
+                let id = clean.parse::<u64>().map(BodyId).map_err(|_| {
+                    FeatureError::InvalidParameter(format!(
+                        "invalid body id `{item}` in `{k}` for feature {}",
+                        decl.id
+                    ))
+                })?;
+                out.push(id);
+            }
+            return Ok(out);
+        }
+    }
+    Err(missing_param(decl, "body list", keys))
+}
+
+fn opt_align_mode(decl: &FeatureDecl, keys: &[&str]) -> Result<Option<AlignMode>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = decl.params.get(*k) {
+            let clean = strip_quotes(raw.trim()).to_ascii_lowercase();
+            let mode = match clean.as_str() {
+                "min" | "left" | "bottom" | "front" => AlignMode::Min,
+                "center" | "centre" | "mid" | "middle" => AlignMode::Center,
+                "max" | "right" | "top" | "back" => AlignMode::Max,
+                "none" => return Ok(None),
+                other => {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "invalid align mode `{other}` for `{k}` in feature {} `{}`",
+                        decl.id, decl.name
+                    )));
+                }
+            };
+            return Ok(Some(mode));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_hole_op(

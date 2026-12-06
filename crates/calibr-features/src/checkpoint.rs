@@ -19,7 +19,7 @@ use crate::error::FeatureError;
 use crate::evaluator::{DatumAxis, DatumPlane, DatumPoint, EvalOutput, UpdatedBody};
 use crate::kernel::KernelSolid;
 use crate::sheet_metal::SheetMetalModel;
-use crate::spec::{FeatureOp, ProfileSource};
+use crate::spec::{BodyRole, FeatureOp, ProfileSource};
 
 /// Computes a deterministic BLAKE3 hash over a resolved [`FeatureOp`] and any referenced sketch.
 pub(crate) fn hash_feature_op(
@@ -98,6 +98,7 @@ pub(crate) fn encode_eval_output(output: &EvalOutput) -> Result<Vec<u8>, Feature
         updated_bodies.push(CachedUpdatedBody {
             id: body.id,
             name: body.name.clone(),
+            role: body.role,
             solid: solid_dto,
             history,
         });
@@ -142,6 +143,7 @@ pub(crate) fn decode_eval_output(bytes: &[u8]) -> Result<EvalOutput, FeatureErro
         updated_bodies.push(UpdatedBody {
             id: body.id,
             name: body.name,
+            role: body.role,
             solid,
             history,
         });
@@ -195,6 +197,8 @@ struct CachedEvalOutput {
 struct CachedUpdatedBody {
     id: BodyId,
     name: Option<String>,
+    #[serde(default)]
+    role: Option<BodyRole>,
     solid: CachedSolid,
     history: Vec<CachedHistory>,
 }

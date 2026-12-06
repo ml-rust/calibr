@@ -12,7 +12,8 @@ use cadr::brep::{
     ShellOffsetConfig, Solid, SolidId, Surface, SurfaceKind, TopoTag, Vertex, VertexEvolution,
     VertexId, VertexSignature, boolean_solids, chamfer_edges, combine_mass_properties,
     extrude_profile, fillet_edges, fillet_edges_variable, hole_feature, loft_nurbs_solid,
-    offset_solid, revolve_profile, sew_faces, shell_solid, sweep_nurbs_solid,
+    make_cone, make_sphere, make_torus, offset_solid, revolve_profile, sew_faces, shell_solid,
+    sweep_nurbs_solid,
 };
 use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr::predicates::{ExactPlane, ExactRational};
@@ -20,8 +21,9 @@ use calibr_model::{ContentHash, EntityAnchor, FeatureId, PtnResolution, PtnResol
 
 use crate::error::FeatureError;
 use crate::spec::{
-    DraftSpec, FilletRadiusLaw, HelixThreadSpec, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
-    NurbsSectionSpec, NurbsSweepFeatureSpec, RibSide, RibSpec,
+    ConeSpec, DraftSpec, FilletRadiusLaw, HelixThreadSpec, NurbsLoftEndCondition,
+    NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, PrismSpec, RibSide, RibSpec,
+    SphereSpec, Text3dSpec, TorusSpec, WedgeSpec,
 };
 
 const ISO_TOL: f64 = 1e-8;
@@ -2615,6 +2617,599 @@ pub fn kernel_revolve(
     Ok((ks, hist))
 }
 
+fn align_z_axis_to(
+    axis: [f64; 3],
+    target_origin: [f64; 3],
+) -> Result<KernelTransform, FeatureError> {
+    check_finite3(target_origin, "primitive origin")?;
+    let a = normalize3(axis, "primitive axis")?;
+    let rot = if a[0].abs() <= 1e-12 && a[1].abs() <= 1e-12 {
+        if a[2] >= 0.0 {
+            KernelTransform::identity()
+        } else {
+            KernelTransform::rotation_axis_angle(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                std::f64::consts::PI,
+            )?
+        }
+    } else {
+        let rot_axis = cross3([0.0, 0.0, 1.0], a);
+        let angle = a[2].clamp(-1.0, 1.0).acos();
+        KernelTransform::rotation_axis_angle([0.0, 0.0, 0.0], rot_axis, angle)?
+    };
+    Ok(KernelTransform::translation(target_origin).compose(&rot))
+}
+
+fn is_identity_transform(xform: &KernelTransform) -> bool {
+    let m = xform.matrix();
+    let id = KernelTransform::identity();
+    let im = id.matrix();
+    for i in 0..4 {
+        for j in 0..4 {
+            if (m[i][j] - im[i][j]).abs() > 1e-12 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn finalize_primitive_solid(
+    base: KernelSolid,
+    xform: &KernelTransform,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let (ks, mut hist) = if is_identity_transform(xform) {
+        (base, EvolutionHistory::new())
+    } else {
+        transform_solid(&base, xform, origin)?
+    };
+    enrich_step_history(
+        None,
+        None,
+        &ks,
+        origin,
+        HistoryRoleKind::Primitive,
+        &mut hist,
+    )?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Constructs a validated analytic sphere solid from `spec`.
+pub fn kernel_sphere(
+    spec: &SphereSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.center, "sphere center")?;
+    if !spec.radius.is_finite() || spec.radius <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "sphere radius must be finite and positive, got {}",
+            spec.radius
+        )));
+    }
+    let (model, solid) = make_sphere(spec.radius)?;
+    let base = KernelSolid::new(model, solid)?;
+    let xform = KernelTransform::translation(spec.center);
+    finalize_primitive_solid(base, &xform, origin)
+}
+
+/// Constructs a validated analytic cone or circular frustum solid from `spec`.
+pub fn kernel_cone(
+    spec: &ConeSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.base_center, "cone base_center")?;
+    let axis_hat = normalize3(spec.axis, "cone axis")?;
+    if !spec.height.is_finite()
+        || spec.height <= 0.0
+        || !spec.bottom_radius.is_finite()
+        || !spec.top_radius.is_finite()
+        || spec.bottom_radius < 0.0
+        || spec.top_radius < 0.0
+        || (spec.bottom_radius <= 0.0 && spec.top_radius <= 0.0)
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "invalid cone parameters: bottom_radius={}, top_radius={}, height={}",
+            spec.bottom_radius, spec.top_radius, spec.height
+        )));
+    }
+
+    if spec.top_radius <= 1e-12 {
+        let (model, solid) = make_cone(spec.bottom_radius, spec.height)?;
+        let base = KernelSolid::new(model, solid)?;
+        let xform = align_z_axis_to(axis_hat, spec.base_center)?;
+        finalize_primitive_solid(base, &xform, origin)
+    } else if spec.bottom_radius <= 1e-12 {
+        let (model, solid) = make_cone(spec.top_radius, spec.height)?;
+        let base = KernelSolid::new(model, solid)?;
+        let top_center = [
+            spec.base_center[0] + spec.height * axis_hat[0],
+            spec.base_center[1] + spec.height * axis_hat[1],
+            spec.base_center[2] + spec.height * axis_hat[2],
+        ];
+        let xform = align_z_axis_to(neg3(axis_hat), top_center)?;
+        finalize_primitive_solid(base, &xform, origin)
+    } else if (spec.bottom_radius - spec.top_radius).abs() <= 1e-12 {
+        let (u_axis, v_axis) = orthonormal_basis_from_normal(axis_hat)?;
+        let loop_outer = ProfileLoop2d::from_segments(vec![ProfileSegment2d::Circle {
+            center: [0.0, 0.0],
+            radius: spec.bottom_radius,
+            ccw: true,
+        }])?;
+        let profile = Profile2d::new(spec.base_center, u_axis, v_axis, loop_outer, Vec::new())?;
+        kernel_extrude(&profile, ExtrudeConfig::new(spec.height, false, origin))
+    } else {
+        let loop_outer = ProfileLoop2d::from_segments(vec![
+            ProfileSegment2d::Line {
+                start: [0.0, 0.0],
+                end: [spec.bottom_radius, 0.0],
+            },
+            ProfileSegment2d::Line {
+                start: [spec.bottom_radius, 0.0],
+                end: [spec.top_radius, spec.height],
+            },
+            ProfileSegment2d::Line {
+                start: [spec.top_radius, spec.height],
+                end: [0.0, spec.height],
+            },
+            ProfileSegment2d::Line {
+                start: [0.0, spec.height],
+                end: [0.0, 0.0],
+            },
+        ])?;
+        let profile = Profile2d::new(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            loop_outer,
+            Vec::new(),
+        )?;
+        let (base, rev_hist) = kernel_revolve(
+            &profile,
+            RevolveConfig::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], TAU, origin),
+        )?;
+        let xform = align_z_axis_to(axis_hat, spec.base_center)?;
+        if is_identity_transform(&xform) {
+            Ok((base, rev_hist))
+        } else {
+            finalize_primitive_solid(base, &xform, origin)
+        }
+    }
+}
+
+/// Constructs a validated analytic torus solid from `spec`.
+pub fn kernel_torus(
+    spec: &TorusSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.center, "torus center")?;
+    let axis_hat = normalize3(spec.axis, "torus axis")?;
+    if !spec.major_radius.is_finite()
+        || !spec.minor_radius.is_finite()
+        || spec.minor_radius <= 0.0
+        || spec.major_radius <= spec.minor_radius
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "torus requires 0 < minor_radius < major_radius, got R={}, r={}",
+            spec.major_radius, spec.minor_radius
+        )));
+    }
+    let (model, solid) = make_torus(spec.major_radius, spec.minor_radius)?;
+    let base = KernelSolid::new(model, solid)?;
+    let xform = align_z_axis_to(axis_hat, spec.center)?;
+    finalize_primitive_solid(base, &xform, origin)
+}
+
+/// Constructs a validated right-triangular wedge solid from `spec`.
+pub fn kernel_wedge(
+    spec: &WedgeSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.origin, "wedge origin")?;
+    if !spec.size_x.is_finite()
+        || !spec.size_y.is_finite()
+        || !spec.size_z.is_finite()
+        || spec.size_x <= 0.0
+        || spec.size_y <= 0.0
+        || spec.size_z <= 0.0
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "wedge requires finite positive extents, got ({}, {}, {})",
+            spec.size_x, spec.size_y, spec.size_z
+        )));
+    }
+    // Plane with u = +Z, v = +X gives normal u x v = +Y; extrude along +Y by size_y.
+    let loop_outer = ProfileLoop2d::from_segments(vec![
+        ProfileSegment2d::Line {
+            start: [0.0, 0.0],
+            end: [spec.size_z, 0.0],
+        },
+        ProfileSegment2d::Line {
+            start: [spec.size_z, 0.0],
+            end: [0.0, spec.size_x],
+        },
+        ProfileSegment2d::Line {
+            start: [0.0, spec.size_x],
+            end: [0.0, 0.0],
+        },
+    ])?;
+    let profile = Profile2d::new(
+        spec.origin,
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        loop_outer,
+        Vec::new(),
+    )?;
+    kernel_extrude(&profile, ExtrudeConfig::new(spec.size_y, false, origin))
+}
+
+/// Constructs a validated regular polygonal prism solid from `spec`.
+pub fn kernel_prism(
+    spec: &PrismSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.center, "prism center")?;
+    if spec.sides < 3
+        || !spec.radius.is_finite()
+        || spec.radius <= 0.0
+        || !spec.height.is_finite()
+        || spec.height <= 0.0
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "prism requires sides >= 3, radius > 0, height > 0, got sides={}, radius={}, height={}",
+            spec.sides, spec.radius, spec.height
+        )));
+    }
+    let mut pts = Vec::with_capacity(spec.sides);
+    for idx in 0..spec.sides {
+        let theta = TAU * (idx as f64) / (spec.sides as f64);
+        pts.push([spec.radius * theta.cos(), spec.radius * theta.sin()]);
+    }
+    let mut segs = Vec::with_capacity(spec.sides);
+    for idx in 0..spec.sides {
+        segs.push(ProfileSegment2d::Line {
+            start: pts[idx],
+            end: pts[(idx + 1) % spec.sides],
+        });
+    }
+    let loop_outer = ProfileLoop2d::from_segments(segs)?;
+    let profile = Profile2d::new(
+        spec.center,
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        loop_outer,
+        Vec::new(),
+    )?;
+    kernel_extrude(&profile, ExtrudeConfig::new(spec.height, false, origin))
+}
+
+/// Computes the exact analytical volume in `mm^3` for [`Text3dSpec`] with `text`, `height_mm`,
+/// and `depth_mm`.
+pub fn text3d_analytical_volume(
+    text: &str,
+    height_mm: f64,
+    depth_mm: f64,
+) -> Result<f64, FeatureError> {
+    if !height_mm.is_finite() || height_mm <= 0.0 || !depth_mm.is_finite() || depth_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "text3d requires finite positive height_mm ({height_mm}) and depth_mm ({depth_mm})"
+        )));
+    }
+    let (cells, cell_size) = build_text3d_grid(text, height_mm)?;
+    Ok((cells.len() as f64) * cell_size * cell_size * depth_mm)
+}
+
+/// Constructs a validated 3D extruded geometric block-letter solid from `spec`.
+pub fn kernel_text3d(
+    spec: &Text3dSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.origin, "text3d origin")?;
+    if !spec.height_mm.is_finite()
+        || spec.height_mm <= 0.0
+        || !spec.depth_mm.is_finite()
+        || spec.depth_mm <= 0.0
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "text3d requires finite positive height_mm ({}) and depth_mm ({})",
+            spec.height_mm, spec.depth_mm
+        )));
+    }
+    let (cells, cell_size) = build_text3d_grid(&spec.text, spec.height_mm)?;
+    let (outer, holes) = extract_grid_profile_loops(&cells, cell_size)?;
+    let profile = Profile2d::new(spec.origin, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], outer, holes)?;
+    kernel_extrude(&profile, ExtrudeConfig::new(spec.depth_mm, false, origin))
+}
+
+fn build_text3d_grid(
+    text: &str,
+    height_mm: f64,
+) -> Result<(BTreeSet<(i32, i32)>, f64), FeatureError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FeatureError::InvalidParameter(
+            "text3d string must contain at least one non-whitespace character".to_string(),
+        ));
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let non_space_count = chars.iter().filter(|c| !c.is_whitespace()).count();
+    if non_space_count == 0 {
+        return Err(FeatureError::InvalidParameter(
+            "text3d string must contain at least one non-whitespace character".to_string(),
+        ));
+    }
+
+    let add_baseline = non_space_count > 1;
+    let total_rows = if add_baseline { 8.0 } else { 7.0 };
+    let y_offset: i32 = if add_baseline { 1 } else { 0 };
+    let cell_size = height_mm / total_rows;
+
+    let mut cells: BTreeSet<(i32, i32)> = BTreeSet::new();
+    let mut cursor_x: i32 = 0;
+
+    for (idx, ch) in chars.iter().copied().enumerate() {
+        if ch.is_whitespace() {
+            cursor_x += 3;
+            continue;
+        }
+        let bitmap = block_glyph_5x7(ch)?;
+        for (row_idx, row_str) in bitmap.iter().enumerate() {
+            let gy = (6 - row_idx as i32) + y_offset;
+            for (col_idx, b) in row_str.bytes().enumerate() {
+                if b == b'#' {
+                    cells.insert((cursor_x + col_idx as i32, gy));
+                }
+            }
+        }
+        cursor_x += 5;
+        if idx + 1 < chars.len() && !chars[idx + 1].is_whitespace() {
+            cursor_x += 1;
+        }
+    }
+
+    if add_baseline {
+        for gx in 0..cursor_x {
+            cells.insert((gx, 0));
+        }
+    }
+
+    Ok((cells, cell_size))
+}
+
+fn block_glyph_5x7(ch: char) -> Result<[&'static str; 7], FeatureError> {
+    // Strictly 4-connected 5x7 orthogonal block glyphs (zero diagonal-only pinch vertices)
+    // with bottom-row contact so multi-character strings connect cleanly to row 0.
+    let upper = ch.to_ascii_uppercase();
+    let glyph = match upper {
+        'A' => [
+            "#####", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+        ],
+        'B' => [
+            "####.", "#..##", "#..##", "####.", "#..##", "#..##", "####.",
+        ],
+        'C' => [
+            "#####", "#....", "#....", "#....", "#....", "#....", "#####",
+        ],
+        'D' => [
+            "####.", "#..##", "#...#", "#...#", "#...#", "#..##", "####.",
+        ],
+        'E' => [
+            "#####", "#....", "#....", "####.", "#....", "#....", "#####",
+        ],
+        'F' => [
+            "#####", "#....", "#....", "####.", "#....", "#....", "#....",
+        ],
+        'G' => [
+            "#####", "#....", "#....", "#.###", "#...#", "#...#", "#####",
+        ],
+        'H' => [
+            "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+        ],
+        'I' => [
+            "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####",
+        ],
+        'J' => [
+            "#####", "...#.", "...#.", "...#.", "#..#.", "#..#.", "####.",
+        ],
+        'K' => [
+            "#..##", "#..#.", "####.", "###..", "####.", "#..#.", "#..##",
+        ],
+        'L' => [
+            "#....", "#....", "#....", "#....", "#....", "#....", "#####",
+        ],
+        'M' => [
+            "##.##", "#####", "#.#.#", "#.#.#", "#...#", "#...#", "#...#",
+        ],
+        'N' => [
+            "##..#", "###.#", "#####", "#.###", "#..##", "#...#", "#...#",
+        ],
+        'O' => [
+            "#####", "#...#", "#...#", "#...#", "#...#", "#...#", "#####",
+        ],
+        'P' => [
+            "#####", "#...#", "#...#", "#####", "#....", "#....", "#....",
+        ],
+        'Q' => [
+            "#####", "#...#", "#...#", "#...#", "#..##", "#..##", "#####",
+        ],
+        'R' => [
+            "#####", "#...#", "#...#", "#####", "###..", "####.", "#..##",
+        ],
+        'S' => [
+            "#####", "#....", "#....", "#####", "....#", "....#", "#####",
+        ],
+        'T' => [
+            "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..",
+        ],
+        'U' => [
+            "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", "#####",
+        ],
+        'V' => [
+            "#...#", "#...#", "#...#", "##.##", ".###.", ".###.", "..#..",
+        ],
+        'W' => [
+            "#...#", "#...#", "#...#", "#.#.#", "#.#.#", "#####", "##.##",
+        ],
+        'X' => [
+            "##.##", ".###.", "..#..", ".###.", "##.##", "#...#", "#...#",
+        ],
+        'Y' => [
+            "#...#", "#...#", "##.##", ".###.", "..#..", "..#..", "..#..",
+        ],
+        'Z' => [
+            "#####", "...##", "..###", ".###.", "###..", "##...", "#####",
+        ],
+        '0' => [
+            "#####", "#...#", "#...#", "#...#", "#...#", "#...#", "#####",
+        ],
+        '1' => [
+            ".##..", "..#..", "..#..", "..#..", "..#..", "..#..", "#####",
+        ],
+        '2' => [
+            "#####", "....#", "....#", "#####", "#....", "#....", "#####",
+        ],
+        '3' => [
+            "#####", "....#", "....#", "#####", "....#", "....#", "#####",
+        ],
+        '4' => [
+            "#...#", "#...#", "#...#", "#####", "....#", "....#", "....#",
+        ],
+        '5' => [
+            "#####", "#....", "#....", "#####", "....#", "....#", "#####",
+        ],
+        '6' => [
+            "#####", "#....", "#....", "#####", "#...#", "#...#", "#####",
+        ],
+        '7' => [
+            "#####", "....#", "....#", "...##", "...#.", "...#.", "...#.",
+        ],
+        '8' => [
+            "#####", "#...#", "#...#", "#####", "#...#", "#...#", "#####",
+        ],
+        '9' => [
+            "#####", "#...#", "#...#", "#####", "....#", "....#", "#####",
+        ],
+        '_' => [
+            ".....", ".....", ".....", ".....", ".....", ".....", "#####",
+        ],
+        '.' => [
+            ".....", ".....", ".....", ".....", ".....", ".##..", ".##..",
+        ],
+        '!' => [
+            "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..",
+        ],
+        other => {
+            return Err(FeatureError::InvalidParameter(format!(
+                "unsupported text3d glyph `{other}` (supported: A-Z, 0-9, space, `_`, `.`, `!`)"
+            )));
+        }
+    };
+    Ok(glyph)
+}
+
+fn extract_grid_profile_loops(
+    cells: &BTreeSet<(i32, i32)>,
+    cell_size: f64,
+) -> Result<(ProfileLoop2d, Vec<ProfileLoop2d>), FeatureError> {
+    let mut next_edge: BTreeMap<(i32, i32), (i32, i32)> = BTreeMap::new();
+    for &(x, y) in cells {
+        let edges = [
+            ((x, y - 1), (x, y), (x + 1, y)),
+            ((x + 1, y), (x + 1, y), (x + 1, y + 1)),
+            ((x, y + 1), (x + 1, y + 1), (x, y + 1)),
+            ((x - 1, y), (x, y + 1), (x, y)),
+        ];
+        for (neighbor, start, end) in edges {
+            if !cells.contains(&neighbor) && next_edge.insert(start, end).is_some() {
+                return Err(FeatureError::NonManifold(format!(
+                    "non-manifold pinch vertex at grid point {start:?} in text3d profile"
+                )));
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<(i32, i32)> = BTreeSet::new();
+    let mut outer_loop: Option<ProfileLoop2d> = None;
+    let mut hole_loops: Vec<ProfileLoop2d> = Vec::new();
+
+    for &start in next_edge.keys() {
+        if visited.contains(&start) {
+            continue;
+        }
+        let mut raw_pts: Vec<(i32, i32)> = Vec::new();
+        let mut cur = start;
+        loop {
+            if !visited.insert(cur) {
+                return Err(FeatureError::NonManifold(
+                    "self-intersecting boundary loop in text3d profile".to_string(),
+                ));
+            }
+            raw_pts.push(cur);
+            cur = *next_edge.get(&cur).ok_or_else(|| {
+                FeatureError::NonManifold("open boundary loop in text3d profile".to_string())
+            })?;
+            if cur == start {
+                break;
+            }
+        }
+
+        // Collapse collinear intermediate vertices.
+        let n = raw_pts.len();
+        let mut corners: Vec<(i32, i32)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = raw_pts[(i + n - 1) % n];
+            let curr = raw_pts[i];
+            let next = raw_pts[(i + 1) % n];
+            let d1 = (curr.0 - prev.0, curr.1 - prev.1);
+            let d2 = (next.0 - curr.0, next.1 - curr.1);
+            if d1.0 * d2.1 - d1.1 * d2.0 != 0 {
+                corners.push(curr);
+            }
+        }
+        if corners.len() < 3 {
+            return Err(FeatureError::NonManifold(
+                "degenerate boundary loop in text3d profile".to_string(),
+            ));
+        }
+
+        let mut signed_area2: i64 = 0;
+        for i in 0..corners.len() {
+            let a = corners[i];
+            let b = corners[(i + 1) % corners.len()];
+            signed_area2 += i64::from(a.0) * i64::from(b.1) - i64::from(b.0) * i64::from(a.1);
+        }
+
+        let mut segs = Vec::with_capacity(corners.len());
+        for i in 0..corners.len() {
+            let a = corners[i];
+            let b = corners[(i + 1) % corners.len()];
+            segs.push(ProfileSegment2d::Line {
+                start: [f64::from(a.0) * cell_size, f64::from(a.1) * cell_size],
+                end: [f64::from(b.0) * cell_size, f64::from(b.1) * cell_size],
+            });
+        }
+        let ploop = ProfileLoop2d::from_segments(segs)?;
+        if signed_area2 > 0 {
+            if outer_loop.is_some() {
+                return Err(FeatureError::NonManifold(
+                    "disconnected outer loops in text3d profile".to_string(),
+                ));
+            }
+            outer_loop = Some(ploop);
+        } else {
+            hole_loops.push(ploop);
+        }
+    }
+
+    let outer = outer_loop.ok_or_else(|| {
+        FeatureError::NonManifold("missing outer boundary loop in text3d profile".to_string())
+    })?;
+    Ok((outer, hole_loops))
+}
+
 /// Cuts a simple, drilled, counterbored, or countersunk hole defined by `spec` into `target`.
 pub fn kernel_hole(
     target: &KernelSolid,
@@ -3490,6 +4085,8 @@ pub enum HistoryRoleKind {
     Helix,
     /// Sheet-metal flange, hem, or jog operation.
     SheetMetal,
+    /// Analytic or extruded geometric primitive operation.
+    Primitive,
 }
 
 /// Rewrites `hist` after a signed direct-edit Boolean so `target_face_id` (`source = 0`)
@@ -3780,7 +4377,8 @@ const fn generated_role(role_kind: HistoryRoleKind, b_slot: u32, index: u32) -> 
         | HistoryRoleKind::Shell
         | HistoryRoleKind::Offset
         | HistoryRoleKind::Draft
-        | HistoryRoleKind::SheetMetal => LocalRole::Body { index },
+        | HistoryRoleKind::SheetMetal
+        | HistoryRoleKind::Primitive => LocalRole::Body { index },
         HistoryRoleKind::Sweep
         | HistoryRoleKind::Loft
         | HistoryRoleKind::Rib

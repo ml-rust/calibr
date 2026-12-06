@@ -19,13 +19,15 @@ use crate::error::FeatureError;
 use crate::kernel::{
     HistoryRoleKind, KernelSolid, enrich_step_history, hash_mass_properties, kernel_boolean,
     kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_extrude, kernel_fillet,
-    kernel_hole, kernel_revolve,
+    kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_revolve,
+    kernel_shell, kernel_variable_fillet,
 };
 use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
 use crate::spec::{
-    BooleanKind, BooleanOpSpec, CircularPatternOp, EdgeSelection, ExtrudeOp, FeatureOp,
-    FeatureTargetBody, FilletOp, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp, ProfileSource,
-    RevolveOp, parse_feature_op,
+    BooleanKind, BooleanOpSpec, CircularPatternOp, EdgeSelection, EdgeSelector, ExtrudeOp,
+    FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, HoleKindSpec, HoleOp, LinearPatternOp,
+    MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
+    RevolveOp, ShellSpec, VariableFilletSpec, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -321,6 +323,20 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
             touch.reads.insert(c.target_body);
             touch.writes.insert(c.target_body);
         }
+        FeatureOp::Shell(s) => {
+            touch.reads.insert(s.body);
+            touch.writes.insert(s.body);
+        }
+        FeatureOp::OffsetSolid(o) => {
+            touch.reads.insert(o.body);
+            touch.writes.insert(o.body);
+        }
+        FeatureOp::VariableFillet(vf) => {
+            touch.reads.insert(vf.body);
+            touch.writes.insert(vf.body);
+        }
+        FeatureOp::NurbsSweep(sw) => touch.touch_target(sw.target),
+        FeatureOp::NurbsLoft(lf) => touch.touch_target(lf.target),
         FeatureOp::Boolean(b) => {
             touch.reads.insert(b.target_body);
             touch.reads.insert(b.tool_body);
@@ -592,6 +608,11 @@ fn evaluate_single_feature(
             slots,
             origin,
         ),
+        FeatureOp::Shell(sh) => eval_shell_feature(fid, sh, slots, origin),
+        FeatureOp::OffsetSolid(off) => eval_offset_solid_feature(fid, off, slots, origin),
+        FeatureOp::VariableFillet(vf) => eval_variable_fillet_feature(fid, vf, slots, origin),
+        FeatureOp::NurbsSweep(sw) => eval_nurbs_sweep_feature(fid, sw, slots, origin),
+        FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, slots, origin),
         FeatureOp::Boolean(b) => eval_boolean_feature(fid, b, slots, origin),
         FeatureOp::LinearPattern(lp) => {
             eval_linear_pattern_feature(fid, lp, slots, origin, parallel, next_auto_body_id)
@@ -877,6 +898,122 @@ fn eval_chamfer_feature(
         origin,
         HistoryRoleKind::Blend,
     )
+}
+
+fn eval_shell_feature(
+    fid: FeatureId,
+    sh: &ShellSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&sh.body)
+        .ok_or(FeatureError::MissingBody(sh.body))?;
+    let mut open_faces = Vec::with_capacity(sh.open_faces.len());
+    for sel in &sh.open_faces {
+        open_faces.push(resolve_face_selector(&base.solid, &base.history, sel, fid)?);
+    }
+    open_faces.sort();
+    open_faces.dedup();
+    let (out_solid, hist) = kernel_shell(&base.solid, sh.thickness, &open_faces)?;
+    finalize_single_body_edit(
+        fid,
+        sh.body,
+        base,
+        out_solid,
+        hist,
+        origin,
+        HistoryRoleKind::Shell,
+    )
+}
+
+fn eval_offset_solid_feature(
+    fid: FeatureId,
+    off: &OffsetSolidSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&off.body)
+        .ok_or(FeatureError::MissingBody(off.body))?;
+    let (out_solid, hist) = kernel_offset_solid(&base.solid, off.distance)?;
+    finalize_single_body_edit(
+        fid,
+        off.body,
+        base,
+        out_solid,
+        hist,
+        origin,
+        HistoryRoleKind::Offset,
+    )
+}
+
+fn eval_variable_fillet_feature(
+    fid: FeatureId,
+    vf: &VariableFilletSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&vf.body)
+        .ok_or(FeatureError::MissingBody(vf.body))?;
+    if vf.edge_laws.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "variable fillet feature {fid} requires at least one edge law"
+        )));
+    }
+    let mut resolved = Vec::new();
+    for (sel, law) in &vf.edge_laws {
+        for eid in resolve_edge_selector(&base.solid, &base.history, sel, fid)? {
+            resolved.push((eid, law.clone()));
+        }
+    }
+    let (out_solid, hist) = kernel_variable_fillet(&base.solid, &resolved)?;
+    finalize_single_body_edit(
+        fid,
+        vf.body,
+        base,
+        out_solid,
+        hist,
+        origin,
+        HistoryRoleKind::Blend,
+    )
+}
+
+fn eval_nurbs_sweep_feature(
+    fid: FeatureId,
+    sw: &NurbsSweepFeatureSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (tool_solid, mut tool_hist) = kernel_nurbs_sweep(sw)?;
+    enrich_step_history(
+        None,
+        None,
+        &tool_solid,
+        origin,
+        HistoryRoleKind::Sweep,
+        &mut tool_hist,
+    )?;
+    apply_generative_target(sw.target, sw.cut, fid, origin, tool_solid, tool_hist, slots)
+}
+
+fn eval_nurbs_loft_feature(
+    fid: FeatureId,
+    lf: &NurbsLoftFeatureSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (tool_solid, mut tool_hist) = kernel_nurbs_loft(lf)?;
+    enrich_step_history(
+        None,
+        None,
+        &tool_solid,
+        origin,
+        HistoryRoleKind::Loft,
+        &mut tool_hist,
+    )?;
+    apply_generative_target(lf.target, lf.cut, fid, origin, tool_solid, tool_hist, slots)
 }
 
 fn finalize_single_body_edit(
@@ -1289,6 +1426,58 @@ fn resolve_edge_selection(
             if edges.is_empty() {
                 return Err(FeatureError::InvalidParameter(format!(
                     "feature {fid} matched zero edges near requested points"
+                )));
+            }
+            Ok(edges)
+        }
+    }
+}
+
+fn resolve_face_selector(
+    solid: &KernelSolid,
+    history: &[EvolutionHistory],
+    selector: &FaceSelector,
+    fid: FeatureId,
+) -> Result<cadr::brep::FaceId, FeatureError> {
+    match selector {
+        FaceSelector::Anchor(anchor) => solid.resolve_face_anchor(history, anchor, fid),
+        FaceSelector::NearPoint {
+            point_mm,
+            tolerance_mm,
+        } => solid.matching_face_near(*point_mm, *tolerance_mm),
+    }
+}
+
+fn resolve_edge_selector(
+    solid: &KernelSolid,
+    history: &[EvolutionHistory],
+    selector: &EdgeSelector,
+    fid: FeatureId,
+) -> Result<Vec<cadr::brep::EdgeId>, FeatureError> {
+    match selector {
+        EdgeSelector::Anchor(anchor) => Ok(vec![solid.resolve_edge_anchor(history, anchor, fid)?]),
+        EdgeSelector::NearPoint {
+            point_mm,
+            tolerance_mm,
+        } => {
+            let edges = solid.matching_edges_near(&[(*point_mm, *tolerance_mm)])?;
+            if edges.is_empty() {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "feature {fid} matched zero edges near {point_mm:?}"
+                )));
+            }
+            Ok(edges)
+        }
+        EdgeSelector::AllEdges => {
+            let mut edges = Vec::new();
+            for eid in solid.edge_ids() {
+                if !solid.is_seam_edge(eid)? {
+                    edges.push(eid);
+                }
+            }
+            if edges.is_empty() {
+                return Err(FeatureError::NonManifold(format!(
+                    "target solid for feature {fid} has no non-seam edges"
                 )));
             }
             Ok(edges)

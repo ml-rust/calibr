@@ -5,19 +5,24 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 use cadr::brep::{
     BooleanOp, BrepError, BrepModel, CoEdge, Curve, Curve2d, DEFAULT_EXACT_TOL, Edge,
-    EdgeEvolution, EdgeId, EdgeSignature, EntityKind, EvolutionHistory, EvolutionKind,
-    ExtrudeConfig, Face, FaceEvolution, FaceId, FaceSignature, HoleSpec, LocalRole, Loop,
-    MassProperties, OriginFeature, PersistentRef, Profile2d, ProfileLoop2d, ProfileSegment2d,
-    RevolveConfig, SewConfig, Shell, ShellId, Solid, SolidId, Surface, SurfaceKind, TopoTag,
-    Vertex, VertexEvolution, VertexId, VertexSignature, boolean_solids, chamfer_edges,
-    combine_mass_properties, extrude_profile, fillet_edges, hole_feature, revolve_profile,
-    sew_faces,
+    EdgeEvolution, EdgeId, EdgeSignature, EndCondition, EntityKind, EvolutionHistory,
+    EvolutionKind, ExtrudeConfig, Face, FaceEvolution, FaceId, FaceSignature, HoleSpec, LocalRole,
+    Loop, MassProperties, NurbsLoftSpec, NurbsSweepSpec, OriginFeature, PersistentRef, Profile2d,
+    ProfileLoop2d, ProfileSegment2d, RadiusLaw, RevolveConfig, SewConfig, Shell, ShellId,
+    ShellOffsetConfig, Solid, SolidId, Surface, SurfaceKind, TopoTag, Vertex, VertexEvolution,
+    VertexId, VertexSignature, boolean_solids, chamfer_edges, combine_mass_properties,
+    extrude_profile, fillet_edges, fillet_edges_variable, hole_feature, loft_nurbs_solid,
+    offset_solid, revolve_profile, sew_faces, shell_solid, sweep_nurbs_solid,
 };
 use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr::predicates::{ExactPlane, ExactRational};
 use calibr_model::{ContentHash, EntityAnchor, FeatureId, PtnResolution, PtnResolver};
 
 use crate::error::FeatureError;
+use crate::spec::{
+    FilletRadiusLaw, NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec,
+    NurbsSweepFeatureSpec,
+};
 
 const ISO_TOL: f64 = 1e-8;
 const AXIS_DEGEN_TOL: f64 = 1e-12;
@@ -560,6 +565,38 @@ impl KernelSolid {
             faces.insert(lp.face);
         }
         Ok(faces.len() <= 1)
+    }
+
+    /// Finds the face whose centroid lies closest to `point` within `tol`.
+    pub fn matching_face_near(&self, point: [f64; 3], tol: f64) -> Result<FaceId, FeatureError> {
+        check_finite3(point, "face probe point")?;
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "face probe tolerance must be finite and non-negative, got {tol}"
+            )));
+        }
+        let mut best: Option<(f64, FaceId)> = None;
+        for fid in self.face_ids() {
+            let sig = FaceSignature::from_model(&self.model, fid)?;
+            let dist = norm3(sub3(sig.centroid, point));
+            if dist <= tol {
+                match best {
+                    None => best = Some((dist, fid)),
+                    Some((best_dist, best_fid))
+                        if dist < best_dist - 1e-12
+                            || ((dist - best_dist).abs() <= 1e-12 && fid < best_fid) =>
+                    {
+                        best = Some((dist, fid));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        best.map(|(_, fid)| fid).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "no face matched within {tol} mm of point {point:?}"
+            ))
+        })
     }
 
     /// Returns all distinct non-seam edges whose midpoint or curve projection lies within tolerance of `points`.
@@ -2269,6 +2306,198 @@ pub fn kernel_chamfer(
     Ok((ks, hist))
 }
 
+/// Shells `target` into a thin-walled solid of wall `thickness` (positive inward, negative
+/// outward), optionally opening `open_faces`.
+pub fn kernel_shell(
+    target: &KernelSolid,
+    thickness: f64,
+    open_faces: &[FaceId],
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut model = target.model.clone();
+    let cfg = ShellOffsetConfig::default();
+    let (solid, hist) = shell_solid(&mut model, target.solid, thickness, open_faces, &cfg)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Uniformly offsets every face of `target` along its outward normal by `distance`.
+pub fn kernel_offset_solid(
+    target: &KernelSolid,
+    distance: f64,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut model = target.model.clone();
+    let (solid, hist) = offset_solid(&mut model, target.solid, distance)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Applies constant- or variable-radius rolling-ball fillets to `edge_laws` of `target`.
+pub fn kernel_variable_fillet(
+    target: &KernelSolid,
+    edge_laws: &[(EdgeId, FilletRadiusLaw)],
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mapped: Vec<(EdgeId, RadiusLaw)> = edge_laws
+        .iter()
+        .map(|(eid, law)| (*eid, to_cadr_radius_law(law)))
+        .collect();
+    let mut model = target.model.clone();
+    let (solid, hist) = fillet_edges_variable(&mut model, target.solid, &mapped)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Sweeps a closed NURBS profile along a 3D NURBS spine into a validated [`KernelSolid`].
+pub fn kernel_nurbs_sweep(
+    spec: &NurbsSweepFeatureSpec,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let profile = build_closed_nurbs_curve(&spec.profile)?;
+    let spine = build_spine_nurbs_curve(&spec.spine_points, spec.closed_spine)?;
+    let nurbs_spec = NurbsSweepSpec {
+        profile,
+        spine,
+        spine_samples: spec.spine_samples,
+    };
+    let mut model = BrepModel::new();
+    let (solid, hist) = sweep_nurbs_solid(&mut model, &nurbs_spec)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Lofts a closed manifold NURBS solid through ordered closed 3D sections.
+pub fn kernel_nurbs_loft(
+    spec: &NurbsLoftFeatureSpec,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if spec.sections.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "NURBS loft requires at least 2 sections, got {}",
+            spec.sections.len()
+        )));
+    }
+    let mut sections = Vec::with_capacity(spec.sections.len());
+    for sec in &spec.sections {
+        sections.push(build_closed_nurbs_curve(sec)?);
+    }
+    let nurbs_spec = NurbsLoftSpec {
+        sections,
+        start_condition: to_cadr_end_condition(spec.start_condition),
+        end_condition: to_cadr_end_condition(spec.end_condition),
+        guides: Vec::new(),
+    };
+    let mut model = BrepModel::new();
+    let (solid, hist) = loft_nurbs_solid(&mut model, &nurbs_spec)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+fn to_cadr_radius_law(law: &FilletRadiusLaw) -> RadiusLaw {
+    match law {
+        FilletRadiusLaw::Constant(r) => RadiusLaw::Constant(*r),
+        FilletRadiusLaw::Linear { start, end } => RadiusLaw::Linear {
+            start: *start,
+            end: *end,
+        },
+        FilletRadiusLaw::CubicHermite {
+            start,
+            end,
+            start_slope,
+            end_slope,
+        } => RadiusLaw::CubicHermite {
+            start: *start,
+            end: *end,
+            start_slope: *start_slope,
+            end_slope: *end_slope,
+        },
+        FilletRadiusLaw::Samples(pts) => RadiusLaw::Samples(pts.clone()),
+    }
+}
+
+const fn to_cadr_end_condition(cond: NurbsLoftEndCondition) -> EndCondition {
+    match cond {
+        NurbsLoftEndCondition::Free => EndCondition::Free,
+        NurbsLoftEndCondition::Tangent(d1) => EndCondition::Tangent(d1),
+        NurbsLoftEndCondition::Curvature { d1, d2 } => EndCondition::Curvature { d1, d2 },
+    }
+}
+
+fn build_closed_nurbs_curve(spec: &NurbsSectionSpec) -> Result<NurbsCurve, FeatureError> {
+    match spec {
+        NurbsSectionSpec::Circle {
+            center_mm,
+            u_axis,
+            v_axis,
+            radius_mm,
+        } => {
+            check_finite3(*center_mm, "circle section center")?;
+            if !radius_mm.is_finite() || *radius_mm <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "circle section radius must be finite and positive, got {radius_mm}"
+                )));
+            }
+            let u_hat = normalize3(*u_axis, "circle section u_axis")?;
+            let v_raw = normalize3(*v_axis, "circle section v_axis")?;
+            let uv_dot = dot3(u_hat, v_raw);
+            let v_orth = [
+                v_raw[0] - uv_dot * u_hat[0],
+                v_raw[1] - uv_dot * u_hat[1],
+                v_raw[2] - uv_dot * u_hat[2],
+            ];
+            let v_hat = normalize3(v_orth, "circle section v_axis orthogonal component")?;
+            NurbsCurve::circle_arc(*center_mm, u_hat, v_hat, *radius_mm, 0.0, TAU)
+                .map_err(|e| FeatureError::Kernel(BrepError::from(e)))
+        }
+        NurbsSectionSpec::Points { points_mm, degree } => {
+            if points_mm.len() < 3 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "closed NURBS section requires at least 3 points, got {}",
+                    points_mm.len()
+                )));
+            }
+            for (idx, &p) in points_mm.iter().enumerate() {
+                check_finite3(p, &format!("section point {idx}"))?;
+            }
+            let mut pts = points_mm.clone();
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+                && norm3(sub3(last, first)) > 1e-7
+            {
+                pts.push(first);
+            }
+            let req_deg = if *degree == 0 { 3 } else { *degree };
+            let deg = req_deg.min(pts.len().saturating_sub(1)).max(1);
+            NurbsCurve::interpolate(&pts, deg).map_err(|e| FeatureError::Kernel(BrepError::from(e)))
+        }
+    }
+}
+
+fn build_spine_nurbs_curve(
+    spine_points: &[[f64; 3]],
+    closed_spine: bool,
+) -> Result<NurbsCurve, FeatureError> {
+    let min_pts = if closed_spine { 3 } else { 2 };
+    if spine_points.len() < min_pts {
+        return Err(FeatureError::InvalidParameter(format!(
+            "NURBS sweep spine requires at least {min_pts} points, got {}",
+            spine_points.len()
+        )));
+    }
+    for (idx, &p) in spine_points.iter().enumerate() {
+        check_finite3(p, &format!("spine point {idx}"))?;
+    }
+    let mut pts = spine_points.to_vec();
+    if closed_spine
+        && let (Some(&first), Some(&last)) = (pts.first(), pts.last())
+        && norm3(sub3(last, first)) > 1e-7
+    {
+        pts.push(first);
+    }
+    let deg = 3usize.min(pts.len().saturating_sub(1)).max(1);
+    NurbsCurve::interpolate(&pts, deg).map_err(|e| FeatureError::Kernel(BrepError::from(e)))
+}
+
 /// Category of kernel operation used when synthesizing provenance roles for new entities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryRoleKind {
@@ -2278,6 +2507,14 @@ pub enum HistoryRoleKind {
     Blend,
     /// Non-destructive direct face edit (`OffsetFace`, `MoveFace`, `DeleteFace`).
     DirectEdit,
+    /// Thin-wall solid shelling operation.
+    Shell,
+    /// Uniform solid face offset operation.
+    Offset,
+    /// Curved NURBS solid sweep operation.
+    Sweep,
+    /// Curved NURBS solid loft operation.
+    Loft,
 }
 
 /// Rewrites `hist` after a signed direct-edit Boolean so `target_face_id` (`source = 0`)
@@ -2564,7 +2801,10 @@ const fn generated_role(role_kind: HistoryRoleKind, b_slot: u32, index: u32) -> 
             b_slot,
             branch: index,
         },
-        HistoryRoleKind::DirectEdit => LocalRole::Body { index },
+        HistoryRoleKind::DirectEdit | HistoryRoleKind::Shell | HistoryRoleKind::Offset => {
+            LocalRole::Body { index }
+        }
+        HistoryRoleKind::Sweep | HistoryRoleKind::Loft => LocalRole::Side { index },
     }
 }
 

@@ -454,6 +454,164 @@ pub struct MirrorOp {
     pub merge: bool,
 }
 
+/// Selector resolving a single B-Rep face on a target solid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FaceSelector {
+    /// Resolve via a persistent topological naming anchor.
+    Anchor(Box<EntityAnchor>),
+    /// Resolve the face whose centroid lies closest within `tolerance_mm` of `point_mm`.
+    NearPoint {
+        /// 3D probe point `[x, y, z]` in millimeters.
+        point_mm: [f64; 3],
+        /// Distance tolerance in millimeters (`>= 0`).
+        tolerance_mm: f64,
+    },
+}
+
+/// Selector resolving one or more B-Rep edges on a target solid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum EdgeSelector {
+    /// Resolve a specific edge via a persistent topological naming anchor.
+    Anchor(Box<EntityAnchor>),
+    /// Resolve non-seam edges whose midpoint or curve lies within `tolerance_mm` of `point_mm`.
+    NearPoint {
+        /// 3D probe point `[x, y, z]` in millimeters.
+        point_mm: [f64; 3],
+        /// Distance tolerance in millimeters (`>= 0`).
+        tolerance_mm: f64,
+    },
+    /// Resolve all non-seam edges on the target solid in deterministic order.
+    AllEdges,
+}
+
+/// Thin-wall solid shelling specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellSpec {
+    /// Target solid body to hollow or thin-wall.
+    pub body: BodyId,
+    /// Wall thickness in millimeters (positive inward, negative outward, non-zero).
+    pub thickness: f64,
+    /// Faces removed as openings (empty produces a closed hollow solid with an inner void shell).
+    pub open_faces: Vec<FaceSelector>,
+}
+
+/// Uniform solid face offset specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OffsetSolidSpec {
+    /// Target solid body whose faces are offset along their outward normals.
+    pub body: BodyId,
+    /// Signed offset distance in millimeters (positive outward, negative inward).
+    pub distance: f64,
+}
+
+/// Radius variation law along a filleted edge parameterized over `t in [0, 1]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FilletRadiusLaw {
+    /// Uniform constant radius in millimeters across the entire edge.
+    Constant(f64),
+    /// Linear ramp from `start` at `t = 0` to `end` at `t = 1` in millimeters.
+    Linear {
+        /// Radius at `t = 0` in millimeters (`> 0`).
+        start: f64,
+        /// Radius at `t = 1` in millimeters (`> 0`).
+        end: f64,
+    },
+    /// Cubic Hermite radius law over `t in [0, 1]` with endpoint values and derivatives `dR/dt`.
+    CubicHermite {
+        /// Radius at `t = 0` in millimeters (`> 0`).
+        start: f64,
+        /// Radius at `t = 1` in millimeters (`> 0`).
+        end: f64,
+        /// Derivative `dR/dt` at `t = 0` in millimeters.
+        start_slope: f64,
+        /// Derivative `dR/dt` at `t = 1` in millimeters.
+        end_slope: f64,
+    },
+    /// Piecewise cubic Hermite interpolation through `(t, radius_mm)` knots spanning `[0, 1]`.
+    Samples(Vec<(f64, f64)>),
+}
+
+/// Variable-radius rolling-ball edge fillet specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariableFilletSpec {
+    /// Target solid body whose edges are filleted.
+    pub body: BodyId,
+    /// Ordered `(edge_selector, radius_law)` pairs applied simultaneously.
+    pub edge_laws: Vec<(EdgeSelector, FilletRadiusLaw)>,
+}
+
+/// Closed 3D NURBS curve specification for sweep profiles and loft cross-sections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NurbsSectionSpec {
+    /// Exact rational full circle in 3D space.
+    Circle {
+        /// Circle center `[x, y, z]` in millimeters.
+        center_mm: [f64; 3],
+        /// First in-plane axis vector.
+        u_axis: [f64; 3],
+        /// Second in-plane axis vector orthogonal to `u_axis`.
+        v_axis: [f64; 3],
+        /// Circle radius in millimeters (`> 0`).
+        radius_mm: f64,
+    },
+    /// Closed interpolating NURBS curve through ordered 3D points (auto-closed if open).
+    Points {
+        /// Ordered 3D interpolation points `[x, y, z]` in millimeters (`>= 3` distinct points).
+        points_mm: Vec<[f64; 3]>,
+        /// Curve polynomial degree (`0` selects default cubic degree clamped to point count).
+        degree: usize,
+    },
+}
+
+/// Boundary derivative continuity condition at a NURBS loft end section.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum NurbsLoftEndCondition {
+    /// Natural unconstrained boundary.
+    #[default]
+    Free,
+    /// Prescribed first derivative `dS/dv` (G1 tangent continuity).
+    Tangent([f64; 3]),
+    /// Prescribed first and second derivatives `dS/dv` and `d^2S/dv^2` (G2 curvature continuity).
+    Curvature {
+        /// First cross-section derivative `dS/dv`.
+        d1: [f64; 3],
+        /// Second cross-section derivative `d^2S/dv^2`.
+        d2: [f64; 3],
+    },
+}
+
+/// Parametric NURBS sweep solid feature specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NurbsSweepFeatureSpec {
+    /// Closed profile curve in local `(r, s, t)` frame coordinates (typically in `z = 0`).
+    pub profile: NurbsSectionSpec,
+    /// Ordered 3D spine interpolation points `[x, y, z]` in millimeters (`>= 2`, or `>= 3` when closed).
+    pub spine_points: Vec<[f64; 3]>,
+    /// When `true`, closes the spine back to its first point to form a periodic closed sweep.
+    pub closed_spine: bool,
+    /// Number of RMF frame samples along the spine (`0` selects an automatic kernel default).
+    pub spine_samples: usize,
+    /// When `true`, subtracts (`Difference`) the swept solid from `target`.
+    pub cut: bool,
+    /// Body creation or merge policy.
+    pub target: FeatureTargetBody,
+}
+
+/// Parametric NURBS loft solid feature specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NurbsLoftFeatureSpec {
+    /// Ordered closed 3D NURBS cross-section specifications (`>= 2`).
+    pub sections: Vec<NurbsSectionSpec>,
+    /// Continuity condition at the start section (`v = 0`).
+    pub start_condition: NurbsLoftEndCondition,
+    /// Continuity condition at the end section (`v = 1`).
+    pub end_condition: NurbsLoftEndCondition,
+    /// When `true`, subtracts (`Difference`) the lofted solid from `target`.
+    pub cut: bool,
+    /// Body creation or merge policy.
+    pub target: FeatureTargetBody,
+}
+
 /// Typed parametric 3D feature operation supported by the Calibr feature evaluator.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FeatureOp {
@@ -469,6 +627,16 @@ pub enum FeatureOp {
     Fillet(FilletOp),
     /// Edge setback chamfer.
     Chamfer(ChamferOp),
+    /// Thin-wall solid shelling operation.
+    Shell(ShellSpec),
+    /// Uniform outward/inward solid face offset operation.
+    OffsetSolid(OffsetSolidSpec),
+    /// Variable-radius rolling-ball edge fillet operation.
+    VariableFillet(VariableFilletSpec),
+    /// Curved NURBS solid sweep along a 3D spine.
+    NurbsSweep(NurbsSweepFeatureSpec),
+    /// Curved NURBS solid loft through ordered closed sections.
+    NurbsLoft(NurbsLoftFeatureSpec),
     /// Multi-body Boolean operation.
     Boolean(BooleanOpSpec),
     /// Linear solid pattern.
@@ -658,11 +826,600 @@ pub fn parse_feature_op(
                 op: DirectEditOp::DeleteFace { target },
             })
         }
+        "shell" => parse_shell_op(decl, params, default_body),
+        "offset_solid" => parse_offset_solid_op(decl, params, default_body),
+        "variable_fillet" => parse_variable_fillet_op(decl, params, default_body),
+        "nurbs_sweep" => parse_nurbs_sweep_op(decl, params, default_body),
+        "nurbs_loft" => parse_nurbs_loft_op(decl, params, default_body),
         other => Err(FeatureError::UnsupportedFeature(format!(
             "unsupported feature kind `{other}` in feature {} `{}`",
             decl.id, decl.name
         ))),
     }
+}
+
+fn parse_shell_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let thickness = req_len(decl, params, &["thickness", "wall_thickness", "t"])?;
+    if !thickness.is_finite() || thickness == 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "shell feature {} `{}` thickness must be finite and non-zero, got {thickness}",
+            decl.id, decl.name
+        )));
+    }
+    let open_faces = parse_face_selectors(decl, params)?;
+    Ok(FeatureOp::Shell(ShellSpec {
+        body,
+        thickness,
+        open_faces,
+    }))
+}
+
+fn parse_offset_solid_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let distance = req_len(decl, params, &["distance", "offset", "d"])?;
+    if !distance.is_finite() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "offset_solid feature {} `{}` distance must be finite, got {distance}",
+            decl.id, decl.name
+        )));
+    }
+    Ok(FeatureOp::OffsetSolid(OffsetSolidSpec { body, distance }))
+}
+
+fn parse_variable_fillet_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let tol_mm = opt_len(decl, params, &["edge_tol", "tolerance"])?.unwrap_or(1e-3);
+
+    if let Some(raw_laws) = opt_string(decl, "edge_laws") {
+        let trimmed = raw_laws.trim();
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        let entries = split_top_level_items(inner, ';');
+        let entries = if entries.len() == 1 {
+            split_top_level_items(inner, ',')
+        } else {
+            entries
+        };
+        let mut edge_laws = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let item = strip_quotes(entry.trim());
+            if item.is_empty() {
+                continue;
+            }
+            let (sel_raw, law_raw) = item.split_once('=').ok_or_else(|| {
+                FeatureError::InvalidParameter(format!(
+                    "variable_fillet feature {} edge_laws entry `{item}` must have `<edge> = <law>` form",
+                    decl.id
+                ))
+            })?;
+            let sel = parse_single_edge_selector(sel_raw.trim(), params, tol_mm)?;
+            let law = parse_radius_law_expr(law_raw.trim(), params)?;
+            edge_laws.push((sel, law));
+        }
+        if edge_laws.is_empty() {
+            return Err(FeatureError::InvalidParameter(format!(
+                "variable_fillet feature {} requires at least one edge law",
+                decl.id
+            )));
+        }
+        return Ok(FeatureOp::VariableFillet(VariableFilletSpec {
+            body,
+            edge_laws,
+        }));
+    }
+
+    let selectors = parse_edge_selectors(decl, params, tol_mm)?;
+    let law = parse_radius_law_from_decl(decl, params)?;
+    let edge_laws = selectors.into_iter().map(|s| (s, law.clone())).collect();
+    Ok(FeatureOp::VariableFillet(VariableFilletSpec {
+        body,
+        edge_laws,
+    }))
+}
+
+fn parse_nurbs_sweep_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let profile = if let Some(radius_mm) = opt_len(decl, params, &["profile_radius", "radius"])? {
+        let center_mm = opt_len_vec3(decl, params, &["profile_center"])?.unwrap_or([0.0, 0.0, 0.0]);
+        let u_axis = opt_dir_vec3(decl, params, &["profile_u_axis"])?.unwrap_or([1.0, 0.0, 0.0]);
+        let v_axis = opt_dir_vec3(decl, params, &["profile_v_axis"])?.unwrap_or([0.0, 1.0, 0.0]);
+        NurbsSectionSpec::Circle {
+            center_mm,
+            u_axis,
+            v_axis,
+            radius_mm,
+        }
+    } else if let Some(raw_prof) = opt_string(decl, "profile") {
+        let degree = opt_usize(decl, params, &["profile_degree", "degree"])?.unwrap_or(3);
+        parse_nurbs_section_expr(&raw_prof, params, degree)?
+    } else {
+        let raw_pts = req_string(decl, &["profile_points"])?;
+        let points_mm = parse_len_points_2d_or_3d(&raw_pts, params)?;
+        let degree = opt_usize(decl, params, &["profile_degree", "degree"])?.unwrap_or(3);
+        NurbsSectionSpec::Points { points_mm, degree }
+    };
+
+    let raw_spine = req_string(decl, &["spine_points", "spine"])?;
+    let spine_points = parse_len_points3(&raw_spine, params)?;
+    let closed_spine = opt_bool(decl, "closed_spine")?.unwrap_or(false);
+    let spine_samples = opt_usize(decl, params, &["spine_samples", "samples"])?.unwrap_or(0);
+    let cut = opt_bool(decl, "cut")?.unwrap_or(false);
+    let target = resolve_generative_target(decl, default_body, cut)?;
+
+    Ok(FeatureOp::NurbsSweep(NurbsSweepFeatureSpec {
+        profile,
+        spine_points,
+        closed_spine,
+        spine_samples,
+        cut,
+        target,
+    }))
+}
+
+fn parse_nurbs_loft_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let raw_sections = req_string(decl, &["sections"])?;
+    let degree = opt_usize(decl, params, &["section_degree", "degree"])?.unwrap_or(3);
+    let trimmed = strip_quotes(raw_sections.trim());
+    let parts = split_top_level_items(trimmed, '|');
+    let parts = if parts.len() == 1 {
+        split_top_level_items(trimmed, ';')
+    } else {
+        parts
+    };
+    let mut sections = Vec::with_capacity(parts.len());
+    for part in parts {
+        let p = part.trim();
+        if !p.is_empty() {
+            sections.push(parse_nurbs_section_expr(p, params, degree)?);
+        }
+    }
+    if sections.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "nurbs_loft feature {} `{}` requires at least 2 sections, got {}",
+            decl.id,
+            decl.name,
+            sections.len()
+        )));
+    }
+    let start_condition = match opt_string(decl, "start_condition") {
+        Some(raw) => parse_loft_end_condition(&raw, params)?,
+        None => NurbsLoftEndCondition::Free,
+    };
+    let end_condition = match opt_string(decl, "end_condition") {
+        Some(raw) => parse_loft_end_condition(&raw, params)?,
+        None => NurbsLoftEndCondition::Free,
+    };
+    let cut = opt_bool(decl, "cut")?.unwrap_or(false);
+    let target = resolve_generative_target(decl, default_body, cut)?;
+
+    Ok(FeatureOp::NurbsLoft(NurbsLoftFeatureSpec {
+        sections,
+        start_condition,
+        end_condition,
+        cut,
+        target,
+    }))
+}
+
+fn parse_face_selectors(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<Vec<FaceSelector>, FeatureError> {
+    let Some(raw) = opt_string(decl, "open_faces").or_else(|| opt_string(decl, "faces")) else {
+        return Ok(Vec::new());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+    if let Some(near_body) = trimmed.strip_prefix("near:") {
+        return split_top_level_items(near_body, '|')
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| {
+                Ok(FaceSelector::NearPoint {
+                    point_mm: parse_len_vec3_str(p, params)?,
+                    tolerance_mm: tol_mm,
+                })
+            })
+            .collect();
+    }
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for tok in split_top_level_items(inner, ',') {
+        let t = strip_quotes(tok.trim());
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(pt_raw) = t.strip_prefix("near:") {
+            out.push(FaceSelector::NearPoint {
+                point_mm: parse_len_vec3_str(pt_raw, params)?,
+                tolerance_mm: tol_mm,
+            });
+        } else {
+            out.push(FaceSelector::Anchor(Box::new(parse_entity_anchor(
+                t,
+                EntityKindDto::Face,
+            )?)));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_edge_selectors(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    tol_mm: f64,
+) -> Result<Vec<EdgeSelector>, FeatureError> {
+    let raw = req_string(decl, &["edges"])?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(vec![EdgeSelector::AllEdges]);
+    }
+    if let Some(near_body) = trimmed.strip_prefix("near:") {
+        let out: Vec<EdgeSelector> = split_top_level_items(near_body, '|')
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| {
+                Ok(EdgeSelector::NearPoint {
+                    point_mm: parse_len_vec3_str(p, params)?,
+                    tolerance_mm: tol_mm,
+                })
+            })
+            .collect::<Result<Vec<_>, FeatureError>>()?;
+        if out.is_empty() {
+            return Err(FeatureError::InvalidParameter(
+                "edge selection `near:` requires at least one 3D point".to_string(),
+            ));
+        }
+        return Ok(out);
+    }
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut out = Vec::new();
+    for tok in split_top_level_items(inner, ',') {
+        let t = strip_quotes(tok.trim());
+        if !t.is_empty() {
+            out.push(parse_single_edge_selector(t, params, tol_mm)?);
+        }
+    }
+    if out.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "feature {} edge selection produced empty list",
+            decl.id
+        )));
+    }
+    Ok(out)
+}
+
+fn parse_single_edge_selector(
+    raw: &str,
+    params: &ParameterTable,
+    tol_mm: f64,
+) -> Result<EdgeSelector, FeatureError> {
+    let t = strip_quotes(raw.trim());
+    if t.eq_ignore_ascii_case("all") {
+        return Ok(EdgeSelector::AllEdges);
+    }
+    if let Some(pt_raw) = t.strip_prefix("near:") {
+        return Ok(EdgeSelector::NearPoint {
+            point_mm: parse_len_vec3_str(pt_raw, params)?,
+            tolerance_mm: tol_mm,
+        });
+    }
+    Ok(EdgeSelector::Anchor(Box::new(parse_entity_anchor(
+        t,
+        EntityKindDto::Edge,
+    )?)))
+}
+
+fn parse_radius_law_from_decl(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<FilletRadiusLaw, FeatureError> {
+    if let Some(law_expr) = opt_string(decl, "law") {
+        let lower = law_expr.trim().to_ascii_lowercase();
+        if lower.contains('(') {
+            return parse_radius_law_expr(&law_expr, params);
+        }
+        return match lower.as_str() {
+            "constant" => Ok(FilletRadiusLaw::Constant(req_len(
+                decl,
+                params,
+                &["radius", "r"],
+            )?)),
+            "linear" => Ok(FilletRadiusLaw::Linear {
+                start: req_len(decl, params, &["start_radius", "start", "r0"])?,
+                end: req_len(decl, params, &["end_radius", "end", "r1"])?,
+            }),
+            "cubic_hermite" | "hermite" => Ok(FilletRadiusLaw::CubicHermite {
+                start: req_len(decl, params, &["start_radius", "start", "r0"])?,
+                end: req_len(decl, params, &["end_radius", "end", "r1"])?,
+                start_slope: req_len(decl, params, &["start_slope", "s0"])?,
+                end_slope: req_len(decl, params, &["end_slope", "s1"])?,
+            }),
+            "samples" => {
+                let raw = req_string(decl, &["samples"])?;
+                Ok(FilletRadiusLaw::Samples(parse_radius_samples(
+                    &raw, params,
+                )?))
+            }
+            other => Err(FeatureError::InvalidParameter(format!(
+                "unknown radius law `{other}` in feature {}",
+                decl.id
+            ))),
+        };
+    }
+    if let Some(raw_samples) = opt_string(decl, "samples") {
+        return Ok(FilletRadiusLaw::Samples(parse_radius_samples(
+            &raw_samples,
+            params,
+        )?));
+    }
+    if decl.params.contains_key("start_slope") || decl.params.contains_key("end_slope") {
+        return Ok(FilletRadiusLaw::CubicHermite {
+            start: req_len(decl, params, &["start_radius", "start", "r0"])?,
+            end: req_len(decl, params, &["end_radius", "end", "r1"])?,
+            start_slope: req_len(decl, params, &["start_slope", "s0"])?,
+            end_slope: req_len(decl, params, &["end_slope", "s1"])?,
+        });
+    }
+    if decl.params.contains_key("start_radius")
+        || decl.params.contains_key("end_radius")
+        || decl.params.contains_key("r0")
+        || decl.params.contains_key("r1")
+    {
+        return Ok(FilletRadiusLaw::Linear {
+            start: req_len(decl, params, &["start_radius", "start", "r0"])?,
+            end: req_len(decl, params, &["end_radius", "end", "r1"])?,
+        });
+    }
+    Ok(FilletRadiusLaw::Constant(req_len(
+        decl,
+        params,
+        &["radius", "r"],
+    )?))
+}
+
+fn parse_radius_law_expr(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<FilletRadiusLaw, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let (head, tail) = clean.split_once('(').ok_or_else(|| {
+        FeatureError::InvalidParameter(format!("invalid radius law expression `{raw}`"))
+    })?;
+    let body = tail.strip_suffix(')').ok_or_else(|| {
+        FeatureError::InvalidParameter(format!("unclosed radius law expression `{raw}`"))
+    })?;
+    let args = split_top_level_items(body, ',');
+    match head.trim().to_ascii_lowercase().as_str() {
+        "constant" => {
+            if args.len() != 1 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "constant(...) expects 1 argument, got `{raw}`"
+                )));
+            }
+            Ok(FilletRadiusLaw::Constant(eval_len_expr(args[0], params)?))
+        }
+        "linear" => {
+            if args.len() != 2 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "linear(...) expects 2 arguments, got `{raw}`"
+                )));
+            }
+            Ok(FilletRadiusLaw::Linear {
+                start: eval_len_expr(args[0], params)?,
+                end: eval_len_expr(args[1], params)?,
+            })
+        }
+        "cubic_hermite" | "hermite" => {
+            if args.len() != 4 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "cubic_hermite(...) expects 4 arguments, got `{raw}`"
+                )));
+            }
+            Ok(FilletRadiusLaw::CubicHermite {
+                start: eval_len_expr(args[0], params)?,
+                end: eval_len_expr(args[1], params)?,
+                start_slope: eval_len_expr(args[2], params)?,
+                end_slope: eval_len_expr(args[3], params)?,
+            })
+        }
+        "samples" => Ok(FilletRadiusLaw::Samples(parse_radius_samples(
+            body, params,
+        )?)),
+        other => Err(FeatureError::InvalidParameter(format!(
+            "unknown radius law `{other}` in `{raw}`"
+        ))),
+    }
+}
+
+fn parse_radius_samples(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<Vec<(f64, f64)>, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let inner = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean);
+    let items = split_top_level_items(inner, ',');
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = parse_bracket_items(item);
+        if pair.len() != 2 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "expected `(t, radius)` sample knot, got `{item}`"
+            )));
+        }
+        let t_qty = params.eval_expr(pair[0].trim())?;
+        if t_qty.dim != Dimension::DIMENSIONLESS {
+            return Err(FeatureError::InvalidParameter(format!(
+                "radius sample parameter t must be dimensionless, got {}",
+                t_qty.dim
+            )));
+        }
+        let r_mm = eval_len_expr(pair[1].trim(), params)?;
+        out.push((t_qty.value, r_mm));
+    }
+    if out.len() < 2 {
+        return Err(FeatureError::InvalidParameter(
+            "radius samples law requires at least 2 (t, radius) knots".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_nurbs_section_expr(
+    raw: &str,
+    params: &ParameterTable,
+    degree: usize,
+) -> Result<NurbsSectionSpec, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    if let Some(rest) = clean
+        .strip_prefix("circle(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = split_top_level_items(rest, ',');
+        return match args.len() {
+            2 => Ok(NurbsSectionSpec::Circle {
+                center_mm: parse_len_vec3_str(args[0], params)?,
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+                radius_mm: eval_len_expr(args[1], params)?,
+            }),
+            4 => Ok(NurbsSectionSpec::Circle {
+                center_mm: parse_len_vec3_str(args[0], params)?,
+                u_axis: parse_dir_vec3_str(args[1], params)?,
+                v_axis: parse_dir_vec3_str(args[2], params)?,
+                radius_mm: eval_len_expr(args[3], params)?,
+            }),
+            _ => Err(FeatureError::InvalidParameter(format!(
+                "circle(...) expects 2 or 4 arguments, got `{raw}`"
+            ))),
+        };
+    }
+    let points_mm = parse_len_points3(clean, params)?;
+    Ok(NurbsSectionSpec::Points { points_mm, degree })
+}
+
+fn parse_loft_end_condition(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<NurbsLoftEndCondition, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let lower = clean.to_ascii_lowercase();
+    if lower == "free" {
+        return Ok(NurbsLoftEndCondition::Free);
+    }
+    if let Some(rest) = clean
+        .strip_prefix("tangent(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return Ok(NurbsLoftEndCondition::Tangent(parse_len_vec3_str(
+            rest, params,
+        )?));
+    }
+    if let Some(rest) = clean
+        .strip_prefix("curvature(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = split_top_level_items(rest, ',');
+        if args.len() != 2 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "curvature(...) expects 2 vectors `(d1, d2)`, got `{raw}`"
+            )));
+        }
+        return Ok(NurbsLoftEndCondition::Curvature {
+            d1: parse_len_vec3_str(args[0], params)?,
+            d2: parse_len_vec3_str(args[1], params)?,
+        });
+    }
+    Err(FeatureError::InvalidParameter(format!(
+        "unknown loft end condition `{raw}` (expected `free`, `tangent([..])`, or `curvature([..], [..])`)"
+    )))
+}
+
+fn parse_len_points3(raw: &str, params: &ParameterTable) -> Result<Vec<[f64; 3]>, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let inner = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean);
+    let items = split_top_level_items(inner, ',');
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.trim().is_empty() {
+            out.push(parse_len_vec3_str(item, params)?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_len_points_2d_or_3d(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<Vec<[f64; 3]>, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let inner = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean);
+    let items = split_top_level_items(inner, ',');
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if item.trim().is_empty() {
+            continue;
+        }
+        let coords = parse_bracket_items(item);
+        match coords.len() {
+            2 => out.push([
+                eval_len_expr(coords[0], params)?,
+                eval_len_expr(coords[1], params)?,
+                0.0,
+            ]),
+            3 => out.push([
+                eval_len_expr(coords[0], params)?,
+                eval_len_expr(coords[1], params)?,
+                eval_len_expr(coords[2], params)?,
+            ]),
+            _ => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "expected 2D or 3D length point, got `{item}`"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_box_op(
@@ -1670,6 +2427,109 @@ mod tests {
                 op: DirectEditOp::OffsetFace { distance_mm, .. },
                 ..
             } if (distance_mm - 2.0).abs() < 1e-9
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_feature_op_handles_curved_brep_features() -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param wall = 1.5 mm\n",
+            "param off = 0.5 mm\n",
+            "body 1 \"Part\"\n",
+            "body 2 \"Tube\"\n",
+            "body 3 \"Frustum\"\n",
+            "feature 1 box \"Base\" body=1 {\n",
+            "    width = 20 mm\n",
+            "    depth = 12 mm\n",
+            "    height = 10 mm\n",
+            "}\n",
+            "feature 2 shell \"ThinWall\" body=1 deps=1 {\n",
+            "    thickness = wall\n",
+            "    open_faces = [face:1:0:cap_end:0]\n",
+            "}\n",
+            "feature 3 offset_solid \"Grow\" body=1 deps=2 {\n",
+            "    distance = off\n",
+            "}\n",
+            "feature 4 variable_fillet \"VarBlend\" body=1 deps=3 {\n",
+            "    edges = \"near:[5 mm, 0 mm, 0 mm]\"\n",
+            "    law = \"linear\"\n",
+            "    start_radius = 0.5 mm\n",
+            "    end_radius = 1.5 mm\n",
+            "}\n",
+            "feature 5 nurbs_sweep \"Tube\" body=2 {\n",
+            "    profile_radius = 1.5 mm\n",
+            "    spine_points = \"[[0 mm, 0 mm, 0 mm], [0 mm, 0 mm, 10 mm]]\"\n",
+            "    closed_spine = false\n",
+            "}\n",
+            "feature 6 nurbs_loft \"Frustum\" body=3 {\n",
+            "    sections = \"circle([0 mm, 0 mm, 0 mm], 4 mm) | circle([0 mm, 0 mm, 8 mm], 2 mm)\"\n",
+            "    start_condition = \"free\"\n",
+            "    end_condition = \"free\"\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let state = FamilyTable::from_document(&doc)?.resolve(&doc, None)?;
+        let feats = doc.features();
+        assert_eq!(feats.len(), 6);
+
+        let op2 = parse_feature_op(feats[1], &state.parameters)?;
+        assert!(matches!(
+            op2,
+            FeatureOp::Shell(ShellSpec {
+                body: BodyId(1),
+                thickness,
+                ref open_faces,
+            }) if (thickness - 1.5).abs() < 1e-9 && open_faces.len() == 1
+        ));
+
+        let op3 = parse_feature_op(feats[2], &state.parameters)?;
+        assert!(matches!(
+            op3,
+            FeatureOp::OffsetSolid(OffsetSolidSpec {
+                body: BodyId(1),
+                distance,
+            }) if (distance - 0.5).abs() < 1e-9
+        ));
+
+        let op4 = parse_feature_op(feats[3], &state.parameters)?;
+        assert!(matches!(
+            op4,
+            FeatureOp::VariableFillet(VariableFilletSpec {
+                body: BodyId(1),
+                ref edge_laws,
+            }) if matches!(
+                edge_laws.as_slice(),
+                [(
+                    EdgeSelector::NearPoint { .. },
+                    FilletRadiusLaw::Linear { start, end }
+                )] if (*start - 0.5).abs() < 1e-9 && (*end - 1.5).abs() < 1e-9
+            )
+        ));
+
+        let op5 = parse_feature_op(feats[4], &state.parameters)?;
+        assert!(matches!(
+            op5,
+            FeatureOp::NurbsSweep(NurbsSweepFeatureSpec {
+                profile: NurbsSectionSpec::Circle { radius_mm, .. },
+                ref spine_points,
+                closed_spine: false,
+                ..
+            }) if (radius_mm - 1.5).abs() < 1e-9 && spine_points.len() == 2
+        ));
+
+        let op6 = parse_feature_op(feats[5], &state.parameters)?;
+        assert!(matches!(
+            op6,
+            FeatureOp::NurbsLoft(NurbsLoftFeatureSpec {
+                ref sections,
+                start_condition: NurbsLoftEndCondition::Free,
+                end_condition: NurbsLoftEndCondition::Free,
+                ..
+            }) if sections.len() == 2
         ));
         Ok(())
     }

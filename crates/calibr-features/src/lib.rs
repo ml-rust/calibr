@@ -17,7 +17,8 @@ pub use evaluator::{
 pub use kernel::{
     HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap, enrich_step_history,
     kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_extrude,
-    kernel_fillet, kernel_hole, kernel_revolve, retarget_direct_edit_history,
+    kernel_fillet, kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid,
+    kernel_revolve, kernel_shell, kernel_variable_fillet, retarget_direct_edit_history,
     shift_profile_along_normal, transform_solid,
 };
 pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
@@ -32,7 +33,9 @@ pub use sheet_metal::{
     validate_corner_relief,
 };
 pub use spec::{
-    BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp, EdgeSelection, ExtrudeOp, FeatureOp,
-    FeatureTargetBody, FilletOp, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp, ProfileSource,
-    RevolveOp, SketchFeatureOp, SketchPlaneSpec, parse_entity_anchor, parse_feature_op,
+    BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp, EdgeSelection, EdgeSelector,
+    ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, FilletRadiusLaw, HoleKindSpec,
+    HoleOp, LinearPatternOp, MirrorOp, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
+    NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource, RevolveOp, ShellSpec,
+    SketchFeatureOp, SketchPlaneSpec, VariableFilletSpec, parse_entity_anchor, parse_feature_op,
 };

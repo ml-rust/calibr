@@ -1,7 +1,7 @@
 //! 2D sketch plane, point/segment geometry primitives, and canonical `Sketch2d` container.
 
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cadr::nurbs::NurbsCurve2d;
 use serde::{Deserialize, Serialize};
@@ -254,6 +254,38 @@ pub enum SketchSegmentKind {
     },
     /// Clamped 2D rational B-spline (NURBS) curve segment.
     Nurbs(#[serde(with = "nurbs_curve_serde")] NurbsCurve2d),
+    /// Full closed ellipse centered at `center` with major-axis endpoint `major_end`
+    /// and positive semi-minor radius `minor_radius`.
+    Ellipse {
+        /// Ellipse center `[u, v]`.
+        center: [f64; 2],
+        /// Endpoint of the positive semi-major axis (`a = dist(center, major_end)`).
+        major_end: [f64; 2],
+        /// Positive semi-minor radius perpendicular to the major axis.
+        minor_radius: f64,
+    },
+    /// Straight obround slot connecting semicircular end centers `center_a` and `center_b`
+    /// with positive end `radius`.
+    Slot {
+        /// First semicircular end center `[u, v]`.
+        center_a: [f64; 2],
+        /// Second semicircular end center `[u, v]`.
+        center_b: [f64; 2],
+        /// Positive radius of the semicircular ends (half-width of the slot).
+        radius: f64,
+    },
+    /// Regular closed N-gon centered at `center` with circumradius `radius`, `sides >= 3`,
+    /// and initial vertex angle `rotation` in radians from `+u` toward `+v`.
+    Polygon {
+        /// Polygon center `[u, v]`.
+        center: [f64; 2],
+        /// Positive circumradius.
+        radius: f64,
+        /// Number of polygon sides (`sides >= 3`).
+        sides: u32,
+        /// Rotation angle of vertex 0 in radians measured from `+u` toward `+v`.
+        rotation: f64,
+    },
 }
 
 impl SketchSegmentKind {
@@ -320,6 +352,76 @@ impl SketchSegmentKind {
                 check_finite2(p1, "NURBS end")?;
                 Ok(())
             }
+            Self::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                check_finite2(*center, "ellipse center")?;
+                check_finite2(*major_end, "ellipse major_end")?;
+                let semi_major = dist2(*center, *major_end);
+                if !semi_major.is_finite() || semi_major <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "ellipse semi-major axis must be finite and positive, got {semi_major}"
+                    )));
+                }
+                if !minor_radius.is_finite() || *minor_radius <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "ellipse minor_radius must be finite and positive, got {minor_radius}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                check_finite2(*center_a, "slot center_a")?;
+                check_finite2(*center_b, "slot center_b")?;
+                let span = dist2(*center_a, *center_b);
+                if !span.is_finite() || span <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "slot center spacing must be finite and positive, got {span}"
+                    )));
+                }
+                if !radius.is_finite() || *radius <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "slot radius must be finite and positive, got {radius}"
+                    )));
+                }
+                Ok(())
+            }
+            Self::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                check_finite2(*center, "polygon center")?;
+                if !radius.is_finite() || *radius <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon radius must be finite and positive, got {radius}"
+                    )));
+                }
+                if *sides < 3 {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon requires sides >= 3, got {sides}"
+                    )));
+                }
+                if !rotation.is_finite() {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon rotation must be finite, got {rotation}"
+                    )));
+                }
+                let side_len = 2.0 * radius * (PI / (*sides as f64)).sin();
+                if !side_len.is_finite() || side_len <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon side length is degenerate: {side_len}"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -355,6 +457,47 @@ impl SketchSegmentKind {
                 let u = (t0 + t * (t1 - t0)).clamp(t0, t1);
                 nc.eval(u)
                     .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))
+            }
+            Self::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                let (a, u_hat, v_hat) = ellipse_frame(*center, *major_end)?;
+                let (s, c) = (t * TAU).sin_cos();
+                Ok([
+                    center[0] + a * c * u_hat[0] + minor_radius * s * v_hat[0],
+                    center[1] + a * c * u_hat[1] + minor_radius * s * v_hat[1],
+                ])
+            }
+            Self::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let pieces = slot_boundary_segments(*center_a, *center_b, *radius)?;
+                let (idx, local_t) = piecewise_arc_param(&pieces, t)?;
+                pieces[idx].eval(local_t)
+            }
+            Self::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                let n = *sides as usize;
+                if n < 3 {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon requires sides >= 3, got {sides}"
+                    )));
+                }
+                let t_wrapped = t.rem_euclid(1.0);
+                let s = t_wrapped * (n as f64);
+                let k = (s.floor() as usize).min(n - 1);
+                let u = s - (k as f64);
+                let p0 = polygon_vertex(*center, *radius, *sides, *rotation, k);
+                let p1 = polygon_vertex(*center, *radius, *sides, *rotation, (k + 1) % n);
+                Ok([p0[0] + u * (p1[0] - p0[0]), p0[1] + u * (p1[1] - p0[1])])
             }
         }
     }
@@ -393,6 +536,46 @@ impl SketchSegmentKind {
                     SketchError::DegenerateGeometry("missing NURBS first derivative".to_string())
                 })?
             }
+            Self::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                let (a, u_hat, v_hat) = ellipse_frame(*center, *major_end)?;
+                let (s, c) = (t * TAU).sin_cos();
+                [
+                    (-a * TAU * s) * u_hat[0] + (minor_radius * TAU * c) * v_hat[0],
+                    (-a * TAU * s) * u_hat[1] + (minor_radius * TAU * c) * v_hat[1],
+                ]
+            }
+            Self::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let pieces = slot_boundary_segments(*center_a, *center_b, *radius)?;
+                let (idx, local_t) = piecewise_arc_param(&pieces, t)?;
+                return pieces[idx].unit_tangent(local_t);
+            }
+            Self::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                let n = *sides as usize;
+                if n < 3 {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon requires sides >= 3, got {sides}"
+                    )));
+                }
+                let t_wrapped = t.rem_euclid(1.0);
+                let s = t_wrapped * (n as f64);
+                let k = (s.floor() as usize).min(n - 1);
+                let p0 = polygon_vertex(*center, *radius, *sides, *rotation, k);
+                let p1 = polygon_vertex(*center, *radius, *sides, *rotation, (k + 1) % n);
+                [p1[0] - p0[0], p1[1] - p0[1]]
+            }
         };
         let len = d[0].hypot(d[1]);
         if !len.is_finite() || len <= DEGEN_LEN_TOL {
@@ -421,11 +604,21 @@ impl SketchSegmentKind {
         self.eval(0.5)
     }
 
-    /// Returns the center point for `Arc` and `Circle` segments, or `None` otherwise.
+    /// Returns the center point for `Arc`, `Circle`, `Ellipse`, `Slot`, and `Polygon` segments,
+    /// or `None` otherwise.
     #[inline]
     pub const fn center_point(&self) -> Option<[f64; 2]> {
         match self {
-            Self::Arc { center, .. } | Self::Circle { center, .. } => Some(*center),
+            Self::Arc { center, .. }
+            | Self::Circle { center, .. }
+            | Self::Ellipse { center, .. }
+            | Self::Polygon { center, .. } => Some(*center),
+            Self::Slot {
+                center_a, center_b, ..
+            } => Some([
+                0.5 * (center_a[0] + center_b[0]),
+                0.5 * (center_a[1] + center_b[1]),
+            ]),
             Self::Line { .. } | Self::Nurbs(_) => None,
         }
     }
@@ -440,8 +633,202 @@ impl SketchSegmentKind {
                 let seg = cadr::brep::ProfileSegment2d::Nurbs(nc.clone());
                 Ok(seg.length()?)
             }
+            Self::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                let nc = ellipse_to_nurbs(*center, *major_end, *minor_radius)?;
+                let seg = cadr::brep::ProfileSegment2d::Nurbs(nc);
+                Ok(seg.length()?)
+            }
+            Self::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => Ok(2.0 * dist2(*center_a, *center_b) + TAU * radius),
+            Self::Polygon { radius, sides, .. } => {
+                if *sides < 3 {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon requires sides >= 3, got {sides}"
+                    )));
+                }
+                Ok((*sides as f64) * 2.0 * radius * (PI / (*sides as f64)).sin())
+            }
         }
     }
+}
+
+fn ellipse_frame(
+    center: [f64; 2],
+    major_end: [f64; 2],
+) -> Result<(f64, [f64; 2], [f64; 2]), SketchError> {
+    let dx = major_end[0] - center[0];
+    let dy = major_end[1] - center[1];
+    let a = dx.hypot(dy);
+    if !a.is_finite() || a <= DEGEN_LEN_TOL {
+        return Err(SketchError::DegenerateGeometry(format!(
+            "ellipse semi-major axis is degenerate: {a}"
+        )));
+    }
+    let u_hat = [dx / a, dy / a];
+    let v_hat = [-u_hat[1], u_hat[0]];
+    Ok((a, u_hat, v_hat))
+}
+
+#[inline]
+fn polygon_vertex(center: [f64; 2], radius: f64, sides: u32, rotation: f64, k: usize) -> [f64; 2] {
+    let ang = rotation + (k as f64) * TAU / (sides as f64);
+    let (s, c) = ang.sin_cos();
+    [center[0] + radius * c, center[1] + radius * s]
+}
+
+fn piecewise_arc_param(
+    pieces: &[SketchSegmentKind; 4],
+    t: f64,
+) -> Result<(usize, f64), SketchError> {
+    let mut lengths = [0.0_f64; 4];
+    let mut total = 0.0_f64;
+    for (i, seg) in pieces.iter().enumerate() {
+        let len = seg.length()?;
+        lengths[i] = len;
+        total += len;
+    }
+    if total <= DEGEN_LEN_TOL {
+        return Err(SketchError::DegenerateGeometry(
+            "slot boundary has zero total length".to_string(),
+        ));
+    }
+    let mut target = t.rem_euclid(1.0) * total;
+    for (i, &len) in lengths.iter().enumerate() {
+        if target <= len || i == 3 {
+            let local = if len > DEGEN_LEN_TOL {
+                (target / len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return Ok((i, local));
+        }
+        target -= len;
+    }
+    Ok((3, 1.0))
+}
+
+/// Converts a validated ellipse into an exact closed CCW 9-control-point rational quadratic NURBS.
+pub(crate) fn ellipse_to_nurbs(
+    center: [f64; 2],
+    major_end: [f64; 2],
+    minor_radius: f64,
+) -> Result<NurbsCurve2d, SketchError> {
+    if !minor_radius.is_finite() || minor_radius <= DEGEN_LEN_TOL {
+        return Err(SketchError::DegenerateGeometry(format!(
+            "ellipse minor_radius must be finite and positive, got {minor_radius}"
+        )));
+    }
+    let (a, u_hat, v_hat) = ellipse_frame(center, major_end)?;
+    let b = minor_radius;
+    let w = FRAC_1_SQRT_2;
+    let local_pts: [([f64; 2], f64); 9] = [
+        ([a, 0.0], 1.0),
+        ([a, b], w),
+        ([0.0, b], 1.0),
+        ([-a, b], w),
+        ([-a, 0.0], 1.0),
+        ([-a, -b], w),
+        ([0.0, -b], 1.0),
+        ([a, -b], w),
+        ([a, 0.0], 1.0),
+    ];
+    let mut ctrl_pts = Vec::with_capacity(9);
+    for ([lx, ly], wt) in local_pts {
+        let px = center[0] + lx * u_hat[0] + ly * v_hat[0];
+        let py = center[1] + lx * u_hat[1] + ly * v_hat[1];
+        ctrl_pts.push([px * wt, py * wt, wt]);
+    }
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
+    NurbsCurve2d::new(2, knots, ctrl_pts)
+        .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))
+}
+
+/// Expands a straight obround slot into its 4 exact CCW boundary segments (2 lines + 2 semicircles).
+pub(crate) fn slot_boundary_segments(
+    center_a: [f64; 2],
+    center_b: [f64; 2],
+    radius: f64,
+) -> Result<[SketchSegmentKind; 4], SketchError> {
+    let dx = center_b[0] - center_a[0];
+    let dy = center_b[1] - center_a[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= DEGEN_LEN_TOL {
+        return Err(SketchError::DegenerateGeometry(format!(
+            "slot center spacing is degenerate: {len}"
+        )));
+    }
+    if !radius.is_finite() || radius <= DEGEN_LEN_TOL {
+        return Err(SketchError::DegenerateGeometry(format!(
+            "slot radius must be finite and positive, got {radius}"
+        )));
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    // Right-hand outward normal and left-hand outward normal along A -> B.
+    let nr = [uy, -ux];
+    let nl = [-uy, ux];
+    let theta = uy.atan2(ux);
+
+    let a_right = [center_a[0] + radius * nr[0], center_a[1] + radius * nr[1]];
+    let b_right = [center_b[0] + radius * nr[0], center_b[1] + radius * nr[1]];
+    let b_left = [center_b[0] + radius * nl[0], center_b[1] + radius * nl[1]];
+    let a_left = [center_a[0] + radius * nl[0], center_a[1] + radius * nl[1]];
+
+    Ok([
+        SketchSegmentKind::Line {
+            start: a_right,
+            end: b_right,
+        },
+        SketchSegmentKind::Arc {
+            center: center_b,
+            radius,
+            start_angle: theta - FRAC_PI_2,
+            sweep: PI,
+        },
+        SketchSegmentKind::Line {
+            start: b_left,
+            end: a_left,
+        },
+        SketchSegmentKind::Arc {
+            center: center_a,
+            radius,
+            start_angle: theta + FRAC_PI_2,
+            sweep: PI,
+        },
+    ])
+}
+
+/// Expands a regular N-gon into its `sides` exact CCW line segments.
+pub(crate) fn polygon_boundary_segments(
+    center: [f64; 2],
+    radius: f64,
+    sides: u32,
+    rotation: f64,
+) -> Result<Vec<SketchSegmentKind>, SketchError> {
+    let kind = SketchSegmentKind::Polygon {
+        center,
+        radius,
+        sides,
+        rotation,
+    };
+    kind.validate()?;
+    let n = sides as usize;
+    let mut segs = Vec::with_capacity(n);
+    for k in 0..n {
+        let p0 = polygon_vertex(center, radius, sides, rotation, k);
+        let p1 = polygon_vertex(center, radius, sides, rotation, (k + 1) % n);
+        segs.push(SketchSegmentKind::Line { start: p0, end: p1 });
+    }
+    Ok(segs)
 }
 
 /// 2D curve or line segment entity inside a [`Sketch2d`].
@@ -630,6 +1017,71 @@ impl Sketch2d {
         is_construction: bool,
     ) -> Result<SketchSegmentId, SketchError> {
         self.add_segment(SketchSegmentKind::Nurbs(curve), fixed, is_construction)
+    }
+
+    /// Adds a 2D full closed ellipse segment.
+    #[inline]
+    pub fn add_ellipse(
+        &mut self,
+        center: [f64; 2],
+        major_end: [f64; 2],
+        minor_radius: f64,
+        fixed: bool,
+        is_construction: bool,
+    ) -> Result<SketchSegmentId, SketchError> {
+        self.add_segment(
+            SketchSegmentKind::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            },
+            fixed,
+            is_construction,
+        )
+    }
+
+    /// Adds a 2D straight obround slot segment with exact semicircular ends.
+    #[inline]
+    pub fn add_slot(
+        &mut self,
+        center_a: [f64; 2],
+        center_b: [f64; 2],
+        radius: f64,
+        fixed: bool,
+        is_construction: bool,
+    ) -> Result<SketchSegmentId, SketchError> {
+        self.add_segment(
+            SketchSegmentKind::Slot {
+                center_a,
+                center_b,
+                radius,
+            },
+            fixed,
+            is_construction,
+        )
+    }
+
+    /// Adds a 2D regular N-gon (`sides >= 3`) segment.
+    #[inline]
+    pub fn add_polygon(
+        &mut self,
+        center: [f64; 2],
+        radius: f64,
+        sides: u32,
+        rotation: f64,
+        fixed: bool,
+        is_construction: bool,
+    ) -> Result<SketchSegmentId, SketchError> {
+        self.add_segment(
+            SketchSegmentKind::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            },
+            fixed,
+            is_construction,
+        )
     }
 
     /// Validates and adds a constraint, returning its monotonic [`SketchConstraintId`].

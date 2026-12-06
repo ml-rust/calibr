@@ -1,7 +1,7 @@
 //! Retained 2D viewport overlay draw list for active sketches, profiles, constraints, and callouts.
 
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use cadr::brep::{ProfileLoop2d, ProfileSegment2d};
 use calibr_sketch::{
@@ -356,6 +356,66 @@ impl OverlayScene {
                         });
                     }
                 }
+                SketchSegmentKind::Ellipse { .. } | SketchSegmentKind::Slot { .. } => {
+                    if let Some(pts) =
+                        sample_and_project_segment(&seg.kind, 64, sketch, camera, width, height)?
+                    {
+                        if is_broken && let Some(mid) = pts.first() {
+                            scene.push(OverlayPrimitive::Badge {
+                                pos: *mid,
+                                kind: BadgeKind::BrokenProjection,
+                                color: palette.sketch_broken,
+                                compact: false,
+                            });
+                        }
+                        scene.push(OverlayPrimitive::Polyline {
+                            points: pts,
+                            closed: true,
+                            color,
+                            width: stroke_w,
+                            dashed: seg.is_construction,
+                        });
+                    }
+                }
+                SketchSegmentKind::Polygon {
+                    center,
+                    radius,
+                    sides,
+                    rotation,
+                } => {
+                    let n = sides as usize;
+                    let mut pts = Vec::with_capacity(n);
+                    let mut all_visible = n >= 3;
+                    for k in 0..n {
+                        let ang = rotation + (k as f64) * (TAU / (n as f64));
+                        let (s, c) = ang.sin_cos();
+                        let uv = [center[0] + radius * c, center[1] + radius * s];
+                        let p3 = sketch.plane.lift_point(uv);
+                        if let Some(px) = camera.project_point(p3, width, height) {
+                            pts.push([px[0], px[1]]);
+                        } else {
+                            all_visible = false;
+                            break;
+                        }
+                    }
+                    if all_visible && !pts.is_empty() {
+                        if is_broken && let Some(mid) = pts.first() {
+                            scene.push(OverlayPrimitive::Badge {
+                                pos: *mid,
+                                kind: BadgeKind::BrokenProjection,
+                                color: palette.sketch_broken,
+                                compact: false,
+                            });
+                        }
+                        scene.push(OverlayPrimitive::Polyline {
+                            points: pts,
+                            closed: true,
+                            color,
+                            width: stroke_w,
+                            dashed: seg.is_construction,
+                        });
+                    }
+                }
             }
         }
 
@@ -680,6 +740,79 @@ mod tests {
             })
             .ok_or(SketchError::NoClosedProfile)?;
         assert_eq!(hole_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_renders_ellipse_slot_and_polygon_segments() -> Result<(), SketchError> {
+        let mut sk = Sketch2d::xy();
+        let _ell = sk.add_segment(
+            SketchSegmentKind::Ellipse {
+                center: [-20.0, 0.0],
+                major_end: [-10.0, 0.0],
+                minor_radius: 5.0,
+            },
+            false,
+            false,
+        )?;
+        let _slot = sk.add_segment(
+            SketchSegmentKind::Slot {
+                center_a: [5.0, -5.0],
+                center_b: [20.0, -5.0],
+                radius: 4.0,
+            },
+            false,
+            false,
+        )?;
+        let _poly = sk.add_segment(
+            SketchSegmentKind::Polygon {
+                center: [12.0, 14.0],
+                radius: 6.0,
+                sides: 6,
+                rotation: 0.0,
+            },
+            false,
+            true,
+        )?;
+
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(
+            StandardView::Top,
+            Some(([-35.0, -25.0, -1.0], [35.0, 25.0, 1.0])),
+        );
+
+        let overlay = OverlayScene::from_sketch(
+            &sk,
+            &cam,
+            800,
+            600,
+            ThemeMode::Dark,
+            1e-9,
+            &IconCullConfig::default(),
+        )?;
+
+        let closed_polylines: Vec<(usize, bool)> = overlay
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                OverlayPrimitive::Polyline {
+                    points,
+                    closed: true,
+                    dashed,
+                    ..
+                } => Some((points.len(), *dashed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed_polylines.len(), 3);
+        assert!(closed_polylines.contains(&(6, true)));
+        assert_eq!(
+            closed_polylines
+                .iter()
+                .filter(|&&(len, dashed)| len == 65 && !dashed)
+                .count(),
+            2
+        );
         Ok(())
     }
 }

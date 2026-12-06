@@ -16,6 +16,144 @@ pub enum ProjectionMode {
     Orthographic,
 }
 
+/// Mouse button or simultaneous button chord used for viewport camera navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NavMouseButton {
+    /// Primary (left) mouse button.
+    Left,
+    /// Middle mouse button / scroll-wheel click.
+    Middle,
+    /// Secondary (right) mouse button.
+    Right,
+    /// Simultaneous middle + right mouse button chord.
+    MiddleRightChord,
+}
+
+/// Keyboard modifier state active during a viewport mouse drag.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub struct NavModifiers {
+    /// Shift modifier held.
+    pub shift: bool,
+    /// Control modifier held.
+    pub ctrl: bool,
+    /// Alt / Option modifier held.
+    pub alt: bool,
+    /// Super / Command / Meta modifier held.
+    pub meta: bool,
+}
+
+impl NavModifiers {
+    /// No modifier keys held.
+    #[inline]
+    pub const fn none() -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            meta: false,
+        }
+    }
+
+    /// Shift modifier only.
+    #[inline]
+    pub const fn shift() -> Self {
+        Self {
+            shift: true,
+            ctrl: false,
+            alt: false,
+            meta: false,
+        }
+    }
+
+    /// Control modifier only.
+    #[inline]
+    pub const fn ctrl() -> Self {
+        Self {
+            shift: false,
+            ctrl: true,
+            alt: false,
+            meta: false,
+        }
+    }
+
+    /// Alt / Option modifier only.
+    #[inline]
+    pub const fn alt() -> Self {
+        Self {
+            shift: false,
+            ctrl: false,
+            alt: true,
+            meta: false,
+        }
+    }
+
+    /// Shift + Control modifiers held together.
+    #[inline]
+    pub const fn shift_ctrl() -> Self {
+        Self {
+            shift: true,
+            ctrl: true,
+            alt: false,
+            meta: false,
+        }
+    }
+}
+
+/// Camera action triggered by a viewport navigation gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum NavAction {
+    /// Orbit/tumble camera around pivot target.
+    Orbit,
+    /// Pan camera laterally in the image plane.
+    Pan,
+    /// Dolly/zoom camera along the view ray.
+    Zoom,
+}
+
+/// Mouse button + keyboard modifier combination bound to a [`NavAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NavChord {
+    /// Required mouse button or button chord.
+    pub button: NavMouseButton,
+    /// Required keyboard modifiers.
+    pub modifiers: NavModifiers,
+}
+
+impl NavChord {
+    /// Creates a new [`NavChord`] from `button` and `modifiers`.
+    #[inline]
+    pub const fn new(button: NavMouseButton, modifiers: NavModifiers) -> Self {
+        Self { button, modifiers }
+    }
+
+    /// Returns `true` when `button` and `modifiers` match this chord exactly.
+    #[inline]
+    pub const fn matches(self, button: NavMouseButton, modifiers: NavModifiers) -> bool {
+        (self.button as u8) == (button as u8)
+            && self.modifiers.shift == modifiers.shift
+            && self.modifiers.ctrl == modifiers.ctrl
+            && self.modifiers.alt == modifiers.alt
+            && self.modifiers.meta == modifiers.meta
+    }
+}
+
+/// Complete drag and scroll input binding table for a [`NavPreset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NavBindings {
+    /// Chord that orbits the camera.
+    pub orbit: NavChord,
+    /// Chord that pans the camera.
+    pub pan: NavChord,
+    /// Optional drag chord that zooms the camera.
+    pub zoom_drag: Option<NavChord>,
+    /// Enables scroll-wheel cursor zoom when `true`.
+    pub wheel_zoom: bool,
+    /// Enables two-finger trackpad pan gestures when `true`.
+    pub two_finger_pan: bool,
+}
+
 /// Mouse and trackpad viewport navigation binding preset.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -26,7 +164,7 @@ pub enum NavPreset {
     Calibr,
     /// Classic mechanical CAD middle-drag orbit with ctrl+middle zoom and shift+middle pan.
     ClassicCad,
-    /// Laptop trackpad two-finger pan/zoom with modifier orbit.
+    /// Laptop trackpad two-finger pan/zoom with shift+left orbit.
     Trackpad,
     /// Right-mouse-button drag to orbit, middle-drag to pan.
     RightDrag,
@@ -34,6 +172,137 @@ pub enum NavPreset {
     MiddleOrbit,
     /// Shift+middle-mouse pan with right-drag orbit.
     ShiftMiddlePan,
+    /// Shift+middle-mouse orbit with middle-drag pan and ctrl+middle zoom.
+    ShiftMiddleOrbit,
+    /// Alt+left-drag orbit with alt+middle pan and alt+right zoom.
+    AltLeftOrbit,
+    /// Middle-drag pan with middle+right chord orbit and ctrl+middle zoom.
+    MiddleRightChordOrbit,
+}
+
+impl NavPreset {
+    /// Returns every supported [`NavPreset`] variant in deterministic UI order.
+    #[inline]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Calibr,
+            Self::ClassicCad,
+            Self::Trackpad,
+            Self::RightDrag,
+            Self::MiddleOrbit,
+            Self::ShiftMiddlePan,
+            Self::ShiftMiddleOrbit,
+            Self::AltLeftOrbit,
+            Self::MiddleRightChordOrbit,
+        ]
+    }
+
+    /// Returns a concise interaction-style display label for status bars and menus.
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Calibr => "Calibr Default",
+            Self::ClassicCad => "Classic CAD",
+            Self::Trackpad => "Trackpad Two-Finger",
+            Self::RightDrag => "Right-Drag Orbit",
+            Self::MiddleOrbit => "Middle-Button Orbit",
+            Self::ShiftMiddlePan => "Shift+Middle Pan",
+            Self::ShiftMiddleOrbit => "Shift+Middle Orbit",
+            Self::AltLeftOrbit => "Alt+Left Orbit",
+            Self::MiddleRightChordOrbit => "Middle+Right Chord Orbit",
+        }
+    }
+
+    /// Returns the exact mouse-button and keyboard-modifier [`NavBindings`] for this preset.
+    #[inline]
+    pub const fn bindings(self) -> NavBindings {
+        match self {
+            Self::Calibr => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::shift()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::ClassicCad => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::shift())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::Trackpad => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Left, NavModifiers::shift()),
+                pan: NavChord::new(NavMouseButton::Left, NavModifiers::alt()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Left, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: true,
+            },
+            Self::RightDrag => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Right, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Right, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::MiddleOrbit => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::alt()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::ShiftMiddlePan => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Right, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::shift()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::ShiftMiddleOrbit => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::shift()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::AltLeftOrbit => NavBindings {
+                orbit: NavChord::new(NavMouseButton::Left, NavModifiers::alt()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::alt()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Right, NavModifiers::alt())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+            Self::MiddleRightChordOrbit => NavBindings {
+                orbit: NavChord::new(NavMouseButton::MiddleRightChord, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
+                wheel_zoom: true,
+                two_finger_pan: false,
+            },
+        }
+    }
+
+    /// Resolves a pointer drag `(button, modifiers)` into the active [`NavAction`], if bound.
+    #[inline]
+    pub const fn resolve_drag(
+        self,
+        button: NavMouseButton,
+        modifiers: NavModifiers,
+    ) -> Option<NavAction> {
+        let b = self.bindings();
+        if b.orbit.matches(button, modifiers) {
+            Some(NavAction::Orbit)
+        } else if b.pan.matches(button, modifiers) {
+            Some(NavAction::Pan)
+        } else if let Some(zoom) = b.zoom_drag
+            && zoom.matches(button, modifiers)
+        {
+            Some(NavAction::Zoom)
+        } else {
+            None
+        }
+    }
 }
 
 /// Named orthogonal and axonometric standard views for the ViewCube and view bar.
@@ -745,5 +1014,60 @@ mod tests {
         assert!((f64::from(ndc_rte[1]) - ndc_exact[1]).abs() < 1e-4);
         assert!((f64::from(ndc_rte[2]) - ndc_exact[2]).abs() < 1e-4);
         Ok(())
+    }
+
+    #[test]
+    fn nav_presets_have_non_conflicting_button_modifier_mappings() {
+        for &preset in NavPreset::all() {
+            assert!(!preset.label().is_empty());
+            let b = preset.bindings();
+            assert_ne!(b.orbit, b.pan, "orbit and pan chords must be distinct");
+            assert_eq!(
+                preset.resolve_drag(b.orbit.button, b.orbit.modifiers),
+                Some(NavAction::Orbit)
+            );
+            assert_eq!(
+                preset.resolve_drag(b.pan.button, b.pan.modifiers),
+                Some(NavAction::Pan)
+            );
+            if let Some(zoom) = b.zoom_drag {
+                assert_ne!(zoom, b.orbit);
+                assert_ne!(zoom, b.pan);
+                assert_eq!(
+                    preset.resolve_drag(zoom.button, zoom.modifiers),
+                    Some(NavAction::Zoom)
+                );
+            }
+            // Unmodified left drag must never hijack selection.
+            assert_eq!(
+                preset.resolve_drag(NavMouseButton::Left, NavModifiers::none()),
+                None
+            );
+        }
+
+        // Spot-check specific CAD chord conventions.
+        assert_eq!(
+            NavPreset::ShiftMiddleOrbit.resolve_drag(NavMouseButton::Middle, NavModifiers::shift()),
+            Some(NavAction::Orbit)
+        );
+        assert_eq!(
+            NavPreset::ShiftMiddleOrbit.resolve_drag(NavMouseButton::Middle, NavModifiers::none()),
+            Some(NavAction::Pan)
+        );
+        assert_eq!(
+            NavPreset::AltLeftOrbit.resolve_drag(NavMouseButton::Left, NavModifiers::alt()),
+            Some(NavAction::Orbit)
+        );
+        assert_eq!(
+            NavPreset::AltLeftOrbit.resolve_drag(NavMouseButton::Right, NavModifiers::alt()),
+            Some(NavAction::Zoom)
+        );
+        assert_eq!(
+            NavPreset::MiddleRightChordOrbit
+                .resolve_drag(NavMouseButton::MiddleRightChord, NavModifiers::none()),
+            Some(NavAction::Orbit)
+        );
+        assert!(NavPreset::Trackpad.bindings().two_finger_pan);
+        assert!(!NavPreset::Calibr.bindings().two_finger_pan);
     }
 }

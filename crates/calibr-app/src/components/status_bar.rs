@@ -8,15 +8,14 @@ use crate::components::icons::CadIconSvg;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, bridge_render_ms};
 
-fn nav_preset_label(preset: NavPreset) -> &'static str {
-    match preset {
-        NavPreset::Calibr => "Nav: Calibr",
-        NavPreset::ClassicCad => "Nav: Classic CAD",
-        NavPreset::Trackpad => "Nav: Trackpad",
-        NavPreset::RightDrag => "Nav: Right Drag",
-        NavPreset::MiddleOrbit => "Nav: Middle Orbit",
-        NavPreset::ShiftMiddlePan => "Nav: Shift+Mid Pan",
-    }
+fn nav_preset_label(preset: NavPreset) -> String {
+    format!("Nav: {}", preset.label())
+}
+
+fn next_nav_preset(current: NavPreset) -> NavPreset {
+    let all = NavPreset::all();
+    let idx = all.iter().position(|&p| p == current).unwrap_or(0);
+    all[(idx + 1) % all.len()]
 }
 
 /// Bottom studio status strip (`28 px`).
@@ -87,14 +86,7 @@ pub fn StatusBar() -> Element {
                     class: "status-chip",
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.nav_preset = match app.nav_preset {
-                            NavPreset::Calibr => NavPreset::ClassicCad,
-                            NavPreset::ClassicCad => NavPreset::Trackpad,
-                            NavPreset::Trackpad => NavPreset::RightDrag,
-                            NavPreset::RightDrag => NavPreset::MiddleOrbit,
-                            NavPreset::MiddleOrbit => NavPreset::ShiftMiddlePan,
-                            NavPreset::ShiftMiddlePan => NavPreset::Calibr,
-                        };
+                        app.nav_preset = next_nav_preset(app.nav_preset);
                     },
                     "{nav_label}"
                 }

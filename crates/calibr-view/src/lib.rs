@@ -15,7 +15,10 @@ pub mod theme;
 pub mod uniforms;
 
 pub use bvh::{PickEntity, PickHit, SceneBvh};
-pub use camera::{NavPreset, OrbitCamera, ProjectionMode, SpaceMouseDelta, StandardView};
+pub use camera::{
+    NavAction, NavBindings, NavChord, NavModifiers, NavMouseButton, NavPreset, OrbitCamera,
+    ProjectionMode, SpaceMouseDelta, StandardView,
+};
 pub use error::ViewError;
 #[cfg(feature = "wgpu")]
 pub use gpu::{CAD_WGSL_SHADER, GpuEdgeVertex, GpuVertex, WgpuViewportPipeline};

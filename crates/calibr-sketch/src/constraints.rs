@@ -1,9 +1,9 @@
 //! 2D sketch constraints, deterministic equation-variable compiler, and analytic Jacobians.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
-use cadr::nurbs::NurbsCurve2d;
+use cadr::nurbs::{NurbsCurve2d, ders_basis_funs, find_span};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SketchError;
@@ -35,9 +35,9 @@ pub enum SketchConstraint {
     PointOnLine(PointHandle, SketchSegmentId),
     /// Constrains a point handle to lie on a circle or arc's supporting circle.
     PointOnCircle(PointHandle, SketchSegmentId),
-    /// Constrains two segments (line-circle, line-arc, arc-arc, circle-circle, or line-line) to be tangent.
+    /// Constrains two segments (line, arc, circle, or NURBS) to be tangent.
     Tangent(SketchSegmentId, SketchSegmentId),
-    /// Constrains two segments to have equal arc length.
+    /// Constrains two segments (line, arc, circle, or NURBS) to have equal arc length.
     EqualLength(SketchSegmentId, SketchSegmentId),
     /// Constrains two circles or arcs to have equal radius.
     EqualRadius(SketchSegmentId, SketchSegmentId),
@@ -179,26 +179,41 @@ pub fn validate_constraint(
         SketchConstraint::Tangent(a, b) => {
             let sa = &sketch.get_segment(a)?.kind;
             let sb = &sketch.get_segment(b)?.kind;
-            match (sa, sb) {
-                (SketchSegmentKind::Nurbs(_), _) | (_, SketchSegmentKind::Nurbs(_)) => {
-                    Err(SketchError::InvalidOperation(
-                        "tangent constraint on NURBS segments is not supported".to_string(),
-                    ))
-                }
-                _ => Ok(()),
+            let supported = |k: &SketchSegmentKind| {
+                matches!(
+                    k,
+                    SketchSegmentKind::Line { .. }
+                        | SketchSegmentKind::Arc { .. }
+                        | SketchSegmentKind::Circle { .. }
+                        | SketchSegmentKind::Nurbs(_)
+                )
+            };
+            if !supported(sa) || !supported(sb) {
+                return Err(SketchError::InvalidOperation(
+                    "tangent constraint requires line, arc, circle, or NURBS segments".to_string(),
+                ));
             }
+            Ok(())
         }
         SketchConstraint::EqualLength(a, b) => {
             let sa = &sketch.get_segment(a)?.kind;
             let sb = &sketch.get_segment(b)?.kind;
-            match (sa, sb) {
-                (SketchSegmentKind::Nurbs(_), _) | (_, SketchSegmentKind::Nurbs(_)) => {
-                    Err(SketchError::InvalidOperation(
-                        "equal-length constraint on NURBS segments is not supported".to_string(),
-                    ))
-                }
-                _ => Ok(()),
+            let supported = |k: &SketchSegmentKind| {
+                matches!(
+                    k,
+                    SketchSegmentKind::Line { .. }
+                        | SketchSegmentKind::Arc { .. }
+                        | SketchSegmentKind::Circle { .. }
+                        | SketchSegmentKind::Nurbs(_)
+                )
+            };
+            if !supported(sa) || !supported(sb) {
+                return Err(SketchError::InvalidOperation(
+                    "equal-length constraint requires line, arc, circle, or NURBS segments"
+                        .to_string(),
+                ));
             }
+            Ok(())
         }
         SketchConstraint::EqualRadius(a, b) | SketchConstraint::Concentric(a, b) => {
             check_circle_or_arc(a)?;
@@ -261,6 +276,12 @@ pub(crate) enum PointExpr {
         x: ScalarExpr,
         y: ScalarExpr,
     },
+    Midpoint {
+        ax: ScalarExpr,
+        ay: ScalarExpr,
+        bx: ScalarExpr,
+        by: ScalarExpr,
+    },
     ArcPoint {
         cx: ScalarExpr,
         cy: ScalarExpr,
@@ -275,6 +296,10 @@ impl PointExpr {
     pub(crate) fn eval(self, vars: &[f64]) -> [f64; 2] {
         match self {
             Self::Cartesian { x, y } => [x.eval(vars), y.eval(vars)],
+            Self::Midpoint { ax, ay, bx, by } => [
+                0.5 * (ax.eval(vars) + bx.eval(vars)),
+                0.5 * (ay.eval(vars) + by.eval(vars)),
+            ],
             Self::ArcPoint {
                 cx,
                 cy,
@@ -296,6 +321,12 @@ impl PointExpr {
             Self::Cartesian { x, y } => {
                 x.push_var(out);
                 y.push_var(out);
+            }
+            Self::Midpoint { ax, ay, bx, by } => {
+                ax.push_var(out);
+                ay.push_var(out);
+                bx.push_var(out);
+                by.push_var(out);
             }
             Self::ArcPoint {
                 cx,
@@ -329,6 +360,16 @@ impl PointExpr {
                 y.add_grad(row, gy);
                 [x.eval(vars), y.eval(vars)]
             }
+            Self::Midpoint { ax, ay, bx, by } => {
+                ax.add_grad(row, 0.5 * gx);
+                ay.add_grad(row, 0.5 * gy);
+                bx.add_grad(row, 0.5 * gx);
+                by.add_grad(row, 0.5 * gy);
+                [
+                    0.5 * (ax.eval(vars) + bx.eval(vars)),
+                    0.5 * (ay.eval(vars) + by.eval(vars)),
+                ]
+            }
             Self::ArcPoint {
                 cx,
                 cy,
@@ -360,7 +401,7 @@ impl PointExpr {
 fn frac_nonzero(pt: PointExpr) -> bool {
     match pt {
         PointExpr::ArcPoint { frac, .. } => frac != 0.0,
-        PointExpr::Cartesian { .. } => false,
+        PointExpr::Cartesian { .. } | PointExpr::Midpoint { .. } => false,
     }
 }
 
@@ -382,15 +423,35 @@ impl CircleExpr {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
+struct NurbsQuadSample {
+    weight: f64,
+    base_ctrl: usize,
+    r_prime: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
 enum LengthSqExpr {
-    Line { p1: PointExpr, p2: PointExpr },
-    Arc { r: ScalarExpr, sweep: ScalarExpr },
-    Circle { r: ScalarExpr },
+    Line {
+        p1: PointExpr,
+        p2: PointExpr,
+    },
+    Arc {
+        r: ScalarExpr,
+        sweep: ScalarExpr,
+    },
+    Circle {
+        r: ScalarExpr,
+    },
+    Nurbs {
+        ctrl_x: Vec<ScalarExpr>,
+        ctrl_y: Vec<ScalarExpr>,
+        samples: Vec<NurbsQuadSample>,
+    },
 }
 
 impl LengthSqExpr {
-    fn collect_vars(self, out: &mut BTreeSet<usize>) {
+    fn collect_vars(&self, out: &mut BTreeSet<usize>) {
         match self {
             Self::Line { p1, p2 } => {
                 p1.collect_vars(out);
@@ -403,11 +464,19 @@ impl LengthSqExpr {
             Self::Circle { r } => {
                 r.push_var(out);
             }
+            Self::Nurbs { ctrl_x, ctrl_y, .. } => {
+                for x in ctrl_x {
+                    x.push_var(out);
+                }
+                for y in ctrl_y {
+                    y.push_var(out);
+                }
+            }
         }
     }
 
     fn eval_and_grad(
-        self,
+        &self,
         vars: &[f64],
         scale: f64,
         row: &mut Option<&mut Vec<(usize, f64)>>,
@@ -435,8 +504,169 @@ impl LengthSqExpr {
                 r.add_grad(row, scale * 2.0 * tau_sq * rad);
                 scale * tau_sq * rad * rad
             }
+            Self::Nurbs {
+                ctrl_x,
+                ctrl_y,
+                samples,
+            } => {
+                let n_ctrl = ctrl_x.len();
+                let mut xs = Vec::with_capacity(n_ctrl);
+                let mut ys = Vec::with_capacity(n_ctrl);
+                for i in 0..n_ctrl {
+                    xs.push(ctrl_x[i].eval(vars));
+                    ys.push(ctrl_y[i].eval(vars));
+                }
+                let need_grad = row.is_some();
+                let mut gx = if need_grad {
+                    vec![0.0_f64; n_ctrl]
+                } else {
+                    Vec::new()
+                };
+                let mut gy = if need_grad {
+                    vec![0.0_f64; n_ctrl]
+                } else {
+                    Vec::new()
+                };
+                let mut len = 0.0_f64;
+                for s in samples {
+                    let mut dx = 0.0_f64;
+                    let mut dy = 0.0_f64;
+                    for (j, &rp) in s.r_prime.iter().enumerate() {
+                        let idx = s.base_ctrl + j;
+                        dx += rp * xs[idx];
+                        dy += rp * ys[idx];
+                    }
+                    let speed = dx.hypot(dy);
+                    len += s.weight * speed;
+                    if need_grad && speed > 1e-15 {
+                        let fx = s.weight * (dx / speed);
+                        let fy = s.weight * (dy / speed);
+                        for (j, &rp) in s.r_prime.iter().enumerate() {
+                            let idx = s.base_ctrl + j;
+                            gx[idx] += fx * rp;
+                            gy[idx] += fy * rp;
+                        }
+                    }
+                }
+                if need_grad {
+                    let coeff = scale * 2.0 * len;
+                    for i in 0..n_ctrl {
+                        ctrl_x[i].add_grad(row, coeff * gx[i]);
+                        ctrl_y[i].add_grad(row, coeff * gy[i]);
+                    }
+                }
+                scale * len * len
+            }
         }
     }
+}
+
+fn gauss_legendre_16() -> ([f64; 16], [f64; 16]) {
+    const N: usize = 16;
+    let mut nodes = [0.0_f64; N];
+    let mut weights = [0.0_f64; N];
+    let m = N / 2;
+    for i in 0..m {
+        let mut x = (PI * ((i as f64) + 0.75) / ((N as f64) + 0.5)).cos();
+        for _ in 0..16 {
+            let mut p0 = 1.0;
+            let mut p1 = x;
+            for k in 2..=N {
+                let kf = k as f64;
+                let pk = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+                p0 = p1;
+                p1 = pk;
+            }
+            let dp = (N as f64) * (x * p1 - p0) / (x * x - 1.0);
+            let dx = p1 / dp;
+            x -= dx;
+            if dx.abs() <= 1e-16 {
+                break;
+            }
+        }
+        let mut p0 = 1.0;
+        let mut p1 = x;
+        for k in 2..=N {
+            let kf = k as f64;
+            let pk = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+            p0 = p1;
+            p1 = pk;
+        }
+        let dp = (N as f64) * (x * p1 - p0) / (x * x - 1.0);
+        let w = 2.0 / ((1.0 - x * x) * dp * dp);
+        nodes[i] = -x;
+        nodes[N - 1 - i] = x;
+        weights[i] = w;
+        weights[N - 1 - i] = w;
+    }
+    (nodes, weights)
+}
+
+fn precompute_nurbs_length_samples(nc: &NurbsCurve2d) -> Result<Vec<NurbsQuadSample>, SketchError> {
+    let p = nc.degree();
+    let knots = nc.knots();
+    let ctrl = nc.control_points();
+    let n = ctrl.len();
+    let (t0, t1) = nc.domain();
+
+    let mut breaks = Vec::new();
+    breaks.push(t0);
+    for &k in knots {
+        if k > t0 + 1e-14
+            && k < t1 - 1e-14
+            && let Some(&last) = breaks.last()
+            && (k - last).abs() > 1e-14
+        {
+            breaks.push(k);
+        }
+    }
+    breaks.push(t1);
+
+    let (nodes, gl_weights) = gauss_legendre_16();
+    let mut samples = Vec::with_capacity((breaks.len().saturating_sub(1)) * 16);
+
+    for panel in breaks.windows(2) {
+        let ta = panel[0];
+        let tb = panel[1];
+        if tb - ta <= 1e-14 {
+            continue;
+        }
+        let ht = 0.5 * (tb - ta);
+        let ct = 0.5 * (ta + tb);
+        for (&xt, &wt) in nodes.iter().zip(gl_weights.iter()) {
+            let u = (ct + ht * xt).clamp(t0, t1);
+            let span = find_span(n, p, u, knots)
+                .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))?;
+            let ders = ders_basis_funs(span, u, p, 1, knots)
+                .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))?;
+            let base = span - p;
+            let mut w0 = 0.0_f64;
+            let mut w1 = 0.0_f64;
+            for j in 0..=p {
+                let wj = ctrl[base + j][2];
+                w0 += ders[0][j] * wj;
+                w1 += ders[1][j] * wj;
+            }
+            if !w0.is_finite() || w0 <= 0.0 {
+                return Err(SketchError::DegenerateGeometry(format!(
+                    "non-positive NURBS weight {w0} at u={u}"
+                )));
+            }
+            let inv_w0_sq = 1.0 / (w0 * w0);
+            let mut r_prime = Vec::with_capacity(p + 1);
+            for j in 0..=p {
+                let wj = ctrl[base + j][2];
+                r_prime.push((ders[1][j] * wj * w0 - ders[0][j] * wj * w1) * inv_w0_sq);
+            }
+            samples.push(NurbsQuadSample {
+                weight: ht * wt,
+                base_ctrl: base,
+                r_prime,
+            });
+        }
+    }
+
+    Ok(samples)
 }
 
 #[derive(Debug, Clone)]
@@ -832,6 +1062,9 @@ enum SegmentVarSpan {
     Arc(usize),
     Circle(usize),
     Nurbs { base: usize, count: usize },
+    Ellipse(usize),
+    Slot(usize),
+    Polygon(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -860,6 +1093,7 @@ pub struct CompiledSketchSystem {
     pt_spans: BTreeMap<SketchPointId, Option<usize>>,
     seg_spans: BTreeMap<SketchSegmentId, SegmentVarSpan>,
     nurbs_templates: BTreeMap<SketchSegmentId, NurbsWritebackTemplate>,
+    polygon_sides: BTreeMap<SketchSegmentId, u32>,
 }
 
 impl CompiledSketchSystem {
@@ -872,6 +1106,7 @@ impl CompiledSketchSystem {
         let mut pt_spans = BTreeMap::new();
         let mut seg_spans = BTreeMap::new();
         let mut nurbs_templates = BTreeMap::new();
+        let mut polygon_sides = BTreeMap::new();
 
         for (&pid, pt) in &sketch.points {
             if pt.fixed {
@@ -957,6 +1192,62 @@ impl CompiledSketchSystem {
                         },
                     );
                 }
+                SketchSegmentKind::Ellipse {
+                    center,
+                    major_end,
+                    minor_radius,
+                } => {
+                    let base = vars.len();
+                    vars.extend_from_slice(&[
+                        center[0],
+                        center[1],
+                        major_end[0],
+                        major_end[1],
+                        *minor_radius,
+                    ]);
+                    is_radius_var.extend_from_slice(&[false, false, false, false, true]);
+                    is_sweep_var.extend_from_slice(&[false, false, false, false, false]);
+                    for _ in 0..5 {
+                        var_to_entity.push(SketchEntityRef::Segment(sid));
+                    }
+                    seg_spans.insert(sid, SegmentVarSpan::Ellipse(base));
+                }
+                SketchSegmentKind::Slot {
+                    center_a,
+                    center_b,
+                    radius,
+                } => {
+                    let base = vars.len();
+                    vars.extend_from_slice(&[
+                        center_a[0],
+                        center_a[1],
+                        center_b[0],
+                        center_b[1],
+                        *radius,
+                    ]);
+                    is_radius_var.extend_from_slice(&[false, false, false, false, true]);
+                    is_sweep_var.extend_from_slice(&[false, false, false, false, false]);
+                    for _ in 0..5 {
+                        var_to_entity.push(SketchEntityRef::Segment(sid));
+                    }
+                    seg_spans.insert(sid, SegmentVarSpan::Slot(base));
+                }
+                SketchSegmentKind::Polygon {
+                    center,
+                    radius,
+                    sides,
+                    rotation,
+                } => {
+                    let base = vars.len();
+                    vars.extend_from_slice(&[center[0], center[1], *radius, *rotation]);
+                    is_radius_var.extend_from_slice(&[false, false, true, false]);
+                    is_sweep_var.extend_from_slice(&[false, false, false, false]);
+                    for _ in 0..4 {
+                        var_to_entity.push(SketchEntityRef::Segment(sid));
+                    }
+                    seg_spans.insert(sid, SegmentVarSpan::Polygon(base));
+                    polygon_sides.insert(sid, *sides);
+                }
             }
         }
 
@@ -999,6 +1290,7 @@ impl CompiledSketchSystem {
             pt_spans,
             seg_spans,
             nurbs_templates,
+            polygon_sides,
         })
     }
 
@@ -1028,6 +1320,10 @@ impl CompiledSketchSystem {
                 Some(SegmentVarSpan::Nurbs { base, count }) => {
                     (*base..(*base + 2 * *count)).collect()
                 }
+                Some(SegmentVarSpan::Ellipse(b)) | Some(SegmentVarSpan::Slot(b)) => {
+                    vec![*b, b + 1, b + 2, b + 3, b + 4]
+                }
+                Some(SegmentVarSpan::Polygon(b)) => vec![*b, b + 1, b + 2, b + 3],
                 _ => Vec::new(),
             },
         }
@@ -1199,6 +1495,41 @@ impl CompiledSketchSystem {
                         seg.kind = SketchSegmentKind::Nurbs(nc);
                     }
                 }
+                SegmentVarSpan::Ellipse(b) => {
+                    let center = [self.vars[*b], self.vars[b + 1]];
+                    let major_end = [self.vars[b + 2], self.vars[b + 3]];
+                    let minor_radius = self.vars[b + 4];
+                    let kind = SketchSegmentKind::Ellipse {
+                        center,
+                        major_end,
+                        minor_radius,
+                    };
+                    kind.validate()?;
+                    seg.kind = kind;
+                }
+                SegmentVarSpan::Slot(b) => {
+                    let center_a = [self.vars[*b], self.vars[b + 1]];
+                    let center_b = [self.vars[b + 2], self.vars[b + 3]];
+                    let radius = self.vars[b + 4];
+                    let kind = SketchSegmentKind::Slot {
+                        center_a,
+                        center_b,
+                        radius,
+                    };
+                    kind.validate()?;
+                    seg.kind = kind;
+                }
+                SegmentVarSpan::Polygon(b) => {
+                    let sides = self.polygon_sides.get(&sid).copied().unwrap_or(3);
+                    let kind = SketchSegmentKind::Polygon {
+                        center: [self.vars[*b], self.vars[b + 1]],
+                        radius: self.vars[b + 2],
+                        sides,
+                        rotation: self.vars[b + 3],
+                    };
+                    kind.validate()?;
+                    seg.kind = kind;
+                }
             }
         }
         Ok(())
@@ -1209,7 +1540,11 @@ impl CompiledSketchSystem {
         for seg in sketch.segments.values() {
             match seg.kind {
                 SketchSegmentKind::Line { .. } | SketchSegmentKind::Circle { .. } => {}
-                SketchSegmentKind::Arc { .. } | SketchSegmentKind::Nurbs(_) => return false,
+                SketchSegmentKind::Arc { .. }
+                | SketchSegmentKind::Nurbs(_)
+                | SketchSegmentKind::Ellipse { .. }
+                | SketchSegmentKind::Slot { .. }
+                | SketchSegmentKind::Polygon { .. } => return false,
             }
         }
         for entry in sketch.constraints.values() {
@@ -1334,17 +1669,38 @@ impl ExprBuilder<'_> {
                     .ok_or_else(|| SketchError::UnknownEntity(format!("{sid}")))?;
                 match (&seg.kind, span) {
                     (SketchSegmentKind::Arc { center, .. }, SegmentVarSpan::Fixed)
-                    | (SketchSegmentKind::Circle { center, .. }, SegmentVarSpan::Fixed) => {
+                    | (SketchSegmentKind::Circle { center, .. }, SegmentVarSpan::Fixed)
+                    | (SketchSegmentKind::Ellipse { center, .. }, SegmentVarSpan::Fixed)
+                    | (SketchSegmentKind::Polygon { center, .. }, SegmentVarSpan::Fixed) => {
                         Ok(PointExpr::Cartesian {
                             x: ScalarExpr::Const(center[0]),
                             y: ScalarExpr::Const(center[1]),
                         })
                     }
+                    (
+                        SketchSegmentKind::Slot {
+                            center_a, center_b, ..
+                        },
+                        SegmentVarSpan::Fixed,
+                    ) => Ok(PointExpr::Cartesian {
+                        x: ScalarExpr::Const(0.5 * (center_a[0] + center_b[0])),
+                        y: ScalarExpr::Const(0.5 * (center_a[1] + center_b[1])),
+                    }),
                     (SketchSegmentKind::Arc { .. }, SegmentVarSpan::Arc(b))
-                    | (SketchSegmentKind::Circle { .. }, SegmentVarSpan::Circle(b)) => {
+                    | (SketchSegmentKind::Circle { .. }, SegmentVarSpan::Circle(b))
+                    | (SketchSegmentKind::Ellipse { .. }, SegmentVarSpan::Ellipse(b))
+                    | (SketchSegmentKind::Polygon { .. }, SegmentVarSpan::Polygon(b)) => {
                         Ok(PointExpr::Cartesian {
                             x: ScalarExpr::Var(*b),
                             y: ScalarExpr::Var(b + 1),
+                        })
+                    }
+                    (SketchSegmentKind::Slot { .. }, SegmentVarSpan::Slot(b)) => {
+                        Ok(PointExpr::Midpoint {
+                            ax: ScalarExpr::Var(*b),
+                            ay: ScalarExpr::Var(b + 1),
+                            bx: ScalarExpr::Var(b + 2),
+                            by: ScalarExpr::Var(b + 3),
                         })
                     }
                     _ => Err(SketchError::InvalidOperation(format!(
@@ -1438,6 +1794,99 @@ impl ExprBuilder<'_> {
                     y: ScalarExpr::Var(base + 2 * idx + 1),
                 })
             }
+            (SketchSegmentKind::Ellipse { major_end, .. }, SegmentVarSpan::Fixed) => {
+                Ok(PointExpr::Cartesian {
+                    x: ScalarExpr::Const(major_end[0]),
+                    y: ScalarExpr::Const(major_end[1]),
+                })
+            }
+            (SketchSegmentKind::Ellipse { .. }, SegmentVarSpan::Ellipse(b)) => {
+                Ok(PointExpr::Cartesian {
+                    x: ScalarExpr::Var(b + 2),
+                    y: ScalarExpr::Var(b + 3),
+                })
+            }
+            (
+                SketchSegmentKind::Polygon {
+                    center,
+                    radius,
+                    rotation,
+                    ..
+                },
+                SegmentVarSpan::Fixed,
+            ) => {
+                let (s, c) = rotation.sin_cos();
+                Ok(PointExpr::Cartesian {
+                    x: ScalarExpr::Const(center[0] + radius * c),
+                    y: ScalarExpr::Const(center[1] + radius * s),
+                })
+            }
+            (SketchSegmentKind::Polygon { .. }, SegmentVarSpan::Polygon(b)) => {
+                Ok(PointExpr::ArcPoint {
+                    cx: ScalarExpr::Var(*b),
+                    cy: ScalarExpr::Var(b + 1),
+                    r: ScalarExpr::Var(b + 2),
+                    start_angle: ScalarExpr::Var(b + 3),
+                    sweep: ScalarExpr::Const(0.0),
+                    frac: 0.0,
+                })
+            }
+            _ => Err(SketchError::UnknownEntity(format!("{sid}"))),
+        }
+    }
+
+    fn nurbs_endpoint_tangent_pair(
+        &self,
+        sid: SketchSegmentId,
+        at_end: bool,
+    ) -> Result<(PointExpr, PointExpr), SketchError> {
+        let seg = self.sketch.get_segment(sid)?;
+        let span = self
+            .seg_spans
+            .get(&sid)
+            .ok_or_else(|| SketchError::UnknownEntity(format!("{sid}")))?;
+        let SketchSegmentKind::Nurbs(nc) = &seg.kind else {
+            return Err(SketchError::InvalidOperation(format!(
+                "expected NURBS segment, got {sid}"
+            )));
+        };
+        let ctrl = nc.control_points();
+        let count = ctrl.len();
+        if count < 2 {
+            return Err(SketchError::DegenerateGeometry(format!(
+                "NURBS {sid} has fewer than 2 control points"
+            )));
+        }
+        let (i0, i1) = if at_end {
+            (count - 2, count - 1)
+        } else {
+            (0, 1)
+        };
+        match span {
+            SegmentVarSpan::Fixed => {
+                let p0 = [ctrl[i0][0] / ctrl[i0][2], ctrl[i0][1] / ctrl[i0][2]];
+                let p1 = [ctrl[i1][0] / ctrl[i1][2], ctrl[i1][1] / ctrl[i1][2]];
+                Ok((
+                    PointExpr::Cartesian {
+                        x: ScalarExpr::Const(p0[0]),
+                        y: ScalarExpr::Const(p0[1]),
+                    },
+                    PointExpr::Cartesian {
+                        x: ScalarExpr::Const(p1[0]),
+                        y: ScalarExpr::Const(p1[1]),
+                    },
+                ))
+            }
+            SegmentVarSpan::Nurbs { base, .. } => Ok((
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Var(base + 2 * i0),
+                    y: ScalarExpr::Var(base + 2 * i0 + 1),
+                },
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Var(base + 2 * i1),
+                    y: ScalarExpr::Var(base + 2 * i1 + 1),
+                },
+            )),
             _ => Err(SketchError::UnknownEntity(format!("{sid}"))),
         }
     }
@@ -1526,6 +1975,35 @@ impl ExprBuilder<'_> {
                     r: ScalarExpr::Var(b + 2),
                 })
             }
+            (SketchSegmentKind::Nurbs(nc), SegmentVarSpan::Fixed) => {
+                let ctrl = nc.control_points();
+                let mut ctrl_x = Vec::with_capacity(ctrl.len());
+                let mut ctrl_y = Vec::with_capacity(ctrl.len());
+                for &[wu, wv, w] in ctrl {
+                    ctrl_x.push(ScalarExpr::Const(wu / w));
+                    ctrl_y.push(ScalarExpr::Const(wv / w));
+                }
+                let samples = precompute_nurbs_length_samples(nc)?;
+                Ok(LengthSqExpr::Nurbs {
+                    ctrl_x,
+                    ctrl_y,
+                    samples,
+                })
+            }
+            (SketchSegmentKind::Nurbs(nc), SegmentVarSpan::Nurbs { base, count }) => {
+                let mut ctrl_x = Vec::with_capacity(*count);
+                let mut ctrl_y = Vec::with_capacity(*count);
+                for i in 0..*count {
+                    ctrl_x.push(ScalarExpr::Var(base + 2 * i));
+                    ctrl_y.push(ScalarExpr::Var(base + 2 * i + 1));
+                }
+                let samples = precompute_nurbs_length_samples(nc)?;
+                Ok(LengthSqExpr::Nurbs {
+                    ctrl_x,
+                    ctrl_y,
+                    samples,
+                })
+            }
             _ => Err(SketchError::InvalidOperation(format!(
                 "equal-length unsupported for {sid}"
             ))),
@@ -1557,6 +2035,8 @@ impl ExprBuilder<'_> {
                         Some(SegmentVarSpan::Arc(b)) => (*b, 5),
                         Some(SegmentVarSpan::Circle(b)) => (*b, 3),
                         Some(SegmentVarSpan::Nurbs { base, count }) => (*base, 2 * *count),
+                        Some(SegmentVarSpan::Ellipse(b)) | Some(SegmentVarSpan::Slot(b)) => (*b, 5),
+                        Some(SegmentVarSpan::Polygon(b)) => (*b, 4),
                         _ => (0, 0),
                     };
                     for offset in 0..count {
@@ -1702,6 +2182,88 @@ impl ExprBuilder<'_> {
                             external,
                         }));
                     }
+                    (
+                        SketchSegmentKind::Nurbs(_),
+                        SketchSegmentKind::Line { start: l0, end: l1 },
+                    ) => {
+                        let n0 = k1.start_point()?;
+                        let n1 = k1.end_point()?;
+                        let at_end = point_to_line_seg_dist(n1, *l0, *l1)
+                            < point_to_line_seg_dist(n0, *l0, *l1);
+                        let l_nurbs = self.nurbs_endpoint_tangent_pair(s1, at_end)?;
+                        let l_line = self.line_endpoints(s2)?;
+                        out.push(CompiledEquation::new(EquationKind::Parallel {
+                            l1: l_nurbs,
+                            l2: l_line,
+                        }));
+                    }
+                    (
+                        SketchSegmentKind::Line { start: l0, end: l1 },
+                        SketchSegmentKind::Nurbs(_),
+                    ) => {
+                        let n0 = k2.start_point()?;
+                        let n1 = k2.end_point()?;
+                        let at_end = point_to_line_seg_dist(n1, *l0, *l1)
+                            < point_to_line_seg_dist(n0, *l0, *l1);
+                        let l_nurbs = self.nurbs_endpoint_tangent_pair(s2, at_end)?;
+                        let l_line = self.line_endpoints(s1)?;
+                        out.push(CompiledEquation::new(EquationKind::Parallel {
+                            l1: l_line,
+                            l2: l_nurbs,
+                        }));
+                    }
+                    (SketchSegmentKind::Nurbs(_), SketchSegmentKind::Arc { .. }) => {
+                        let (n_end, a_end) = closest_endpoint_pair(k1, k2)?;
+                        let l_nurbs = self.nurbs_endpoint_tangent_pair(s1, n_end)?;
+                        let arc_center = self.point_handle(PointHandle::SegmentCenter(s2))?;
+                        let arc_pt = self.segment_endpoint(s2, a_end)?;
+                        out.push(CompiledEquation::new(EquationKind::Perpendicular {
+                            l1: l_nurbs,
+                            l2: (arc_center, arc_pt),
+                        }));
+                    }
+                    (SketchSegmentKind::Arc { .. }, SketchSegmentKind::Nurbs(_)) => {
+                        let (a_end, n_end) = closest_endpoint_pair(k1, k2)?;
+                        let l_nurbs = self.nurbs_endpoint_tangent_pair(s2, n_end)?;
+                        let arc_center = self.point_handle(PointHandle::SegmentCenter(s1))?;
+                        let arc_pt = self.segment_endpoint(s1, a_end)?;
+                        out.push(CompiledEquation::new(EquationKind::Perpendicular {
+                            l1: l_nurbs,
+                            l2: (arc_center, arc_pt),
+                        }));
+                    }
+                    (SketchSegmentKind::Nurbs(_), SketchSegmentKind::Circle { center, radius }) => {
+                        let n0 = k1.start_point()?;
+                        let n1 = k1.end_point()?;
+                        let at_end = (dist2(n1, *center) - radius).abs()
+                            < (dist2(n0, *center) - radius).abs();
+                        let l_nurbs = self.nurbs_endpoint_tangent_pair(s1, at_end)?;
+                        let circ_center = self.point_handle(PointHandle::SegmentCenter(s2))?;
+                        let nurbs_pt = self.segment_endpoint(s1, at_end)?;
+                        out.push(CompiledEquation::new(EquationKind::Perpendicular {
+                            l1: l_nurbs,
+                            l2: (circ_center, nurbs_pt),
+                        }));
+                    }
+                    (SketchSegmentKind::Circle { center, radius }, SketchSegmentKind::Nurbs(_)) => {
+                        let n0 = k2.start_point()?;
+                        let n1 = k2.end_point()?;
+                        let at_end = (dist2(n1, *center) - radius).abs()
+                            < (dist2(n0, *center) - radius).abs();
+                        let l_nurbs = self.nurbs_endpoint_tangent_pair(s2, at_end)?;
+                        let circ_center = self.point_handle(PointHandle::SegmentCenter(s1))?;
+                        let nurbs_pt = self.segment_endpoint(s2, at_end)?;
+                        out.push(CompiledEquation::new(EquationKind::Perpendicular {
+                            l1: l_nurbs,
+                            l2: (circ_center, nurbs_pt),
+                        }));
+                    }
+                    (SketchSegmentKind::Nurbs(_), SketchSegmentKind::Nurbs(_)) => {
+                        let (e1, e2) = closest_endpoint_pair(k1, k2)?;
+                        let l1 = self.nurbs_endpoint_tangent_pair(s1, e1)?;
+                        let l2 = self.nurbs_endpoint_tangent_pair(s2, e2)?;
+                        out.push(CompiledEquation::new(EquationKind::Parallel { l1, l2 }));
+                    }
                     _ => {
                         return Err(SketchError::InvalidOperation(
                             "tangent constraint unsupported for segment pair".to_string(),
@@ -1843,6 +2405,38 @@ impl ExprBuilder<'_> {
     }
 }
 
+#[inline]
+fn point_to_line_seg_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return dist2(p, a);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    dist2(p, [a[0] + t * dx, a[1] + t * dy])
+}
+
+fn closest_endpoint_pair(
+    a: &SketchSegmentKind,
+    b: &SketchSegmentKind,
+) -> Result<(bool, bool), SketchError> {
+    let a_pts = [a.start_point()?, a.end_point()?];
+    let b_pts = [b.start_point()?, b.end_point()?];
+    let mut best = (false, false);
+    let mut best_d = f64::INFINITY;
+    for (ia, &pa) in a_pts.iter().enumerate() {
+        for (ib, &pb) in b_pts.iter().enumerate() {
+            let d = dist2(pa, pb);
+            if d < best_d {
+                best_d = d;
+                best = (ia == 1, ib == 1);
+            }
+        }
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::FRAC_PI_4;
@@ -1893,6 +2487,56 @@ mod tests {
             l1,
         ))?;
         sk.add_constraint(SketchConstraint::Radius(circ, 2.0))?;
+
+        let compiled = CompiledSketchSystem::compile(&sk)?;
+        let eqs: Vec<usize> = (0..compiled.num_equations()).collect();
+        let vars: Vec<usize> = (0..compiled.num_vars()).collect();
+        let (_, j_ana) = compiled.eval_residual_and_jacobian(&compiled.vars, &eqs, &vars);
+        let j_fd = compiled.eval_finite_diff_jacobian(&compiled.vars, &eqs, &vars, 1e-6);
+
+        assert_eq!(j_ana.len(), j_fd.len());
+        for (a, b) in j_ana.iter().zip(&j_fd) {
+            let tol = 1e-5 * (1.0 + b.abs());
+            assert!((a - b).abs() < tol, "analytic {a} != fd {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn analytic_jacobian_matches_finite_differences_for_nurbs_constraints()
+    -> Result<(), SketchError> {
+        use cadr::nurbs::NurbsCurve2d;
+
+        let mut sk = Sketch2d::xy();
+        let line = sk.add_line([0.0, 0.0], [3.0, 1.5], false, false)?;
+        let arc = sk.add_arc([6.0, 1.0], 2.0, 0.3, 1.2, false, false)?;
+        let circ = sk.add_circle([10.0, 4.0], 2.5, false, false)?;
+
+        // Rational cubic NURBS (non-unit interior weights) to exercise full rational derivative.
+        let nc_a = NurbsCurve2d::from_cartesian_weights(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            &[[3.0, 1.5], [4.2, 2.8], [6.5, 3.1], [7.8, 2.0]],
+            &[1.0, 1.3, 0.85, 1.0],
+        )
+        .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))?;
+        let nc_b = NurbsCurve2d::from_cartesian_weights(
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            &[[7.8, 2.0], [8.6, 1.4], [9.2, 2.6], [10.4, 3.2], [11.5, 2.1]],
+            &[1.0, 1.0, 1.2, 0.9, 1.0],
+        )
+        .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))?;
+
+        let n_a = sk.add_nurbs(nc_a, false, false)?;
+        let n_b = sk.add_nurbs(nc_b, false, false)?;
+
+        sk.add_constraint(SketchConstraint::Tangent(line, n_a))?;
+        sk.add_constraint(SketchConstraint::Tangent(arc, n_a))?;
+        sk.add_constraint(SketchConstraint::Tangent(circ, n_b))?;
+        sk.add_constraint(SketchConstraint::Tangent(n_a, n_b))?;
+        sk.add_constraint(SketchConstraint::EqualLength(n_a, line))?;
+        sk.add_constraint(SketchConstraint::EqualLength(n_b, arc))?;
 
         let compiled = CompiledSketchSystem::compile(&sk)?;
         let eqs: Vec<usize> = (0..compiled.num_equations()).collect();

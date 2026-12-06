@@ -9,7 +9,10 @@ use cadr::nurbs::NurbsCurve2d;
 use cadr::predicates::{Orientation, orient2d, segments_intersect_2d};
 
 use crate::error::SketchError;
-use crate::geometry::{DEGEN_LEN_TOL, Sketch2d, SketchSegmentKind, dist2};
+use crate::geometry::{
+    DEGEN_LEN_TOL, Sketch2d, SketchSegmentKind, dist2, ellipse_to_nurbs, polygon_boundary_segments,
+    slot_boundary_segments,
+};
 use crate::ids::{ProfileRegionId, SketchSegmentId};
 
 pub(crate) const SNAP_TOL: f64 = 1e-8;
@@ -33,7 +36,7 @@ pub struct ExtractedProfile {
 /// CCW faces on a deterministic half-edge graph, classifies outer/hole loops by point-in-loop
 /// nesting, and returns validated [`ExtractedProfile`] regions ordered deterministically.
 pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, SketchError> {
-    let mut active_segs: Vec<(SketchSegmentId, &SketchSegmentKind)> = Vec::new();
+    let mut active_segs: Vec<(SketchSegmentId, SketchSegmentKind)> = Vec::new();
     let mut max_seg_id: u32 = 0;
 
     for (&sid, seg) in &sketch.segments {
@@ -42,7 +45,38 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
             continue;
         }
         seg.kind.validate()?;
-        active_segs.push((sid, &seg.kind));
+        match &seg.kind {
+            SketchSegmentKind::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                let nc = ellipse_to_nurbs(*center, *major_end, *minor_radius)?;
+                active_segs.push((sid, SketchSegmentKind::Nurbs(nc)));
+            }
+            SketchSegmentKind::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                for piece in slot_boundary_segments(*center_a, *center_b, *radius)? {
+                    active_segs.push((sid, piece));
+                }
+            }
+            SketchSegmentKind::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                for piece in polygon_boundary_segments(*center, *radius, *sides, *rotation)? {
+                    active_segs.push((sid, piece));
+                }
+            }
+            other => {
+                active_segs.push((sid, other.clone()));
+            }
+        }
     }
 
     if active_segs.is_empty() {
@@ -60,7 +94,7 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
 
     for i in 0..n_segs {
         for j in (i + 1)..n_segs {
-            let hits = segment_intersections(active_segs[i].1, active_segs[j].1)?;
+            let hits = segment_intersections(&active_segs[i].1, &active_segs[j].1)?;
             for (ta, tb, _) in hits {
                 splits[i].push(ta);
                 splits[j].push(tb);
@@ -71,7 +105,8 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
     let mut isolated_loops: Vec<Vec<(ProfileSegment2d, SketchSegmentId)>> = Vec::new();
     let mut raw_pieces: Vec<(SketchSegmentId, ProfileSegment2d)> = Vec::new();
 
-    for (idx, &(sid, kind)) in active_segs.iter().enumerate() {
+    for (idx, (sid, kind)) in active_segs.iter().enumerate() {
+        let sid = *sid;
         match kind {
             SketchSegmentKind::Circle { center, radius } => {
                 let mut params = dedup_circle_params(&splits[idx], *radius);
@@ -158,6 +193,9 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
                     }
                 }
             }
+            SketchSegmentKind::Ellipse { .. }
+            | SketchSegmentKind::Slot { .. }
+            | SketchSegmentKind::Polygon { .. } => {}
         }
     }
 
@@ -1305,6 +1343,88 @@ mod tests {
         sk.add_line([5.0, 0.0], [5.0, 4.0], false, false)?;
         let res = extract_profiles(&sk);
         assert!(matches!(res, Err(SketchError::NoClosedProfile)));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_profiles_ellipse_slot_polygon_exact_area_and_winding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::f64::consts::TAU;
+
+        // 1. Rotated ellipse: area = pi * a * b.
+        let a = 4.0_f64;
+        let b = 2.25_f64;
+        let rot = 0.6_f64;
+        let (sr, cr) = rot.sin_cos();
+        let center = [2.0, -1.0];
+        let major_end = [center[0] + a * cr, center[1] + a * sr];
+        let mut sk_ell = Sketch2d::xy();
+        sk_ell.add_ellipse(center, major_end, b, false, false)?;
+        let ell_regions = extract_profiles(&sk_ell)?;
+        assert_eq!(ell_regions.len(), 1);
+        let expected_ell = PI * a * b;
+        assert!(ell_regions[0].profile.outer.signed_area()? > 0.0);
+        assert!((ell_regions[0].area - expected_ell).abs() < 1e-6);
+
+        let mut model = BrepModel::new();
+        let depth = 2.5;
+        let (solid_ell, _) = extrude_profile(
+            &mut model,
+            &ell_regions[0].profile,
+            ExtrudeConfig::new(depth, false, OriginFeature::new(10, 0)),
+        )?;
+        assert_eq!(model.check_manifold_and_euler(solid_ell)?.genus, 0);
+        let props_ell = model.mass_properties(solid_ell, 1.0)?;
+        assert!((props_ell.volume - expected_ell * depth).abs() < 1e-6);
+
+        // 2. Angled straight obround slot: area = 2 * L * r + pi * r^2.
+        let ca = [1.0_f64, 2.0_f64];
+        let cb = [7.0_f64, 5.0_f64];
+        let r = 1.4_f64;
+        let l_slot = (cb[0] - ca[0]).hypot(cb[1] - ca[1]);
+        let mut sk_slot = Sketch2d::xy();
+        sk_slot.add_slot(ca, cb, r, false, false)?;
+        let slot_regions = extract_profiles(&sk_slot)?;
+        assert_eq!(slot_regions.len(), 1);
+        assert_eq!(slot_regions[0].profile.outer.segments.len(), 4);
+        let expected_slot = 2.0 * l_slot * r + PI * r * r;
+        assert!(slot_regions[0].profile.outer.signed_area()? > 0.0);
+        assert!((slot_regions[0].area - expected_slot).abs() < 1e-6);
+
+        let (solid_slot, _) = extrude_profile(
+            &mut model,
+            &slot_regions[0].profile,
+            ExtrudeConfig::new(depth, false, OriginFeature::new(11, 0)),
+        )?;
+        assert_eq!(model.check_manifold_and_euler(solid_slot)?.genus, 0);
+        let props_slot = model.mass_properties(solid_slot, 1.0)?;
+        assert!((props_slot.volume - expected_slot * depth).abs() < 1e-6);
+
+        // 3. Regular polygons (pentagon & hexagon): area = 0.5 * n * R^2 * sin(2*pi/n).
+        for sides in [5_u32, 6_u32] {
+            let radius = 3.5_f64;
+            let mut sk_poly = Sketch2d::xy();
+            sk_poly.add_polygon([-1.5, 2.5], radius, sides, 0.35, false, false)?;
+            let poly_regions = extract_profiles(&sk_poly)?;
+            assert_eq!(poly_regions.len(), 1);
+            assert_eq!(poly_regions[0].profile.outer.segments.len(), sides as usize);
+            let n = sides as f64;
+            let expected_poly = 0.5 * n * radius * radius * (TAU / n).sin();
+            assert!(poly_regions[0].profile.outer.signed_area()? > 0.0);
+            assert!((poly_regions[0].area - expected_poly).abs() < 1e-6);
+        }
+
+        // 4. Nested hole: rotated ellipse inside a regular hexagon.
+        let hex_r = 10.0_f64;
+        let mut sk_nested = Sketch2d::xy();
+        sk_nested.add_polygon([0.0, 0.0], hex_r, 6, 0.2, false, false)?;
+        sk_nested.add_ellipse([0.0, 0.0], [3.0, 0.0], 1.5, false, false)?;
+        let nested_regions = extract_profiles(&sk_nested)?;
+        assert_eq!(nested_regions.len(), 1);
+        assert_eq!(nested_regions[0].profile.holes.len(), 1);
+        assert!(nested_regions[0].profile.holes[0].signed_area()? < 0.0);
+        let expected_nested = 0.5 * 6.0 * hex_r * hex_r * (TAU / 6.0).sin() - PI * 3.0 * 1.5;
+        assert!((nested_regions[0].area - expected_nested).abs() < 1e-6);
         Ok(())
     }
 }

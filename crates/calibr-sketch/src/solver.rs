@@ -828,7 +828,11 @@ where
                 })?;
                 circle_map.insert(sid, id);
             }
-            SketchSegmentKind::Arc { .. } | SketchSegmentKind::Nurbs(_) => {
+            SketchSegmentKind::Arc { .. }
+            | SketchSegmentKind::Nurbs(_)
+            | SketchSegmentKind::Ellipse { .. }
+            | SketchSegmentKind::Slot { .. }
+            | SketchSegmentKind::Polygon { .. } => {
                 return Err(SketchError::InvalidOperation(
                     "direct cadr delegation requires line/circle/point entities only".to_string(),
                 ));
@@ -1328,10 +1332,10 @@ fn validate_dtype_and_config<R: Runtime<DType = DType>>(
 fn effective_step_tolerances(cfg: &SketchSolverConfig, dtype: DType) -> (f64, f64) {
     let res_tol = cfg
         .residual_tol
-        .max(if dtype == DType::F32 { 1e-6 } else { 0.0 });
+        .max(if dtype == DType::F32 { 1e-8 } else { 0.0 });
     let step_tol = cfg
         .step_tol
-        .max(if dtype == DType::F32 { 1e-7 } else { 0.0 });
+        .max(if dtype == DType::F32 { 1e-9 } else { 0.0 });
     (res_tol, step_tol)
 }
 
@@ -1668,6 +1672,112 @@ mod tests {
         assert!(!sk.is_dirty());
         assert!(commit_rep.residual_norm < 1e-9);
         assert!((dist2([0.0, 0.0], sk.get_point(p1)?.xy) - 5.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn solve_nurbs_tangent_line_f64_and_f32() -> Result<(), Box<dyn std::error::Error>> {
+        use cadr::nurbs::NurbsCurve2d;
+
+        let client = cpu_client();
+        let cfg = SketchSolverConfig::default();
+
+        for dtype in [DType::F64, DType::F32] {
+            let mut sk = Sketch2d::xy();
+            let line = sk.add_line([0.0, 0.0], [4.0, 3.0], true, false)?;
+            let nc = NurbsCurve2d::from_cartesian_weights(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                &[[4.2, 2.7], [5.8, 5.9], [8.5, 5.5], [10.0, 2.0]],
+                &[1.0, 1.0, 1.0, 1.0],
+            )?;
+            let nurbs = sk.add_nurbs(nc, false, false)?;
+
+            sk.add_constraint(SketchConstraint::Coincident(
+                PointHandle::SegmentEnd(line),
+                PointHandle::SegmentStart(nurbs),
+            ))?;
+            sk.add_constraint(SketchConstraint::Tangent(line, nurbs))?;
+
+            let rep = solve_sketch::<CpuRuntime>(&mut sk, &client, dtype, &cfg)?;
+            assert!(
+                rep.residual_norm < 1e-7,
+                "dtype={dtype:?} residual_norm={} >= 1e-7",
+                rep.residual_norm
+            );
+
+            let start = sk.get_segment(nurbs)?.kind.start_point()?;
+            assert!(dist2(start, [4.0, 3.0]) < 1e-7);
+
+            let t_line = sk.get_segment(line)?.kind.unit_tangent(1.0)?;
+            let t_nurbs = sk.get_segment(nurbs)?.kind.unit_tangent(0.0)?;
+            let cross = (t_line[0] * t_nurbs[1] - t_line[1] * t_nurbs[0]).abs();
+            assert!(
+                cross < 1e-7,
+                "dtype={dtype:?} tangent cross={cross} >= 1e-7"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn solve_nurbs_equal_length_line_and_arc_f64_and_f32() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use cadr::nurbs::NurbsCurve2d;
+
+        let client = cpu_client();
+        let cfg = SketchSolverConfig::default();
+
+        for dtype in [DType::F64, DType::F32] {
+            // 1. Cubic NURBS equal length to fixed line of length 10.0.
+            let mut sk_line = Sketch2d::xy();
+            let line = sk_line.add_line([0.0, 0.0], [10.0, 0.0], true, false)?;
+            let nc_line = NurbsCurve2d::from_cartesian_weights(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                &[[0.0, 2.0], [2.5, 5.2], [5.5, 4.8], [8.0, 2.0]],
+                &[1.0, 1.0, 1.0, 1.0],
+            )?;
+            let nurbs_l = sk_line.add_nurbs(nc_line, false, false)?;
+            sk_line.add_constraint(SketchConstraint::EqualLength(nurbs_l, line))?;
+
+            let rep_l = solve_sketch::<CpuRuntime>(&mut sk_line, &client, dtype, &cfg)?;
+            assert!(
+                rep_l.residual_norm < 1e-7,
+                "line equal-length dtype={dtype:?} residual_norm={} >= 1e-7",
+                rep_l.residual_norm
+            );
+            let len_l = sk_line.get_segment(nurbs_l)?.kind.length()?;
+            assert!(
+                (len_l - 10.0).abs() < 1e-7,
+                "line equal-length dtype={dtype:?} len={len_l}"
+            );
+
+            // 2. Cubic NURBS equal length to fixed circular arc of radius 4.0, sweep PI/2 (L = 2*PI).
+            let mut sk_arc = Sketch2d::xy();
+            let arc = sk_arc.add_arc([0.0, 0.0], 4.0, 0.0, FRAC_PI_2, true, false)?;
+            let nc_arc = NurbsCurve2d::from_cartesian_weights(
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                &[[0.0, 0.0], [2.0, 3.0], [4.5, 2.5], [6.5, 0.5]],
+                &[1.0, 1.1, 0.9, 1.0],
+            )?;
+            let nurbs_a = sk_arc.add_nurbs(nc_arc, false, false)?;
+            sk_arc.add_constraint(SketchConstraint::EqualLength(nurbs_a, arc))?;
+
+            let rep_a = solve_sketch::<CpuRuntime>(&mut sk_arc, &client, dtype, &cfg)?;
+            assert!(
+                rep_a.residual_norm < 1e-7,
+                "arc equal-length dtype={dtype:?} residual_norm={} >= 1e-7",
+                rep_a.residual_norm
+            );
+            let expected_arc_len = 2.0 * PI;
+            let len_a = sk_arc.get_segment(nurbs_a)?.kind.length()?;
+            assert!(
+                (len_a - expected_arc_len).abs() < 1e-7,
+                "arc equal-length dtype={dtype:?} len={len_a} expected={expected_arc_len}"
+            );
+        }
         Ok(())
     }
 }

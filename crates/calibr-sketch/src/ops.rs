@@ -189,9 +189,12 @@ pub fn trim_segment(
                 },
             )?;
         }
-        SketchSegmentKind::Nurbs(_) => {
+        SketchSegmentKind::Nurbs(_)
+        | SketchSegmentKind::Ellipse { .. }
+        | SketchSegmentKind::Slot { .. }
+        | SketchSegmentKind::Polygon { .. } => {
             return Err(SketchError::InvalidOperation(
-                "trim_segment does not support NURBS curves".to_string(),
+                "trim_segment supports line, arc, and circle segments only".to_string(),
             ));
         }
     }
@@ -399,9 +402,12 @@ pub fn offset_segments(
                     radius: new_r,
                 }
             }
-            SketchSegmentKind::Nurbs(_) => {
+            SketchSegmentKind::Nurbs(_)
+            | SketchSegmentKind::Ellipse { .. }
+            | SketchSegmentKind::Slot { .. }
+            | SketchSegmentKind::Polygon { .. } => {
                 return Err(SketchError::InvalidOperation(
-                    "offset_segments does not support NURBS segments".to_string(),
+                    "offset_segments supports line, arc, and circle segments only".to_string(),
                 ));
             }
         };
@@ -642,6 +648,41 @@ pub fn mirror_entities(
                     .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))?;
                 SketchSegmentKind::Nurbs(mirrored_nc)
             }
+            SketchSegmentKind::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => SketchSegmentKind::Ellipse {
+                center: reflect(*center),
+                major_end: reflect(*major_end),
+                minor_radius: *minor_radius,
+            },
+            SketchSegmentKind::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => SketchSegmentKind::Slot {
+                center_a: reflect(*center_a),
+                center_b: reflect(*center_b),
+                radius: *radius,
+            },
+            SketchSegmentKind::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                let c_ref = reflect(*center);
+                let (s, c) = rotation.sin_cos();
+                let v0_ref = reflect([center[0] + radius * c, center[1] + radius * s]);
+                let new_rot = (v0_ref[1] - c_ref[1]).atan2(v0_ref[0] - c_ref[0]);
+                SketchSegmentKind::Polygon {
+                    center: c_ref,
+                    radius: *radius,
+                    sides: *sides,
+                    rotation: new_rot,
+                }
+            }
         };
 
         let new_id = sketch.add_segment(mirrored_kind, false, orig_seg.is_construction)?;
@@ -679,6 +720,15 @@ pub fn mirror_entities(
                         axis_seg,
                     ))?;
                     sketch.add_constraint(SketchConstraint::EqualRadius(orig_id, new_id))?;
+                }
+                SketchSegmentKind::Ellipse { .. }
+                | SketchSegmentKind::Slot { .. }
+                | SketchSegmentKind::Polygon { .. } => {
+                    sketch.add_constraint(SketchConstraint::Symmetric(
+                        PointHandle::SegmentCenter(orig_id),
+                        PointHandle::SegmentCenter(new_id),
+                        axis_seg,
+                    ))?;
                 }
             }
         }
@@ -771,7 +821,10 @@ fn ray_segment_hits(
             *radius,
             Some((*start_angle, *sweep)),
         )),
-        SketchSegmentKind::Nurbs(_) => Ok(Vec::new()),
+        SketchSegmentKind::Nurbs(_)
+        | SketchSegmentKind::Ellipse { .. }
+        | SketchSegmentKind::Slot { .. }
+        | SketchSegmentKind::Polygon { .. } => Ok(Vec::new()),
     }
 }
 

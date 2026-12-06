@@ -1,0 +1,24 @@
+[package]
+name = "calibr-accel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Deterministic conditional rules engine and mechanical engineering design accelerators (gears, stepped shafts, VDI 2230 bolted joints, ISO 281 bearings, compression springs) for Calibr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+calibr-model = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["cadr/rayon"]
+cuda = ["cadr/cuda"]
+wgpu = ["cadr/wgpu"]
+
+[lints]
+workspace = true

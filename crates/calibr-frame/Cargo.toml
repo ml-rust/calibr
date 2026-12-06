@@ -1,0 +1,23 @@
+[package]
+name = "calibr-frame"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Structural steel profile catalog, 3D wireframe frame/weldment solid generator, and cut-list BOM for Calibr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = ["cadr/rayon"]
+cuda = ["cadr/cuda"]
+wgpu = ["cadr/wgpu"]
+
+[lints]
+workspace = true

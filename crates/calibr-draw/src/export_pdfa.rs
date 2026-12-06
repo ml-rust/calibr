@@ -32,29 +32,44 @@ const LAYER_ORDER: [DrawingLayer; 9] = [
 
 /// Exports `sheet` as a deterministic, self-contained ISO 19005-2 (`PDF/A-2b`) vector document.
 pub fn export_sheet_pdfa2b(sheet: &DrawingSheet) -> Result<Vec<u8>, DrawError> {
-    let [width_mm, height_mm] = sheet.size.dimensions_mm();
-    if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 0.0 || height_mm <= 0.0 {
+    export_sheets_pdfa2b(std::slice::from_ref(sheet))
+}
+
+/// Exports one or more `sheets` as a deterministic, multi-page ISO 19005-2 (`PDF/A-2b`) vector
+/// document with one `/Page` and Flate-compressed vector content stream per sheet.
+pub fn export_sheets_pdfa2b(sheets: &[DrawingSheet]) -> Result<Vec<u8>, DrawError> {
+    if sheets.is_empty() {
         return Err(DrawError::Export(
-            "drawing sheet dimensions must be finite and positive".to_string(),
+            "cannot export PDF/A-2b with zero drawing sheets".to_string(),
         ));
     }
 
-    let overlay = sheet.collect_sheet_overlay()?;
-    let raw_stream = build_content_stream(sheet, overlay)?;
-    let compressed_stream = zlib_compress(raw_stream.as_bytes())?;
+    let mut page_data: Vec<(f64, f64, Vec<u8>)> = Vec::with_capacity(sheets.len());
+    let mut total_stream_bytes = 0usize;
+    let mut id_hasher = blake3::Hasher::new();
+    id_hasher.update(b"calibr-pdfa2b-v1");
 
-    let xmp = build_xmp_metadata(sheet);
+    for sheet in sheets {
+        let [width_mm, height_mm] = sheet.size.dimensions_mm();
+        if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 0.0 || height_mm <= 0.0 {
+            return Err(DrawError::Export(
+                "drawing sheet dimensions must be finite and positive".to_string(),
+            ));
+        }
+        let overlay = sheet.collect_sheet_overlay()?;
+        let raw_stream = build_content_stream(sheet, overlay)?;
+        let compressed_stream = zlib_compress(raw_stream.as_bytes())?;
+        id_hasher.update(&width_mm.to_bits().to_le_bytes());
+        id_hasher.update(&height_mm.to_bits().to_le_bytes());
+        id_hasher.update(&compressed_stream);
+        total_stream_bytes += compressed_stream.len();
+        page_data.push((width_mm * MM_TO_PT, height_mm * MM_TO_PT, compressed_stream));
+    }
+
+    let xmp = build_xmp_metadata(&sheets[0]);
     let icc_raw = build_minimal_srgb_icc_profile();
     let icc_compressed = zlib_compress(&icc_raw)?;
 
-    let width_pt = width_mm * MM_TO_PT;
-    let height_pt = height_mm * MM_TO_PT;
-
-    let mut id_hasher = blake3::Hasher::new();
-    id_hasher.update(b"calibr-pdfa2b-v1");
-    id_hasher.update(&width_mm.to_bits().to_le_bytes());
-    id_hasher.update(&height_mm.to_bits().to_le_bytes());
-    id_hasher.update(&compressed_stream);
     id_hasher.update(xmp.as_bytes());
     id_hasher.update(&icc_compressed);
     let digest = id_hasher.finalize();
@@ -63,75 +78,99 @@ pub fn export_sheet_pdfa2b(sheet: &DrawingSheet) -> Result<Vec<u8>, DrawError> {
         let _ = write!(file_id, "{byte:02x}");
     }
 
-    let mut pdf = Vec::with_capacity(4096 + compressed_stream.len() + icc_compressed.len());
+    let page_count = page_data.len();
+    let meta_id = 3 + 2 * page_count;
+    let intent_id = meta_id + 1;
+    let icc_id = meta_id + 2;
+    let total_objects = icc_id;
+
+    let mut pdf = Vec::with_capacity(4096 + total_stream_bytes + icc_compressed.len());
     pdf.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
 
-    let mut offsets = [0usize; 8];
+    let mut offsets = vec![0usize; total_objects + 1];
 
     // Object 1: Catalog
     offsets[1] = pdf.len();
-    pdf.extend_from_slice(
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /OutputIntents [6 0 R] >>\nendobj\n",
+    let catalog_obj = format!(
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Metadata {meta_id} 0 R /OutputIntents [{intent_id} 0 R] >>\nendobj\n"
     );
+    pdf.extend_from_slice(catalog_obj.as_bytes());
 
     // Object 2: Pages
     offsets[2] = pdf.len();
-    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    let mut kids = String::new();
+    for idx in 0..page_count {
+        if idx > 0 {
+            kids.push(' ');
+        }
+        let page_obj_id = 3 + 2 * idx;
+        let _ = write!(kids, "{page_obj_id} 0 R");
+    }
+    let pages_obj =
+        format!("2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} >>\nendobj\n");
+    pdf.extend_from_slice(pages_obj.as_bytes());
 
-    // Object 3: Page (empty Resources: zero external font requirements)
-    offsets[3] = pdf.len();
-    let page_obj = format!(
-        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << >> /Contents 4 0 R >>\nendobj\n",
-        fmt_pdf_f64(width_pt),
-        fmt_pdf_f64(height_pt),
-    );
-    pdf.extend_from_slice(page_obj.as_bytes());
+    // Objects 3 .. 3 + 2*N - 1: alternating Page and Flate content stream per sheet
+    for (idx, (width_pt, height_pt, compressed_stream)) in page_data.into_iter().enumerate() {
+        let page_obj_id = 3 + 2 * idx;
+        let content_obj_id = page_obj_id + 1;
 
-    // Object 4: Flate-compressed vector content stream
-    offsets[4] = pdf.len();
-    let obj4_hdr = format!(
-        "4 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
-        compressed_stream.len()
-    );
-    pdf.extend_from_slice(obj4_hdr.as_bytes());
-    pdf.extend_from_slice(&compressed_stream);
-    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        offsets[page_obj_id] = pdf.len();
+        let page_obj = format!(
+            "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << >> /Contents {content_obj_id} 0 R >>\nendobj\n",
+            fmt_pdf_f64(width_pt),
+            fmt_pdf_f64(height_pt),
+        );
+        pdf.extend_from_slice(page_obj.as_bytes());
 
-    // Object 5: Uncompressed PDF/A-2b XMP metadata stream
-    offsets[5] = pdf.len();
-    let obj5_hdr = format!(
-        "5 0 obj\n<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+        offsets[content_obj_id] = pdf.len();
+        let content_hdr = format!(
+            "{content_obj_id} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            compressed_stream.len()
+        );
+        pdf.extend_from_slice(content_hdr.as_bytes());
+        pdf.extend_from_slice(&compressed_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    // Object meta_id: Uncompressed PDF/A-2b XMP metadata stream
+    offsets[meta_id] = pdf.len();
+    let meta_hdr = format!(
+        "{meta_id} 0 obj\n<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
         xmp.len()
     );
-    pdf.extend_from_slice(obj5_hdr.as_bytes());
+    pdf.extend_from_slice(meta_hdr.as_bytes());
     pdf.extend_from_slice(xmp.as_bytes());
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
-    // Object 6: OutputIntent (/GTS_PDFA2)
-    offsets[6] = pdf.len();
-    pdf.extend_from_slice(
-        b"6 0 obj\n<< /Type /OutputIntent /S /GTS_PDFA2 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile 7 0 R >>\nendobj\n",
+    // Object intent_id: OutputIntent (/GTS_PDFA2)
+    offsets[intent_id] = pdf.len();
+    let intent_obj = format!(
+        "{intent_id} 0 obj\n<< /Type /OutputIntent /S /GTS_PDFA2 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile {icc_id} 0 R >>\nendobj\n"
     );
+    pdf.extend_from_slice(intent_obj.as_bytes());
 
-    // Object 7: Embedded compressed sRGB ICC profile
-    offsets[7] = pdf.len();
-    let obj7_hdr = format!(
-        "7 0 obj\n<< /N 3 /Length {} /Filter /FlateDecode >>\nstream\n",
+    // Object icc_id: Embedded compressed sRGB ICC profile
+    offsets[icc_id] = pdf.len();
+    let icc_hdr = format!(
+        "{icc_id} 0 obj\n<< /N 3 /Length {} /Filter /FlateDecode >>\nstream\n",
         icc_compressed.len()
     );
-    pdf.extend_from_slice(obj7_hdr.as_bytes());
+    pdf.extend_from_slice(icc_hdr.as_bytes());
     pdf.extend_from_slice(&icc_compressed);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
+    let xref_size = total_objects + 1;
     let xref_offset = pdf.len();
-    pdf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
-    for &off in &offsets[1..=7] {
+    let xref_hdr = format!("xref\n0 {xref_size}\n0000000000 65535 f \n");
+    pdf.extend_from_slice(xref_hdr.as_bytes());
+    for &off in &offsets[1..=total_objects] {
         let entry = format!("{off:010} 00000 n \n");
         pdf.extend_from_slice(entry.as_bytes());
     }
 
     let trailer = format!(
-        "trailer\n<< /Size 8 /Root 1 0 R /ID [<{file_id}><{file_id}>] >>\nstartxref\n{xref_offset}\n%%EOF\n"
+        "trailer\n<< /Size {xref_size} /Root 1 0 R /ID [<{file_id}><{file_id}>] >>\nstartxref\n{xref_offset}\n%%EOF\n"
     );
     pdf.extend_from_slice(trailer.as_bytes());
 
@@ -586,6 +625,7 @@ fn vector_glyph_strokes(ch: char) -> GlyphDef {
         ],
         'Z' => &[&[(0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0)]],
         '-' => &[&[(0.1, 0.5), (0.9, 0.5)]],
+        '=' => &[&[(0.1, 0.35), (0.9, 0.35)], &[(0.1, 0.65), (0.9, 0.65)]],
         '+' => &[&[(0.1, 0.5), (0.9, 0.5)], &[(0.5, 0.15), (0.5, 0.85)]],
         '.' => &[&[
             (0.45, 0.0),
@@ -941,6 +981,105 @@ mod tests {
         assert!(txt.contains("/GTS_PDFA2"));
         assert!(txt.contains("/DestOutputProfile 7 0 R"));
         assert!(!txt.contains("/Font"));
+        Ok(())
+    }
+
+    #[test]
+    fn multipage_pdfa2b_and_bom_weld_surface_finish_rendering() -> Result<(), DrawError> {
+        use crate::annotations::{
+            BomTable, BomTableRow, LayDirection, SheetSize, SurfaceFinishCallout, WeldKind,
+            WeldSide, WeldSymbol,
+        };
+        use crate::export_svg::export_sheet_svg;
+
+        let mut sheet1 = DrawingSheet::new(
+            SheetSize::A3,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        sheet1.bom_tables.push(BomTable {
+            origin_mm: [20.0, 260.0],
+            rows: vec![
+                BomTableRow {
+                    item_no: 1,
+                    part_number: "CAL-1001".to_string(),
+                    description: "BASE PLATE".to_string(),
+                    material: "AL 6061-T6".to_string(),
+                    qty: 1,
+                },
+                BomTableRow {
+                    item_no: 2,
+                    part_number: "CAL-1002".to_string(),
+                    description: "GUSSET RIB".to_string(),
+                    material: "STEEL 1018".to_string(),
+                    qty: 4,
+                },
+            ],
+        });
+        sheet1.weld_symbols.push(WeldSymbol {
+            kind: WeldKind::Fillet,
+            side: WeldSide::ArrowSide,
+            size_mm: 6.0,
+            length_mm: Some(50.0),
+            all_around: true,
+            leader_target_mm: [120.0, 120.0],
+            reference_origin_mm: [145.0, 145.0],
+            tail_note: Some("GMAW".to_string()),
+        });
+        sheet1.surface_finishes.push(SurfaceFinishCallout {
+            pos_mm: [210.0, 140.0],
+            ra_um: 1.6,
+            lay: Some(LayDirection::Parallel),
+            machining_allowance_mm: Some(0.5),
+            removal_required: true,
+        });
+
+        let mut sheet2 = DrawingSheet::new(
+            SheetSize::A4,
+            ProjectionStandard::IsoFirstAngle,
+            PartMetadata {
+                part_number: "CAL-1002".to_string(),
+                title: "GUSSET DETAIL".to_string(),
+                ..PartMetadata::default()
+            },
+        );
+        sheet2.weld_symbols.push(WeldSymbol {
+            kind: WeldKind::Groove,
+            side: WeldSide::BothSides,
+            size_mm: 4.0,
+            length_mm: None,
+            all_around: false,
+            leader_target_mm: [80.0, 90.0],
+            reference_origin_mm: [105.0, 110.0],
+            tail_note: None,
+        });
+
+        // Verify SVG renders BOM table, weld symbol, and surface finish callout cleanly.
+        let svg1 = export_sheet_svg(&sheet1)?;
+        assert!(svg1.contains("BASE PLATE"));
+        assert!(svg1.contains("GUSSET RIB"));
+        assert!(svg1.contains("GMAW"));
+        assert!(svg1.contains("Ra 1.6"));
+        assert!(svg1.contains(">=<"));
+        assert!(svg1.contains(">0.5<"));
+
+        // Verify multi-page PDF/A-2b structure, /Count 2, xref size, and determinism.
+        let pdf_a = export_sheets_pdfa2b(&[sheet1.clone(), sheet2.clone()])?;
+        let pdf_b = export_sheets_pdfa2b(&[sheet1, sheet2])?;
+        assert_eq!(pdf_a, pdf_b);
+        assert!(pdf_a.starts_with(b"%PDF-1.7\n"));
+        assert!(pdf_a.ends_with(b"%%EOF\n"));
+        let txt = String::from_utf8_lossy(&pdf_a);
+        assert!(txt.contains("/Kids [3 0 R 5 0 R] /Count 2"));
+        assert!(txt.contains("3 0 obj\n<< /Type /Page /Parent 2 0 R"));
+        assert!(txt.contains("5 0 obj\n<< /Type /Page /Parent 2 0 R"));
+        assert!(txt.contains("xref\n0 10\n"));
+        assert!(txt.contains("/Size 10 /Root 1 0 R"));
+        assert!(txt.contains("/DestOutputProfile 9 0 R"));
+        assert!(!txt.contains("/Font"));
+
+        // Empty slice must error cleanly.
+        assert!(export_sheets_pdfa2b(&[]).is_err());
         Ok(())
     }
 }

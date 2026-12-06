@@ -11,7 +11,8 @@ use cadr::brep::{
 use cadr::nurbs::NurbsCurve2d;
 use calibr_step::{
     StepBody, StepBodyKind, StepError, StepExportConfig, StepImportConfig, StepLengthUnit,
-    StepPlacement, StepProtocol, StepRgb, export_solid_step, export_step, import_step,
+    StepPlacement, StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb, export_solid_step,
+    export_step, import_step,
 };
 
 fn assert_roundtrip_solid(
@@ -27,6 +28,7 @@ fn assert_roundtrip_solid(
         name: "roundtrip_part".to_string(),
         author: "calibr_test".to_string(),
         organization: "calibr".to_string(),
+        ..StepExportConfig::default()
     };
     let step_text = export_solid_step(model, solid, &exp_cfg)?;
     let doc = import_step(&step_text, &StepImportConfig::default())?;
@@ -154,6 +156,7 @@ fn inch_unit_conversion_and_export_determinism() -> Result<(), StepError> {
         name: "one_inch_cube".to_string(),
         author: "engineer".to_string(),
         organization: "calibr".to_string(),
+        ..StepExportConfig::default()
     };
 
     let step_a = export_solid_step(&model, inch_cube, &cfg)?;
@@ -656,4 +659,372 @@ fn importer_fuzz_500_malformed_inputs_never_panics() {
         }
         let _ = import_step(&s, &cfg);
     }
+}
+
+#[test]
+fn import_surface_of_linear_extrusion_revolution_and_offset() -> Result<(), StepError> {
+    let step = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('STEP AP242'),'2;1');
+FILE_NAME('swept_and_offset','2026-01-01T00:00:00',('calibr'),('calibr'),'calibr','calibr','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF_1_1_0'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#3=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2))REPRESENTATION_CONTEXT('','3D'));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=CARTESIAN_POINT('',(10.,5.,0.));
+#12=CARTESIAN_POINT('',(20.,0.,0.));
+#13=CARTESIAN_POINT('',(0.,0.,15.));
+#14=CARTESIAN_POINT('',(20.,0.,15.));
+#18=CARTESIAN_POINT('',(10.,5.,15.));
+#15=DIRECTION('',(0.,0.,1.));
+#16=DIRECTION('',(1.,0.,0.));
+#17=VECTOR('',#15,15.);
+#20=B_SPLINE_CURVE_WITH_KNOTS('',2,(#10,#11,#12),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+#21=SURFACE_OF_LINEAR_EXTRUSION('',#20,#17);
+#22=VERTEX_POINT('',#10);
+#23=VERTEX_POINT('',#12);
+#24=VERTEX_POINT('',#14);
+#25=VERTEX_POINT('',#13);
+#26=LINE('',#12,#17);
+#27=LINE('',#10,#17);
+#28=B_SPLINE_CURVE_WITH_KNOTS('',2,(#13,#18,#14),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+#29=EDGE_CURVE('',#22,#23,#20,.T.);
+#30=EDGE_CURVE('',#23,#24,#26,.T.);
+#31=EDGE_CURVE('',#25,#24,#28,.T.);
+#32=EDGE_CURVE('',#22,#25,#27,.T.);
+#33=ORIENTED_EDGE('',*,*,#29,.T.);
+#34=ORIENTED_EDGE('',*,*,#30,.T.);
+#35=ORIENTED_EDGE('',*,*,#31,.F.);
+#36=ORIENTED_EDGE('',*,*,#32,.F.);
+#37=EDGE_LOOP('',(#33,#34,#35,#36));
+#38=FACE_OUTER_BOUND('',#37,.T.);
+#39=ADVANCED_FACE('extruded_patch',(#38),#21,.T.);
+
+#50=CARTESIAN_POINT('',(10.,0.,0.));
+#51=CARTESIAN_POINT('',(12.,0.,10.));
+#52=CARTESIAN_POINT('',(10.,0.,20.));
+#53=B_SPLINE_CURVE_WITH_KNOTS('',2,(#50,#51,#52),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+#54=AXIS1_PLACEMENT('',#10,#15);
+#55=SURFACE_OF_REVOLUTION('',#53,#54);
+#56=VERTEX_POINT('',#50);
+#57=VERTEX_POINT('',#52);
+#58=EDGE_CURVE('',#56,#57,#53,.T.);
+#59=ORIENTED_EDGE('',*,*,#58,.T.);
+#60=ORIENTED_EDGE('',*,*,#58,.F.);
+#61=EDGE_LOOP('',(#59,#60));
+#62=FACE_OUTER_BOUND('',#61,.T.);
+#63=ADVANCED_FACE('revolved_patch',(#62),#55,.T.);
+
+#70=AXIS2_PLACEMENT_3D('',#10,#15,#16);
+#71=PLANE('',#70);
+#72=OFFSET_SURFACE('',#71,4.5,.F.);
+#73=CARTESIAN_POINT('',(0.,0.,4.5));
+#74=CARTESIAN_POINT('',(10.,0.,4.5));
+#75=CARTESIAN_POINT('',(10.,10.,4.5));
+#76=CARTESIAN_POINT('',(0.,10.,4.5));
+#77=VERTEX_POINT('',#73);
+#78=VERTEX_POINT('',#74);
+#79=VERTEX_POINT('',#75);
+#80=VERTEX_POINT('',#76);
+#81=DIRECTION('',(0.,1.,0.));
+#82=VECTOR('',#16,10.);
+#83=VECTOR('',#81,10.);
+#84=LINE('',#73,#82);
+#85=LINE('',#74,#83);
+#86=LINE('',#76,#82);
+#87=LINE('',#73,#83);
+#88=EDGE_CURVE('',#77,#78,#84,.T.);
+#89=EDGE_CURVE('',#78,#79,#85,.T.);
+#90=EDGE_CURVE('',#80,#79,#86,.T.);
+#91=EDGE_CURVE('',#77,#80,#87,.T.);
+#92=ORIENTED_EDGE('',*,*,#88,.T.);
+#93=ORIENTED_EDGE('',*,*,#89,.T.);
+#94=ORIENTED_EDGE('',*,*,#90,.F.);
+#95=ORIENTED_EDGE('',*,*,#91,.F.);
+#96=EDGE_LOOP('',(#92,#93,#94,#95));
+#97=FACE_OUTER_BOUND('',#96,.T.);
+#98=ADVANCED_FACE('offset_plane_patch',(#97),#72,.T.);
+
+#99=OPEN_SHELL('surfaces',(#39,#63,#98));
+#100=SHELL_BASED_SURFACE_MODEL('swept_and_offset',(#99));
+ENDSEC;
+END-ISO-10303-21;
+";
+
+    let cfg = StepImportConfig {
+        heal: false,
+        ..StepImportConfig::default()
+    };
+    let doc = import_step(step, &cfg)?;
+    assert_eq!(doc.bodies.len(), 1);
+    let StepBodyKind::OpenSurface(shell_id) = doc.bodies[0].kind else {
+        return Err(StepError::Healing("expected OpenSurface".to_string()));
+    };
+    let shell = doc
+        .model
+        .shells
+        .get(shell_id)
+        .ok_or_else(|| StepError::Healing("missing imported shell".to_string()))?;
+    assert_eq!(shell.faces.len(), 3);
+
+    // 1. Extruded NURBS surface evaluates at v = 1 -> z = 15 mm.
+    let f0 = doc
+        .model
+        .faces
+        .get(shell.faces[0])
+        .ok_or_else(|| StepError::Healing("missing extruded face".to_string()))?;
+    let cadr::brep::Surface::Nurbs(ref ext_ns) = f0.surface else {
+        return Err(StepError::Healing(
+            "expected Surface::Nurbs for SURFACE_OF_LINEAR_EXTRUSION".to_string(),
+        ));
+    };
+    let p_ext = ext_ns.eval(0.5, 1.0)?;
+    assert!((p_ext[0] - 10.0).abs() < 1e-6);
+    assert!((p_ext[1] - 2.5).abs() < 1e-6);
+    assert!((p_ext[2] - 15.0).abs() < 1e-6);
+
+    // 2. Revolved NURBS surface at u = 0.5 has radius 11 mm around Z axis and z = 10 mm.
+    let f1 = doc
+        .model
+        .faces
+        .get(shell.faces[1])
+        .ok_or_else(|| StepError::Healing("missing revolved face".to_string()))?;
+    let cadr::brep::Surface::Nurbs(ref rev_ns) = f1.surface else {
+        return Err(StepError::Healing(
+            "expected Surface::Nurbs for SURFACE_OF_REVOLUTION".to_string(),
+        ));
+    };
+    let p_rev = rev_ns.eval(0.5, 0.25)?;
+    let r_xy = p_rev[0].hypot(p_rev[1]);
+    assert!((r_xy - 11.0).abs() < 1e-6);
+    assert!((p_rev[2] - 10.0).abs() < 1e-6);
+
+    // 3. Offset plane shifted by +4.5 mm along +Z.
+    let f2 = doc
+        .model
+        .faces
+        .get(shell.faces[2])
+        .ok_or_else(|| StepError::Healing("missing offset face".to_string()))?;
+    let cadr::brep::Surface::Plane { origin, normal, .. } = f2.surface else {
+        return Err(StepError::Healing(
+            "expected Surface::Plane for OFFSET_SURFACE(PLANE)".to_string(),
+        ));
+    };
+    assert!((origin[2] - 4.5).abs() < 1e-9);
+    assert!((normal[2] - 1.0).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn import_curved_pcurves_circle_and_bspline() -> Result<(), StepError> {
+    let step = "\
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('STEP AP242'),'2;1');
+FILE_NAME('curved_pcurves','2026-01-01T00:00:00',('calibr'),('calibr'),'calibr','calibr','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF_1_1_0'));
+ENDSEC;
+DATA;
+#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));
+#3=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2))REPRESENTATION_CONTEXT('','3D'));
+#4=(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('','2D'));
+#10=CARTESIAN_POINT('',(0.,0.,0.));
+#11=DIRECTION('',(0.,0.,1.));
+#12=DIRECTION('',(1.,0.,0.));
+#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);
+#14=PLANE('',#13);
+
+#20=CARTESIAN_POINT('',(5.,0.,0.));
+#21=VERTEX_POINT('',#20);
+#22=CIRCLE('',#13,5.);
+#23=CARTESIAN_POINT('',(0.,0.));
+#24=AXIS2_PLACEMENT_2D('',#23,$);
+#25=CIRCLE('',#24,5.);
+#26=DEFINITIONAL_REPRESENTATION('',(#25),#4);
+#27=PCURVE('',#14,#26);
+#28=SURFACE_CURVE('',#22,(#27),.PCURVE_S1.);
+#29=EDGE_CURVE('',#21,#21,#28,.T.);
+#30=ORIENTED_EDGE('',*,*,#29,.T.);
+#31=EDGE_LOOP('',(#30));
+#32=FACE_OUTER_BOUND('',#31,.T.);
+#33=ADVANCED_FACE('circle_pcurve_face',(#32),#14,.T.);
+
+#40=CARTESIAN_POINT('',(0.,0.,0.));
+#41=CARTESIAN_POINT('',(5.,3.,0.));
+#42=CARTESIAN_POINT('',(10.,0.,0.));
+#43=VERTEX_POINT('',#40);
+#44=VERTEX_POINT('',#42);
+#45=B_SPLINE_CURVE_WITH_KNOTS('',2,(#40,#41,#42),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+#46=CARTESIAN_POINT('',(0.,0.));
+#47=CARTESIAN_POINT('',(5.,3.));
+#48=CARTESIAN_POINT('',(10.,0.));
+#49=B_SPLINE_CURVE_WITH_KNOTS('',2,(#46,#47,#48),.UNSPECIFIED.,.F.,.F.,(3,3),(0.,1.),.UNSPECIFIED.);
+#50=DEFINITIONAL_REPRESENTATION('',(#49),#4);
+#51=PCURVE('',#14,#50);
+#52=SURFACE_CURVE('',#45,(#51),.PCURVE_S1.);
+#53=EDGE_CURVE('',#43,#44,#52,.T.);
+#54=ORIENTED_EDGE('',*,*,#53,.T.);
+#55=ORIENTED_EDGE('',*,*,#53,.F.);
+#56=EDGE_LOOP('',(#54,#55));
+#57=FACE_OUTER_BOUND('',#56,.T.);
+#58=ADVANCED_FACE('bspline_pcurve_face',(#57),#14,.T.);
+
+#60=OPEN_SHELL('pcurve_shell',(#33,#58));
+#61=SHELL_BASED_SURFACE_MODEL('pcurve_test',(#60));
+ENDSEC;
+END-ISO-10303-21;
+";
+
+    let cfg = StepImportConfig {
+        heal: false,
+        ..StepImportConfig::default()
+    };
+    let doc = import_step(step, &cfg)?;
+    let StepBodyKind::OpenSurface(shell_id) = doc.bodies[0].kind else {
+        return Err(StepError::Healing("expected OpenSurface".to_string()));
+    };
+    let shell = doc
+        .model
+        .shells
+        .get(shell_id)
+        .ok_or_else(|| StepError::Healing("missing shell".to_string()))?;
+    assert_eq!(shell.faces.len(), 2);
+
+    let f0 = doc
+        .model
+        .faces
+        .get(shell.faces[0])
+        .ok_or_else(|| StepError::Healing("missing face 0".to_string()))?;
+    let ces0 = doc.model.loop_coedges(f0.outer_loop)?;
+    let ce0 = doc
+        .model
+        .coedges
+        .get(ces0[0])
+        .ok_or_else(|| StepError::Healing("missing coedge 0".to_string()))?;
+    assert!(matches!(
+        ce0.pcurve,
+        Some(cadr::brep::Curve2d::Circle { radius, .. }) if (radius - 5.0).abs() < 1e-9
+    ));
+
+    let f1 = doc
+        .model
+        .faces
+        .get(shell.faces[1])
+        .ok_or_else(|| StepError::Healing("missing face 1".to_string()))?;
+    let ces1 = doc.model.loop_coedges(f1.outer_loop)?;
+    let ce1 = doc
+        .model
+        .coedges
+        .get(ces1[0])
+        .ok_or_else(|| StepError::Healing("missing coedge 1".to_string()))?;
+    let Some(cadr::brep::Curve2d::Nurbs(ref nc2)) = ce1.pcurve else {
+        return Err(StepError::Healing(
+            "expected Curve2d::Nurbs for 2D B-spline PCURVE".to_string(),
+        ));
+    };
+    let mid = nc2.eval(0.5)?;
+    assert!((mid[0] - 5.0).abs() < 1e-9);
+    assert!((mid[1] - 1.5).abs() < 1e-9);
+    Ok(())
+}
+
+#[test]
+fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
+    let mut model = BrepModel::new();
+    let solid = model.make_box([0.0, 0.0, 0.0], [40.0, 25.0, 12.0])?;
+
+    let pmi = vec![
+        StepPmiAnnotation {
+            kind: StepPmiKind::DatumFeature,
+            entity_type: "DATUM_FEATURE".to_string(),
+            name: "A".to_string(),
+            description: "PRIMARY BOTTOM DATUM".to_string(),
+            value: None,
+            datum_refs: Vec::new(),
+        },
+        StepPmiAnnotation {
+            kind: StepPmiKind::GeometricTolerance,
+            entity_type: "FLATNESS_TOLERANCE".to_string(),
+            name: "TOP_FLATNESS".to_string(),
+            description: "TOP FACE FLATNESS".to_string(),
+            value: Some(0.05),
+            datum_refs: Vec::new(),
+        },
+        StepPmiAnnotation {
+            kind: StepPmiKind::GeometricTolerance,
+            entity_type: "PERPENDICULARITY_TOLERANCE".to_string(),
+            name: "SIDE_PERP".to_string(),
+            description: "SIDE WALL PERPENDICULARITY".to_string(),
+            value: Some(0.02),
+            datum_refs: vec!["A".to_string()],
+        },
+        StepPmiAnnotation {
+            kind: StepPmiKind::DimensionalSize,
+            entity_type: "DIMENSIONAL_SIZE".to_string(),
+            name: "OVERALL_WIDTH".to_string(),
+            description: "X SPAN".to_string(),
+            value: Some(40.0),
+            datum_refs: Vec::new(),
+        },
+        StepPmiAnnotation {
+            kind: StepPmiKind::DraughtingCallout,
+            entity_type: "DRAUGHTING_CALLOUT".to_string(),
+            name: "FINISH_NOTE".to_string(),
+            description: "BREAK ALL SHARP EDGES 0.5 MAX".to_string(),
+            value: None,
+            datum_refs: Vec::new(),
+        },
+    ];
+
+    let cfg = StepExportConfig {
+        protocol: StepProtocol::Ap242,
+        unit: StepLengthUnit::Millimetre,
+        name: "pmi_block".to_string(),
+        pmi_annotations: pmi,
+        ..StepExportConfig::default()
+    };
+    let step_text = export_solid_step(&model, solid, &cfg)?;
+    assert!(step_text.contains("DATUM_FEATURE"));
+    assert!(step_text.contains("FLATNESS_TOLERANCE"));
+    assert!(step_text.contains("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE"));
+    assert!(step_text.contains("DIMENSIONAL_SIZE"));
+    assert!(step_text.contains("DRAUGHTING_CALLOUT"));
+
+    let doc = import_step(&step_text, &StepImportConfig::default())?;
+    assert_eq!(doc.protocol, StepProtocol::Ap242);
+    assert_eq!(doc.pmi_annotations.len(), 5);
+
+    assert!(doc.pmi_annotations.iter().any(|a| {
+        a.kind == StepPmiKind::DatumFeature
+            && a.name == "A"
+            && a.description == "PRIMARY BOTTOM DATUM"
+    }));
+    assert!(doc.pmi_annotations.iter().any(|a| {
+        a.kind == StepPmiKind::GeometricTolerance
+            && a.entity_type == "FLATNESS_TOLERANCE"
+            && a.name == "TOP_FLATNESS"
+            && a.value.is_some_and(|v| (v - 0.05).abs() < 1e-9)
+    }));
+    assert!(doc.pmi_annotations.iter().any(|a| {
+        a.kind == StepPmiKind::GeometricTolerance
+            && a.entity_type == "PERPENDICULARITY_TOLERANCE"
+            && a.datum_refs == vec!["A".to_string()]
+            && a.value.is_some_and(|v| (v - 0.02).abs() < 1e-9)
+    }));
+    assert!(doc.pmi_annotations.iter().any(|a| {
+        a.kind == StepPmiKind::DimensionalSize
+            && a.name == "OVERALL_WIDTH"
+            && a.value.is_some_and(|v| (v - 40.0).abs() < 1e-9)
+    }));
+    assert!(doc.pmi_annotations.iter().any(|a| {
+        a.kind == StepPmiKind::DraughtingCallout
+            && a.name == "FINISH_NOTE"
+            && a.description == "BREAK ALL SHARP EDGES 0.5 MAX"
+    }));
+    Ok(())
 }

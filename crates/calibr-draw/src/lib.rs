@@ -14,13 +14,14 @@ pub mod view;
 
 pub use anchor::{DrawingAnchor, ResolvedAnchor2d, resolve_anchor};
 pub use annotations::{
-    AssociativeDimension, BomBalloon, CosmeticThread, DimensionKind, DrawingSheet, EcoTriangle,
-    GdtAnnotation, HoleTable, HoleTableEntry, PartMetadata, ResolvedDimGraphic, ResolvedSheetCache,
-    RevisionCloud, RevisionRow, SheetSize, ThreadSide, build_hole_table,
+    AssociativeDimension, BomBalloon, BomTable, BomTableRow, CosmeticThread, DimensionKind,
+    DrawingSheet, EcoTriangle, GdtAnnotation, HoleTable, HoleTableEntry, LayDirection,
+    PartMetadata, ResolvedDimGraphic, ResolvedSheetCache, RevisionCloud, RevisionRow, SheetSize,
+    SurfaceFinishCallout, ThreadSide, WeldKind, WeldSide, WeldSymbol, build_hole_table,
 };
 pub use error::DrawError;
 pub use export_dxf::export_sheet_dxf;
-pub use export_pdfa::export_sheet_pdfa2b;
+pub use export_pdfa::{export_sheet_pdfa2b, export_sheets_pdfa2b};
 pub use export_svg::export_sheet_svg;
 pub use gdt::{DatumRef, FeatureControlFrame, GdtCharacteristic, ToleranceModifier};
 pub use iso286::{FitClass, FitKind, FitResult, lookup_iso286_fit};

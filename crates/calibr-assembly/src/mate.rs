@@ -126,6 +126,61 @@ pub enum MateKind {
         /// Pinion pitch radius in millimetres (`> 0`).
         pitch_radius_mm: f64,
     },
+    /// Clamped slot follower constraining `point_b` to line segment `[origin_a, origin_a + length * axis_a]`.
+    Slot {
+        /// Slot centerline direction in `instance_a` local coordinates.
+        axis_a: [f64; 3],
+        /// Slot start point in `instance_a` local coordinates (mm).
+        origin_a: [f64; 3],
+        /// Slot length along `axis_a` in millimetres (`>= 0`).
+        length: f64,
+        /// Follower point in `instance_b` local coordinates (mm).
+        point_b: [f64; 3],
+    },
+    /// Cylindrical cam follower keeping `point_b` tangent at radial distance `radius` from `(center_a, axis_a)`.
+    Cam {
+        /// Reference point on the cylindrical cam axis in `instance_a` local coordinates (mm).
+        center_a: [f64; 3],
+        /// Cylindrical cam axis direction in `instance_a` local coordinates.
+        axis_a: [f64; 3],
+        /// Cylindrical cam radius in millimetres (`> 0`).
+        radius: f64,
+        /// Follower contact point in `instance_b` local coordinates (mm).
+        point_b: [f64; 3],
+    },
+    /// Helical screw coupling `dz = pitch * theta / (2 * pi)` along coaxial axes.
+    Screw {
+        /// Screw axis direction in `instance_a` local coordinates.
+        axis_a: [f64; 3],
+        /// Screw reference origin in `instance_a` local coordinates (mm).
+        origin_a: [f64; 3],
+        /// Mating axis direction in `instance_b` local coordinates.
+        axis_b: [f64; 3],
+        /// Mating reference origin in `instance_b` local coordinates (mm).
+        origin_b: [f64; 3],
+        /// Axial advance per full revolution (`2 * pi` rad) in millimetres (non-zero).
+        pitch: f64,
+    },
+    /// Width centering constraint placing `point_b` equidistant between parallel planes `plane_a1` and `plane_a2`.
+    Width {
+        /// First bounding plane `(origin, normal)` in `instance_a` local coordinates.
+        plane_a1: MateFrame,
+        /// Second parallel bounding plane `(origin, normal)` in `instance_a` local coordinates.
+        plane_a2: MateFrame,
+        /// Centered point in `instance_b` local coordinates (mm).
+        point_b: [f64; 3],
+    },
+    /// Mirror symmetry constraining `point_a` and `point_b` as reflections across `(mirror_plane_origin, mirror_plane_normal)`.
+    Symmetric {
+        /// Reference point on the world-space symmetry mirror plane (mm).
+        mirror_plane_origin: [f64; 3],
+        /// World-space symmetry mirror plane normal vector.
+        mirror_plane_normal: [f64; 3],
+        /// Mirrored point in `instance_a` local coordinates (mm).
+        point_a: [f64; 3],
+        /// Mirrored point in `instance_b` local coordinates (mm).
+        point_b: [f64; 3],
+    },
 }
 
 /// Geometric mate constraint connecting `instance_a` and `instance_b`.

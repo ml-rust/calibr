@@ -1,7 +1,7 @@
 //! Cluster-parallel `SE(3)` Lie-algebra assembly mate solver generic over `numr::Runtime` and `DType`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::AssemblyError;
 use crate::ids::{InstanceId, MateId};
 use crate::mate::{MateKind, MateSpec};
-use crate::math::{add3, cross3, dot3, norm3, normalize3, orthonormal_complement, scale3, sub3};
+use crate::math::{
+    add3, check_finite3, cross3, dot3, norm3, normalize3, orthonormal_complement, scale3, sub3,
+};
 use crate::scene::{AssemblyScene, Se3};
 
 const MAX_DAMPING: f64 = 1e16;
@@ -63,6 +65,34 @@ pub struct AssemblySolveReport {
     pub redundant_equations: usize,
 }
 
+/// Converged assembly snapshot returned for a single step of [`solve_kinematic_motion`].
+#[derive(Debug, Clone)]
+pub struct SolvedAssembly {
+    /// Driving parameter value applied at this step (radians or millimetres).
+    pub step_value: f64,
+    /// Converged assembly scene with updated instance transforms.
+    pub scene: AssemblyScene,
+    /// Solver convergence report for this step.
+    pub report: AssemblySolveReport,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DriverOverride {
+    AngleAroundAxis {
+        mate_id: MateId,
+        angle_rad: f64,
+        is_screw: bool,
+    },
+    AxialOffset {
+        mate_id: MateId,
+        offset_mm: f64,
+    },
+    CamAngle {
+        mate_id: MateId,
+        angle_rad: f64,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct CompiledMate {
     id: MateId,
@@ -86,6 +116,7 @@ struct ClusterProblem {
     initial_poses: BTreeMap<InstanceId, Se3>,
     mates: Vec<CompiledMate>,
     pivot: [f64; 3],
+    driver: Option<DriverOverride>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,15 +144,153 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
 {
+    solve_assembly_with_driver::<R>(scene, client, dtype, cfg, None)
+}
+
+/// Steps the driving parameter of `driver_mate_id` across `steps` and returns the converged
+/// pose sequence using warm-started `SE(3)` Levenberg-Marquardt solves.
+///
+/// Supported driving mates:
+/// - [`MateKind::Screw`]: `step` is the rotation angle in radians (`dz = pitch * theta / (2 * pi)`).
+/// - [`MateKind::Revolute`]: `step` is the relative rotation angle in radians.
+/// - [`MateKind::Angle`]: `step` is the target angle in radians.
+/// - [`MateKind::Slider`], [`MateKind::Cylindrical`], [`MateKind::Slot`]: `step` is axial offset in mm.
+/// - [`MateKind::Distance`]: `step` is target distance in mm.
+/// - [`MateKind::Cam`]: `step` is cam follower azimuth angle in radians.
+pub fn solve_kinematic_motion<R>(
+    assembly: &AssemblyScene,
+    driver_mate_id: MateId,
+    steps: &[f64],
+    client: &R::Client,
+    dtype: DType,
+    cfg: &MateSolverConfig,
+) -> Result<Vec<SolvedAssembly>, AssemblyError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+{
+    validate_solver_inputs::<R>(dtype, cfg)?;
+    let Some(base_mate) = assembly.mates.get(&driver_mate_id) else {
+        return Err(AssemblyError::InvalidParameter(format!(
+            "unknown driver mate id {}",
+            driver_mate_id.0
+        )));
+    };
+    if !base_mate.enabled {
+        return Err(AssemblyError::InvalidParameter(format!(
+            "driver mate {} ('{}') is disabled",
+            driver_mate_id.0, base_mate.name
+        )));
+    }
+    for (idx, &step_val) in steps.iter().enumerate() {
+        if !step_val.is_finite() {
+            return Err(AssemblyError::InvalidParameter(format!(
+                "kinematic step[{idx}] must be finite, got {step_val}"
+            )));
+        }
+    }
+
+    let mut current = assembly.clone();
+    let mut results = Vec::with_capacity(steps.len());
+
+    for &step_val in steps {
+        let kind = current
+            .mates
+            .get(&driver_mate_id)
+            .ok_or_else(|| {
+                AssemblyError::InvalidParameter(format!(
+                    "unknown driver mate id {}",
+                    driver_mate_id.0
+                ))
+            })?
+            .kind;
+
+        let driver = match kind {
+            MateKind::Angle { .. } => {
+                if let Some(m) = current.mates.get_mut(&driver_mate_id) {
+                    m.kind = MateKind::Angle {
+                        angle_rad: step_val,
+                    };
+                }
+                None
+            }
+            MateKind::Distance { flipped, .. } => {
+                if let Some(m) = current.mates.get_mut(&driver_mate_id) {
+                    m.kind = MateKind::Distance {
+                        distance_mm: step_val,
+                        flipped,
+                    };
+                }
+                None
+            }
+            MateKind::Revolute => Some(DriverOverride::AngleAroundAxis {
+                mate_id: driver_mate_id,
+                angle_rad: step_val,
+                is_screw: false,
+            }),
+            MateKind::Screw { .. } => Some(DriverOverride::AngleAroundAxis {
+                mate_id: driver_mate_id,
+                angle_rad: step_val,
+                is_screw: true,
+            }),
+            MateKind::Slider | MateKind::Cylindrical => Some(DriverOverride::AxialOffset {
+                mate_id: driver_mate_id,
+                offset_mm: step_val,
+            }),
+            MateKind::Slot { length, .. } => {
+                if step_val < 0.0 || step_val > length {
+                    return Err(AssemblyError::InvalidParameter(format!(
+                        "slot driver step {step_val} lies outside [0, {length}]"
+                    )));
+                }
+                Some(DriverOverride::AxialOffset {
+                    mate_id: driver_mate_id,
+                    offset_mm: step_val,
+                })
+            }
+            MateKind::Cam { .. } => Some(DriverOverride::CamAngle {
+                mate_id: driver_mate_id,
+                angle_rad: step_val,
+            }),
+            _ => {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "mate {} ('{}') kind does not support kinematic motion driving",
+                    driver_mate_id.0, base_mate.name
+                )));
+            }
+        };
+
+        let report = solve_assembly_with_driver::<R>(&mut current, client, dtype, cfg, driver)?;
+        results.push(SolvedAssembly {
+            step_value: step_val,
+            scene: current.clone(),
+            report,
+        });
+    }
+
+    Ok(results)
+}
+
+fn solve_assembly_with_driver<R>(
+    scene: &mut AssemblyScene,
+    client: &R::Client,
+    dtype: DType,
+    cfg: &MateSolverConfig,
+    driver: Option<DriverOverride>,
+) -> Result<AssemblySolveReport, AssemblyError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+{
     validate_solver_inputs::<R>(dtype, cfg)?;
     let worlds = scene.world_transforms()?;
 
     let res_tol = cfg
         .residual_tol
-        .max(if dtype == DType::F32 { 1e-5 } else { 0.0 });
+        .max(if dtype == DType::F32 { 1e-8 } else { 0.0 });
     let step_tol = cfg
         .step_tol
-        .max(if dtype == DType::F32 { 1e-6 } else { 0.0 });
+        .max(if dtype == DType::F32 { 1e-8 } else { 0.0 });
     let consistency_tol = cfg
         .residual_tol
         .max(if dtype == DType::F32 { 1e-4 } else { 1e-6 });
@@ -149,6 +318,7 @@ where
                 &compiled,
                 &worlds[&compiled.instance_a],
                 &worlds[&compiled.instance_b],
+                driver,
             )?;
             let err = l2_norm(&r);
             if !err.is_finite() || err > consistency_tol {
@@ -189,9 +359,9 @@ where
         })
         .count();
 
-    let clusters = build_clusters(&free_in_mates, &adj, &worlds, &compiled_mates)?;
+    let clusters = build_clusters(&free_in_mates, &adj, &worlds, &compiled_mates, driver)?;
     if clusters.is_empty() {
-        let global_res = eval_global_residual(&compiled_mates, &worlds)?;
+        let global_res = eval_global_residual(&compiled_mates, &worlds, driver)?;
         return Ok(AssemblySolveReport {
             converged: true,
             residual_norm: global_res,
@@ -235,7 +405,7 @@ where
         }
     }
 
-    let global_residual = eval_global_residual(&compiled_mates, &solved_world)?;
+    let global_residual = eval_global_residual(&compiled_mates, &solved_world, driver)?;
     if !global_residual.is_finite()
         || global_residual > consistency_tol * (clusters.len().max(1) as f64)
     {
@@ -353,12 +523,13 @@ fn compile_mate(scene: &AssemblyScene, mate: &MateSpec) -> Result<CompiledMate, 
         )));
     }
 
-    let axis_a = normalize3(mate.frame_a.axis, "mate frame_a axis")?;
-    let axis_b = normalize3(mate.frame_b.axis, "mate frame_b axis")?;
-    let (e1_a_loc, e2_a_loc) = orthonormal_complement(axis_a)?;
-    let (e1_b_loc, _) = orthonormal_complement(axis_b)?;
+    let mut origin_a = mate.frame_a.origin;
+    let mut axis_a = normalize3(mate.frame_a.axis, "mate frame_a axis")?;
+    let mut origin_b = mate.frame_b.origin;
+    let mut axis_b = normalize3(mate.frame_b.axis, "mate frame_b axis")?;
+    let mut kind = mate.kind;
 
-    match mate.kind {
+    match kind {
         MateKind::Distance { distance_mm, .. } => {
             if !distance_mm.is_finite() {
                 return Err(AssemblyError::InvalidParameter(format!(
@@ -391,6 +562,135 @@ fn compile_mate(scene: &AssemblyScene, mate: &MateSpec) -> Result<CompiledMate, 
                 )));
             }
         }
+        MateKind::Slot {
+            axis_a: slot_axis,
+            origin_a: slot_origin,
+            length,
+            point_b,
+        } => {
+            check_finite3(slot_origin, "slot origin_a")?;
+            check_finite3(point_b, "slot point_b")?;
+            let unit_slot = normalize3(slot_axis, "slot axis_a")?;
+            if !length.is_finite() || length < 0.0 {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "mate {} ('{}') slot length must be finite and non-negative, got {length}",
+                    mate.id.0, mate.name
+                )));
+            }
+            origin_a = slot_origin;
+            axis_a = unit_slot;
+            origin_b = point_b;
+            kind = MateKind::Slot {
+                axis_a: unit_slot,
+                origin_a: slot_origin,
+                length,
+                point_b,
+            };
+        }
+        MateKind::Cam {
+            center_a,
+            axis_a: cam_axis,
+            radius,
+            point_b,
+        } => {
+            check_finite3(center_a, "cam center_a")?;
+            check_finite3(point_b, "cam point_b")?;
+            let unit_cam = normalize3(cam_axis, "cam axis_a")?;
+            if !radius.is_finite() || radius <= 0.0 {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "mate {} ('{}') cam radius must be finite and positive, got {radius}",
+                    mate.id.0, mate.name
+                )));
+            }
+            origin_a = center_a;
+            axis_a = unit_cam;
+            origin_b = point_b;
+            kind = MateKind::Cam {
+                center_a,
+                axis_a: unit_cam,
+                radius,
+                point_b,
+            };
+        }
+        MateKind::Screw {
+            axis_a: screw_axis_a,
+            origin_a: screw_origin_a,
+            axis_b: screw_axis_b,
+            origin_b: screw_origin_b,
+            pitch,
+        } => {
+            check_finite3(screw_origin_a, "screw origin_a")?;
+            check_finite3(screw_origin_b, "screw origin_b")?;
+            let unit_a = normalize3(screw_axis_a, "screw axis_a")?;
+            let unit_b = normalize3(screw_axis_b, "screw axis_b")?;
+            if !pitch.is_finite() || pitch == 0.0 {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "mate {} ('{}') screw pitch must be finite and non-zero, got {pitch}",
+                    mate.id.0, mate.name
+                )));
+            }
+            origin_a = screw_origin_a;
+            axis_a = unit_a;
+            origin_b = screw_origin_b;
+            axis_b = unit_b;
+            kind = MateKind::Screw {
+                axis_a: unit_a,
+                origin_a: screw_origin_a,
+                axis_b: unit_b,
+                origin_b: screw_origin_b,
+                pitch,
+            };
+        }
+        MateKind::Width {
+            plane_a1,
+            plane_a2,
+            point_b,
+        } => {
+            check_finite3(plane_a1.origin, "width plane_a1 origin")?;
+            check_finite3(plane_a2.origin, "width plane_a2 origin")?;
+            check_finite3(point_b, "width point_b")?;
+            let n1 = normalize3(plane_a1.axis, "width plane_a1 normal")?;
+            let n2 = normalize3(plane_a2.axis, "width plane_a2 normal")?;
+            if dot3(n1, n2).abs() < 1.0 - 1e-6 {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "mate {} ('{}') width planes must be parallel",
+                    mate.id.0, mate.name
+                )));
+            }
+            origin_a = scale3(add3(plane_a1.origin, plane_a2.origin), 0.5);
+            axis_a = n1;
+            origin_b = point_b;
+            kind = MateKind::Width {
+                plane_a1: crate::mate::MateFrame {
+                    origin: plane_a1.origin,
+                    axis: n1,
+                },
+                plane_a2: crate::mate::MateFrame {
+                    origin: plane_a2.origin,
+                    axis: n2,
+                },
+                point_b,
+            };
+        }
+        MateKind::Symmetric {
+            mirror_plane_origin,
+            mirror_plane_normal,
+            point_a,
+            point_b,
+        } => {
+            check_finite3(mirror_plane_origin, "symmetric mirror_plane_origin")?;
+            let unit_n = normalize3(mirror_plane_normal, "symmetric mirror_plane_normal")?;
+            check_finite3(point_a, "symmetric point_a")?;
+            check_finite3(point_b, "symmetric point_b")?;
+            origin_a = point_a;
+            origin_b = point_b;
+            kind = MateKind::Symmetric {
+                mirror_plane_origin,
+                mirror_plane_normal: unit_n,
+                point_a,
+                point_b,
+            };
+        }
         MateKind::Coincident { .. }
         | MateKind::Concentric { .. }
         | MateKind::Parallel
@@ -401,19 +701,22 @@ fn compile_mate(scene: &AssemblyScene, mate: &MateSpec) -> Result<CompiledMate, 
         | MateKind::Ball => {}
     }
 
+    let (e1_a_loc, e2_a_loc) = orthonormal_complement(axis_a)?;
+    let (e1_b_loc, _) = orthonormal_complement(axis_b)?;
+
     Ok(CompiledMate {
         id: mate.id,
         name: mate.name.clone(),
         instance_a: mate.instance_a,
         instance_b: mate.instance_b,
-        origin_a: mate.frame_a.origin,
+        origin_a,
         axis_a,
         e1_a_loc,
         e2_a_loc,
-        origin_b: mate.frame_b.origin,
+        origin_b,
         axis_b,
         e1_b_loc,
-        kind: mate.kind,
+        kind,
     })
 }
 
@@ -422,6 +725,7 @@ fn build_clusters(
     adj: &BTreeMap<InstanceId, BTreeSet<InstanceId>>,
     worlds: &BTreeMap<InstanceId, Se3>,
     compiled_mates: &[CompiledMate],
+    driver: Option<DriverOverride>,
 ) -> Result<Vec<ClusterProblem>, AssemblyError> {
     let mut visited = BTreeSet::new();
     let mut node_to_cluster: BTreeMap<InstanceId, usize> = BTreeMap::new();
@@ -497,6 +801,7 @@ fn build_clusters(
             initial_poses,
             mates,
             pivot,
+            driver,
         });
     }
     Ok(problems)
@@ -686,7 +991,23 @@ fn break_initial_saddles(
                 let sign = if aligned { 1.0 } else { -1.0 };
                 dot3(u_a, scale3(u_b, sign)) < -0.9998
             }
-            MateKind::Revolute | MateKind::Cylindrical => dot3(u_a, u_b) < -0.9998,
+            MateKind::Revolute | MateKind::Cylindrical | MateKind::Screw { .. } => {
+                let mut kick = dot3(u_a, u_b) < -0.9998;
+                if let Some(DriverOverride::AngleAroundAxis {
+                    mate_id, angle_rad, ..
+                }) = cluster.driver
+                    && mate_id == m.id
+                {
+                    let e1_a = pa.apply_dir(m.e1_a_loc);
+                    let e2_a = pa.apply_dir(m.e2_a_loc);
+                    let e1_b = pb.apply_dir(m.e1_b_loc);
+                    let t1_a = add3(scale3(e1_a, angle_rad.cos()), scale3(e2_a, angle_rad.sin()));
+                    if dot3(e1_b, t1_a) < -0.9998 {
+                        kick = true;
+                    }
+                }
+                kick
+            }
             MateKind::Slider => {
                 let e1_a = pa.apply_dir(m.e1_a_loc);
                 let e1_b = pb.apply_dir(m.e1_b_loc);
@@ -710,7 +1031,10 @@ fn break_initial_saddles(
             && nudged.insert(tid)
         {
             let (e1, e2) = orthonormal_complement(u_a)?;
-            let kick_axis = normalize3(add3(e1, scale3(e2, 0.37)), "saddle kick axis")?;
+            let kick_axis = normalize3(
+                add3(add3(e1, scale3(e2, 0.37)), scale3(u_a, 0.5)),
+                "saddle kick axis",
+            )?;
             let angle = 0.2_f64;
             let xi = [
                 kick_axis[0] * angle,
@@ -757,6 +1081,7 @@ fn assemble_cluster_system(
             &poses[&m.instance_a],
             &poses[&m.instance_b],
             cluster.pivot,
+            cluster.driver,
             cols,
             col_a,
             col_b,
@@ -780,6 +1105,7 @@ fn eval_cluster_residuals(
             &poses[&m.instance_a],
             &poses[&m.instance_b],
             cluster.pivot,
+            cluster.driver,
             0,
             None,
             None,
@@ -794,15 +1120,19 @@ fn eval_single_mate_residuals(
     m: &CompiledMate,
     pose_a: &Se3,
     pose_b: &Se3,
+    driver: Option<DriverOverride>,
 ) -> Result<Vec<f64>, AssemblyError> {
     let mut r = Vec::new();
-    eval_mate_rows(m, pose_a, pose_b, [0.0; 3], 0, None, None, &mut r, None)?;
+    eval_mate_rows(
+        m, pose_a, pose_b, [0.0; 3], driver, 0, None, None, &mut r, None,
+    )?;
     Ok(r)
 }
 
 fn eval_global_residual(
     mates: &[CompiledMate],
     worlds: &BTreeMap<InstanceId, Se3>,
+    driver: Option<DriverOverride>,
 ) -> Result<f64, AssemblyError> {
     let mut sum_sq = 0.0_f64;
     for m in mates {
@@ -812,7 +1142,7 @@ fn eval_global_residual(
         let pb = worlds
             .get(&m.instance_b)
             .ok_or(AssemblyError::UnknownInstance(m.instance_b.0))?;
-        let r = eval_single_mate_residuals(m, pa, pb)?;
+        let r = eval_single_mate_residuals(m, pa, pb, driver)?;
         sum_sq += r.iter().map(|&v| v * v).sum::<f64>();
     }
     Ok(sum_sq.sqrt())
@@ -824,6 +1154,7 @@ fn eval_mate_rows(
     pose_a: &Se3,
     pose_b: &Se3,
     pivot: [f64; 3],
+    driver: Option<DriverOverride>,
     cols: usize,
     col_a: Option<usize>,
     col_b: Option<usize>,
@@ -970,6 +1301,161 @@ fn eval_mate_rows(
                 ],
                 [omega_b[0], omega_b[1], omega_b[2], u_b[0], u_b[1], u_b[2]],
             );
+        }
+        MateKind::Slot { length, .. } => {
+            let s = dot3(delta, u_a);
+            if s < 0.0 || s > length {
+                let s_c = s.clamp(0.0, length);
+                let c = add3(p_a, scale3(u_a, s_c));
+                let q_c = sub3(c, pivot);
+                let r = sub3(p_b, c);
+                push_point_coincident_rows(r, q_c, q_b, &mut push_row);
+            } else {
+                let c = add3(p_a, scale3(u_a, s));
+                let q_c = sub3(c, pivot);
+                let r = sub3(p_b, c);
+                let q_b_x_u = cross3(q_b, u_a);
+                let basis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                for (i, e_i) in basis.into_iter().enumerate() {
+                    let w_i = sub3(e_i, scale3(u_a, u_a[i]));
+                    let wb = cross3(q_b, w_i);
+                    let wa = add3(scale3(cross3(q_c, e_i), -1.0), scale3(q_b_x_u, u_a[i]));
+                    push_row(
+                        r[i],
+                        [wa[0], wa[1], wa[2], -w_i[0], -w_i[1], -w_i[2]],
+                        [wb[0], wb[1], wb[2], w_i[0], w_i[1], w_i[2]],
+                    );
+                }
+            }
+        }
+        MateKind::Cam { radius, .. } => {
+            let s = dot3(delta, u_a);
+            let d_perp = sub3(delta, scale3(u_a, s));
+            let rho = norm3(d_perp);
+            let n = if rho > 1e-12 {
+                scale3(d_perp, 1.0 / rho)
+            } else {
+                e1_a
+            };
+            let res = rho - radius;
+            let w_b = cross3(q_b, n);
+            push_row(
+                res,
+                [-w_b[0], -w_b[1], -w_b[2], -n[0], -n[1], -n[2]],
+                [w_b[0], w_b[1], w_b[2], n[0], n[1], n[2]],
+            );
+        }
+        MateKind::Screw { pitch, .. } => {
+            push_plane_offset_row(delta, q_b, e1_a, 0.0, &mut push_row);
+            push_plane_offset_row(delta, q_b, e2_a, 0.0, &mut push_row);
+            push_axis_align_rows(u_a, e1_a, e2_a, u_b, 1.0, &mut push_row);
+            let c = dot3(e1_b, e1_a);
+            let s = dot3(e1_b, e2_a);
+            let theta_wrap = s.atan2(c);
+            let k_lead = pitch / TAU;
+            let dz = dot3(delta, u_a);
+            let ref_theta = match driver {
+                Some(DriverOverride::AngleAroundAxis {
+                    mate_id,
+                    angle_rad,
+                    is_screw: true,
+                }) if mate_id == m.id => angle_rad,
+                _ => dz / k_lead,
+            };
+            let turns = ((ref_theta - theta_wrap) / TAU).round();
+            let theta = theta_wrap + TAU * turns;
+            let res = dz - k_lead * theta;
+            let rho2 = c * c + s * s;
+            let g_b = if rho2 > 1e-12 {
+                scale3(
+                    cross3(e1_b, sub3(scale3(e2_a, c), scale3(e1_a, s))),
+                    1.0 / rho2,
+                )
+            } else {
+                u_a
+            };
+            let w_b = cross3(q_b, u_a);
+            let omega_b = sub3(w_b, scale3(g_b, k_lead));
+            push_row(
+                res,
+                [
+                    -omega_b[0],
+                    -omega_b[1],
+                    -omega_b[2],
+                    -u_a[0],
+                    -u_a[1],
+                    -u_a[2],
+                ],
+                [omega_b[0], omega_b[1], omega_b[2], u_a[0], u_a[1], u_a[2]],
+            );
+        }
+        MateKind::Width { .. } => {
+            push_plane_offset_row(delta, q_b, u_a, 0.0, &mut push_row);
+        }
+        MateKind::Symmetric {
+            mirror_plane_origin,
+            mirror_plane_normal,
+            ..
+        } => {
+            let n = mirror_plane_normal;
+            let signed_a = dot3(sub3(p_a, mirror_plane_origin), n);
+            let reflected_a = sub3(p_a, scale3(n, 2.0 * signed_a));
+            let r = sub3(p_b, reflected_a);
+            let basis = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            for (i, e_i) in basis.into_iter().enumerate() {
+                let h_i = sub3(e_i, scale3(n, 2.0 * n[i]));
+                let wa = scale3(cross3(q_a, h_i), -1.0);
+                let wb = cross3(q_b, e_i);
+                push_row(
+                    r[i],
+                    [wa[0], wa[1], wa[2], -h_i[0], -h_i[1], -h_i[2]],
+                    [wb[0], wb[1], wb[2], e_i[0], e_i[1], e_i[2]],
+                );
+            }
+        }
+    }
+
+    if let Some(drv) = driver {
+        match drv {
+            DriverOverride::AngleAroundAxis {
+                mate_id, angle_rad, ..
+            } if mate_id == m.id => {
+                let ca = angle_rad.cos();
+                let sa = angle_rad.sin();
+                let t1_a = add3(scale3(e1_a, ca), scale3(e2_a, sa));
+                let t2_a = add3(scale3(e1_a, -sa), scale3(e2_a, ca));
+                let c_drv = dot3(e1_b, t1_a);
+                let s_drv = dot3(e1_b, t2_a);
+                let res = s_drv.atan2(c_drv);
+                let rho2 = c_drv * c_drv + s_drv * s_drv;
+                let gb = if rho2 > 1e-12 {
+                    scale3(
+                        cross3(e1_b, sub3(scale3(t2_a, c_drv), scale3(t1_a, s_drv))),
+                        1.0 / rho2,
+                    )
+                } else {
+                    u_a
+                };
+                push_row(
+                    res,
+                    [-gb[0], -gb[1], -gb[2], 0.0, 0.0, 0.0],
+                    [gb[0], gb[1], gb[2], 0.0, 0.0, 0.0],
+                );
+            }
+            DriverOverride::AxialOffset { mate_id, offset_mm } if mate_id == m.id => {
+                push_plane_offset_row(delta, q_b, u_a, offset_mm, &mut push_row);
+            }
+            DriverOverride::CamAngle { mate_id, angle_rad } if mate_id == m.id => {
+                if let MateKind::Cam { radius, .. } = m.kind {
+                    let ca = angle_rad.cos();
+                    let sa = angle_rad.sin();
+                    let t1_a = add3(scale3(e1_a, ca), scale3(e2_a, sa));
+                    let t2_a = add3(scale3(e1_a, -sa), scale3(e2_a, ca));
+                    push_plane_offset_row(delta, q_b, t1_a, radius, &mut push_row);
+                    push_plane_offset_row(delta, q_b, t2_a, 0.0, &mut push_row);
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1150,4 +1636,425 @@ fn download_float_vec<R: Runtime<DType = DType>>(
 #[inline]
 fn l2_norm(vals: &[f64]) -> f64 {
     vals.iter().map(|&v| v * v).sum::<f64>().sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+
+    use super::*;
+    use crate::ids::ComponentId;
+    use crate::mate::MateFrame;
+    use crate::scene::{ComponentDef, InstanceNode, PartMetadata};
+
+    fn make_stub_scene(
+        pose_a: Se3,
+        grounded_a: bool,
+        pose_b: Se3,
+        grounded_b: bool,
+    ) -> Result<AssemblyScene, AssemblyError> {
+        let mut scene = AssemblyScene::new();
+        let comp = ComponentDef {
+            id: ComponentId(1),
+            meta: PartMetadata {
+                part_number: "TEST-1".to_string(),
+                name: "Part".to_string(),
+                revision: "A".to_string(),
+                material: "Steel".to_string(),
+                is_buy_cots: false,
+                vendor_sku: None,
+                bom_excluded: false,
+            },
+            solid: None,
+            local_bbox: ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+            density_kg_m3: 7850.0,
+            cots_mass_override: None,
+            is_fastener: false,
+        };
+        scene.add_component(comp);
+        scene.add_instance(InstanceNode {
+            id: InstanceId(1),
+            name: "A".to_string(),
+            component: ComponentId(1),
+            parent: None,
+            local_se3: pose_a,
+            grounded: grounded_a,
+            suppressed: false,
+        });
+        scene.add_instance(InstanceNode {
+            id: InstanceId(2),
+            name: "B".to_string(),
+            component: ComponentId(1),
+            parent: None,
+            local_se3: pose_b,
+            grounded: grounded_b,
+            suppressed: false,
+        });
+        Ok(scene)
+    }
+
+    fn default_frame() -> Result<MateFrame, AssemblyError> {
+        MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+    }
+
+    #[test]
+    fn slot_mate_converges_interior_and_clamped_on_f64_and_f32()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let cfg = MateSolverConfig::default();
+
+        for dtype in [DType::F64, DType::F32] {
+            // Interior projection: point_b starts off-axis at [15, 7, -4], projects onto [15, 0, 0].
+            let mut scene = make_stub_scene(
+                Se3::identity(),
+                true,
+                Se3::translation([15.0, 7.0, -4.0]),
+                false,
+            )?;
+            scene.add_mate(MateSpec {
+                id: MateId(1),
+                name: "SlotInterior".to_string(),
+                instance_a: InstanceId(1),
+                frame_a: default_frame()?,
+                instance_b: InstanceId(2),
+                frame_b: default_frame()?,
+                kind: MateKind::Slot {
+                    axis_a: [1.0, 0.0, 0.0],
+                    origin_a: [0.0, 0.0, 0.0],
+                    length: 40.0,
+                    point_b: [0.0, 0.0, 0.0],
+                },
+                enabled: true,
+            });
+            let report = solve_assembly::<CpuRuntime>(&mut scene, &client, dtype, &cfg)?;
+            assert!(report.converged);
+            assert!(
+                report.residual_norm < 1e-7,
+                "Slot interior ({dtype:?}) residual={:.3e}",
+                report.residual_norm
+            );
+            let pb = scene.instances[&InstanceId(2)]
+                .local_se3
+                .apply_point([0.0, 0.0, 0.0]);
+            assert!((0.0..=40.0).contains(&pb[0]));
+            assert!(pb[1].abs() < 1e-6 && pb[2].abs() < 1e-6);
+
+            // Clamped endpoint: point_b starts past length at [55, 5, 3], clamps to [40, 0, 0].
+            let mut clamped = make_stub_scene(
+                Se3::identity(),
+                true,
+                Se3::translation([55.0, 5.0, 3.0]),
+                false,
+            )?;
+            clamped.add_mate(MateSpec {
+                id: MateId(2),
+                name: "SlotClamped".to_string(),
+                instance_a: InstanceId(1),
+                frame_a: default_frame()?,
+                instance_b: InstanceId(2),
+                frame_b: default_frame()?,
+                kind: MateKind::Slot {
+                    axis_a: [1.0, 0.0, 0.0],
+                    origin_a: [0.0, 0.0, 0.0],
+                    length: 40.0,
+                    point_b: [0.0, 0.0, 0.0],
+                },
+                enabled: true,
+            });
+            let rep2 = solve_assembly::<CpuRuntime>(&mut clamped, &client, dtype, &cfg)?;
+            assert!(rep2.converged);
+            assert!(
+                rep2.residual_norm < 1e-7,
+                "Slot clamped ({dtype:?}) residual={:.3e}",
+                rep2.residual_norm
+            );
+            let pb2 = clamped.instances[&InstanceId(2)]
+                .local_se3
+                .apply_point([0.0, 0.0, 0.0]);
+            assert!((pb2[0] - 40.0).abs() < 1e-6 && pb2[1].abs() < 1e-6 && pb2[2].abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cam_mate_converges_to_cylinder_radius_on_f64_and_f32()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let cfg = MateSolverConfig::default();
+
+        for dtype in [DType::F64, DType::F32] {
+            let mut scene = make_stub_scene(
+                Se3::identity(),
+                true,
+                Se3::translation([22.0, 14.0, 5.0]),
+                false,
+            )?;
+            let radius = 15.0;
+            scene.add_mate(MateSpec {
+                id: MateId(1),
+                name: "CamFollower".to_string(),
+                instance_a: InstanceId(1),
+                frame_a: default_frame()?,
+                instance_b: InstanceId(2),
+                frame_b: default_frame()?,
+                kind: MateKind::Cam {
+                    center_a: [2.0, -1.0, 0.0],
+                    axis_a: [0.0, 0.0, 1.0],
+                    radius,
+                    point_b: [0.0, 0.0, 0.0],
+                },
+                enabled: true,
+            });
+            let report = solve_assembly::<CpuRuntime>(&mut scene, &client, dtype, &cfg)?;
+            assert!(report.converged);
+            assert!(
+                report.residual_norm < 1e-7,
+                "Cam ({dtype:?}) residual={:.3e}",
+                report.residual_norm
+            );
+            let pb = scene.instances[&InstanceId(2)]
+                .local_se3
+                .apply_point([0.0, 0.0, 0.0]);
+            let rho = (pb[0] - 2.0).hypot(pb[1] + 1.0);
+            assert!(
+                (rho - radius).abs() < 1e-6,
+                "expected rho={radius}, got {rho}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn screw_mate_couples_dz_and_theta_on_f64_and_f32() -> Result<(), Box<dyn std::error::Error>> {
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let cfg = MateSolverConfig::default();
+        let pitch = 4.0;
+
+        for dtype in [DType::F64, DType::F32] {
+            let init_rot = Se3::rotation_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2)?;
+            let init_b = Se3::translation([3.0, -2.0, 0.3]).compose(&init_rot);
+            let mut scene = make_stub_scene(Se3::identity(), true, init_b, false)?;
+            scene.add_mate(MateSpec {
+                id: MateId(1),
+                name: "LeadScrew".to_string(),
+                instance_a: InstanceId(1),
+                frame_a: default_frame()?,
+                instance_b: InstanceId(2),
+                frame_b: default_frame()?,
+                kind: MateKind::Screw {
+                    axis_a: [0.0, 0.0, 1.0],
+                    origin_a: [0.0, 0.0, 0.0],
+                    axis_b: [0.0, 0.0, 1.0],
+                    origin_b: [0.0, 0.0, 0.0],
+                    pitch,
+                },
+                enabled: true,
+            });
+            let report = solve_assembly::<CpuRuntime>(&mut scene, &client, dtype, &cfg)?;
+            assert!(report.converged);
+            assert!(
+                report.residual_norm < 1e-7,
+                "Screw ({dtype:?}) residual={:.3e}",
+                report.residual_norm
+            );
+            assert_eq!(report.remaining_dof, 1);
+
+            let pose_b = scene.instances[&InstanceId(2)].local_se3;
+            let pb = pose_b.apply_point([0.0, 0.0, 0.0]);
+            assert!(pb[0].abs() < 1e-6 && pb[1].abs() < 1e-6);
+            let (e1, e2) = orthonormal_complement([0.0, 0.0, 1.0])?;
+            let e1_b = pose_b.apply_dir(e1);
+            let theta = dot3(e1_b, e2).atan2(dot3(e1_b, e1));
+            let expected_dz = pitch * theta / TAU;
+            assert!(
+                (pb[2] - expected_dz).abs() < 1e-6,
+                "expected dz={expected_dz}, got {}",
+                pb[2]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn width_mate_centers_point_between_parallel_planes_on_f64_and_f32()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let cfg = MateSolverConfig::default();
+
+        for dtype in [DType::F64, DType::F32] {
+            let mut scene = make_stub_scene(
+                Se3::identity(),
+                true,
+                Se3::translation([3.0, 27.0, -5.0]),
+                false,
+            )?;
+            scene.add_mate(MateSpec {
+                id: MateId(1),
+                name: "WidthCenter".to_string(),
+                instance_a: InstanceId(1),
+                frame_a: default_frame()?,
+                instance_b: InstanceId(2),
+                frame_b: default_frame()?,
+                kind: MateKind::Width {
+                    plane_a1: MateFrame::new([0.0, 4.0, 0.0], [0.0, 1.0, 0.0])?,
+                    plane_a2: MateFrame::new([0.0, 20.0, 0.0], [0.0, 1.0, 0.0])?,
+                    point_b: [0.0, 0.0, 0.0],
+                },
+                enabled: true,
+            });
+            let report = solve_assembly::<CpuRuntime>(&mut scene, &client, dtype, &cfg)?;
+            assert!(report.converged);
+            assert!(
+                report.residual_norm < 1e-7,
+                "Width ({dtype:?}) residual={:.3e}",
+                report.residual_norm
+            );
+            let pb = scene.instances[&InstanceId(2)]
+                .local_se3
+                .apply_point([0.0, 0.0, 0.0]);
+            assert!(
+                (pb[1] - 12.0).abs() < 1e-6,
+                "expected y=12.0, got {}",
+                pb[1]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_mate_enforces_mirror_reflection_on_f64_and_f32()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let cfg = MateSolverConfig::default();
+
+        for dtype in [DType::F64, DType::F32] {
+            let mut scene = make_stub_scene(
+                Se3::translation([10.0, 5.0, -3.0]),
+                true,
+                Se3::translation([1.0, 1.0, 1.0]),
+                false,
+            )?;
+            scene.add_mate(MateSpec {
+                id: MateId(1),
+                name: "MirrorSym".to_string(),
+                instance_a: InstanceId(1),
+                frame_a: default_frame()?,
+                instance_b: InstanceId(2),
+                frame_b: default_frame()?,
+                kind: MateKind::Symmetric {
+                    mirror_plane_origin: [2.0, 0.0, 0.0],
+                    mirror_plane_normal: [1.0, 0.0, 0.0],
+                    point_a: [0.0, 0.0, 0.0],
+                    point_b: [0.0, 0.0, 0.0],
+                },
+                enabled: true,
+            });
+            let report = solve_assembly::<CpuRuntime>(&mut scene, &client, dtype, &cfg)?;
+            assert!(report.converged);
+            assert!(
+                report.residual_norm < 1e-7,
+                "Symmetric ({dtype:?}) residual={:.3e}",
+                report.residual_norm
+            );
+            // Mirror of x=10 across x=2 is x = 2 - (10 - 2) = -6.
+            let pb = scene.instances[&InstanceId(2)]
+                .local_se3
+                .apply_point([0.0, 0.0, 0.0]);
+            assert!((pb[0] + 6.0).abs() < 1e-6);
+            assert!((pb[1] - 5.0).abs() < 1e-6);
+            assert!((pb[2] + 3.0).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kinematic_motion_screw_and_slider_sequences() -> Result<(), Box<dyn std::error::Error>> {
+        let client = CpuRuntime::default_client(&CpuDevice::new());
+        let cfg = MateSolverConfig::default();
+        let pitch = 6.0;
+
+        // Multi-step screw motion including multi-turn (> 2*pi) steps.
+        let mut screw_scene = make_stub_scene(Se3::identity(), true, Se3::identity(), false)?;
+        screw_scene.add_mate(MateSpec {
+            id: MateId(10),
+            name: "DriveScrew".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: default_frame()?,
+            instance_b: InstanceId(2),
+            frame_b: default_frame()?,
+            kind: MateKind::Screw {
+                axis_a: [0.0, 0.0, 1.0],
+                origin_a: [0.0, 0.0, 0.0],
+                axis_b: [0.0, 0.0, 1.0],
+                origin_b: [0.0, 0.0, 0.0],
+                pitch,
+            },
+            enabled: true,
+        });
+
+        let angles = [0.0, FRAC_PI_2, PI, 1.5 * PI, TAU, 3.0 * PI];
+        for dtype in [DType::F64, DType::F32] {
+            let seq = solve_kinematic_motion::<CpuRuntime>(
+                &screw_scene,
+                MateId(10),
+                &angles,
+                &client,
+                dtype,
+                &cfg,
+            )?;
+            assert_eq!(seq.len(), angles.len());
+            for (step, &theta) in seq.iter().zip(&angles) {
+                assert!(step.report.converged);
+                assert!(
+                    step.report.residual_norm < 1e-7,
+                    "Screw motion step theta={theta:.3} ({dtype:?}) residual={:.3e}",
+                    step.report.residual_norm
+                );
+                let pb = step.scene.instances[&InstanceId(2)]
+                    .local_se3
+                    .apply_point([0.0, 0.0, 0.0]);
+                let expected_dz = pitch * theta / TAU;
+                assert!(
+                    (pb[2] - expected_dz).abs() < 1e-5,
+                    "theta={theta:.3}: expected dz={expected_dz:.6}, got {:.6}",
+                    pb[2]
+                );
+            }
+        }
+
+        // Multi-step slider motion.
+        let mut slider_scene = make_stub_scene(Se3::identity(), true, Se3::identity(), false)?;
+        slider_scene.add_mate(MateSpec {
+            id: MateId(20),
+            name: "DriveSlider".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: MateFrame::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?,
+            instance_b: InstanceId(2),
+            frame_b: MateFrame::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?,
+            kind: MateKind::Slider,
+            enabled: true,
+        });
+        let offsets = [0.0, 12.5, 25.0, 40.0];
+        let slider_seq = solve_kinematic_motion::<CpuRuntime>(
+            &slider_scene,
+            MateId(20),
+            &offsets,
+            &client,
+            DType::F64,
+            &cfg,
+        )?;
+        assert_eq!(slider_seq.len(), offsets.len());
+        for (step, &x_off) in slider_seq.iter().zip(&offsets) {
+            assert!(step.report.converged);
+            assert!(step.report.residual_norm < 1e-7);
+            let pb = step.scene.instances[&InstanceId(2)]
+                .local_se3
+                .apply_point([0.0, 0.0, 0.0]);
+            assert!((pb[0] - x_off).abs() < 1e-6);
+            assert!(pb[1].abs() < 1e-6 && pb[2].abs() < 1e-6);
+        }
+        Ok(())
+    }
 }

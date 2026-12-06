@@ -11,6 +11,8 @@ Parametric solid modeling, 2D constraint sketching, STEP AP214/AP242 interchange
 <p>
   <a href="#crates"><strong>Crates</strong></a>
   ·
+  <a href="#cli"><strong>CLI</strong></a>
+  ·
   <a href="#backends"><strong>Backends</strong></a>
   ·
   <a href="#building-from-source"><strong>Build</strong></a>
@@ -36,16 +38,11 @@ Parametric solid modeling, 2D constraint sketching, STEP AP214/AP242 interchange
 
 </div>
 
-`calibr` is an open-source mechanical CAD and simulation studio written in Rust. It pairs a local-first, Git-diffable parametric feature graph with exact B-Rep geometry, STEP interchange, 2D shop drawings, and native FEA with no C++, OpenCASCADE, or cloud dependencies.
+`calibr` is an open-source mechanical CAD and simulation studio in Rust. It pairs a local-first, Git-diffable parametric feature graph with exact B-Rep geometry, STEP AP214/AP242 interchange, 2D manufacturing drawings, assemblies, and native FEA with no C++ or cloud dependencies.
 
-- Canonical text IR serves as the single source of truth across GUI edits, external editors, and CLI automation.
-- Built on [cadr](https://github.com/ml-rust/cadr) (exact predicates, Radial-Edge B-Rep, NURBS, constraints, HLR), [femr](https://github.com/ml-rust/femr) (FEA), [solvr](https://github.com/ml-rust/solvr), and [numr](https://github.com/ml-rust/numr) (CPU, CUDA, and WebGPU compute).
+- Canonical `.calibr` text IR serves as the single source of truth across GUI edits, external editors, MCP tools, and CLI automation.
+- Built on [cadr](https://github.com/ml-rust/cadr) (exact predicates, Radial-Edge B-Rep, NURBS, constraints, curved HLR), [femr](https://github.com/ml-rust/femr) (FEA), [solvr](https://github.com/ml-rust/solvr), and [numr](https://github.com/ml-rust/numr) (CPU, CUDA, and WebGPU compute).
 - Enforces `unsafe_code = "forbid"` and zero-panic error handling across every crate in the workspace.
-
-Not supported yet:
-
-- Interactive desktop GUI rendering and 2D sketcher interaction (workspace scaffold only).
-- STEP AP214/AP242 import/export, 2D manufacturing drawings, assemblies, and FEA meshing.
 
 ## Crates
 
@@ -53,16 +50,32 @@ Not supported yet:
 | --- | --- |
 | [`calibr-model`](crates/calibr-model) | Canonical parametric CST IR, multi-body/configuration feature DAG, and persistent topological naming |
 | [`calibr-sketch`](crates/calibr-sketch) | 2D parametric constraint sketcher and planar half-edge profile extractor |
-| [`calibr-features`](crates/calibr-features) | Multi-body 3D feature modeling, direct-edit delta operations, and V-die sheet metal |
-| [`calibr-step`](crates/calibr-step) | Pure-Rust STEP AP214/AP242 (ISO 10303-21) reader, writer, and vendor geometry healer |
+| [`calibr-features`](crates/calibr-features) | Multi-body 3D feature modeling (extrude, revolve, fillet, variable fillet, chamfer, shell, offset, NURBS sweep/loft, patterns, direct edits, sheet metal) |
+| [`calibr-step`](crates/calibr-step) | Pure-Rust STEP AP214/AP242 (ISO 10303-21) reader, writer, and tolerant geometry healer |
 | [`calibr-io`](crates/calibr-io) | Mesh (STL, 3MF, OBJ, glTF) and 2D vector (true-arc DXF, SVG) interchange |
 | [`calibr-draw`](crates/calibr-draw) | Associative 2D manufacturing drawings, hole tables, cosmetic threads, GD&T/MBD, and PDF/A-2b + DXF export |
-| [`calibr-assembly`](crates/calibr-assembly) | Instanced assembly DAG, SE(3) mate solver, standard hardware library, interference checks, and eBOM/mBOM |
+| [`calibr-assembly`](crates/calibr-assembly) | Instanced assembly DAG, `SE(3)` mate and kinematic motion solver, standard hardware library, interference checks, URDF export, and eBOM/mBOM |
 | [`calibr-sim`](crates/calibr-sim) | Watertight Tet4/Tet10 meshing, `femr` FEA bridge, live GPU DFM linter, and Monte Carlo tolerance stack-up |
-| [`calibr-ai`](crates/calibr-ai) | Local/BYOK MCP tool router, LSP server, and dry-run CST diff review |
-| [`calibr-view`](crates/calibr-view) | 120 Hz CAD viewport controller, CAD shading modes, SAH BVH sub-element picking, and generic 3D diff overlays |
-| [`calibr-app`](crates/calibr-app) | Pure-Rust native desktop workbench for Calibr Studio |
-| [`calibr-cli`](crates/calibr-cli) | Headless CLI for regeneration, STEP conversion, mass/DFM checks, drawings, FEA, and MCP |
+| [`calibr-ai`](crates/calibr-ai) | Local/BYOK MCP JSON-RPC 2.0 tool server, `.calibr` LSP server, 3D Git diff engine, and IDF 3.0 ECAD import |
+| [`calibr-view`](crates/calibr-view) | Hardware-accelerated CAD viewport controller, CAD shading modes, SAH BVH sub-element picking, and 3D diff overlays |
+| [`calibr-app`](crates/calibr-app) | Pure-Rust `dioxus-native` desktop studio with live 3D viewport, feature tree, interactive 2D sketcher, and inspector |
+| [`calibr-cli`](crates/calibr-cli) | Headless CLI for regeneration, STEP conversion/healing, mass/DFM checks, drawings, FEA, and MCP |
+
+## CLI
+
+| Subcommand | Purpose |
+| --- | --- |
+| `new` | Create a starter parametric `.calibr` document |
+| `regen` | Regenerate B-Rep solids and report topology and canonical digest |
+| `mass` | Compute per-body and combined mass properties |
+| `diff` | Compare parameters, features, mass deltas, and digests between two `.calibr` files |
+| `check` | Check syntax, DAG acyclicity, full regen, manifold topology, and volume |
+| `convert` | Convert between `.calibr`, STEP (`.step`/`.stp`), and meshes (`.stl`/`.obj`/`.glb`/`.3mf`) |
+| `heal` | Import STEP with tolerant healing, re-export AP242 STEP, and report repairs |
+| `draw` | Generate associative 2D manufacturing drawings (PDF/A-2b and DXF) |
+| `dfm` | Run manufacturability linting (wall thickness, draft, hole depth, radii) |
+| `fea` | Mesh solids and run linear static finite-element stress and displacement analysis |
+| `mcp` | Serve the JSON-RPC 2.0 MCP tool router over stdio for a `.calibr` document |
 
 ## Backends
 

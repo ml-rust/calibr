@@ -8,11 +8,10 @@ use calibr_model::{
     BodyId, ConfigId, Configuration, ContentHash, CstDocument, CstPatch, Dimension, FamilyTable,
     Unit, parse_unit, to_unit,
 };
-use calibr_sketch::Sketch2d;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::diff::{ModelDiff, preview_patch_diff};
+use crate::diff::{ModelDiff, extract_document_sketches, preview_patch_diff};
 use crate::error::AiError;
 use crate::idf::{idf_to_cst_document, parse_idf_emn, parse_idf_emp};
 
@@ -493,8 +492,8 @@ impl McpServer {
             cfg.density_kg_m3 = density;
         }
 
-        let empty_sketches: BTreeMap<String, Sketch2d> = BTreeMap::new();
-        let eval = evaluate_document(&self.doc, parsed.config_id, &empty_sketches, &cfg)?;
+        let sketches = extract_document_sketches(&self.doc, parsed.config_id)?;
+        let eval = evaluate_document(&self.doc, parsed.config_id, &sketches, &cfg)?;
 
         let bodies = eval
             .bodies
@@ -716,6 +715,52 @@ mod tests {
         let err = server.call_tool("nonexistent", json!({}));
         assert!(matches!(err, Err(AiError::UnknownTool(ref name)) if name == "nonexistent"));
         assert_eq!(server.list_tools().len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_compute_mass_and_dry_run_evaluate_sketch_backed_part()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param w = 20 mm\n",
+            "param h = 10 mm\n",
+            "param t = 5 mm\n",
+            "body 1 \"Plate\"\n",
+            "feature 1 sketch \"BaseSketch\" {\n",
+            "    width = w\n",
+            "    height = h\n",
+            "}\n",
+            "feature 2 extrude \"Pad\" body=1 deps=1 {\n",
+            "    sketch = \"BaseSketch\"\n",
+            "    distance = t\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let mut server = McpServer::with_default_config(doc);
+
+        let mass_val = server.call_tool("compute_mass", json!({}))?;
+        let report: ComputeMassReport = serde_json::from_value(mass_val)?;
+        assert_eq!(report.bodies.len(), 1);
+        assert!(
+            (report.bodies[0].mass.volume_mm3 - 1000.0).abs() < 1e-4,
+            "expected 1000 mm^3, got {}",
+            report.bodies[0].mass.volume_mm3
+        );
+
+        let patch = CstPatch::single(calibr_model::PatchOp::UpsertParam {
+            name: "t".to_string(),
+            expr: "8 mm".to_string(),
+        });
+        let diff_val = server.call_tool("dry_run_patch", json!({ "patch": patch }))?;
+        let diff: ModelDiff = serde_json::from_value(diff_val)?;
+        assert!(
+            (diff.summary.volume_delta_mm3 - 600.0).abs() < 1e-4,
+            "expected +600 mm^3, got {}",
+            diff.summary.volume_delta_mm3
+        );
         Ok(())
     }
 }

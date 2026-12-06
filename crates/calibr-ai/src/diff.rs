@@ -2,8 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use calibr_features::{EvaluatorConfig, PartEvaluation, evaluate_document};
-use calibr_model::{BodyId, ConfigId, ContentHash, CstDocument, CstPatch, FeatureDecl, FeatureId};
+use calibr_features::{
+    EvaluatorConfig, FeatureError, FeatureOp, PartEvaluation, ProfileSource, evaluate_document,
+    parse_feature_op,
+};
+use calibr_model::{
+    BodyId, ConfigId, ContentHash, CstDocument, CstPatch, FamilyTable, FeatureDecl, FeatureId,
+};
 use calibr_sketch::Sketch2d;
 use serde::{Deserialize, Serialize};
 
@@ -108,9 +113,10 @@ pub fn diff_documents(
     config_id: Option<ConfigId>,
     cfg: &EvaluatorConfig,
 ) -> Result<ModelDiff, AiError> {
-    let empty_sketches: BTreeMap<String, Sketch2d> = BTreeMap::new();
-    let old_eval = evaluate_document(old_doc, config_id, &empty_sketches, cfg)?;
-    let new_eval = evaluate_document(new_doc, config_id, &empty_sketches, cfg)?;
+    let old_sketches = extract_document_sketches(old_doc, config_id)?;
+    let new_sketches = extract_document_sketches(new_doc, config_id)?;
+    let old_eval = evaluate_document(old_doc, config_id, &old_sketches, cfg)?;
+    let new_eval = evaluate_document(new_doc, config_id, &new_sketches, cfg)?;
 
     let params = diff_params(old_doc, new_doc);
     let features = diff_features(old_doc, new_doc);
@@ -340,6 +346,105 @@ fn clean_zero(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
+/// Extracts and builds [`Sketch2d`] profiles from active `sketch` features in `doc`
+/// under `config_id`, supporting rectangular, circular, and polygonal definitions.
+pub(crate) fn extract_document_sketches(
+    doc: &CstDocument,
+    config_id: Option<ConfigId>,
+) -> Result<BTreeMap<String, Sketch2d>, AiError> {
+    let table = FamilyTable::from_document(doc)?;
+    let resolved = table.resolve(doc, config_id)?;
+    let mut sketches: BTreeMap<String, Sketch2d> = BTreeMap::new();
+
+    for decl in doc.features() {
+        if decl.suppressed || !decl.kind.trim().eq_ignore_ascii_case("sketch") {
+            continue;
+        }
+        let op = parse_feature_op(decl, &resolved.parameters)?;
+        if let FeatureOp::Sketch(sk_op) = op
+            && let Some(source) = sk_op.inline_profile
+            && let Some(sketch) = profile_source_to_sketch(&source)?
+        {
+            if decl.name != sk_op.name && !sketches.contains_key(&decl.name) {
+                sketches.insert(decl.name.clone(), sketch.clone());
+            }
+            sketches.insert(sk_op.name, sketch);
+        }
+    }
+
+    Ok(sketches)
+}
+
+fn profile_source_to_sketch(source: &ProfileSource) -> Result<Option<Sketch2d>, AiError> {
+    match source {
+        ProfileSource::Sketch { .. } => Ok(None),
+        ProfileSource::Rect {
+            plane,
+            origin_uv_mm,
+            width_mm,
+            height_mm,
+        } => {
+            if !width_mm.is_finite()
+                || !height_mm.is_finite()
+                || *width_mm <= 0.0
+                || *height_mm <= 0.0
+            {
+                return Err(AiError::Feature(FeatureError::InvalidParameter(format!(
+                    "rectangle sketch width ({width_mm}) and height ({height_mm}) must be positive"
+                ))));
+            }
+            let sp = plane.to_sketch_plane()?;
+            let mut sk = Sketch2d::new(sp);
+            let [u0, v0] = *origin_uv_mm;
+            let u1 = u0 + width_mm;
+            let v1 = v0 + height_mm;
+            sk.add_line([u0, v0], [u1, v0], true, false)
+                .map_err(FeatureError::from)?;
+            sk.add_line([u1, v0], [u1, v1], true, false)
+                .map_err(FeatureError::from)?;
+            sk.add_line([u1, v1], [u0, v1], true, false)
+                .map_err(FeatureError::from)?;
+            sk.add_line([u0, v1], [u0, v0], true, false)
+                .map_err(FeatureError::from)?;
+            Ok(Some(sk))
+        }
+        ProfileSource::Circle {
+            plane,
+            center_uv_mm,
+            radius_mm,
+        } => {
+            if !radius_mm.is_finite() || *radius_mm <= 0.0 {
+                return Err(AiError::Feature(FeatureError::InvalidParameter(format!(
+                    "circle sketch radius must be positive, got {radius_mm}"
+                ))));
+            }
+            let sp = plane.to_sketch_plane()?;
+            let mut sk = Sketch2d::new(sp);
+            sk.add_circle(*center_uv_mm, *radius_mm, true, false)
+                .map_err(FeatureError::from)?;
+            Ok(Some(sk))
+        }
+        ProfileSource::Polygon {
+            plane,
+            points_uv_mm,
+        } => {
+            if points_uv_mm.len() < 3 {
+                return Err(AiError::Feature(FeatureError::InvalidParameter(
+                    "polygon sketch requires at least 3 vertices".to_string(),
+                )));
+            }
+            let sp = plane.to_sketch_plane()?;
+            let mut sk = Sketch2d::new(sp);
+            for idx in 0..points_uv_mm.len() {
+                let a = points_uv_mm[idx];
+                let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
+                sk.add_line(a, b, true, false).map_err(FeatureError::from)?;
+            }
+            Ok(Some(sk))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use calibr_model::{PatchOp, Unit};
@@ -376,6 +481,67 @@ mod tests {
         assert_eq!(diff.params[0].status, DiffStatus::Modified);
         assert_eq!(diff.bodies.len(), 1);
         assert_eq!(diff.bodies[0].status, DiffStatus::Modified);
+        Ok(())
+    }
+
+    #[test]
+    fn diff_documents_evaluates_rectangular_circular_and_polygonal_sketches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param w = 20 mm\n",
+            "param h = 10 mm\n",
+            "param d = 5 mm\n",
+            "body 1 \"Plate\"\n",
+            "body 2 \"Pin\"\n",
+            "body 3 \"Wedge\"\n",
+            "feature 1 sketch \"RectProf\" {\n",
+            "    width = w\n",
+            "    height = h\n",
+            "}\n",
+            "feature 2 extrude \"RectPad\" body=1 deps=1 {\n",
+            "    sketch = \"RectProf\"\n",
+            "    distance = d\n",
+            "}\n",
+            "feature 3 sketch \"CircProf\" {\n",
+            "    radius = 4 mm\n",
+            "}\n",
+            "feature 4 extrude \"PinPad\" body=2 deps=3 {\n",
+            "    sketch = \"CircProf\"\n",
+            "    distance = 10 mm\n",
+            "}\n",
+            "feature 5 sketch \"PolyProf\" {\n",
+            "    points = [(0 mm, 0 mm), (10 mm, 0 mm), (0 mm, 10 mm)]\n",
+            "}\n",
+            "feature 6 extrude \"WedgePad\" body=3 deps=5 {\n",
+            "    sketch = \"PolyProf\"\n",
+            "    distance = 4 mm\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let sketches = extract_document_sketches(&doc, None)?;
+        assert_eq!(sketches.len(), 3);
+        assert!(sketches.contains_key("RectProf"));
+        assert!(sketches.contains_key("CircProf"));
+        assert!(sketches.contains_key("PolyProf"));
+
+        let patch = CstPatch::single(PatchOp::UpsertParam {
+            name: "w".to_string(),
+            expr: "30 mm".to_string(),
+        });
+        let diff = preview_patch_diff(&doc, &patch, None, &EvaluatorConfig::default())?;
+        // Plate volume changes from 20*10*5=1000 to 30*10*5=1500 (+500 mm^3).
+        assert!(
+            (diff.summary.volume_delta_mm3 - 500.0).abs() < 1e-4,
+            "expected +500 mm^3, got {}",
+            diff.summary.volume_delta_mm3
+        );
+        assert_eq!(diff.bodies.len(), 3);
+        assert_eq!(diff.bodies[0].status, DiffStatus::Modified);
+        assert_eq!(diff.bodies[1].status, DiffStatus::Unchanged);
+        assert_eq!(diff.bodies[2].status, DiffStatus::Unchanged);
         Ok(())
     }
 }

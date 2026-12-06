@@ -32,18 +32,38 @@ const FEATURE_KINDS: &[&str] = &[
     "circular_pattern",
     "cut",
     "cylinder",
+    "datum_axis",
+    "datum_plane",
+    "datum_point",
     "delete_face",
+    "draft",
     "extrude",
     "extrude_rect",
     "fillet",
+    "helix_thread",
     "hole",
     "linear_pattern",
     "mirror",
     "move_face",
+    "nurbs_loft",
+    "nurbs_sweep",
     "offset_face",
+    "offset_solid",
     "revolve",
+    "rib",
+    "sheet_base_flange",
+    "sheet_edge_flange",
+    "sheet_hem",
+    "sheet_jog",
+    "shell",
     "sketch",
+    "variable_fillet",
 ];
+
+fn is_recognized_feature_kind(kind: &str) -> bool {
+    let lower = kind.trim().to_ascii_lowercase();
+    FEATURE_KINDS.binary_search(&lower.as_str()).is_ok()
+}
 
 /// Zero-based LSP document cursor position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -657,6 +677,11 @@ fn diagnose_features(
             {
                 continue;
             }
+            if matches!(&err, FeatureError::UnsupportedFeature(_))
+                && is_recognized_feature_kind(&decl.kind)
+            {
+                continue;
+            }
             let (line_1based, range) = span_for_feature_error(src, decl, &err);
             diags.push(make_diag(
                 range,
@@ -1101,6 +1126,57 @@ mod tests {
         assert_eq!(cst_diags.len(), 1);
         assert_eq!(cst_diags[0].code, "CstParse");
         assert_eq!(cst_diags[0].line_1based, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn lsp_recognizes_extended_cst_feature_keywords() -> Result<(), Box<dyn std::error::Error>> {
+        let new_keywords = [
+            "shell",
+            "offset_solid",
+            "variable_fillet",
+            "nurbs_sweep",
+            "nurbs_loft",
+            "datum_plane",
+            "datum_axis",
+            "datum_point",
+            "draft",
+            "rib",
+            "helix_thread",
+            "sheet_base_flange",
+            "sheet_edge_flange",
+            "sheet_hem",
+            "sheet_jog",
+        ];
+
+        // Verify FEATURE_KINDS stays sorted for binary_search and all new keywords are present in completions.
+        assert!(FEATURE_KINDS.windows(2).all(|w| w[0] < w[1]));
+        let all_completions = complete_at("", 0, 0);
+        for kw in new_keywords {
+            assert!(
+                all_completions
+                    .iter()
+                    .any(|item| item.kind == 3 && item.label == kw),
+                "missing completion for feature kind `{kw}`"
+            );
+        }
+
+        // Verify none of the 15 feature kinds produce UnsupportedFeature diagnostics.
+        let mut src = String::from("calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Part\"\n");
+        for (idx, kw) in new_keywords.iter().enumerate() {
+            let fid = idx + 1;
+            src.push_str(&format!("feature {fid} {kw} \"F{fid}\" body=1\n"));
+        }
+        let diags = diagnose_document(&src);
+        assert!(
+            !diags.iter().any(|d| d.code == "UnsupportedFeature"),
+            "unexpected UnsupportedFeature diagnostics: {diags:?}"
+        );
+
+        // Truly unknown feature kind still emits UnsupportedFeature.
+        let unknown_src = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Part\"\nfeature 1 bogus_feature \"Bad\" body=1\n";
+        let unknown_diags = diagnose_document(unknown_src);
+        assert!(unknown_diags.iter().any(|d| d.code == "UnsupportedFeature"));
         Ok(())
     }
 }

@@ -465,6 +465,125 @@ pub struct BomBalloon {
     pub elbow_mm: [f64; 2],
 }
 
+/// Single row in a structured Bill-of-Materials table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomTableRow {
+    /// Sequential item find number.
+    pub item_no: u32,
+    /// Engineering part number.
+    pub part_number: String,
+    /// Component description.
+    pub description: String,
+    /// Material specification.
+    pub material: String,
+    /// Required assembly quantity.
+    pub qty: u32,
+}
+
+/// Structured Bill-of-Materials table placed on a [`DrawingSheet`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BomTable {
+    /// Top-left corner `[x_mm, y_mm]` for table placement in sheet coordinates.
+    pub origin_mm: [f64; 2],
+    /// Ordered Bill-of-Materials rows.
+    pub rows: Vec<BomTableRow>,
+}
+
+/// Weld joint geometry classification per ISO 2553 / AWS A2.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum WeldKind {
+    /// Triangular fillet weld.
+    Fillet,
+    /// Symmetric V-groove weld.
+    Groove,
+    /// Single-bevel half-V weld.
+    Bevel,
+    /// Plug or slot weld.
+    Plug,
+}
+
+/// Placement side of a weld relative to the leader arrow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum WeldSide {
+    /// Weld on the arrow side (symbol drawn below the reference line).
+    ArrowSide,
+    /// Weld on the other side (symbol drawn above the reference line).
+    OtherSide,
+    /// Symmetric weld on both arrow and other sides.
+    BothSides,
+}
+
+/// ISO 2553 / AWS A2.4 weld callout symbol placed on a [`DrawingSheet`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeldSymbol {
+    /// Weld joint geometry kind.
+    pub kind: WeldKind,
+    /// Arrow side, other side, or both sides of the reference line.
+    pub side: WeldSide,
+    /// Nominal weld leg or throat size in millimetres (`> 0`).
+    pub size_mm: f64,
+    /// Optional weld bead length in millimetres (`> 0`).
+    pub length_mm: Option<f64>,
+    /// Draws an all-around circle at the leader/reference junction when `true`.
+    pub all_around: bool,
+    /// Leader arrow tip `[x_mm, y_mm]` touching the weld joint in sheet coordinates.
+    pub leader_target_mm: [f64; 2],
+    /// Elbow `[x_mm, y_mm]` where the leader meets the horizontal reference line.
+    pub reference_origin_mm: [f64; 2],
+    /// Optional welding process or specification note displayed in the tail fork.
+    pub tail_note: Option<String>,
+}
+
+/// ISO 1302 surface texture lay direction designation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum LayDirection {
+    /// Parallel to the plane of projection (`=`).
+    Parallel,
+    /// Perpendicular to the plane of projection (`⊥`).
+    Perpendicular,
+    /// Crossed in two oblique directions (`X`).
+    Crossed,
+    /// Multi-directional (`M`).
+    Multidirectional,
+    /// Approximately circular relative to center (`C`).
+    Circular,
+    /// Approximately radial relative to center (`R`).
+    Radial,
+    /// Particulate, non-directional, or protuberant (`P`).
+    Particulate,
+}
+
+impl LayDirection {
+    /// Returns the standardized ISO 1302 single-character lay symbol.
+    #[inline]
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Parallel => "=",
+            Self::Perpendicular => "⊥",
+            Self::Crossed => "X",
+            Self::Multidirectional => "M",
+            Self::Circular => "C",
+            Self::Radial => "R",
+            Self::Particulate => "P",
+        }
+    }
+}
+
+/// ISO 1302 surface finish / roughness callout placed on a [`DrawingSheet`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceFinishCallout {
+    /// Checkmark tip position `[x_mm, y_mm]` touching the target surface in sheet coordinates.
+    pub pos_mm: [f64; 2],
+    /// Arithmetic mean roughness `Ra` in micrometres (`> 0`).
+    pub ra_um: f64,
+    /// Optional ISO 1302 surface lay direction symbol.
+    pub lay: Option<LayDirection>,
+    /// Optional machining stock allowance in millimetres (`>= 0`).
+    pub machining_allowance_mm: Option<f64>,
+    /// Draws the closed material-removal-required bar when `true`.
+    pub removal_required: bool,
+}
+
 /// GD&T feature control frame annotation placed on a [`DrawingSheet`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GdtAnnotation {
@@ -615,6 +734,12 @@ pub struct DrawingSheet {
     pub gdt_frames: Vec<GdtAnnotation>,
     /// Bill-of-Materials balloons with persistent anchor leaders.
     pub bom_balloons: Vec<BomBalloon>,
+    /// Structured Bill-of-Materials tables.
+    pub bom_tables: Vec<BomTable>,
+    /// ISO 2553 / AWS A2.4 weld callout symbols.
+    pub weld_symbols: Vec<WeldSymbol>,
+    /// ISO 1302 surface finish / roughness callouts.
+    pub surface_finishes: Vec<SurfaceFinishCallout>,
     /// Engineering revision table rows.
     pub revisions: Vec<RevisionRow>,
     /// Revision highlight clouds.
@@ -642,6 +767,9 @@ impl DrawingSheet {
             cosmetic_threads: Vec::new(),
             gdt_frames: Vec::new(),
             bom_balloons: Vec::new(),
+            bom_tables: Vec::new(),
+            weld_symbols: Vec::new(),
+            surface_finishes: Vec::new(),
             revisions: Vec::new(),
             revision_clouds: Vec::new(),
             eco_triangles: Vec::new(),
@@ -848,6 +976,20 @@ impl DrawingSheet {
 
         for eco in &self.eco_triangles {
             append_eco_triangle(&mut curves, &mut texts, eco);
+        }
+
+        for bom in &self.bom_tables {
+            if !bom.rows.is_empty() {
+                append_bom_table(&mut curves, &mut texts, bom)?;
+            }
+        }
+
+        for weld in &self.weld_symbols {
+            append_weld_symbol(&mut curves, &mut texts, weld)?;
+        }
+
+        for finish in &self.surface_finishes {
+            append_surface_finish(&mut curves, &mut texts, finish)?;
         }
 
         Ok(SheetOverlay { curves, texts })
@@ -1366,6 +1508,296 @@ fn append_eco_triangle(
         align_center: true,
         text: eco.rev.clone(),
     });
+}
+
+fn append_bom_table(
+    curves: &mut Vec<DrawingCurve>,
+    texts: &mut Vec<SheetText>,
+    bom: &BomTable,
+) -> Result<(), DrawError> {
+    if !bom.origin_mm[0].is_finite() || !bom.origin_mm[1].is_finite() {
+        return Err(DrawError::InvalidDimension(
+            "BOM table origin_mm must be finite".to_string(),
+        ));
+    }
+    let col_widths = [12.0, 32.0, 48.0, 28.0, 14.0];
+    let total_w: f64 = col_widths.iter().sum();
+    let row_h = 6.0_f64;
+    let total_h = row_h * ((bom.rows.len() + 1) as f64);
+    let x0 = bom.origin_mm[0];
+    let y1 = bom.origin_mm[1];
+    let x1 = x0 + total_w;
+    let y0 = y1 - total_h;
+
+    append_rect_outline(curves, DrawingLayer::Border, x0, y0, x1, y1);
+    let mut cx = x0;
+    for w in &col_widths[..col_widths.len() - 1] {
+        cx += w;
+        push_sheet_line(curves, DrawingLayer::Border, [cx, y0], [cx, y1]);
+    }
+    for row_idx in 1..=bom.rows.len() {
+        let ry = y1 - row_h * (row_idx as f64);
+        push_sheet_line(curves, DrawingLayer::Border, [x0, ry], [x1, ry]);
+    }
+
+    let headers = ["ITEM", "PART NO.", "DESCRIPTION", "MATERIAL", "QTY"];
+    let mut hx = x0;
+    for (&col_w, &h_str) in col_widths.iter().zip(headers.iter()) {
+        texts.push(SheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(hx + 1.5), canon_f64(y1 - 4.2)],
+            height_mm: 2.1,
+            align_center: false,
+            text: h_str.to_string(),
+        });
+        hx += col_w;
+    }
+
+    for (idx, row) in bom.rows.iter().enumerate() {
+        let ty = y1 - row_h * ((idx + 2) as f64) + 1.8;
+        let vals = [
+            row.item_no.to_string(),
+            row.part_number.clone(),
+            row.description.clone(),
+            row.material.clone(),
+            row.qty.to_string(),
+        ];
+        let mut rx = x0;
+        for (&col_w, v) in col_widths.iter().zip(vals) {
+            texts.push(SheetText {
+                layer: DrawingLayer::Text,
+                pos: [canon_f64(rx + 1.5), canon_f64(ty)],
+                height_mm: 2.0,
+                align_center: false,
+                text: v,
+            });
+            rx += col_w;
+        }
+    }
+    Ok(())
+}
+
+fn append_weld_symbol(
+    curves: &mut Vec<DrawingCurve>,
+    texts: &mut Vec<SheetText>,
+    weld: &WeldSymbol,
+) -> Result<(), DrawError> {
+    if !weld.leader_target_mm[0].is_finite()
+        || !weld.leader_target_mm[1].is_finite()
+        || !weld.reference_origin_mm[0].is_finite()
+        || !weld.reference_origin_mm[1].is_finite()
+        || !weld.size_mm.is_finite()
+        || weld.size_mm <= 0.0
+    {
+        return Err(DrawError::InvalidDimension(
+            "weld symbol requires finite coordinates and positive size_mm".to_string(),
+        ));
+    }
+    if let Some(len) = weld.length_mm
+        && (!len.is_finite() || len <= 0.0)
+    {
+        return Err(DrawError::InvalidDimension(
+            "weld symbol length_mm must be finite and positive".to_string(),
+        ));
+    }
+
+    let tgt = weld.leader_target_mm;
+    let elbow = weld.reference_origin_mm;
+    let ref_len = 22.0_f64;
+    let ref_end = [elbow[0] + ref_len, elbow[1]];
+
+    // Leader line + horizontal reference line.
+    push_sheet_line(curves, DrawingLayer::Dim, tgt, elbow);
+    push_sheet_line(curves, DrawingLayer::Dim, elbow, ref_end);
+
+    // Arrowhead at leader_target_mm.
+    let dx = elbow[0] - tgt[0];
+    let dy = elbow[1] - tgt[1];
+    let dist = dx.hypot(dy);
+    if dist > 1e-6 {
+        let ux = dx / dist;
+        let uy = dy / dist;
+        let px = -uy;
+        let py = ux;
+        let a_len = 2.6_f64;
+        let a_half = 0.9_f64;
+        let wing_a = [
+            tgt[0] + a_len * ux + a_half * px,
+            tgt[1] + a_len * uy + a_half * py,
+        ];
+        let wing_b = [
+            tgt[0] + a_len * ux - a_half * px,
+            tgt[1] + a_len * uy - a_half * py,
+        ];
+        push_sheet_line(curves, DrawingLayer::Dim, tgt, wing_a);
+        push_sheet_line(curves, DrawingLayer::Dim, tgt, wing_b);
+    }
+
+    // All-around circle at leader/reference elbow.
+    if weld.all_around {
+        curves.push(DrawingCurve {
+            layer: DrawingLayer::Dim,
+            curve: ViewCurve2d::Circle {
+                center: canon_pt2(elbow),
+                radius: 1.6,
+            },
+            source_edge: None,
+        });
+    }
+
+    // Weld geometric glyph on arrow side (-1), other side (+1), or both.
+    let sides: &[f64] = match weld.side {
+        WeldSide::ArrowSide => &[-1.0],
+        WeldSide::OtherSide => &[1.0],
+        WeldSide::BothSides => &[-1.0, 1.0],
+    };
+    let sym_x = elbow[0] + 10.0;
+    let sym_h = 3.5_f64;
+    for &sign in sides {
+        let y0 = elbow[1];
+        let y1 = elbow[1] + sign * sym_h;
+        match weld.kind {
+            WeldKind::Fillet => {
+                // Right triangle: vertical leg at sym_x, hypotenuse to sym_x + sym_h.
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x, y0], [sym_x, y1]);
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x, y1], [sym_x + sym_h, y0]);
+            }
+            WeldKind::Groove => {
+                // Symmetric V-groove centered at sym_x + 0.5*sym_h.
+                let cx = sym_x + 0.5 * sym_h;
+                push_sheet_line(curves, DrawingLayer::Dim, [cx, y0], [cx - 0.6 * sym_h, y1]);
+                push_sheet_line(curves, DrawingLayer::Dim, [cx, y0], [cx + 0.6 * sym_h, y1]);
+            }
+            WeldKind::Bevel => {
+                // Half-V bevel: vertical leg + angled leg.
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x, y0], [sym_x, y1]);
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x, y0], [sym_x + sym_h, y1]);
+            }
+            WeldKind::Plug => {
+                // Open plug/slot rectangle.
+                let w = 4.0_f64;
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x, y0], [sym_x, y1]);
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x, y1], [sym_x + w, y1]);
+                push_sheet_line(curves, DrawingLayer::Dim, [sym_x + w, y1], [sym_x + w, y0]);
+            }
+        }
+        let size_str = fmt_dim_value(weld.size_mm);
+        let text_y = if sign > 0.0 {
+            y0 + 1.0
+        } else {
+            y0 - sym_h + 0.4
+        };
+        texts.push(SheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(sym_x - 4.5), canon_f64(text_y)],
+            height_mm: 2.2,
+            align_center: false,
+            text: size_str,
+        });
+        if let Some(len_mm) = weld.length_mm {
+            texts.push(SheetText {
+                layer: DrawingLayer::Text,
+                pos: [canon_f64(sym_x + 5.2), canon_f64(text_y)],
+                height_mm: 2.2,
+                align_center: false,
+                text: fmt_dim_value(len_mm),
+            });
+        }
+    }
+
+    if let Some(note) = &weld.tail_note
+        && !note.is_empty()
+    {
+        push_sheet_line(
+            curves,
+            DrawingLayer::Dim,
+            ref_end,
+            [ref_end[0] + 3.0, ref_end[1] + 2.5],
+        );
+        push_sheet_line(
+            curves,
+            DrawingLayer::Dim,
+            ref_end,
+            [ref_end[0] + 3.0, ref_end[1] - 2.5],
+        );
+        texts.push(SheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(ref_end[0] + 3.5), canon_f64(ref_end[1] - 1.0)],
+            height_mm: 2.0,
+            align_center: false,
+            text: note.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn append_surface_finish(
+    curves: &mut Vec<DrawingCurve>,
+    texts: &mut Vec<SheetText>,
+    finish: &SurfaceFinishCallout,
+) -> Result<(), DrawError> {
+    if !finish.pos_mm[0].is_finite()
+        || !finish.pos_mm[1].is_finite()
+        || !finish.ra_um.is_finite()
+        || finish.ra_um <= 0.0
+    {
+        return Err(DrawError::InvalidDimension(
+            "surface finish callout requires finite pos_mm and positive ra_um".to_string(),
+        ));
+    }
+    if let Some(allow) = finish.machining_allowance_mm
+        && (!allow.is_finite() || allow < 0.0)
+    {
+        return Err(DrawError::InvalidDimension(
+            "surface finish machining_allowance_mm must be finite and non-negative".to_string(),
+        ));
+    }
+
+    let [x, y] = finish.pos_mm;
+    let left_top = [x - 2.5, y + 4.33];
+    let right_mid = [x + 2.5, y + 4.33];
+    let right_top = [x + 5.0, y + 8.66];
+    let shelf_end = [x + 15.0, y + 8.66];
+
+    // ISO 1302 60-degree checkmark + horizontal shelf.
+    push_sheet_line(curves, DrawingLayer::Gdt, [x, y], left_top);
+    push_sheet_line(curves, DrawingLayer::Gdt, [x, y], right_top);
+    push_sheet_line(curves, DrawingLayer::Gdt, right_top, shelf_end);
+    if finish.removal_required {
+        push_sheet_line(curves, DrawingLayer::Gdt, left_top, right_mid);
+    }
+
+    // Roughness Ra label above horizontal shelf.
+    texts.push(SheetText {
+        layer: DrawingLayer::Text,
+        pos: [canon_f64(x + 5.5), canon_f64(y + 9.4)],
+        height_mm: 2.2,
+        align_center: false,
+        text: format!("Ra {}", fmt_dim_value(finish.ra_um)),
+    });
+
+    // Optional lay direction symbol below the right leg.
+    if let Some(lay) = finish.lay {
+        texts.push(SheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(x + 6.0), canon_f64(y + 1.8)],
+            height_mm: 2.2,
+            align_center: false,
+            text: lay.symbol().to_string(),
+        });
+    }
+
+    // Optional machining stock allowance left of the checkmark tip.
+    if let Some(allow) = finish.machining_allowance_mm {
+        texts.push(SheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(x - 6.0), canon_f64(y + 1.2)],
+            height_mm: 2.0,
+            align_center: false,
+            text: fmt_dim_value(allow),
+        });
+    }
+    Ok(())
 }
 
 fn find_view(views: &[ProjectedView], view_id: u32) -> Result<&ProjectedView, DrawError> {

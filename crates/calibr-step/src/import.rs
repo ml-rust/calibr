@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr::brep::{BrepModel, Curve, Curve2d, EdgeId, FaceId, ShellId, SolidId, Surface, VertexId};
+use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 
 use crate::error::StepError;
 use crate::heal::heal_imported_faces;
-use crate::math::{cross3, norm3, sub3};
+use crate::math::{cross3, norm3, scale3, sub3};
 use crate::model::{
     StepAssemblyNode, StepBody, StepBodyKind, StepDocument, StepImportConfig, StepImportReport,
-    StepLengthUnit, StepPlacement, StepRgb,
+    StepLengthUnit, StepPlacement, StepPmiAnnotation, StepPmiKind, StepRgb,
 };
 use crate::nurbs_norm::{
     StepKnotSpec, StepNurbsCurveSpec, StepNurbsSurfaceSpec, normalize_step_nurbs_curve,
@@ -37,6 +38,7 @@ pub fn import_step(input: &str, cfg: &StepImportConfig) -> Result<StepDocument, 
         model: ctx.model,
         bodies: ctx.bodies,
         assembly: ctx.assembly,
+        pmi_annotations: ctx.pmi_annotations,
         report: ctx.report,
     })
 }
@@ -88,6 +90,7 @@ struct Importer<'a> {
     edge_cache: BTreeMap<u64, DecodedEdge>,
     bodies: Vec<StepBody>,
     assembly: Vec<StepAssemblyNode>,
+    pmi_annotations: Vec<StepPmiAnnotation>,
     report: StepImportReport,
 }
 
@@ -110,6 +113,7 @@ impl<'a> Importer<'a> {
             edge_cache: BTreeMap::new(),
             bodies: Vec::new(),
             assembly: Vec::new(),
+            pmi_annotations: Vec::new(),
             report: StepImportReport {
                 entity_count: p21.entities.len(),
                 ..StepImportReport::default()
@@ -359,6 +363,7 @@ impl<'a> Importer<'a> {
         }
 
         self.decode_assemblies(&step_body_to_indices)?;
+        self.decode_pmi_annotations();
         Ok(())
     }
 
@@ -1670,9 +1675,24 @@ impl<'a> Importer<'a> {
             let Some(c2_id) = extract_ref_list(def_rep.args.get(1)).into_iter().next() else {
                 return Ok(None);
             };
-            let Ok(c2_ent) = this.entity(c2_id) else {
+            if let Some(c2) = this.decode_pcurve_2d(c2_id)? {
+                return Ok(Some((surf_id, c2)));
+            }
+            Ok(None)
+        })
+    }
+
+    fn decode_pcurve_2d(&mut self, id: u64) -> Result<Option<Curve2d>, StepError> {
+        self.with_cycle_guard(id, |this| {
+            let Ok(c2_ent) = this.entity(id) else {
                 return Ok(None);
             };
+
+            if let Some(tc) = c2_ent.find_record("TRIMMED_CURVE")
+                && let Some(basis_id) = tc.args.get(1).and_then(P21Value::as_entity_ref)
+            {
+                return this.decode_pcurve_2d(basis_id);
+            }
 
             if let Some(line) = c2_ent.find_record("LINE") {
                 let (Some(p_id), Some(v_id)) = (
@@ -1706,10 +1726,172 @@ impl<'a> Importer<'a> {
                     return Ok(None);
                 };
                 if let Ok(c2) = Curve2d::line([p[0], p[1]], [dx * mag, dy * mag]) {
-                    return Ok(Some((surf_id, c2)));
+                    return Ok(Some(c2));
                 }
+            } else if let Some(cir) = c2_ent.find_record("CIRCLE") {
+                let Some(ax_id) = cir.args.get(1).and_then(P21Value::as_entity_ref) else {
+                    return Ok(None);
+                };
+                let Some(radius) = cir
+                    .args
+                    .get(2)
+                    .and_then(P21Value::as_real)
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                else {
+                    return Ok(None);
+                };
+                let Ok(ax_ent) = this.entity(ax_id) else {
+                    return Ok(None);
+                };
+                let Some(ax_rec) = ax_ent
+                    .find_record("AXIS2_PLACEMENT_2D")
+                    .or_else(|| ax_ent.find_record("AXIS2_PLACEMENT_3D"))
+                else {
+                    return Ok(None);
+                };
+                let Some(loc_id) = ax_rec.args.get(1).and_then(P21Value::as_entity_ref) else {
+                    return Ok(None);
+                };
+                let p = this.decode_cartesian_point_raw(loc_id)?;
+                if let Ok(c2) = Curve2d::circle([p[0], p[1]], radius) {
+                    return Ok(Some(c2));
+                }
+            } else if (c2_ent.find_record("B_SPLINE_CURVE").is_some()
+                || c2_ent.find_record("B_SPLINE_CURVE_WITH_KNOTS").is_some())
+                && let Ok(nc2) = this.decode_bspline_curve_2d(id, c2_ent)
+            {
+                return Ok(Some(Curve2d::Nurbs(nc2)));
             }
             Ok(None)
+        })
+    }
+
+    fn decode_bspline_curve_2d(
+        &mut self,
+        id: u64,
+        ent: &P21Entity,
+    ) -> Result<NurbsCurve2d, StepError> {
+        let (deg, pt_refs, mults, knots, knot_spec) =
+            if let Some(base) = ent.find_record("B_SPLINE_CURVE") {
+                let off = usize::from(
+                    base.args.len() >= 6
+                        && matches!(
+                            base.args.first(),
+                            Some(P21Value::String(_) | P21Value::Omitted)
+                        ),
+                );
+                let deg = base
+                    .args
+                    .get(off)
+                    .and_then(P21Value::as_integer)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "2D B_SPLINE_CURVE missing valid degree".to_string(),
+                    })?;
+                let pts = extract_ref_list(base.args.get(off + 1));
+
+                let (mults, knots, spec) =
+                    if let Some(wk) = ent.find_record("B_SPLINE_CURVE_WITH_KNOTS") {
+                        let wk_off = if wk.args.len() >= 9 { 6 } else { 0 };
+                        let m = extract_usize_list(wk.args.get(wk_off))?;
+                        let k = extract_real_list(wk.args.get(wk_off + 1))?;
+                        let sp = wk
+                            .args
+                            .get(wk_off + 2)
+                            .and_then(P21Value::as_enum)
+                            .map_or(StepKnotSpec::Unspecified, StepKnotSpec::from_step_enum);
+                        (m, k, sp)
+                    } else {
+                        (Vec::new(), Vec::new(), infer_implicit_knot_spec(ent, false))
+                    };
+                (deg, pts, mults, knots, spec)
+            } else if let Some(wk) = ent.find_record("B_SPLINE_CURVE_WITH_KNOTS") {
+                let deg = wk
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_integer)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "2D B_SPLINE_CURVE_WITH_KNOTS missing valid degree".to_string(),
+                    })?;
+                let pts = extract_ref_list(wk.args.get(2));
+                let mults = extract_usize_list(wk.args.get(6))?;
+                let knots = extract_real_list(wk.args.get(7))?;
+                let spec = wk
+                    .args
+                    .get(8)
+                    .and_then(P21Value::as_enum)
+                    .map_or(StepKnotSpec::Unspecified, StepKnotSpec::from_step_enum);
+                (deg, pts, mults, knots, spec)
+            } else {
+                return Err(StepError::InvalidEntity {
+                    id,
+                    message: "missing 2D B_SPLINE_CURVE record".to_string(),
+                });
+            };
+
+        let mut points_3d = Vec::with_capacity(pt_refs.len());
+        for pid in pt_refs {
+            let coords = self.decode_cartesian_point_raw(pid)?;
+            points_3d.push([coords[0], coords[1], 0.0]);
+        }
+
+        let weights = if let Some(rat) = ent.find_record("RATIONAL_B_SPLINE_CURVE") {
+            Some(extract_real_list(rat.args.first())?)
+        } else {
+            None
+        };
+
+        let nc3 = normalize_step_nurbs_curve(&StepNurbsCurveSpec {
+            degree: deg,
+            points: &points_3d,
+            weights: weights.as_deref(),
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_spec,
+        })?;
+        let ctrl_2d: Vec<[f64; 3]> = nc3
+            .control_points()
+            .iter()
+            .map(|&[wx, wy, _, w]| [wx, wy, w])
+            .collect();
+        Ok(NurbsCurve2d::new(
+            nc3.degree(),
+            nc3.knots().to_vec(),
+            ctrl_2d,
+        )?)
+    }
+
+    fn decode_axis1_placement(&mut self, id: u64) -> Result<([f64; 3], [f64; 3]), StepError> {
+        self.with_cycle_guard(id, |this| {
+            let ent = this.entity(id)?;
+            if let Some(ax1) = ent.find_record("AXIS1_PLACEMENT") {
+                let loc_id = ax1
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_entity_ref)
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "AXIS1_PLACEMENT missing location ref".to_string(),
+                    })?;
+                let origin = this.decode_cartesian_point(loc_id)?;
+                let axis = match ax1.args.get(2).and_then(P21Value::as_entity_ref) {
+                    Some(dir_id) => this.decode_direction(dir_id)?,
+                    None => [0.0, 0.0, 1.0],
+                };
+                return Ok((origin, axis));
+            }
+            if ent.find_record("AXIS2_PLACEMENT_3D").is_some() {
+                let pl = this.decode_axis2_placement(id)?;
+                let (origin, z_axis, _) = pl.to_axis2();
+                return Ok((origin, z_axis));
+            }
+            Err(StepError::InvalidEntity {
+                id,
+                message: "expected AXIS1_PLACEMENT".to_string(),
+            })
         })
     }
 
@@ -1877,6 +2059,71 @@ impl<'a> Importer<'a> {
             {
                 let ns = this.decode_bspline_surface(id, ent)?;
                 Surface::Nurbs(ns)
+            } else if let Some(ext) = ent.find_record("SURFACE_OF_LINEAR_EXTRUSION") {
+                let curve_id = ext
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_entity_ref)
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "SURFACE_OF_LINEAR_EXTRUSION missing swept_curve ref".to_string(),
+                    })?;
+                let vec_id = ext
+                    .args
+                    .get(2)
+                    .and_then(P21Value::as_entity_ref)
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "SURFACE_OF_LINEAR_EXTRUSION missing extrusion_axis ref"
+                            .to_string(),
+                    })?;
+                let dec_curve = this.decode_curve(curve_id)?;
+                let (ext_dir, ext_mag) = this.decode_vector(vec_id)?;
+                let profile_nc = curve_to_nurbs(&dec_curve.curve, 1.0 * this.unit_scale)?;
+                let ns = NurbsSurface::extrude_curve(&profile_nc, ext_dir, ext_mag)?;
+                Surface::Nurbs(ns)
+            } else if let Some(rev) = ent.find_record("SURFACE_OF_REVOLUTION") {
+                let curve_id = rev
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_entity_ref)
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "SURFACE_OF_REVOLUTION missing swept_curve ref".to_string(),
+                    })?;
+                let ax_id = rev
+                    .args
+                    .get(2)
+                    .and_then(P21Value::as_entity_ref)
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "SURFACE_OF_REVOLUTION missing axis_position ref".to_string(),
+                    })?;
+                let dec_curve = this.decode_curve(curve_id)?;
+                let (axis_origin, axis_dir) = this.decode_axis1_placement(ax_id)?;
+                let profile_nc = curve_to_nurbs(&dec_curve.curve, 1.0 * this.unit_scale)?;
+                let ns = NurbsSurface::revolve_curve(&profile_nc, axis_origin, axis_dir, TAU)?;
+                Surface::Nurbs(ns)
+            } else if let Some(off) = ent.find_record("OFFSET_SURFACE") {
+                let basis_id = off
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_entity_ref)
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "OFFSET_SURFACE missing basis_surface ref".to_string(),
+                    })?;
+                let dist = off
+                    .args
+                    .get(2)
+                    .and_then(P21Value::as_real)
+                    .filter(|d| d.is_finite())
+                    .ok_or_else(|| StepError::InvalidEntity {
+                        id,
+                        message: "OFFSET_SURFACE missing finite distance".to_string(),
+                    })?;
+                let basis = this.decode_surface(basis_id)?;
+                basis.offset(dist * this.unit_scale)?
             } else {
                 let kind = ent.records().first().map_or("EMPTY", |r| r.name.as_str());
                 return Err(StepError::Unsupported(format!(
@@ -2323,6 +2570,279 @@ impl<'a> Importer<'a> {
             .collect();
         Ok(())
     }
+
+    fn decode_pmi_annotations(&mut self) {
+        // Pre-index DIMENSIONAL_CHARACTERISTIC_REPRESENTATION -> numeric length value.
+        let mut dim_values: BTreeMap<u64, f64> = BTreeMap::new();
+        for ent in self.p21.entities.values() {
+            let Some(dcr) = ent.find_record("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION") else {
+                continue;
+            };
+            let Some(dim_id) = dcr.args.first().and_then(P21Value::as_entity_ref) else {
+                continue;
+            };
+            let Some(rep_id) = dcr.args.get(1).and_then(P21Value::as_entity_ref) else {
+                continue;
+            };
+            if let Some(val) = self.extract_dimension_rep_value(rep_id) {
+                dim_values.insert(dim_id, val);
+            }
+        }
+
+        // Pre-index datum labels by entity id for GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE lookup.
+        let mut datum_labels: BTreeMap<u64, String> = BTreeMap::new();
+        for (&id, ent) in &self.p21.entities {
+            if let Some(df) = ent.find_record("DATUM_FEATURE") {
+                let lbl = df
+                    .args
+                    .first()
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !lbl.is_empty() {
+                    datum_labels.insert(id, lbl);
+                }
+            } else if let Some(d) = ent.find_record("DATUM") {
+                let lbl = d
+                    .args
+                    .get(4)
+                    .and_then(P21Value::as_string)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| d.args.first().and_then(P21Value::as_string))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !lbl.is_empty() {
+                    datum_labels.insert(id, lbl);
+                }
+            }
+        }
+
+        for (&id, ent) in &self.p21.entities {
+            if let Some(gt_rec) = find_geometric_tolerance_record(ent) {
+                let entity_type = geometric_tolerance_type_name(ent, gt_rec);
+                let name = gt_rec
+                    .args
+                    .first()
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                let description = gt_rec
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                let value = gt_rec
+                    .args
+                    .get(2)
+                    .and_then(|v| self.extract_length_measure_value(v));
+                let mut datum_refs = Vec::new();
+                if let Some(dwdr) = ent.find_record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE") {
+                    for dref_id in extract_ref_list(dwdr.args.first()) {
+                        let mut seen = BTreeSet::new();
+                        self.collect_datum_labels(
+                            dref_id,
+                            &datum_labels,
+                            &mut seen,
+                            &mut datum_refs,
+                        );
+                    }
+                }
+                self.pmi_annotations.push(StepPmiAnnotation {
+                    kind: StepPmiKind::GeometricTolerance,
+                    entity_type,
+                    name,
+                    description,
+                    value,
+                    datum_refs,
+                });
+            } else if let Some(df) = ent.find_record("DATUM_FEATURE") {
+                let name = df
+                    .args
+                    .first()
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                let description = df
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                self.pmi_annotations.push(StepPmiAnnotation {
+                    kind: StepPmiKind::DatumFeature,
+                    entity_type: "DATUM_FEATURE".to_string(),
+                    name,
+                    description,
+                    value: None,
+                    datum_refs: Vec::new(),
+                });
+            } else if let Some(ds) = ent
+                .find_record("DIMENSIONAL_SIZE")
+                .or_else(|| ent.find_record("DIMENSIONAL_LOCATION"))
+            {
+                let entity_type = ds.name.clone();
+                let name = ds
+                    .args
+                    .get(1)
+                    .and_then(P21Value::as_string)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| ds.args.first().and_then(P21Value::as_string))
+                    .unwrap_or("")
+                    .to_string();
+                let description = ds
+                    .args
+                    .first()
+                    .and_then(P21Value::as_entity_ref)
+                    .and_then(|sa_id| self.entity(sa_id).ok())
+                    .and_then(|sa_ent| sa_ent.find_record("SHAPE_ASPECT"))
+                    .and_then(|sa| sa.args.get(1))
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                let value = dim_values.get(&id).copied().or_else(|| {
+                    ds.args
+                        .get(2)
+                        .and_then(|v| self.extract_length_measure_value(v))
+                });
+                self.pmi_annotations.push(StepPmiAnnotation {
+                    kind: StepPmiKind::DimensionalSize,
+                    entity_type,
+                    name,
+                    description,
+                    value,
+                    datum_refs: Vec::new(),
+                });
+            } else if let Some(dc) = ent.find_record("DRAUGHTING_CALLOUT") {
+                let name = dc
+                    .args
+                    .first()
+                    .and_then(P21Value::as_string)
+                    .unwrap_or("")
+                    .to_string();
+                let mut texts = Vec::new();
+                for item_id in extract_ref_list(dc.args.get(1)) {
+                    let mut seen = BTreeSet::new();
+                    self.collect_callout_texts(item_id, &mut seen, &mut texts);
+                }
+                let description = texts.join(" ");
+                self.pmi_annotations.push(StepPmiAnnotation {
+                    kind: StepPmiKind::DraughtingCallout,
+                    entity_type: "DRAUGHTING_CALLOUT".to_string(),
+                    name,
+                    description,
+                    value: None,
+                    datum_refs: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn extract_length_measure_value(&self, val: &P21Value) -> Option<f64> {
+        if let Some(r) = val.as_real().filter(|v| v.is_finite()) {
+            return Some(r * self.unit_scale);
+        }
+        let id = val.as_entity_ref()?;
+        let ent = self.entity(id).ok()?;
+        let rec = ent
+            .find_record("LENGTH_MEASURE_WITH_UNIT")
+            .or_else(|| ent.find_record("MEASURE_WITH_UNIT"))
+            .or_else(|| ent.find_record("MEASURE_REPRESENTATION_ITEM"))?;
+        let raw = rec
+            .args
+            .iter()
+            .find_map(|a| a.as_real().filter(|v| v.is_finite()))?;
+        Some(raw * self.unit_scale)
+    }
+
+    fn extract_dimension_rep_value(&self, rep_id: u64) -> Option<f64> {
+        let rep_ent = self.entity(rep_id).ok()?;
+        for rec in rep_ent.records() {
+            if rec.name.contains("REPRESENTATION")
+                && let Some(items) = rec.args.get(1).and_then(P21Value::as_list)
+            {
+                for item in items {
+                    if let Some(v) = self.extract_length_measure_value(item) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_datum_labels(
+        &self,
+        id: u64,
+        datum_labels: &BTreeMap<u64, String>,
+        seen: &mut BTreeSet<u64>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(id) {
+            return;
+        }
+        if let Some(lbl) = datum_labels.get(&id) {
+            if !out.contains(lbl) {
+                out.push(lbl.clone());
+            }
+            return;
+        }
+        let Ok(ent) = self.entity(id) else {
+            return;
+        };
+        let mut refs = Vec::new();
+        for rec in ent.records() {
+            for arg in &rec.args {
+                collect_entity_refs(arg, &mut refs);
+            }
+        }
+        for r in refs {
+            self.collect_datum_labels(r, datum_labels, seen, out);
+        }
+    }
+
+    fn collect_callout_texts(&self, id: u64, seen: &mut BTreeSet<u64>, out: &mut Vec<String>) {
+        if !seen.insert(id) {
+            return;
+        }
+        let Ok(ent) = self.entity(id) else {
+            return;
+        };
+        if let Some(tl) = ent
+            .find_record("TEXT_LITERAL")
+            .or_else(|| ent.find_record("TEXT_LITERAL_WITH_EXTENT"))
+            .or_else(|| ent.find_record("TEXT_LITERAL_WITH_ASSOCIATED_CURVES"))
+        {
+            if let Some(txt) = tl.args.get(1).and_then(P21Value::as_string)
+                && !txt.is_empty()
+            {
+                out.push(txt.to_string());
+            }
+            return;
+        }
+        if let Some(at) = ent.find_record("ANNOTATION_TEXT")
+            && let Some(txt) = at
+                .args
+                .get(1)
+                .and_then(P21Value::as_string)
+                .or_else(|| at.args.first().and_then(P21Value::as_string))
+            && !txt.is_empty()
+        {
+            out.push(txt.to_string());
+            return;
+        }
+        let mut refs = Vec::new();
+        for rec in ent.records() {
+            for arg in &rec.args {
+                collect_entity_refs(arg, &mut refs);
+            }
+        }
+        for r in refs {
+            self.collect_callout_texts(r, seen, out);
+        }
+    }
 }
 
 struct AssemblyLookup<'a> {
@@ -2640,6 +3160,107 @@ fn si_prefix_factor(prefix: &str) -> f64 {
         "ATTO" => 1e-18,
         _ => 1.0,
     }
+}
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn curve_to_nurbs(curve: &Curve, default_line_len: f64) -> Result<NurbsCurve, StepError> {
+    match curve {
+        Curve::Nurbs(nc) => Ok(nc.clone()),
+        Curve::Line { origin, dir } => {
+            let p1 = add3(*origin, scale3(*dir, default_line_len));
+            Ok(NurbsCurve::from_cartesian_weights(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                &[*origin, p1],
+                &[1.0, 1.0],
+            )?)
+        }
+        Curve::Circle {
+            center,
+            axis,
+            ref_dir,
+            radius,
+        } => {
+            let y_axis = cross3(*axis, *ref_dir);
+            Ok(NurbsCurve::circle_arc(
+                *center, *ref_dir, y_axis, *radius, 0.0, TAU,
+            )?)
+        }
+        Curve::Ellipse {
+            center,
+            axis,
+            major_dir,
+            major_radius,
+            minor_radius,
+        } => {
+            let minor_dir = cross3(*axis, *major_dir);
+            let unit_circle = NurbsCurve::circle_arc(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                1.0,
+                0.0,
+                TAU,
+            )?;
+            let mut ctrl_pts = Vec::with_capacity(unit_circle.num_control_points());
+            for &[wx, wy, _, w] in unit_circle.control_points() {
+                let x = wx / w;
+                let y = wy / w;
+                let pt = add3(
+                    *center,
+                    add3(
+                        scale3(*major_dir, *major_radius * x),
+                        scale3(minor_dir, *minor_radius * y),
+                    ),
+                );
+                ctrl_pts.push([pt[0] * w, pt[1] * w, pt[2] * w, w]);
+            }
+            Ok(NurbsCurve::new(
+                unit_circle.degree(),
+                unit_circle.knots().to_vec(),
+                ctrl_pts,
+            )?)
+        }
+    }
+}
+
+fn find_geometric_tolerance_record(ent: &P21Entity) -> Option<&crate::p21::P21Record> {
+    if let Some(rec) = ent.find_record("GEOMETRIC_TOLERANCE") {
+        return Some(rec);
+    }
+    ent.records().iter().find(|r| {
+        matches!(
+            r.name.as_str(),
+            "FLATNESS_TOLERANCE"
+                | "STRAIGHTNESS_TOLERANCE"
+                | "ROUNDNESS_TOLERANCE"
+                | "CYLINDRICITY_TOLERANCE"
+                | "LINE_PROFILE_TOLERANCE"
+                | "SURFACE_PROFILE_TOLERANCE"
+                | "PARALLELISM_TOLERANCE"
+                | "PERPENDICULARITY_TOLERANCE"
+                | "ANGULARITY_TOLERANCE"
+                | "POSITION_TOLERANCE"
+                | "CONCENTRICITY_TOLERANCE"
+                | "COAXIALITY_TOLERANCE"
+                | "SYMMETRY_TOLERANCE"
+                | "CIRCULAR_RUNOUT_TOLERANCE"
+                | "TOTAL_RUNOUT_TOLERANCE"
+        )
+    })
+}
+
+fn geometric_tolerance_type_name(ent: &P21Entity, fallback: &crate::p21::P21Record) -> String {
+    for rec in ent.records() {
+        if rec.name.ends_with("_TOLERANCE") && rec.name != "GEOMETRIC_TOLERANCE" {
+            return rec.name.clone();
+        }
+    }
+    fallback.name.clone()
 }
 
 fn default_ortho_x(z: [f64; 3]) -> [f64; 3] {

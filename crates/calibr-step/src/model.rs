@@ -283,7 +283,37 @@ pub struct StepAssemblyNode {
     pub children: Vec<StepAssemblyNode>,
 }
 
-/// Complete imported STEP document containing geometry, topology, assembly tree, and report.
+/// Semantic AP242 Product Manufacturing Information (PMI) / GD&T entity classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum StepPmiKind {
+    /// Geometric tolerance (`GEOMETRIC_TOLERANCE` and AP242 tolerance subtypes).
+    GeometricTolerance,
+    /// Datum feature identifier (`DATUM_FEATURE`, `DATUM`).
+    DatumFeature,
+    /// Dimensional size callout (`DIMENSIONAL_SIZE`, `DIMENSIONAL_LOCATION`).
+    DimensionalSize,
+    /// Draughting / presentation callout (`DRAUGHTING_CALLOUT`, `ANNOTATION_TEXT`).
+    DraughtingCallout,
+}
+
+/// Structured AP242 semantic PMI / GD&T annotation preserved across STEP import and export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepPmiAnnotation {
+    /// Semantic PMI category.
+    pub kind: StepPmiKind,
+    /// STEP Part-21 entity type name (for example `"FLATNESS_TOLERANCE"` or `"DATUM_FEATURE"`).
+    pub entity_type: String,
+    /// Primary label, name, or datum identifier (for example `"A"` or `"WIDTH"`).
+    pub name: String,
+    /// Optional textual description or callout text.
+    pub description: String,
+    /// Optional numeric magnitude (tolerance zone or nominal size) in active length units.
+    pub value: Option<f64>,
+    /// Referenced datum letters or identifiers (for example `["A", "B"]`).
+    pub datum_refs: Vec<String>,
+}
+
+/// Complete imported STEP document containing geometry, topology, assembly tree, PMI, and report.
 #[derive(Debug, Clone)]
 pub struct StepDocument {
     /// Detected STEP application protocol (`Ap214` or `Ap242`).
@@ -296,9 +326,14 @@ pub struct StepDocument {
     pub bodies: Vec<StepBody>,
     /// Hierarchical assembly tree (empty or flat when single-part).
     pub assembly: Vec<StepAssemblyNode>,
+    /// Preserved AP242 semantic PMI / GD&T annotations decoded from the STEP file.
+    pub pmi_annotations: Vec<StepPmiAnnotation>,
     /// Summary of entity counts, healing repairs, and non-fatal warnings.
     pub report: StepImportReport,
 }
+
+/// Alias for [`StepDocument`] returned by [`crate::import::import_step`].
+pub type StepImportResult = StepDocument;
 
 /// Configuration options controlling STEP import and vendor geometry healing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -357,7 +392,7 @@ pub struct StepImportReport {
 }
 
 /// Configuration options controlling STEP AP214/AP242 export.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepExportConfig {
     /// Target STEP application protocol (`Ap214` or `Ap242`).
     pub protocol: StepProtocol,
@@ -369,6 +404,8 @@ pub struct StepExportConfig {
     pub author: String,
     /// Organization recorded in `FILE_NAME`.
     pub organization: String,
+    /// Optional AP242 semantic PMI / GD&T annotations emitted when `protocol == StepProtocol::Ap242`.
+    pub pmi_annotations: Vec<StepPmiAnnotation>,
 }
 
 impl Default for StepExportConfig {
@@ -380,6 +417,7 @@ impl Default for StepExportConfig {
             name: "calibr_model".to_string(),
             author: "calibr".to_string(),
             organization: "calibr".to_string(),
+            pmi_annotations: Vec::new(),
         }
     }
 }

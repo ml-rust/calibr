@@ -7,7 +7,8 @@ use cadr::nurbs::{NurbsCurve, NurbsSurface};
 
 use crate::error::StepError;
 use crate::model::{
-    StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepPlacement, StepProtocol, StepRgb,
+    StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepPlacement, StepPmiAnnotation,
+    StepPmiKind, StepProtocol, StepRgb,
 };
 use crate::nurbs_norm::{compress_knots_to_step, slice_nurbs_curve_to_range};
 use crate::p21::{P21Entity, P21File, P21Header, P21Record, P21Value, write_p21};
@@ -46,7 +47,7 @@ pub fn export_step(
     }
 
     let mut exp = Exporter::new(model, cfg);
-    let (prod_ctx_id, pd_ctx_id, geom_ctx_id) = exp.emit_header_contexts();
+    let (prod_ctx_id, pd_ctx_id, geom_ctx_id, len_unit_id) = exp.emit_header_contexts();
 
     let needs_assembly = bodies.len() > 1 || bodies.iter().any(|b| !b.placement.is_identity(1e-12));
     let mut styled_items: Vec<u64> = Vec::new();
@@ -80,11 +81,11 @@ pub fn export_step(
         );
     }
 
-    if !needs_assembly {
+    let pmi_pds_id = if !needs_assembly {
         let Some(&(shape_id, ctx_id, body, is_solid)) = child_entries.first() else {
             return Err(StepError::Export("missing exported body entry".to_string()));
         };
-        exp.emit_body_shape_representation(
+        let (_, body_pds_id, _) = exp.emit_body_shape_representation(
             body,
             shape_id,
             ctx_id,
@@ -92,6 +93,7 @@ pub fn export_step(
             pd_ctx_id,
             is_solid,
         )?;
+        body_pds_id
     } else {
         let root_pd = exp.emit_product_chain(&cfg.name, prod_ctx_id, pd_ctx_id);
         let root_pds = exp.push_simple(
@@ -108,7 +110,7 @@ pub fn export_step(
         let mut placed_records: Vec<(u64, u64, &StepBody, u64)> =
             Vec::with_capacity(child_entries.len());
         for (shape_id, ctx_id, body, is_solid) in child_entries {
-            let (child_pd, child_rep) = exp.emit_body_shape_representation(
+            let (child_pd, _, child_rep) = exp.emit_body_shape_representation(
                 body,
                 shape_id,
                 ctx_id,
@@ -199,6 +201,11 @@ pub fn export_step(
                 ],
             );
         }
+        root_pds
+    };
+
+    if cfg.protocol == StepProtocol::Ap242 && !cfg.pmi_annotations.is_empty() {
+        exp.emit_pmi_annotations(&cfg.pmi_annotations, pmi_pds_id, len_unit_id, geom_ctx_id)?;
     }
 
     Ok(write_p21(&exp.file))
@@ -274,7 +281,7 @@ impl<'a> Exporter<'a> {
         id
     }
 
-    fn emit_header_contexts(&mut self) -> (u64, u64, u64) {
+    fn emit_header_contexts(&mut self) -> (u64, u64, u64, u64) {
         let (app_desc, apd_schema, apd_year) = match self.cfg.protocol {
             StepProtocol::Ap214 => ("automotive design", "automotive_design", 2001_i64),
             StepProtocol::Ap242 => (
@@ -425,7 +432,7 @@ impl<'a> Exporter<'a> {
                 ],
             },
         ]);
-        (prod_ctx_id, pd_ctx_id, geom_ctx_id)
+        (prod_ctx_id, pd_ctx_id, geom_ctx_id, len_unit_id)
     }
 
     fn emit_si_length_unit(&mut self, prefix: Option<&str>) -> u64 {
@@ -457,7 +464,7 @@ impl<'a> Exporter<'a> {
         prod_ctx_id: u64,
         pd_ctx_id: u64,
         is_solid: bool,
-    ) -> Result<(u64, u64), StepError> {
+    ) -> Result<(u64, u64, u64), StepError> {
         let pd_id = self.emit_product_chain(&body.name, prod_ctx_id, pd_ctx_id);
         let pds_id = self.push_simple(
             "PRODUCT_DEFINITION_SHAPE",
@@ -488,7 +495,204 @@ impl<'a> Exporter<'a> {
             "SHAPE_DEFINITION_REPRESENTATION",
             vec![P21Value::EntityRef(pds_id), P21Value::EntityRef(rep_id)],
         );
-        Ok((pd_id, rep_id))
+        Ok((pd_id, pds_id, rep_id))
+    }
+
+    fn emit_pmi_annotations(
+        &mut self,
+        annotations: &[StepPmiAnnotation],
+        pds_id: u64,
+        len_unit_id: u64,
+        geom_ctx_id: u64,
+    ) -> Result<(), StepError> {
+        let mut datum_entity_map: BTreeMap<String, u64> = BTreeMap::new();
+        for ann in annotations {
+            if ann.kind == StepPmiKind::DatumFeature {
+                let df_id = self.push_simple(
+                    "DATUM_FEATURE",
+                    vec![
+                        P21Value::String(ann.name.clone()),
+                        P21Value::String(ann.description.clone()),
+                        P21Value::EntityRef(pds_id),
+                        P21Value::Enum("T".to_string()),
+                    ],
+                );
+                if !ann.name.is_empty() {
+                    datum_entity_map.entry(ann.name.clone()).or_insert(df_id);
+                }
+            }
+        }
+
+        for ann in annotations {
+            match ann.kind {
+                StepPmiKind::DatumFeature => {}
+                StepPmiKind::GeometricTolerance => {
+                    let mag_val = if let Some(v) = ann.value {
+                        if !v.is_finite() {
+                            return Err(StepError::Export(format!(
+                                "PMI tolerance '{}' has non-finite value",
+                                ann.name
+                            )));
+                        }
+                        let mwu_id = self.push_simple(
+                            "LENGTH_MEASURE_WITH_UNIT",
+                            vec![
+                                P21Value::Typed {
+                                    name: "LENGTH_MEASURE".to_string(),
+                                    args: vec![P21Value::Real(v * self.unit_scale)],
+                                },
+                                P21Value::EntityRef(len_unit_id),
+                            ],
+                        );
+                        P21Value::EntityRef(mwu_id)
+                    } else {
+                        P21Value::Omitted
+                    };
+                    let sa_id = self.push_simple(
+                        "SHAPE_ASPECT",
+                        vec![
+                            P21Value::String(ann.name.clone()),
+                            P21Value::String(ann.description.clone()),
+                            P21Value::EntityRef(pds_id),
+                            P21Value::Enum("T".to_string()),
+                        ],
+                    );
+                    let entity_name = if ann.entity_type.is_empty() {
+                        "GEOMETRIC_TOLERANCE"
+                    } else {
+                        ann.entity_type.as_str()
+                    };
+                    if ann.datum_refs.is_empty() {
+                        self.push_simple(
+                            entity_name,
+                            vec![
+                                P21Value::String(ann.name.clone()),
+                                P21Value::String(ann.description.clone()),
+                                mag_val,
+                                P21Value::EntityRef(sa_id),
+                            ],
+                        );
+                    } else {
+                        let mut dref_ids = Vec::with_capacity(ann.datum_refs.len());
+                        for dlabel in &ann.datum_refs {
+                            let d_id = if let Some(&existing) = datum_entity_map.get(dlabel) {
+                                existing
+                            } else {
+                                let created = self.push_simple(
+                                    "DATUM",
+                                    vec![
+                                        P21Value::String(dlabel.clone()),
+                                        P21Value::String(String::new()),
+                                        P21Value::EntityRef(pds_id),
+                                        P21Value::Enum("T".to_string()),
+                                        P21Value::String(dlabel.clone()),
+                                    ],
+                                );
+                                datum_entity_map.insert(dlabel.clone(), created);
+                                created
+                            };
+                            dref_ids.push(P21Value::EntityRef(d_id));
+                        }
+                        let mut recs = vec![P21Record {
+                            name: "GEOMETRIC_TOLERANCE".to_string(),
+                            args: vec![
+                                P21Value::String(ann.name.clone()),
+                                P21Value::String(ann.description.clone()),
+                                mag_val,
+                                P21Value::EntityRef(sa_id),
+                            ],
+                        }];
+                        if entity_name != "GEOMETRIC_TOLERANCE" {
+                            recs.push(P21Record {
+                                name: entity_name.to_string(),
+                                args: Vec::new(),
+                            });
+                        }
+                        recs.push(P21Record {
+                            name: "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE".to_string(),
+                            args: vec![P21Value::List(dref_ids)],
+                        });
+                        self.push_complex(recs);
+                    }
+                }
+                StepPmiKind::DimensionalSize => {
+                    let sa_id = self.push_simple(
+                        "SHAPE_ASPECT",
+                        vec![
+                            P21Value::String(ann.name.clone()),
+                            P21Value::String(ann.description.clone()),
+                            P21Value::EntityRef(pds_id),
+                            P21Value::Enum("T".to_string()),
+                        ],
+                    );
+                    let dim_type = if ann.entity_type == "DIMENSIONAL_LOCATION" {
+                        "DIMENSIONAL_LOCATION"
+                    } else {
+                        "DIMENSIONAL_SIZE"
+                    };
+                    let ds_id = self.push_simple(
+                        dim_type,
+                        vec![
+                            P21Value::EntityRef(sa_id),
+                            P21Value::String(ann.name.clone()),
+                        ],
+                    );
+                    if let Some(v) = ann.value {
+                        if !v.is_finite() {
+                            return Err(StepError::Export(format!(
+                                "PMI dimension '{}' has non-finite value",
+                                ann.name
+                            )));
+                        }
+                        let mwu_id = self.push_simple(
+                            "LENGTH_MEASURE_WITH_UNIT",
+                            vec![
+                                P21Value::Typed {
+                                    name: "LENGTH_MEASURE".to_string(),
+                                    args: vec![P21Value::Real(v * self.unit_scale)],
+                                },
+                                P21Value::EntityRef(len_unit_id),
+                            ],
+                        );
+                        let sdr_id = self.push_simple(
+                            "SHAPE_DIMENSION_REPRESENTATION",
+                            vec![
+                                P21Value::String(ann.name.clone()),
+                                P21Value::List(vec![P21Value::EntityRef(mwu_id)]),
+                                P21Value::EntityRef(geom_ctx_id),
+                            ],
+                        );
+                        self.push_simple(
+                            "DIMENSIONAL_CHARACTERISTIC_REPRESENTATION",
+                            vec![P21Value::EntityRef(ds_id), P21Value::EntityRef(sdr_id)],
+                        );
+                    }
+                }
+                StepPmiKind::DraughtingCallout => {
+                    let origin_ax =
+                        self.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+                    let txt_id = self.push_simple(
+                        "TEXT_LITERAL",
+                        vec![
+                            P21Value::String(ann.name.clone()),
+                            P21Value::String(ann.description.clone()),
+                            P21Value::EntityRef(origin_ax),
+                            P21Value::String("center".to_string()),
+                            P21Value::Enum("RIGHT".to_string()),
+                            P21Value::Omitted,
+                        ],
+                    );
+                    self.push_simple(
+                        "DRAUGHTING_CALLOUT",
+                        vec![
+                            P21Value::String(ann.name.clone()),
+                            P21Value::List(vec![P21Value::EntityRef(txt_id)]),
+                        ],
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit_product_chain(&mut self, name: &str, prod_ctx: u64, pd_ctx: u64) -> u64 {

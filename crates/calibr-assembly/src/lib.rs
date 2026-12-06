@@ -28,5 +28,7 @@ pub use scene::{
     AssemblyScene, ComponentDef, CotsMassOverride, InstanceNode, PartMetadata, RteInstanceMatrix,
     Se3,
 };
-pub use solver::{AssemblySolveReport, MateSolverConfig, solve_assembly};
+pub use solver::{
+    AssemblySolveReport, MateSolverConfig, SolvedAssembly, solve_assembly, solve_kinematic_motion,
+};
 pub use urdf_export::export_assembly_urdf;

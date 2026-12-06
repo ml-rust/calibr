@@ -1,0 +1,231 @@
+/* Calibr Studio Structural Layout Grid (74px Top Chrome, 244px Left Dock, 260px Idle-Hidden Inspector, 28px Status Bar) */
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+}
+
+.studio-shell {
+  display: grid;
+  grid-template-rows: 38px 36px 1fr 28px;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+}
+
+.studio-shell.zen-mode {
+  grid-template-rows: 38px 1fr;
+}
+
+/* Row 1: 38px Top Bar */
+.top-bar {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 10px;
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.top-bar-left,
+.top-bar-center,
+.top-bar-right {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.top-bar-center {
+  justify-content: center;
+}
+
+.top-bar-right {
+  justify-content: flex-end;
+}
+
+/* Row 2: 36px Context-Sensitive CAD Tool Strip */
+.tool-strip {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 10px;
+  background-color: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-bar);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tool-group {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.tool-divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background-color: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+/* Middle Workbench Band */
+.studio-body {
+  display: grid;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.studio-body-1col {
+  grid-template-columns: 1fr;
+}
+
+.studio-body-left {
+  grid-template-columns: 244px 1fr;
+}
+
+.studio-body-right {
+  grid-template-columns: 1fr 260px;
+}
+
+.studio-body-3col {
+  grid-template-columns: 244px 1fr 260px;
+}
+
+/* Left Sidebar (244px) */
+.left-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: 244px;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--bg-surface);
+  border-right: 1px solid var(--border-subtle);
+}
+
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Center Viewport Stage — CRITICAL: every ancestor of <object class="viewport-surface"> has min-height:0; min-width:0; overflow:hidden */
+.viewport-stage-shell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--bg-app);
+}
+
+.viewport-canvas-stage {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.viewport-surface {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Right Inspector (260px, hidden when idle) */
+.right-inspector {
+  display: flex;
+  flex-direction: column;
+  width: 260px;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background-color: var(--bg-surface);
+  border-left: 1px solid var(--border-subtle);
+}
+
+.inspector-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Bottom Status Bar (28px) */
+.status-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 28px;
+  padding: 0 10px;
+  background-color: var(--bg-status);
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.status-left,
+.status-center,
+.status-right {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.status-center {
+  flex: 1;
+  overflow: hidden;
+  justify-content: flex-start;
+}

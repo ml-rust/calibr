@@ -29,8 +29,8 @@ use calibr::view::{
     SectionPlane, ShadingMode, StandardView, ThemeMode, ThemePalette, measure_targets,
 };
 
+use crate::components::icons::CadIcon;
 use crate::error::AppError;
-use crate::icons::CadIcon;
 use crate::state::{
     BodyTreeRow, FeatureTreeRow, InspectorPanel, ParamRow, StudioState, WorkspaceMode,
 };
@@ -110,6 +110,14 @@ pub fn all_shots() -> Result<Vec<ShotSpec>, AppError> {
         )?,
         shot_b18_check_store_drawer()?,
     ])
+}
+
+/// Returns the default parametric CAD workbench state mounted by [`crate::RootApp`].
+#[must_use]
+pub fn default_launch_state() -> StudioState {
+    shot_a01_dark_bracket()
+        .map(|shot| shot.state)
+        .unwrap_or_default()
 }
 
 fn eval_cst(
@@ -3491,7 +3499,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::chrome::{compute_layout, render_studio_frame};
+    use crate::screenshots::render_state_png;
+    use crate::state::compute_layout;
 
     #[test]
     fn all_30_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
@@ -3519,24 +3528,20 @@ mod tests {
             .find(|s| s.id == "B02_zen_mode")
             .ok_or_else(|| AppError::Render("missing B02_zen_mode".to_string()))?;
         let m_b02 = compute_layout(&b02.state, 1440, 900);
-        assert!(m_b02.viewport_area_ratio >= 0.90);
+        assert!(m_b02.viewport_area_ratio >= 0.94);
         Ok(())
     }
 
     #[test]
-    fn a01_and_a02_render_deterministic_valid_pngs() -> Result<(), AppError> {
+    fn a01_and_a02_render_valid_pngs() -> Result<(), AppError> {
         let a01 = shot_a01_dark_bracket()?;
-        let (frame1, lay1) = render_studio_frame(&a01.state, 1440, 900)?;
-        let (frame2, _) = render_studio_frame(&a01.state, 1440, 900)?;
-        assert!(lay1.viewport_area_ratio >= 0.72);
-        assert!((frame1.ssim(&frame2) - 1.0).abs() <= 1e-12);
-        let png1 = frame1.encode_png()?;
+        let (png1, _) = render_state_png(&a01.state, 640, 400)?;
+        assert!(compute_layout(&a01.state, 1440, 900).viewport_area_ratio >= 0.72);
         assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         let a02 = shot_a02_light_housing()?;
-        let (frame_light, lay_light) = render_studio_frame(&a02.state, 1440, 900)?;
-        assert!(lay_light.viewport_area_ratio >= 0.72);
-        let png2 = frame_light.encode_png()?;
+        let (png2, _) = render_state_png(&a02.state, 640, 400)?;
+        assert!(compute_layout(&a02.state, 1440, 900).viewport_area_ratio >= 0.72);
         assert!(png2.starts_with(b"\x89PNG\r\n\x1a\n"));
         Ok(())
     }

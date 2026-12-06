@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use calibr::view::ThemeMode;
-use calibr_app::chrome::render_studio_frame;
 use calibr_app::error::AppError;
 use calibr_app::scenes::all_shots;
+use calibr_app::screenshots::render_state_png;
 use clap::Parser;
 use serde::Serialize;
 
@@ -15,7 +15,7 @@ use serde::Serialize;
 #[command(
     name = "calibr-screenshots",
     version,
-    about = "Generate two-part Dark/Light Calibr Studio screenshots and verify layout invariants"
+    about = "Generate two-part Dark/Light Calibr Studio screenshots via Dioxus Native + Vello CPU"
 )]
 struct Cli {
     /// Output directory where showcase/*.png, verify/*.png, and manifest.json are written.
@@ -30,7 +30,7 @@ struct Cli {
     #[arg(long, default_value_t = 900)]
     height: u32,
 
-    /// Optional shot ID prefix filter (for example `A0` or `B03`).
+    /// Optional shot ID prefix filter (for example `A01` or `B01`).
     #[arg(long)]
     filter: Option<String>,
 }
@@ -65,7 +65,7 @@ fn run(cli: Cli) -> Result<(), AppError> {
             continue;
         }
 
-        let (frame, metrics) = render_studio_frame(&shot.state, cli.width, cli.height)?;
+        let (png_bytes, metrics) = render_state_png(&shot.state, cli.width, cli.height)?;
         if metrics.top_bar_px > 76 {
             return Err(AppError::Render(format!(
                 "shot {} exceeded 76 px top bar budget: {} px",
@@ -78,14 +78,13 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 shot.id, metrics.viewport_area_ratio
             )));
         }
-        if shot.id == "B02_zen_mode" && metrics.viewport_area_ratio < 0.90 {
+        if shot.id == "B02_zen_mode" && metrics.viewport_area_ratio < 0.94 {
             return Err(AppError::Render(format!(
-                "shot {} zen viewport_area_ratio {:.4} fell below 0.90",
+                "shot {} zen viewport_area_ratio {:.4} fell below 0.94",
                 shot.id, metrics.viewport_area_ratio
             )));
         }
 
-        let png_bytes = frame.encode_png()?;
         let out_path = cli.out_dir.join(shot.filename);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;

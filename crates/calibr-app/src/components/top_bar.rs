@@ -1,0 +1,146 @@
+//! Row 1 Top Bar: Brand mark, document breadcrumb, lifecycle badge, config selector,
+//! 7 workspace mode tabs, `Commands... Ctrl+K` pill, Undo/Redo, Zen, and Theme toggle.
+
+use calibr::model::LifecycleState;
+use calibr::view::ThemeMode;
+use dioxus_native::prelude::*;
+
+use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
+use crate::state::{StudioState, WorkspaceMode};
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+/// Top-level studio header bar (`38 px`).
+#[component]
+pub fn TopBar() -> Element {
+    let mut state = use_context::<Signal<StudioState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let (doc_title, lifecycle, active_config, configs_len, workspace, theme, zen_mode) = {
+        let app = state.read();
+        (
+            app.doc_title.clone(),
+            app.lifecycle,
+            app.active_config.clone(),
+            app.configs.len(),
+            app.workspace,
+            app.theme,
+            app.zen_mode,
+        )
+    };
+
+    let (lifecycle_label, lifecycle_cls) = match lifecycle {
+        LifecycleState::InWork => ("IN WORK", "lifecycle-badge lifecycle-inwork"),
+        LifecycleState::InReview => ("IN REVIEW", "lifecycle-badge lifecycle-inreview"),
+        LifecycleState::Released => ("RELEASED", "lifecycle-badge lifecycle-released"),
+        LifecycleState::Obsolete => ("OBSOLETE", "lifecycle-badge lifecycle-obsolete"),
+    };
+
+    rsx! {
+        header { class: "top-bar",
+            div { class: "top-bar-left",
+                div { class: "brand-cluster",
+                    BrandMark { size: 18 }
+                    span { class: "brand-name", "Calibr" }
+                }
+                span { class: "breadcrumb-sep", "/" }
+                span { class: "doc-title", "{doc_title}" }
+                span { class: "{lifecycle_cls}",
+                    if lifecycle == LifecycleState::Released {
+                        CadIconSvg { icon: CadIcon::Lock, size: 11 }
+                    }
+                    "{lifecycle_label}"
+                }
+                button {
+                    class: "config-pill",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if app.configs.len() > 1 {
+                            let idx = app
+                                .configs
+                                .iter()
+                                .position(|c| c == &app.active_config)
+                                .unwrap_or(0);
+                            let next = (idx + 1) % app.configs.len();
+                            if let Some(name) = app.configs.get(next).cloned() {
+                                app.active_config = name;
+                            }
+                        }
+                    },
+                    CadIconSvg { icon: CadIcon::Layers, size: 12 }
+                    span { "{active_config}" }
+                    if configs_len > 1 {
+                        span { class: "tool-caret", "▾" }
+                    }
+                }
+            }
+
+            div { class: "top-bar-center",
+                nav { class: "workspace-tabs",
+                    for mode in WorkspaceMode::ALL {
+                        button {
+                            key: "{mode.label()}",
+                            class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
+                            onclick: move |_| {
+                                state.write().set_workspace(mode);
+                            },
+                            CadIconSvg { icon: mode.icon(), size: 13 }
+                            span { "{mode.label()}" }
+                        }
+                    }
+                }
+            }
+
+            div { class: "top-bar-right",
+                button {
+                    class: "cmd-pill",
+                    onclick: move |_| {
+                        state.write().toggle_command_palette();
+                    },
+                    CadIconSvg { icon: CadIcon::Search, size: 13 }
+                    span { "Commands..." }
+                    span { class: "kbd-chip", "Ctrl+K" }
+                }
+                button {
+                    class: "icon-btn",
+                    title: "Undo",
+                    onclick: move |_| {
+                        state.write().toast = Some((false, "Undo stack ready".to_string()));
+                    },
+                    CadIconSvg { icon: CadIcon::Undo, size: 15 }
+                }
+                button {
+                    class: "icon-btn",
+                    title: "Redo",
+                    onclick: move |_| {
+                        state.write().toast = Some((false, "Redo stack ready".to_string()));
+                    },
+                    CadIconSvg { icon: CadIcon::Redo, size: 15 }
+                }
+                button {
+                    class: if zen_mode { "icon-btn active" } else { "icon-btn" },
+                    title: "Toggle Zen Mode (Z)",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.toggle_zen_mode();
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    CadIconSvg { icon: CadIcon::Zen, size: 15 }
+                }
+                button {
+                    class: "icon-btn",
+                    title: "Toggle Theme",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.toggle_theme();
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    if theme == ThemeMode::Dark {
+                        CadIconSvg { icon: CadIcon::Sun, size: 15 }
+                    } else {
+                        CadIconSvg { icon: CadIcon::Moon, size: 15 }
+                    }
+                }
+            }
+        }
+    }
+}

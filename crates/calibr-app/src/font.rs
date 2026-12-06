@@ -7,46 +7,9 @@ use tiny_skia::PixmapMut;
 
 static SHARED_FONTS: OnceLock<FontSet> = OnceLock::new();
 
-const REGULAR_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
-    "/usr/share/fonts/truetype/inter/Inter-Medium.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "C:\\Windows\\Fonts\\segoeui.ttf",
-    "C:\\Windows\\Fonts\\arial.ttf",
-];
-
-const BOLD_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
-    "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
-    "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
-    "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "C:\\Windows\\Fonts\\segoeuib.ttf",
-    "C:\\Windows\\Fonts\\arialbd.ttf",
-];
-
-const MONO_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Medium.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/System/Library/Fonts/Supplemental/Courier New.ttf",
-    "C:\\Windows\\Fonts\\consola.ttf",
-];
+const INTER_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const JETBRAINS_MONO_BYTES: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
 /// Typographic face variant used across CAD chrome, trees, and tabular numeric readouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -80,14 +43,14 @@ pub struct FontSet {
 }
 
 impl FontSet {
-    /// Loads system sans, bold, and monospace TrueType fonts from standard OS paths.
+    /// Loads the bundled Inter Regular, Inter Medium, and JetBrains Mono TrueType fonts.
     ///
-    /// Never panics when font files are absent; falls back across weights and ultimately to
-    /// an internal crisp 5x7 geometric ASCII glyph rasterizer.
+    /// Never panics; falls back across weights and ultimately to an internal 5x7 geometric
+    /// ASCII glyph rasterizer if font parsing fails.
     pub fn load() -> Self {
-        let regular = load_first_font(REGULAR_CANDIDATES);
-        let bold = load_first_font(BOLD_CANDIDATES);
-        let mono = load_first_font(MONO_CANDIDATES);
+        let regular = FontVec::try_from_vec(INTER_REGULAR_BYTES.to_vec()).ok();
+        let bold = FontVec::try_from_vec(INTER_MEDIUM_BYTES.to_vec()).ok();
+        let mono = FontVec::try_from_vec(JETBRAINS_MONO_BYTES.to_vec()).ok();
         Self {
             regular,
             bold,
@@ -316,17 +279,6 @@ pub fn measure_text(text: &str, size: f32, style: TextStyle) -> (f32, f32) {
     (m.width, m.height)
 }
 
-fn load_first_font(candidates: &[&str]) -> Option<FontVec> {
-    for &path in candidates {
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = FontVec::try_from_vec(bytes)
-        {
-            return Some(font);
-        }
-    }
-    None
-}
-
 #[inline]
 fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
@@ -352,14 +304,7 @@ fn blend_premultiplied_rgba(dst: &mut [u8], src_straight: [u8; 4], coverage: f32
     let sg = f32::from(src_straight[1]) / 255.0;
     let sb = f32::from(src_straight[2]) / 255.0;
 
-    // Gamma-corrected coverage prevents dark-mode stem thinning on small glyphs.
-    let src_luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
-    let adj_cov = if src_luma > 0.5 {
-        coverage.clamp(0.0, 1.0).powf(0.75)
-    } else {
-        coverage.clamp(0.0, 1.0)
-    };
-    let alpha = (f32::from(src_straight[3]) / 255.0) * adj_cov;
+    let alpha = (f32::from(src_straight[3]) / 255.0) * coverage.clamp(0.0, 1.0);
     if alpha <= 0.0 {
         return;
     }

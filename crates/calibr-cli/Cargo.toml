@@ -13,6 +13,7 @@ name = "calibr"
 path = "src/main.rs"
 
 [dependencies]
+cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon"] }
 clap = { workspace = true }
 serde = { workspace = true }

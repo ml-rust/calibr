@@ -4,9 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cadr::brep::{BrepModel, EdgeId, SolidId, TessellationLod, VertexId};
 use calibr::features::rayon::ThreadPoolBuilder;
 use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
+use calibr::io::{
+    IoColorRgba, IoMesh, IoUnit, ThreeMfConfig, export_3mf, export_glb, export_obj,
+    export_stl_binary, import_3mf, import_glb, import_obj, import_stl,
+};
 use calibr::model::{ConfigId, CstDocument, FamilyTable, FeatureId, Unit};
+use calibr::step::{
+    StepBody, StepBodyKind, StepError, StepExportConfig, StepImportConfig, StepImportReport,
+    StepLengthUnit, StepPlacement, StepProtocol, StepRgb, export_step, import_step,
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
@@ -16,7 +25,7 @@ use thiserror::Error;
 #[command(
     name = "calibr",
     version,
-    about = "Headless CLI for parametric CAD regeneration, mass properties, diffs, and checks"
+    about = "Headless CLI for parametric CAD regeneration, conversion, healing, mass properties, diffs, and checks"
 )]
 pub struct Cli {
     /// Subcommand to execute.
@@ -87,6 +96,53 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Convert between `.calibr`, STEP (`.step`/`.stp`), and mesh formats (`.stl`/`.obj`/`.glb`/`.3mf`).
+    Convert {
+        /// Source file path (`.calibr`, `.step`, `.stp`, `.stl`, `.obj`, `.glb`, or `.3mf`).
+        input: PathBuf,
+        /// Destination file path (`.step`, `.stp`, `.stl`, `.obj`, `.glb`, or `.3mf`).
+        output: PathBuf,
+        /// Optional configuration ID overriding `active_config` for `.calibr` inputs.
+        #[arg(long)]
+        config: Option<u64>,
+        /// Tessellation level of detail (`drag` or `fine`) when meshing B-Rep solids.
+        #[arg(long, value_enum, default_value_t = CliLod::Fine)]
+        lod: CliLod,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a STEP file with tolerant healing, re-export AP242 STEP, and report repairs.
+    Heal {
+        /// Source STEP file path (`.step` or `.stp`).
+        input: PathBuf,
+        /// Destination healed STEP AP242 file path.
+        output: PathBuf,
+        /// Maximum sewing gap tolerance in millimetres (defaults to `0.05`).
+        #[arg(long)]
+        tol: Option<f64>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Supported tessellation level-of-detail flags for `calibr convert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliLod {
+    /// Coarse interactive tessellation preset.
+    Drag,
+    /// High-precision engineering tessellation preset.
+    Fine,
+}
+
+impl CliLod {
+    const fn to_tessellation_lod(self) -> TessellationLod {
+        match self {
+            Self::Drag => TessellationLod::Drag,
+            Self::Fine => TessellationLod::Fine,
+        }
+    }
 }
 
 /// Supported unit flags for `calibr new`.
@@ -140,6 +196,12 @@ pub enum CliError {
     /// Document validation check failed.
     #[error("check failed: {0}")]
     CheckFailed(String),
+    /// STEP import or export failure.
+    #[error("STEP error: {0}")]
+    Step(#[from] StepError),
+    /// Mesh interchange import or export failure.
+    #[error("interchange error: {0}")]
+    Interchange(#[from] calibr::io::IoError),
 }
 
 /// Per-body summary emitted by `calibr regen`.
@@ -299,6 +361,39 @@ pub struct CheckReport {
     pub digest: String,
 }
 
+/// JSON report emitted by `calibr convert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConvertReport {
+    /// Source file path.
+    pub input: String,
+    /// Destination file path.
+    pub output: String,
+    /// Target format identifier (`step`, `stl`, `obj`, `glb`, or `3mf`).
+    pub format: String,
+    /// Number of exported bodies or mesh objects.
+    pub bodies: usize,
+    /// Total triangle count written (0 for exact B-Rep STEP exports).
+    pub triangles: usize,
+    /// Total bytes written to `output`.
+    pub bytes_written: usize,
+}
+
+/// JSON report emitted by `calibr heal`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HealReport {
+    /// Source STEP file path.
+    pub input: String,
+    /// Destination healed STEP AP242 file path.
+    pub output: String,
+    /// Maximum sewing tolerance in millimetres used during healing.
+    pub tolerance_mm: f64,
+    /// Total bytes written to `output`.
+    pub bytes_written: usize,
+    /// STEP import and healing statistics.
+    #[serde(flatten)]
+    pub report: StepImportReport,
+}
+
 /// Dispatches a parsed [`Cli`] command and returns rendered stdout text.
 pub fn dispatch(cli: Cli) -> Result<String, CliError> {
     match cli.command {
@@ -321,6 +416,19 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             json,
         } => cmd_diff(&old_path, &new_path, json),
         Command::Check { path, config, json } => cmd_check(&path, config, json),
+        Command::Convert {
+            input,
+            output,
+            config,
+            lod,
+            json,
+        } => cmd_convert(&input, &output, config, lod, json),
+        Command::Heal {
+            input,
+            output,
+            tol,
+            json,
+        } => cmd_heal(&input, &output, tol, json),
     }
 }
 
@@ -705,6 +813,596 @@ pub fn cmd_check(path: &Path, config: Option<u64>, json: bool) -> Result<String,
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConvertFormat {
+    Calibr,
+    Step,
+    Stl,
+    Obj,
+    Glb,
+    ThreeMf,
+}
+
+impl ConvertFormat {
+    fn from_path(path: &Path) -> Result<Self, CliError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| {
+                CliError::InvalidArgs(format!(
+                    "file `{}` has no recognized extension",
+                    path.display()
+                ))
+            })?;
+        match ext.as_str() {
+            "calibr" => Ok(Self::Calibr),
+            "step" | "stp" => Ok(Self::Step),
+            "stl" => Ok(Self::Stl),
+            "obj" => Ok(Self::Obj),
+            "glb" => Ok(Self::Glb),
+            "3mf" => Ok(Self::ThreeMf),
+            other => Err(CliError::InvalidArgs(format!(
+                "unsupported format `.{other}` on `{}`",
+                path.display()
+            ))),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Calibr => "calibr",
+            Self::Step => "step",
+            Self::Stl => "stl",
+            Self::Obj => "obj",
+            Self::Glb => "glb",
+            Self::ThreeMf => "3mf",
+        }
+    }
+
+    const fn is_mesh(self) -> bool {
+        matches!(self, Self::Stl | Self::Obj | Self::Glb | Self::ThreeMf)
+    }
+}
+
+/// Converts between `.calibr`, STEP (`.step`/`.stp`), and mesh formats (`.stl`/`.obj`/`.glb`/`.3mf`).
+pub fn cmd_convert(
+    input: &Path,
+    output: &Path,
+    config: Option<u64>,
+    lod: CliLod,
+    json: bool,
+) -> Result<String, CliError> {
+    let in_fmt = ConvertFormat::from_path(input)?;
+    let out_fmt = ConvertFormat::from_path(output)?;
+
+    let allowed = match in_fmt {
+        ConvertFormat::Calibr | ConvertFormat::Step => {
+            out_fmt == ConvertFormat::Step || out_fmt.is_mesh()
+        }
+        ConvertFormat::Stl | ConvertFormat::Obj | ConvertFormat::Glb | ConvertFormat::ThreeMf => {
+            out_fmt.is_mesh()
+        }
+    };
+    if !allowed {
+        return Err(CliError::InvalidArgs(format!(
+            "conversion from {} to {} is not supported",
+            in_fmt.as_str(),
+            out_fmt.as_str()
+        )));
+    }
+
+    let (bodies, triangles, bytes_written) = match in_fmt {
+        ConvertFormat::Calibr => {
+            let doc = read_and_parse(input)?;
+            let eval_cfg = EvaluatorConfig::default();
+            let eval = evaluate_document(&doc, config.map(ConfigId), &BTreeMap::new(), &eval_cfg)?;
+            if eval.bodies.is_empty() {
+                return Err(CliError::CheckFailed(
+                    "document produced zero evaluated solid bodies".to_string(),
+                ));
+            }
+            if out_fmt == ConvertFormat::Step {
+                let step_text = export_evaluation_to_step(&eval, &stem_or_default(output))?;
+                let written = write_output_bytes(output, step_text.as_bytes())?;
+                (eval.bodies.len(), 0, written)
+            } else {
+                let mut meshes = Vec::with_capacity(eval.bodies.len());
+                let tess_lod = lod.to_tessellation_lod();
+                for body in eval.bodies.values() {
+                    meshes.push(IoMesh::from_solid(
+                        &body.name,
+                        &body.solid.model,
+                        body.solid.solid,
+                        tess_lod,
+                        None,
+                    )?);
+                }
+                export_meshes(&meshes, output, out_fmt)?
+            }
+        }
+        ConvertFormat::Step => {
+            let raw = read_text(input)?;
+            let step_doc = import_step(&raw, &StepImportConfig::default())?;
+            if step_doc.bodies.is_empty() {
+                return Err(CliError::CheckFailed(
+                    "STEP input produced zero bodies".to_string(),
+                ));
+            }
+            if out_fmt == ConvertFormat::Step {
+                let export_cfg = StepExportConfig {
+                    name: stem_or_default(output),
+                    ..StepExportConfig::default()
+                };
+                let step_text = export_step(&step_doc.model, &step_doc.bodies, &export_cfg)?;
+                let written = write_output_bytes(output, step_text.as_bytes())?;
+                (step_doc.bodies.len(), 0, written)
+            } else {
+                let tess_lod = lod.to_tessellation_lod();
+                let mut meshes = Vec::with_capacity(step_doc.bodies.len());
+                for body in &step_doc.bodies {
+                    let solid_id = match body.kind {
+                        StepBodyKind::ClosedSolid(sid) => sid,
+                        StepBodyKind::OpenSurface(_) => {
+                            return Err(CliError::InvalidArgs(format!(
+                                "body '{}' is an open surface and cannot be tessellated as a closed solid; run `calibr heal` first",
+                                body.name
+                            )));
+                        }
+                    };
+                    let color = body.color.map(step_rgb_to_rgba);
+                    let mut mesh =
+                        IoMesh::from_solid(&body.name, &step_doc.model, solid_id, tess_lod, color)?;
+                    if !body.placement.is_identity(1e-12) {
+                        apply_placement_to_mesh(&mut mesh, &body.placement);
+                    }
+                    meshes.push(mesh);
+                }
+                export_meshes(&meshes, output, out_fmt)?
+            }
+        }
+        ConvertFormat::Stl | ConvertFormat::Obj | ConvertFormat::Glb | ConvertFormat::ThreeMf => {
+            let meshes = import_meshes(input, in_fmt)?;
+            if meshes.is_empty() {
+                return Err(CliError::CheckFailed(
+                    "mesh input produced zero meshes".to_string(),
+                ));
+            }
+            export_meshes(&meshes, output, out_fmt)?
+        }
+    };
+
+    let report = ConvertReport {
+        input: input.display().to_string(),
+        output: output.display().to_string(),
+        format: out_fmt.as_str().to_string(),
+        bodies,
+        triangles,
+        bytes_written,
+    };
+
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+    }
+
+    Ok(format!(
+        "converted {} -> {} (format={}, bodies={}, triangles={}, bytes_written={})\n",
+        report.input,
+        report.output,
+        report.format,
+        report.bodies,
+        report.triangles,
+        report.bytes_written
+    ))
+}
+
+/// Imports a STEP file with tolerant healing, re-exports AP242 STEP to `output`, and reports repairs.
+pub fn cmd_heal(
+    input: &Path,
+    output: &Path,
+    tol: Option<f64>,
+    json: bool,
+) -> Result<String, CliError> {
+    let sew_max_tolerance_mm = match tol {
+        Some(t) => {
+            if !t.is_finite() || t <= 0.0 {
+                return Err(CliError::InvalidArgs(format!(
+                    "tolerance must be finite and positive, got {t}"
+                )));
+            }
+            t
+        }
+        None => StepImportConfig::default().sew_max_tolerance_mm,
+    };
+
+    let raw = read_text(input)?;
+    let import_cfg = StepImportConfig {
+        heal: true,
+        sew_max_tolerance_mm,
+        ..StepImportConfig::default()
+    };
+    let step_doc = import_step(&raw, &import_cfg)?;
+    if step_doc.bodies.is_empty() {
+        return Err(CliError::CheckFailed(
+            "STEP input produced zero bodies".to_string(),
+        ));
+    }
+
+    let export_cfg = StepExportConfig {
+        protocol: StepProtocol::Ap242,
+        unit: StepLengthUnit::Millimetre,
+        name: stem_or_default(output),
+        ..StepExportConfig::default()
+    };
+    let healed_step = export_step(&step_doc.model, &step_doc.bodies, &export_cfg)?;
+    let bytes_written = write_output_bytes(output, healed_step.as_bytes())?;
+
+    let report = HealReport {
+        input: input.display().to_string(),
+        output: output.display().to_string(),
+        tolerance_mm: sew_max_tolerance_mm,
+        bytes_written,
+        report: step_doc.report,
+    };
+
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+    }
+
+    let r = &report.report;
+    let mut out = format!(
+        "heal {} -> {} (tol={:.6} mm, bytes_written={}):\n",
+        report.input, report.output, report.tolerance_mm, report.bytes_written
+    );
+    out.push_str(&format!(
+        "  closed_solids={}, open_surfaces={}, merged_vertices={}, merged_edges={}, split_edges={}, flipped_faces={}, removed_slivers={}, repaired_pcurves={}\n",
+        r.closed_solids,
+        r.open_surfaces,
+        r.merged_vertices,
+        r.merged_edges,
+        r.split_edges,
+        r.flipped_faces,
+        r.removed_slivers,
+        r.repaired_pcurves,
+    ));
+    for warning in &r.warnings {
+        out.push_str(&format!("  warning: {warning}\n"));
+    }
+    Ok(out)
+}
+
+fn export_evaluation_to_step(eval: &PartEvaluation, name: &str) -> Result<String, CliError> {
+    let export_cfg = StepExportConfig {
+        protocol: StepProtocol::Ap242,
+        unit: StepLengthUnit::Millimetre,
+        name: name.to_string(),
+        ..StepExportConfig::default()
+    };
+
+    if eval.bodies.len() == 1
+        && let Some(body) = eval.bodies.values().next()
+    {
+        let step_body = StepBody {
+            name: body.name.clone(),
+            kind: StepBodyKind::ClosedSolid(body.solid.solid),
+            color: None,
+            face_colors: BTreeMap::new(),
+            placement: StepPlacement::identity(),
+        };
+        return Ok(export_step(&body.solid.model, &[step_body], &export_cfg)?);
+    }
+
+    let mut combined = BrepModel::new();
+    let mut step_bodies = Vec::with_capacity(eval.bodies.len());
+    for body in eval.bodies.values() {
+        let new_solid = copy_solid_into_model(&body.solid.model, body.solid.solid, &mut combined)?;
+        step_bodies.push(StepBody {
+            name: body.name.clone(),
+            kind: StepBodyKind::ClosedSolid(new_solid),
+            color: None,
+            face_colors: BTreeMap::new(),
+            placement: StepPlacement::identity(),
+        });
+    }
+    Ok(export_step(&combined, &step_bodies, &export_cfg)?)
+}
+
+fn copy_solid_into_model(
+    src: &BrepModel,
+    solid_id: SolidId,
+    dst: &mut BrepModel,
+) -> Result<SolidId, StepError> {
+    let solid = src
+        .solids
+        .get(solid_id)
+        .ok_or_else(|| StepError::Export(format!("missing solid {solid_id:?}")))?;
+
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+
+    let (new_solid, new_outer_shell) = dst.create_solid_shell();
+    copy_shell_faces(
+        src,
+        solid.outer_shell,
+        new_outer_shell,
+        dst,
+        &mut v_map,
+        &mut e_map,
+    )?;
+
+    for &void_sh in &solid.inner_shells {
+        let new_void_shell = dst.add_void_shell(new_solid)?;
+        copy_shell_faces(src, void_sh, new_void_shell, dst, &mut v_map, &mut e_map)?;
+    }
+
+    Ok(new_solid)
+}
+
+fn copy_shell_faces(
+    src: &BrepModel,
+    src_shell_id: cadr::brep::ShellId,
+    dst_shell_id: cadr::brep::ShellId,
+    dst: &mut BrepModel,
+    v_map: &mut BTreeMap<VertexId, VertexId>,
+    e_map: &mut BTreeMap<EdgeId, EdgeId>,
+) -> Result<(), StepError> {
+    let shell = src
+        .shells
+        .get(src_shell_id)
+        .ok_or_else(|| StepError::Export(format!("missing shell {src_shell_id:?}")))?;
+
+    for &fid in &shell.faces {
+        let face = src
+            .faces
+            .get(fid)
+            .ok_or_else(|| StepError::Export(format!("missing face {fid:?}")))?;
+        let outer_ces = copy_loop_coedges(src, face.outer_loop, dst, v_map, e_map)?;
+        let mut inner_loops = Vec::with_capacity(face.inner_loops.len());
+        for &in_lid in &face.inner_loops {
+            inner_loops.push(copy_loop_coedges(src, in_lid, dst, v_map, e_map)?);
+        }
+        let new_fid = dst.add_face_with_loops(
+            dst_shell_id,
+            face.surface.clone(),
+            face.sense,
+            &outer_ces,
+            &inner_loops,
+        )?;
+        if let Some(new_face) = dst.faces.get_mut(new_fid) {
+            new_face.exact_plane = face.exact_plane.clone();
+        }
+    }
+    Ok(())
+}
+
+fn copy_loop_coedges(
+    src: &BrepModel,
+    loop_id: cadr::brep::LoopId,
+    dst: &mut BrepModel,
+    v_map: &mut BTreeMap<VertexId, VertexId>,
+    e_map: &mut BTreeMap<EdgeId, EdgeId>,
+) -> Result<Vec<(EdgeId, bool, Option<cadr::brep::Curve2d>)>, StepError> {
+    let ces = src.loop_coedges(loop_id)?;
+    let mut out = Vec::with_capacity(ces.len());
+    for ce_id in ces {
+        let ce = src
+            .coedges
+            .get(ce_id)
+            .ok_or_else(|| StepError::Export(format!("missing coedge {ce_id:?}")))?;
+        let new_eid = if let Some(&eid) = e_map.get(&ce.edge) {
+            eid
+        } else {
+            let edge = src
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| StepError::Export(format!("missing edge {:?}", ce.edge)))?;
+            let new_start = copy_vertex(src, edge.start, dst, v_map)?;
+            let new_end = copy_vertex(src, edge.end, dst, v_map)?;
+            let eid = dst.add_edge(new_start, new_end, edge.curve.clone(), edge.t_range);
+            e_map.insert(ce.edge, eid);
+            eid
+        };
+        out.push((new_eid, ce.sense, ce.pcurve.clone()));
+    }
+    Ok(out)
+}
+
+fn copy_vertex(
+    src: &BrepModel,
+    vid: VertexId,
+    dst: &mut BrepModel,
+    v_map: &mut BTreeMap<VertexId, VertexId>,
+) -> Result<VertexId, StepError> {
+    if let Some(&new_vid) = v_map.get(&vid) {
+        return Ok(new_vid);
+    }
+    let v = src
+        .vertices
+        .get(vid)
+        .ok_or_else(|| StepError::Export(format!("missing vertex {vid:?}")))?;
+    let new_vid = dst.vertices.insert(v.clone());
+    v_map.insert(vid, new_vid);
+    Ok(new_vid)
+}
+
+fn import_meshes(input: &Path, fmt: ConvertFormat) -> Result<Vec<IoMesh>, CliError> {
+    match fmt {
+        ConvertFormat::Stl => {
+            let bytes = read_bytes(input)?;
+            Ok(vec![import_stl(&bytes)?])
+        }
+        ConvertFormat::Obj => {
+            let text = read_text(input)?;
+            Ok(import_obj(&text)?)
+        }
+        ConvertFormat::Glb => {
+            let bytes = read_bytes(input)?;
+            Ok(import_glb(&bytes)?)
+        }
+        ConvertFormat::ThreeMf => {
+            let bytes = read_bytes(input)?;
+            let (unit, mut meshes) = import_3mf(&bytes)?;
+            let scale = unit.conversion_factor(IoUnit::Millimetre);
+            if (scale - 1.0).abs() > 1e-12 {
+                for mesh in &mut meshes {
+                    for p in &mut mesh.positions {
+                        p[0] *= scale;
+                        p[1] *= scale;
+                        p[2] *= scale;
+                    }
+                }
+            }
+            Ok(meshes)
+        }
+        ConvertFormat::Calibr | ConvertFormat::Step => Err(CliError::InvalidArgs(format!(
+            "{} is not a mesh format",
+            fmt.as_str()
+        ))),
+    }
+}
+
+fn export_meshes(
+    meshes: &[IoMesh],
+    output: &Path,
+    fmt: ConvertFormat,
+) -> Result<(usize, usize, usize), CliError> {
+    let bodies = meshes.len();
+    let triangles: usize = meshes.iter().map(|m| m.triangles.len()).sum();
+    let bytes = match fmt {
+        ConvertFormat::Stl => {
+            if let [single] = meshes {
+                export_stl_binary(single)?
+            } else {
+                let merged = merge_io_meshes(meshes)?;
+                export_stl_binary(&merged)?
+            }
+        }
+        ConvertFormat::Obj => export_obj(meshes)?.into_bytes(),
+        ConvertFormat::Glb => export_glb(meshes)?,
+        ConvertFormat::ThreeMf => {
+            let cfg = ThreeMfConfig {
+                title: stem_or_default(output),
+                ..ThreeMfConfig::default()
+            };
+            export_3mf(meshes, &cfg)?
+        }
+        ConvertFormat::Calibr | ConvertFormat::Step => {
+            return Err(CliError::InvalidArgs(format!(
+                "{} is not a mesh format",
+                fmt.as_str()
+            )));
+        }
+    };
+    let bytes_written = write_output_bytes(output, &bytes)?;
+    Ok((bodies, triangles, bytes_written))
+}
+
+fn merge_io_meshes(meshes: &[IoMesh]) -> Result<IoMesh, CliError> {
+    let mut positions = Vec::new();
+    let mut triangles = Vec::new();
+    let all_have_normals = meshes.iter().all(|m| m.normals.is_some());
+    let mut normals = if all_have_normals {
+        Some(Vec::new())
+    } else {
+        None
+    };
+
+    for mesh in meshes {
+        let base = positions.len();
+        positions.extend_from_slice(&mesh.positions);
+        if let (Some(dst_n), Some(src_n)) = (&mut normals, &mesh.normals) {
+            dst_n.extend_from_slice(src_n);
+        }
+        for &[a, b, c] in &mesh.triangles {
+            let na = base.checked_add(a).ok_or_else(|| {
+                CliError::InvalidArgs("merged mesh vertex index overflow".to_string())
+            })?;
+            let nb = base.checked_add(b).ok_or_else(|| {
+                CliError::InvalidArgs("merged mesh vertex index overflow".to_string())
+            })?;
+            let nc = base.checked_add(c).ok_or_else(|| {
+                CliError::InvalidArgs("merged mesh vertex index overflow".to_string())
+            })?;
+            triangles.push([na, nb, nc]);
+        }
+    }
+
+    let name = meshes
+        .first()
+        .map(|m| m.name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "combined".to_string());
+
+    Ok(IoMesh {
+        name,
+        positions,
+        normals,
+        triangles,
+        triangle_faces: Vec::new(),
+        color: None,
+    })
+}
+
+fn apply_placement_to_mesh(mesh: &mut IoMesh, placement: &StepPlacement) {
+    for p in &mut mesh.positions {
+        *p = placement.apply_point(*p);
+    }
+    if let Some(normals) = &mut mesh.normals {
+        for n in normals {
+            let d = placement.apply_dir(*n);
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            *n = if len > 1e-15 && len.is_finite() {
+                [d[0] / len, d[1] / len, d[2] / len]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+        }
+    }
+}
+
+fn step_rgb_to_rgba(rgb: StepRgb) -> IoColorRgba {
+    IoColorRgba::rgb(rgb.r as f32, rgb.g as f32, rgb.b as f32)
+}
+
+fn stem_or_default(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("calibr_model")
+        .to_string()
+}
+
+fn read_text(path: &Path) -> Result<String, CliError> {
+    fs::read_to_string(path).map_err(|source| CliError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>, CliError> {
+    fs::read(path).map_err(|source| CliError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn write_output_bytes(path: &Path, bytes: &[u8]) -> Result<usize, CliError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| CliError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
+    fs::write(path, bytes).map_err(|source| CliError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(bytes.len())
+}
+
 fn read_and_parse(path: &Path) -> Result<CstDocument, CliError> {
     let raw = fs::read_to_string(path).map_err(|source| CliError::Io {
         path: path.display().to_string(),
@@ -824,6 +1522,244 @@ mod tests {
         let check_msg = cmd_check(&part_b, None, true)?;
         let parsed_check: serde_json::Value = serde_json::from_str(&check_msg)?;
         assert_eq!(parsed_check["passed"], serde_json::json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_new_and_convert_roundtrip_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("convert_e2e")?;
+        let calibr_path = guard.0.join("block.calibr");
+        let step_path = guard.0.join("block.step");
+        let glb_path = guard.0.join("block.glb");
+        let stl_path = guard.0.join("block.stl");
+        let threemf_path = guard.0.join("block.3mf");
+        let obj_path = guard.0.join("block.obj");
+        let stl_from_obj_path = guard.0.join("block_from_obj.stl");
+
+        cmd_new(&calibr_path, CliUnit::Mm, "Mounting Block")?;
+
+        let cli_convert = Cli::try_parse_from([
+            "calibr",
+            "convert",
+            &calibr_path.display().to_string(),
+            &step_path.display().to_string(),
+            "--json",
+        ])?;
+        let step_json = dispatch(cli_convert)?;
+        let parsed_step: serde_json::Value = serde_json::from_str(&step_json)?;
+        assert_eq!(parsed_step["format"], serde_json::json!("step"));
+        assert_eq!(parsed_step["bodies"], serde_json::json!(1));
+        assert_eq!(parsed_step["triangles"], serde_json::json!(0));
+        assert!(step_path.exists());
+
+        let glb_json = cmd_convert(&step_path, &glb_path, None, CliLod::Fine, true)?;
+        let parsed_glb: serde_json::Value = serde_json::from_str(&glb_json)?;
+        assert_eq!(parsed_glb["format"], serde_json::json!("glb"));
+        assert_eq!(parsed_glb["bodies"], serde_json::json!(1));
+        let glb_tris = parsed_glb["triangles"]
+            .as_u64()
+            .ok_or("missing glb triangles")? as usize;
+        assert!(glb_tris > 0);
+        assert!(glb_path.exists());
+
+        let stl_json = cmd_convert(&glb_path, &stl_path, None, CliLod::Fine, true)?;
+        let parsed_stl: serde_json::Value = serde_json::from_str(&stl_json)?;
+        assert_eq!(parsed_stl["format"], serde_json::json!("stl"));
+        assert_eq!(parsed_stl["bodies"], serde_json::json!(1));
+        assert_eq!(parsed_stl["triangles"], serde_json::json!(glb_tris));
+        assert_eq!(
+            parsed_stl["bytes_written"],
+            serde_json::json!(84 + glb_tris * 50)
+        );
+        assert!(stl_path.exists());
+
+        let threemf_json = cmd_convert(&stl_path, &threemf_path, None, CliLod::Fine, true)?;
+        let parsed_threemf: serde_json::Value = serde_json::from_str(&threemf_json)?;
+        assert_eq!(parsed_threemf["format"], serde_json::json!("3mf"));
+        assert_eq!(parsed_threemf["bodies"], serde_json::json!(1));
+        assert_eq!(parsed_threemf["triangles"], serde_json::json!(glb_tris));
+        assert!(threemf_path.exists());
+
+        let threemf_bytes = fs::read(&threemf_path)?;
+        let (unit, meshes) = import_3mf(&threemf_bytes)?;
+        assert_eq!(unit, IoUnit::Millimetre);
+        assert_eq!(meshes.len(), 1);
+        assert_eq!(meshes[0].triangles.len(), glb_tris);
+        let expected_v = 80.0 * 40.0 * 12.0 - PI * 25.0 * 12.0;
+        assert!((meshes[0].signed_volume() - expected_v).abs() < 200.0);
+
+        let obj_msg = cmd_convert(&threemf_path, &obj_path, None, CliLod::Drag, false)?;
+        assert!(obj_msg.contains("format=obj"));
+        assert!(obj_path.exists());
+
+        let stl_from_obj_json =
+            cmd_convert(&obj_path, &stl_from_obj_path, None, CliLod::Fine, true)?;
+        let parsed_obj_stl: serde_json::Value = serde_json::from_str(&stl_from_obj_json)?;
+        assert_eq!(parsed_obj_stl["triangles"], serde_json::json!(glb_tris));
+        Ok(())
+    }
+
+    fn add_disconnected_quad_face(
+        model: &mut BrepModel,
+        shell: cadr::brep::ShellId,
+        corners: [[f64; 3]; 4],
+        outward_normal: [f64; 3],
+    ) -> Result<cadr::brep::FaceId, Box<dyn std::error::Error>> {
+        let vids = [
+            model.add_vertex(corners[0])?,
+            model.add_vertex(corners[1])?,
+            model.add_vertex(corners[2])?,
+            model.add_vertex(corners[3])?,
+        ];
+        let mut coedges = Vec::with_capacity(4);
+        for i in 0..4 {
+            let next = (i + 1) % 4;
+            let p0 = corners[i];
+            let p1 = corners[next];
+            let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let eid = model.add_edge(
+                vids[i],
+                vids[next],
+                cadr::brep::Curve::line(p0, d)?,
+                (0.0, len),
+            );
+            coedges.push((eid, true, None));
+        }
+        let u_hint = [
+            corners[1][0] - corners[0][0],
+            corners[1][1] - corners[0][1],
+            corners[1][2] - corners[0][2],
+        ];
+        let surf = cadr::brep::Surface::plane_with_u(corners[0], outward_normal, u_hint)?;
+        Ok(model.add_face_with_loops(shell, surf, true, &coedges, &[])?)
+    }
+
+    #[test]
+    fn cli_heal_gapped_step_produces_watertight_solid() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("heal_e2e")?;
+        let gapped_path = guard.0.join("gapped.step");
+        let healed_path = guard.0.join("healed.step");
+
+        let mut model = BrepModel::new();
+        let (tmp_solid, open_shell) = model.create_solid_shell();
+        model.solids.remove(tmp_solid);
+
+        // Five exact faces of a [0, 10]^3 box, each with independent vertices and edges.
+        add_disconnected_quad_face(
+            &mut model,
+            open_shell,
+            [
+                [0.0, 0.0, 10.0],
+                [10.0, 0.0, 10.0],
+                [10.0, 10.0, 10.0],
+                [0.0, 10.0, 10.0],
+            ],
+            [0.0, 0.0, 1.0],
+        )?;
+        add_disconnected_quad_face(
+            &mut model,
+            open_shell,
+            [
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 0.0, 10.0],
+                [0.0, 0.0, 10.0],
+            ],
+            [0.0, -1.0, 0.0],
+        )?;
+        add_disconnected_quad_face(
+            &mut model,
+            open_shell,
+            [
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [0.0, 10.0, 10.0],
+                [10.0, 10.0, 10.0],
+            ],
+            [0.0, 1.0, 0.0],
+        )?;
+        add_disconnected_quad_face(
+            &mut model,
+            open_shell,
+            [
+                [0.0, 10.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 10.0],
+                [0.0, 10.0, 10.0],
+            ],
+            [-1.0, 0.0, 0.0],
+        )?;
+        add_disconnected_quad_face(
+            &mut model,
+            open_shell,
+            [
+                [10.0, 0.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [10.0, 10.0, 10.0],
+                [10.0, 0.0, 10.0],
+            ],
+            [1.0, 0.0, 0.0],
+        )?;
+        // Bottom face inset by 0.01 mm in X/Y (~0.01414 mm corner gap, within 0.05 mm sewing tol).
+        add_disconnected_quad_face(
+            &mut model,
+            open_shell,
+            [
+                [0.01, 0.01, 0.0],
+                [0.01, 9.99, 0.0],
+                [9.99, 9.99, 0.0],
+                [9.99, 0.01, 0.0],
+            ],
+            [0.0, 0.0, -1.0],
+        )?;
+
+        let gapped_body = StepBody {
+            name: "gapped_box".to_string(),
+            kind: StepBodyKind::OpenSurface(open_shell),
+            color: None,
+            face_colors: BTreeMap::new(),
+            placement: StepPlacement::identity(),
+        };
+        let gapped_step = export_step(&model, &[gapped_body], &StepExportConfig::default())?;
+        assert!(gapped_step.contains("OPEN_SHELL"));
+        assert!(!gapped_step.contains("MANIFOLD_SOLID_BREP"));
+        fs::write(&gapped_path, gapped_step)?;
+
+        let cli_heal = Cli::try_parse_from([
+            "calibr",
+            "heal",
+            &gapped_path.display().to_string(),
+            &healed_path.display().to_string(),
+            "--tol",
+            "0.05",
+            "--json",
+        ])?;
+        let heal_json = dispatch(cli_heal)?;
+        let parsed_heal: serde_json::Value = serde_json::from_str(&heal_json)?;
+        assert_eq!(parsed_heal["closed_solids"], serde_json::json!(1));
+        assert_eq!(parsed_heal["open_surfaces"], serde_json::json!(0));
+        assert_eq!(parsed_heal["merged_vertices"], serde_json::json!(16));
+        assert_eq!(parsed_heal["merged_edges"], serde_json::json!(12));
+
+        let healed_text = fs::read_to_string(&healed_path)?;
+        assert!(healed_text.contains("MANIFOLD_SOLID_BREP"));
+        assert!(healed_text.contains("CLOSED_SHELL"));
+        assert!(healed_text.contains("ap242_managed_model_based_3d_engineering_mim_lf"));
+
+        let reimported = import_step(&healed_text, &StepImportConfig::default())?;
+        assert_eq!(reimported.report.closed_solids, 1);
+        assert_eq!(reimported.report.open_surfaces, 0);
+        assert_eq!(reimported.report.merged_vertices, 0);
+        assert_eq!(reimported.report.merged_edges, 0);
+        let StepBodyKind::ClosedSolid(solid_id) = reimported.bodies[0].kind else {
+            return Err("expected closed solid after healing".into());
+        };
+        let topo = reimported.model.check_manifold_and_euler(solid_id)?;
+        assert_eq!(topo.vertices, 8);
+        assert_eq!(topo.edges, 12);
+        assert_eq!(topo.faces, 6);
+        assert!((topo.volume - 1000.0).abs() < 1e-4);
         Ok(())
     }
 }

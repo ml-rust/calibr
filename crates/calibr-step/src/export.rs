@@ -1,0 +1,1259 @@
+//! Deterministic AP214/AP242 ISO 10303-21 Part-21 STEP exporter.
+
+use std::collections::BTreeMap;
+
+use cadr::brep::{BrepModel, Curve, EdgeId, FaceId, LoopId, ShellId, SolidId, Surface, VertexId};
+use cadr::nurbs::{NurbsCurve, NurbsSurface};
+
+use crate::error::StepError;
+use crate::model::{
+    StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepPlacement, StepProtocol, StepRgb,
+};
+use crate::nurbs_norm::{compress_knots_to_step, slice_nurbs_curve_to_range};
+use crate::p21::{P21Entity, P21File, P21Header, P21Record, P21Value, write_p21};
+
+/// Exports a single closed `solid` from `model` as an ISO 10303-21 STEP AP214/AP242 string.
+pub fn export_solid_step(
+    model: &BrepModel,
+    solid: SolidId,
+    cfg: &StepExportConfig,
+) -> Result<String, StepError> {
+    if !model.solids.contains(solid) {
+        return Err(StepError::Export(format!(
+            "solid {solid:?} does not exist in BrepModel"
+        )));
+    }
+    let body = StepBody {
+        name: cfg.name.clone(),
+        kind: StepBodyKind::ClosedSolid(solid),
+        color: None,
+        face_colors: BTreeMap::new(),
+        placement: StepPlacement::identity(),
+    };
+    export_step(model, &[body], cfg)
+}
+
+/// Exports one or more [`StepBody`] items from `model` as a deterministic STEP AP214/AP242 string.
+pub fn export_step(
+    model: &BrepModel,
+    bodies: &[StepBody],
+    cfg: &StepExportConfig,
+) -> Result<String, StepError> {
+    if bodies.is_empty() {
+        return Err(StepError::Export(
+            "cannot export STEP with zero bodies".to_string(),
+        ));
+    }
+
+    let mut exp = Exporter::new(model, cfg);
+    let (prod_ctx_id, pd_ctx_id, geom_ctx_id) = exp.emit_header_contexts();
+
+    let needs_assembly = bodies.len() > 1 || bodies.iter().any(|b| !b.placement.is_identity(1e-12));
+    let mut styled_items: Vec<u64> = Vec::new();
+    let mut child_entries: Vec<(u64, u64, &StepBody, bool)> = Vec::with_capacity(bodies.len());
+
+    for body in bodies {
+        let (shape_item_id, is_solid, face_step_map) = exp.emit_body(body)?;
+        if let Some(rgb) = body.color {
+            let si = exp.emit_styled_item(shape_item_id, rgb);
+            styled_items.push(si);
+        }
+        for (&fid, &rgb) in &body.face_colors {
+            if let Some(&face_step_id) = face_step_map.get(&fid) {
+                let si = exp.emit_styled_item(face_step_id, rgb);
+                styled_items.push(si);
+            }
+        }
+        child_entries.push((shape_item_id, geom_ctx_id, body, is_solid));
+    }
+
+    if !styled_items.is_empty() {
+        let styled_vals: Vec<P21Value> =
+            styled_items.into_iter().map(P21Value::EntityRef).collect();
+        exp.push_simple(
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(styled_vals),
+                P21Value::EntityRef(geom_ctx_id),
+            ],
+        );
+    }
+
+    if !needs_assembly {
+        let Some(&(shape_id, ctx_id, body, is_solid)) = child_entries.first() else {
+            return Err(StepError::Export("missing exported body entry".to_string()));
+        };
+        exp.emit_body_shape_representation(
+            body,
+            shape_id,
+            ctx_id,
+            prod_ctx_id,
+            pd_ctx_id,
+            is_solid,
+        )?;
+    } else {
+        let root_pd = exp.emit_product_chain(&cfg.name, prod_ctx_id, pd_ctx_id);
+        let root_pds = exp.push_simple(
+            "PRODUCT_DEFINITION_SHAPE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::Omitted,
+                P21Value::EntityRef(root_pd),
+            ],
+        );
+        let root_origin = exp.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let mut root_items = vec![P21Value::EntityRef(root_origin)];
+
+        let mut placed_records: Vec<(u64, u64, &StepBody, u64)> =
+            Vec::with_capacity(child_entries.len());
+        for (shape_id, ctx_id, body, is_solid) in child_entries {
+            let (child_pd, child_rep) = exp.emit_body_shape_representation(
+                body,
+                shape_id,
+                ctx_id,
+                prod_ctx_id,
+                pd_ctx_id,
+                is_solid,
+            )?;
+
+            let (p_origin, p_z, p_x) = body.placement.to_axis2();
+            let s_origin = [
+                p_origin[0] * exp.unit_scale,
+                p_origin[1] * exp.unit_scale,
+                p_origin[2] * exp.unit_scale,
+            ];
+            let placed_ax = exp.emit_axis2(s_origin, p_z, p_x)?;
+            root_items.push(P21Value::EntityRef(placed_ax));
+            placed_records.push((child_pd, child_rep, body, placed_ax));
+        }
+
+        let root_rep = exp.push_simple(
+            "SHAPE_REPRESENTATION",
+            vec![
+                P21Value::String(cfg.name.clone()),
+                P21Value::List(root_items),
+                P21Value::EntityRef(geom_ctx_id),
+            ],
+        );
+        exp.push_simple(
+            "SHAPE_DEFINITION_REPRESENTATION",
+            vec![P21Value::EntityRef(root_pds), P21Value::EntityRef(root_rep)],
+        );
+
+        for (idx, (child_pd, child_rep, body, placed_ax)) in placed_records.into_iter().enumerate()
+        {
+            let child_origin = exp.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+            let nauo_id = exp.push_simple(
+                "NEXT_ASSEMBLY_USAGE_OCCURRENCE",
+                vec![
+                    P21Value::String(format!("NAUO_{}", idx + 1)),
+                    P21Value::String(body.name.clone()),
+                    P21Value::String(String::new()),
+                    P21Value::EntityRef(root_pd),
+                    P21Value::EntityRef(child_pd),
+                    P21Value::Omitted,
+                ],
+            );
+            let nauo_pds = exp.push_simple(
+                "PRODUCT_DEFINITION_SHAPE",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::Omitted,
+                    P21Value::EntityRef(nauo_id),
+                ],
+            );
+            let idt_id = exp.push_simple(
+                "ITEM_DEFINED_TRANSFORMATION",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::String(String::new()),
+                    P21Value::EntityRef(child_origin),
+                    P21Value::EntityRef(placed_ax),
+                ],
+            );
+            let rep_rel_id = exp.push_complex(vec![
+                P21Record {
+                    name: "REPRESENTATION_RELATIONSHIP".to_string(),
+                    args: vec![
+                        P21Value::String(String::new()),
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(child_rep),
+                        P21Value::EntityRef(root_rep),
+                    ],
+                },
+                P21Record {
+                    name: "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION".to_string(),
+                    args: vec![P21Value::EntityRef(idt_id)],
+                },
+                P21Record {
+                    name: "SHAPE_REPRESENTATION_RELATIONSHIP".to_string(),
+                    args: Vec::new(),
+                },
+            ]);
+            exp.push_simple(
+                "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION",
+                vec![
+                    P21Value::EntityRef(rep_rel_id),
+                    P21Value::EntityRef(nauo_pds),
+                ],
+            );
+        }
+    }
+
+    Ok(write_p21(&exp.file))
+}
+
+struct Exporter<'a> {
+    model: &'a BrepModel,
+    cfg: &'a StepExportConfig,
+    unit_scale: f64,
+    next_id: u64,
+    file: P21File,
+    point_cache: BTreeMap<[u64; 3], u64>,
+    dir_cache: BTreeMap<[u64; 3], u64>,
+    vertex_cache: BTreeMap<VertexId, u64>,
+    edge_cache: BTreeMap<EdgeId, u64>,
+}
+
+impl<'a> Exporter<'a> {
+    fn new(model: &'a BrepModel, cfg: &'a StepExportConfig) -> Self {
+        let (schema, desc) = match cfg.protocol {
+            StepProtocol::Ap214 => ("AUTOMOTIVE_DESIGN", "STEP AP214"),
+            StepProtocol::Ap242 => (
+                "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF_1_1_0",
+                "STEP AP242",
+            ),
+        };
+        let header = P21Header {
+            descriptions: vec![desc.to_string()],
+            implementation_level: "2;1".to_string(),
+            name: cfg.name.clone(),
+            time_stamp: "2026-01-01T00:00:00".to_string(),
+            authors: vec![cfg.author.clone()],
+            organizations: vec![cfg.organization.clone()],
+            preprocessor_version: "Calibr STEP".to_string(),
+            originating_system: "Calibr".to_string(),
+            authorization: String::new(),
+            schemas: vec![schema.to_string()],
+            extra_records: Vec::new(),
+        };
+        Self {
+            model,
+            cfg,
+            unit_scale: cfg.unit.from_mm_scale(),
+            next_id: 1,
+            file: P21File {
+                header,
+                entities: BTreeMap::new(),
+            },
+            point_cache: BTreeMap::new(),
+            dir_cache: BTreeMap::new(),
+            vertex_cache: BTreeMap::new(),
+            edge_cache: BTreeMap::new(),
+        }
+    }
+
+    fn push_simple(&mut self, name: &str, args: Vec<P21Value>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.file.entities.insert(
+            id,
+            P21Entity::Simple(P21Record {
+                name: name.to_string(),
+                args,
+            }),
+        );
+        id
+    }
+
+    fn push_complex(&mut self, recs: Vec<P21Record>) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.file.entities.insert(id, P21Entity::Complex(recs));
+        id
+    }
+
+    fn emit_header_contexts(&mut self) -> (u64, u64, u64) {
+        let (app_desc, apd_schema, apd_year) = match self.cfg.protocol {
+            StepProtocol::Ap214 => ("automotive design", "automotive_design", 2001_i64),
+            StepProtocol::Ap242 => (
+                "managed model based 3d engineering",
+                "ap242_managed_model_based_3d_engineering_mim_lf",
+                2013_i64,
+            ),
+        };
+        let app_ctx_id = self.push_simple(
+            "APPLICATION_CONTEXT",
+            vec![P21Value::String(app_desc.to_string())],
+        );
+        self.push_simple(
+            "APPLICATION_PROTOCOL_DEFINITION",
+            vec![
+                P21Value::String("international standard".to_string()),
+                P21Value::String(apd_schema.to_string()),
+                P21Value::Integer(apd_year),
+                P21Value::EntityRef(app_ctx_id),
+            ],
+        );
+        let prod_ctx_id = self.push_simple(
+            "PRODUCT_CONTEXT",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::EntityRef(app_ctx_id),
+                P21Value::String("mechanical".to_string()),
+            ],
+        );
+        let pd_ctx_id = self.push_simple(
+            "PRODUCT_DEFINITION_CONTEXT",
+            vec![
+                P21Value::String("part definition".to_string()),
+                P21Value::EntityRef(app_ctx_id),
+                P21Value::String("design".to_string()),
+            ],
+        );
+
+        let len_unit_id = match self.cfg.unit {
+            StepLengthUnit::Millimetre => self.emit_si_length_unit(Some("MILLI")),
+            StepLengthUnit::Metre => self.emit_si_length_unit(None),
+            StepLengthUnit::Inch => {
+                let mm_id = self.emit_si_length_unit(Some("MILLI"));
+                let dim_id = self.push_simple(
+                    "DIMENSIONAL_EXPONENTS",
+                    vec![
+                        P21Value::Real(1.0),
+                        P21Value::Real(0.0),
+                        P21Value::Real(0.0),
+                        P21Value::Real(0.0),
+                        P21Value::Real(0.0),
+                        P21Value::Real(0.0),
+                        P21Value::Real(0.0),
+                    ],
+                );
+                let mwu_id = self.push_simple(
+                    "LENGTH_MEASURE_WITH_UNIT",
+                    vec![
+                        P21Value::Typed {
+                            name: "LENGTH_MEASURE".to_string(),
+                            args: vec![P21Value::Real(25.4)],
+                        },
+                        P21Value::EntityRef(mm_id),
+                    ],
+                );
+                self.push_complex(vec![
+                    P21Record {
+                        name: "CONVERSION_BASED_UNIT".to_string(),
+                        args: vec![
+                            P21Value::String("INCH".to_string()),
+                            P21Value::EntityRef(mwu_id),
+                        ],
+                    },
+                    P21Record {
+                        name: "LENGTH_UNIT".to_string(),
+                        args: Vec::new(),
+                    },
+                    P21Record {
+                        name: "NAMED_UNIT".to_string(),
+                        args: vec![P21Value::EntityRef(dim_id)],
+                    },
+                ])
+            }
+        };
+
+        let ang_unit_id = self.push_complex(vec![
+            P21Record {
+                name: "NAMED_UNIT".to_string(),
+                args: vec![P21Value::Derived],
+            },
+            P21Record {
+                name: "PLANE_ANGLE_UNIT".to_string(),
+                args: Vec::new(),
+            },
+            P21Record {
+                name: "SI_UNIT".to_string(),
+                args: vec![P21Value::Omitted, P21Value::Enum("RADIAN".to_string())],
+            },
+        ]);
+        let sang_unit_id = self.push_complex(vec![
+            P21Record {
+                name: "NAMED_UNIT".to_string(),
+                args: vec![P21Value::Derived],
+            },
+            P21Record {
+                name: "SOLID_ANGLE_UNIT".to_string(),
+                args: Vec::new(),
+            },
+            P21Record {
+                name: "SI_UNIT".to_string(),
+                args: vec![P21Value::Omitted, P21Value::Enum("STERADIAN".to_string())],
+            },
+        ]);
+        let unc_id = self.push_simple(
+            "UNCERTAINTY_MEASURE_WITH_UNIT",
+            vec![
+                P21Value::Typed {
+                    name: "LENGTH_MEASURE".to_string(),
+                    args: vec![P21Value::Real(1e-7 * self.unit_scale)],
+                },
+                P21Value::EntityRef(len_unit_id),
+                P21Value::String("distance_accuracy_value".to_string()),
+                P21Value::String("confusion accuracy".to_string()),
+            ],
+        );
+        let geom_ctx_id = self.push_complex(vec![
+            P21Record {
+                name: "GEOMETRIC_REPRESENTATION_CONTEXT".to_string(),
+                args: vec![P21Value::Integer(3)],
+            },
+            P21Record {
+                name: "GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT".to_string(),
+                args: vec![P21Value::List(vec![P21Value::EntityRef(unc_id)])],
+            },
+            P21Record {
+                name: "GLOBAL_UNIT_ASSIGNED_CONTEXT".to_string(),
+                args: vec![P21Value::List(vec![
+                    P21Value::EntityRef(len_unit_id),
+                    P21Value::EntityRef(ang_unit_id),
+                    P21Value::EntityRef(sang_unit_id),
+                ])],
+            },
+            P21Record {
+                name: "REPRESENTATION_CONTEXT".to_string(),
+                args: vec![
+                    P21Value::String(String::new()),
+                    P21Value::String("3D".to_string()),
+                ],
+            },
+        ]);
+        (prod_ctx_id, pd_ctx_id, geom_ctx_id)
+    }
+
+    fn emit_si_length_unit(&mut self, prefix: Option<&str>) -> u64 {
+        let prefix_val = match prefix {
+            Some(p) => P21Value::Enum(p.to_string()),
+            None => P21Value::Omitted,
+        };
+        self.push_complex(vec![
+            P21Record {
+                name: "LENGTH_UNIT".to_string(),
+                args: Vec::new(),
+            },
+            P21Record {
+                name: "NAMED_UNIT".to_string(),
+                args: vec![P21Value::Derived],
+            },
+            P21Record {
+                name: "SI_UNIT".to_string(),
+                args: vec![prefix_val, P21Value::Enum("METRE".to_string())],
+            },
+        ])
+    }
+
+    fn emit_body_shape_representation(
+        &mut self,
+        body: &StepBody,
+        shape_id: u64,
+        ctx_id: u64,
+        prod_ctx_id: u64,
+        pd_ctx_id: u64,
+        is_solid: bool,
+    ) -> Result<(u64, u64), StepError> {
+        let pd_id = self.emit_product_chain(&body.name, prod_ctx_id, pd_ctx_id);
+        let pds_id = self.push_simple(
+            "PRODUCT_DEFINITION_SHAPE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::Omitted,
+                P21Value::EntityRef(pd_id),
+            ],
+        );
+        let rep_name = if is_solid {
+            "ADVANCED_BREP_SHAPE_REPRESENTATION"
+        } else {
+            "MANIFOLD_SURFACE_SHAPE_REPRESENTATION"
+        };
+        let origin_ax = self.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let rep_id = self.push_simple(
+            rep_name,
+            vec![
+                P21Value::String(body.name.clone()),
+                P21Value::List(vec![
+                    P21Value::EntityRef(shape_id),
+                    P21Value::EntityRef(origin_ax),
+                ]),
+                P21Value::EntityRef(ctx_id),
+            ],
+        );
+        self.push_simple(
+            "SHAPE_DEFINITION_REPRESENTATION",
+            vec![P21Value::EntityRef(pds_id), P21Value::EntityRef(rep_id)],
+        );
+        Ok((pd_id, rep_id))
+    }
+
+    fn emit_product_chain(&mut self, name: &str, prod_ctx: u64, pd_ctx: u64) -> u64 {
+        let prod_id = self.push_simple(
+            "PRODUCT",
+            vec![
+                P21Value::String(name.to_string()),
+                P21Value::String(name.to_string()),
+                P21Value::String(String::new()),
+                P21Value::List(vec![P21Value::EntityRef(prod_ctx)]),
+            ],
+        );
+        let pdf_id = self.push_simple(
+            "PRODUCT_DEFINITION_FORMATION",
+            vec![
+                P21Value::String("1".to_string()),
+                P21Value::String(String::new()),
+                P21Value::EntityRef(prod_id),
+            ],
+        );
+        self.push_simple(
+            "PRODUCT_DEFINITION",
+            vec![
+                P21Value::String("design".to_string()),
+                P21Value::String(String::new()),
+                P21Value::EntityRef(pdf_id),
+                P21Value::EntityRef(pd_ctx),
+            ],
+        )
+    }
+
+    fn emit_styled_item(&mut self, target_step_id: u64, rgb: StepRgb) -> u64 {
+        let col_id = self.push_simple(
+            "COLOUR_RGB",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::Real(rgb.r),
+                P21Value::Real(rgb.g),
+                P21Value::Real(rgb.b),
+            ],
+        );
+        let fasc_id = self.push_simple(
+            "FILL_AREA_STYLE_COLOUR",
+            vec![P21Value::String(String::new()), P21Value::EntityRef(col_id)],
+        );
+        let fas_id = self.push_simple(
+            "FILL_AREA_STYLE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(vec![P21Value::EntityRef(fasc_id)]),
+            ],
+        );
+        let ssfa_id =
+            self.push_simple("SURFACE_STYLE_FILL_AREA", vec![P21Value::EntityRef(fas_id)]);
+        let sss_id = self.push_simple(
+            "SURFACE_SIDE_STYLE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(vec![P21Value::EntityRef(ssfa_id)]),
+            ],
+        );
+        let ssu_id = self.push_simple(
+            "SURFACE_STYLE_USAGE",
+            vec![
+                P21Value::Enum("BOTH".to_string()),
+                P21Value::EntityRef(sss_id),
+            ],
+        );
+        let psa_id = self.push_simple(
+            "PRESENTATION_STYLE_ASSIGNMENT",
+            vec![P21Value::List(vec![P21Value::EntityRef(ssu_id)])],
+        );
+        self.push_simple(
+            "STYLED_ITEM",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(vec![P21Value::EntityRef(psa_id)]),
+                P21Value::EntityRef(target_step_id),
+            ],
+        )
+    }
+
+    fn emit_body(
+        &mut self,
+        body: &StepBody,
+    ) -> Result<(u64, bool, BTreeMap<FaceId, u64>), StepError> {
+        let mut face_step_map = BTreeMap::new();
+        match body.kind {
+            StepBodyKind::ClosedSolid(solid_id) => {
+                let solid = self
+                    .model
+                    .solids
+                    .get(solid_id)
+                    .ok_or_else(|| StepError::Export(format!("missing solid {solid_id:?}")))?;
+                let outer_sh_step =
+                    self.emit_shell(solid.outer_shell, "CLOSED_SHELL", &mut face_step_map)?;
+                if solid.inner_shells.is_empty() {
+                    let msb = self.push_simple(
+                        "MANIFOLD_SOLID_BREP",
+                        vec![
+                            P21Value::String(body.name.clone()),
+                            P21Value::EntityRef(outer_sh_step),
+                        ],
+                    );
+                    Ok((msb, true, face_step_map))
+                } else {
+                    let mut void_ids = Vec::with_capacity(solid.inner_shells.len());
+                    for &void_sh in &solid.inner_shells {
+                        let sh_step =
+                            self.emit_shell(void_sh, "CLOSED_SHELL", &mut face_step_map)?;
+                        let ocs = self.push_simple(
+                            "ORIENTED_CLOSED_SHELL",
+                            vec![
+                                P21Value::String(String::new()),
+                                P21Value::Derived,
+                                P21Value::EntityRef(sh_step),
+                                P21Value::Enum("T".to_string()),
+                            ],
+                        );
+                        void_ids.push(P21Value::EntityRef(ocs));
+                    }
+                    let bwv = self.push_simple(
+                        "BREP_WITH_VOIDS",
+                        vec![
+                            P21Value::String(body.name.clone()),
+                            P21Value::EntityRef(outer_sh_step),
+                            P21Value::List(void_ids),
+                        ],
+                    );
+                    Ok((bwv, true, face_step_map))
+                }
+            }
+            StepBodyKind::OpenSurface(shell_id) => {
+                let open_sh_step = self.emit_shell(shell_id, "OPEN_SHELL", &mut face_step_map)?;
+                let sbsm = self.push_simple(
+                    "SHELL_BASED_SURFACE_MODEL",
+                    vec![
+                        P21Value::String(body.name.clone()),
+                        P21Value::List(vec![P21Value::EntityRef(open_sh_step)]),
+                    ],
+                );
+                Ok((sbsm, false, face_step_map))
+            }
+        }
+    }
+
+    fn emit_shell(
+        &mut self,
+        shell_id: ShellId,
+        kind: &str,
+        face_step_map: &mut BTreeMap<FaceId, u64>,
+    ) -> Result<u64, StepError> {
+        let shell = self
+            .model
+            .shells
+            .get(shell_id)
+            .ok_or_else(|| StepError::Export(format!("missing shell {shell_id:?}")))?;
+        let mut face_refs = Vec::with_capacity(shell.faces.len());
+        for &fid in &shell.faces {
+            let f_step = self.emit_face(fid)?;
+            face_step_map.insert(fid, f_step);
+            face_refs.push(P21Value::EntityRef(f_step));
+        }
+        Ok(self.push_simple(
+            kind,
+            vec![P21Value::String(String::new()), P21Value::List(face_refs)],
+        ))
+    }
+
+    fn emit_face(&mut self, fid: FaceId) -> Result<u64, StepError> {
+        let face = self
+            .model
+            .faces
+            .get(fid)
+            .ok_or_else(|| StepError::Export(format!("missing face {fid:?}")))?;
+        let mut bound_refs = Vec::with_capacity(1 + face.inner_loops.len());
+        let outer_b = self.emit_face_bound(face.outer_loop, true)?;
+        bound_refs.push(P21Value::EntityRef(outer_b));
+        for &in_lid in &face.inner_loops {
+            let in_b = self.emit_face_bound(in_lid, false)?;
+            bound_refs.push(P21Value::EntityRef(in_b));
+        }
+        let surf_id = self.emit_surface(fid, &face.surface)?;
+        let sense_enum = if face.sense { "T" } else { "F" };
+        Ok(self.push_simple(
+            "ADVANCED_FACE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(bound_refs),
+                P21Value::EntityRef(surf_id),
+                P21Value::Enum(sense_enum.to_string()),
+            ],
+        ))
+    }
+
+    fn emit_face_bound(&mut self, lid: LoopId, is_outer: bool) -> Result<u64, StepError> {
+        let ces = self.model.loop_coedges(lid)?;
+        let mut oe_refs = Vec::with_capacity(ces.len());
+        for ce_id in ces {
+            let ce = self
+                .model
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| StepError::Export(format!("missing coedge {ce_id:?}")))?;
+            let ec_id = self.emit_edge(ce.edge)?;
+            let orient_enum = if ce.sense { "T" } else { "F" };
+            let oe_id = self.push_simple(
+                "ORIENTED_EDGE",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::Derived,
+                    P21Value::Derived,
+                    P21Value::EntityRef(ec_id),
+                    P21Value::Enum(orient_enum.to_string()),
+                ],
+            );
+            oe_refs.push(P21Value::EntityRef(oe_id));
+        }
+        let el_id = self.push_simple(
+            "EDGE_LOOP",
+            vec![P21Value::String(String::new()), P21Value::List(oe_refs)],
+        );
+        let bound_kind = if is_outer {
+            "FACE_OUTER_BOUND"
+        } else {
+            "FACE_BOUND"
+        };
+        Ok(self.push_simple(
+            bound_kind,
+            vec![
+                P21Value::String(String::new()),
+                P21Value::EntityRef(el_id),
+                P21Value::Enum("T".to_string()),
+            ],
+        ))
+    }
+
+    fn emit_edge(&mut self, eid: EdgeId) -> Result<u64, StepError> {
+        if let Some(&step_id) = self.edge_cache.get(&eid) {
+            return Ok(step_id);
+        }
+        let edge = self
+            .model
+            .edges
+            .get(eid)
+            .ok_or_else(|| StepError::Export(format!("missing edge {eid:?}")))?;
+        let v_start = self.emit_vertex(edge.start)?;
+        let v_end = self.emit_vertex(edge.end)?;
+        let curve_id = self.emit_curve(&edge.curve, edge.t_range)?;
+        let ec_id = self.push_simple(
+            "EDGE_CURVE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::EntityRef(v_start),
+                P21Value::EntityRef(v_end),
+                P21Value::EntityRef(curve_id),
+                P21Value::Enum("T".to_string()),
+            ],
+        );
+        self.edge_cache.insert(eid, ec_id);
+        Ok(ec_id)
+    }
+
+    fn emit_vertex(&mut self, vid: VertexId) -> Result<u64, StepError> {
+        if let Some(&step_id) = self.vertex_cache.get(&vid) {
+            return Ok(step_id);
+        }
+        let v = self
+            .model
+            .vertices
+            .get(vid)
+            .ok_or_else(|| StepError::Export(format!("missing vertex {vid:?}")))?;
+        let scaled = [
+            v.point[0] * self.unit_scale,
+            v.point[1] * self.unit_scale,
+            v.point[2] * self.unit_scale,
+        ];
+        let pt_id = self.emit_point(scaled)?;
+        let vp_id = self.push_simple(
+            "VERTEX_POINT",
+            vec![P21Value::String(String::new()), P21Value::EntityRef(pt_id)],
+        );
+        self.vertex_cache.insert(vid, vp_id);
+        Ok(vp_id)
+    }
+
+    fn emit_point(&mut self, p: [f64; 3]) -> Result<u64, StepError> {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            return Err(StepError::Export(
+                "cannot export non-finite point coordinates".to_string(),
+            ));
+        }
+        let c = [canon(p[0]), canon(p[1]), canon(p[2])];
+        let key = [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()];
+        if let Some(&id) = self.point_cache.get(&key) {
+            return Ok(id);
+        }
+        let id = self.push_simple(
+            "CARTESIAN_POINT",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(vec![
+                    P21Value::Real(c[0]),
+                    P21Value::Real(c[1]),
+                    P21Value::Real(c[2]),
+                ]),
+            ],
+        );
+        self.point_cache.insert(key, id);
+        Ok(id)
+    }
+
+    fn emit_dir(&mut self, d: [f64; 3]) -> Result<u64, StepError> {
+        if !d[0].is_finite() || !d[1].is_finite() || !d[2].is_finite() {
+            return Err(StepError::Export(
+                "cannot export non-finite direction vector".to_string(),
+            ));
+        }
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len <= 1e-15 {
+            return Err(StepError::Export(
+                "cannot export zero-length direction vector".to_string(),
+            ));
+        }
+        let c = [canon(d[0] / len), canon(d[1] / len), canon(d[2] / len)];
+        let key = [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()];
+        if let Some(&id) = self.dir_cache.get(&key) {
+            return Ok(id);
+        }
+        let id = self.push_simple(
+            "DIRECTION",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(vec![
+                    P21Value::Real(c[0]),
+                    P21Value::Real(c[1]),
+                    P21Value::Real(c[2]),
+                ]),
+            ],
+        );
+        self.dir_cache.insert(key, id);
+        Ok(id)
+    }
+
+    fn emit_axis2(
+        &mut self,
+        origin_scaled: [f64; 3],
+        z_axis: [f64; 3],
+        x_axis: [f64; 3],
+    ) -> Result<u64, StepError> {
+        let loc_id = self.emit_point(origin_scaled)?;
+        let z_id = self.emit_dir(z_axis)?;
+        let x_id = self.emit_dir(x_axis)?;
+        Ok(self.push_simple(
+            "AXIS2_PLACEMENT_3D",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::EntityRef(loc_id),
+                P21Value::EntityRef(z_id),
+                P21Value::EntityRef(x_id),
+            ],
+        ))
+    }
+
+    fn emit_curve(&mut self, curve: &Curve, t_range: (f64, f64)) -> Result<u64, StepError> {
+        let s = self.unit_scale;
+        match curve {
+            Curve::Line { origin, dir } => {
+                let p_id = self.emit_point([origin[0] * s, origin[1] * s, origin[2] * s])?;
+                let d_id = self.emit_dir(*dir)?;
+                let v_id = self.push_simple(
+                    "VECTOR",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(d_id),
+                        P21Value::Real(1.0),
+                    ],
+                );
+                Ok(self.push_simple(
+                    "LINE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(p_id),
+                        P21Value::EntityRef(v_id),
+                    ],
+                ))
+            }
+            Curve::Circle {
+                center,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let ax_id = self.emit_axis2(
+                    [center[0] * s, center[1] * s, center[2] * s],
+                    *axis,
+                    *ref_dir,
+                )?;
+                Ok(self.push_simple(
+                    "CIRCLE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(ax_id),
+                        P21Value::Real(*radius * s),
+                    ],
+                ))
+            }
+            Curve::Ellipse {
+                center,
+                axis,
+                major_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let ax_id = self.emit_axis2(
+                    [center[0] * s, center[1] * s, center[2] * s],
+                    *axis,
+                    *major_dir,
+                )?;
+                Ok(self.push_simple(
+                    "ELLIPSE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(ax_id),
+                        P21Value::Real(*major_radius * s),
+                        P21Value::Real(*minor_radius * s),
+                    ],
+                ))
+            }
+            Curve::Nurbs(nc) => {
+                let sliced = slice_nurbs_curve_to_range(nc, t_range)?;
+                self.emit_nurbs_curve(&sliced)
+            }
+        }
+    }
+
+    fn emit_nurbs_curve(&mut self, nc: &NurbsCurve) -> Result<u64, StepError> {
+        let s = self.unit_scale;
+        let mut pt_refs = Vec::with_capacity(nc.num_control_points());
+        let mut weights = Vec::with_capacity(nc.num_control_points());
+        let mut is_rational = false;
+        for &[wx, wy, wz, w] in nc.control_points() {
+            if !w.is_finite() || w <= 0.0 {
+                return Err(StepError::Export(
+                    "NURBS curve has non-positive weight".to_string(),
+                ));
+            }
+            if (w - 1.0).abs() > 1e-12 {
+                is_rational = true;
+            }
+            let pid = self.emit_point([(wx / w) * s, (wy / w) * s, (wz / w) * s])?;
+            pt_refs.push(P21Value::EntityRef(pid));
+            weights.push(P21Value::Real(w));
+        }
+
+        let (mult_vals, knot_vals) = encode_step_knots(nc.knots());
+        let deg = nc.degree() as i64;
+
+        if !is_rational {
+            Ok(self.push_simple(
+                "B_SPLINE_CURVE_WITH_KNOTS",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::Integer(deg),
+                    P21Value::List(pt_refs),
+                    P21Value::Enum("UNSPECIFIED".to_string()),
+                    P21Value::Enum("F".to_string()),
+                    P21Value::Enum("F".to_string()),
+                    P21Value::List(mult_vals),
+                    P21Value::List(knot_vals),
+                    P21Value::Enum("UNSPECIFIED".to_string()),
+                ],
+            ))
+        } else {
+            Ok(self.push_complex(vec![
+                P21Record {
+                    name: "BOUNDED_CURVE".to_string(),
+                    args: Vec::new(),
+                },
+                P21Record {
+                    name: "B_SPLINE_CURVE".to_string(),
+                    args: vec![
+                        P21Value::Integer(deg),
+                        P21Value::List(pt_refs),
+                        P21Value::Enum("UNSPECIFIED".to_string()),
+                        P21Value::Enum("F".to_string()),
+                        P21Value::Enum("F".to_string()),
+                    ],
+                },
+                P21Record {
+                    name: "B_SPLINE_CURVE_WITH_KNOTS".to_string(),
+                    args: vec![
+                        P21Value::List(mult_vals),
+                        P21Value::List(knot_vals),
+                        P21Value::Enum("UNSPECIFIED".to_string()),
+                    ],
+                },
+                P21Record {
+                    name: "CURVE".to_string(),
+                    args: Vec::new(),
+                },
+                P21Record {
+                    name: "GEOMETRIC_REPRESENTATION_ITEM".to_string(),
+                    args: Vec::new(),
+                },
+                P21Record {
+                    name: "RATIONAL_B_SPLINE_CURVE".to_string(),
+                    args: vec![P21Value::List(weights)],
+                },
+                P21Record {
+                    name: "REPRESENTATION_ITEM".to_string(),
+                    args: vec![P21Value::String(String::new())],
+                },
+            ]))
+        }
+    }
+
+    fn emit_surface(&mut self, fid: FaceId, surf: &Surface) -> Result<u64, StepError> {
+        let s = self.unit_scale;
+        match surf {
+            Surface::Plane {
+                origin,
+                normal,
+                u_axis,
+                ..
+            } => {
+                let ax_id = self.emit_axis2(
+                    [origin[0] * s, origin[1] * s, origin[2] * s],
+                    *normal,
+                    *u_axis,
+                )?;
+                Ok(self.push_simple(
+                    "PLANE",
+                    vec![P21Value::String(String::new()), P21Value::EntityRef(ax_id)],
+                ))
+            }
+            Surface::Cylinder {
+                origin,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let ax_id = self.emit_axis2(
+                    [origin[0] * s, origin[1] * s, origin[2] * s],
+                    *axis,
+                    *ref_dir,
+                )?;
+                Ok(self.push_simple(
+                    "CYLINDRICAL_SURFACE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(ax_id),
+                        P21Value::Real(*radius * s),
+                    ],
+                ))
+            }
+            Surface::Cone {
+                apex,
+                axis,
+                ref_dir,
+                half_angle,
+            } => {
+                let v_ref = self.estimate_cone_v_ref(fid, surf);
+                let base_r = v_ref * half_angle.sin();
+                let axial = v_ref * half_angle.cos();
+                let base_origin = [
+                    (apex[0] + axis[0] * axial) * s,
+                    (apex[1] + axis[1] * axial) * s,
+                    (apex[2] + axis[2] * axial) * s,
+                ];
+                let ax_id = self.emit_axis2(base_origin, *axis, *ref_dir)?;
+                Ok(self.push_simple(
+                    "CONICAL_SURFACE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(ax_id),
+                        P21Value::Real(base_r * s),
+                        P21Value::Real(*half_angle),
+                    ],
+                ))
+            }
+            Surface::Sphere {
+                center,
+                axis,
+                ref_dir,
+                radius,
+            } => {
+                let ax_id = self.emit_axis2(
+                    [center[0] * s, center[1] * s, center[2] * s],
+                    *axis,
+                    *ref_dir,
+                )?;
+                Ok(self.push_simple(
+                    "SPHERICAL_SURFACE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(ax_id),
+                        P21Value::Real(*radius * s),
+                    ],
+                ))
+            }
+            Surface::Torus {
+                center,
+                axis,
+                ref_dir,
+                major_radius,
+                minor_radius,
+            } => {
+                let ax_id = self.emit_axis2(
+                    [center[0] * s, center[1] * s, center[2] * s],
+                    *axis,
+                    *ref_dir,
+                )?;
+                Ok(self.push_simple(
+                    "TOROIDAL_SURFACE",
+                    vec![
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(ax_id),
+                        P21Value::Real(*major_radius * s),
+                        P21Value::Real(*minor_radius * s),
+                    ],
+                ))
+            }
+            Surface::Nurbs(ns) => self.emit_nurbs_surface(ns),
+        }
+    }
+
+    fn estimate_cone_v_ref(&self, fid: FaceId, surf: &Surface) -> f64 {
+        let mut max_v = 0.0_f64;
+        if let Some(face) = self.model.faces.get(fid)
+            && let Ok(ces) = self.model.loop_coedges(face.outer_loop)
+        {
+            for ce_id in ces {
+                if let Some(ce) = self.model.coedges.get(ce_id)
+                    && let Some(e) = self.model.edges.get(ce.edge)
+                {
+                    for vid in [e.start, e.end] {
+                        if let Some(vtx) = self.model.vertices.get(vid)
+                            && let Ok((_, v)) = surf.uv_project(vtx.point)
+                        {
+                            max_v = max_v.max(v);
+                        }
+                    }
+                }
+            }
+        }
+        if max_v.is_finite() && max_v > 1e-6 {
+            max_v
+        } else {
+            1.0
+        }
+    }
+
+    fn emit_nurbs_surface(&mut self, ns: &NurbsSurface) -> Result<u64, StepError> {
+        let s = self.unit_scale;
+        let num_u = ns.num_u();
+        let num_v = ns.num_v();
+        let mut grid_vals = Vec::with_capacity(num_u);
+        let mut weight_rows = Vec::with_capacity(num_u);
+        let mut is_rational = false;
+
+        for row in ns.control_points().chunks_exact(num_v) {
+            let mut r_pts = Vec::with_capacity(num_v);
+            let mut r_wts = Vec::with_capacity(num_v);
+            for &[wx, wy, wz, w] in row {
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(StepError::Export(
+                        "NURBS surface has non-positive weight".to_string(),
+                    ));
+                }
+                if (w - 1.0).abs() > 1e-12 {
+                    is_rational = true;
+                }
+                let pid = self.emit_point([(wx / w) * s, (wy / w) * s, (wz / w) * s])?;
+                r_pts.push(P21Value::EntityRef(pid));
+                r_wts.push(P21Value::Real(w));
+            }
+            grid_vals.push(P21Value::List(r_pts));
+            weight_rows.push(P21Value::List(r_wts));
+        }
+
+        let (um_vals, uk_vals) = encode_step_knots(ns.knots_u());
+        let (vm_vals, vk_vals) = encode_step_knots(ns.knots_v());
+        let du = ns.degree_u() as i64;
+        let dv = ns.degree_v() as i64;
+
+        if !is_rational {
+            Ok(self.push_simple(
+                "B_SPLINE_SURFACE_WITH_KNOTS",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::Integer(du),
+                    P21Value::Integer(dv),
+                    P21Value::List(grid_vals),
+                    P21Value::Enum("UNSPECIFIED".to_string()),
+                    P21Value::Enum("F".to_string()),
+                    P21Value::Enum("F".to_string()),
+                    P21Value::Enum("F".to_string()),
+                    P21Value::List(um_vals),
+                    P21Value::List(vm_vals),
+                    P21Value::List(uk_vals),
+                    P21Value::List(vk_vals),
+                    P21Value::Enum("UNSPECIFIED".to_string()),
+                ],
+            ))
+        } else {
+            Ok(self.push_complex(vec![
+                P21Record {
+                    name: "BOUNDED_SURFACE".to_string(),
+                    args: Vec::new(),
+                },
+                P21Record {
+                    name: "B_SPLINE_SURFACE".to_string(),
+                    args: vec![
+                        P21Value::Integer(du),
+                        P21Value::Integer(dv),
+                        P21Value::List(grid_vals),
+                        P21Value::Enum("UNSPECIFIED".to_string()),
+                        P21Value::Enum("F".to_string()),
+                        P21Value::Enum("F".to_string()),
+                        P21Value::Enum("F".to_string()),
+                    ],
+                },
+                P21Record {
+                    name: "B_SPLINE_SURFACE_WITH_KNOTS".to_string(),
+                    args: vec![
+                        P21Value::List(um_vals),
+                        P21Value::List(vm_vals),
+                        P21Value::List(uk_vals),
+                        P21Value::List(vk_vals),
+                        P21Value::Enum("UNSPECIFIED".to_string()),
+                    ],
+                },
+                P21Record {
+                    name: "GEOMETRIC_REPRESENTATION_ITEM".to_string(),
+                    args: Vec::new(),
+                },
+                P21Record {
+                    name: "RATIONAL_B_SPLINE_SURFACE".to_string(),
+                    args: vec![P21Value::List(weight_rows)],
+                },
+                P21Record {
+                    name: "REPRESENTATION_ITEM".to_string(),
+                    args: vec![P21Value::String(String::new())],
+                },
+                P21Record {
+                    name: "SURFACE".to_string(),
+                    args: Vec::new(),
+                },
+            ]))
+        }
+    }
+}
+
+fn encode_step_knots(knots: &[f64]) -> (Vec<P21Value>, Vec<P21Value>) {
+    let (mults, unique) = compress_knots_to_step(knots);
+    let mult_vals = mults
+        .into_iter()
+        .map(|m| P21Value::Integer(m as i64))
+        .collect();
+    let knot_vals = unique.into_iter().map(P21Value::Real).collect();
+    (mult_vals, knot_vals)
+}
+
+#[inline]
+fn canon(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}

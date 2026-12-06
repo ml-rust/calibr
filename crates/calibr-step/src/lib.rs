@@ -1,34 +1,28 @@
-//! Pure-Rust STEP AP214/AP242 (ISO 10303-21) reader, writer, and vendor
-//! geometry healing pipeline for Calibr.
+//! Pure-Rust ISO 10303-21 STEP AP214/AP242 parser, writer, and tolerant
+//! vendor geometry healing pipeline for Calibr.
 
-use thiserror::Error;
+pub mod error;
+pub mod export;
+pub mod heal;
+pub mod import;
+mod math;
+pub mod model;
+pub mod nurbs_norm;
+pub mod p21;
 
-/// Errors returned during STEP parsing, healing, or export.
-#[derive(Debug, Error)]
-pub enum StepError {
-    /// Syntax error in an ISO 10303-21 Part 21 stream.
-    #[error("invalid STEP syntax: {0}")]
-    Parse(String),
-    /// Unsupported STEP schema or entity type.
-    #[error("unsupported STEP entity: {0}")]
-    Unsupported(String),
-}
-
-/// Supported STEP application protocol targets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepProtocol {
-    /// ISO 10303-214 automotive mechanical design.
-    Ap214,
-    /// ISO 10303-242 managed model-based 3D engineering (with PMI).
-    Ap242,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn step_protocol_variants_are_distinct() {
-        assert_ne!(StepProtocol::Ap214, StepProtocol::Ap242);
-    }
-}
+pub use error::StepError;
+pub use export::{export_solid_step, export_step};
+pub use heal::{HealResult, heal_imported_faces};
+pub use import::import_step;
+pub use model::{
+    StepAssemblyNode, StepBody, StepBodyKind, StepDocument, StepExportConfig, StepImportConfig,
+    StepImportReport, StepLengthUnit, StepPlacement, StepProtocol, StepRgb,
+};
+pub use nurbs_norm::{
+    StepKnotSpec, StepNurbsCurveSpec, StepNurbsSurfaceSpec, compress_knots_to_step,
+    normalize_step_nurbs_curve, normalize_step_nurbs_surface, slice_nurbs_curve_to_range,
+};
+pub use p21::{
+    MAX_ENTITIES, MAX_NESTING, P21Entity, P21File, P21Header, P21Record, P21Value, parse_p21,
+    write_p21,
+};

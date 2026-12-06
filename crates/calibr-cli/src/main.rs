@@ -1,11 +1,23 @@
-//! Headless CLI binary for Calibr.
+//! Headless CLI binary entry point for Calibr.
 
-use calibr::model::LifecycleState;
+mod commands;
 
-fn main() {
-    println!(
-        "calibr-cli {} (default lifecycle: {:?})",
-        env!("CARGO_PKG_VERSION"),
-        LifecycleState::InWork
-    );
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use commands::{Cli, dispatch};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(output) => {
+            print!("{output}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

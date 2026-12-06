@@ -1,0 +1,2053 @@
+//! Pure-Rust supersampled RGBA8 CAD viewport rasterizer, PNG export, and SSIM comparison.
+
+use std::collections::BTreeSet;
+use std::io::BufWriter;
+
+use cadr::brep::EdgeId;
+use serde::{Deserialize, Serialize};
+
+use crate::camera::{
+    add3, dot3, mul_mat4_f64, mul_mat4_vec4, norm3, normalize_or, orthonormal_basis, scale3, sub3,
+};
+use crate::error::ViewError;
+use crate::overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
+use crate::scene::{CadScene, DiffTag, DisplayMaterial, SceneBody, ShadingMode};
+use crate::section::{SectionPlane, clip_triangle_against_planes, compute_section_cap_segments};
+use crate::theme::{ThemeMode, ThemePalette, linear_to_srgb_chan, srgb_to_linear};
+
+/// Offscreen rasterization configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderConfig {
+    /// Output image width in pixels (`> 0`).
+    pub width: u32,
+    /// Output image height in pixels (`> 0`).
+    pub height: u32,
+    /// Uniform SSAA factor (`1..=4`, e.g., `2` for 2x2 supersampling).
+    pub supersample: u8,
+}
+
+impl Default for RenderConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 480,
+            supersample: 1,
+        }
+    }
+}
+
+impl RenderConfig {
+    /// Validates viewport dimensions and supersample factor.
+    pub fn validate(&self) -> Result<(), ViewError> {
+        if self.width == 0 || self.height == 0 || self.supersample == 0 || self.supersample > 4 {
+            return Err(ViewError::InvalidViewport(self.width, self.height));
+        }
+        Ok(())
+    }
+}
+
+/// Rendered RGBA8 viewport image buffer with PNG export and structural similarity (SSIM) metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedFrame {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Tightly packed row-major RGBA8 pixel data (`len == 4 * width * height`).
+    pub rgba: Vec<u8>,
+}
+
+impl RenderedFrame {
+    /// Encodes the RGBA8 pixel buffer as a standard 8-bit RGBA PNG byte vector.
+    pub fn encode_png(&self) -> Result<Vec<u8>, ViewError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(ViewError::InvalidViewport(self.width, self.height));
+        }
+        let expected = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        if self.rgba.len() != expected {
+            return Err(ViewError::PngEncode(format!(
+                "RGBA buffer length {} does not match {}x{}x4",
+                self.rgba.len(),
+                self.width,
+                self.height
+            )));
+        }
+
+        let mut out = Vec::with_capacity(expected / 2 + 128);
+        {
+            let writer_buf = BufWriter::new(&mut out);
+            let mut encoder = png::Encoder::new(writer_buf, self.width, self.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| ViewError::PngEncode(e.to_string()))?;
+            writer
+                .write_image_data(&self.rgba)
+                .map_err(|e| ViewError::PngEncode(e.to_string()))?;
+            writer
+                .finish()
+                .map_err(|e| ViewError::PngEncode(e.to_string()))?;
+        }
+        Ok(out)
+    }
+
+    /// Computes luminance Structural Similarity Index (`SSIM` in `[0.0, 1.0]`) against `other`.
+    ///
+    /// Returns `1.0` when frames are pixel-identical and `0.0` when dimensions mismatch.
+    pub fn ssim(&self, other: &Self) -> f64 {
+        if self.width != other.width
+            || self.height != other.height
+            || self.rgba.len() != other.rgba.len()
+            || self.width == 0
+            || self.height == 0
+        {
+            return 0.0;
+        }
+        if self.rgba == other.rgba {
+            return 1.0;
+        }
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let lum_a = rgba_to_luminance(&self.rgba);
+        let lum_b = rgba_to_luminance(&other.rgba);
+
+        let win = 8usize.min(w).min(h).max(1);
+        let step = (win / 2).max(1);
+        let c1 = (0.01_f64).powi(2);
+        let c2 = (0.03_f64).powi(2);
+
+        let mut sum_ssim = 0.0_f64;
+        let mut count = 0usize;
+
+        let mut y0 = 0usize;
+        while y0 + win <= h {
+            let mut x0 = 0usize;
+            while x0 + win <= w {
+                let n = (win * win) as f64;
+                let mut mu_a = 0.0_f64;
+                let mut mu_b = 0.0_f64;
+                for dy in 0..win {
+                    let row = (y0 + dy) * w + x0;
+                    for dx in 0..win {
+                        mu_a += lum_a[row + dx];
+                        mu_b += lum_b[row + dx];
+                    }
+                }
+                mu_a /= n;
+                mu_b /= n;
+
+                let mut var_a = 0.0_f64;
+                let mut var_b = 0.0_f64;
+                let mut cov = 0.0_f64;
+                for dy in 0..win {
+                    let row = (y0 + dy) * w + x0;
+                    for dx in 0..win {
+                        let da = lum_a[row + dx] - mu_a;
+                        let db = lum_b[row + dx] - mu_b;
+                        var_a += da * da;
+                        var_b += db * db;
+                        cov += da * db;
+                    }
+                }
+                var_a /= n;
+                var_b /= n;
+                cov /= n;
+
+                let num = (2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2);
+                let den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2);
+                sum_ssim += if den > 0.0 { num / den } else { 1.0 };
+                count += 1;
+                x0 += step;
+            }
+            y0 += step;
+        }
+
+        if count == 0 {
+            1.0
+        } else {
+            (sum_ssim / (count as f64)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+fn rgba_to_luminance(rgba: &[u8]) -> Vec<f64> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, _]| {
+            (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)) / 255.0
+        })
+        .collect()
+}
+
+struct FrameBuffer {
+    sw: usize,
+    sh: usize,
+    ss: f32,
+    color: Vec<[f32; 4]>,
+    depth: Vec<f32>,
+}
+
+impl FrameBuffer {
+    fn new(width: u32, height: u32, supersample: u8, palette: &ThemePalette) -> Self {
+        let ss_usize = usize::from(supersample.max(1));
+        let sw = (width as usize) * ss_usize;
+        let sh = (height as usize) * ss_usize;
+        let top_lin = srgb_to_linear([palette.bg_top[0], palette.bg_top[1], palette.bg_top[2]]);
+        let bot_lin = srgb_to_linear([
+            palette.bg_bottom[0],
+            palette.bg_bottom[1],
+            palette.bg_bottom[2],
+        ]);
+
+        let mut color = vec![[0.0_f32; 4]; sw * sh];
+        for y in 0..sh {
+            let t = if sh > 1 {
+                (y as f32) / ((sh - 1) as f32)
+            } else {
+                0.0
+            };
+            let row_col = [
+                top_lin[0] + t * (bot_lin[0] - top_lin[0]),
+                top_lin[1] + t * (bot_lin[1] - top_lin[1]),
+                top_lin[2] + t * (bot_lin[2] - top_lin[2]),
+                1.0,
+            ];
+            let row_start = y * sw;
+            color[row_start..row_start + sw].fill(row_col);
+        }
+
+        Self {
+            sw,
+            sh,
+            ss: f32::from(supersample.max(1)),
+            color,
+            depth: vec![f32::INFINITY; sw * sh],
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: usize, y: usize, src_lin: [f32; 3], alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.0 || x >= self.sw || y >= self.sh {
+            return;
+        }
+        let idx = y * self.sw + x;
+        let dst = self.color[idx];
+        let inv = 1.0 - a;
+        self.color[idx] = [
+            src_lin[0] * a + dst[0] * inv,
+            src_lin[1] * a + dst[1] * inv,
+            src_lin[2] * a + dst[2] * inv,
+            1.0,
+        ];
+    }
+
+    #[inline]
+    fn write_opaque_pixel(&mut self, x: usize, y: usize, z: f32, col_lin: [f32; 3]) {
+        if x >= self.sw || y >= self.sh {
+            return;
+        }
+        let idx = y * self.sw + x;
+        self.depth[idx] = z;
+        self.color[idx] = [col_lin[0], col_lin[1], col_lin[2], 1.0];
+    }
+
+    fn draw_aa_line(&mut self, line: AaLineArgs) {
+        let x0 = line.a[0];
+        let y0 = line.a[1];
+        let x1 = line.b[0];
+        let y1 = line.b[1];
+        let half_w = (0.5 * line.width * self.ss).max(0.5);
+        let pad = half_w + 1.5;
+
+        let min_x = ((x0.min(x1) - pad).floor() as isize).max(0) as usize;
+        let max_x = ((x0.max(x1) + pad).ceil() as isize).min((self.sw as isize) - 1) as usize;
+        let min_y = ((y0.min(y1) - pad).floor() as isize).max(0) as usize;
+        let max_y = ((y0.max(y1) + pad).ceil() as isize).min((self.sh as isize) - 1) as usize;
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+        let seg_len = len_sq.sqrt();
+        let col_lin = srgb_to_linear([line.color[0], line.color[1], line.color[2]]);
+        let base_alpha = line.color[3].clamp(0.0, 1.0);
+
+        for py in min_y..=max_y {
+            let fy = (py as f32) + 0.5;
+            for px in min_x..=max_x {
+                let fx = (px as f32) + 0.5;
+                let t = if len_sq > 1e-8 {
+                    (((fx - x0) * dx + (fy - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if line.dashed && seg_len > 1.0 {
+                    let phase = (t * seg_len / (6.0 * self.ss)).fract();
+                    if phase > 0.58 {
+                        continue;
+                    }
+                }
+                let cx = x0 + t * dx;
+                let cy = y0 + t * dy;
+                let dist = (fx - cx).hypot(fy - cy);
+                let cov = (half_w + 0.65 - dist).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                if let (Some(za), Some(zb)) = (line.za, line.zb) {
+                    let z = za + t * (zb - za) - line.depth_bias;
+                    let idx = py * self.sw + px;
+                    if z > self.depth[idx] {
+                        continue;
+                    }
+                }
+                self.blend_pixel(px, py, col_lin, base_alpha * cov);
+            }
+        }
+    }
+
+    fn downsample(&self, width: u32, height: u32) -> RenderedFrame {
+        let ss = (self.ss.round() as usize).max(1);
+        let w = width as usize;
+        let h = height as usize;
+        let inv_area = 1.0 / ((ss * ss) as f32);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0.0_f32; 3];
+                for sy in 0..ss {
+                    let row = (y * ss + sy) * self.sw + x * ss;
+                    for sx in 0..ss {
+                        let px = self.color[row + sx];
+                        acc[0] += px[0];
+                        acc[1] += px[1];
+                        acc[2] += px[2];
+                    }
+                }
+                let r = linear_to_srgb_chan(acc[0] * inv_area);
+                let g = linear_to_srgb_chan(acc[1] * inv_area);
+                let b = linear_to_srgb_chan(acc[2] * inv_area);
+                rgba.push((r * 255.0 + 0.5) as u8);
+                rgba.push((g * 255.0 + 0.5) as u8);
+                rgba.push((b * 255.0 + 0.5) as u8);
+                rgba.push(255);
+            }
+        }
+
+        RenderedFrame {
+            width,
+            height,
+            rgba,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AaLineArgs {
+    a: [f32; 2],
+    b: [f32; 2],
+    za: Option<f32>,
+    zb: Option<f32>,
+    color: [f32; 4],
+    width: f32,
+    dashed: bool,
+    depth_bias: f32,
+}
+
+struct ShadeContext<'a> {
+    scene: &'a CadScene,
+    palette: &'a ThemePalette,
+    body: &'a SceneBody,
+    vp: [[f64; 4]; 4],
+    eye: [f64; 3],
+    key_dir: [f64; 3],
+    fill_dir: [f64; 3],
+    rim_dir: [f64; 3],
+    pull_dir: [f64; 3],
+}
+
+/// Renders `scene` and optional 2D `overlay` into a deterministic [`RenderedFrame`].
+pub fn render_scene(
+    scene: &CadScene,
+    overlay: Option<&OverlayScene>,
+    config: &RenderConfig,
+) -> Result<RenderedFrame, ViewError> {
+    config.validate()?;
+    scene.camera.validate()?;
+
+    let palette = ThemePalette::for_mode(scene.theme);
+    let mut fb = FrameBuffer::new(config.width, config.height, config.supersample, &palette);
+    let aspect = (config.width as f64) / (config.height as f64);
+    let vp = mul_mat4_f64(
+        &scene.camera.proj_matrix_f64(aspect),
+        &scene.camera.view_matrix_f64(),
+    );
+
+    let key_dir = normalize_or([0.55, -0.45, 0.70], [0.0, 0.0, 1.0]);
+    let fill_dir = normalize_or([-0.60, 0.50, 0.35], [0.0, 0.0, 1.0]);
+    let rim_dir = normalize_or([-0.20, 0.80, 0.40], [0.0, 0.0, 1.0]);
+    let pull_dir = normalize_or(scene.draft_pull_dir, [0.0, 0.0, 1.0]);
+    let active_planes = scene.section.active_planes();
+
+    // 1. Opaque and translucent solid shading passes.
+    if scene.shading != ShadingMode::Wireframe {
+        for pass_translucent in [false, true] {
+            for body in scene.bodies.values() {
+                if !body.visible {
+                    continue;
+                }
+                let is_translucent = body_is_translucent(scene, body);
+                if is_translucent != pass_translucent {
+                    continue;
+                }
+                let body_planes: &[SectionPlane] =
+                    if body.is_fastener && scene.section.exclude_fasteners {
+                        &[]
+                    } else {
+                        &active_planes
+                    };
+                let ctx = ShadeContext {
+                    scene,
+                    palette: &palette,
+                    body,
+                    vp,
+                    eye: scene.camera.eye,
+                    key_dir,
+                    fill_dir,
+                    rim_dir,
+                    pull_dir,
+                };
+                rasterize_body_triangles(&ctx, body_planes, is_translucent, &mut fb);
+            }
+        }
+    }
+
+    // 2. Solid hatched section caps + cut boundary outlines.
+    let mut all_cap_segments: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
+    if !active_planes.is_empty() && scene.shading != ShadingMode::Wireframe {
+        for body in scene.bodies.values() {
+            if !body.visible || (body.is_fastener && scene.section.exclude_fasteners) {
+                continue;
+            }
+            for (p_idx, plane) in active_planes.iter().enumerate() {
+                let segs = compute_section_cap_segments(&body.mesh, plane);
+                if segs.is_empty() {
+                    continue;
+                }
+                if scene.section.show_caps {
+                    rasterize_section_cap(
+                        scene,
+                        &palette,
+                        plane,
+                        &active_planes,
+                        p_idx,
+                        &segs,
+                        &vp,
+                        aspect,
+                        &mut fb,
+                    );
+                }
+                for (a, b) in segs {
+                    all_cap_segments.push((p_idx, a, b));
+                }
+            }
+        }
+    }
+
+    // 3. Depth-tested infinite metric reference grid and 3D origin triad.
+    if scene.show_grid {
+        rasterize_ground_grid(scene, &palette, &vp, aspect, &mut fb);
+    }
+    if scene.show_triad {
+        draw_world_triad(scene, &vp, &mut fb);
+    }
+
+    // 4. Crisp anti-aliased depth-biased B-Rep edges, free boundary edges, and section cuts.
+    let depth_test_edges = scene.shading != ShadingMode::Wireframe;
+    for body in scene.bodies.values() {
+        if !body.visible {
+            continue;
+        }
+        let body_planes: &[SectionPlane] = if body.is_fastener && scene.section.exclude_fasteners {
+            &[]
+        } else {
+            &active_planes
+        };
+        draw_body_edges(
+            scene,
+            &palette,
+            body,
+            body_planes,
+            &vp,
+            depth_test_edges,
+            &mut fb,
+        );
+    }
+    for (p_idx, a, b) in all_cap_segments {
+        let mut other_planes = Vec::with_capacity(active_planes.len().saturating_sub(1));
+        for (idx, &pl) in active_planes.iter().enumerate() {
+            if idx != p_idx {
+                other_planes.push(pl);
+            }
+        }
+        draw_3d_clipped_edge(
+            &a,
+            &b,
+            &other_planes,
+            &vp,
+            palette.cut,
+            2.0,
+            depth_test_edges,
+            2.5e-4,
+            &mut fb,
+        );
+    }
+
+    // 5. Retained 2D overlay primitives.
+    if let Some(ov) = overlay {
+        draw_overlay_scene(ov, &mut fb);
+    }
+
+    // 6. Interactive 76x76 ViewCube in top-right corner.
+    if scene.show_viewcube {
+        draw_viewcube(scene, &palette, &mut fb);
+    }
+
+    Ok(fb.downsample(config.width, config.height))
+}
+
+#[inline]
+fn body_is_translucent(scene: &CadScene, body: &SceneBody) -> bool {
+    let is_selected_xray = scene.selection.xray_selected
+        && (scene.selection.selected_bodies.contains(&body.id)
+            || scene
+                .selection
+                .selected_faces
+                .iter()
+                .any(|&(bid, _)| bid == body.id));
+    body.material.opacity < 0.99 || body.diff_tag == DiffTag::Removed || is_selected_xray
+}
+
+fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
+    let n_verts = body.mesh.welded_positions.len();
+    let mut normal_sum = vec![[0.0_f64; 3]; n_verts];
+    let mut counts = vec![0usize; n_verts];
+
+    for (tri_idx, &[ia, ib, ic]) in body.mesh.welded_triangles.iter().enumerate() {
+        let ns = body.mesh.face_normals[tri_idx];
+        for (vi, n) in [ia, ib, ic].into_iter().zip(ns) {
+            normal_sum[vi] = add3(normal_sum[vi], n);
+            counts[vi] += 1;
+        }
+    }
+
+    let mut avg_n = vec![[0.0_f64; 3]; n_verts];
+    for ((avg, &sum), &cnt) in avg_n.iter_mut().zip(normal_sum.iter()).zip(counts.iter()) {
+        if cnt > 0 {
+            *avg = normalize_or(sum, [0.0, 0.0, 1.0]);
+        }
+    }
+
+    let mut tri_curv = vec![0.0_f32; body.mesh.welded_triangles.len()];
+    for (tri_idx, &[ia, ib, ic]) in body.mesh.welded_triangles.iter().enumerate() {
+        let ns = body.mesh.face_normals[tri_idx];
+        let pa = body.mesh.welded_positions[ia];
+        let pb = body.mesh.welded_positions[ib];
+        let pc = body.mesh.welded_positions[ic];
+        let perim = (norm3(sub3(pb, pa)) + norm3(sub3(pc, pb)) + norm3(sub3(pa, pc))).max(1e-6);
+        let d_n = norm3(sub3(ns[1], ns[0])) + norm3(sub3(ns[2], ns[1])) + norm3(sub3(ns[0], ns[2]));
+        let d_avg = norm3(sub3(avg_n[ib], avg_n[ia]))
+            + norm3(sub3(avg_n[ic], avg_n[ib]))
+            + norm3(sub3(avg_n[ia], avg_n[ic]));
+        tri_curv[tri_idx] = ((d_n.max(0.5 * d_avg) * 3.0) / perim) as f32;
+    }
+    tri_curv
+}
+
+fn rasterize_body_triangles(
+    ctx: &ShadeContext<'_>,
+    planes: &[SectionPlane],
+    translucent: bool,
+    fb: &mut FrameBuffer,
+) {
+    let tri_curv = if ctx.scene.shading == ShadingMode::Curvature {
+        compute_vertex_curvature_proxy(ctx.body)
+    } else {
+        Vec::new()
+    };
+
+    for (tri_idx, &[ia, ib, ic]) in ctx.body.mesh.welded_triangles.iter().enumerate() {
+        let tri = [
+            ctx.body.mesh.welded_positions[ia],
+            ctx.body.mesh.welded_positions[ib],
+            ctx.body.mesh.welded_positions[ic],
+        ];
+        let nrm = ctx.body.mesh.face_normals[tri_idx];
+        let face_id = ctx.body.mesh.triangle_faces[tri_idx];
+        let curv = tri_curv.get(tri_idx).copied().unwrap_or(0.0);
+
+        if planes.is_empty() {
+            for clipped in &clip_tri_near_plane(tri, nrm, &ctx.vp) {
+                rasterize_screen_tri(ctx, face_id, curv, translucent, clipped, fb);
+            }
+        } else {
+            for (s_tri, s_nrm) in clip_triangle_against_planes(tri, nrm, planes) {
+                for clipped in &clip_tri_near_plane(s_tri, s_nrm, &ctx.vp) {
+                    rasterize_screen_tri(ctx, face_id, curv, translucent, clipped, fb);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipVert {
+    p: [f64; 3],
+    n: [f64; 3],
+    clip: [f64; 4],
+}
+
+struct NearClippedTri {
+    p: [[f64; 3]; 3],
+    n: [[f64; 3]; 3],
+    clip: [[f64; 4]; 3],
+}
+
+fn clip_tri_near_plane(
+    tri: [[f64; 3]; 3],
+    nrm: [[f64; 3]; 3],
+    vp: &[[f64; 4]; 4],
+) -> Vec<NearClippedTri> {
+    let mut poly = vec![
+        ClipVert {
+            p: tri[0],
+            n: nrm[0],
+            clip: mul_mat4_vec4(vp, [tri[0][0], tri[0][1], tri[0][2], 1.0]),
+        },
+        ClipVert {
+            p: tri[1],
+            n: nrm[1],
+            clip: mul_mat4_vec4(vp, [tri[1][0], tri[1][1], tri[1][2], 1.0]),
+        },
+        ClipVert {
+            p: tri[2],
+            n: nrm[2],
+            clip: mul_mat4_vec4(vp, [tri[2][0], tri[2][1], tri[2][2], 1.0]),
+        },
+    ];
+
+    // Clip successively against w_clip >= 1e-5 and z_clip >= 0.0.
+    for pass in 0..2 {
+        let len = poly.len();
+        if len < 3 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(len + 2);
+        for i in 0..len {
+            let a = poly[i];
+            let b = poly[(i + 1) % len];
+            let (da, db) = if pass == 0 {
+                (a.clip[3] - 1e-5, b.clip[3] - 1e-5)
+            } else {
+                (a.clip[2], b.clip[2])
+            };
+            let a_in = da >= 0.0;
+            let b_in = db >= 0.0;
+            match (a_in, b_in) {
+                (true, true) => out.push(b),
+                (true, false) => {
+                    let denom = da - db;
+                    if denom.abs() > 1e-15 {
+                        let t = (da / denom).clamp(0.0, 1.0);
+                        out.push(lerp_clip_vert(a, b, t));
+                    }
+                }
+                (false, true) => {
+                    let denom = da - db;
+                    if denom.abs() > 1e-15 {
+                        let t = (da / denom).clamp(0.0, 1.0);
+                        out.push(lerp_clip_vert(a, b, t));
+                    }
+                    out.push(b);
+                }
+                (false, false) => {}
+            }
+        }
+        poly = out;
+    }
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+
+    let mut tris = Vec::with_capacity(poly.len() - 2);
+    let v0 = poly[0];
+    for i in 1..(poly.len() - 1) {
+        let v1 = poly[i];
+        let v2 = poly[i + 1];
+        tris.push(NearClippedTri {
+            p: [v0.p, v1.p, v2.p],
+            n: [v0.n, v1.n, v2.n],
+            clip: [v0.clip, v1.clip, v2.clip],
+        });
+    }
+    tris
+}
+
+#[inline]
+fn lerp_clip_vert(a: ClipVert, b: ClipVert, t: f64) -> ClipVert {
+    let p = add3(a.p, scale3(sub3(b.p, a.p), t));
+    let n = normalize_or(add3(scale3(a.n, 1.0 - t), scale3(b.n, t)), a.n);
+    let clip = [
+        a.clip[0] + t * (b.clip[0] - a.clip[0]),
+        a.clip[1] + t * (b.clip[1] - a.clip[1]),
+        a.clip[2] + t * (b.clip[2] - a.clip[2]),
+        a.clip[3] + t * (b.clip[3] - a.clip[3]),
+    ];
+    ClipVert { p, n, clip }
+}
+
+fn rasterize_screen_tri(
+    ctx: &ShadeContext<'_>,
+    face_id: cadr::brep::FaceId,
+    curv: f32,
+    translucent: bool,
+    tri: &NearClippedTri,
+    fb: &mut FrameBuffer,
+) {
+    let p3 = tri.p;
+    let n3 = tri.n;
+    let clip3 = tri.clip;
+    let sw_f = fb.sw as f64;
+    let sh_f = fb.sh as f64;
+
+    let inv_w = [1.0 / clip3[0][3], 1.0 / clip3[1][3], 1.0 / clip3[2][3]];
+    let scr = [
+        [
+            (clip3[0][0] * inv_w[0] + 1.0) * 0.5 * sw_f,
+            (1.0 - clip3[0][1] * inv_w[0]) * 0.5 * sh_f,
+            clip3[0][2] * inv_w[0],
+        ],
+        [
+            (clip3[1][0] * inv_w[1] + 1.0) * 0.5 * sw_f,
+            (1.0 - clip3[1][1] * inv_w[1]) * 0.5 * sh_f,
+            clip3[1][2] * inv_w[1],
+        ],
+        [
+            (clip3[2][0] * inv_w[2] + 1.0) * 0.5 * sw_f,
+            (1.0 - clip3[2][1] * inv_w[2]) * 0.5 * sh_f,
+            clip3[2][2] * inv_w[2],
+        ],
+    ];
+
+    let area = edge_fn_2d(scr[0], scr[1], scr[2]);
+    if area.abs() <= 1e-8 {
+        return;
+    }
+
+    let min_x = (scr[0][0].min(scr[1][0]).min(scr[2][0]).floor() as isize).max(0) as usize;
+    let max_x = (scr[0][0].max(scr[1][0]).max(scr[2][0]).ceil() as isize).min((fb.sw as isize) - 1)
+        as usize;
+    let min_y = (scr[0][1].min(scr[1][1]).min(scr[2][1]).floor() as isize).max(0) as usize;
+    let max_y = (scr[0][1].max(scr[1][1]).max(scr[2][1]).ceil() as isize).min((fb.sh as isize) - 1)
+        as usize;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let inv_area = 1.0 / area;
+
+    let is_hovered = ctx.scene.hover.body_id == Some(ctx.body.id)
+        && (ctx.scene.hover.face_id.is_none() || ctx.scene.hover.face_id == Some(face_id));
+    let is_selected = ctx.scene.selection.selected_bodies.contains(&ctx.body.id)
+        || ctx
+            .scene
+            .selection
+            .selected_faces
+            .contains(&(ctx.body.id, face_id));
+
+    for py in min_y..=max_y {
+        let fy = (py as f64) + 0.5;
+        for px in min_x..=max_x {
+            let fx = (px as f64) + 0.5;
+            let pt = [fx, fy, 0.0];
+            let w0 = edge_fn_2d(scr[1], scr[2], pt) * inv_area;
+            let w1 = edge_fn_2d(scr[2], scr[0], pt) * inv_area;
+            let w2 = edge_fn_2d(scr[0], scr[1], pt) * inv_area;
+            if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
+                continue;
+            }
+
+            let z_ndc = (w0 * scr[0][2] + w1 * scr[1][2] + w2 * scr[2][2]) as f32;
+            if !(0.0..=1.0).contains(&z_ndc) {
+                continue;
+            }
+            let idx = py * fb.sw + px;
+            if z_ndc >= fb.depth[idx] {
+                continue;
+            }
+
+            // Perspective-correct attribute interpolation.
+            let denom = (w0 * inv_w[0] + w1 * inv_w[1] + w2 * inv_w[2]).max(1e-18);
+            let b0 = (w0 * inv_w[0]) / denom;
+            let b1 = (w1 * inv_w[1]) / denom;
+            let b2 = (w2 * inv_w[2]) / denom;
+
+            let world_p = add3(
+                add3(scale3(p3[0], b0), scale3(p3[1], b1)),
+                scale3(p3[2], b2),
+            );
+            let mut n = normalize_or(
+                add3(
+                    add3(scale3(n3[0], b0), scale3(n3[1], b1)),
+                    scale3(n3[2], b2),
+                ),
+                [0.0, 0.0, 1.0],
+            );
+            let view_dir = normalize_or(sub3(ctx.eye, world_p), [0.0, -1.0, 1.0]);
+            if dot3(n, view_dir) < 0.0 {
+                n = scale3(n, -1.0);
+            }
+
+            let mut lit = shade_fragment(ctx, n, view_dir, curv);
+
+            // Apply diff tag and hover/select tints in linear space.
+            lit = apply_diff_tint(lit, ctx.body.diff_tag, ctx.palette);
+            if is_selected {
+                let sel_lin = srgb_to_linear([
+                    ctx.palette.select[0],
+                    ctx.palette.select[1],
+                    ctx.palette.select[2],
+                ]);
+                lit = mix_rgb(lit, sel_lin, 0.36);
+            } else if is_hovered {
+                let hov_lin = srgb_to_linear([
+                    ctx.palette.hover[0],
+                    ctx.palette.hover[1],
+                    ctx.palette.hover[2],
+                ]);
+                lit = mix_rgb(lit, hov_lin, 0.24);
+            }
+
+            if translucent {
+                let alpha = if ctx.body.diff_tag == DiffTag::Removed {
+                    0.42
+                } else if ctx.body.material.opacity < 0.99 {
+                    ctx.body.material.opacity
+                } else {
+                    0.34
+                };
+                fb.blend_pixel(px, py, lit, alpha);
+            } else {
+                fb.write_opaque_pixel(px, py, z_ndc, lit);
+            }
+        }
+    }
+}
+
+fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv: f32) -> [f32; 3] {
+    match ctx.scene.shading {
+        ShadingMode::ShadedWithEdges | ShadingMode::Wireframe => {
+            shade_matte_pbr(ctx, &ctx.body.material, n, view_dir)
+        }
+        ShadingMode::HiddenLine => {
+            let base = srgb_to_linear([
+                ctx.palette.hidden_line_fill[0],
+                ctx.palette.hidden_line_fill[1],
+                ctx.palette.hidden_line_fill[2],
+            ]);
+            let ndotl = dot3(n, ctx.key_dir).max(0.0) as f32;
+            let k = 0.92 + 0.08 * ndotl;
+            [base[0] * k, base[1] * k, base[2] * k]
+        }
+        ShadingMode::Zebra => {
+            // Reflect view vector across surface normal for high-contrast continuity stripes.
+            let v_dot_n = dot3(view_dir, n);
+            let refl = sub3(scale3(n, 2.0 * v_dot_n), view_dir);
+            let axis = normalize_or([0.28, 0.48, 0.83], [0.0, 0.0, 1.0]);
+            let coord = dot3(refl, axis);
+            let freq = f64::from(ctx.scene.zebra_freq.max(1));
+            let s = (coord * freq * std::f64::consts::PI).sin();
+            let band = smoothstep_f32(-0.14, 0.14, s as f32);
+            let v = 0.04 + 0.92 * band;
+            [v, v, v]
+        }
+        ShadingMode::Curvature => {
+            let t = (curv * (ctx.scene.curvature_scale as f32)).clamp(0.0, 1.0);
+            let srgb = curvature_ramp_srgb(t);
+            srgb_to_linear(srgb)
+        }
+        ShadingMode::DraftAngle => {
+            let sin_draft = dot3(n, ctx.pull_dir).clamp(-1.0, 1.0);
+            let draft_deg = sin_draft.asin().to_degrees() as f32;
+            let srgb = if draft_deg < -0.5 {
+                [0.88, 0.22, 0.28] // Undercut warning
+            } else if draft_deg < 3.0 {
+                let u = ((draft_deg + 0.5) / 3.5).clamp(0.0, 1.0);
+                [0.94 - 0.14 * u, 0.45 + 0.40 * u, 0.18] // Near-vertical wall
+            } else {
+                [0.14, 0.72, 0.46] // Positive release draft
+            };
+            let shade = 0.65 + 0.35 * (dot3(n, ctx.key_dir).max(0.0) as f32);
+            let lin = srgb_to_linear(srgb);
+            [lin[0] * shade, lin[1] * shade, lin[2] * shade]
+        }
+    }
+}
+
+fn shade_matte_pbr(
+    ctx: &ShadeContext<'_>,
+    mat: &DisplayMaterial,
+    n: [f64; 3],
+    v: [f64; 3],
+) -> [f32; 3] {
+    let albedo = srgb_to_linear(mat.base_rgb);
+    let rough = mat.roughness.clamp(0.08, 0.96);
+    let metal = mat.metallic.clamp(0.0, 1.0);
+    let n_dot_v = dot3(n, v).max(1e-4) as f32;
+
+    // Hemisphere ambient occlusion softly differentiates underside faces.
+    let hemi = (0.5 + 0.5 * n[2]) as f32;
+    let amb_base = match ctx.scene.theme {
+        ThemeMode::Dark => 0.24,
+        ThemeMode::Light => 0.32,
+    };
+    let ao = 0.55 + 0.45 * hemi;
+    let diffuse_tint = [
+        albedo[0] * (1.0 - 0.55 * metal),
+        albedo[1] * (1.0 - 0.55 * metal),
+        albedo[2] * (1.0 - 0.55 * metal),
+    ];
+
+    let f0 = [
+        0.04 * (1.0 - metal) + albedo[0] * metal,
+        0.04 * (1.0 - metal) + albedo[1] * metal,
+        0.04 * (1.0 - metal) + albedo[2] * metal,
+    ];
+
+    let mut total = [
+        diffuse_tint[0] * amb_base * ao,
+        diffuse_tint[1] * amb_base * ao,
+        diffuse_tint[2] * amb_base * ao,
+    ];
+
+    // Dual-lobe specular + Lambertian key, cool fill, and rim lighting.
+    let lights = [
+        (ctx.key_dir, [1.05_f32, 1.03, 0.99]),
+        (ctx.fill_dir, [0.34_f32, 0.40, 0.48]),
+        (ctx.rim_dir, [0.26_f32, 0.29, 0.34]),
+    ];
+    let spec_pow_broad = ((1.0 - rough) * 48.0 + 4.0).max(2.0);
+    let spec_pow_tight = ((1.0 - rough) * 140.0 + 14.0).max(6.0);
+    let fresnel = (1.0 - n_dot_v).powi(4);
+
+    for (l_dir, l_col) in lights {
+        let n_dot_l = dot3(n, l_dir).max(0.0) as f32;
+        if n_dot_l <= 0.0 {
+            continue;
+        }
+        let h = normalize_or(add3(l_dir, v), n);
+        let n_dot_h = dot3(n, h).max(0.0) as f32;
+        let lobe1 = n_dot_h.powf(spec_pow_broad) * (0.28 * (1.0 - 0.5 * rough));
+        let lobe2 = n_dot_h.powf(spec_pow_tight) * (0.35 * (1.0 - rough));
+        let spec_scalar = (lobe1 + lobe2) * n_dot_l;
+
+        for c in 0..3 {
+            let f_term = f0[c] + (1.0 - f0[c]) * fresnel;
+            total[c] += (diffuse_tint[c] * n_dot_l + f_term * spec_scalar) * l_col[c];
+        }
+    }
+
+    total
+}
+
+fn apply_diff_tint(rgb: [f32; 3], tag: DiffTag, palette: &ThemePalette) -> [f32; 3] {
+    let tint_srgb = match tag {
+        DiffTag::Unchanged => return rgb,
+        DiffTag::Added => palette.diff_added,
+        DiffTag::Removed => palette.diff_removed,
+        DiffTag::Modified => palette.diff_modified,
+    };
+    let tint = srgb_to_linear([tint_srgb[0], tint_srgb[1], tint_srgb[2]]);
+    mix_rgb(rgb, tint, 0.48)
+}
+
+#[inline]
+fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + t * (b[0] - a[0]),
+        a[1] + t * (b[1] - a[1]),
+        a[2] + t * (b[2] - a[2]),
+    ]
+}
+
+#[inline]
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn curvature_ramp_srgb(t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.25 {
+        let u = t / 0.25;
+        [0.14, 0.34 + 0.42 * u, 0.78 + 0.14 * u]
+    } else if t < 0.55 {
+        let u = (t - 0.25) / 0.30;
+        [0.14 + 0.18 * u, 0.76 + 0.12 * u, 0.92 - 0.56 * u]
+    } else if t < 0.80 {
+        let u = (t - 0.55) / 0.25;
+        [0.32 + 0.62 * u, 0.88 - 0.12 * u, 0.36 - 0.26 * u]
+    } else {
+        let u = (t - 0.80) / 0.20;
+        [0.94, 0.76 - 0.54 * u, 0.10 + 0.10 * u]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_section_cap(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    plane: &SectionPlane,
+    all_planes: &[SectionPlane],
+    plane_idx: usize,
+    segs: &[([f64; 3], [f64; 3])],
+    vp: &[[f64; 4]; 4],
+    aspect: f64,
+    fb: &mut FrameBuffer,
+) {
+    let plane_n = normalize_or(plane.normal, [0.0, 0.0, 1.0]);
+    let (u_ax, v_ax) = orthonormal_basis(plane_n);
+
+    let project_uv = |p: [f64; 3]| -> [f64; 2] {
+        let rel = sub3(p, plane.origin);
+        [dot3(rel, u_ax), dot3(rel, v_ax)]
+    };
+
+    let mut segs_2d = Vec::with_capacity(segs.len());
+    let mut min_x = fb.sw;
+    let mut max_x = 0usize;
+    let mut min_y = fb.sh;
+    let mut max_y = 0usize;
+    let mut min_u = f64::INFINITY;
+    let mut max_u = f64::NEG_INFINITY;
+
+    for &(a, b) in segs {
+        let ua = project_uv(a);
+        let ub = project_uv(b);
+        min_u = min_u.min(ua[0]).min(ub[0]);
+        max_u = max_u.max(ua[0]).max(ub[0]);
+        segs_2d.push((ua, ub));
+
+        for pt in [a, b] {
+            let clip = mul_mat4_vec4(vp, [pt[0], pt[1], pt[2], 1.0]);
+            if clip[3] > 1e-6 {
+                let nx = clip[0] / clip[3];
+                let ny = clip[1] / clip[3];
+                let sx =
+                    ((nx + 1.0) * 0.5 * (fb.sw as f64)).clamp(0.0, (fb.sw - 1) as f64) as usize;
+                let sy =
+                    ((1.0 - ny) * 0.5 * (fb.sh as f64)).clamp(0.0, (fb.sh - 1) as f64) as usize;
+                min_x = min_x.min(sx.saturating_sub(2));
+                max_x = max_x.max((sx + 2).min(fb.sw - 1));
+                min_y = min_y.min(sy.saturating_sub(2));
+                max_y = max_y.max((sy + 2).min(fb.sh - 1));
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let base_srgb = plane.cap_color.unwrap_or([
+        palette.section_cap[0],
+        palette.section_cap[1],
+        palette.section_cap[2],
+    ]);
+    let cap_lin = srgb_to_linear(base_srgb);
+    let key_dir = normalize_or([0.55, -0.45, 0.70], [0.0, 0.0, 1.0]);
+    let shade = (0.72 + 0.28 * dot3(plane_n, key_dir).abs()) as f32;
+    let lit_cap = [cap_lin[0] * shade, cap_lin[1] * shade, cap_lin[2] * shade];
+    let hatch_pitch = ((max_u - min_u).abs() / 18.0).max(0.5);
+
+    for py in min_y..=max_y {
+        let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) / (fb.sh as f64));
+        for px in min_x..=max_x {
+            let ndc_x = 2.0 * (((px as f64) + 0.5) / (fb.sw as f64)) - 1.0;
+            let (ray_o, ray_d) = scene.camera.screen_ray(ndc_x, ndc_y, aspect);
+            let denom = dot3(ray_d, plane_n);
+            if denom.abs() <= 1e-9 {
+                continue;
+            }
+            let t = dot3(sub3(plane.origin, ray_o), plane_n) / denom;
+            if t <= 0.0 {
+                continue;
+            }
+            let p_hit = add3(ray_o, scale3(ray_d, t));
+            if all_planes
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != plane_idx && other.signed_distance(p_hit) > 1e-6)
+            {
+                continue;
+            }
+
+            let clip = mul_mat4_vec4(vp, [p_hit[0], p_hit[1], p_hit[2], 1.0]);
+            if clip[3] <= 1e-6 {
+                continue;
+            }
+            let z_cap = (clip[2] / clip[3]) as f32;
+            let idx = py * fb.sw + px;
+            if !(0.0..=1.0).contains(&z_cap) || z_cap >= fb.depth[idx] {
+                continue;
+            }
+
+            let uv = project_uv(p_hit);
+            if !point_in_segments_even_odd(uv, &segs_2d) {
+                continue;
+            }
+
+            let mut col = lit_cap;
+            if scene.section.hatch_caps {
+                let diag = ((uv[0] + uv[1]) / hatch_pitch).rem_euclid(1.0);
+                if !(0.18..=0.82).contains(&diag) {
+                    col = [col[0] * 0.62, col[1] * 0.62, col[2] * 0.62];
+                }
+            }
+            fb.write_opaque_pixel(px, py, z_cap, col);
+        }
+    }
+}
+
+fn point_in_segments_even_odd(pt: [f64; 2], segs: &[([f64; 2], [f64; 2])]) -> bool {
+    let mut inside = false;
+    for &(a, b) in segs {
+        let cond = (a[1] > pt[1]) != (b[1] > pt[1]);
+        if cond {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn rasterize_ground_grid(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    vp: &[[f64; 4]; 4],
+    aspect: f64,
+    fb: &mut FrameBuffer,
+) {
+    let dist = norm3(sub3(scene.camera.target, scene.camera.eye)).max(1.0);
+    let step_exp = (dist * 0.12).log10().floor();
+    let minor_step = 10.0_f64.powf(step_exp).max(1.0);
+    let major_step = minor_step * 5.0;
+    let fade_radius = dist * 4.5;
+
+    let minor_lin = srgb_to_linear([
+        palette.grid_minor[0],
+        palette.grid_minor[1],
+        palette.grid_minor[2],
+    ]);
+    let major_lin = srgb_to_linear([
+        palette.grid_major[0],
+        palette.grid_major[1],
+        palette.grid_major[2],
+    ]);
+
+    for py in 0..fb.sh {
+        let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) / (fb.sh as f64));
+        for px in 0..fb.sw {
+            let ndc_x = 2.0 * (((px as f64) + 0.5) / (fb.sw as f64)) - 1.0;
+            let (ray_o, ray_d) = scene.camera.screen_ray(ndc_x, ndc_y, aspect);
+            if ray_d[2].abs() <= 1e-6 {
+                continue;
+            }
+            let t = -ray_o[2] / ray_d[2];
+            if t <= 0.0 || t > fade_radius * 3.0 {
+                continue;
+            }
+            let hit = add3(ray_o, scale3(ray_d, t));
+            let r_dist = (hit[0] - scene.camera.target[0]).hypot(hit[1] - scene.camera.target[1]);
+            if r_dist > fade_radius {
+                continue;
+            }
+            let clip = mul_mat4_vec4(vp, [hit[0], hit[1], 0.0, 1.0]);
+            if clip[3] <= 1e-6 {
+                continue;
+            }
+            let z_grid = (clip[2] / clip[3]) as f32;
+            let idx = py * fb.sw + px;
+            if !(0.0..=1.0).contains(&z_grid) || z_grid > fb.depth[idx] {
+                continue;
+            }
+
+            let dist_fade = (1.0 - (r_dist / fade_radius).powi(2)).max(0.0) as f32;
+            let line_tol = (t * 0.0022).max(minor_step * 0.012);
+
+            let dx_major = (hit[0] / major_step).fract().abs();
+            let dy_major = (hit[1] / major_step).fract().abs();
+            let d_major = dx_major
+                .min(1.0 - dx_major)
+                .min(dy_major.min(1.0 - dy_major))
+                * major_step;
+
+            if d_major <= line_tol * 1.4 {
+                let cov = (1.0 - d_major / (line_tol * 1.4)).clamp(0.0, 1.0) as f32;
+                fb.blend_pixel(px, py, major_lin, palette.grid_major[3] * cov * dist_fade);
+                continue;
+            }
+
+            let dx_minor = (hit[0] / minor_step).fract().abs();
+            let dy_minor = (hit[1] / minor_step).fract().abs();
+            let d_minor = dx_minor
+                .min(1.0 - dx_minor)
+                .min(dy_minor.min(1.0 - dy_minor))
+                * minor_step;
+            if d_minor <= line_tol {
+                let cov = (1.0 - d_minor / line_tol).clamp(0.0, 1.0) as f32;
+                fb.blend_pixel(px, py, minor_lin, palette.grid_minor[3] * cov * dist_fade);
+            }
+        }
+    }
+}
+
+fn draw_world_triad(scene: &CadScene, vp: &[[f64; 4]; 4], fb: &mut FrameBuffer) {
+    let scale = norm3(sub3(scene.camera.target, scene.camera.eye)).max(1.0) * 0.14;
+    let origin = [0.0, 0.0, 0.0];
+    let axes = [
+        ([scale, 0.0, 0.0], [0.92_f32, 0.25, 0.25, 0.90]),
+        ([0.0, scale, 0.0], [0.22_f32, 0.82, 0.38, 0.90]),
+        ([0.0, 0.0, scale], [0.25_f32, 0.56, 0.96, 0.90]),
+    ];
+    for (tip, col) in axes {
+        draw_3d_clipped_edge(&origin, &tip, &[], vp, col, 1.6, true, 1e-4, fb);
+    }
+}
+
+fn draw_body_edges(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    body: &SceneBody,
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    depth_test: bool,
+    fb: &mut FrameBuffer,
+) {
+    let mut edge_selected: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(bid, eid) in &scene.selection.selected_edges {
+        if bid == body.id {
+            edge_selected.insert(eid);
+        }
+    }
+
+    for edge in &body.mesh.edges {
+        let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
+        let is_sel = edge_selected.contains(&edge.edge);
+
+        if !edge.is_sharp && scene.shading == ShadingMode::HiddenLine && !is_hov && !is_sel {
+            continue;
+        }
+
+        for pair in edge.vertex_indices.windows(2) {
+            let a = body.mesh.welded_positions[pair[0]];
+            let b = body.mesh.welded_positions[pair[1]];
+            if is_sel {
+                draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    palette.select,
+                    2.6,
+                    depth_test,
+                    3e-4,
+                    fb,
+                );
+            } else if is_hov {
+                draw_3d_clipped_edge(&a, &b, planes, vp, palette.hover, 2.4, depth_test, 3e-4, fb);
+            } else if edge.is_sharp {
+                if scene.theme == ThemeMode::Dark
+                    && matches!(
+                        scene.shading,
+                        ShadingMode::ShadedWithEdges | ShadingMode::HiddenLine
+                    )
+                {
+                    let rim = [palette.rim[0], palette.rim[1], palette.rim[2], 0.45];
+                    draw_3d_clipped_edge(&a, &b, planes, vp, rim, 2.1, depth_test, 1.6e-4, fb);
+                }
+                let crease_col = if scene.theme == ThemeMode::Dark
+                    && matches!(
+                        scene.shading,
+                        ShadingMode::HiddenLine | ShadingMode::Wireframe
+                    ) {
+                    palette.rim
+                } else {
+                    palette.crease
+                };
+                draw_3d_clipped_edge(&a, &b, planes, vp, crease_col, 1.35, depth_test, 2.2e-4, fb);
+            } else {
+                let tan_alpha = if scene.shading == ShadingMode::Wireframe {
+                    0.85
+                } else {
+                    0.28
+                };
+                let tan_col = [
+                    palette.tangent[0],
+                    palette.tangent[1],
+                    palette.tangent[2],
+                    tan_alpha,
+                ];
+                draw_3d_clipped_edge(&a, &b, planes, vp, tan_col, 0.9, depth_test, 1.5e-4, fb);
+            }
+        }
+    }
+
+    // Bright magenta free-boundary edges on open surfaces.
+    for &(a, b) in &body.open_boundary_edges {
+        draw_3d_clipped_edge(
+            &a,
+            &b,
+            planes,
+            vp,
+            palette.free_boundary,
+            2.2,
+            depth_test,
+            3.2e-4,
+            fb,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_3d_clipped_edge(
+    a_in: &[f64; 3],
+    b_in: &[f64; 3],
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    color: [f32; 4],
+    width: f32,
+    depth_test: bool,
+    depth_bias: f32,
+    fb: &mut FrameBuffer,
+) {
+    let mut a = *a_in;
+    let mut b = *b_in;
+    for plane in planes {
+        if !plane.enabled {
+            continue;
+        }
+        let da = plane.signed_distance(a);
+        let db = plane.signed_distance(b);
+        if (da > 1e-9 && db >= -1e-12) || (db > 1e-9 && da >= -1e-12) {
+            return;
+        }
+        if da > 1e-9 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            a = add3(a, scale3(sub3(b, a), t));
+        } else if db > 1e-9 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            b = add3(a, scale3(sub3(b, a), t));
+        }
+    }
+
+    let mut ca = mul_mat4_vec4(vp, [a[0], a[1], a[2], 1.0]);
+    let mut cb = mul_mat4_vec4(vp, [b[0], b[1], b[2], 1.0]);
+    for pass in 0..2 {
+        let (da, db) = if pass == 0 {
+            (ca[3] - 1e-5, cb[3] - 1e-5)
+        } else {
+            (ca[2], cb[2])
+        };
+        if da < 0.0 && db < 0.0 {
+            return;
+        }
+        if da < 0.0 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            ca = lerp4(ca, cb, t);
+        } else if db < 0.0 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            cb = lerp4(ca, cb, t);
+        }
+    }
+    if ca[3] < 1e-5 || cb[3] < 1e-5 {
+        return;
+    }
+
+    let sw_f = fb.sw as f64;
+    let sh_f = fb.sh as f64;
+    let sx0 = ((ca[0] / ca[3] + 1.0) * 0.5 * sw_f) as f32;
+    let sy0 = ((1.0 - ca[1] / ca[3]) * 0.5 * sh_f) as f32;
+    let sx1 = ((cb[0] / cb[3] + 1.0) * 0.5 * sw_f) as f32;
+    let sy1 = ((1.0 - cb[1] / cb[3]) * 0.5 * sh_f) as f32;
+
+    fb.draw_aa_line(AaLineArgs {
+        a: [sx0, sy0],
+        b: [sx1, sy1],
+        za: depth_test.then_some((ca[2] / ca[3]) as f32),
+        zb: depth_test.then_some((cb[2] / cb[3]) as f32),
+        color,
+        width,
+        dashed: false,
+        depth_bias,
+    });
+}
+
+#[inline]
+fn lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    [
+        a[0] + t * (b[0] - a[0]),
+        a[1] + t * (b[1] - a[1]),
+        a[2] + t * (b[2] - a[2]),
+        a[3] + t * (b[3] - a[3]),
+    ]
+}
+
+fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
+    let ss = fb.ss;
+    for prim in &overlay.primitives {
+        match prim {
+            OverlayPrimitive::PolygonFill {
+                outer,
+                holes,
+                color,
+            } => {
+                draw_overlay_polygon(outer, holes, *color, fb);
+            }
+            OverlayPrimitive::Line {
+                start,
+                end,
+                color,
+                width,
+                dashed,
+            } => {
+                fb.draw_aa_line(AaLineArgs {
+                    a: [start[0] * ss, start[1] * ss],
+                    b: [end[0] * ss, end[1] * ss],
+                    za: None,
+                    zb: None,
+                    color: *color,
+                    width: *width,
+                    dashed: *dashed,
+                    depth_bias: 0.0,
+                });
+            }
+            OverlayPrimitive::Polyline {
+                points,
+                closed,
+                color,
+                width,
+                dashed,
+            } => {
+                for pair in points.windows(2) {
+                    fb.draw_aa_line(AaLineArgs {
+                        a: [pair[0][0] * ss, pair[0][1] * ss],
+                        b: [pair[1][0] * ss, pair[1][1] * ss],
+                        za: None,
+                        zb: None,
+                        color: *color,
+                        width: *width,
+                        dashed: *dashed,
+                        depth_bias: 0.0,
+                    });
+                }
+                if *closed
+                    && points.len() >= 2
+                    && let (Some(&first), Some(&last)) = (points.first(), points.last())
+                {
+                    fb.draw_aa_line(AaLineArgs {
+                        a: [last[0] * ss, last[1] * ss],
+                        b: [first[0] * ss, first[1] * ss],
+                        za: None,
+                        zb: None,
+                        color: *color,
+                        width: *width,
+                        dashed: *dashed,
+                        depth_bias: 0.0,
+                    });
+                }
+            }
+            OverlayPrimitive::Circle {
+                center,
+                radius,
+                color,
+                width,
+                filled,
+            } => {
+                draw_overlay_circle(*center, *radius, *color, *width, *filled, fb);
+            }
+            OverlayPrimitive::DimensionCallout {
+                anchor_a,
+                anchor_b,
+                text_pos,
+                label,
+                color,
+            } => {
+                fb.draw_aa_line(AaLineArgs {
+                    a: [anchor_a[0] * ss, anchor_a[1] * ss],
+                    b: [anchor_b[0] * ss, anchor_b[1] * ss],
+                    za: None,
+                    zb: None,
+                    color: *color,
+                    width: 1.25,
+                    dashed: true,
+                    depth_bias: 0.0,
+                });
+                draw_bitmap_text(label, *text_pos, *color, 1.5, fb);
+            }
+            OverlayPrimitive::TriadGizmo {
+                origin,
+                x_tip,
+                y_tip,
+                z_tip,
+            } => {
+                let axes = [
+                    (*x_tip, [0.95_f32, 0.25, 0.25, 1.0], "X"),
+                    (*y_tip, [0.22_f32, 0.85, 0.40, 1.0], "Y"),
+                    (*z_tip, [0.25_f32, 0.58, 0.98, 1.0], "Z"),
+                ];
+                for (tip, col, lbl) in axes {
+                    fb.draw_aa_line(AaLineArgs {
+                        a: [origin[0] * ss, origin[1] * ss],
+                        b: [tip[0] * ss, tip[1] * ss],
+                        za: None,
+                        zb: None,
+                        color: col,
+                        width: 2.0,
+                        dashed: false,
+                        depth_bias: 0.0,
+                    });
+                    draw_bitmap_text(lbl, [tip[0] + 4.0, tip[1] - 4.0], col, 1.0, fb);
+                }
+            }
+            OverlayPrimitive::Badge {
+                pos,
+                kind,
+                color,
+                compact,
+            } => {
+                draw_badge(*pos, *kind, *color, *compact, fb);
+            }
+        }
+    }
+}
+
+fn draw_overlay_polygon(
+    outer: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+    color: [f32; 4],
+    fb: &mut FrameBuffer,
+) {
+    if outer.len() < 3 || color[3] <= 0.0 {
+        return;
+    }
+    let ss = fb.ss;
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &[x, y] in outer {
+        min_x = min_x.min(x * ss);
+        max_x = max_x.max(x * ss);
+        min_y = min_y.min(y * ss);
+        max_y = max_y.max(y * ss);
+    }
+
+    let x0 = (min_x.floor() as isize).max(0) as usize;
+    let x1 = (max_x.ceil() as isize).min((fb.sw as isize) - 1) as usize;
+    let y0 = (min_y.floor() as isize).max(0) as usize;
+    let y1 = (max_y.ceil() as isize).min((fb.sh as isize) - 1) as usize;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let alpha = color[3].clamp(0.0, 1.0);
+
+    for py in y0..=y1 {
+        let fy = ((py as f32) + 0.5) / ss;
+        for px in x0..=x1 {
+            let fx = ((px as f32) + 0.5) / ss;
+            if point_in_poly_2d_f32([fx, fy], outer)
+                && !holes.iter().any(|h| point_in_poly_2d_f32([fx, fy], h))
+            {
+                fb.blend_pixel(px, py, col_lin, alpha);
+            }
+        }
+    }
+}
+
+fn point_in_poly_2d_f32(pt: [f32; 2], ring: &[[f32; 2]]) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if (a[1] > pt[1]) != (b[1] > pt[1]) {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn draw_overlay_circle(
+    center: [f32; 2],
+    radius: f32,
+    color: [f32; 4],
+    width: f32,
+    filled: bool,
+    fb: &mut FrameBuffer,
+) {
+    let ss = fb.ss;
+    let cx = center[0] * ss;
+    let cy = center[1] * ss;
+    let r = radius * ss;
+    let half_w = (0.5 * width * ss).max(0.5);
+    let pad = r + half_w + 1.5;
+
+    let x0 = ((cx - pad).floor() as isize).max(0) as usize;
+    let x1 = ((cx + pad).ceil() as isize).min((fb.sw as isize) - 1) as usize;
+    let y0 = ((cy - pad).floor() as isize).max(0) as usize;
+    let y1 = ((cy + pad).ceil() as isize).min((fb.sh as isize) - 1) as usize;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let base_a = color[3].clamp(0.0, 1.0);
+    for py in y0..=y1 {
+        let fy = (py as f32) + 0.5;
+        for px in x0..=x1 {
+            let fx = (px as f32) + 0.5;
+            let d = (fx - cx).hypot(fy - cy);
+            let cov = if filled {
+                (r + 0.65 - d).clamp(0.0, 1.0)
+            } else {
+                (half_w + 0.65 - (d - r).abs()).clamp(0.0, 1.0)
+            };
+            if cov > 0.0 {
+                fb.blend_pixel(px, py, col_lin, base_a * cov);
+            }
+        }
+    }
+}
+
+fn draw_badge(
+    pos: [f32; 2],
+    kind: BadgeKind,
+    color: [f32; 4],
+    compact: bool,
+    fb: &mut FrameBuffer,
+) {
+    let r = if compact { 4.5 } else { 6.5 };
+    draw_overlay_circle(pos, r, [0.08, 0.10, 0.14, 0.85], 1.0, true, fb);
+    draw_overlay_circle(pos, r, color, 1.2, false, fb);
+
+    let sym = match kind {
+        BadgeKind::Fixed => "F",
+        BadgeKind::Coincident => "O",
+        BadgeKind::Distance => "D",
+        BadgeKind::Horizontal => "H",
+        BadgeKind::Vertical => "V",
+        BadgeKind::Parallel => "//",
+        BadgeKind::Perpendicular => "T",
+        BadgeKind::Angle => "A",
+        BadgeKind::PointOnEntity => "P",
+        BadgeKind::Tangent => "G",
+        BadgeKind::Equal => "=",
+        BadgeKind::Concentric => "C",
+        BadgeKind::Midpoint => "M",
+        BadgeKind::Symmetric => "S",
+        BadgeKind::Radius => "R",
+        BadgeKind::BrokenProjection => "!",
+    };
+    draw_bitmap_text(
+        sym,
+        [pos[0] - 2.5 * (sym.len() as f32), pos[1] - 3.5],
+        color,
+        1.0,
+        fb,
+    );
+}
+
+fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer) {
+    let ss = fb.ss;
+    let size = 76.0_f32;
+    let margin = 12.0_f32;
+    let logical_w = (fb.sw as f32) / ss;
+    if logical_w < size + margin * 2.0 {
+        return;
+    }
+
+    let cx = (logical_w - margin - size * 0.5) * ss;
+    let cy = (margin + size * 0.5) * ss;
+    let cube_half = 0.28 * size * ss;
+
+    let (s, u, f) = scene.camera.basis();
+    let corners_3d = [
+        [-1.0_f64, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    let proj_corner = |c: [f64; 3]| -> [f32; 3] {
+        let sx = dot3(c, s) as f32;
+        let sy = dot3(c, u) as f32;
+        let sz = dot3(c, f) as f32;
+        [cx + sx * cube_half, cy - sy * cube_half, sz]
+    };
+    let pts: [[f32; 3]; 8] = corners_3d.map(proj_corner);
+
+    let faces: [([usize; 4], [f64; 3], &str); 6] = [
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], "F"),
+        ([2, 3, 7, 6], [0.0, 1.0, 0.0], "B"),
+        ([3, 0, 4, 7], [-1.0, 0.0, 0.0], "L"),
+        ([1, 2, 6, 5], [1.0, 0.0, 0.0], "R"),
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0], "T"),
+        ([3, 2, 1, 0], [0.0, 0.0, -1.0], "U"),
+    ];
+
+    let mut visible_faces: Vec<(f64, [usize; 4], [f64; 3], &str)> = faces
+        .into_iter()
+        .filter_map(|(idxs, normal, lbl)| {
+            let facing = dot3(normal, scale3(f, -1.0));
+            (facing > 0.02).then_some((facing, idxs, normal, lbl))
+        })
+        .collect();
+    visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let base_fill = match scene.theme {
+        ThemeMode::Dark => [0.22_f32, 0.25, 0.30],
+        ThemeMode::Light => [0.86_f32, 0.89, 0.93],
+    };
+    let border_col = palette.rim;
+
+    for (facing, idxs, _, lbl) in visible_faces {
+        let quad = [
+            [pts[idxs[0]][0], pts[idxs[0]][1]],
+            [pts[idxs[1]][0], pts[idxs[1]][1]],
+            [pts[idxs[2]][0], pts[idxs[2]][1]],
+            [pts[idxs[3]][0], pts[idxs[3]][1]],
+        ];
+        let shade = 0.72 + 0.28 * (facing as f32);
+        let fill_lin = srgb_to_linear([
+            base_fill[0] * shade,
+            base_fill[1] * shade,
+            base_fill[2] * shade,
+        ]);
+        fill_screen_quad(&quad, fill_lin, 0.92, fb);
+        for k in 0..4 {
+            fb.draw_aa_line(AaLineArgs {
+                a: quad[k],
+                b: quad[(k + 1) % 4],
+                za: None,
+                zb: None,
+                color: border_col,
+                width: 1.0,
+                dashed: false,
+                depth_bias: 0.0,
+            });
+        }
+        let q_cx = (quad[0][0] + quad[1][0] + quad[2][0] + quad[3][0]) / (4.0 * ss);
+        let q_cy = (quad[0][1] + quad[1][1] + quad[2][1] + quad[3][1]) / (4.0 * ss);
+        draw_bitmap_text(lbl, [q_cx - 2.5, q_cy - 3.5], palette.text_fg, 1.0, fb);
+    }
+}
+
+fn fill_screen_quad(quad: &[[f32; 2]; 4], col_lin: [f32; 3], alpha: f32, fb: &mut FrameBuffer) {
+    let min_x = (quad
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::INFINITY, f32::min)
+        .floor() as isize)
+        .max(0) as usize;
+    let max_x = (quad
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as isize)
+        .min((fb.sw as isize) - 1) as usize;
+    let min_y = (quad
+        .iter()
+        .map(|p| p[1])
+        .fold(f32::INFINITY, f32::min)
+        .floor() as isize)
+        .max(0) as usize;
+    let max_y = (quad
+        .iter()
+        .map(|p| p[1])
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as isize)
+        .min((fb.sh as isize) - 1) as usize;
+
+    for py in min_y..=max_y {
+        let fy = (py as f32) + 0.5;
+        for px in min_x..=max_x {
+            let fx = (px as f32) + 0.5;
+            if point_in_poly_2d_f32([fx, fy], quad) {
+                fb.blend_pixel(px, py, col_lin, alpha);
+            }
+        }
+    }
+}
+
+fn draw_bitmap_text(
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    scale: f32,
+    fb: &mut FrameBuffer,
+) {
+    let ss = fb.ss;
+    let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
+    let alpha = color[3].clamp(0.0, 1.0);
+    let pitch = 6.0 * scale;
+
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = bitmap_glyph_5x7(ch);
+        let gx0 = pos_px[0] + (ci as f32) * pitch;
+        let gy0 = pos_px[1];
+        for (row, &bits) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if ((bits >> (4 - col)) & 1) == 0 {
+                    continue;
+                }
+                let rx0 = ((gx0 + (col as f32) * scale) * ss).floor() as isize;
+                let rx1 = ((gx0 + ((col + 1) as f32) * scale) * ss).ceil() as isize;
+                let ry0 = ((gy0 + (row as f32) * scale) * ss).floor() as isize;
+                let ry1 = ((gy0 + ((row + 1) as f32) * scale) * ss).ceil() as isize;
+                for py in ry0.max(0)..ry1.min(fb.sh as isize) {
+                    for px in rx0.max(0)..rx1.min(fb.sw as isize) {
+                        fb.blend_pixel(px as usize, py as usize, col_lin, alpha);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        _ => [0x00; 7],
+    }
+}
+
+#[inline]
+fn edge_fn_2d(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use cadr::brep::{
+        BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
+        TessellationLod, extrude_profile,
+    };
+    use calibr_model::BodyId;
+
+    use super::*;
+    use crate::camera::StandardView;
+    use crate::scene::DisplayMaterial;
+    use crate::section::SectionPlane;
+
+    fn build_filleted_plate_with_hole() -> Result<(BrepModel, cadr::brep::SolidId), ViewError> {
+        let r = 4.0_f64;
+        let w = 40.0_f64;
+        let h = 30.0_f64;
+        let outer = ProfileLoop2d::from_segments(vec![
+            ProfileSegment2d::Line {
+                start: [r, 0.0],
+                end: [w - r, 0.0],
+            },
+            ProfileSegment2d::Arc {
+                center: [w - r, r],
+                radius: r,
+                start_angle: -FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+            ProfileSegment2d::Line {
+                start: [w, r],
+                end: [w, h - r],
+            },
+            ProfileSegment2d::Arc {
+                center: [w - r, h - r],
+                radius: r,
+                start_angle: 0.0,
+                sweep: FRAC_PI_2,
+            },
+            ProfileSegment2d::Line {
+                start: [w - r, h],
+                end: [r, h],
+            },
+            ProfileSegment2d::Arc {
+                center: [r, h - r],
+                radius: r,
+                start_angle: FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+            ProfileSegment2d::Line {
+                start: [0.0, h - r],
+                end: [0.0, r],
+            },
+            ProfileSegment2d::Arc {
+                center: [r, r],
+                radius: r,
+                start_angle: std::f64::consts::PI,
+                sweep: FRAC_PI_2,
+            },
+        ])?;
+        let hole = ProfileLoop2d::circle([20.0, 15.0], 5.0)?.with_segment_ids(vec![100])?;
+        let profile = Profile2d::xy(outer, vec![hole])?;
+
+        let mut model = BrepModel::new();
+        let (solid, _) = extrude_profile(
+            &mut model,
+            &profile,
+            ExtrudeConfig::new(10.0, false, OriginFeature::new(1, 0)),
+        )?;
+        Ok((model, solid))
+    }
+
+    fn luminance_variance(frame: &RenderedFrame) -> f64 {
+        let lums = rgba_to_luminance(&frame.rgba);
+        let n = lums.len().max(1) as f64;
+        let mean = lums.iter().sum::<f64>() / n;
+        lums.iter().map(|&y| (y - mean) * (y - mean)).sum::<f64>() / n
+    }
+
+    #[test]
+    fn headless_render_modes_themes_section_png_and_ssim_determinism() -> Result<(), ViewError> {
+        let (model, solid) = build_filleted_plate_with_hole()?;
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(1),
+            "FilletedPlate",
+            &model,
+            solid,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene
+            .camera
+            .snap_view(StandardView::Isometric, scene.bounding_box());
+
+        let cfg = RenderConfig {
+            width: 320,
+            height: 240,
+            supersample: 1,
+        };
+
+        // Dark mode ShadedWithEdges + PNG + SSIM == 1.0 determinism.
+        let frame_a = render_scene(&scene, None, &cfg)?;
+        let frame_b = render_scene(&scene, None, &cfg)?;
+        assert_eq!(frame_a.rgba.len(), 320 * 240 * 4);
+        assert!((frame_a.ssim(&frame_b) - 1.0).abs() < 1e-12);
+        assert!(luminance_variance(&frame_a) > 0.002);
+
+        let png_bytes = frame_a.encode_png()?;
+        assert!(png_bytes.len() > 256);
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Studio Light mode differs substantially from Dark mode and maintains contrast.
+        scene.theme = ThemeMode::Light;
+        let light_frame = render_scene(&scene, None, &cfg)?;
+        assert!(luminance_variance(&light_frame) > 0.002);
+        assert!(frame_a.ssim(&light_frame) < 0.85);
+
+        // Zebra mode.
+        scene.theme = ThemeMode::Dark;
+        scene.shading = ShadingMode::Zebra;
+        let zebra_frame = render_scene(&scene, None, &cfg)?;
+        assert!(luminance_variance(&zebra_frame) > 0.005);
+        assert!(frame_a.ssim(&zebra_frame) < 0.95);
+
+        // HiddenLine, Wireframe, Curvature, and DraftAngle modes.
+        scene.shading = ShadingMode::HiddenLine;
+        let hlr_frame = render_scene(&scene, None, &cfg)?;
+        assert!(luminance_variance(&hlr_frame) > 0.0005);
+
+        scene.shading = ShadingMode::Wireframe;
+        let wire_frame = render_scene(&scene, None, &cfg)?;
+        assert!(luminance_variance(&wire_frame) > 0.0002);
+
+        scene.shading = ShadingMode::Curvature;
+        let curv_frame = render_scene(&scene, None, &cfg)?;
+        assert!(luminance_variance(&curv_frame) > 0.001);
+
+        scene.shading = ShadingMode::DraftAngle;
+        let draft_frame = render_scene(&scene, None, &cfg)?;
+        assert!(luminance_variance(&draft_frame) > 0.001);
+
+        // Multi-plane Section mode with hatched amber cap.
+        scene.shading = ShadingMode::ShadedWithEdges;
+        scene
+            .section
+            .planes
+            .push(SectionPlane::new([20.0, 15.0, 6.0], [0.0, 0.0, 1.0])?);
+        scene
+            .section
+            .planes
+            .push(SectionPlane::new([28.0, 15.0, 5.0], [1.0, 0.0, 0.0])?);
+        let section_frame = render_scene(&scene, None, &cfg)?;
+        assert!(frame_a.ssim(&section_frame) < 0.98);
+        assert!(luminance_variance(&section_frame) > 0.002);
+        Ok(())
+    }
+}

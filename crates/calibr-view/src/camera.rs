@@ -1,0 +1,749 @@
+//! 64-bit CAD orbit/turntable camera, navigation presets, ViewCube snaps, and RTE matrices.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::ViewError;
+
+/// Projection mode used by [`OrbitCamera`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum ProjectionMode {
+    /// Perspective projection with vertical field of view.
+    #[default]
+    Perspective,
+    /// True-scale orthographic projection with zero foreshortening.
+    Orthographic,
+}
+
+/// Mouse and trackpad viewport navigation binding preset.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum NavPreset {
+    /// Default viewport bindings (middle-drag orbit, shift+middle pan, wheel cursor zoom).
+    #[default]
+    Calibr,
+    /// Classic mechanical CAD middle-drag orbit with ctrl+middle zoom and shift+middle pan.
+    ClassicCad,
+    /// Laptop trackpad two-finger pan/zoom with modifier orbit.
+    Trackpad,
+    /// Right-mouse-button drag to orbit, middle-drag to pan.
+    RightDrag,
+    /// Middle-mouse-button orbit with alt+middle pan.
+    MiddleOrbit,
+    /// Shift+middle-mouse pan with right-drag orbit.
+    ShiftMiddlePan,
+}
+
+/// Named orthogonal and axonometric standard views for the ViewCube and view bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum StandardView {
+    /// Front elevation looking toward `+Y` with `+X` right and `+Z` up.
+    Front,
+    /// Back elevation looking toward `-Y` with `-X` right and `+Z` up.
+    Back,
+    /// Left elevation looking toward `+X` with `-Y` right and `+Z` up.
+    Left,
+    /// Right elevation looking toward `-X` with `+Y` right and `+Z` up.
+    Right,
+    /// Top plan view looking toward `-Z` with `+X` right and `+Y` up.
+    Top,
+    /// Bottom plan view looking toward `+Z` with `+X` right and `-Y` up.
+    Bottom,
+    /// Equal-angle isometric view from the `(+X, -Y, +Z)` octant.
+    Isometric,
+    /// Unequal-foreshortening trimetric view from the `(+X, -Y, +Z)` octant.
+    Trimetric,
+}
+
+/// Six-degree-of-freedom input delta from a 3D motion controller.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct SpaceMouseDelta {
+    /// Lateral translation delta (right/left).
+    pub tx: f64,
+    /// Vertical translation delta (up/down).
+    pub ty: f64,
+    /// Axial zoom/dolly translation delta (forward/backward).
+    pub tz: f64,
+    /// Pitch angular velocity around camera right axis (rad/s).
+    pub rx: f64,
+    /// Yaw angular velocity around camera up axis (rad/s).
+    pub ry: f64,
+    /// Roll angular velocity around camera view axis (rad/s).
+    pub rz: f64,
+}
+
+/// Double-precision 3D CAD orbit camera with Relative-To-Eye (RTE) `f32` matrix export.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OrbitCamera {
+    /// Camera eye position in 3D world space (mm).
+    pub eye: [f64; 3],
+    /// Orbit pivot and look-at target point in 3D world space (mm).
+    pub target: [f64; 3],
+    /// Reference up vector used to build the orthonormal camera basis.
+    pub up: [f64; 3],
+    /// Vertical perspective field of view in radians.
+    pub fov_y: f64,
+    /// Half-height of the orthographic view volume in world units (mm).
+    pub ortho_half_height: f64,
+    /// Near clipping plane distance (`> 0.0`).
+    pub near: f64,
+    /// Far clipping plane distance (`> near`).
+    pub far: f64,
+    /// Active projection mode (`Perspective` or `Orthographic`).
+    pub projection: ProjectionMode,
+}
+
+impl Default for OrbitCamera {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            eye: [60.0, -60.0, 48.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            fov_y: 40.0_f64.to_radians(),
+            ortho_half_height: 40.0,
+            near: 0.1,
+            far: 10_000.0,
+            projection: ProjectionMode::Perspective,
+        }
+    }
+}
+
+impl OrbitCamera {
+    /// Validates finiteness and non-degeneracy of all camera parameters.
+    pub fn validate(&self) -> Result<(), ViewError> {
+        for v in [self.eye, self.target, self.up] {
+            if !is_finite3(v) {
+                return Err(ViewError::InvalidCamera(
+                    "camera vectors must be finite".to_string(),
+                ));
+            }
+        }
+        let dist = norm3(sub3(self.target, self.eye));
+        if !dist.is_finite() || dist <= 1e-12 {
+            return Err(ViewError::InvalidCamera(
+                "camera eye and target coincide".to_string(),
+            ));
+        }
+        let f = scale3(sub3(self.target, self.eye), 1.0 / dist);
+        let side = cross3(f, self.up);
+        if norm3(side) <= 1e-12 {
+            return Err(ViewError::InvalidCamera(
+                "camera view direction is collinear with up vector".to_string(),
+            ));
+        }
+        if !self.fov_y.is_finite() || self.fov_y <= 0.0 || self.fov_y >= std::f64::consts::PI {
+            return Err(ViewError::InvalidCamera(format!(
+                "fov_y must be in (0, PI), got {}",
+                self.fov_y
+            )));
+        }
+        if !self.ortho_half_height.is_finite() || self.ortho_half_height <= 0.0 {
+            return Err(ViewError::InvalidCamera(format!(
+                "ortho_half_height must be finite and positive, got {}",
+                self.ortho_half_height
+            )));
+        }
+        if !self.near.is_finite()
+            || !self.far.is_finite()
+            || self.near <= 0.0
+            || self.far <= self.near
+        {
+            return Err(ViewError::InvalidCamera(format!(
+                "invalid clip planes near={}, far={}",
+                self.near, self.far
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the orthonormal right-handed camera basis `(side_right, cam_up, view_forward)`.
+    pub fn basis(&self) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let forward_raw = sub3(self.target, self.eye);
+        let f = normalize_or(forward_raw, [0.0, 1.0, 0.0]);
+        let up_seed = normalize_or(self.up, [0.0, 0.0, 1.0]);
+        let mut s = cross3(f, up_seed);
+        if norm3(s) <= 1e-12 {
+            let alt = if f[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            s = cross3(f, alt);
+        }
+        let s = normalize_or(s, [1.0, 0.0, 0.0]);
+        let u = normalize_or(cross3(s, f), [0.0, 0.0, 1.0]);
+        (s, u, f)
+    }
+
+    /// Orbits the camera around `self.target` by yaw `dx` and pitch `dy` in radians.
+    ///
+    /// Positive `dx` orbits rightward (model rotates counter-clockwise from above);
+    /// positive `dy` tilts the camera upward.
+    pub fn orbit(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let offset = sub3(self.eye, self.target);
+        let dist = norm3(offset);
+        if dist <= 1e-12 {
+            return;
+        }
+        let (s, u, _) = self.basis();
+        let world_up = [0.0, 0.0, 1.0];
+
+        // Pitch around camera right `s`, clamped away from flipping past the current pole.
+        let mut offset_pitched = rotate_axis_angle(offset, s, -dy);
+        let mut up_pitched = rotate_axis_angle(u, s, -dy);
+
+        // If `up_pitched` remains aligned with Z-up and view is clear of poles, snap toward Z-up.
+        let dir_pitched = normalize_or(scale3(offset_pitched, -1.0), [0.0, 1.0, 0.0]);
+        let pole_cos = dot3(dir_pitched, world_up).abs();
+        let yaw_axis = if pole_cos < 0.995 && dot3(up_pitched, world_up) > 0.0 {
+            up_pitched = world_up;
+            world_up
+        } else {
+            normalize_or(up_pitched, u)
+        };
+
+        offset_pitched = rotate_axis_angle(offset_pitched, yaw_axis, -dx);
+        up_pitched = rotate_axis_angle(up_pitched, yaw_axis, -dx);
+
+        let dir_final = normalize_or(offset_pitched, [0.0, -1.0, 0.0]);
+        self.eye = add3(self.target, scale3(dir_final, dist));
+        self.up = normalize_or(up_pitched, [0.0, 0.0, 1.0]);
+    }
+
+    /// Pans `eye` and `target` in the camera image plane.
+    ///
+    /// `dx` and `dy` are normalized viewport fractions (e.g., `pointer_dx / height`),
+    /// where positive `dx` shifts geometry right (camera moves left) and positive `dy`
+    /// shifts geometry down (camera moves up).
+    pub fn pan(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let (s, u, _) = self.basis();
+        let half_h = self.target_plane_half_height();
+        let span = 2.0 * half_h;
+        let shift = add3(scale3(s, -dx * span), scale3(u, dy * span));
+        self.eye = add3(self.eye, shift);
+        self.target = add3(self.target, shift);
+    }
+
+    /// Zooms by multiplicative `factor` (`< 1.0` zooms in, `> 1.0` zooms out) while keeping
+    /// the target-plane point under `(ndc_x, ndc_y)` stationary on screen.
+    pub fn zoom_toward_cursor(&mut self, ndc_x: f64, ndc_y: f64, factor: f64) {
+        if !ndc_x.is_finite() || !ndc_y.is_finite() || !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let (s, u, f) = self.basis();
+        let dist = norm3(sub3(self.target, self.eye));
+        if dist <= 1e-12 {
+            return;
+        }
+
+        let half_h = self.target_plane_half_height();
+        let cursor_offset = add3(scale3(s, ndc_x * half_h), scale3(u, ndc_y * half_h));
+        let cursor_pt = add3(self.target, cursor_offset);
+
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let new_dist = (dist * factor).clamp(1e-3, 1e8);
+                let ratio = new_dist / dist;
+                self.target = sub3(cursor_pt, scale3(cursor_offset, ratio));
+                self.eye = sub3(self.target, scale3(f, new_dist));
+                self.ortho_half_height = (self.ortho_half_height * ratio).clamp(1e-3, 1e8);
+            }
+            ProjectionMode::Orthographic => {
+                let new_half_h = (self.ortho_half_height * factor).clamp(1e-3, 1e8);
+                let ratio = new_half_h / self.ortho_half_height;
+                self.target = sub3(cursor_pt, scale3(cursor_offset, ratio));
+                self.eye = sub3(self.target, scale3(f, dist));
+                self.ortho_half_height = new_half_h;
+            }
+        }
+    }
+
+    /// Integrates a 6-DOF [`SpaceMouseDelta`] over timestep `dt` seconds.
+    pub fn apply_spacemouse(&mut self, delta: SpaceMouseDelta, dt: f64) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let (s, u, _f) = self.basis();
+        let span = self.target_plane_half_height().max(1.0);
+        let trans_scale = dt * span;
+
+        let pan_shift = add3(
+            scale3(s, delta.tx * trans_scale),
+            scale3(u, delta.ty * trans_scale),
+        );
+        self.eye = add3(self.eye, pan_shift);
+        self.target = add3(self.target, pan_shift);
+
+        if delta.tz.is_finite() && delta.tz != 0.0 {
+            let factor = (-delta.tz * dt).exp().clamp(0.1, 10.0);
+            self.zoom_toward_cursor(0.0, 0.0, factor);
+        }
+
+        if delta.rx.is_finite() && delta.ry.is_finite() && (delta.rx != 0.0 || delta.ry != 0.0) {
+            self.orbit(delta.ry * dt, delta.rx * dt);
+        }
+
+        if delta.rz.is_finite() && delta.rz != 0.0 {
+            let (_, u_cur, f_cur) = self.basis();
+            self.up = normalize_or(rotate_axis_angle(u_cur, f_cur, delta.rz * dt), u_cur);
+        }
+    }
+
+    /// Snaps the camera orientation to a [`StandardView`], optionally framing `bbox`.
+    pub fn snap_view(&mut self, view: StandardView, bbox: Option<([f64; 3], [f64; 3])>) {
+        let (dir_to_eye, up) = match view {
+            StandardView::Front => ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Back => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Left => ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Right => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            StandardView::Top => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            StandardView::Bottom => ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0]),
+            StandardView::Isometric => (
+                normalize_or([1.0, -1.0, 1.0], [1.0, -1.0, 1.0]),
+                [0.0, 0.0, 1.0],
+            ),
+            StandardView::Trimetric => (
+                normalize_or([1.2, -1.7, 0.9], [1.0, -1.0, 1.0]),
+                [0.0, 0.0, 1.0],
+            ),
+        };
+
+        let dist = match bbox {
+            Some((min, max)) => {
+                let center = scale3(add3(min, max), 0.5);
+                let radius = (0.5 * norm3(sub3(max, min))).max(1e-3);
+                self.target = center;
+                let half_fov = (0.5 * self.fov_y).max(1e-3);
+                let d = (radius / half_fov.sin()) * 1.25;
+                self.ortho_half_height = radius * 1.15;
+                self.near = (d - radius * 3.0).max(radius * 1e-3);
+                self.far = (d + radius * 4.0).max(self.near + 100.0);
+                d
+            }
+            None => norm3(sub3(self.eye, self.target)).max(1.0),
+        };
+
+        self.eye = add3(self.target, scale3(dir_to_eye, dist));
+        self.up = up;
+    }
+
+    /// Frames the axis-aligned bounding box `[min, max]` for viewport aspect ratio `aspect`.
+    pub fn fit_bounds(&mut self, min: [f64; 3], max: [f64; 3], aspect: f64) {
+        if !is_finite3(min) || !is_finite3(max) {
+            return;
+        }
+        let aspect = sanitize_aspect(aspect);
+        let center = scale3(add3(min, max), 0.5);
+        let extent = sub3(max, min);
+        let radius = (0.5 * norm3(extent)).max(1e-3);
+        let (_, _, f) = self.basis();
+
+        let half_fov_y = (0.5 * self.fov_y).max(1e-3);
+        let tan_y = half_fov_y.tan();
+        let half_fov_x = (aspect * tan_y).atan();
+        let sin_min = half_fov_y.sin().min(half_fov_x.sin()).max(1e-3);
+        let dist = (radius / sin_min) * 1.18;
+
+        self.target = center;
+        self.eye = sub3(center, scale3(f, dist));
+        self.ortho_half_height = radius * 1.15 / aspect.min(1.0);
+        self.near = (dist - radius * 3.0).max(radius * 1e-3);
+        self.far = (dist + radius * 4.0).max(self.near + 100.0);
+    }
+
+    /// Computes the column-major 64-bit view matrix mapping world space to camera space.
+    pub fn view_matrix_f64(&self) -> [[f64; 4]; 4] {
+        self.view_matrix_shifted_f64([0.0, 0.0, 0.0])
+    }
+
+    /// Computes the column-major 64-bit WebGPU `[0, 1]` depth projection matrix.
+    pub fn proj_matrix_f64(&self, aspect: f64) -> [[f64; 4]; 4] {
+        let aspect = sanitize_aspect(aspect);
+        let near = self.near.max(1e-6);
+        let far = self.far.max(near + 1e-3);
+
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let f = 1.0 / (0.5 * self.fov_y).tan().max(1e-6);
+                let inv_nf = 1.0 / (far - near);
+                [
+                    [f / aspect, 0.0, 0.0, 0.0],
+                    [0.0, f, 0.0, 0.0],
+                    [0.0, 0.0, -far * inv_nf, -1.0],
+                    [0.0, 0.0, -(far * near) * inv_nf, 0.0],
+                ]
+            }
+            ProjectionMode::Orthographic => {
+                let hh = self.ortho_half_height.max(1e-6);
+                let hw = hh * aspect;
+                let inv_nf = 1.0 / (far - near);
+                [
+                    [1.0 / hw, 0.0, 0.0, 0.0],
+                    [0.0, 1.0 / hh, 0.0, 0.0],
+                    [0.0, 0.0, -inv_nf, 0.0],
+                    [0.0, 0.0, -near * inv_nf, 1.0],
+                ]
+            }
+        }
+    }
+
+    /// Computes the Relative-To-Eye (RTE) `f32` column-major view-projection matrix
+    /// with `origin_shift` subtracted from camera `eye` in `f64` before `f32` conversion.
+    pub fn view_proj_rte_f32(&self, origin_shift: [f64; 3], aspect: f64) -> [[f32; 4]; 4] {
+        let view = self.view_matrix_shifted_f64(origin_shift);
+        let proj = self.proj_matrix_f64(aspect);
+        let vp = mul_mat4_f64(&proj, &view);
+        [
+            [
+                vp[0][0] as f32,
+                vp[0][1] as f32,
+                vp[0][2] as f32,
+                vp[0][3] as f32,
+            ],
+            [
+                vp[1][0] as f32,
+                vp[1][1] as f32,
+                vp[1][2] as f32,
+                vp[1][3] as f32,
+            ],
+            [
+                vp[2][0] as f32,
+                vp[2][1] as f32,
+                vp[2][2] as f32,
+                vp[2][3] as f32,
+            ],
+            [
+                vp[3][0] as f32,
+                vp[3][1] as f32,
+                vp[3][2] as f32,
+                vp[3][3] as f32,
+            ],
+        ]
+    }
+
+    /// Computes the world-space picking ray `(origin, unit_dir)` at normalized device
+    /// coordinates `(ndc_x, ndc_y)` in `[-1.0, 1.0]^2` for viewport aspect `aspect`.
+    pub fn screen_ray(&self, ndc_x: f64, ndc_y: f64, aspect: f64) -> ([f64; 3], [f64; 3]) {
+        let aspect = sanitize_aspect(aspect);
+        let (s, u, f) = self.basis();
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let tan_half = (0.5 * self.fov_y).tan().max(1e-6);
+                let dir_raw = add3(
+                    f,
+                    add3(
+                        scale3(s, ndc_x * aspect * tan_half),
+                        scale3(u, ndc_y * tan_half),
+                    ),
+                );
+                (self.eye, normalize_or(dir_raw, f))
+            }
+            ProjectionMode::Orthographic => {
+                let hh = self.ortho_half_height.max(1e-6);
+                let hw = hh * aspect;
+                let origin = add3(self.eye, add3(scale3(s, ndc_x * hw), scale3(u, ndc_y * hh)));
+                (origin, f)
+            }
+        }
+    }
+
+    /// Projects a 3D world point `p` into viewport pixel coordinates `[x_px, y_px, depth_ndc]`.
+    ///
+    /// Returns `None` if `p` lies behind the near plane or outside `[0.0, 1.0]` clip depth.
+    pub fn project_point(&self, p: [f64; 3], width: u32, height: u32) -> Option<[f32; 3]> {
+        if width == 0 || height == 0 || !is_finite3(p) {
+            return None;
+        }
+        let aspect = (width as f64) / (height as f64);
+        let view = self.view_matrix_f64();
+        let proj = self.proj_matrix_f64(aspect);
+        let vp = mul_mat4_f64(&proj, &view);
+        let clip = mul_mat4_vec4(&vp, [p[0], p[1], p[2], 1.0]);
+        if !clip[3].is_finite() || clip[3] <= 1e-12 {
+            return None;
+        }
+        let ndc_x = clip[0] / clip[3];
+        let ndc_y = clip[1] / clip[3];
+        let ndc_z = clip[2] / clip[3];
+        if !ndc_x.is_finite()
+            || !ndc_y.is_finite()
+            || !ndc_z.is_finite()
+            || !(0.0..=1.0).contains(&ndc_z)
+        {
+            return None;
+        }
+        let px = ((ndc_x + 1.0) * 0.5 * (width as f64)) as f32;
+        let py = ((1.0 - ndc_y) * 0.5 * (height as f64)) as f32;
+        Some([px, py, ndc_z as f32])
+    }
+
+    /// Projects a world point to full-precision `[ndc_x, ndc_y, ndc_z]` (`None` if behind camera).
+    pub(crate) fn project_ndc_f64(&self, p: [f64; 3], aspect: f64) -> Option<[f64; 3]> {
+        if !is_finite3(p) {
+            return None;
+        }
+        let view = self.view_matrix_f64();
+        let proj = self.proj_matrix_f64(aspect);
+        let vp = mul_mat4_f64(&proj, &view);
+        let clip = mul_mat4_vec4(&vp, [p[0], p[1], p[2], 1.0]);
+        if !clip[3].is_finite() || clip[3] <= 1e-12 {
+            return None;
+        }
+        let inv_w = 1.0 / clip[3];
+        Some([clip[0] * inv_w, clip[1] * inv_w, clip[2] * inv_w])
+    }
+
+    /// Projects a world point to clip-space `[x, y, z, w]` using RTE shifted coordinates.
+    pub(crate) fn project_clip_f64(&self, p: [f64; 3], aspect: f64) -> [f64; 4] {
+        let view = self.view_matrix_f64();
+        let proj = self.proj_matrix_f64(aspect);
+        let vp = mul_mat4_f64(&proj, &view);
+        mul_mat4_vec4(&vp, [p[0], p[1], p[2], 1.0])
+    }
+
+    fn view_matrix_shifted_f64(&self, origin_shift: [f64; 3]) -> [[f64; 4]; 4] {
+        let (s, u, f) = self.basis();
+        let eye_rel = sub3(self.eye, origin_shift);
+        [
+            [s[0], u[0], -f[0], 0.0],
+            [s[1], u[1], -f[1], 0.0],
+            [s[2], u[2], -f[2], 0.0],
+            [-dot3(s, eye_rel), -dot3(u, eye_rel), dot3(f, eye_rel), 1.0],
+        ]
+    }
+
+    #[inline]
+    fn target_plane_half_height(&self) -> f64 {
+        match self.projection {
+            ProjectionMode::Perspective => {
+                let dist = norm3(sub3(self.target, self.eye)).max(1e-3);
+                dist * (0.5 * self.fov_y).tan().max(1e-6)
+            }
+            ProjectionMode::Orthographic => self.ortho_half_height.max(1e-6),
+        }
+    }
+}
+
+#[inline]
+fn sanitize_aspect(aspect: f64) -> f64 {
+    if aspect.is_finite() && aspect > 1e-6 {
+        aspect
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+pub(crate) fn is_finite3(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+pub(crate) fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+pub(crate) fn norm3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+pub(crate) fn normalize_or(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = norm3(a);
+    if len.is_finite() && len > 1e-12 {
+        [a[0] / len, a[1] / len, a[2] / len]
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+pub(crate) fn orthonormal_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let seed = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = normalize_or(cross3(seed, n), [1.0, 0.0, 0.0]);
+    let v = normalize_or(cross3(n, u), [0.0, 1.0, 0.0]);
+    (u, v)
+}
+
+fn rotate_axis_angle(v: [f64; 3], axis: [f64; 3], angle: f64) -> [f64; 3] {
+    let k = normalize_or(axis, [0.0, 0.0, 1.0]);
+    let (s, c) = angle.sin_cos();
+    let k_cross_v = cross3(k, v);
+    let k_dot_v = dot3(k, v);
+    add3(
+        add3(scale3(v, c), scale3(k_cross_v, s)),
+        scale3(k, k_dot_v * (1.0 - c)),
+    )
+}
+
+/// Multiplies two column-major 4x4 matrices `a * b`.
+pub(crate) fn mul_mat4_f64(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for (col_idx, out_col) in out.iter_mut().enumerate() {
+        for (row_idx, cell) in out_col.iter_mut().enumerate() {
+            *cell = a[0][row_idx] * b[col_idx][0]
+                + a[1][row_idx] * b[col_idx][1]
+                + a[2][row_idx] * b[col_idx][2]
+                + a[3][row_idx] * b[col_idx][3];
+        }
+    }
+    out
+}
+
+/// Multiplies a column-major 4x4 matrix by a 4-vector `m * v`.
+#[inline]
+pub(crate) fn mul_mat4_vec4(m: &[[f64; 4]; 4], v: [f64; 4]) -> [f64; 4] {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0] * v[3],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3],
+        m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[inline]
+    fn mul_mat4_f32_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
+        [
+            m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2] + m[3][0] * v[3],
+            m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2] + m[3][1] * v[3],
+            m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2] + m[3][2] * v[3],
+            m[0][3] * v[0] + m[1][3] * v[1] + m[2][3] * v[2] + m[3][3] * v[3],
+        ]
+    }
+
+    #[test]
+    fn orbit_pan_zoom_spacemouse_viewcube_and_rte_precision() -> Result<(), ViewError> {
+        let mut cam = OrbitCamera::default();
+        cam.validate()?;
+
+        // ViewCube Front snap: looking along +Y, X right, Z up.
+        cam.snap_view(
+            StandardView::Front,
+            Some(([0.0, 0.0, 0.0], [20.0, 10.0, 10.0])),
+        );
+        cam.validate()?;
+        let (s, u, f) = cam.basis();
+        assert!((s[0] - 1.0).abs() < 1e-12);
+        assert!((u[2] - 1.0).abs() < 1e-12);
+        assert!((f[1] - 1.0).abs() < 1e-12);
+
+        // Orbit around Z and pitch.
+        let eye_before = cam.eye;
+        cam.orbit(0.4, 0.2);
+        cam.validate()?;
+        assert!(norm3(sub3(cam.eye, eye_before)) > 1.0);
+        let dist_after_orbit = norm3(sub3(cam.eye, cam.target));
+        assert!((dist_after_orbit - norm3(sub3(eye_before, cam.target))).abs() < 1e-9);
+
+        // Pan keeps eye-to-target vector invariant.
+        let dir_before = sub3(cam.target, cam.eye);
+        cam.pan(0.25, -0.1);
+        let dir_after = sub3(cam.target, cam.eye);
+        assert!(norm3(sub3(dir_after, dir_before)) < 1e-9);
+
+        // Zoom toward off-center cursor keeps the cursor point fixed in NDC (aspect = 1.0).
+        cam.snap_view(
+            StandardView::Front,
+            Some(([0.0, 0.0, 0.0], [20.0, 10.0, 10.0])),
+        );
+        let (ray_o, ray_d) = cam.screen_ray(0.5, -0.25, 1.0);
+        let t_plane = dot3(sub3(cam.target, ray_o), cam.basis().2) / dot3(ray_d, cam.basis().2);
+        let p_under_cursor = add3(ray_o, scale3(ray_d, t_plane));
+        let proj_before = cam
+            .project_point(p_under_cursor, 400, 400)
+            .ok_or_else(|| ViewError::InvalidCamera("failed projection before zoom".to_string()))?;
+        cam.zoom_toward_cursor(0.5, -0.25, 0.6);
+        let proj_after = cam
+            .project_point(p_under_cursor, 400, 400)
+            .ok_or_else(|| ViewError::InvalidCamera("failed projection after zoom".to_string()))?;
+        assert!((proj_before[0] - proj_after[0]).abs() < 1e-3);
+        assert!((proj_before[1] - proj_after[1]).abs() < 1e-3);
+
+        // 6-DOF motion controller integration moves camera smoothly.
+        let eye_sm = cam.eye;
+        cam.apply_spacemouse(
+            SpaceMouseDelta {
+                tx: 0.5,
+                ty: -0.2,
+                tz: 0.3,
+                rx: 0.1,
+                ry: -0.2,
+                rz: 0.0,
+            },
+            0.016,
+        );
+        cam.validate()?;
+        assert!(norm3(sub3(cam.eye, eye_sm)) > 1e-4);
+
+        // Large-coordinate RTE precision check at 10^6 mm offset.
+        let origin_shift = [1_000_000.0, -2_000_000.0, 500_000.0];
+        let mut far_cam = OrbitCamera::default();
+        far_cam.fit_bounds(
+            add3(origin_shift, [0.0, 0.0, 0.0]),
+            add3(origin_shift, [20.0, 20.0, 20.0]),
+            16.0 / 9.0,
+        );
+        let p_world = add3(origin_shift, [7.25, 11.5, 4.75]);
+        let p_rte = [
+            (p_world[0] - origin_shift[0]) as f32,
+            (p_world[1] - origin_shift[1]) as f32,
+            (p_world[2] - origin_shift[2]) as f32,
+        ];
+        let vp_rte = far_cam.view_proj_rte_f32(origin_shift, 16.0 / 9.0);
+        let clip_rte = mul_mat4_f32_vec4(&vp_rte, [p_rte[0], p_rte[1], p_rte[2], 1.0]);
+        let ndc_rte = [
+            clip_rte[0] / clip_rte[3],
+            clip_rte[1] / clip_rte[3],
+            clip_rte[2] / clip_rte[3],
+        ];
+        let ndc_exact = far_cam
+            .project_ndc_f64(p_world, 16.0 / 9.0)
+            .ok_or_else(|| ViewError::InvalidCamera("RTE test point behind camera".to_string()))?;
+        assert!((f64::from(ndc_rte[0]) - ndc_exact[0]).abs() < 1e-4);
+        assert!((f64::from(ndc_rte[1]) - ndc_exact[1]).abs() < 1e-4);
+        assert!((f64::from(ndc_rte[2]) - ndc_exact[2]).abs() < 1e-4);
+        Ok(())
+    }
+}

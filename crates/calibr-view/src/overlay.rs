@@ -1,0 +1,646 @@
+//! Retained 2D viewport overlay draw list for active sketches, profiles, constraints, and callouts.
+
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+
+use cadr::brep::{ProfileLoop2d, ProfileSegment2d};
+use calibr_sketch::{
+    ConflictKind, EntityDofStatus, IconCullConfig, IconLodTier, Sketch2d, SketchConstraint,
+    SketchConstraintId, SketchEntityRef, SketchError, SketchSegmentKind, analyze_sketch,
+    compute_constraint_icons, extract_profiles,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::camera::OrbitCamera;
+use crate::measure::{MeasurePrecision, MeasureResult, format_distance};
+use crate::theme::{ThemeMode, ThemePalette};
+
+/// Geometric or diagnostic glyph kind for [`OverlayPrimitive::Badge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BadgeKind {
+    /// Fixed anchor constraint.
+    Fixed,
+    /// Point coincidence constraint.
+    Coincident,
+    /// Linear distance dimension constraint.
+    Distance,
+    /// Horizontal alignment constraint.
+    Horizontal,
+    /// Vertical alignment constraint.
+    Vertical,
+    /// Parallel lines constraint.
+    Parallel,
+    /// Perpendicular lines constraint.
+    Perpendicular,
+    /// Angular dimension constraint.
+    Angle,
+    /// Point-on-line or point-on-circle constraint.
+    PointOnEntity,
+    /// Tangency constraint.
+    Tangent,
+    /// Equal length or equal radius constraint.
+    Equal,
+    /// Concentric arcs or circles constraint.
+    Concentric,
+    /// Midpoint constraint.
+    Midpoint,
+    /// Mirror symmetry constraint.
+    Symmetric,
+    /// Radius dimension constraint.
+    Radius,
+    /// Broken associative projected B-Rep reference warning.
+    BrokenProjection,
+}
+
+/// Screen-space retained 2D overlay primitive rendered on top of the 3D scene.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum OverlayPrimitive {
+    /// Screen-space line segment `[px]`.
+    Line {
+        /// Start pixel `[x, y]`.
+        start: [f32; 2],
+        /// End pixel `[x, y]`.
+        end: [f32; 2],
+        /// Normalized sRGB RGBA color.
+        color: [f32; 4],
+        /// Stroke width in logical pixels.
+        width: f32,
+        /// Dashed pattern flag (used for construction geometry and extension lines).
+        dashed: bool,
+    },
+    /// Screen-space polyline `[px]`.
+    Polyline {
+        /// Ordered pixel vertices.
+        points: Vec<[f32; 2]>,
+        /// Connects last vertex back to first when `true`.
+        closed: bool,
+        /// Normalized sRGB RGBA color.
+        color: [f32; 4],
+        /// Stroke width in logical pixels.
+        width: f32,
+        /// Dashed pattern flag.
+        dashed: bool,
+    },
+    /// Screen-space circle outline or filled disc `[px]`.
+    Circle {
+        /// Center pixel `[x, y]`.
+        center: [f32; 2],
+        /// Radius in logical pixels.
+        radius: f32,
+        /// Normalized sRGB RGBA color.
+        color: [f32; 4],
+        /// Stroke width when `filled == false`.
+        width: f32,
+        /// Draws a solid disc when `true`, or an outline ring when `false`.
+        filled: bool,
+    },
+    /// Filled planar 2D polygon with optional interior holes (e.g., closed sketch profiles).
+    PolygonFill {
+        /// Outer boundary ring in logical pixels.
+        outer: Vec<[f32; 2]>,
+        /// Zero or more interior hole rings in logical pixels.
+        holes: Vec<Vec<[f32; 2]>>,
+        /// Normalized sRGB RGBA fill color.
+        color: [f32; 4],
+    },
+    /// Measurement or dimension callout with witness endpoints and formatted text label.
+    DimensionCallout {
+        /// First witness anchor in logical pixels.
+        anchor_a: [f32; 2],
+        /// Second witness anchor in logical pixels.
+        anchor_b: [f32; 2],
+        /// Label placement point in logical pixels.
+        text_pos: [f32; 2],
+        /// Formatted measurement label string.
+        label: String,
+        /// Normalized sRGB RGBA ink color.
+        color: [f32; 4],
+    },
+    /// Screen-space RGB coordinate axis triad widget.
+    TriadGizmo {
+        /// Origin pixel `[x, y]`.
+        origin: [f32; 2],
+        /// `+X` tip pixel `[x, y]`.
+        x_tip: [f32; 2],
+        /// `+Y` tip pixel `[x, y]`.
+        y_tip: [f32; 2],
+        /// `+Z` tip pixel `[x, y]`.
+        z_tip: [f32; 2],
+    },
+    /// Compact constraint or diagnostic badge centered at `pos`.
+    Badge {
+        /// Screen-space badge center `[x, y]`.
+        pos: [f32; 2],
+        /// Symbolic badge type.
+        kind: BadgeKind,
+        /// Normalized sRGB RGBA badge tint.
+        color: [f32; 4],
+        /// Compact LOD rendering toggle.
+        compact: bool,
+    },
+}
+
+/// Retained 2D overlay draw list layered cleanly over the 3D CAD viewport.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OverlayScene {
+    /// Ordered screen-space draw primitives.
+    pub primitives: Vec<OverlayPrimitive>,
+}
+
+impl OverlayScene {
+    /// Creates an empty [`OverlayScene`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            primitives: Vec::new(),
+        }
+    }
+
+    /// Removes all primitives from the overlay list.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.primitives.clear();
+    }
+
+    /// Appends a single [`OverlayPrimitive`] to the overlay draw list.
+    #[inline]
+    pub fn push(&mut self, prim: OverlayPrimitive) {
+        self.primitives.push(prim);
+    }
+
+    /// Builds an [`OverlayScene`] for an active [`Sketch2d`] using constraint DOF diagnostics,
+    /// extracted closed profile fills, broken projection markers, and LOD-culled constraint icons.
+    pub fn from_sketch(
+        sketch: &Sketch2d,
+        camera: &OrbitCamera,
+        width: u32,
+        height: u32,
+        theme: ThemeMode,
+        diag_tol: f64,
+        icon_cfg: &IconCullConfig,
+    ) -> Result<Self, SketchError> {
+        let mut scene = Self::new();
+        if width == 0 || height == 0 {
+            return Ok(scene);
+        }
+
+        let palette = ThemePalette::for_mode(theme);
+        let diag = analyze_sketch(sketch, diag_tol)?;
+
+        let mut constraint_conflict: BTreeMap<SketchConstraintId, ConflictKind> = BTreeMap::new();
+        for c_diag in &diag.conflicts {
+            constraint_conflict
+                .entry(c_diag.id)
+                .and_modify(|prev| {
+                    if c_diag.kind == ConflictKind::Inconsistent {
+                        *prev = ConflictKind::Inconsistent;
+                    }
+                })
+                .or_insert(c_diag.kind);
+        }
+
+        let mut entity_conflict: BTreeMap<SketchEntityRef, ConflictKind> = BTreeMap::new();
+        for (&cid, kind) in &constraint_conflict {
+            let Some(entry) = sketch.constraints.get(&cid) else {
+                continue;
+            };
+            for er in sketch
+                .points
+                .keys()
+                .copied()
+                .map(SketchEntityRef::Point)
+                .chain(
+                    sketch
+                        .segments
+                        .keys()
+                        .copied()
+                        .map(SketchEntityRef::Segment),
+                )
+            {
+                if entry.constraint.references_entity(er) {
+                    entity_conflict
+                        .entry(er)
+                        .and_modify(|prev| {
+                            if *kind == ConflictKind::Inconsistent {
+                                *prev = ConflictKind::Inconsistent;
+                            }
+                        })
+                        .or_insert(*kind);
+                }
+            }
+        }
+
+        // 1. Closed profile cyan tint fills (skip gracefully when sketch is still open).
+        match extract_profiles(sketch) {
+            Ok(profiles) => {
+                for region in profiles {
+                    if let Some(outer) =
+                        project_profile_loop(&region.profile.outer, sketch, camera, width, height)
+                    {
+                        let mut holes = Vec::new();
+                        for h in &region.profile.holes {
+                            if let Some(hole_pts) =
+                                project_profile_loop(h, sketch, camera, width, height)
+                            {
+                                holes.push(hole_pts);
+                            }
+                        }
+                        scene.push(OverlayPrimitive::PolygonFill {
+                            outer,
+                            holes,
+                            color: palette.sketch_profile_fill,
+                        });
+                    }
+                }
+            }
+            Err(SketchError::NoClosedProfile) => {}
+            Err(err) => return Err(err),
+        }
+
+        // 2. Sketch curve and line segments colored by DOF status / broken projection.
+        for (&sid, seg) in &sketch.segments {
+            let is_broken = sketch
+                .projected_edges
+                .get(&sid)
+                .is_some_and(|proj| proj.is_broken);
+            let color = if is_broken {
+                palette.sketch_broken
+            } else {
+                entity_color(
+                    SketchEntityRef::Segment(sid),
+                    &diag.entity_status,
+                    &entity_conflict,
+                    &palette,
+                )
+            };
+
+            let stroke_w = if seg.is_construction { 1.25 } else { 2.0 };
+            match seg.kind {
+                SketchSegmentKind::Line { start, end } => {
+                    let p0 = sketch.plane.lift_point(start);
+                    let p1 = sketch.plane.lift_point(end);
+                    if let (Some(a), Some(b)) = (
+                        camera.project_point(p0, width, height),
+                        camera.project_point(p1, width, height),
+                    ) {
+                        scene.push(OverlayPrimitive::Line {
+                            start: [a[0], a[1]],
+                            end: [b[0], b[1]],
+                            color,
+                            width: stroke_w,
+                            dashed: seg.is_construction,
+                        });
+                        if is_broken {
+                            scene.push(OverlayPrimitive::Badge {
+                                pos: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                                kind: BadgeKind::BrokenProjection,
+                                color: palette.sketch_broken,
+                                compact: false,
+                            });
+                        }
+                    }
+                }
+                SketchSegmentKind::Arc { sweep, .. } => {
+                    let n = ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(8, 48);
+                    if let Some(pts) =
+                        sample_and_project_segment(&seg.kind, n, sketch, camera, width, height)?
+                    {
+                        if is_broken && let Some(mid) = pts.get(pts.len() / 2) {
+                            scene.push(OverlayPrimitive::Badge {
+                                pos: *mid,
+                                kind: BadgeKind::BrokenProjection,
+                                color: palette.sketch_broken,
+                                compact: false,
+                            });
+                        }
+                        scene.push(OverlayPrimitive::Polyline {
+                            points: pts,
+                            closed: false,
+                            color,
+                            width: stroke_w,
+                            dashed: seg.is_construction,
+                        });
+                    }
+                }
+                SketchSegmentKind::Circle { .. } => {
+                    if let Some(pts) =
+                        sample_and_project_segment(&seg.kind, 48, sketch, camera, width, height)?
+                    {
+                        if is_broken && let Some(mid) = pts.first() {
+                            scene.push(OverlayPrimitive::Badge {
+                                pos: *mid,
+                                kind: BadgeKind::BrokenProjection,
+                                color: palette.sketch_broken,
+                                compact: false,
+                            });
+                        }
+                        scene.push(OverlayPrimitive::Polyline {
+                            points: pts,
+                            closed: true,
+                            color,
+                            width: stroke_w,
+                            dashed: seg.is_construction,
+                        });
+                    }
+                }
+                SketchSegmentKind::Nurbs(_) => {
+                    if let Some(pts) =
+                        sample_and_project_segment(&seg.kind, 32, sketch, camera, width, height)?
+                    {
+                        scene.push(OverlayPrimitive::Polyline {
+                            points: pts,
+                            closed: false,
+                            color,
+                            width: stroke_w,
+                            dashed: seg.is_construction,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Standalone sketch points.
+        for (&pid, pt) in &sketch.points {
+            let color = entity_color(
+                SketchEntityRef::Point(pid),
+                &diag.entity_status,
+                &entity_conflict,
+                &palette,
+            );
+            let p3 = sketch.plane.lift_point(pt.xy);
+            if let Some(px) = camera.project_point(p3, width, height) {
+                scene.push(OverlayPrimitive::Circle {
+                    center: [px[0], px[1]],
+                    radius: if pt.is_construction { 2.0 } else { 2.75 },
+                    color,
+                    width: 1.0,
+                    filled: true,
+                });
+            }
+        }
+
+        // 4. LOD-culled constraint badges.
+        for icon in compute_constraint_icons(sketch, icon_cfg) {
+            if icon.lod == IconLodTier::Hidden {
+                continue;
+            }
+            let Some(entry) = sketch.constraints.get(&icon.constraint_id) else {
+                continue;
+            };
+            let uv = [
+                icon.anchor_uv[0] + icon.offset_uv[0],
+                icon.anchor_uv[1] + icon.offset_uv[1],
+            ];
+            let p3 = sketch.plane.lift_point(uv);
+            let Some(px) = camera.project_point(p3, width, height) else {
+                continue;
+            };
+            let color = match constraint_conflict.get(&icon.constraint_id) {
+                Some(ConflictKind::Inconsistent) => palette.sketch_inconsistent,
+                Some(ConflictKind::Redundant) => palette.sketch_redundant,
+                None => palette.sketch_under,
+            };
+            scene.push(OverlayPrimitive::Badge {
+                pos: [px[0], px[1]],
+                kind: constraint_badge_kind(&entry.constraint),
+                color,
+                compact: icon.lod == IconLodTier::Compact,
+            });
+        }
+
+        Ok(scene)
+    }
+
+    /// Appends a formatted measurement probe line, endpoint dots, and dimension callout
+    /// for `result` in `precision`.
+    pub fn push_measure_callout(
+        &mut self,
+        result: &MeasureResult,
+        precision: MeasurePrecision,
+        camera: &OrbitCamera,
+        width: u32,
+        height: u32,
+        theme: ThemeMode,
+    ) {
+        let palette = ThemePalette::for_mode(theme);
+        let Some(pa) = camera.project_point(result.primary_point, width, height) else {
+            return;
+        };
+        let Some(pb) = camera.project_point(result.secondary_point, width, height) else {
+            return;
+        };
+        let a2 = [pa[0], pa[1]];
+        let b2 = [pb[0], pb[1]];
+        let mid = [0.5 * (a2[0] + b2[0]), 0.5 * (a2[1] + b2[1]) - 14.0];
+        let label = format_distance(result.min_distance_mm, precision);
+
+        self.push(OverlayPrimitive::Line {
+            start: a2,
+            end: b2,
+            color: palette.hover,
+            width: 1.75,
+            dashed: false,
+        });
+        self.push(OverlayPrimitive::Circle {
+            center: a2,
+            radius: 3.5,
+            color: palette.select,
+            width: 1.0,
+            filled: true,
+        });
+        self.push(OverlayPrimitive::Circle {
+            center: b2,
+            radius: 3.5,
+            color: palette.select,
+            width: 1.0,
+            filled: true,
+        });
+        self.push(OverlayPrimitive::DimensionCallout {
+            anchor_a: a2,
+            anchor_b: b2,
+            text_pos: mid,
+            label,
+            color: palette.text_fg,
+        });
+    }
+
+    /// Appends an orientation triad gizmo at `origin_px` with axis length `axis_len_px`.
+    pub fn push_triad(&mut self, camera: &OrbitCamera, origin_px: [f32; 2], axis_len_px: f32) {
+        let (s, u, _) = camera.basis();
+        let proj_axis = |axis: [f64; 3]| -> [f32; 2] {
+            let sx = (axis[0] * s[0] + axis[1] * s[1] + axis[2] * s[2]) as f32;
+            let sy = (axis[0] * u[0] + axis[1] * u[1] + axis[2] * u[2]) as f32;
+            [
+                origin_px[0] + sx * axis_len_px,
+                origin_px[1] - sy * axis_len_px,
+            ]
+        };
+        self.push(OverlayPrimitive::TriadGizmo {
+            origin: origin_px,
+            x_tip: proj_axis([1.0, 0.0, 0.0]),
+            y_tip: proj_axis([0.0, 1.0, 0.0]),
+            z_tip: proj_axis([0.0, 0.0, 1.0]),
+        });
+    }
+}
+
+fn entity_color(
+    entity: SketchEntityRef,
+    status_map: &BTreeMap<SketchEntityRef, EntityDofStatus>,
+    conflicts: &BTreeMap<SketchEntityRef, ConflictKind>,
+    palette: &ThemePalette,
+) -> [f32; 4] {
+    match status_map.get(&entity) {
+        Some(EntityDofStatus::FullyConstrained) => palette.sketch_full,
+        Some(EntityDofStatus::UnderConstrained) | None => palette.sketch_under,
+        Some(EntityDofStatus::OverConstrained) => match conflicts.get(&entity) {
+            Some(ConflictKind::Inconsistent) => palette.sketch_inconsistent,
+            Some(ConflictKind::Redundant) | None => palette.sketch_redundant,
+        },
+    }
+}
+
+fn sample_and_project_segment(
+    kind: &SketchSegmentKind,
+    steps: usize,
+    sketch: &Sketch2d,
+    camera: &OrbitCamera,
+    width: u32,
+    height: u32,
+) -> Result<Option<Vec<[f32; 2]>>, SketchError> {
+    let mut pts = Vec::with_capacity(steps + 1);
+    for k in 0..=steps {
+        let t = (k as f64) / (steps as f64);
+        let uv = kind.eval(t)?;
+        let p3 = sketch.plane.lift_point(uv);
+        let Some(px) = camera.project_point(p3, width, height) else {
+            return Ok(None);
+        };
+        pts.push([px[0], px[1]]);
+    }
+    Ok(Some(pts))
+}
+
+fn project_profile_loop(
+    lp: &ProfileLoop2d,
+    sketch: &Sketch2d,
+    camera: &OrbitCamera,
+    width: u32,
+    height: u32,
+) -> Option<Vec<[f32; 2]>> {
+    let mut pts = Vec::new();
+    for seg in &lp.segments {
+        let (t0, t1) = seg.domain();
+        let steps = match seg {
+            ProfileSegment2d::Line { .. } => 1,
+            ProfileSegment2d::Arc { sweep, .. } => {
+                ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(6, 48)
+            }
+            ProfileSegment2d::Circle { .. } => 48,
+            ProfileSegment2d::Nurbs(_) => 24,
+        };
+        for k in 0..steps {
+            let t = t0 + (t1 - t0) * ((k as f64) / (steps as f64));
+            let uv = seg.eval(t).ok()?;
+            let p3 = sketch.plane.lift_point(uv);
+            let px = camera.project_point(p3, width, height)?;
+            pts.push([px[0], px[1]]);
+        }
+    }
+    if pts.len() >= 3 { Some(pts) } else { None }
+}
+
+const fn constraint_badge_kind(c: &SketchConstraint) -> BadgeKind {
+    match c {
+        SketchConstraint::Fixed(_) => BadgeKind::Fixed,
+        SketchConstraint::Coincident(_, _) => BadgeKind::Coincident,
+        SketchConstraint::Distance(_, _, _) => BadgeKind::Distance,
+        SketchConstraint::Horizontal(_) => BadgeKind::Horizontal,
+        SketchConstraint::Vertical(_) => BadgeKind::Vertical,
+        SketchConstraint::Parallel(_, _) => BadgeKind::Parallel,
+        SketchConstraint::Perpendicular(_, _) => BadgeKind::Perpendicular,
+        SketchConstraint::Angle(_, _, _) => BadgeKind::Angle,
+        SketchConstraint::PointOnLine(_, _) | SketchConstraint::PointOnCircle(_, _) => {
+            BadgeKind::PointOnEntity
+        }
+        SketchConstraint::Tangent(_, _) => BadgeKind::Tangent,
+        SketchConstraint::EqualLength(_, _) | SketchConstraint::EqualRadius(_, _) => {
+            BadgeKind::Equal
+        }
+        SketchConstraint::Concentric(_, _) => BadgeKind::Concentric,
+        SketchConstraint::Midpoint(_, _) => BadgeKind::Midpoint,
+        SketchConstraint::Symmetric(_, _, _) => BadgeKind::Symmetric,
+        SketchConstraint::Radius(_, _) => BadgeKind::Radius,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use calibr_sketch::{PointHandle, Sketch2d, SketchConstraint, SketchError};
+
+    use super::*;
+    use crate::camera::StandardView;
+    use crate::measure::{MeasureTarget, measure_targets};
+
+    #[test]
+    fn overlay_from_closed_sketch_and_measure_callout() -> Result<(), SketchError> {
+        let mut sk = Sketch2d::xy();
+        let l0 = sk.add_line([0.0, 0.0], [20.0, 0.0], true, false)?;
+        let l1 = sk.add_line([20.0, 0.0], [20.0, 12.0], false, false)?;
+        let l2 = sk.add_line([20.0, 12.0], [0.0, 12.0], false, false)?;
+        let l3 = sk.add_line([0.0, 12.0], [0.0, 0.0], false, false)?;
+        sk.add_constraint(SketchConstraint::Coincident(
+            PointHandle::SegmentEnd(l0),
+            PointHandle::SegmentStart(l1),
+        ))?;
+        sk.add_constraint(SketchConstraint::Horizontal(l2))?;
+        sk.add_constraint(SketchConstraint::Vertical(l1))?;
+        sk.add_constraint(SketchConstraint::Vertical(l3))?;
+
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(
+            StandardView::Top,
+            Some(([-5.0, -5.0, 0.0], [25.0, 17.0, 1.0])),
+        );
+
+        let mut overlay = OverlayScene::from_sketch(
+            &sk,
+            &cam,
+            800,
+            600,
+            ThemeMode::Dark,
+            1e-9,
+            &IconCullConfig::default(),
+        )?;
+        assert!(
+            overlay
+                .primitives
+                .iter()
+                .any(|p| matches!(p, OverlayPrimitive::PolygonFill { .. }))
+        );
+        assert!(
+            overlay
+                .primitives
+                .iter()
+                .any(|p| matches!(p, OverlayPrimitive::Badge { .. }))
+        );
+
+        let m_res = measure_targets(
+            &MeasureTarget::Point([0.0, 0.0, 0.0]),
+            &MeasureTarget::Point([20.0, 0.0, 0.0]),
+        );
+        overlay.push_measure_callout(
+            &m_res,
+            MeasurePrecision::Millimetre(3),
+            &cam,
+            800,
+            600,
+            ThemeMode::Dark,
+        );
+        assert!(overlay.primitives.iter().any(|p| matches!(
+            p,
+            OverlayPrimitive::DimensionCallout { label, .. } if label == "20.000 mm"
+        )));
+        Ok(())
+    }
+}

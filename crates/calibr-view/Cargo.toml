@@ -3,15 +3,24 @@ name = "calibr-view"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "120 Hz CAD viewport controller, CAD shading modes, SAH BVH sub-element picking, and generic diff overlays for Calibr"
+description = "CAD-first 120 Hz viewport engine, shading modes, SAH BVH picking, measure, section, 2D overlay, and WGSL rasterization for Calibr"
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytemuck = { workspace = true }
 cadr = { workspace = true, default-features = false }
-numr = { workspace = true, default-features = false }
+calibr-model = { workspace = true }
+calibr-sketch = { workspace = true, default-features = false }
+png = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
+wgpu = { workspace = true, optional = true }
+
+[features]
+default = []
+wgpu = ["dep:wgpu"]
 
 [lints]
 workspace = true

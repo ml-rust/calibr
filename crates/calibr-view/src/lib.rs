@@ -1,53 +1,35 @@
-//! 120 Hz CAD viewport controller, CAD shading modes, SAH BVH sub-element
-//! picking, and generic 3D diff overlays for Calibr.
+//! CAD-first viewport engine, 256-byte GPU uniforms, SAH BVH sub-element picking,
+//! engineering measurement, multi-plane sectioning, 2D sketch overlay, and software/WGSL rasterization.
 
-use thiserror::Error;
+pub mod bvh;
+pub mod camera;
+pub mod error;
+#[cfg(feature = "wgpu")]
+pub mod gpu;
+pub mod measure;
+pub mod overlay;
+pub mod raster;
+pub mod scene;
+pub mod section;
+pub mod theme;
+pub mod uniforms;
 
-/// Errors returned by viewport rendering and picking routines.
-#[derive(Debug, Error)]
-pub enum ViewError {
-    /// Camera parameters are degenerate (e.g., coincident eye and target).
-    #[error("invalid camera state: {0}")]
-    InvalidCamera(String),
-}
-
-/// Visual shading modes supported by the CAD viewport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShadingMode {
-    /// Shaded faces with sharp analytic silhouette edges.
-    ShadedWithEdges,
-    /// Wireframe edges only.
-    Wireframe,
-    /// Hidden-line removed technical view.
-    HiddenLine,
-    /// Zebra stripe surface continuity inspection.
-    Zebra,
-    /// Gaussian and mean curvature colormap.
-    Curvature,
-    /// Draft angle analysis relative to pull direction.
-    DraftAngle,
-}
-
-/// Generic diff classification tag for 3D visual diff rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiffTag {
-    /// Geometry unchanged between revisions.
-    Unchanged,
-    /// Geometry added in the target revision.
-    Added,
-    /// Geometry removed from the base revision.
-    Removed,
-    /// Geometry modified between revisions.
-    Modified,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shading_modes_and_diff_tags_are_distinct() {
-        assert_ne!(ShadingMode::ShadedWithEdges, ShadingMode::Zebra);
-        assert_ne!(DiffTag::Added, DiffTag::Removed);
-    }
-}
+pub use bvh::{PickEntity, PickHit, SceneBvh};
+pub use camera::{NavPreset, OrbitCamera, ProjectionMode, SpaceMouseDelta, StandardView};
+pub use error::ViewError;
+#[cfg(feature = "wgpu")]
+pub use gpu::{CAD_WGSL_SHADER, GpuEdgeVertex, GpuVertex, WgpuViewportPipeline};
+pub use measure::{
+    MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
+};
+pub use overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
+pub use raster::{RenderConfig, RenderedFrame, render_scene};
+pub use scene::{
+    CadScene, DiffTag, DisplayMaterial, HoverState, SceneBody, SelectionState, ShadingMode,
+};
+pub use section::{
+    ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,
+    compute_section_cap_segments,
+};
+pub use theme::{ThemeMode, ThemePalette};
+pub use uniforms::FrameUniforms;

@@ -12,13 +12,15 @@ pub mod spec;
 pub use direct_edit::{DirectEditOp, apply_direct_edit};
 pub use error::FeatureError;
 pub use evaluator::{
-    BodyState, EvaluatorConfig, PartEvaluation, evaluate_document, evaluate_document_with_ops,
+    BodyState, DatumAxis, DatumPlane, DatumPoint, EvaluatorConfig, PartEvaluation,
+    evaluate_document, evaluate_document_with_ops,
 };
 pub use kernel::{
-    HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap, enrich_step_history,
-    kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_extrude,
-    kernel_fillet, kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid,
-    kernel_revolve, kernel_shell, kernel_variable_fillet, retarget_direct_edit_history,
+    CylinderFaceInfo, HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap,
+    enrich_step_history, kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass,
+    kernel_draft, kernel_extrude, kernel_extrude_cylinder_or_ring, kernel_fillet,
+    kernel_helix_thread, kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid,
+    kernel_revolve, kernel_rib, kernel_shell, kernel_variable_fillet, retarget_direct_edit_history,
     shift_profile_along_normal, transform_solid,
 };
 pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
@@ -27,15 +29,19 @@ pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eva
 pub use rayon;
 pub use sheet_metal::{
     BendAllowanceModel, BendCalculation, BendCollisionReport, BendDirection, BendLine2d,
-    BendStepCollision, BendTable, BendTableEntry, FlangeEdge, FlangeSpec, FlatPattern,
-    PunchProfile, ReliefKind, ReliefValidation, SheetMetalPart, VDieProfile,
-    build_sheet_metal_solid, compute_bend, preview_press_brake_sequence, unfold_sheet_metal,
+    BendStepCollision, BendTable, BendTableEntry, FlangeEdge, FlangeSpec, FlatPattern, HemKind,
+    HemSpec, JogSpec, PunchProfile, ReliefKind, ReliefValidation, SheetMetalModel, SheetMetalPart,
+    VDieProfile, build_sheet_metal_model_solid, build_sheet_metal_solid, compute_bend,
+    preview_press_brake_sequence, unfold_sheet_metal, unfold_sheet_metal_model,
     validate_corner_relief,
 };
 pub use spec::{
-    BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp, EdgeSelection, EdgeSelector,
-    ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, FilletRadiusLaw, HoleKindSpec,
-    HoleOp, LinearPatternOp, MirrorOp, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
-    NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource, RevolveOp, ShellSpec,
-    SketchFeatureOp, SketchPlaneSpec, VariableFilletSpec, parse_entity_anchor, parse_feature_op,
+    BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp, DatumAxisSource, DatumAxisSpec,
+    DatumPlaneRef, DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec, EdgeSelection,
+    EdgeSelector, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, FilletRadiusLaw,
+    HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp, NurbsLoftEndCondition,
+    NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
+    RevolveOp, RibSide, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec,
+    SheetJogSpec, ShellSpec, SketchFeatureOp, SketchPlaneSpec, VariableFilletSpec,
+    parse_entity_anchor, parse_feature_op,
 };

@@ -20,8 +20,8 @@ use calibr_model::{ContentHash, EntityAnchor, FeatureId, PtnResolution, PtnResol
 
 use crate::error::FeatureError;
 use crate::spec::{
-    FilletRadiusLaw, NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec,
-    NurbsSweepFeatureSpec,
+    DraftSpec, FilletRadiusLaw, HelixThreadSpec, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
+    NurbsSectionSpec, NurbsSweepFeatureSpec, RibSide, RibSpec,
 };
 
 const ISO_TOL: f64 = 1e-8;
@@ -33,6 +33,25 @@ struct SolidAdjacency {
     vertex_edges: BTreeMap<VertexId, BTreeSet<EdgeId>>,
     vertex_faces: BTreeMap<VertexId, BTreeSet<FaceId>>,
 }
+
+/// Analytic cylinder parameters and axial span extracted from a cylindrical B-Rep face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CylinderFaceInfo {
+    /// Point on the cylinder axis in millimeters.
+    pub origin: [f64; 3],
+    /// Unit cylinder axis direction vector.
+    pub axis: [f64; 3],
+    /// Cylinder radius in millimeters.
+    pub radius: f64,
+    /// `true` for an exterior boss cylinder, `false` for an interior bore cylinder.
+    pub is_exterior_boss: bool,
+    /// Minimum axial projection `(p - origin) . axis` over the face's vertices.
+    pub s_min: f64,
+    /// Maximum axial projection `(p - origin) . axis` over the face's vertices.
+    pub s_max: f64,
+}
+
+type PlaneFaceEntry = (FaceId, [f64; 3], [f64; 3]);
 
 /// Owned `cadr::brep` solid paired with its arena [`BrepModel`].
 #[derive(Debug, Clone)]
@@ -239,6 +258,381 @@ impl KernelSolid {
             )));
         };
         Ok((origin, face.face_normal_at(0.0, 0.0)))
+    }
+
+    /// Returns the [`SurfaceKind`] of `face_id`.
+    pub fn face_surface_kind(&self, face_id: FaceId) -> Result<SurfaceKind, FeatureError> {
+        let face = self
+            .model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+        Ok(face.surface.kind())
+    }
+
+    /// Returns `(origin, unit_axis)` for a cylindrical or conical face `face_id`.
+    pub fn face_axis_info(&self, face_id: FaceId) -> Result<([f64; 3], [f64; 3]), FeatureError> {
+        let face = self
+            .model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+        match face.surface {
+            Surface::Cylinder { origin, axis, .. } => {
+                Ok((origin, normalize3(axis, "cylinder axis")?))
+            }
+            Surface::Cone { apex, axis, .. } => Ok((apex, normalize3(axis, "cone axis")?)),
+            _ => Err(FeatureError::UnsupportedFeature(format!(
+                "face {face_id:?} is {:?}, expected Cylinder or Cone for axis extraction",
+                face.surface.kind()
+            ))),
+        }
+    }
+
+    /// Returns analytic cylinder geometry and axial span for cylindrical face `face_id`.
+    pub fn face_cylinder_info(&self, face_id: FaceId) -> Result<CylinderFaceInfo, FeatureError> {
+        let face = self
+            .model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+        let Surface::Cylinder {
+            origin,
+            axis,
+            radius,
+            ..
+        } = face.surface
+        else {
+            return Err(FeatureError::UnsupportedFeature(format!(
+                "face {face_id:?} is {:?}, expected Cylinder",
+                face.surface.kind()
+            )));
+        };
+        let a_hat = normalize3(axis, "cylinder axis")?;
+        let mut s_min = f64::INFINITY;
+        let mut s_max = f64::NEG_INFINITY;
+        for eid in self.face_edge_ids(face_id)? {
+            let edge = self
+                .model
+                .edges
+                .get(eid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {eid:?}")))?;
+            for vid in [edge.start, edge.end] {
+                let pt = vpt(&self.model, vid)?;
+                let s = dot3(sub3(pt, origin), a_hat);
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+            }
+        }
+        if !s_min.is_finite() || !s_max.is_finite() || s_max - s_min <= 1e-6 {
+            return Err(FeatureError::NonManifold(format!(
+                "cylindrical face {face_id:?} has degenerate axial span [{s_min}, {s_max}]"
+            )));
+        }
+        Ok(CylinderFaceInfo {
+            origin,
+            axis: a_hat,
+            radius,
+            is_exterior_boss: face.sense,
+            s_min,
+            s_max,
+        })
+    }
+
+    /// Deletes a fillet (`Cylinder`) or chamfer (`Plane` bevel) face `face_id` by extending
+    /// its two adjacent planar faces to their sharp intersection edge and healing the solid
+    /// directly in B-Rep topology.
+    pub fn delete_blend_face_and_heal(
+        &self,
+        face_id: FaceId,
+        origin: OriginFeature,
+    ) -> Result<Option<(KernelSolid, EvolutionHistory)>, FeatureError> {
+        let face = self
+            .model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+        if !face.inner_loops.is_empty() {
+            return Ok(None);
+        }
+        let adj_faces = self.adjacent_face_ids(face_id)?;
+        if adj_faces.len() < 2 {
+            return Ok(None);
+        }
+
+        let mut adj_planes: Vec<(FaceId, [f64; 3], [f64; 3])> = Vec::new();
+        for &afid in &adj_faces {
+            if let Ok((orig, norm)) = self.face_plane_info(afid) {
+                adj_planes.push((afid, orig, norm));
+            }
+        }
+        if adj_planes.len() < 2 {
+            return Ok(None);
+        }
+
+        let (f1_info, f2_info, a_hat) = match face.surface {
+            Surface::Cylinder { axis, .. } => {
+                let c_axis = normalize3(axis, "fillet cylinder axis")?;
+                let side_planes: Vec<(FaceId, [f64; 3], [f64; 3])> = adj_planes
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, n)| dot3(n, c_axis).abs() <= 1e-3)
+                    .collect();
+                let Some((p1, p2)) = find_non_parallel_plane_pair(&side_planes) else {
+                    return Ok(None);
+                };
+                (p1, p2, c_axis)
+            }
+            Surface::Plane { .. } => {
+                let (_, n_b) = self.face_plane_info(face_id)?;
+                let bevel_planes: Vec<(FaceId, [f64; 3], [f64; 3])> = adj_planes
+                    .iter()
+                    .copied()
+                    .filter(|&(_, _, n)| {
+                        let d = dot3(n, n_b).abs();
+                        d > 1e-3 && d < 1.0 - 1e-4
+                    })
+                    .collect();
+                let mut found = None;
+                'outer: for i in 0..bevel_planes.len() {
+                    for j in (i + 1)..bevel_planes.len() {
+                        let cross = cross3(bevel_planes[i].2, bevel_planes[j].2);
+                        let clen = norm3(cross);
+                        if clen > 1e-4 {
+                            let axis = [cross[0] / clen, cross[1] / clen, cross[2] / clen];
+                            if dot3(axis, n_b).abs() <= 1e-3 {
+                                found = Some((bevel_planes[i], bevel_planes[j], axis));
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                let Some((p1, p2, axis)) = found else {
+                    return Ok(None);
+                };
+                (p1, p2, axis)
+            }
+            _ => return Ok(None),
+        };
+
+        let (f1_id, o1, n1) = f1_info;
+        let (f2_id, o2, n2) = f2_info;
+
+        let blend_edges: Vec<EdgeId> = self.face_edge_ids(face_id)?;
+        if blend_edges.len() != 4 {
+            return Ok(None);
+        }
+        let blend_edge_set: BTreeSet<EdgeId> = blend_edges.iter().copied().collect();
+        let f1_edges: BTreeSet<EdgeId> = self.face_edge_ids(f1_id)?.into_iter().collect();
+        let f2_edges: BTreeSet<EdgeId> = self.face_edge_ids(f2_id)?.into_iter().collect();
+
+        let Some(e1) = blend_edge_set.intersection(&f1_edges).next().copied() else {
+            return Ok(None);
+        };
+        let Some(e2) = blend_edge_set.intersection(&f2_edges).next().copied() else {
+            return Ok(None);
+        };
+        if e1 == e2 {
+            return Ok(None);
+        }
+
+        let e1_rec = self
+            .model
+            .edges
+            .get(e1)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {e1:?}")))?;
+        let e2_rec = self
+            .model
+            .edges
+            .get(e2)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {e2:?}")))?;
+
+        let (v1_lo, v1_hi) = if dot3(vpt(&self.model, e1_rec.start)?, a_hat)
+            <= dot3(vpt(&self.model, e1_rec.end)?, a_hat)
+        {
+            (e1_rec.start, e1_rec.end)
+        } else {
+            (e1_rec.end, e1_rec.start)
+        };
+        let (v2_lo, v2_hi) = if dot3(vpt(&self.model, e2_rec.start)?, a_hat)
+            <= dot3(vpt(&self.model, e2_rec.end)?, a_hat)
+        {
+            (e2_rec.start, e2_rec.end)
+        } else {
+            (e2_rec.end, e2_rec.start)
+        };
+
+        let s_lo = dot3(vpt(&self.model, v1_lo)?, a_hat);
+        let s_hi = dot3(vpt(&self.model, v1_hi)?, a_hat);
+        if (s_hi - s_lo).abs() <= 1e-6 {
+            return Ok(None);
+        }
+
+        let d1 = dot3(n1, o1);
+        let d2 = dot3(n2, o2);
+        let Some(p_sharp_lo) = solve_3x3_planes(n1, d1, n2, d2, a_hat, s_lo) else {
+            return Ok(None);
+        };
+        let Some(p_sharp_hi) = solve_3x3_planes(n1, d1, n2, d2, a_hat, s_hi) else {
+            return Ok(None);
+        };
+
+        // Rebuild BrepModel contracting (v1_lo, v2_lo) -> v_sharp_lo, (v1_hi, v2_hi) -> v_sharp_hi,
+        // (e1, e2) -> e_sharp, dropping the 2 cap blend edges and face_id.
+        let mut dst = BrepModel::new();
+        let (new_solid, new_shell) = dst.create_solid_shell();
+        let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+        let v_sharp_lo = dst.add_vertex(p_sharp_lo)?;
+        let v_sharp_hi = dst.add_vertex(p_sharp_hi)?;
+        v_map.insert(v1_lo, v_sharp_lo);
+        v_map.insert(v2_lo, v_sharp_lo);
+        v_map.insert(v1_hi, v_sharp_hi);
+        v_map.insert(v2_hi, v_sharp_hi);
+
+        let moved_old_verts: BTreeSet<VertexId> =
+            [v1_lo, v2_lo, v1_hi, v2_hi].into_iter().collect();
+        for old_vid in self.vertex_ids() {
+            if v_map.contains_key(&old_vid) {
+                continue;
+            }
+            let old_v =
+                self.model.vertices.get(old_vid).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing vertex {old_vid:?}"))
+                })?;
+            let new_vid = dst.vertices.insert(Vertex {
+                point: old_v.point,
+                exact: old_v.exact.clone(),
+            });
+            v_map.insert(old_vid, new_vid);
+        }
+
+        let sharp_dir = sub3(p_sharp_hi, p_sharp_lo);
+        let sharp_len = norm3(sharp_dir);
+        let e_sharp = dst.add_edge(
+            v_sharp_lo,
+            v_sharp_hi,
+            Curve::line(p_sharp_lo, sharp_dir)?,
+            (0.0, sharp_len),
+        );
+
+        let mut e_map: BTreeMap<EdgeId, Option<(EdgeId, bool)>> = BTreeMap::new();
+        for old_eid in self.edge_ids() {
+            let old_e =
+                self.model.edges.get(old_eid).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing edge {old_eid:?}"))
+                })?;
+            if old_eid == e1 || old_eid == e2 {
+                let flip = v_map[&old_e.start] == v_sharp_hi;
+                e_map.insert(old_eid, Some((e_sharp, flip)));
+                continue;
+            }
+            let ns = v_map[&old_e.start];
+            let ne = v_map[&old_e.end];
+            if ns == ne {
+                // Collapsed blend end-cap arc/line edge.
+                e_map.insert(old_eid, None);
+                continue;
+            }
+            let touched =
+                moved_old_verts.contains(&old_e.start) || moved_old_verts.contains(&old_e.end);
+            let new_eid = if touched {
+                let ps = vpt(&dst, ns)?;
+                let pe = vpt(&dst, ne)?;
+                let d = sub3(pe, ps);
+                let l = norm3(d);
+                if !l.is_finite() || l <= 1e-6 {
+                    return Ok(None);
+                }
+                dst.add_edge(ns, ne, Curve::line(ps, d)?, (0.0, l))
+            } else {
+                dst.add_edge(ns, ne, old_e.curve.clone(), old_e.t_range)
+            };
+            e_map.insert(old_eid, Some((new_eid, false)));
+        }
+
+        let mut f_map: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+        for old_fid in self.face_ids() {
+            if old_fid == face_id {
+                continue;
+            }
+            let old_face =
+                self.model.faces.get(old_fid).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing face {old_fid:?}"))
+                })?;
+            let outer_ces = self.model.loop_coedges(old_face.outer_loop)?;
+            let mut mapped_outer = Vec::with_capacity(outer_ces.len());
+            for ce_id in outer_ces {
+                let ce = self.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                if let Some((new_eid, flip)) = e_map[&ce.edge] {
+                    let is_planar = old_face.surface.kind() == SurfaceKind::Plane;
+                    let pc = if is_planar { None } else { ce.pcurve.clone() };
+                    mapped_outer.push((new_eid, ce.sense ^ flip, pc));
+                }
+            }
+            let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
+            for &in_lid in &old_face.inner_loops {
+                let ces = self.model.loop_coedges(in_lid)?;
+                let mut inner_vec = Vec::with_capacity(ces.len());
+                for ce_id in ces {
+                    let ce = self.model.coedges.get(ce_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                    })?;
+                    if let Some((new_eid, flip)) = e_map[&ce.edge] {
+                        let is_planar = old_face.surface.kind() == SurfaceKind::Plane;
+                        let pc = if is_planar { None } else { ce.pcurve.clone() };
+                        inner_vec.push((new_eid, ce.sense ^ flip, pc));
+                    }
+                }
+                mapped_inners.push(inner_vec);
+            }
+            let new_fid = dst.add_face_with_loops(
+                new_shell,
+                old_face.surface.clone(),
+                old_face.sense,
+                &mapped_outer,
+                &mapped_inners,
+            )?;
+            f_map.insert(old_fid, new_fid);
+        }
+
+        let out = KernelSolid::new(dst, new_solid)?;
+        out.validate()?;
+
+        let mut hist = EvolutionHistory::new();
+        hist.push_face(FaceEvolution {
+            source: TopoTag::from_face(0, face_id),
+            kind: EvolutionKind::Deleted,
+            results: Vec::new(),
+            signature: self.face_signature(face_id).ok(),
+        });
+        for (&old_fid, &new_fid) in &f_map {
+            hist.push_face(FaceEvolution {
+                source: TopoTag::from_face(0, old_fid),
+                kind: EvolutionKind::Modified,
+                results: vec![new_fid],
+                signature: self.face_signature(old_fid).ok(),
+            });
+        }
+        for (&old_eid, mapped) in &e_map {
+            match mapped {
+                Some((new_eid, _)) => hist.push_edge(EdgeEvolution {
+                    source: TopoTag::from_edge(0, old_eid),
+                    kind: EvolutionKind::Modified,
+                    results: vec![*new_eid],
+                    signature: None,
+                }),
+                None => hist.push_edge(EdgeEvolution {
+                    source: TopoTag::from_edge(0, old_eid),
+                    kind: EvolutionKind::Deleted,
+                    results: Vec::new(),
+                    signature: None,
+                }),
+            }
+        }
+        let _ = origin;
+        Ok(Some((out, hist)))
     }
 
     /// Extracts an oriented [`Profile2d`] and outward unit normal for planar face `face_id`.
@@ -2367,7 +2761,7 @@ pub fn kernel_nurbs_sweep(
     Ok((ks, hist))
 }
 
-/// Lofts a closed manifold NURBS solid through ordered closed 3D sections.
+/// Lofts a closed manifold NURBS solid through ordered closed 3D sections and optional guide rails.
 pub fn kernel_nurbs_loft(
     spec: &NurbsLoftFeatureSpec,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
@@ -2381,17 +2775,590 @@ pub fn kernel_nurbs_loft(
     for sec in &spec.sections {
         sections.push(build_closed_nurbs_curve(sec)?);
     }
+    let mut guides = Vec::with_capacity(spec.guides.len());
+    for guide_pts in &spec.guides {
+        guides.push(build_spine_nurbs_curve(guide_pts, false)?);
+    }
     let nurbs_spec = NurbsLoftSpec {
         sections,
         start_condition: to_cadr_end_condition(spec.start_condition),
         end_condition: to_cadr_end_condition(spec.end_condition),
-        guides: Vec::new(),
+        guides,
     };
     let mut model = BrepModel::new();
     let (solid, hist) = loft_nurbs_solid(&mut model, &nurbs_spec)?;
     let ks = KernelSolid::new(model, solid)?;
     ks.validate()?;
     Ok((ks, hist))
+}
+
+/// Applies a planar face draft angle along `pull_direction` relative to `neutral_origin`
+/// on `draft_face_ids` (or all planar side faces perpendicular to `pull_direction` when empty).
+pub fn kernel_draft(
+    target: &KernelSolid,
+    spec: &DraftSpec,
+    neutral_origin: [f64; 3],
+    pull_direction: [f64; 3],
+    draft_face_ids: &[FaceId],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !spec.angle_deg.is_finite() || spec.angle_deg.abs() >= 89.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "draft angle_deg must be finite and in (-89, 89), got {}",
+            spec.angle_deg
+        )));
+    }
+    check_finite3(neutral_origin, "draft neutral plane origin")?;
+    let d_hat = normalize3(pull_direction, "draft pull direction")?;
+
+    if spec.angle_deg.abs() <= 1e-9 {
+        return transform_solid(target, &KernelTransform::identity(), origin);
+    }
+
+    let all_faces = target.face_ids();
+    let draft_set: BTreeSet<FaceId> = if draft_face_ids.is_empty() {
+        let mut auto = BTreeSet::new();
+        for &fid in &all_faces {
+            if let Ok((_, n)) = target.face_plane_info(fid)
+                && dot3(n, d_hat).abs() <= 1e-3
+            {
+                auto.insert(fid);
+            }
+        }
+        auto
+    } else {
+        let mut sel = BTreeSet::new();
+        for &fid in draft_face_ids {
+            let _ = target.face_plane_info(fid)?;
+            sel.insert(fid);
+        }
+        sel
+    };
+
+    if draft_set.is_empty() {
+        return Err(FeatureError::InvalidParameter(
+            "draft found no planar side faces to taper".to_string(),
+        ));
+    }
+
+    let alpha = spec.angle_deg.to_radians();
+    let (sin_a, cos_a) = alpha.sin_cos();
+
+    // Compute updated (plane_origin, outward_normal, d = n . origin) for every planar face.
+    let mut new_planes: BTreeMap<FaceId, ([f64; 3], [f64; 3], f64)> = BTreeMap::new();
+    for &fid in &all_faces {
+        let (orig, n_f) = target.face_plane_info(fid)?;
+        if draft_set.contains(&fid) {
+            let nd = dot3(n_f, d_hat);
+            let u_raw = sub3(d_hat, scale3(n_f, nd));
+            let u_hat = normalize3(u_raw, "draft face tilt vector")?;
+            let n_new = normalize3(
+                add3(scale3(n_f, cos_a), scale3(u_hat, sin_a)),
+                "drafted face normal",
+            )?;
+            // Point on the hinge line intersecting original face plane and neutral plane.
+            let t_hat = normalize3(cross3(d_hat, n_f), "draft hinge line")?;
+            let hinge_pt = solve_3x3_planes(
+                n_f,
+                dot3(n_f, orig),
+                d_hat,
+                dot3(d_hat, neutral_origin),
+                t_hat,
+                dot3(t_hat, orig),
+            )
+            .ok_or_else(|| {
+                FeatureError::InvalidParameter(format!(
+                    "draft face {fid:?} is parallel to the neutral plane"
+                ))
+            })?;
+            new_planes.insert(fid, (hinge_pt, n_new, dot3(n_new, hinge_pt)));
+        } else {
+            new_planes.insert(fid, (orig, n_f, dot3(n_f, orig)));
+        }
+    }
+
+    let adj = collect_adjacency(target)?;
+    let old_verts = target.vertex_ids();
+    let old_edges = target.edge_ids();
+
+    let mut new_v_pts: BTreeMap<VertexId, [f64; 3]> = BTreeMap::new();
+    for &vid in &old_verts {
+        let old_pt = vpt(&target.model, vid)?;
+        let Some(inc_f) = adj.vertex_faces.get(&vid) else {
+            new_v_pts.insert(vid, old_pt);
+            continue;
+        };
+        if inc_f.iter().all(|fid| !draft_set.contains(fid)) {
+            new_v_pts.insert(vid, old_pt);
+            continue;
+        }
+        let inc_list: Vec<FaceId> = inc_f.iter().copied().collect();
+        let mut best_triple: Option<(f64, [f64; 3])> = None;
+        for i in 0..inc_list.len() {
+            for j in (i + 1)..inc_list.len() {
+                for k in (j + 1)..inc_list.len() {
+                    let (_, n1, d1) = new_planes[&inc_list[i]];
+                    let (_, n2, d2) = new_planes[&inc_list[j]];
+                    let (_, n3, d3) = new_planes[&inc_list[k]];
+                    let det = dot3(n1, cross3(n2, n3)).abs();
+                    if det > 1e-8
+                        && best_triple.is_none_or(|(best_det, _)| det > best_det)
+                        && let Some(pt) = solve_3x3_planes(n1, d1, n2, d2, n3, d3)
+                    {
+                        best_triple = Some((det, pt));
+                    }
+                }
+            }
+        }
+        let Some((_, solved_pt)) = best_triple else {
+            return Err(FeatureError::NonManifold(format!(
+                "draft vertex {vid:?} cannot be resolved from incident planes"
+            )));
+        };
+        for &fid in &inc_list {
+            let (_, n_k, d_k) = new_planes[&fid];
+            if (dot3(n_k, solved_pt) - d_k).abs() > 1e-4 {
+                return Err(FeatureError::NonManifold(format!(
+                    "draft angle produces over-constrained non-coincident vertex {vid:?}"
+                )));
+            }
+        }
+        new_v_pts.insert(vid, solved_pt);
+    }
+
+    // Rebuild BrepModel with updated vertices, line edges, and drafted planar faces.
+    let mut dst = BrepModel::new();
+    let (new_solid, new_shell) = dst.create_solid_shell();
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    let mut f_map: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+
+    for &old_vid in &old_verts {
+        let new_vid = dst.add_vertex(new_v_pts[&old_vid])?;
+        v_map.insert(old_vid, new_vid);
+    }
+
+    for &old_eid in &old_edges {
+        let old_e = target
+            .model
+            .edges
+            .get(old_eid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {old_eid:?}")))?;
+        let ns = v_map[&old_e.start];
+        let ne = v_map[&old_e.end];
+        let ps = vpt(&dst, ns)?;
+        let pe = vpt(&dst, ne)?;
+        let dir = sub3(pe, ps);
+        let len = norm3(dir);
+        if !len.is_finite() || len <= 1e-6 {
+            return Err(FeatureError::NonManifold(format!(
+                "draft collapsed edge {old_eid:?} to length {len}"
+            )));
+        }
+        let new_eid = dst.add_edge(ns, ne, Curve::line(ps, dir)?, (0.0, len));
+        e_map.insert(old_eid, new_eid);
+    }
+
+    for &old_fid in &all_faces {
+        let old_face = target
+            .model
+            .faces
+            .get(old_fid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {old_fid:?}")))?;
+        let (p_orig, n_new, _) = new_planes[&old_fid];
+        let (u_axis, _) = orthonormal_basis_from_normal(n_new)?;
+        let surf = Surface::plane_with_u(p_orig, n_new, u_axis)?;
+
+        let outer_ces = target.model.loop_coedges(old_face.outer_loop)?;
+        let mut mapped_outer = Vec::with_capacity(outer_ces.len());
+        for ce_id in outer_ces {
+            let ce =
+                target.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+            mapped_outer.push((e_map[&ce.edge], ce.sense, None));
+        }
+
+        let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
+        for &in_lid in &old_face.inner_loops {
+            let ces = target.model.loop_coedges(in_lid)?;
+            let mut inner_vec = Vec::with_capacity(ces.len());
+            for ce_id in ces {
+                let ce = target.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                inner_vec.push((e_map[&ce.edge], ce.sense, None));
+            }
+            mapped_inners.push(inner_vec);
+        }
+
+        let new_fid =
+            dst.add_face_with_loops(new_shell, surf, true, &mapped_outer, &mapped_inners)?;
+        f_map.insert(old_fid, new_fid);
+    }
+
+    let out = KernelSolid::new(dst, new_solid)?;
+    out.validate()?;
+    let hist = build_transform_history(target, &out, &f_map, &e_map, &v_map, origin)?;
+    Ok((out, hist))
+}
+
+/// Builds a structural rib/web solid from `spec` on `resolved_plane`, unions it into
+/// `target_solid`, and returns the combined solid and Boolean evolution history.
+pub fn kernel_rib(
+    target_solid: &KernelSolid,
+    spec: &RibSpec,
+    resolved_plane: &crate::spec::SketchPlaneSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory, EvolutionHistory), FeatureError> {
+    if !spec.thickness_mm.is_finite() || spec.thickness_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "rib thickness_mm must be finite and positive, got {}",
+            spec.thickness_mm
+        )));
+    }
+    if spec.profile_points_uv_mm.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "rib profile requires at least 2 points, got {}",
+            spec.profile_points_uv_mm.len()
+        )));
+    }
+    let sp = resolved_plane.to_sketch_plane()?;
+    let plane_origin = sp.origin;
+    let u_axis = sp.u_axis;
+    let v_axis = sp.v_axis;
+
+    let poly_uv = close_rib_profile_polygon(
+        target_solid,
+        &spec.profile_points_uv_mm,
+        spec.extrude_dir_uv,
+        plane_origin,
+        u_axis,
+        v_axis,
+    )?;
+
+    let outer = ProfileLoop2d::polygon(&poly_uv)?;
+    let base_prof = Profile2d::new(plane_origin, u_axis, v_axis, outer, Vec::new())?;
+    let (extrude_prof, symmetric) = match spec.side {
+        RibSide::MidPlane => (base_prof, true),
+        RibSide::Positive => (base_prof, false),
+        RibSide::Negative => (
+            shift_profile_along_normal(&base_prof, -spec.thickness_mm)?,
+            false,
+        ),
+    };
+
+    let (rib_solid, rib_hist) = kernel_extrude(
+        &extrude_prof,
+        ExtrudeConfig::new(spec.thickness_mm, symmetric, origin),
+    )?;
+    let (out_solid, bool_hist) = kernel_boolean(target_solid, &rib_solid, BooleanOp::Union)?;
+    out_solid.validate()?;
+    Ok((out_solid, rib_hist, bool_hist))
+}
+
+fn close_rib_profile_polygon(
+    target_solid: &KernelSolid,
+    pts: &[[f64; 2]],
+    extrude_dir_uv: Option<[f64; 2]>,
+    plane_origin: [f64; 3],
+    u_axis: [f64; 3],
+    v_axis: [f64; 3],
+) -> Result<Vec<[f64; 2]>, FeatureError> {
+    let mut clean = pts.to_vec();
+    if clean.len() >= 3
+        && let (Some(&first), Some(&last)) = (clean.first(), clean.last())
+        && (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-6
+    {
+        clean.pop();
+        return orient_polygon_ccw(clean);
+    }
+
+    // Project target solid bounding box corners onto the rib plane to locate body support.
+    let (bb_min, bb_max) = target_solid.bounding_box()?;
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for &x in &[bb_min[0], bb_max[0]] {
+        for &y in &[bb_min[1], bb_max[1]] {
+            for &z in &[bb_min[2], bb_max[2]] {
+                let uv = project_uv([x, y, z], plane_origin, u_axis, v_axis);
+                u_min = u_min.min(uv[0]);
+                u_max = u_max.max(uv[0]);
+                v_min = v_min.min(uv[1]);
+                v_max = v_max.max(uv[1]);
+            }
+        }
+    }
+    if clean.len() == 2 {
+        let p0 = clean[0];
+        let p1 = clean[1];
+        let du = (p1[0] - p0[0]).abs();
+        let dv = (p1[1] - p0[1]).abs();
+        if du > 1e-6 && dv > 1e-6 {
+            // Diagonal gusset rib: pick the right-angle closing corner closest to target body faces.
+            let c1 = [p0[0], p1[1]];
+            let c2 = [p1[0], p0[1]];
+            let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+            let corner = if let Some(dir) = extrude_dir_uv {
+                let d1 = (c1[0] - mid[0]) * dir[0] + (c1[1] - mid[1]) * dir[1];
+                let d2 = (c2[0] - mid[0]) * dir[0] + (c2[1] - mid[1]) * dir[1];
+                if d1 >= d2 { c1 } else { c2 }
+            } else {
+                let to_3d = |uv: [f64; 2]| -> [f64; 3] {
+                    [
+                        plane_origin[0] + uv[0] * u_axis[0] + uv[1] * v_axis[0],
+                        plane_origin[1] + uv[0] * u_axis[1] + uv[1] * v_axis[1],
+                        plane_origin[2] + uv[0] * u_axis[2] + uv[1] * v_axis[2],
+                    ]
+                };
+                let d1 = min_dist_to_solid_faces(target_solid, to_3d(c1));
+                let d2 = min_dist_to_solid_faces(target_solid, to_3d(c2));
+                if d1 <= d2 { c1 } else { c2 }
+            };
+            return orient_polygon_ccw(vec![p0, p1, corner]);
+        }
+    }
+
+    // Horizontal, vertical, or multi-segment open polyline: project ends along `extrude_dir_uv`
+    // (defaulting to `[0, -1]`) down to the body bounding-box boundary.
+    let dir = extrude_dir_uv.unwrap_or([0.0, -1.0]);
+    let dlen = dir[0].hypot(dir[1]);
+    if !dlen.is_finite() || dlen <= 1e-12 {
+        return Err(FeatureError::InvalidParameter(
+            "rib extrude_dir_uv must be non-zero".to_string(),
+        ));
+    }
+    let dir_u = [dir[0] / dlen, dir[1] / dlen];
+    let first = clean[0];
+    let last = clean[clean.len() - 1];
+    let ext_dist = ((u_max - u_min).hypot(v_max - v_min)).max(1.0);
+    let proj_end = |p: [f64; 2]| -> [f64; 2] {
+        let mut t = ext_dist;
+        if dir_u[0] < -1e-9 {
+            t = t.min(((u_min - p[0]) / dir_u[0]).max(0.0));
+        } else if dir_u[0] > 1e-9 {
+            t = t.min(((u_max - p[0]) / dir_u[0]).max(0.0));
+        }
+        if dir_u[1] < -1e-9 {
+            t = t.min(((v_min - p[1]) / dir_u[1]).max(0.0));
+        } else if dir_u[1] > 1e-9 {
+            t = t.min(((v_max - p[1]) / dir_u[1]).max(0.0));
+        }
+        [p[0] + t * dir_u[0], p[1] + t * dir_u[1]]
+    };
+    clean.push(proj_end(last));
+    clean.push(proj_end(first));
+    orient_polygon_ccw(clean)
+}
+
+fn min_dist_to_solid_faces(solid: &KernelSolid, pt: [f64; 3]) -> f64 {
+    let mut best = f64::INFINITY;
+    for fid in solid.face_ids() {
+        if let Ok(sig) = solid.face_signature(fid) {
+            best = best.min(norm3(sub3(sig.centroid, pt)));
+        }
+    }
+    for vid in solid.vertex_ids() {
+        if let Ok(v) = vpt(&solid.model, vid) {
+            best = best.min(norm3(sub3(v, pt)));
+        }
+    }
+    best
+}
+
+fn orient_polygon_ccw(mut pts: Vec<[f64; 2]>) -> Result<Vec<[f64; 2]>, FeatureError> {
+    if pts.len() < 3 {
+        return Err(FeatureError::InvalidParameter(
+            "closed rib polygon requires at least 3 vertices".to_string(),
+        ));
+    }
+    let mut area2 = 0.0_f64;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        area2 += a[0] * b[1] - a[1] * b[0];
+    }
+    if area2.abs() <= 1e-9 {
+        return Err(FeatureError::InvalidParameter(
+            "rib profile polygon has zero area".to_string(),
+        ));
+    }
+    if area2 < 0.0 {
+        pts.reverse();
+    }
+    Ok(pts)
+}
+
+/// Sweeps a parametric helical thread solid along a cylindrical axis via `sweep_nurbs_solid`.
+pub fn kernel_helix_thread(
+    spec: &HelixThreadSpec,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(spec.axis_origin_mm, "helix axis_origin_mm")?;
+    let a_hat = normalize3(spec.axis_dir, "helix axis_dir")?;
+    if !spec.pitch_mm.is_finite() || spec.pitch_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix pitch_mm must be finite and positive, got {}",
+            spec.pitch_mm
+        )));
+    }
+    if !spec.turns.is_finite() || spec.turns <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix turns must be finite and positive, got {}",
+            spec.turns
+        )));
+    }
+    if !spec.minor_radius_mm.is_finite() || spec.minor_radius_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix minor_radius_mm must be finite and positive, got {}",
+            spec.minor_radius_mm
+        )));
+    }
+    if !spec.major_radius_mm.is_finite() || spec.major_radius_mm <= spec.minor_radius_mm {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix major_radius_mm ({}) must exceed minor_radius_mm ({})",
+            spec.major_radius_mm, spec.minor_radius_mm
+        )));
+    }
+
+    let (e1, e2) = orthonormal_basis_from_normal(a_hat)?;
+    let r_mid = 0.5 * (spec.major_radius_mm + spec.minor_radius_mm);
+    let r_prof = (0.5 * (spec.major_radius_mm - spec.minor_radius_mm)).min(0.35 * spec.pitch_mm);
+    if r_prof <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix thread profile radius ({r_prof}) is too small"
+        )));
+    }
+
+    let n_pts = ((spec.turns * 16.0).ceil() as usize).max(16);
+    let hand = if spec.right_handed { 1.0 } else { -1.0 };
+    let mut spine_pts = Vec::with_capacity(n_pts + 1);
+    for i in 0..=n_pts {
+        let u = (i as f64) / (n_pts as f64);
+        let theta = hand * TAU * spec.turns * u;
+        let z = spec.pitch_mm * spec.turns * u;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let pt = [
+            spec.axis_origin_mm[0] + r_mid * (cos_t * e1[0] + sin_t * e2[0]) + z * a_hat[0],
+            spec.axis_origin_mm[1] + r_mid * (cos_t * e1[1] + sin_t * e2[1]) + z * a_hat[1],
+            spec.axis_origin_mm[2] + r_mid * (cos_t * e1[2] + sin_t * e2[2]) + z * a_hat[2],
+        ];
+        spine_pts.push(pt);
+    }
+
+    let spine = NurbsCurve::interpolate(&spine_pts, 3).map_err(BrepError::from)?;
+    let profile = NurbsCurve::circle_arc(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        r_prof,
+        0.0,
+        TAU,
+    )
+    .map_err(BrepError::from)?;
+
+    let spine_samples = if spec.spine_samples == 0 {
+        ((spec.turns * 24.0).ceil() as usize).max(24)
+    } else {
+        spec.spine_samples
+    };
+
+    let nurbs_spec = NurbsSweepSpec {
+        profile,
+        spine,
+        spine_samples,
+    };
+    let mut model = BrepModel::new();
+    let (solid, hist) = sweep_nurbs_solid(&mut model, &nurbs_spec)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Constructs an extruded cylinder or annular ring along `(origin, axis)` spanning `[s_min, s_max]`.
+pub fn kernel_extrude_cylinder_or_ring(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    s_min: f64,
+    s_max: f64,
+    outer_radius: f64,
+    inner_radius: Option<f64>,
+    feat_origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let a_hat = normalize3(axis, "cylinder axis")?;
+    let height = s_max - s_min;
+    if !height.is_finite() || height <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "cylinder height must be positive, got {height}"
+        )));
+    }
+    let (u_axis, v_axis) = orthonormal_basis_from_normal(a_hat)?;
+    let base_origin = add3(origin, scale3(a_hat, s_min));
+    let outer = ProfileLoop2d::circle([0.0, 0.0], outer_radius)?;
+    let holes = match inner_radius {
+        Some(r_in) => vec![ProfileLoop2d::circle([0.0, 0.0], r_in)?],
+        None => Vec::new(),
+    };
+    let prof = Profile2d::new(base_origin, u_axis, v_axis, outer, holes)?;
+    kernel_extrude(&prof, ExtrudeConfig::new(height, false, feat_origin))
+}
+
+fn find_non_parallel_plane_pair(
+    planes: &[PlaneFaceEntry],
+) -> Option<(PlaneFaceEntry, PlaneFaceEntry)> {
+    for i in 0..planes.len() {
+        for j in (i + 1)..planes.len() {
+            if norm3(cross3(planes[i].2, planes[j].2)) > 1e-4 {
+                return Some((planes[i], planes[j]));
+            }
+        }
+    }
+    None
+}
+
+fn solve_3x3_planes(
+    n1: [f64; 3],
+    d1: f64,
+    n2: [f64; 3],
+    d2: f64,
+    n3: [f64; 3],
+    d3: f64,
+) -> Option<[f64; 3]> {
+    let c23 = cross3(n2, n3);
+    let det = dot3(n1, c23);
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    let c31 = cross3(n3, n1);
+    let c12 = cross3(n1, n2);
+    let inv = 1.0 / det;
+    Some([
+        (d1 * c23[0] + d2 * c31[0] + d3 * c12[0]) * inv,
+        (d1 * c23[1] + d2 * c31[1] + d3 * c12[1]) * inv,
+        (d1 * c23[2] + d2 * c31[2] + d3 * c12[2]) * inv,
+    ])
+}
+
+fn orthonormal_basis_from_normal(n: [f64; 3]) -> Result<([f64; 3], [f64; 3]), FeatureError> {
+    let ref_vec = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = normalize3(cross3(ref_vec, n), "orthonormal basis u")?;
+    let v = normalize3(cross3(n, u), "orthonormal basis v")?;
+    Ok((u, v))
+}
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
 }
 
 fn to_cadr_radius_law(law: &FilletRadiusLaw) -> RadiusLaw {
@@ -2515,6 +3482,14 @@ pub enum HistoryRoleKind {
     Sweep,
     /// Curved NURBS solid loft operation.
     Loft,
+    /// Planar side-face draft operation.
+    Draft,
+    /// Structural rib or web operation.
+    Rib,
+    /// Helical thread sweep operation.
+    Helix,
+    /// Sheet-metal flange, hem, or jog operation.
+    SheetMetal,
 }
 
 /// Rewrites `hist` after a signed direct-edit Boolean so `target_face_id` (`source = 0`)
@@ -2801,10 +3776,15 @@ const fn generated_role(role_kind: HistoryRoleKind, b_slot: u32, index: u32) -> 
             b_slot,
             branch: index,
         },
-        HistoryRoleKind::DirectEdit | HistoryRoleKind::Shell | HistoryRoleKind::Offset => {
-            LocalRole::Body { index }
-        }
-        HistoryRoleKind::Sweep | HistoryRoleKind::Loft => LocalRole::Side { index },
+        HistoryRoleKind::DirectEdit
+        | HistoryRoleKind::Shell
+        | HistoryRoleKind::Offset
+        | HistoryRoleKind::Draft
+        | HistoryRoleKind::SheetMetal => LocalRole::Body { index },
+        HistoryRoleKind::Sweep
+        | HistoryRoleKind::Loft
+        | HistoryRoleKind::Rib
+        | HistoryRoleKind::Helix => LocalRole::Side { index },
     }
 }
 

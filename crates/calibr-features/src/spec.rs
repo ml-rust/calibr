@@ -1,7 +1,7 @@
 //! Typed parametric feature specifications and CST-to-feature parser.
 
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cadr::brep::{EntityKind, LocalRole, OriginFeature, PersistentRef, Profile2d};
 use calibr_model::{
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::direct_edit::DirectEditOp;
 use crate::error::FeatureError;
+use crate::sheet_metal::{BendAllowanceModel, BendDirection, FlangeEdge, HemKind, ReliefKind};
 
 /// Body destination policy for generative or patterned features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -23,7 +24,7 @@ pub enum FeatureTargetBody {
 }
 
 /// Supporting 3D plane specification for inline sketch profiles.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SketchPlaneSpec {
     /// Global XY plane translated along Z by `z_mm`.
     Xy {
@@ -49,6 +50,11 @@ pub enum SketchPlaneSpec {
         /// Vertical `+v` axis vector.
         v_axis: [f64; 3],
     },
+    /// Named datum plane resolved from the evaluated datum registry.
+    Datum {
+        /// Name of the referenced datum plane.
+        name: String,
+    },
 }
 
 impl Default for SketchPlaneSpec {
@@ -60,7 +66,7 @@ impl Default for SketchPlaneSpec {
 impl SketchPlaneSpec {
     /// Converts this specification into a validated [`SketchPlane`].
     pub fn to_sketch_plane(&self) -> Result<SketchPlane, FeatureError> {
-        match *self {
+        match self {
             Self::Xy { z_mm } => {
                 if !z_mm.is_finite() {
                     return Err(FeatureError::InvalidParameter(
@@ -68,7 +74,7 @@ impl SketchPlaneSpec {
                     ));
                 }
                 Ok(SketchPlane::from_origin_axes(
-                    [0.0, 0.0, z_mm],
+                    [0.0, 0.0, *z_mm],
                     [1.0, 0.0, 0.0],
                     [0.0, 1.0, 0.0],
                 )?)
@@ -80,7 +86,7 @@ impl SketchPlaneSpec {
                     ));
                 }
                 Ok(SketchPlane::from_origin_axes(
-                    [0.0, y_mm, 0.0],
+                    [0.0, *y_mm, 0.0],
                     [1.0, 0.0, 0.0],
                     [0.0, 0.0, 1.0],
                 )?)
@@ -92,7 +98,7 @@ impl SketchPlaneSpec {
                     ));
                 }
                 Ok(SketchPlane::from_origin_axes(
-                    [x_mm, 0.0, 0.0],
+                    [*x_mm, 0.0, 0.0],
                     [0.0, 1.0, 0.0],
                     [0.0, 0.0, 1.0],
                 )?)
@@ -101,7 +107,10 @@ impl SketchPlaneSpec {
                 origin_mm,
                 u_axis,
                 v_axis,
-            } => Ok(SketchPlane::from_origin_axes(origin_mm, u_axis, v_axis)?),
+            } => Ok(SketchPlane::from_origin_axes(*origin_mm, *u_axis, *v_axis)?),
+            Self::Datum { name } => Err(FeatureError::InvalidParameter(format!(
+                "datum plane `{name}` must be resolved through the feature evaluator before profile extraction"
+            ))),
         }
     }
 }
@@ -606,10 +615,273 @@ pub struct NurbsLoftFeatureSpec {
     pub start_condition: NurbsLoftEndCondition,
     /// Continuity condition at the end section (`v = 1`).
     pub end_condition: NurbsLoftEndCondition,
+    /// Optional 3D guide rail point sequences interpolated into NURBS rails for Gordon lofting.
+    #[serde(default)]
+    pub guides: Vec<Vec<[f64; 3]>>,
     /// When `true`, subtracts (`Difference`) the lofted solid from `target`.
     pub cut: bool,
     /// Body creation or merge policy.
     pub target: FeatureTargetBody,
+}
+
+/// Base plane reference for constructing a [`DatumPlaneSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DatumPlaneRef {
+    /// Global XY coordinate plane (`normal = +Z`).
+    Xy,
+    /// Global XZ coordinate plane (`normal = +Y`).
+    Xz,
+    /// Global YZ coordinate plane (`normal = +X`).
+    Yz,
+    /// Planar face on an evaluated solid body.
+    Face {
+        /// Body containing the reference planar face.
+        body: BodyId,
+        /// Selector resolving the reference planar face.
+        face: FaceSelector,
+    },
+    /// Previously evaluated datum plane by name.
+    Datum(String),
+    /// Explicit orthonormal plane basis.
+    Custom {
+        /// Plane origin `[x, y, z]` in millimeters.
+        origin_mm: [f64; 3],
+        /// Horizontal `+u` axis vector.
+        u_axis: [f64; 3],
+        /// Vertical `+v` axis vector.
+        v_axis: [f64; 3],
+    },
+}
+
+/// Parametric reference datum plane specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatumPlaneSpec {
+    /// Unique datum plane name stored in the evaluated model.
+    pub name: String,
+    /// Base plane or planar face reference.
+    pub reference: DatumPlaneRef,
+    /// Signed offset along the base plane normal in millimeters.
+    pub offset_mm: f64,
+    /// When `true`, negates the plane normal (and `v_axis` to preserve right-handedness).
+    pub flip_normal: bool,
+}
+
+/// Geometry source for constructing a [`DatumAxisSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DatumAxisSource {
+    /// Axis passing from `start_mm` toward `end_mm`.
+    TwoPoints {
+        /// Start point `[x, y, z]` in millimeters.
+        start_mm: [f64; 3],
+        /// End point `[x, y, z]` in millimeters (distinct from `start_mm`).
+        end_mm: [f64; 3],
+    },
+    /// Axis defined by an origin point and direction vector.
+    PointDirection {
+        /// Origin point `[x, y, z]` in millimeters.
+        origin_mm: [f64; 3],
+        /// Axis direction vector.
+        direction: [f64; 3],
+    },
+    /// Axis extracted from a cylindrical or conical face on an evaluated body.
+    CylindricalFace {
+        /// Body containing the cylindrical or conical face.
+        body: BodyId,
+        /// Selector resolving the cylindrical or conical face.
+        face: FaceSelector,
+    },
+}
+
+/// Parametric reference datum axis specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatumAxisSpec {
+    /// Unique datum axis name stored in the evaluated model.
+    pub name: String,
+    /// Axis definition source.
+    pub source: DatumAxisSource,
+}
+
+/// Geometry source for constructing a [`DatumPointSpec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DatumPointSource {
+    /// Explicit 3D Cartesian coordinates in millimeters.
+    Coords([f64; 3]),
+    /// Centroid of a resolved B-Rep face on an evaluated body.
+    FaceCentroid {
+        /// Body containing the reference face.
+        body: BodyId,
+        /// Selector resolving the reference face.
+        face: FaceSelector,
+    },
+    /// Point at `(u, v)` coordinates on a named evaluated datum plane.
+    PlaneUv {
+        /// Name of the referenced datum plane.
+        datum_plane: String,
+        /// In-plane `[u, v]` coordinates in millimeters.
+        uv_mm: [f64; 2],
+    },
+}
+
+/// Parametric reference datum point specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatumPointSpec {
+    /// Unique datum point name stored in the evaluated model.
+    pub name: String,
+    /// Point definition source.
+    pub source: DatumPointSource,
+}
+
+/// Parametric face draft specification tapering planar side faces along a pull direction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftSpec {
+    /// Target solid body to draft.
+    pub body: BodyId,
+    /// Mold pull direction vector.
+    pub pull_direction: [f64; 3],
+    /// Point lying on the stationary neutral plane in millimeters.
+    pub neutral_plane_origin_mm: [f64; 3],
+    /// Optional face selector overriding the neutral plane origin and normal.
+    pub neutral_face: Option<FaceSelector>,
+    /// Draft angle in degrees (`> 0` tapers inward along `pull_direction`, `< 0` flares outward).
+    pub angle_deg: f64,
+    /// Specific planar side faces to draft (empty automatically selects all planar side faces
+    /// perpendicular to `pull_direction`).
+    pub faces: Vec<FaceSelector>,
+}
+
+/// Thickness extrusion side policy for structural ribs and webs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RibSide {
+    /// Symmetric mid-plane extrusion (`[-thickness/2, +thickness/2]`).
+    MidPlane,
+    /// One-sided extrusion along `+plane_normal`.
+    Positive,
+    /// One-sided extrusion along `-plane_normal`.
+    Negative,
+}
+
+/// Parametric structural rib/web feature unioned into a target body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RibSpec {
+    /// Target solid body to reinforce.
+    pub target_body: BodyId,
+    /// Supporting sketch plane for the 2D rib line or polyline profile.
+    pub plane: SketchPlaneSpec,
+    /// Ordered 2D profile vertices `[u, v]` in millimeters (`>= 2` points).
+    pub profile_points_uv_mm: Vec<[f64; 2]>,
+    /// Rib wall thickness perpendicular to `plane` in millimeters (`> 0`).
+    pub thickness_mm: f64,
+    /// Mid-plane or one-sided extrusion policy.
+    pub side: RibSide,
+    /// Optional in-plane closing direction toward `target_body` for open line/polyline profiles.
+    pub extrude_dir_uv: Option<[f64; 2]>,
+}
+
+/// Parametric helical thread solid swept along a cylindrical axis via NURBS sweep.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HelixThreadSpec {
+    /// Starting point on the thread axis in millimeters.
+    pub axis_origin_mm: [f64; 3],
+    /// Thread axis direction vector.
+    pub axis_dir: [f64; 3],
+    /// Axial thread pitch per full turn in millimeters (`> 0`).
+    pub pitch_mm: f64,
+    /// Number of helical turns (`> 0`).
+    pub turns: f64,
+    /// Outer (major) thread radius in millimeters (`> minor_radius_mm`).
+    pub major_radius_mm: f64,
+    /// Root (minor) thread radius in millimeters (`> 0`).
+    pub minor_radius_mm: f64,
+    /// Right-handed (`true`) or left-handed (`false`) helix orientation.
+    pub right_handed: bool,
+    /// Number of RMF samples along the helix spine (`0` selects an automatic kernel default).
+    pub spine_samples: usize,
+    /// When `true`, subtracts (`Difference`) the thread solid from `target`.
+    pub cut: bool,
+    /// Body creation or merge policy.
+    pub target: FeatureTargetBody,
+}
+
+/// CST parametric sheet-metal base tab feature specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetBaseFlangeSpec {
+    /// Target body created for the sheet-metal part.
+    pub body: BodyId,
+    /// Human-readable sheet-metal part name.
+    pub name: String,
+    /// Base tab width along `+X` in millimeters (`> 0`).
+    pub width_mm: f64,
+    /// Base tab depth along `+Y` in millimeters (`> 0`).
+    pub depth_mm: f64,
+    /// Uniform sheet thickness in millimeters (`> 0`).
+    pub thickness_mm: f64,
+    /// Bend allowance / bend deduction calculation model.
+    pub allowance: BendAllowanceModel,
+    /// Optional circular through-holes `(center_xy_mm, radius_mm)` on the base tab.
+    pub base_holes: Vec<([f64; 2], f64)>,
+}
+
+/// CST parametric sheet-metal edge flange feature specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SheetEdgeFlangeSpec {
+    /// Existing sheet-metal body to bend.
+    pub target_body: BodyId,
+    /// Stable flange identifier.
+    pub flange_id: u32,
+    /// Base perimeter edge where the flange attaches.
+    pub edge: FlangeEdge,
+    /// Outside mold line leg length in millimeters (`> 0`).
+    pub length_mm: f64,
+    /// Bend sweep angle in radians (`0 < angle_rad < PI`).
+    pub angle_rad: f64,
+    /// Inside bend radius in millimeters (`>= 0`).
+    pub inner_radius_mm: f64,
+    /// Fold direction (`Up` or `Down`).
+    pub direction: BendDirection,
+    /// Corner or transition relief cutout.
+    pub relief: ReliefKind,
+    /// Optional partial-edge span `[s_start, s_end]` in millimeters along the edge.
+    pub span_mm: Option<[f64; 2]>,
+}
+
+/// CST parametric sheet-metal 180-degree hem feature specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetHemSpec {
+    /// Existing sheet-metal body to hem.
+    pub target_body: BodyId,
+    /// Stable hem identifier.
+    pub hem_id: u32,
+    /// Base perimeter edge where the hem attaches.
+    pub edge: FlangeEdge,
+    /// Straight return leg length in millimeters (`> 0`).
+    pub length_mm: f64,
+    /// Nominal inside bend radius in millimeters (`>= 0`).
+    pub inner_radius_mm: f64,
+    /// Fold direction (`Up` or `Down`).
+    pub direction: BendDirection,
+    /// Closed or teardrop hem profile.
+    pub kind: HemKind,
+}
+
+/// CST parametric sheet-metal stepped offset jog feature specification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SheetJogSpec {
+    /// Existing sheet-metal body to jog.
+    pub target_body: BodyId,
+    /// Stable jog identifier.
+    pub jog_id: u32,
+    /// Base perimeter edge where the jog attaches.
+    pub edge: FlangeEdge,
+    /// Vertical step offset in millimeters (`> 0`).
+    pub offset_mm: f64,
+    /// Flat run length beyond the second bend in millimeters (`> 0`).
+    pub run_mm: f64,
+    /// Bend angle of each jog bend in radians (`0 < angle_rad <= PI/2`).
+    pub angle_rad: f64,
+    /// Inside bend radius in millimeters (`>= 0`).
+    pub inner_radius_mm: f64,
+    /// Step direction (`Up` or `Down`).
+    pub direction: BendDirection,
 }
 
 /// Typed parametric 3D feature operation supported by the Calibr feature evaluator.
@@ -617,6 +889,12 @@ pub struct NurbsLoftFeatureSpec {
 pub enum FeatureOp {
     /// Named or inline 2D sketch node.
     Sketch(SketchFeatureOp),
+    /// Reference datum plane.
+    DatumPlane(DatumPlaneSpec),
+    /// Reference datum axis.
+    DatumAxis(DatumAxisSpec),
+    /// Reference datum point.
+    DatumPoint(DatumPointSpec),
     /// Linear boss or cut extrusion.
     Extrude(ExtrudeOp),
     /// Solid boss or cut revolution.
@@ -627,6 +905,12 @@ pub enum FeatureOp {
     Fillet(FilletOp),
     /// Edge setback chamfer.
     Chamfer(ChamferOp),
+    /// Planar side-face draft operation.
+    Draft(DraftSpec),
+    /// Structural rib or web unioned into a target body.
+    Rib(RibSpec),
+    /// Helical thread solid swept along a cylindrical axis.
+    HelixThread(HelixThreadSpec),
     /// Thin-wall solid shelling operation.
     Shell(ShellSpec),
     /// Uniform outward/inward solid face offset operation.
@@ -635,8 +919,16 @@ pub enum FeatureOp {
     VariableFillet(VariableFilletSpec),
     /// Curved NURBS solid sweep along a 3D spine.
     NurbsSweep(NurbsSweepFeatureSpec),
-    /// Curved NURBS solid loft through ordered closed sections.
+    /// Curved NURBS solid loft through ordered closed sections and optional guide rails.
     NurbsLoft(NurbsLoftFeatureSpec),
+    /// Sheet-metal stationary base tab feature.
+    SheetBaseFlange(SheetBaseFlangeSpec),
+    /// Sheet-metal bent edge flange feature.
+    SheetEdgeFlange(SheetEdgeFlangeSpec),
+    /// Sheet-metal 180-degree closed or teardrop hem feature.
+    SheetHem(SheetHemSpec),
+    /// Sheet-metal stepped offset bend-pair jog feature.
+    SheetJog(SheetJogSpec),
     /// Multi-body Boolean operation.
     Boolean(BooleanOpSpec),
     /// Linear solid pattern.
@@ -831,6 +1123,16 @@ pub fn parse_feature_op(
         "variable_fillet" => parse_variable_fillet_op(decl, params, default_body),
         "nurbs_sweep" => parse_nurbs_sweep_op(decl, params, default_body),
         "nurbs_loft" => parse_nurbs_loft_op(decl, params, default_body),
+        "datum_plane" => parse_datum_plane_op(decl, params, default_body),
+        "datum_axis" => parse_datum_axis_op(decl, params, default_body),
+        "datum_point" => parse_datum_point_op(decl, params, default_body),
+        "draft" => parse_draft_op(decl, params, default_body),
+        "rib" => parse_rib_op(decl, params, default_body),
+        "helix_thread" | "helix" | "thread" => parse_helix_thread_op(decl, params, default_body),
+        "sheet_base_flange" => parse_sheet_base_flange_op(decl, params, default_body),
+        "sheet_edge_flange" => parse_sheet_edge_flange_op(decl, params, default_body),
+        "sheet_hem" => parse_sheet_hem_op(decl, params, default_body),
+        "sheet_jog" => parse_sheet_jog_op(decl, params, default_body),
         other => Err(FeatureError::UnsupportedFeature(format!(
             "unsupported feature kind `{other}` in feature {} `{}`",
             decl.id, decl.name
@@ -1011,6 +1313,29 @@ fn parse_nurbs_loft_op(
         Some(raw) => parse_loft_end_condition(&raw, params)?,
         None => NurbsLoftEndCondition::Free,
     };
+    let guides = if let Some(raw_guides) = opt_string(decl, "guides") {
+        let g_trim = strip_quotes(raw_guides.trim());
+        if g_trim.is_empty() || g_trim == "[]" {
+            Vec::new()
+        } else {
+            let g_parts = split_top_level_items(g_trim, '|');
+            let g_parts = if g_parts.len() == 1 {
+                split_top_level_items(g_trim, ';')
+            } else {
+                g_parts
+            };
+            let mut out = Vec::with_capacity(g_parts.len());
+            for gp in g_parts {
+                let p = gp.trim();
+                if !p.is_empty() {
+                    out.push(parse_len_points3(p, params)?);
+                }
+            }
+            out
+        }
+    } else {
+        Vec::new()
+    };
     let cut = opt_bool(decl, "cut")?.unwrap_or(false);
     let target = resolve_generative_target(decl, default_body, cut)?;
 
@@ -1018,9 +1343,571 @@ fn parse_nurbs_loft_op(
         sections,
         start_condition,
         end_condition,
+        guides,
         cut,
         target,
     }))
+}
+
+fn parse_datum_plane_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let name = opt_string(decl, "name").unwrap_or_else(|| decl.name.clone());
+    let offset_mm = opt_len(decl, params, &["offset", "distance"])?.unwrap_or(0.0);
+    let flip_normal = opt_bool(decl, "flip_normal")?
+        .or(opt_bool(decl, "flip")?)
+        .unwrap_or(false);
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+
+    let reference = if let Some(raw_face) = opt_string(decl, "face") {
+        DatumPlaneRef::Face {
+            body,
+            face: parse_single_face_selector(&raw_face, params, tol_mm)?,
+        }
+    } else if let Some(datum_name) = opt_string(decl, "datum") {
+        DatumPlaneRef::Datum(datum_name)
+    } else if let Some(raw_ref) = opt_string(decl, "plane")
+        .or_else(|| opt_string(decl, "base"))
+        .or_else(|| opt_string(decl, "reference"))
+    {
+        let clean = strip_quotes(raw_ref.trim());
+        if let Some(dname) = clean.strip_prefix("datum:") {
+            DatumPlaneRef::Datum(dname.trim().to_string())
+        } else if clean.starts_with("near:") || clean.starts_with("face:") {
+            DatumPlaneRef::Face {
+                body,
+                face: parse_single_face_selector(clean, params, tol_mm)?,
+            }
+        } else {
+            match clean.to_ascii_lowercase().as_str() {
+                "xy" => DatumPlaneRef::Xy,
+                "xz" => DatumPlaneRef::Xz,
+                "yz" => DatumPlaneRef::Yz,
+                other => DatumPlaneRef::Datum(other.to_string()),
+            }
+        }
+    } else if let Some(origin_mm) = opt_len_vec3(decl, params, &["origin", "plane_origin"])? {
+        let u_axis = opt_dir_vec3(decl, params, &["u_axis"])?.unwrap_or([1.0, 0.0, 0.0]);
+        let v_axis = opt_dir_vec3(decl, params, &["v_axis"])?.unwrap_or([0.0, 1.0, 0.0]);
+        DatumPlaneRef::Custom {
+            origin_mm,
+            u_axis,
+            v_axis,
+        }
+    } else {
+        DatumPlaneRef::Xy
+    };
+
+    Ok(FeatureOp::DatumPlane(DatumPlaneSpec {
+        name,
+        reference,
+        offset_mm,
+        flip_normal,
+    }))
+}
+
+fn parse_datum_axis_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let name = opt_string(decl, "name").unwrap_or_else(|| decl.name.clone());
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+
+    let source = if let Some(raw_face) = opt_string(decl, "face") {
+        DatumAxisSource::CylindricalFace {
+            body,
+            face: parse_single_face_selector(&raw_face, params, tol_mm)?,
+        }
+    } else if decl.params.contains_key("p1")
+        || decl.params.contains_key("start")
+        || decl.params.contains_key("p2")
+        || decl.params.contains_key("end")
+    {
+        let start_mm = req_len_vec3(decl, params, &["p1", "start"])?;
+        let end_mm = req_len_vec3(decl, params, &["p2", "end"])?;
+        DatumAxisSource::TwoPoints { start_mm, end_mm }
+    } else {
+        let origin_mm = opt_len_vec3(decl, params, &["origin"])?.unwrap_or([0.0, 0.0, 0.0]);
+        let direction = req_dir_vec3(decl, params, &["direction", "dir", "axis"])?;
+        DatumAxisSource::PointDirection {
+            origin_mm,
+            direction,
+        }
+    };
+
+    Ok(FeatureOp::DatumAxis(DatumAxisSpec { name, source }))
+}
+
+fn parse_datum_point_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let name = opt_string(decl, "name").unwrap_or_else(|| decl.name.clone());
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+
+    let source = if let Some(raw_face) = opt_string(decl, "face") {
+        DatumPointSource::FaceCentroid {
+            body,
+            face: parse_single_face_selector(&raw_face, params, tol_mm)?,
+        }
+    } else if let Some(datum_plane) = opt_string(decl, "datum_plane") {
+        let uv_mm = opt_len_vec2(decl, params, &["uv", "point_uv"])?.unwrap_or([0.0, 0.0]);
+        DatumPointSource::PlaneUv { datum_plane, uv_mm }
+    } else {
+        let coords = req_len_vec3(decl, params, &["point", "coords", "origin"])?;
+        DatumPointSource::Coords(coords)
+    };
+
+    Ok(FeatureOp::DatumPoint(DatumPointSpec { name, source }))
+}
+
+fn parse_draft_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let pull_direction = opt_dir_vec3(
+        decl,
+        params,
+        &["pull_direction", "pull", "direction", "dir"],
+    )?
+    .unwrap_or([0.0, 0.0, 1.0]);
+    let neutral_plane_origin_mm = opt_len_vec3(
+        decl,
+        params,
+        &["neutral_origin", "neutral_plane_origin", "origin"],
+    )?
+    .unwrap_or([0.0, 0.0, 0.0]);
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+    let neutral_face = match opt_string(decl, "neutral_face") {
+        Some(raw) => Some(parse_single_face_selector(&raw, params, tol_mm)?),
+        None => None,
+    };
+    let angle_deg = if let Some(raw_ang) = decl.params.get("angle") {
+        let qty = params.eval_expr(strip_quotes(raw_ang.trim()))?;
+        if qty.dim == Dimension::DIMENSIONLESS {
+            qty.value
+        } else {
+            to_unit(qty, Unit::Deg)?
+        }
+    } else {
+        let qty = params.eval_expr(&req_string(decl, &["angle_deg", "draft_angle"])?)?;
+        if qty.dim == Dimension::DIMENSIONLESS {
+            qty.value
+        } else {
+            to_unit(qty, Unit::Deg)?
+        }
+    };
+    let faces = parse_face_selectors(decl, params)?;
+
+    Ok(FeatureOp::Draft(DraftSpec {
+        body,
+        pull_direction,
+        neutral_plane_origin_mm,
+        neutral_face,
+        angle_deg,
+        faces,
+    }))
+}
+
+fn parse_rib_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let target_body =
+        opt_body_id(decl, &["target", "target_body", "body"])?.unwrap_or(default_body);
+    let plane = parse_plane_spec(decl, params)?;
+    let raw_pts = req_string(decl, &["points", "profile", "profile_points"])?;
+    let profile_points_uv_mm = parse_len_points2(&raw_pts, params)?;
+    let thickness_mm = req_len(decl, params, &["thickness", "t", "width"])?;
+    let side = match opt_string(decl, "side").as_deref() {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "mid" | "midplane" | "mid_plane" | "symmetric" | "both" => RibSide::MidPlane,
+            "positive" | "pos" | "plus" | "+1" => RibSide::Positive,
+            "negative" | "neg" | "minus" | "-1" => RibSide::Negative,
+            other => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "unknown rib side `{other}` in feature {}",
+                    decl.id
+                )));
+            }
+        },
+        None => RibSide::MidPlane,
+    };
+    let extrude_dir_uv = opt_dir_vec2(decl, params, &["extrude_dir", "dir_uv", "towards"])?;
+
+    Ok(FeatureOp::Rib(RibSpec {
+        target_body,
+        plane,
+        profile_points_uv_mm,
+        thickness_mm,
+        side,
+        extrude_dir_uv,
+    }))
+}
+
+fn parse_helix_thread_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let axis_origin_mm =
+        opt_len_vec3(decl, params, &["axis_origin", "origin"])?.unwrap_or([0.0, 0.0, 0.0]);
+    let axis_dir = opt_dir_vec3(decl, params, &["axis_dir", "axis"])?.unwrap_or([0.0, 0.0, 1.0]);
+    let pitch_mm = req_len(decl, params, &["pitch"])?;
+    let turns_raw = req_string(decl, &["turns"])?;
+    let turns_qty = params.eval_expr(&turns_raw)?;
+    if turns_qty.dim != Dimension::DIMENSIONLESS {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix_thread turns must be dimensionless, got {}",
+            turns_qty.dim
+        )));
+    }
+    let major_radius_mm = if let Some(r) = opt_len(decl, params, &["major_radius"])? {
+        r
+    } else {
+        0.5 * req_len(decl, params, &["major_diameter"])?
+    };
+    let minor_radius_mm = if let Some(r) = opt_len(decl, params, &["minor_radius"])? {
+        r
+    } else {
+        0.5 * req_len(decl, params, &["minor_diameter"])?
+    };
+    let right_handed = opt_bool(decl, "right_handed")?.unwrap_or(true);
+    let spine_samples = opt_usize(decl, params, &["spine_samples", "samples"])?.unwrap_or(0);
+    let cut = opt_bool(decl, "cut")?.unwrap_or(false);
+    let target = resolve_generative_target(decl, default_body, cut)?;
+
+    Ok(FeatureOp::HelixThread(HelixThreadSpec {
+        axis_origin_mm,
+        axis_dir,
+        pitch_mm,
+        turns: turns_qty.value,
+        major_radius_mm,
+        minor_radius_mm,
+        right_handed,
+        spine_samples,
+        cut,
+        target,
+    }))
+}
+
+fn parse_sheet_base_flange_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let name = opt_string(decl, "name").unwrap_or_else(|| decl.name.clone());
+    let width_mm = req_len(decl, params, &["width", "base_width", "w"])?;
+    let depth_mm = req_len(decl, params, &["depth", "base_depth", "d", "length"])?;
+    let thickness_mm = req_len(decl, params, &["thickness", "t"])?;
+    let allowance = parse_bend_allowance_model(decl, params)?;
+    let base_holes = if let Some(raw_holes) = opt_string(decl, "holes") {
+        parse_sheet_holes(&raw_holes, params)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(FeatureOp::SheetBaseFlange(SheetBaseFlangeSpec {
+        body,
+        name,
+        width_mm,
+        depth_mm,
+        thickness_mm,
+        allowance,
+        base_holes,
+    }))
+}
+
+fn parse_sheet_edge_flange_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let target_body =
+        opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let flange_id = u32::try_from(decl.id.0).unwrap_or(u32::MAX);
+    let edge = parse_flange_edge(&req_string(decl, &["edge"])?)?;
+    let length_mm = req_len(decl, params, &["length", "height", "leg"])?;
+    let angle_rad = opt_angle(decl, params, &["angle"])?.unwrap_or(FRAC_PI_2);
+    let inner_radius_mm = req_len(decl, params, &["radius", "inner_radius", "r"])?;
+    let direction = parse_bend_direction(opt_string(decl, "direction").as_deref())?;
+    let relief = parse_relief_kind(decl, params)?;
+    let span_mm = opt_len_vec2(decl, params, &["span"])?;
+
+    Ok(FeatureOp::SheetEdgeFlange(SheetEdgeFlangeSpec {
+        target_body,
+        flange_id,
+        edge,
+        length_mm,
+        angle_rad,
+        inner_radius_mm,
+        direction,
+        relief,
+        span_mm,
+    }))
+}
+
+fn parse_sheet_hem_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let target_body =
+        opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let hem_id = u32::try_from(decl.id.0).unwrap_or(u32::MAX);
+    let edge = parse_flange_edge(&req_string(decl, &["edge"])?)?;
+    let length_mm = req_len(decl, params, &["length", "leg"])?;
+    let inner_radius_mm = opt_len(decl, params, &["radius", "inner_radius", "r"])?.unwrap_or(0.0);
+    let direction = parse_bend_direction(opt_string(decl, "direction").as_deref())?;
+    let kind = match opt_string(decl, "kind")
+        .or_else(|| opt_string(decl, "hem_kind"))
+        .as_deref()
+    {
+        Some(raw) if raw.trim().eq_ignore_ascii_case("teardrop") => {
+            let gap_mm = req_len(decl, params, &["gap", "gap_mm"])?;
+            HemKind::Teardrop { gap_mm }
+        }
+        Some(raw) if raw.trim().eq_ignore_ascii_case("closed") => HemKind::Closed,
+        None => {
+            if let Some(gap_mm) = opt_len(decl, params, &["gap", "gap_mm"])? {
+                HemKind::Teardrop { gap_mm }
+            } else {
+                HemKind::Closed
+            }
+        }
+        Some(other) => {
+            return Err(FeatureError::InvalidParameter(format!(
+                "unknown sheet hem kind `{other}` in feature {}",
+                decl.id
+            )));
+        }
+    };
+
+    Ok(FeatureOp::SheetHem(SheetHemSpec {
+        target_body,
+        hem_id,
+        edge,
+        length_mm,
+        inner_radius_mm,
+        direction,
+        kind,
+    }))
+}
+
+fn parse_sheet_jog_op(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    default_body: BodyId,
+) -> Result<FeatureOp, FeatureError> {
+    let target_body =
+        opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
+    let jog_id = u32::try_from(decl.id.0).unwrap_or(u32::MAX);
+    let edge = parse_flange_edge(&req_string(decl, &["edge"])?)?;
+    let offset_mm = req_len(decl, params, &["offset", "step", "height"])?;
+    let run_mm = req_len(decl, params, &["run", "length", "flange_length"])?;
+    let angle_rad = opt_angle(decl, params, &["angle"])?.unwrap_or(FRAC_PI_2);
+    let inner_radius_mm = req_len(decl, params, &["radius", "inner_radius", "r"])?;
+    let direction = parse_bend_direction(opt_string(decl, "direction").as_deref())?;
+
+    Ok(FeatureOp::SheetJog(SheetJogSpec {
+        target_body,
+        jog_id,
+        edge,
+        offset_mm,
+        run_mm,
+        angle_rad,
+        inner_radius_mm,
+        direction,
+    }))
+}
+
+fn parse_single_face_selector(
+    raw: &str,
+    params: &ParameterTable,
+    tol_mm: f64,
+) -> Result<FaceSelector, FeatureError> {
+    let t = strip_quotes(raw.trim());
+    if let Some(pt_raw) = t.strip_prefix("near:") {
+        Ok(FaceSelector::NearPoint {
+            point_mm: parse_len_vec3_str(pt_raw, params)?,
+            tolerance_mm: tol_mm,
+        })
+    } else {
+        Ok(FaceSelector::Anchor(Box::new(parse_entity_anchor(
+            t,
+            EntityKindDto::Face,
+        )?)))
+    }
+}
+
+fn parse_bend_allowance_model(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<BendAllowanceModel, FeatureError> {
+    if let Some(raw_model) =
+        opt_string(decl, "allowance").or_else(|| opt_string(decl, "bend_model"))
+    {
+        match raw_model.trim().to_ascii_lowercase().as_str() {
+            "din6935" | "din_6935" => return Ok(BendAllowanceModel::Din6935),
+            "v_die" | "table" | "standard_v_die" => {
+                return Ok(BendAllowanceModel::Table(
+                    crate::sheet_metal::BendTable::standard_mild_steel_v_die(),
+                ));
+            }
+            "k_factor" | "k" => {}
+            other => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "unknown sheet bend allowance model `{other}` in feature {}",
+                    decl.id
+                )));
+            }
+        }
+    }
+    if let Some(raw_k) = decl.params.get("k_factor").or_else(|| decl.params.get("k")) {
+        let qty = params.eval_expr(strip_quotes(raw_k.trim()))?;
+        if qty.dim != Dimension::DIMENSIONLESS {
+            return Err(FeatureError::InvalidParameter(format!(
+                "k_factor must be dimensionless, got {}",
+                qty.dim
+            )));
+        }
+        return Ok(BendAllowanceModel::KFactor { k: qty.value });
+    }
+    Ok(BendAllowanceModel::KFactor { k: 0.4 })
+}
+
+fn parse_flange_edge(raw: &str) -> Result<FlangeEdge, FeatureError> {
+    match strip_quotes(raw.trim()).to_ascii_lowercase().as_str() {
+        "left" | "-x" => Ok(FlangeEdge::Left),
+        "right" | "+x" | "x" => Ok(FlangeEdge::Right),
+        "front" | "-y" => Ok(FlangeEdge::Front),
+        "back" | "+y" | "y" => Ok(FlangeEdge::Back),
+        other => Err(FeatureError::InvalidParameter(format!(
+            "unknown sheet flange edge `{other}` (expected `left`, `right`, `front`, or `back`)"
+        ))),
+    }
+}
+
+fn parse_bend_direction(raw: Option<&str>) -> Result<BendDirection, FeatureError> {
+    match raw {
+        None => Ok(BendDirection::Up),
+        Some(s) => match strip_quotes(s.trim()).to_ascii_lowercase().as_str() {
+            "up" | "+z" | "z" => Ok(BendDirection::Up),
+            "down" | "-z" => Ok(BendDirection::Down),
+            other => Err(FeatureError::InvalidParameter(format!(
+                "unknown sheet bend direction `{other}` (expected `up` or `down`)"
+            ))),
+        },
+    }
+}
+
+fn parse_relief_kind(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<ReliefKind, FeatureError> {
+    let Some(raw) = opt_string(decl, "relief") else {
+        return Ok(ReliefKind::Tear);
+    };
+    let clean = strip_quotes(raw.trim()).to_ascii_lowercase();
+    match clean.as_str() {
+        "tear" => Ok(ReliefKind::Tear),
+        "mitered" => Ok(ReliefKind::Mitered {
+            gap_mm: opt_len(decl, params, &["relief_gap", "gap"])?.unwrap_or(1.0),
+        }),
+        "round" | "round_corner" => Ok(ReliefKind::RoundCorner {
+            radius_mm: opt_len(decl, params, &["relief_radius"])?.unwrap_or(2.0),
+        }),
+        "obround" => Ok(ReliefKind::Obround {
+            width_mm: opt_len(decl, params, &["relief_width"])?.unwrap_or(2.0),
+            depth_mm: opt_len(decl, params, &["relief_depth"])?.unwrap_or(4.0),
+        }),
+        "rectangular" | "rect" => Ok(ReliefKind::Rectangular {
+            width_mm: opt_len(decl, params, &["relief_width"])?.unwrap_or(2.0),
+            depth_mm: opt_len(decl, params, &["relief_depth"])?.unwrap_or(4.0),
+        }),
+        other => Err(FeatureError::InvalidParameter(format!(
+            "unknown corner relief `{other}` in feature {}",
+            decl.id
+        ))),
+    }
+}
+
+fn parse_sheet_holes(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<Vec<([f64; 2], f64)>, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let inner = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean);
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let items = split_top_level_items(inner, ';');
+    let items = if items.len() == 1 {
+        split_top_level_items(inner, '|')
+    } else {
+        items
+    };
+    let mut holes = Vec::with_capacity(items.len());
+    for item in items {
+        let parts = parse_bracket_items(item);
+        if parts.len() != 3 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "sheet hole expects `[x, y, radius]`, got `{item}`"
+            )));
+        }
+        holes.push((
+            [
+                eval_len_expr(parts[0], params)?,
+                eval_len_expr(parts[1], params)?,
+            ],
+            eval_len_expr(parts[2], params)?,
+        ));
+    }
+    Ok(holes)
+}
+
+fn opt_dir_vec2(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    keys: &[&str],
+) -> Result<Option<[f64; 2]>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = decl.params.get(*k) {
+            let parts = parse_bracket_items(raw);
+            if parts.len() != 2 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "expected 2D direction vector `[du, dv]`, got `{raw}`"
+                )));
+            }
+            let mut out = [0.0_f64; 2];
+            for (idx, p) in parts.iter().enumerate() {
+                let qty = params.eval_expr(p.trim())?;
+                if qty.dim != Dimension::DIMENSIONLESS {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "direction component `{p}` must be dimensionless, got {}",
+                        qty.dim
+                    )));
+                }
+                out[idx] = qty.value;
+            }
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_face_selectors(
@@ -1781,6 +2668,11 @@ fn parse_plane_spec(
     };
 
     let lower = raw.trim().to_ascii_lowercase();
+    if let Some(datum_name) = raw.trim().strip_prefix("datum:") {
+        return Ok(SketchPlaneSpec::Datum {
+            name: datum_name.trim().to_string(),
+        });
+    }
     if let Some(off_expr) = lower.strip_prefix("xy@") {
         let z_mm = eval_len_expr(off_expr, params)?;
         return Ok(SketchPlaneSpec::Xy { z_mm });
@@ -1797,9 +2689,9 @@ fn parse_plane_spec(
         "xy" => Ok(SketchPlaneSpec::Xy { z_mm: offset_z }),
         "xz" => Ok(SketchPlaneSpec::Xz { y_mm: offset_z }),
         "yz" => Ok(SketchPlaneSpec::Yz { x_mm: offset_z }),
-        other => Err(FeatureError::InvalidParameter(format!(
-            "unsupported plane specification `{other}`"
-        ))),
+        _ => Ok(SketchPlaneSpec::Datum {
+            name: raw.trim().to_string(),
+        }),
     }
 }
 

@@ -529,7 +529,7 @@ fn try_build_single_extrude_channel(
 
 /// Appends the 2D cross-section segments of one bent flange (`flip_left = false` starts at `(u_bt, 0)`
 /// and finishes at `(u_bt, t)`; `flip_left = true` starts at `(u_bt, t)` and finishes at `(u_bt, 0)`).
-fn push_flange_cross_section(
+pub(crate) fn push_flange_cross_section(
     segs: &mut Vec<ProfileSegment2d>,
     u_bt: f64,
     t: f64,
@@ -1112,7 +1112,7 @@ fn push_perimeter_seg(
     });
 }
 
-fn drill_base_holes(
+pub(crate) fn drill_base_holes(
     part: &SheetMetalPart,
     mut solid: KernelSolid,
     first_hist: EvolutionHistory,

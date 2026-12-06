@@ -2,6 +2,7 @@
 
 use cadr::brep::{
     BooleanOp, BrepError, EvolutionHistory, ExtrudeConfig, LocalRole, OriginFeature, Profile2d,
+    SurfaceKind,
 };
 use calibr_model::{EntityAnchor, FeatureId};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::FeatureError;
 use crate::kernel::{
     HistoryRoleKind, KernelSolid, enrich_step_history, kernel_boolean, kernel_extrude,
-    retarget_direct_edit_history, shift_profile_along_normal,
+    kernel_extrude_cylinder_or_ring, retarget_direct_edit_history, shift_profile_along_normal,
 };
 
 const MIN_EDIT_MAG_MM: f64 = 1e-6;
@@ -59,8 +60,29 @@ pub fn apply_direct_edit(
                 )));
             }
             let face_id = body.resolve_face_anchor(history_chain, target, feature)?;
-            let (profile, _) = body.planar_face_profile(face_id)?;
-            apply_signed_face_offset(body, history_chain, face_id, &profile, *distance_mm, origin)
+            match body.face_surface_kind(face_id)? {
+                SurfaceKind::Plane => {
+                    let (profile, _) = body.planar_face_profile(face_id)?;
+                    apply_signed_face_offset(
+                        body,
+                        history_chain,
+                        face_id,
+                        &profile,
+                        *distance_mm,
+                        origin,
+                    )
+                }
+                SurfaceKind::Cylinder => apply_cylindrical_face_offset(
+                    body,
+                    history_chain,
+                    face_id,
+                    *distance_mm,
+                    origin,
+                ),
+                other => Err(FeatureError::UnsupportedFeature(format!(
+                    "OffsetFace on {other:?} face {face_id:?} is unsupported"
+                ))),
+            }
         }
         DirectEditOp::MoveFace { target, delta_mm } => {
             if !delta_mm[0].is_finite() || !delta_mm[1].is_finite() || !delta_mm[2].is_finite() {
@@ -82,19 +104,31 @@ pub fn apply_direct_edit(
         }
         DirectEditOp::DeleteFace { target } => {
             let face_id = body.resolve_face_anchor(history_chain, target, feature)?;
-            let Some((profile, signed_offset)) = body.find_healable_face_offset(face_id)? else {
-                return Err(FeatureError::UnsupportedFeature(format!(
-                    "cannot heal surrounding geometry after deleting face {face_id:?}"
-                )));
-            };
-            apply_delete_face_heal(
-                body,
-                history_chain,
-                face_id,
-                &profile,
-                signed_offset,
-                origin,
-            )
+            if let Some((profile, signed_offset)) = body.find_healable_face_offset(face_id)? {
+                return apply_delete_face_heal(
+                    body,
+                    history_chain,
+                    face_id,
+                    &profile,
+                    signed_offset,
+                    origin,
+                );
+            }
+            if let Some((out_solid, mut hist)) = body.delete_blend_face_and_heal(face_id, origin)? {
+                enrich_step_history(
+                    Some((body, history_chain)),
+                    None,
+                    &out_solid,
+                    origin,
+                    HistoryRoleKind::DirectEdit,
+                    &mut hist,
+                )?;
+                out_solid.validate()?;
+                return Ok((out_solid, hist));
+            }
+            Err(FeatureError::UnsupportedFeature(format!(
+                "cannot heal surrounding geometry after deleting face {face_id:?}"
+            )))
         }
     }
 }
@@ -182,6 +216,112 @@ fn apply_delete_face_heal(
         )));
     }
 
+    enrich_step_history(
+        Some((body, history_chain)),
+        None,
+        &out_solid,
+        origin,
+        HistoryRoleKind::DirectEdit,
+        &mut bool_hist,
+    )?;
+    out_solid.validate()?;
+    Ok((out_solid, bool_hist))
+}
+
+fn apply_cylindrical_face_offset(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    face_id: cadr::brep::FaceId,
+    delta_radius: f64,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let cyl_info = body.face_cylinder_info(face_id)?;
+    let cyl_origin = cyl_info.origin;
+    let axis = cyl_info.axis;
+    let radius = cyl_info.radius;
+    let is_exterior_boss = cyl_info.is_exterior_boss;
+    let s_min = cyl_info.s_min;
+    let s_max = cyl_info.s_max;
+    let new_radius = radius + delta_radius;
+    if !new_radius.is_finite() || new_radius <= MIN_EDIT_MAG_MM {
+        return Err(FeatureError::InvalidParameter(format!(
+            "cylindrical OffsetFace produces non-positive radius {new_radius} (from {radius} + {delta_radius})"
+        )));
+    }
+
+    let (delta_solid, delta_hist, bool_op, target_side_role) = if is_exterior_boss {
+        if delta_radius > 0.0 {
+            let (cyl, hist) = kernel_extrude_cylinder_or_ring(
+                cyl_origin, axis, s_min, s_max, new_radius, None, origin,
+            )?;
+            (cyl, hist, BooleanOp::Union, LocalRole::Side { index: 0 })
+        } else {
+            let outer_trim = radius + 0.5 * (radius - new_radius).max(0.5);
+            let (ring, hist) = kernel_extrude_cylinder_or_ring(
+                cyl_origin,
+                axis,
+                s_min,
+                s_max,
+                outer_trim,
+                Some(new_radius),
+                origin,
+            )?;
+            (
+                ring,
+                hist,
+                BooleanOp::Difference,
+                LocalRole::Side { index: 1 },
+            )
+        }
+    } else if delta_radius > 0.0 {
+        // Enlarging an interior bore from `radius` to `new_radius`: subtract cylinder of `new_radius`.
+        // Pad open axial ends slightly so the cutting cylinder caps never graze coplanar planar faces.
+        let pad = 0.5 * (s_max - s_min).clamp(0.1, 2.0);
+        let (cyl, hist) = kernel_extrude_cylinder_or_ring(
+            cyl_origin,
+            axis,
+            s_min - pad,
+            s_max + pad,
+            new_radius,
+            None,
+            origin,
+        )?;
+        (
+            cyl,
+            hist,
+            BooleanOp::Difference,
+            LocalRole::Side { index: 0 },
+        )
+    } else {
+        // Shrinking an interior bore from `radius` to `new_radius`: union annular sleeve `[new_radius, radius]`.
+        let (ring, hist) = kernel_extrude_cylinder_or_ring(
+            cyl_origin,
+            axis,
+            s_min,
+            s_max,
+            radius,
+            Some(new_radius),
+            origin,
+        )?;
+        (ring, hist, BooleanOp::Union, LocalRole::Side { index: 1 })
+    };
+
+    let delta_cyl_fid = delta_solid
+        .find_face_by_origin_role(&delta_hist, origin, target_side_role)
+        .or_else(|| {
+            delta_solid
+                .face_ids()
+                .into_iter()
+                .find(|&fid| delta_solid.face_surface_kind(fid).ok() == Some(SurfaceKind::Cylinder))
+        })
+        .ok_or_else(|| {
+            FeatureError::Kernel(BrepError::DegenerateTopology(
+                "missing cylindrical face on direct-edit radial delta".to_string(),
+            ))
+        })?;
+
+    let (out_solid, mut bool_hist) = kernel_boolean(body, &delta_solid, bool_op)?;
+    retarget_direct_edit_history(&mut bool_hist, &out_solid, face_id, delta_cyl_fid);
     enrich_step_history(
         Some((body, history_chain)),
         None,

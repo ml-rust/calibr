@@ -18,16 +18,22 @@ use crate::direct_edit::apply_direct_edit;
 use crate::error::FeatureError;
 use crate::kernel::{
     HistoryRoleKind, KernelSolid, enrich_step_history, hash_mass_properties, kernel_boolean,
-    kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_extrude, kernel_fillet,
-    kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_revolve,
-    kernel_shell, kernel_variable_fillet,
+    kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_draft, kernel_extrude,
+    kernel_fillet, kernel_helix_thread, kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep,
+    kernel_offset_solid, kernel_revolve, kernel_rib, kernel_shell, kernel_variable_fillet,
 };
 use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
+use crate::sheet_metal::{
+    FlangeSpec, FlatPattern, HemSpec, JogSpec, SheetMetalModel, SheetMetalPart,
+    build_sheet_metal_model_solid, unfold_sheet_metal_model,
+};
 use crate::spec::{
-    BooleanKind, BooleanOpSpec, CircularPatternOp, EdgeSelection, EdgeSelector, ExtrudeOp,
-    FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, HoleKindSpec, HoleOp, LinearPatternOp,
-    MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
-    RevolveOp, ShellSpec, VariableFilletSpec, parse_feature_op,
+    BooleanKind, BooleanOpSpec, CircularPatternOp, DatumAxisSource, DatumAxisSpec, DatumPlaneRef,
+    DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec, EdgeSelection, EdgeSelector,
+    ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, HelixThreadSpec, HoleKindSpec,
+    HoleOp, LinearPatternOp, MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec,
+    OffsetSolidSpec, ProfileSource, RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec,
+    SheetHemSpec, SheetJogSpec, ShellSpec, SketchPlaneSpec, VariableFilletSpec, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -54,6 +60,59 @@ impl Default for EvaluatorConfig {
     }
 }
 
+/// Resolved parametric reference datum plane stored in [`PartEvaluation`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatumPlane {
+    /// Unique datum plane name.
+    pub name: String,
+    /// Plane origin `[x, y, z]` in millimeters.
+    pub origin_mm: [f64; 3],
+    /// Unit plane normal vector (`u_axis x v_axis`).
+    pub normal: [f64; 3],
+    /// Unit in-plane `+u` axis vector.
+    pub u_axis: [f64; 3],
+    /// Unit in-plane `+v` axis vector.
+    pub v_axis: [f64; 3],
+}
+
+impl DatumPlane {
+    /// Converts this resolved datum plane into a concrete [`SketchPlaneSpec::Custom`].
+    pub fn to_sketch_plane_spec(&self) -> SketchPlaneSpec {
+        SketchPlaneSpec::Custom {
+            origin_mm: self.origin_mm,
+            u_axis: self.u_axis,
+            v_axis: self.v_axis,
+        }
+    }
+}
+
+/// Resolved parametric reference datum axis stored in [`PartEvaluation`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatumAxis {
+    /// Unique datum axis name.
+    pub name: String,
+    /// Point lying on the axis in millimeters.
+    pub origin_mm: [f64; 3],
+    /// Unit axis direction vector.
+    pub direction: [f64; 3],
+}
+
+/// Resolved parametric reference datum point stored in [`PartEvaluation`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatumPoint {
+    /// Unique datum point name.
+    pub name: String,
+    /// 3D point coordinates `[x, y, z]` in millimeters.
+    pub point_mm: [f64; 3],
+}
+
+#[derive(Debug, Clone, Default)]
+struct DatumRegistry {
+    planes: BTreeMap<String, DatumPlane>,
+    axes: BTreeMap<String, DatumAxis>,
+    points: BTreeMap<String, DatumPoint>,
+}
+
 /// Evaluated live B-Rep state, mass properties, and provenance chain for one solid body.
 #[derive(Debug, Clone)]
 pub struct BodyState {
@@ -67,6 +126,8 @@ pub struct BodyState {
     pub mass: MassProperties,
     /// Ordered history of modeling steps applied to produce [`Self::solid`].
     pub history: Vec<EvolutionHistory>,
+    /// Unfolded true-arc sheet-metal flat pattern when this body was built from sheet-metal features.
+    pub flat_pattern: Option<FlatPattern>,
 }
 
 /// Complete deterministic result returned by regenerating a parametric Calibr document.
@@ -80,11 +141,19 @@ pub struct PartEvaluation {
     pub bodies: BTreeMap<BodyId, BodyState>,
     /// Parallel-axis combined mass properties across all active bodies (`None` if `bodies` is empty).
     pub combined_mass: Option<MassProperties>,
+    /// Resolved reference datum planes keyed deterministically by name.
+    pub datum_planes: BTreeMap<String, DatumPlane>,
+    /// Resolved reference datum axes keyed deterministically by name.
+    pub datum_axes: BTreeMap<String, DatumAxis>,
+    /// Resolved reference datum points keyed deterministically by name.
+    pub datum_points: BTreeMap<String, DatumPoint>,
+    /// Unfolded true-arc flat patterns for all evaluated sheet-metal bodies keyed by [`BodyId`].
+    pub flat_patterns: BTreeMap<BodyId, FlatPattern>,
     /// Evolution history steps emitted by each active feature identifier.
     pub feature_histories: BTreeMap<FeatureId, Vec<EvolutionHistory>>,
     /// Feature identifiers skipped due to suppression or rollback cursor position.
     pub skipped_features: BTreeSet<FeatureId>,
-    /// Deterministic BLAKE3 digest over document identity, active features, bodies, and masses.
+    /// Deterministic BLAKE3 digest over document identity, active features, bodies, datums, and masses.
     pub digest: ContentHash,
 }
 
@@ -131,7 +200,8 @@ pub fn evaluate_document_with_ops(
         cfg,
     )?;
 
-    let (bodies, feature_histories) = finalize_bodies(active_bodies, cfg, density_mm)?;
+    let (bodies, feature_histories, datums, flat_patterns) =
+        finalize_bodies(active_bodies, cfg, density_mm)?;
 
     let combined_mass = if bodies.is_empty() {
         None
@@ -147,6 +217,8 @@ pub fn evaluate_document_with_ops(
         resolved.active_config,
         &skipped_features,
         &bodies,
+        &datums,
+        &flat_patterns,
         combined_mass.as_ref(),
         density_mm,
     )?;
@@ -156,6 +228,10 @@ pub fn evaluate_document_with_ops(
         active_config: resolved.active_config,
         bodies,
         combined_mass,
+        datum_planes: datums.planes,
+        datum_axes: datums.axes,
+        datum_points: datums.points,
+        flat_patterns,
         feature_histories,
         skipped_features,
         digest,
@@ -261,6 +337,25 @@ struct EvalOutput {
     updated_bodies: Vec<UpdatedBody>,
     removed_bodies: Vec<BodyId>,
     emitted_histories: Vec<EvolutionHistory>,
+    emitted_datum_plane: Option<DatumPlane>,
+    emitted_datum_axis: Option<DatumAxis>,
+    emitted_datum_point: Option<DatumPoint>,
+    updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
+}
+
+impl EvalOutput {
+    fn empty(feature_id: FeatureId) -> Self {
+        Self {
+            feature_id,
+            updated_bodies: Vec::new(),
+            removed_bodies: Vec::new(),
+            emitted_histories: Vec::new(),
+            emitted_datum_plane: None,
+            emitted_datum_axis: None,
+            emitted_datum_point: None,
+            updated_sheet_model: None,
+        }
+    }
 }
 
 struct BodyTouch {
@@ -309,6 +404,24 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
 
     match op {
         FeatureOp::Sketch(_) => {}
+        FeatureOp::DatumPlane(dp) => {
+            touch.global_alloc = true;
+            if let DatumPlaneRef::Face { body, .. } = dp.reference {
+                touch.reads.insert(body);
+            }
+        }
+        FeatureOp::DatumAxis(da) => {
+            touch.global_alloc = true;
+            if let DatumAxisSource::CylindricalFace { body, .. } = da.source {
+                touch.reads.insert(body);
+            }
+        }
+        FeatureOp::DatumPoint(dp) => {
+            touch.global_alloc = true;
+            if let DatumPointSource::FaceCentroid { body, .. } = dp.source {
+                touch.reads.insert(body);
+            }
+        }
         FeatureOp::Extrude(ex) => touch.touch_target(ex.target),
         FeatureOp::Revolve(rev) => touch.touch_target(rev.target),
         FeatureOp::Hole(h) => {
@@ -323,6 +436,15 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
             touch.reads.insert(c.target_body);
             touch.writes.insert(c.target_body);
         }
+        FeatureOp::Draft(d) => {
+            touch.reads.insert(d.body);
+            touch.writes.insert(d.body);
+        }
+        FeatureOp::Rib(r) => {
+            touch.reads.insert(r.target_body);
+            touch.writes.insert(r.target_body);
+        }
+        FeatureOp::HelixThread(ht) => touch.touch_target(ht.target),
         FeatureOp::Shell(s) => {
             touch.reads.insert(s.body);
             touch.writes.insert(s.body);
@@ -337,6 +459,25 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
         }
         FeatureOp::NurbsSweep(sw) => touch.touch_target(sw.target),
         FeatureOp::NurbsLoft(lf) => touch.touch_target(lf.target),
+        FeatureOp::SheetBaseFlange(sb) => {
+            touch.writes.insert(sb.body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::SheetEdgeFlange(se) => {
+            touch.reads.insert(se.target_body);
+            touch.writes.insert(se.target_body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::SheetHem(sh) => {
+            touch.reads.insert(sh.target_body);
+            touch.writes.insert(sh.target_body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::SheetJog(sj) => {
+            touch.reads.insert(sj.target_body);
+            touch.writes.insert(sj.target_body);
+            touch.global_alloc = true;
+        }
         FeatureOp::Boolean(b) => {
             touch.reads.insert(b.target_body);
             touch.reads.insert(b.tool_body);
@@ -381,6 +522,17 @@ struct DagEvalState {
     slots: BTreeMap<BodyId, LiveBodySlot>,
     feature_histories: BTreeMap<FeatureId, Vec<EvolutionHistory>>,
     body_names: BTreeMap<BodyId, String>,
+    datums: DatumRegistry,
+    sheet_models: BTreeMap<BodyId, SheetMetalModel>,
+}
+
+struct WaveEvalCtx<'a> {
+    slots: &'a BTreeMap<BodyId, LiveBodySlot>,
+    sketch_registry: &'a BTreeMap<String, ProfileSource>,
+    sketches: &'a BTreeMap<String, Sketch2d>,
+    datums: &'a DatumRegistry,
+    sheet_models: &'a BTreeMap<BodyId, SheetMetalModel>,
+    parallel: bool,
 }
 
 fn evaluate_dag_waves(
@@ -398,6 +550,8 @@ fn evaluate_dag_waves(
         .collect();
     let mut slots: BTreeMap<BodyId, LiveBodySlot> = BTreeMap::new();
     let mut feature_histories: BTreeMap<FeatureId, Vec<EvolutionHistory>> = BTreeMap::new();
+    let mut datums = DatumRegistry::default();
+    let mut sheet_models: BTreeMap<BodyId, SheetMetalModel> = BTreeMap::new();
 
     let mut remaining: Vec<FeatureId> = active_order.to_vec();
     let mut completed: BTreeSet<FeatureId> = BTreeSet::new();
@@ -460,29 +614,22 @@ fn evaluate_dag_waves(
             .unwrap_or(0)
             .saturating_add(1);
 
+        let wave_ctx = WaveEvalCtx {
+            slots: &slots,
+            sketch_registry,
+            sketches,
+            datums: &datums,
+            sheet_models: &sheet_models,
+            parallel: cfg.parallel,
+        };
+
         let wave_outputs = if cfg.parallel && wave.len() > 1 {
-            eval_wave_parallel(
-                &wave,
-                ops,
-                &slots,
-                sketch_registry,
-                sketches,
-                cfg.parallel,
-                next_auto_body_id,
-            )?
+            eval_wave_parallel(&wave, ops, &wave_ctx, next_auto_body_id)?
         } else {
             let mut seq_out = Vec::with_capacity(wave.len());
             for &fid in &wave {
                 let op = ops.get(&fid).ok_or(FeatureError::MissingFeature(fid))?;
-                let out = evaluate_single_feature(
-                    fid,
-                    op,
-                    &slots,
-                    sketch_registry,
-                    sketches,
-                    cfg.parallel,
-                    next_auto_body_id,
-                )?;
+                let out = evaluate_single_feature(fid, op, &wave_ctx, next_auto_body_id)?;
                 for body in &out.updated_bodies {
                     next_auto_body_id = next_auto_body_id.max(body.id.0.saturating_add(1));
                 }
@@ -494,6 +641,7 @@ fn evaluate_dag_waves(
         for out in wave_outputs {
             for rem_id in out.removed_bodies {
                 slots.remove(&rem_id);
+                sheet_models.remove(&rem_id);
             }
             for body in out.updated_bodies {
                 let resolved_name = body
@@ -509,6 +657,18 @@ fn evaluate_dag_waves(
                     },
                 );
             }
+            if let Some(dp) = out.emitted_datum_plane {
+                datums.planes.insert(dp.name.clone(), dp);
+            }
+            if let Some(da) = out.emitted_datum_axis {
+                datums.axes.insert(da.name.clone(), da);
+            }
+            if let Some(dp) = out.emitted_datum_point {
+                datums.points.insert(dp.name.clone(), dp);
+            }
+            if let Some((bid, sm)) = out.updated_sheet_model {
+                sheet_models.insert(bid, sm);
+            }
             feature_histories.insert(out.feature_id, out.emitted_histories);
             completed.insert(out.feature_id);
         }
@@ -520,16 +680,15 @@ fn evaluate_dag_waves(
         slots,
         feature_histories,
         body_names,
+        datums,
+        sheet_models,
     })
 }
 
 fn eval_wave_parallel(
     wave: &[FeatureId],
     ops: &BTreeMap<FeatureId, FeatureOp>,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
-    sketch_registry: &BTreeMap<String, ProfileSource>,
-    sketches: &BTreeMap<String, Sketch2d>,
-    parallel: bool,
+    ctx: &WaveEvalCtx<'_>,
     next_auto_body_id: u64,
 ) -> Result<Vec<EvalOutput>, FeatureError> {
     #[cfg(feature = "rayon")]
@@ -537,34 +696,17 @@ fn eval_wave_parallel(
         wave.par_iter()
             .map(|&fid| {
                 let op = ops.get(&fid).ok_or(FeatureError::MissingFeature(fid))?;
-                evaluate_single_feature(
-                    fid,
-                    op,
-                    slots,
-                    sketch_registry,
-                    sketches,
-                    parallel,
-                    next_auto_body_id,
-                )
+                evaluate_single_feature(fid, op, ctx, next_auto_body_id)
             })
             .collect()
     }
 
     #[cfg(not(feature = "rayon"))]
     {
-        let _ = parallel;
         let mut out = Vec::with_capacity(wave.len());
         for &fid in wave {
             let op = ops.get(&fid).ok_or(FeatureError::MissingFeature(fid))?;
-            out.push(evaluate_single_feature(
-                fid,
-                op,
-                slots,
-                sketch_registry,
-                sketches,
-                parallel,
-                next_auto_body_id,
-            )?);
+            out.push(evaluate_single_feature(fid, op, ctx, next_auto_body_id)?);
         }
         Ok(out)
     }
@@ -573,30 +715,28 @@ fn eval_wave_parallel(
 fn evaluate_single_feature(
     fid: FeatureId,
     op: &FeatureOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
-    sketch_registry: &BTreeMap<String, ProfileSource>,
-    sketches: &BTreeMap<String, Sketch2d>,
-    parallel: bool,
+    ctx: &WaveEvalCtx<'_>,
     next_auto_body_id: u64,
 ) -> Result<EvalOutput, FeatureError> {
     let origin = OriginFeature::new(fid.0, 0);
+    let slots = ctx.slots;
 
     match op {
         FeatureOp::Sketch(sk) => {
             if let Some(prof) = &sk.inline_profile {
-                let _ = resolve_profile(prof, sketch_registry, sketches)?;
-            } else if !sketches.contains_key(&sk.name) && !sketch_registry.contains_key(&sk.name) {
+                let _ = resolve_profile(prof, ctx.sketch_registry, ctx.sketches, ctx.datums)?;
+            } else if !ctx.sketches.contains_key(&sk.name)
+                && !ctx.sketch_registry.contains_key(&sk.name)
+            {
                 return Err(FeatureError::MissingSketch(sk.name.clone()));
             }
-            Ok(EvalOutput {
-                feature_id: fid,
-                updated_bodies: Vec::new(),
-                removed_bodies: Vec::new(),
-                emitted_histories: Vec::new(),
-            })
+            Ok(EvalOutput::empty(fid))
         }
-        FeatureOp::Extrude(ex) => eval_extrude_feature(fid, ex, slots, sketch_registry, sketches),
-        FeatureOp::Revolve(rev) => eval_revolve_feature(fid, rev, slots, sketch_registry, sketches),
+        FeatureOp::DatumPlane(dp) => eval_datum_plane_feature(fid, dp, slots, ctx.datums),
+        FeatureOp::DatumAxis(da) => eval_datum_axis_feature(fid, da, slots),
+        FeatureOp::DatumPoint(dp) => eval_datum_point_feature(fid, dp, slots, ctx.datums),
+        FeatureOp::Extrude(ex) => eval_extrude_feature(fid, ex, ctx),
+        FeatureOp::Revolve(rev) => eval_revolve_feature(fid, rev, ctx),
         FeatureOp::Hole(h) => eval_hole_feature(fid, h, slots, origin),
         FeatureOp::Fillet(fil) => eval_fillet_feature(fid, fil, slots, origin),
         FeatureOp::Chamfer(ch) => eval_chamfer_feature(
@@ -608,17 +748,26 @@ fn evaluate_single_feature(
             slots,
             origin,
         ),
+        FeatureOp::Draft(dr) => eval_draft_feature(fid, dr, slots, origin),
+        FeatureOp::Rib(rb) => eval_rib_feature(fid, rb, slots, ctx.datums, origin),
+        FeatureOp::HelixThread(ht) => eval_helix_thread_feature(fid, ht, slots, origin),
         FeatureOp::Shell(sh) => eval_shell_feature(fid, sh, slots, origin),
         FeatureOp::OffsetSolid(off) => eval_offset_solid_feature(fid, off, slots, origin),
         FeatureOp::VariableFillet(vf) => eval_variable_fillet_feature(fid, vf, slots, origin),
         FeatureOp::NurbsSweep(sw) => eval_nurbs_sweep_feature(fid, sw, slots, origin),
         FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, slots, origin),
+        FeatureOp::SheetBaseFlange(sb) => eval_sheet_base_flange_feature(fid, sb, origin),
+        FeatureOp::SheetEdgeFlange(se) => {
+            eval_sheet_edge_flange_feature(fid, se, slots, ctx.sheet_models, origin)
+        }
+        FeatureOp::SheetHem(sh) => eval_sheet_hem_feature(fid, sh, slots, ctx.sheet_models, origin),
+        FeatureOp::SheetJog(sj) => eval_sheet_jog_feature(fid, sj, slots, ctx.sheet_models, origin),
         FeatureOp::Boolean(b) => eval_boolean_feature(fid, b, slots, origin),
         FeatureOp::LinearPattern(lp) => {
-            eval_linear_pattern_feature(fid, lp, slots, origin, parallel, next_auto_body_id)
+            eval_linear_pattern_feature(fid, lp, slots, origin, ctx.parallel, next_auto_body_id)
         }
         FeatureOp::CircularPattern(cp) => {
-            eval_circular_pattern_feature(fid, cp, slots, origin, parallel, next_auto_body_id)
+            eval_circular_pattern_feature(fid, cp, slots, origin, ctx.parallel, next_auto_body_id)
         }
         FeatureOp::Mirror(mir) => eval_mirror_op(fid, mir, slots, origin, next_auto_body_id),
         FeatureOp::DirectEdit {
@@ -632,15 +781,14 @@ fn evaluate_single_feature(
             let mut next_hist = slot.history.clone();
             next_hist.push(hist.clone());
             Ok(EvalOutput {
-                feature_id: fid,
                 updated_bodies: vec![UpdatedBody {
                     id: *target_body,
                     name: None,
                     solid: out_solid,
                     history: next_hist,
                 }],
-                removed_bodies: Vec::new(),
                 emitted_histories: vec![hist],
+                ..EvalOutput::empty(fid)
             })
         }
     }
@@ -649,36 +797,34 @@ fn evaluate_single_feature(
 fn eval_extrude_feature(
     fid: FeatureId,
     ex: &ExtrudeOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
-    sketch_registry: &BTreeMap<String, ProfileSource>,
-    sketches: &BTreeMap<String, Sketch2d>,
+    ctx: &WaveEvalCtx<'_>,
 ) -> Result<EvalOutput, FeatureError> {
     let origin = OriginFeature::new(fid.0, 0);
-    let profile = resolve_profile(&ex.profile, sketch_registry, sketches)?;
+    let profile = resolve_profile(&ex.profile, ctx.sketch_registry, ctx.sketches, ctx.datums)?;
     let (tool_solid, tool_hist) = kernel_extrude(
         &profile,
         ExtrudeConfig::new(ex.distance_mm, ex.symmetric, origin),
     )?;
 
-    apply_generative_target(ex.target, ex.cut, fid, origin, tool_solid, tool_hist, slots)
+    apply_generative_target(
+        ex.target, ex.cut, fid, origin, tool_solid, tool_hist, ctx.slots,
+    )
 }
 
 fn eval_revolve_feature(
     fid: FeatureId,
     rev: &RevolveOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
-    sketch_registry: &BTreeMap<String, ProfileSource>,
-    sketches: &BTreeMap<String, Sketch2d>,
+    ctx: &WaveEvalCtx<'_>,
 ) -> Result<EvalOutput, FeatureError> {
     let origin = OriginFeature::new(fid.0, 0);
-    let profile = resolve_profile(&rev.profile, sketch_registry, sketches)?;
+    let profile = resolve_profile(&rev.profile, ctx.sketch_registry, ctx.sketches, ctx.datums)?;
     let (tool_solid, tool_hist) = kernel_revolve(
         &profile,
         RevolveConfig::new(rev.axis_origin_mm, rev.axis_dir, rev.angle_rad, origin),
     )?;
 
     apply_generative_target(
-        rev.target, rev.cut, fid, origin, tool_solid, tool_hist, slots,
+        rev.target, rev.cut, fid, origin, tool_solid, tool_hist, ctx.slots,
     )
 }
 
@@ -699,15 +845,14 @@ fn apply_generative_target(
                 )));
             }
             Ok(EvalOutput {
-                feature_id: fid,
                 updated_bodies: vec![UpdatedBody {
                     id: bid,
                     name: None,
                     solid: tool_solid,
                     history: vec![tool_hist.clone()],
                 }],
-                removed_bodies: Vec::new(),
                 emitted_histories: vec![tool_hist],
+                ..EvalOutput::empty(fid)
             })
         }
         FeatureTargetBody::MergeInto(bid) => {
@@ -716,15 +861,14 @@ fn apply_generative_target(
                     return Err(FeatureError::MissingBody(bid));
                 }
                 return Ok(EvalOutput {
-                    feature_id: fid,
                     updated_bodies: vec![UpdatedBody {
                         id: bid,
                         name: None,
                         solid: tool_solid,
                         history: vec![tool_hist.clone()],
                     }],
-                    removed_bodies: Vec::new(),
                     emitted_histories: vec![tool_hist],
+                    ..EvalOutput::empty(fid)
                 });
             };
 
@@ -747,15 +891,14 @@ fn apply_generative_target(
             let mut next_chain = base.history.clone();
             next_chain.push(bool_hist.clone());
             Ok(EvalOutput {
-                feature_id: fid,
                 updated_bodies: vec![UpdatedBody {
                     id: bid,
                     name: None,
                     solid: out_solid,
                     history: next_chain,
                 }],
-                removed_bodies: Vec::new(),
                 emitted_histories: vec![tool_hist, bool_hist],
+                ..EvalOutput::empty(fid)
             })
         }
     }
@@ -1036,15 +1179,456 @@ fn finalize_single_body_edit(
     let mut next_chain = base.history.clone();
     next_chain.push(hist.clone());
     Ok(EvalOutput {
-        feature_id: fid,
         updated_bodies: vec![UpdatedBody {
             id: target_body,
             name: None,
             solid: out_solid,
             history: next_chain,
         }],
-        removed_bodies: Vec::new(),
         emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_datum_plane_feature(
+    fid: FeatureId,
+    dp: &DatumPlaneSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    datums: &DatumRegistry,
+) -> Result<EvalOutput, FeatureError> {
+    if !dp.offset_mm.is_finite() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "datum_plane {} `{}` offset_mm must be finite, got {}",
+            fid, dp.name, dp.offset_mm
+        )));
+    }
+    let (base_origin, u_axis, mut v_axis, mut normal) = match &dp.reference {
+        DatumPlaneRef::Xy => (
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ),
+        DatumPlaneRef::Xz => (
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ),
+        DatumPlaneRef::Yz => (
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        ),
+        DatumPlaneRef::Face { body, face } => {
+            let slot = slots.get(body).ok_or(FeatureError::MissingBody(*body))?;
+            let face_id = resolve_face_selector(&slot.solid, &slot.history, face, fid)?;
+            let (prof, out_normal) = slot.solid.planar_face_profile(face_id)?;
+            (prof.plane_origin, prof.u_axis, prof.v_axis, out_normal)
+        }
+        DatumPlaneRef::Datum(ref_name) => {
+            let parent = datums.planes.get(ref_name).ok_or_else(|| {
+                FeatureError::InvalidParameter(format!(
+                    "datum_plane {fid} references unknown datum plane `{ref_name}`"
+                ))
+            })?;
+            (
+                parent.origin_mm,
+                parent.u_axis,
+                parent.v_axis,
+                parent.normal,
+            )
+        }
+        DatumPlaneRef::Custom {
+            origin_mm,
+            u_axis,
+            v_axis,
+        } => {
+            let sp = SketchPlaneSpec::Custom {
+                origin_mm: *origin_mm,
+                u_axis: *u_axis,
+                v_axis: *v_axis,
+            }
+            .to_sketch_plane()?;
+            let n = [
+                sp.u_axis[1] * sp.v_axis[2] - sp.u_axis[2] * sp.v_axis[1],
+                sp.u_axis[2] * sp.v_axis[0] - sp.u_axis[0] * sp.v_axis[2],
+                sp.u_axis[0] * sp.v_axis[1] - sp.u_axis[1] * sp.v_axis[0],
+            ];
+            (sp.origin, sp.u_axis, sp.v_axis, n)
+        }
+    };
+
+    let origin_mm = [
+        base_origin[0] + dp.offset_mm * normal[0],
+        base_origin[1] + dp.offset_mm * normal[1],
+        base_origin[2] + dp.offset_mm * normal[2],
+    ];
+    if dp.flip_normal {
+        normal = [-normal[0], -normal[1], -normal[2]];
+        v_axis = [-v_axis[0], -v_axis[1], -v_axis[2]];
+    }
+
+    Ok(EvalOutput {
+        emitted_datum_plane: Some(DatumPlane {
+            name: dp.name.clone(),
+            origin_mm,
+            normal,
+            u_axis,
+            v_axis,
+        }),
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_datum_axis_feature(
+    fid: FeatureId,
+    da: &DatumAxisSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+) -> Result<EvalOutput, FeatureError> {
+    let (origin_mm, raw_dir) = match &da.source {
+        DatumAxisSource::TwoPoints { start_mm, end_mm } => (
+            *start_mm,
+            [
+                end_mm[0] - start_mm[0],
+                end_mm[1] - start_mm[1],
+                end_mm[2] - start_mm[2],
+            ],
+        ),
+        DatumAxisSource::PointDirection {
+            origin_mm,
+            direction,
+        } => (*origin_mm, *direction),
+        DatumAxisSource::CylindricalFace { body, face } => {
+            let slot = slots.get(body).ok_or(FeatureError::MissingBody(*body))?;
+            let face_id = resolve_face_selector(&slot.solid, &slot.history, face, fid)?;
+            slot.solid.face_axis_info(face_id)?
+        }
+    };
+    let len = (raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+    if !len.is_finite() || len <= 1e-12 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "datum_axis {fid} `{}` has degenerate zero-length direction",
+            da.name
+        )));
+    }
+    let direction = [raw_dir[0] / len, raw_dir[1] / len, raw_dir[2] / len];
+    Ok(EvalOutput {
+        emitted_datum_axis: Some(DatumAxis {
+            name: da.name.clone(),
+            origin_mm,
+            direction,
+        }),
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_datum_point_feature(
+    fid: FeatureId,
+    dp: &DatumPointSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    datums: &DatumRegistry,
+) -> Result<EvalOutput, FeatureError> {
+    let point_mm = match &dp.source {
+        DatumPointSource::Coords(p) => {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "datum_point {fid} `{}` has non-finite coordinates",
+                    dp.name
+                )));
+            }
+            *p
+        }
+        DatumPointSource::FaceCentroid { body, face } => {
+            let slot = slots.get(body).ok_or(FeatureError::MissingBody(*body))?;
+            let face_id = resolve_face_selector(&slot.solid, &slot.history, face, fid)?;
+            slot.solid.face_signature(face_id)?.centroid
+        }
+        DatumPointSource::PlaneUv { datum_plane, uv_mm } => {
+            let plane = datums.planes.get(datum_plane).ok_or_else(|| {
+                FeatureError::InvalidParameter(format!(
+                    "datum_point {fid} references unknown datum plane `{datum_plane}`"
+                ))
+            })?;
+            [
+                plane.origin_mm[0] + uv_mm[0] * plane.u_axis[0] + uv_mm[1] * plane.v_axis[0],
+                plane.origin_mm[1] + uv_mm[0] * plane.u_axis[1] + uv_mm[1] * plane.v_axis[1],
+                plane.origin_mm[2] + uv_mm[0] * plane.u_axis[2] + uv_mm[1] * plane.v_axis[2],
+            ]
+        }
+    };
+    Ok(EvalOutput {
+        emitted_datum_point: Some(DatumPoint {
+            name: dp.name.clone(),
+            point_mm,
+        }),
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_draft_feature(
+    fid: FeatureId,
+    dr: &DraftSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&dr.body)
+        .ok_or(FeatureError::MissingBody(dr.body))?;
+
+    let (neutral_origin, pull_dir) = if let Some(nf_sel) = &dr.neutral_face {
+        let nf_id = resolve_face_selector(&base.solid, &base.history, nf_sel, fid)?;
+        let (orig, out_n) = base.solid.face_plane_info(nf_id)?;
+        let pull = if dr.pull_direction == [0.0, 0.0, 0.0] {
+            [-out_n[0], -out_n[1], -out_n[2]]
+        } else {
+            dr.pull_direction
+        };
+        (orig, pull)
+    } else {
+        (dr.neutral_plane_origin_mm, dr.pull_direction)
+    };
+
+    let mut face_ids = Vec::with_capacity(dr.faces.len());
+    for sel in &dr.faces {
+        face_ids.push(resolve_face_selector(&base.solid, &base.history, sel, fid)?);
+    }
+    face_ids.sort();
+    face_ids.dedup();
+
+    let (out_solid, hist) =
+        kernel_draft(&base.solid, dr, neutral_origin, pull_dir, &face_ids, origin)?;
+    finalize_single_body_edit(
+        fid,
+        dr.body,
+        base,
+        out_solid,
+        hist,
+        origin,
+        HistoryRoleKind::Draft,
+    )
+}
+
+fn eval_rib_feature(
+    fid: FeatureId,
+    rb: &RibSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    datums: &DatumRegistry,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&rb.target_body)
+        .ok_or(FeatureError::MissingBody(rb.target_body))?;
+    let resolved_plane = resolve_sketch_plane(&rb.plane, datums)?;
+    let (out_solid, rib_hist, mut bool_hist) =
+        kernel_rib(&base.solid, rb, &resolved_plane, origin)?;
+    let step_origin = OriginFeature::new(origin.feature_id, origin.step.saturating_add(1));
+    enrich_step_history(
+        Some((&base.solid, &base.history)),
+        None,
+        &out_solid,
+        step_origin,
+        HistoryRoleKind::Rib,
+        &mut bool_hist,
+    )?;
+    let mut next_chain = base.history.clone();
+    next_chain.push(bool_hist.clone());
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: rb.target_body,
+            name: None,
+            solid: out_solid,
+            history: next_chain,
+        }],
+        emitted_histories: vec![rib_hist, bool_hist],
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_helix_thread_feature(
+    fid: FeatureId,
+    ht: &HelixThreadSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (tool_solid, mut tool_hist) = kernel_helix_thread(ht)?;
+    enrich_step_history(
+        None,
+        None,
+        &tool_solid,
+        origin,
+        HistoryRoleKind::Helix,
+        &mut tool_hist,
+    )?;
+    apply_generative_target(ht.target, ht.cut, fid, origin, tool_solid, tool_hist, slots)
+}
+
+fn eval_sheet_base_flange_feature(
+    fid: FeatureId,
+    sb: &SheetBaseFlangeSpec,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let part = SheetMetalPart {
+        name: sb.name.clone(),
+        thickness_mm: sb.thickness_mm,
+        base_width_mm: sb.width_mm,
+        base_depth_mm: sb.depth_mm,
+        base_holes: sb.base_holes.clone(),
+        allowance: sb.allowance.clone(),
+        flanges: Vec::new(),
+    };
+    let model = SheetMetalModel::new(part);
+    let (solid, mut hist) = build_sheet_metal_model_solid(&model, origin)?;
+    enrich_step_history(
+        None,
+        None,
+        &solid,
+        origin,
+        HistoryRoleKind::SheetMetal,
+        &mut hist,
+    )?;
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: sb.body,
+            name: Some(sb.name.clone()),
+            solid,
+            history: vec![hist.clone()],
+        }],
+        emitted_histories: vec![hist],
+        updated_sheet_model: Some((sb.body, model)),
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_sheet_edge_flange_feature(
+    fid: FeatureId,
+    se: &SheetEdgeFlangeSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    sheet_models: &BTreeMap<BodyId, SheetMetalModel>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&se.target_body)
+        .ok_or(FeatureError::MissingBody(se.target_body))?;
+    let mut model = sheet_models.get(&se.target_body).cloned().ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "sheet_edge_flange {fid} targets body {} which is not a sheet-metal body",
+            se.target_body
+        ))
+    })?;
+
+    let mut flange = FlangeSpec::on_edge(
+        se.flange_id,
+        se.edge,
+        model.part.base_width_mm,
+        model.part.base_depth_mm,
+        se.length_mm,
+        se.angle_rad,
+        se.inner_radius_mm,
+        se.direction,
+        se.relief,
+    );
+    if let Some([s0, s1]) = se.span_mm {
+        let (ep0, ep1) = se
+            .edge
+            .endpoints(model.part.base_width_mm, model.part.base_depth_mm);
+        let len = (ep1[0] - ep0[0]).hypot(ep1[1] - ep0[1]);
+        if len > 1e-9 {
+            let tx = (ep1[0] - ep0[0]) / len;
+            let ty = (ep1[1] - ep0[1]) / len;
+            flange.edge_start = [ep0[0] + s0 * tx, ep0[1] + s0 * ty];
+            flange.edge_end = [ep0[0] + s1 * tx, ep0[1] + s1 * ty];
+        }
+    }
+    model.part.flanges.push(flange);
+
+    rebuild_sheet_metal_body(fid, se.target_body, base, model, origin)
+}
+
+fn eval_sheet_hem_feature(
+    fid: FeatureId,
+    sh: &SheetHemSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    sheet_models: &BTreeMap<BodyId, SheetMetalModel>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&sh.target_body)
+        .ok_or(FeatureError::MissingBody(sh.target_body))?;
+    let mut model = sheet_models.get(&sh.target_body).cloned().ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "sheet_hem {fid} targets body {} which is not a sheet-metal body",
+            sh.target_body
+        ))
+    })?;
+    model.hems.push(HemSpec {
+        id: sh.hem_id,
+        edge: sh.edge,
+        length_mm: sh.length_mm,
+        inner_radius_mm: sh.inner_radius_mm,
+        direction: sh.direction,
+        kind: sh.kind,
+    });
+    rebuild_sheet_metal_body(fid, sh.target_body, base, model, origin)
+}
+
+fn eval_sheet_jog_feature(
+    fid: FeatureId,
+    sj: &SheetJogSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    sheet_models: &BTreeMap<BodyId, SheetMetalModel>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&sj.target_body)
+        .ok_or(FeatureError::MissingBody(sj.target_body))?;
+    let mut model = sheet_models.get(&sj.target_body).cloned().ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "sheet_jog {fid} targets body {} which is not a sheet-metal body",
+            sj.target_body
+        ))
+    })?;
+    model.jogs.push(JogSpec {
+        id: sj.jog_id,
+        edge: sj.edge,
+        offset_mm: sj.offset_mm,
+        run_mm: sj.run_mm,
+        angle_rad: sj.angle_rad,
+        inner_radius_mm: sj.inner_radius_mm,
+        direction: sj.direction,
+    });
+    rebuild_sheet_metal_body(fid, sj.target_body, base, model, origin)
+}
+
+fn rebuild_sheet_metal_body(
+    fid: FeatureId,
+    target_body: BodyId,
+    base: &LiveBodySlot,
+    model: SheetMetalModel,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (solid, mut hist) = build_sheet_metal_model_solid(&model, origin)?;
+    enrich_step_history(
+        Some((&base.solid, &base.history)),
+        None,
+        &solid,
+        origin,
+        HistoryRoleKind::SheetMetal,
+        &mut hist,
+    )?;
+    let mut next_chain = base.history.clone();
+    next_chain.push(hist.clone());
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: target_body,
+            name: None,
+            solid,
+            history: next_chain,
+        }],
+        emitted_histories: vec![hist],
+        updated_sheet_model: Some((target_body, model)),
+        ..EvalOutput::empty(fid)
     })
 }
 
@@ -1091,7 +1675,6 @@ fn eval_boolean_feature(
     };
 
     Ok(EvalOutput {
-        feature_id: fid,
         updated_bodies: vec![UpdatedBody {
             id: b.target_body,
             name: None,
@@ -1100,6 +1683,7 @@ fn eval_boolean_feature(
         }],
         removed_bodies: removed,
         emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
     })
 }
 
@@ -1300,7 +1884,6 @@ fn finalize_pattern_target(
             };
 
             Ok(EvalOutput {
-                feature_id: spec.fid,
                 updated_bodies: vec![UpdatedBody {
                     id: target_bid,
                     name: None,
@@ -1309,6 +1892,7 @@ fn finalize_pattern_target(
                 }],
                 removed_bodies: removed,
                 emitted_histories: emitted,
+                ..EvalOutput::empty(spec.fid)
             })
         }
         FeatureTargetBody::NewBody(primary_bid) | FeatureTargetBody::MergeInto(primary_bid) => {
@@ -1322,15 +1906,14 @@ fn finalize_pattern_target(
                     FeatureError::NonManifold("expected single solid from pattern".to_string())
                 })?;
                 return Ok(EvalOutput {
-                    feature_id: spec.fid,
                     updated_bodies: vec![UpdatedBody {
                         id: primary_bid,
                         name: None,
                         solid: only_solid,
                         history: next_hist,
                     }],
-                    removed_bodies: Vec::new(),
                     emitted_histories: pat.merged_histories,
+                    ..EvalOutput::empty(spec.fid)
                 });
             }
 
@@ -1363,12 +1946,29 @@ fn finalize_pattern_target(
                 });
             }
             Ok(EvalOutput {
-                feature_id: spec.fid,
                 updated_bodies: updated,
-                removed_bodies: Vec::new(),
                 emitted_histories: emitted,
+                ..EvalOutput::empty(spec.fid)
             })
         }
+    }
+}
+
+fn resolve_sketch_plane(
+    plane: &SketchPlaneSpec,
+    datums: &DatumRegistry,
+) -> Result<SketchPlaneSpec, FeatureError> {
+    match plane {
+        SketchPlaneSpec::Datum { name } => datums
+            .planes
+            .get(name)
+            .map(DatumPlane::to_sketch_plane_spec)
+            .ok_or_else(|| {
+                FeatureError::InvalidParameter(format!(
+                    "referenced datum plane `{name}` was not found in evaluated datums"
+                ))
+            }),
+        other => Ok(other.clone()),
     }
 }
 
@@ -1376,14 +1976,48 @@ fn resolve_profile(
     src: &ProfileSource,
     sketch_registry: &BTreeMap<String, ProfileSource>,
     sketches: &BTreeMap<String, Sketch2d>,
+    datums: &DatumRegistry,
 ) -> Result<cadr::brep::Profile2d, FeatureError> {
-    if let ProfileSource::Sketch { name, .. } = src
+    let effective = if let ProfileSource::Sketch { name, .. } = src
         && !sketches.contains_key(name)
         && let Some(inline_src) = sketch_registry.get(name)
     {
-        return inline_src.to_profile(sketches);
-    }
-    src.to_profile(sketches)
+        inline_src
+    } else {
+        src
+    };
+
+    let resolved_src = match effective {
+        ProfileSource::Rect {
+            plane,
+            origin_uv_mm,
+            width_mm,
+            height_mm,
+        } => ProfileSource::Rect {
+            plane: resolve_sketch_plane(plane, datums)?,
+            origin_uv_mm: *origin_uv_mm,
+            width_mm: *width_mm,
+            height_mm: *height_mm,
+        },
+        ProfileSource::Circle {
+            plane,
+            center_uv_mm,
+            radius_mm,
+        } => ProfileSource::Circle {
+            plane: resolve_sketch_plane(plane, datums)?,
+            center_uv_mm: *center_uv_mm,
+            radius_mm: *radius_mm,
+        },
+        ProfileSource::Polygon {
+            plane,
+            points_uv_mm,
+        } => ProfileSource::Polygon {
+            plane: resolve_sketch_plane(plane, datums)?,
+            points_uv_mm: points_uv_mm.clone(),
+        },
+        ProfileSource::Sketch { .. } => effective.clone(),
+    };
+    resolved_src.to_profile(sketches)
 }
 
 fn resolve_edge_selection(
@@ -1488,6 +2122,8 @@ fn resolve_edge_selector(
 type FinalizedBodies = (
     BTreeMap<BodyId, BodyState>,
     BTreeMap<FeatureId, Vec<EvolutionHistory>>,
+    DatumRegistry,
+    BTreeMap<BodyId, FlatPattern>,
 );
 
 fn finalize_bodies(
@@ -1495,6 +2131,13 @@ fn finalize_bodies(
     cfg: &EvaluatorConfig,
     density_mm: f64,
 ) -> Result<FinalizedBodies, FeatureError> {
+    let mut flat_patterns: BTreeMap<BodyId, FlatPattern> = BTreeMap::new();
+    for (&bid, sm) in &state.sheet_models {
+        if state.slots.contains_key(&bid) {
+            flat_patterns.insert(bid, unfold_sheet_metal_model(sm)?);
+        }
+    }
+
     let ordered: Vec<(BodyId, LiveBodySlot)> =
         std::mem::take(&mut state.slots).into_iter().collect();
 
@@ -1503,32 +2146,51 @@ fn finalize_bodies(
         if cfg.parallel && ordered.len() > 1 {
             ordered
                 .into_par_iter()
-                .map(|(bid, slot)| build_body_state(bid, slot, &state.body_names, cfg, density_mm))
+                .map(|(bid, slot)| {
+                    build_body_state(
+                        bid,
+                        slot,
+                        &state.body_names,
+                        flat_patterns.get(&bid).cloned(),
+                        cfg,
+                        density_mm,
+                    )
+                })
                 .collect::<Result<Vec<_>, FeatureError>>()?
         } else {
-            finalize_bodies_seq(ordered, &state.body_names, cfg, density_mm)?
+            finalize_bodies_seq(ordered, &state.body_names, &flat_patterns, cfg, density_mm)?
         }
 
         #[cfg(not(feature = "rayon"))]
-        finalize_bodies_seq(ordered, &state.body_names, cfg, density_mm)?
+        finalize_bodies_seq(ordered, &state.body_names, &flat_patterns, cfg, density_mm)?
     };
 
     let mut bodies = BTreeMap::new();
     for bs in results {
         bodies.insert(bs.id, bs);
     }
-    Ok((bodies, state.feature_histories))
+    Ok((bodies, state.feature_histories, state.datums, flat_patterns))
 }
 
 fn finalize_bodies_seq(
     ordered: Vec<(BodyId, LiveBodySlot)>,
     body_names: &BTreeMap<BodyId, String>,
+    flat_patterns: &BTreeMap<BodyId, FlatPattern>,
     cfg: &EvaluatorConfig,
     density_mm: f64,
 ) -> Result<Vec<BodyState>, FeatureError> {
     ordered
         .into_iter()
-        .map(|(bid, slot)| build_body_state(bid, slot, body_names, cfg, density_mm))
+        .map(|(bid, slot)| {
+            build_body_state(
+                bid,
+                slot,
+                body_names,
+                flat_patterns.get(&bid).cloned(),
+                cfg,
+                density_mm,
+            )
+        })
         .collect()
 }
 
@@ -1536,6 +2198,7 @@ fn build_body_state(
     bid: BodyId,
     slot: LiveBodySlot,
     body_names: &BTreeMap<BodyId, String>,
+    flat_pattern: Option<FlatPattern>,
     cfg: &EvaluatorConfig,
     density_mm: f64,
 ) -> Result<BodyState, FeatureError> {
@@ -1550,14 +2213,18 @@ fn build_body_state(
         solid: slot.solid,
         mass,
         history: slot.history,
+        flat_pattern,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_evaluation_digest(
     doc_hash: ContentHash,
     active_config: Option<ConfigId>,
     skipped_features: &BTreeSet<FeatureId>,
     bodies: &BTreeMap<BodyId, BodyState>,
+    datums: &DatumRegistry,
+    flat_patterns: &BTreeMap<BodyId, FlatPattern>,
     combined_mass: Option<&MassProperties>,
     density_mm: f64,
 ) -> Result<ContentHash, FeatureError> {
@@ -1586,6 +2253,39 @@ fn compute_evaluation_digest(
         hasher.update(body.name.as_bytes());
         let solid_hash = body.solid.canonical_hash(density_mm)?;
         hasher.update(&solid_hash.0);
+    }
+
+    hasher.update(&(datums.planes.len() as u64).to_le_bytes());
+    for (name, dp) in &datums.planes {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        for v in dp.origin_mm.iter().chain(dp.normal.iter()) {
+            hasher.update(&(*v).to_bits().to_le_bytes());
+        }
+    }
+    hasher.update(&(datums.axes.len() as u64).to_le_bytes());
+    for (name, da) in &datums.axes {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        for v in da.origin_mm.iter().chain(da.direction.iter()) {
+            hasher.update(&(*v).to_bits().to_le_bytes());
+        }
+    }
+    hasher.update(&(datums.points.len() as u64).to_le_bytes());
+    for (name, dp) in &datums.points {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        for v in &dp.point_mm {
+            hasher.update(&(*v).to_bits().to_le_bytes());
+        }
+    }
+    hasher.update(&(flat_patterns.len() as u64).to_le_bytes());
+    for (&bid, fp) in flat_patterns {
+        hasher.update(&bid.0.to_le_bytes());
+        hasher.update(&fp.bounding_rect_mm[0].to_bits().to_le_bytes());
+        hasher.update(&fp.bounding_rect_mm[1].to_bits().to_le_bytes());
+        hasher.update(&fp.total_cut_length_mm.to_bits().to_le_bytes());
+        hasher.update(&(fp.bend_lines.len() as u64).to_le_bytes());
     }
 
     match combined_mass {

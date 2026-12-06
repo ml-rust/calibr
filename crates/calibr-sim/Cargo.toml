@@ -12,7 +12,7 @@ publish.workspace = true
 cadr = { workspace = true, default-features = false }
 calibr-model = { workspace = true }
 femr = { workspace = true, default-features = false }
-numr = { workspace = true, default-features = false }
+numr = { workspace = true, default-features = false, features = ["sparse"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 

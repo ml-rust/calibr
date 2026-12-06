@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use cadr::brep::{
-    BrepError, BrepModel, FaceId, SolidId, Surface, TessellationLod, tessellate_solid,
+    BrepError, BrepModel, FaceId, SolidId, Surface, TessellationLod, TriangleBvh, tessellate_solid,
 };
 use numr::dtype::DType;
 use numr::ops::{
@@ -13,8 +13,8 @@ use numr::runtime::{Runtime, RuntimeClient};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    SimError, check_float_dtype, cross3, dot3, norm3, point_triangle_dist_sq, scale3,
-    solid_angle_winding, sub3, tensor_from_f64, tensor_to_f64,
+    SimError, check_float_dtype, cross3, dot3, norm3, scale3, solid_angle_winding, sub3,
+    tensor_from_f64, tensor_to_f64,
 };
 
 /// Configuration limits for live B-Rep manufacturability checks.
@@ -297,6 +297,11 @@ where
     let neg_delta_n = tensor_to_f64(&neg_delta_n_t)?;
 
     // Aggregate per-face minimum wall thickness verified inside the solid.
+    let mesh_bvh = TriangleBvh::from_mesh(pts, tris);
+    let face_bvhs: BTreeMap<FaceId, TriangleBvh> = face_tris
+        .iter()
+        .map(|(&fid, tris_f)| (fid, TriangleBvh::from_mesh(pts, tris_f)))
+        .collect();
     let mut min_wall_per_face: BTreeMap<FaceId, f64> = BTreeMap::new();
     for i in 0..m {
         let row_off = i * m;
@@ -322,11 +327,10 @@ where
             } else if n_dot < -0.95 && t_perp > 1e-3 && t_perp < cfg.min_wall_mm {
                 // Parallel opposing planar/wall overlap even when surface triangles are wide.
                 let p_hit = sub3(sample_pts[i], scale3(sample_normals[i], t_perp));
-                let hit_on_j = face_tris.get(&fid_j).is_some_and(|tris_j| {
-                    tris_j.iter().any(|&tri| {
-                        point_triangle_dist_sq(p_hit, pts[tri[0]], pts[tri[1]], pts[tri[2]]) <= 1e-4
-                    })
-                });
+                let hit_on_j = face_bvhs
+                    .get(&fid_j)
+                    .and_then(|bvh_j| bvh_j.point_distance_sq(p_hit))
+                    .is_some_and(|closest| closest.distance_sq <= 1e-4);
                 let mid = sub3(sample_pts[i], scale3(sample_normals[i], 0.5 * t_perp));
                 (hit_on_j && solid_angle_winding(mid, pts, tris.iter().copied()) > 0.5)
                     .then_some(t_perp)
@@ -385,7 +389,16 @@ where
             let is_bottom_base = nd <= -0.985 && (proj - d_min).abs() <= tol_z;
             if !is_bottom_base
                 && (nd < -1e-3
-                    || ray_hits_overhang(p, sample_normals[i], fid, pull_dir, pts, tris, tri_faces))
+                    || ray_hits_overhang(
+                        p,
+                        sample_normals[i],
+                        fid,
+                        pull_dir,
+                        pts,
+                        tris,
+                        tri_faces,
+                        &mesh_bvh,
+                    ))
             {
                 undercut_per_face
                     .entry(fid)
@@ -727,6 +740,7 @@ fn nurbs_min_concave_radius(face: &cadr::brep::Face, u: f64, v: f64) -> Option<f
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ray_hits_overhang(
     origin: [f64; 3],
     origin_normal: [f64; 3],
@@ -735,44 +749,22 @@ fn ray_hits_overhang(
     pts: &[[f64; 3]],
     tris: &[[usize; 3]],
     tri_faces: &[FaceId],
+    bvh: &TriangleBvh,
 ) -> bool {
     let start = [
         origin[0] + 1e-3 * dir[0] + 1e-3 * origin_normal[0],
         origin[1] + 1e-3 * dir[1] + 1e-3 * origin_normal[1],
         origin[2] + 1e-3 * dir[2] + 1e-3 * origin_normal[2],
     ];
-    for (&[i0, i1, i2], &fid) in tris.iter().zip(tri_faces.iter()) {
-        if fid == origin_face {
+    for hit in bvh.ray_intersect_all(start, dir, 1e-3, f64::INFINITY, 1e-12, 0.0) {
+        let ti = hit.triangle_index;
+        if tri_faces[ti] == origin_face {
             continue;
         }
-        let v0 = pts[i0];
-        let v1 = pts[i1];
-        let v2 = pts[i2];
-        let e1 = sub3(v1, v0);
-        let e2 = sub3(v2, v0);
-        let tri_n = cross3(e1, e2);
+        let [i0, i1, i2] = tris[ti];
+        let tri_n = cross3(sub3(pts[i1], pts[i0]), sub3(pts[i2], pts[i0]));
         let tri_n_len = norm3(tri_n);
-        if tri_n_len <= 1e-15 || dot3(tri_n, dir) >= -1e-4 * tri_n_len {
-            continue;
-        }
-        let h = cross3(dir, e2);
-        let a = dot3(e1, h);
-        if a.abs() <= 1e-9 * tri_n_len {
-            continue;
-        }
-        let f = a.recip();
-        let s = sub3(start, v0);
-        let u = f * dot3(s, h);
-        if !(0.0..=1.0).contains(&u) {
-            continue;
-        }
-        let q = cross3(s, e1);
-        let v = f * dot3(dir, q);
-        if v < 0.0 || u + v > 1.0 {
-            continue;
-        }
-        let t = f * dot3(e2, q);
-        if t > 1e-3 {
+        if tri_n_len > 1e-15 && dot3(tri_n, dir) < -1e-4 * tri_n_len {
             return true;
         }
     }

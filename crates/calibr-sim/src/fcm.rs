@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use cadr::brep::{BrepError, BrepModel, SolidId, TessellationLod, tessellate_solid};
+use numr::algorithm::iterative::IterativeSolvers;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -121,7 +122,7 @@ pub fn solve_immersed_fcm<R>(
 ) -> Result<FcmResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     let d_mat = material.elasticity_matrix()?;

@@ -938,3 +938,68 @@ fn gate_6_sparse_csr_high_dof_scaling() -> Result<(), Box<dyn std::error::Error>
 
     Ok(())
 }
+
+#[test]
+fn gate_7_sparse_modal_above_direct_threshold() -> Result<(), Box<dyn std::error::Error>> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+
+    let length = 100.0;
+    let width = 10.0;
+    let height = 10.0;
+    let mat = IsotropicMaterial::steel();
+
+    // 8 x 2 x 2 Tet10Straight -> > 1,000 free DOFs (> 600 direct-solve threshold),
+    // exercising sparse shift-invert generalized Lanczos without dense materialization.
+    let mesh = generate_tet_mesh_from_box(
+        [0.0, 0.0, 0.0],
+        [length, width, height],
+        8,
+        2,
+        2,
+        ElementOrder::Tet10Straight,
+    )?;
+    let x_min = mesh.named_sets.get("x_min").ok_or("missing x_min")?;
+    let free_dofs = (mesh.nodes.len() - x_min.len()) * 3;
+    assert!(
+        free_dofs > 600,
+        "expected > 600 free DOFs to exercise sparse modal path, got {free_dofs}"
+    );
+
+    let bcs = vec![DirichletBc {
+        nodes: x_min.clone(),
+        fix_xyz: [true, true, true],
+        prescribed_mm: [0.0; 3],
+    }];
+
+    let modal = solve_tet_modal::<CpuRuntime>(&mesh, &mat, &bcs, 4, &client, DType::F64)?;
+    assert_eq!(modal.frequencies_hz.len(), 4);
+    assert_eq!(modal.mode_shapes.len(), 4);
+    for w in modal.frequencies_hz.windows(2) {
+        assert!(
+            w[0] <= w[1] + 1e-9,
+            "sparse modal frequencies not sorted: {} > {}",
+            w[0],
+            w[1]
+        );
+    }
+
+    let l_m = length * 1e-3;
+    let b_m = width * 1e-3;
+    let h_m = height * 1e-3;
+    let i_m4 = b_m * h_m.powi(3) / 12.0;
+    let a_m2 = b_m * h_m;
+    let e_pa = mat.youngs_modulus_mpa * 1e6;
+    let lambda1 = 1.875_104_068_711_961_1_f64;
+    let f1_analytical = (lambda1 * lambda1 / (2.0 * PI * l_m * l_m))
+        * (e_pa * i_m4 / (mat.density_kg_m3 * a_m2)).sqrt();
+    let modal_err = (modal.frequencies_hz[0] - f1_analytical).abs() / f1_analytical;
+    assert!(
+        modal_err < 0.02,
+        "sparse modal f1 = {:.3} Hz vs analytical {:.3} Hz (err={modal_err:.4})",
+        modal.frequencies_hz[0],
+        f1_analytical
+    );
+
+    Ok(())
+}

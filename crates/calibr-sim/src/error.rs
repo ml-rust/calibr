@@ -1,9 +1,11 @@
 //! Error types and shared numeric tensor helpers for simulation modules.
 
+use numr::algorithm::iterative::{CgOptions, IterativeSolvers, PreconditionerType};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
-use numr::ops::{BinaryOps, ReduceOps, ScalarOps, TensorOps};
+use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
+use numr::sparse::CsrData;
 use numr::tensor::Tensor;
 use thiserror::Error;
 
@@ -212,71 +214,7 @@ pub(crate) fn solid_angle_winding(
     omega_sum / (4.0 * std::f64::consts::PI)
 }
 
-pub(crate) fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return norm_sq3(ap);
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return norm_sq3(bp);
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return norm_sq3(sub3(p, add3(a, scale3(ab, v))));
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return norm_sq3(cp);
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return norm_sq3(sub3(p, add3(a, scale3(ac, w))));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return norm_sq3(sub3(p, add3(b, scale3(sub3(c, b), w))));
-    }
-
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    let closest = add3(a, add3(scale3(ab, v), scale3(ac, w)));
-    norm_sq3(sub3(p, closest))
-}
-
-pub(crate) fn dot_tensor<R>(
-    client: &R::Client,
-    a: &Tensor<R>,
-    b: &Tensor<R>,
-) -> Result<f64, SimError>
-where
-    R: Runtime<DType = DType>,
-    R::Client: TensorOps<R>,
-{
-    let prod = client.mul(a, b)?;
-    let sum_t = client.sum(&prod, &[0, 1], false)?;
-    tensor_scalar_f64(&sum_t)
-}
-
-/// Maximum free-DOF dimension solved by direct dense factorization before switching to CSR PCG.
+/// Maximum free-DOF dimension solved by direct dense factorization before switching to sparse solvers.
 pub(crate) const DIRECT_SOLVE_MAX_DOF: usize = 600;
 
 /// Compressed Sparse Row (CSR) matrix storing `n_rows x n_cols` double-precision entries.
@@ -452,38 +390,79 @@ impl CsrMatrix {
         ))
     }
 
-    /// Applies one symmetric SSOR preconditioner solve `(I + omega L)^{-T} (I + omega L)^{-1} r`
-    /// assuming `self` is symmetric with unit diagonal (`A_hat = D A D`).
-    pub(crate) fn ssor_apply_unit_diag(&self, omega: f64, r: &[f64], z: &mut [f64]) {
-        let n = self.n_rows;
-        for i in 0..n {
-            let mut sum = r[i];
+    /// Returns a copy of this CSR matrix with all stored values multiplied by `factor`.
+    pub(crate) fn scaled(&self, factor: f64) -> Self {
+        Self {
+            n_rows: self.n_rows,
+            n_cols: self.n_cols,
+            row_ptr: self.row_ptr.clone(),
+            col_idx: self.col_idx.clone(),
+            values: self.values.iter().map(|&v| v * factor).collect(),
+        }
+    }
+
+    /// Applies symmetric diagonal scaling `D * self * D` using precomputed `inv_sqrt_d`.
+    pub(crate) fn scale_symmetric_with(&self, inv_sqrt_d: &[f64]) -> Result<Self, SimError> {
+        if inv_sqrt_d.len() != self.n_rows || self.n_rows != self.n_cols {
+            return Err(SimError::InvalidParameter(format!(
+                "symmetric scaling dimension mismatch: A={}x{}, d={}",
+                self.n_rows,
+                self.n_cols,
+                inv_sqrt_d.len()
+            )));
+        }
+        let mut values = Vec::with_capacity(self.values.len());
+        for (i, &di) in inv_sqrt_d.iter().enumerate() {
             let start = self.row_ptr[i];
             let end = self.row_ptr[i + 1];
             for idx in start..end {
-                let j = self.col_idx[idx];
-                if j >= i {
-                    break;
-                }
-                sum -= omega * self.values[idx] * z[j];
+                values.push(di * self.values[idx] * inv_sqrt_d[self.col_idx[idx]]);
             }
-            z[i] = sum;
         }
-        for i in (0..n).rev() {
-            let mut sum = z[i];
-            let start = self.row_ptr[i];
-            let end = self.row_ptr[i + 1];
-            let mut idx = end;
-            while idx > start {
-                idx -= 1;
-                let j = self.col_idx[idx];
-                if j <= i {
-                    break;
-                }
-                sum -= omega * self.values[idx] * z[j];
-            }
-            z[i] = sum;
+        Ok(Self {
+            n_rows: self.n_rows,
+            n_cols: self.n_cols,
+            row_ptr: self.row_ptr.clone(),
+            col_idx: self.col_idx.clone(),
+            values,
+        })
+    }
+
+    /// Uploads this CSR matrix to a device-resident `numr::sparse::CsrData<R>` tensor triplet.
+    pub(crate) fn to_numr_csr<R: Runtime<DType = DType>>(
+        &self,
+        dtype: DType,
+        device: &R::Device,
+    ) -> Result<CsrData<R>, SimError> {
+        check_float_dtype::<R>(dtype)?;
+        if self.values.is_empty() {
+            return Ok(CsrData::<R>::empty(
+                [self.n_rows, self.n_cols],
+                dtype,
+                device,
+            )?);
         }
+        let row_ptrs_i64: Vec<i64> = self
+            .row_ptr
+            .iter()
+            .map(|&v| i64::try_from(v))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| SimError::Solver("CSR row pointer overflows i64".to_string()))?;
+        let col_idx_i64: Vec<i64> = self
+            .col_idx
+            .iter()
+            .map(|&v| i64::try_from(v))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| SimError::Solver("CSR column index overflows i64".to_string()))?;
+        let row_ptrs_t = Tensor::<R>::from_slice(&row_ptrs_i64, &[row_ptrs_i64.len()], device)?;
+        let col_idx_t = Tensor::<R>::from_slice(&col_idx_i64, &[col_idx_i64.len()], device)?;
+        let vals_t = tensor_from_f64::<R>(&self.values, &[self.values.len()], dtype, device)?;
+        Ok(CsrData::<R>::new(
+            row_ptrs_t,
+            col_idx_t,
+            vals_t,
+            [self.n_rows, self.n_cols],
+        )?)
     }
 }
 
@@ -552,7 +531,7 @@ impl CsrBuilder {
 
 /// Solves a symmetric positive definite sparse CSR linear system `A x = b` via symmetric Jacobi
 /// equilibration (`D A D`), using direct factorization only for small systems (`n <= 600`) and
-/// CSR SSOR-preconditioned Conjugate Gradient on `numr::Tensor<R>` (with mixed-precision iterative
+/// device-resident `numr::IterativeSolvers::cg` on `CsrData<R>` (with `f64` defect-correction
 /// refinement for `DType::F32`) for all larger systems.
 pub(crate) fn solve_spd_csr_numr<R>(
     client: &R::Client,
@@ -562,7 +541,7 @@ pub(crate) fn solve_spd_csr_numr<R>(
 ) -> Result<Vec<f64>, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     let n = a_csr.n_rows;
@@ -646,7 +625,8 @@ where
         }
         y_init
     } else {
-        let mut y_pcg = solve_pcg_csr_numr::<R>(client, &a_hat, &b_hat, dtype)?;
+        let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
+        let mut y_pcg = solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, &b_hat, dtype)?;
         if dtype != DType::F64 {
             let mut ay = vec![0.0_f64; n];
             let mut r_hat = vec![0.0_f64; n];
@@ -672,7 +652,8 @@ where
                 for (dst, &src) in r_scaled.iter_mut().zip(r_hat.iter()) {
                     *dst = src * inv_r;
                 }
-                let dy_scaled = solve_pcg_csr_numr::<R>(client, &a_hat, &r_scaled, dtype)?;
+                let dy_scaled =
+                    solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, &r_scaled, dtype)?;
                 if dy_scaled.iter().any(|v| !v.is_finite()) {
                     break;
                 }
@@ -695,23 +676,18 @@ where
 fn solve_pcg_csr_numr<R>(
     client: &R::Client,
     a_hat: &CsrMatrix,
+    a_hat_csr: &CsrData<R>,
     b_hat: &[f64],
     dtype: DType,
 ) -> Result<Vec<f64>, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let n = a_hat.n_rows;
-    let device = client.device();
-    let zeros = vec![0.0_f64; n];
-    let mut x = tensor_from_f64::<R>(&zeros, &[n, 1], dtype, device)?;
-    let b_t = tensor_from_f64::<R>(b_hat, &[n, 1], dtype, device)?;
-    let mut r = b_t.clone();
-
-    let b_sq = dot_tensor(client, &b_t, &b_t)?;
+    let b_sq: f64 = b_hat.iter().map(|v| v * v).sum();
     if b_sq == 0.0 {
-        return Ok(zeros);
+        return Ok(vec![0.0_f64; n]);
     }
     if !b_sq.is_finite() {
         return Err(SimError::Solver(
@@ -719,112 +695,64 @@ where
         ));
     }
 
-    let omega = 1.2_f64;
-    let mut r_host = b_hat.to_vec();
-    let mut z_host = vec![0.0_f64; n];
+    let device = client.device();
+    let b_t = tensor_from_f64::<R>(b_hat, &[n], dtype, device)?;
+    let (rtol, atol, max_iter) = match dtype {
+        DType::F64 => (1e-11, 1e-15, (n * 3).clamp(1500, 12_000)),
+        _ => (1e-3, 1e-7, n.clamp(400, 1500)),
+    };
+
+    let target_tol_sq = if dtype == DType::F64 { 1e-12 } else { 0.25 };
+    let mut best_x: Option<Vec<f64>> = None;
+    let mut best_res_sq = f64::INFINITY;
     let mut ap_host = vec![0.0_f64; n];
-    a_hat.ssor_apply_unit_diag(omega, &r_host, &mut z_host);
-    let mut z = tensor_from_f64::<R>(&z_host, &[n, 1], dtype, device)?;
-    let mut p = z.clone();
-    let mut rz = dot_tensor(client, &r, &z)?;
-    if !rz.is_finite() || rz <= 0.0 {
-        return Err(SimError::Solver(
-            "CSR PCG preconditioner produced non-positive inner product".to_string(),
-        ));
-    }
 
-    let rel_tol_sq = match dtype {
-        DType::F64 => 1e-22,
-        _ => 1e-6,
-    };
-    let target_sq = (b_sq * rel_tol_sq).max(1e-30);
-    let max_iters = match dtype {
-        DType::F64 => (n * 3).clamp(1500, 12_000),
-        _ => n.clamp(400, 1500),
-    };
-
-    for _ in 0..max_iters {
-        let p_host = tensor_to_f64(&p)?;
-        a_hat.matvec(&p_host, &mut ap_host)?;
-        let ap = tensor_from_f64::<R>(&ap_host, &[n, 1], dtype, device)?;
-        let pap = dot_tensor(client, &p, &ap)?;
-        if !pap.is_finite() || pap <= 0.0 {
-            return Err(SimError::Solver(format!(
-                "CSR PCG encountered non-positive curvature p^T A p = {pap}"
-            )));
-        }
-
-        let alpha = rz / pap;
-        let alpha_p = client.mul_scalar(&p, alpha)?;
-        x = client.add(&x, &alpha_p)?;
-        let alpha_ap = client.mul_scalar(&ap, alpha)?;
-        r = client.sub(&r, &alpha_ap)?;
-
-        let r_sq = dot_tensor(client, &r, &r)?;
-        if !r_sq.is_finite() {
-            return Err(SimError::Solver(
-                "CSR PCG residual diverged to non-finite value".to_string(),
-            ));
-        }
-
-        if r_sq <= target_sq {
-            let x_host = tensor_to_f64(&x)?;
-            a_hat.matvec(&x_host, &mut ap_host)?;
-            let mut true_sq = 0.0_f64;
-            for i in 0..n {
-                let diff = b_hat[i] - ap_host[i];
-                r_host[i] = diff;
-                true_sq += diff * diff;
-            }
-            if true_sq <= target_sq * 100.0 {
-                return Ok(x_host);
-            }
-            r = tensor_from_f64::<R>(&r_host, &[n, 1], dtype, device)?;
-            a_hat.ssor_apply_unit_diag(omega, &r_host, &mut z_host);
-            z = tensor_from_f64::<R>(&z_host, &[n, 1], dtype, device)?;
-            p = z.clone();
-            rz = dot_tensor(client, &r, &z)?;
-            if !rz.is_finite() || rz <= 0.0 {
-                return Ok(x_host);
-            }
+    for preconditioner in [PreconditionerType::Ic0, PreconditionerType::Jacobi] {
+        let opts = CgOptions {
+            max_iter,
+            rtol,
+            atol,
+            preconditioner,
+        };
+        let Ok(res) = client.cg(a_hat_csr, &b_t, None, opts) else {
+            continue;
+        };
+        let x_host = tensor_to_f64(&res.solution)?;
+        if x_host.iter().any(|v| !v.is_finite()) {
             continue;
         }
-
-        r_host = tensor_to_f64(&r)?;
-        a_hat.ssor_apply_unit_diag(omega, &r_host, &mut z_host);
-        z = tensor_from_f64::<R>(&z_host, &[n, 1], dtype, device)?;
-        let rz_new = dot_tensor(client, &r, &z)?;
-        if !rz_new.is_finite() || rz_new <= 0.0 {
-            return Err(SimError::Solver(
-                "CSR PCG lost positive definiteness in preconditioned residual".to_string(),
-            ));
+        a_hat.matvec(&x_host, &mut ap_host)?;
+        let true_sq: f64 = b_hat
+            .iter()
+            .zip(ap_host.iter())
+            .map(|(&bi, &axi)| (bi - axi) * (bi - axi))
+            .sum();
+        if res.converged && true_sq.is_finite() && true_sq <= b_sq * target_tol_sq {
+            return Ok(x_host);
         }
-        let beta = rz_new / rz;
-        let beta_p = client.mul_scalar(&p, beta)?;
-        p = client.add(&z, &beta_p)?;
-        rz = rz_new;
+        if true_sq.is_finite() && true_sq < best_res_sq {
+            best_res_sq = true_sq;
+            best_x = Some(x_host);
+        }
     }
 
-    let x_host = tensor_to_f64(&x)?;
-    a_hat.matvec(&x_host, &mut ap_host)?;
-    let true_sq: f64 = b_hat
-        .iter()
-        .zip(ap_host.iter())
-        .map(|(&bi, &axi)| (bi - axi) * (bi - axi))
-        .sum();
-    let fallback_tol = if dtype == DType::F64 { 1e-12 } else { 0.25 };
-    if true_sq.is_finite() && true_sq <= b_sq * fallback_tol {
-        Ok(x_host)
-    } else if n <= 2_400 {
+    if best_res_sq.is_finite()
+        && best_res_sq <= b_sq * target_tol_sq
+        && let Some(x_host) = best_x
+    {
+        return Ok(x_host);
+    }
+
+    if n <= 2_400 {
         let a_dense = a_hat.to_dense();
         let a_t = tensor_from_f64::<R>(&a_dense, &[n, n], dtype, device)?;
-        let b_t = tensor_from_f64::<R>(b_hat, &[n, 1], dtype, device)?;
-        let x_t = client.solve(&a_t.contiguous()?, &b_t.contiguous()?)?;
+        let b_col = tensor_from_f64::<R>(b_hat, &[n, 1], dtype, device)?;
+        let x_t = client.solve(&a_t.contiguous()?, &b_col.contiguous()?)?;
         tensor_to_f64(&x_t)
     } else {
         Err(SimError::Solver(format!(
-            "CSR PCG failed to converge within {max_iters} iterations (rel_res={:.3e})",
-            (true_sq / b_sq.max(1e-30)).sqrt()
+            "CSR PCG failed to converge within {max_iter} iterations (rel_res={:.3e})",
+            (best_res_sq / b_sq.max(1e-30)).sqrt()
         )))
     }
 }

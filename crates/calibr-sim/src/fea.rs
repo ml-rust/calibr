@@ -9,6 +9,9 @@ use femr::core::{
     NodalLoad as FemrNodalLoad, Node as FemrNode, NodeId as FemrNodeId, StructuralModel,
 };
 use femr::solver::{MassFormulation, SolverConfig, solve_static, solve_static_with_prescribed};
+use numr::algorithm::iterative::{
+    CgOptions, IterativeSolvers, PreconditionerType, SparseEigOptions, WhichEigenvalues,
+};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{BinaryOps, ScalarOps, TensorOps};
@@ -17,8 +20,9 @@ use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    CsrBuilder, CsrMatrix, SimError, check_finite_slice, check_float_dtype, cross3, dot3,
-    invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr, sub3, tensor_from_f64, tensor_to_f64,
+    CsrBuilder, CsrMatrix, DIRECT_SOLVE_MAX_DOF, SimError, check_finite_slice, check_float_dtype,
+    cross3, dot3, invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr, sub3, tensor_from_f64,
+    tensor_to_f64,
 };
 use crate::mesher::{
     ElementOrder, TetMesh, sorted_edge_key, tet_det4, tet_gauss4, tet10_eval_jacobian,
@@ -401,7 +405,7 @@ pub fn solve_tet_static<R>(
 ) -> Result<StaticFeaResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
@@ -445,7 +449,8 @@ where
 }
 
 /// Solves undamped structural natural frequencies and mass-normalized mode shapes via
-/// Cholesky reduction and symmetric eigendecomposition on `numr::Runtime`.
+/// dense Cholesky reduction (for `n_dof <= DIRECT_SOLVE_MAX_DOF`) or device-resident
+/// shift-invert sparse generalized Lanczos (`numr::IterativeSolvers::sparse_eig_generalized_symmetric`).
 pub fn solve_tet_modal<R>(
     mesh: &TetMesh,
     material: &IsotropicMaterial,
@@ -456,7 +461,7 @@ pub fn solve_tet_modal<R>(
 ) -> Result<ModalFeaResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     if num_modes == 0 {
@@ -491,14 +496,16 @@ where
     let global_to_free = build_global_to_free_map(n_dof, &free_dofs);
     let k_ff_csr = k_global.extract_principal_submatrix(&free_dofs, &global_to_free);
     let m_ff_csr = m_global.extract_principal_submatrix(&free_dofs, &global_to_free);
-    let k_ff = k_ff_csr.to_dense();
-    let m_ff = m_ff_csr.to_dense();
 
-    let k_scale = (0..nf)
-        .map(|i| k_ff[i * nf + i].abs())
+    let k_scale = k_ff_csr
+        .diagonal()
+        .into_iter()
+        .map(f64::abs)
         .fold(0.0_f64, f64::max);
-    let m_scale = (0..nf)
-        .map(|i| m_ff[i * nf + i].abs())
+    let m_scale = m_ff_csr
+        .diagonal()
+        .into_iter()
+        .map(f64::abs)
         .fold(0.0_f64, f64::max);
     if k_scale <= 0.0 || m_scale <= 0.0 {
         return Err(SimError::Solver(
@@ -507,19 +514,42 @@ where
     }
 
     let device = client.device();
-    let k_t = tensor_from_f64::<R>(&k_ff, &[nf, nf], dtype, device)?;
-    let m_t = tensor_from_f64::<R>(&m_ff, &[nf, nf], dtype, device)?;
-    let k_hat = client.div_scalar(&k_t.contiguous()?, k_scale)?;
-    let m_hat = client.div_scalar(&m_t.contiguous()?, m_scale)?;
+    let (eig_vals, phi_data, n_cols) = if nf <= DIRECT_SOLVE_MAX_DOF {
+        let k_ff = k_ff_csr.to_dense();
+        let m_ff = m_ff_csr.to_dense();
+        let k_t = tensor_from_f64::<R>(&k_ff, &[nf, nf], dtype, device)?;
+        let m_t = tensor_from_f64::<R>(&m_ff, &[nf, nf], dtype, device)?;
+        let k_hat = client.div_scalar(&k_t.contiguous()?, k_scale)?;
+        let m_hat = client.div_scalar(&m_t.contiguous()?, m_scale)?;
 
-    let (l, a_sym) = cholesky_reduce_symmetric::<R>(client, &m_hat, &k_hat)?;
+        let (l, a_sym) = cholesky_reduce_symmetric::<R>(client, &m_hat, &k_hat)?;
 
-    let eig = client.eig_decompose_symmetric(&a_sym.contiguous()?)?;
-    let u_upper = l.t()?.contiguous()?;
-    let phi_t = client.solve_triangular_upper(&u_upper, &eig.eigenvectors.contiguous()?)?;
+        let eig = client.eig_decompose_symmetric(&a_sym.contiguous()?)?;
+        let u_upper = l.t()?.contiguous()?;
+        let phi_t = client.solve_triangular_upper(&u_upper, &eig.eigenvectors.contiguous()?)?;
 
-    let eig_vals = tensor_to_f64(&eig.eigenvalues)?;
-    let phi_data = tensor_to_f64(&phi_t)?;
+        (tensor_to_f64(&eig.eigenvalues)?, tensor_to_f64(&phi_t)?, nf)
+    } else {
+        let k_req = num_modes.min(nf);
+        let k_hat_csr = k_ff_csr
+            .scaled(k_scale.recip())
+            .to_numr_csr::<R>(dtype, device)?;
+        let m_hat_csr = m_ff_csr
+            .scaled(m_scale.recip())
+            .to_numr_csr::<R>(dtype, device)?;
+        let opts = SparseEigOptions {
+            max_iter: 200,
+            tol: if dtype == DType::F64 { 1e-10 } else { 1e-5 },
+            which: WhichEigenvalues::SmallestReal,
+            ncv: Some((2 * k_req + 8).min(nf)),
+        };
+        let eig =
+            client.sparse_eig_generalized_symmetric(&k_hat_csr, &m_hat_csr, k_req, 0.0, opts)?;
+        let vals = tensor_to_f64(&eig.eigenvalues)?;
+        let vecs = tensor_to_f64(&eig.eigenvectors)?;
+        let cols = vals.len();
+        (vals, vecs, cols)
+    };
     check_finite_slice(&eig_vals, "modal eigenvalues")?;
     check_finite_slice(&phi_data, "modal eigenvectors")?;
 
@@ -546,7 +576,7 @@ where
 
     let mut m_phi = vec![0.0_f64; nf];
     for &(col, lambda) in pairs.iter().take(keep) {
-        let mut phi_f: Vec<f64> = (0..nf).map(|row| phi_data[row * nf + col]).collect();
+        let mut phi_f: Vec<f64> = (0..nf).map(|row| phi_data[row * n_cols + col]).collect();
         m_ff_csr.matvec(&phi_f, &mut m_phi)?;
         let m_norm: f64 = phi_f.iter().zip(m_phi.iter()).map(|(&a, &b)| a * b).sum();
         if m_norm.is_finite() && m_norm > 0.0 {
@@ -581,7 +611,7 @@ pub fn solve_tet_thermal<R>(
 ) -> Result<ThermalFeaResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
@@ -655,7 +685,9 @@ where
     })
 }
 
-/// Solves linearized structural buckling `(K + lambda K_g) phi = 0` under reference loads.
+/// Solves linearized structural buckling `(K + lambda K_g) phi = 0` under reference loads,
+/// using dense Cholesky reduction for `n_dof <= DIRECT_SOLVE_MAX_DOF` and device-resident
+/// shift-invert sparse generalized Lanczos for larger systems.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_tet_buckling<R>(
     mesh: &TetMesh,
@@ -669,7 +701,7 @@ pub fn solve_tet_buckling<R>(
 ) -> Result<BucklingFeaResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     if num_modes == 0 {
@@ -703,58 +735,154 @@ where
     let global_to_free = build_global_to_free_map(n_dof, &free_dofs);
     let k_ff_csr = k_global.extract_principal_submatrix(&free_dofs, &global_to_free);
     let kg_ff_csr = k_g_global.extract_principal_submatrix(&free_dofs, &global_to_free);
-    let k_ff = k_ff_csr.to_dense();
-    let neg_kg_ff: Vec<f64> = kg_ff_csr.to_dense().into_iter().map(|v| -v).collect();
-
-    let mut inv_sqrt_d = Vec::with_capacity(nf);
-    for i in 0..nf {
-        let diag = k_ff[i * nf + i];
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SimError::Solver(format!(
-                "non-positive stiffness diagonal {diag} in buckling analysis"
-            )));
-        }
-        inv_sqrt_d.push(diag.sqrt().recip());
-    }
-
-    let mut k_hat_v = vec![0.0_f64; nf * nf];
-    let mut b_hat_v = vec![0.0_f64; nf * nf];
-    for i in 0..nf {
-        let di = inv_sqrt_d[i];
-        let row = i * nf;
-        for j in 0..nf {
-            let s = di * inv_sqrt_d[j];
-            k_hat_v[row + j] = k_ff[row + j] * s;
-            b_hat_v[row + j] = neg_kg_ff[row + j] * s;
-        }
-    }
 
     let device = client.device();
-    let k_hat_t = tensor_from_f64::<R>(&k_hat_v, &[nf, nf], dtype, device)?;
-    let b_hat_t = tensor_from_f64::<R>(&b_hat_v, &[nf, nf], dtype, device)?;
+    let mut factors: Vec<f64> = if nf <= DIRECT_SOLVE_MAX_DOF {
+        let k_ff = k_ff_csr.to_dense();
+        let neg_kg_ff: Vec<f64> = kg_ff_csr.to_dense().into_iter().map(|v| -v).collect();
 
-    let (_, a_sym) = cholesky_reduce_symmetric::<R>(client, &k_hat_t, &b_hat_t)?;
+        let mut inv_sqrt_d = Vec::with_capacity(nf);
+        for i in 0..nf {
+            let diag = k_ff[i * nf + i];
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(SimError::Solver(format!(
+                    "non-positive stiffness diagonal {diag} in buckling analysis"
+                )));
+            }
+            inv_sqrt_d.push(diag.sqrt().recip());
+        }
 
-    let a_vals = tensor_to_f64(&a_sym)?;
-    let a_scale = a_vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if !a_scale.is_finite() || a_scale <= 0.0 {
-        return Err(SimError::Solver(
-            "geometric stiffness matrix is zero under applied reference loads".to_string(),
-        ));
-    }
+        let mut k_hat_v = vec![0.0_f64; nf * nf];
+        let mut b_hat_v = vec![0.0_f64; nf * nf];
+        for i in 0..nf {
+            let di = inv_sqrt_d[i];
+            let row = i * nf;
+            for j in 0..nf {
+                let s = di * inv_sqrt_d[j];
+                k_hat_v[row + j] = k_ff[row + j] * s;
+                b_hat_v[row + j] = neg_kg_ff[row + j] * s;
+            }
+        }
 
-    let a_scaled = client.div_scalar(&a_sym.contiguous()?, a_scale)?;
-    let eig = client.eig_decompose_symmetric(&a_scaled.contiguous()?)?;
-    let mu_scaled = tensor_to_f64(&eig.eigenvalues)?;
-    check_finite_slice(&mu_scaled, "buckling eigenvalues")?;
+        let k_hat_t = tensor_from_f64::<R>(&k_hat_v, &[nf, nf], dtype, device)?;
+        let b_hat_t = tensor_from_f64::<R>(&b_hat_v, &[nf, nf], dtype, device)?;
 
-    let mut factors: Vec<f64> = mu_scaled
-        .into_iter()
-        .filter_map(|v| {
-            let mu = v * a_scale;
-            (mu.is_finite() && mu > 1e-12).then_some(mu.recip())
-        })
-        .collect();
+        let (_, a_sym) = cholesky_reduce_symmetric::<R>(client, &k_hat_t, &b_hat_t)?;
+
+        let a_vals = tensor_to_f64(&a_sym)?;
+        let a_scale = a_vals.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !a_scale.is_finite() || a_scale <= 0.0 {
+            return Err(SimError::Solver(
+                "geometric stiffness matrix is zero under applied reference loads".to_string(),
+            ));
+        }
+
+        let a_scaled = client.div_scalar(&a_sym.contiguous()?, a_scale)?;
+        let eig = client.eig_decompose_symmetric(&a_scaled.contiguous()?)?;
+        let mu_scaled = tensor_to_f64(&eig.eigenvalues)?;
+        check_finite_slice(&mu_scaled, "buckling eigenvalues")?;
+
+        mu_scaled
+            .into_iter()
+            .filter_map(|v| {
+                let mu = v * a_scale;
+                (mu.is_finite() && mu > 1e-12).then_some(mu.recip())
+            })
+            .collect()
+    } else {
+        let (k_hat_host, inv_sqrt_d) = k_ff_csr.equilibrate_symmetric()?;
+        let kg_hat_host = kg_ff_csr.scale_symmetric_with(&inv_sqrt_d)?;
+        let kg_scale = kg_hat_host
+            .values
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max);
+        if !kg_scale.is_finite() || kg_scale <= 0.0 {
+            return Err(SimError::Solver(
+                "geometric stiffness matrix is zero under applied reference loads".to_string(),
+            ));
+        }
+        let kg_scaled_host = kg_hat_host.scaled(kg_scale.recip());
+        let k_hat_csr = k_hat_host.to_numr_csr::<R>(dtype, device)?;
+        let kg_scaled_csr = kg_scaled_host.to_numr_csr::<R>(dtype, device)?;
+
+        // Estimate dominant spectral radius of K_hat^{-1} (-K_g_scaled) via 5 SPD CG power steps
+        // so A_sigma = K_g_scaled - sigma * K_hat is strictly SPD and shifts directly onto the
+        // lowest positive compressive buckling load factors.
+        let mut v: Vec<f64> = (0..nf)
+            .map(|i| (((i.wrapping_mul(17) + 3) % 11) as f64) - 5.0)
+            .collect();
+        let v_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+        for x in &mut v {
+            *x /= v_norm;
+        }
+        let mut w = vec![0.0_f64; nf];
+        let mut mu_est = 1.0_f64;
+        let est_cg_opts = CgOptions {
+            max_iter: nf.clamp(200, 1500),
+            rtol: 1e-4,
+            atol: 1e-10,
+            preconditioner: PreconditionerType::Ic0,
+        };
+        for _ in 0..5 {
+            kg_scaled_host.matvec(&v, &mut w)?;
+            for x in &mut w {
+                *x = -*x;
+            }
+            let w_norm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !w_norm.is_finite() || w_norm <= 1e-30 {
+                break;
+            }
+            let w_t = tensor_from_f64::<R>(&w, &[nf], dtype, device)?;
+            let cg_res = client
+                .cg(&k_hat_csr, &w_t, None, est_cg_opts.clone())
+                .or_else(|_| {
+                    client.cg(
+                        &k_hat_csr,
+                        &w_t,
+                        None,
+                        CgOptions {
+                            preconditioner: PreconditionerType::Jacobi,
+                            ..est_cg_opts.clone()
+                        },
+                    )
+                })?;
+            let z = tensor_to_f64(&cg_res.solution)?;
+            let z_norm = z.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !z_norm.is_finite() || z_norm <= 1e-30 {
+                break;
+            }
+            mu_est = z_norm;
+            v = z.into_iter().map(|x| x / z_norm).collect();
+        }
+
+        let sigma = -(1.5 * mu_est).max(1.0);
+        let k_req = num_modes.min(nf);
+        let opts = SparseEigOptions {
+            max_iter: 200,
+            tol: if dtype == DType::F64 { 1e-10 } else { 1e-5 },
+            which: WhichEigenvalues::SmallestReal,
+            ncv: Some((2 * k_req + 8).min(nf)),
+        };
+        let eig = client.sparse_eig_generalized_symmetric(
+            &kg_scaled_csr,
+            &k_hat_csr,
+            k_req,
+            sigma,
+            opts,
+        )?;
+        let nu_vals = tensor_to_f64(&eig.eigenvalues)?;
+        check_finite_slice(&nu_vals, "buckling eigenvalues")?;
+
+        nu_vals
+            .into_iter()
+            .filter_map(|nu| {
+                let mu = -nu * kg_scale;
+                (mu.is_finite() && mu > 1e-12).then_some(mu.recip())
+            })
+            .collect()
+    };
+
     if factors.is_empty() {
         return Err(SimError::Solver(
             "no positive compressive buckling load factors found under applied loads".to_string(),
@@ -783,7 +911,7 @@ pub fn solve_simp_topology<R>(
 ) -> Result<SimpResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
@@ -1260,7 +1388,7 @@ pub(crate) fn solve_partitioned_static<R>(
 ) -> Result<(Vec<f64>, f64), SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let nf = free.len();
     let mut full_u = vec![0.0_f64; n_dof];

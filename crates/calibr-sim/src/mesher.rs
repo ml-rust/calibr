@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cadr::brep::{
     BrepError, BrepModel, Curve, FaceId, SolidId, Surface, TessellationConfig, TessellationLod,
-    tessellate_solid,
+    TriangleBvh, tessellate_solid,
 };
 use cadr::predicates::{Orientation, incircle, insphere, orient2d, orient3d, orient3d_exact_sign};
 use calibr_model::{
@@ -14,8 +14,7 @@ use calibr_model::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    SimError, add3, cross3, dot3, invert_jac_3x3_t, norm3, point_triangle_dist_sq, scale3,
-    solid_angle_winding, sub3,
+    SimError, add3, cross3, dot3, invert_jac_3x3_t, norm3, scale3, solid_angle_winding, sub3,
 };
 
 /// Supported finite-element study types.
@@ -1251,23 +1250,9 @@ fn generate_interior_points(
     let nz = nz_f as usize;
 
     let min_clearance_sq = (0.32 * target_edge_mm) * (0.32 * target_edge_mm);
-    let tri_boxes: Vec<([f64; 3], [f64; 3])> = surf_tris
-        .iter()
-        .map(|&(tri, _)| {
-            let mut tmin = [f64::INFINITY; 3];
-            let mut tmax = [f64::NEG_INFINITY; 3];
-            for &vi in &tri {
-                let p = pts[vi];
-                for d in 0..3 {
-                    tmin[d] = tmin[d].min(p[d]);
-                    tmax[d] = tmax[d].max(p[d]);
-                }
-            }
-            (tmin, tmax)
-        })
-        .collect();
+    let raw_tris: Vec<[usize; 3]> = surf_tris.iter().map(|&(tri, _)| tri).collect();
+    let bvh = TriangleBvh::from_mesh(pts, &raw_tris);
 
-    let pad = 0.35 * target_edge_mm;
     let mut interior = Vec::new();
     for iz in 1..nz {
         let z = bmin[2] + dz * (iz as f64) / (nz as f64);
@@ -1277,23 +1262,9 @@ fn generate_interior_points(
                 let x = bmin[0] + dx * (ix as f64) / (nx as f64);
                 let p = [x, y, z];
 
-                let mut too_close = false;
-                for ((tri, _), (tmin, tmax)) in surf_tris.iter().zip(tri_boxes.iter()) {
-                    if p[0] < tmin[0] - pad
-                        || p[0] > tmax[0] + pad
-                        || p[1] < tmin[1] - pad
-                        || p[1] > tmax[1] + pad
-                        || p[2] < tmin[2] - pad
-                        || p[2] > tmax[2] + pad
-                    {
-                        continue;
-                    }
-                    let d2 = point_triangle_dist_sq(p, pts[tri[0]], pts[tri[1]], pts[tri[2]]);
-                    if d2 < min_clearance_sq {
-                        too_close = true;
-                        break;
-                    }
-                }
+                let too_close = bvh
+                    .point_distance_sq(p)
+                    .is_some_and(|hit| hit.distance_sq < min_clearance_sq);
                 if !too_close && winding_number(p, pts, surf_tris) > 0.5 {
                     interior.push(p);
                 }

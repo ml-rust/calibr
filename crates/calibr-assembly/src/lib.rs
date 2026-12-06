@@ -1,29 +1,32 @@
-//! Instanced assembly DAG, SE(3) mate solver, standard hardware library,
-//! interference checks, and eBOM/mBOM for Calibr.
+//! Instanced assembly scene graph, cluster-parallel `SE(3)` Lie-algebra mate solver,
+//! standard hardware library, exact B-Rep interference/clearance, Git-diffable BOMs,
+//! exploded views, and URDF kinematics export.
 
-use thiserror::Error;
+pub mod bom;
+pub mod error;
+pub mod exploded;
+pub mod hardware;
+pub mod ids;
+pub mod interference;
+pub mod mate;
+mod math;
+pub mod scene;
+pub mod solver;
+pub mod urdf_export;
 
-/// Errors returned by assembly mating and interference checks.
-#[derive(Debug, Error)]
-pub enum AssemblyError {
-    /// Assembly mates are mutually inconsistent.
-    #[error("conflicting assembly mates: {0}")]
-    MateConflict(String),
-    /// Referenced component instance does not exist.
-    #[error("unknown instance id: {0}")]
-    UnknownInstance(u64),
-}
-
-/// Stable identifier for a component instance inside an assembly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct InstanceId(pub u64);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn instance_id_ordering_is_deterministic() {
-        assert!(InstanceId(10) < InstanceId(20));
-    }
-}
+pub use bom::{BomDiff, BomKind, BomLine, BomTable, diff_boms, generate_ebom, generate_mbom};
+pub use error::AssemblyError;
+pub use exploded::{ExplodedResult, ExplodedStep, ExplodedView, compute_exploded_view};
+pub use hardware::{HardwareKind, HardwareSpec, auto_size_shcs_for_hole, generate_hardware_solid};
+pub use ids::{ComponentId, ExplodedStepId, InstanceId, JointId, MateId};
+pub use interference::{
+    ClearanceViolation, InterferenceConfig, InterferenceHit, InterferenceReport,
+    check_interference_and_clearance,
+};
+pub use mate::{KinematicJoint, KinematicJointKind, MateFrame, MateKind, MateSpec};
+pub use scene::{
+    AssemblyScene, ComponentDef, CotsMassOverride, InstanceNode, PartMetadata, RteInstanceMatrix,
+    Se3,
+};
+pub use solver::{AssemblySolveReport, MateSolverConfig, solve_assembly};
+pub use urdf_export::export_assembly_urdf;

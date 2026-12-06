@@ -15,7 +15,9 @@ use crate::components::tool_strip::ToolStrip;
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::Viewport;
 use crate::scenes::default_launch_state;
-use crate::state::{InitialStudioState, StudioState, WorkspaceMode};
+use crate::state::{
+    FilePromptMode, FilePromptState, InitialStudioState, StudioState, WorkspaceMode,
+};
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
 const TOKENS_CSS: &str = include_str!("../../assets/tokens.css");
@@ -118,9 +120,33 @@ fn GlobalShortcutsHost() -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut modifiers = use_signal(ModifiersState::empty);
 
-    dioxus_native::use_window_event(move |event, _target| match event {
+    dioxus_native::use_window_event(move |event, target| match event {
         WindowEvent::ModifiersChanged(mods) => {
             modifiers.set(mods.state());
+        }
+        WindowEvent::DragEntered { .. } => {
+            state.write().hovered_file = Some(std::path::PathBuf::from(
+                "Drop CAD file (.calibr / .step / .stl / .3mf / .dxf)",
+            ));
+        }
+        WindowEvent::DragLeft { .. } => {
+            state.write().hovered_file = None;
+        }
+        WindowEvent::DragDropped { .. } => {
+            let mut app = state.write();
+            app.hovered_file = None;
+            app.file_prompt = Some(FilePromptState {
+                mode: FilePromptMode::Open,
+                path_input: app.doc_title.clone(),
+            });
+        }
+        WindowEvent::CloseRequested => {
+            let is_dirty = state.read().is_dirty();
+            if is_dirty {
+                state.write().dirty_close_prompt = true;
+            } else {
+                target.exit();
+            }
         }
         WindowEvent::KeyboardInput {
             event: key_event, ..
@@ -130,6 +156,7 @@ fn GlobalShortcutsHost() -> Element {
             }
             let mods = *modifiers.read();
             let ctrl = mods.control_key() || mods.meta_key();
+            let shift = mods.shift_key();
 
             match &key_event.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -137,8 +164,77 @@ fn GlobalShortcutsHost() -> Element {
                     app.dismiss_overlays();
                     sync_bridge(&bridge.read(), &app);
                 }
+                Key::Named(NamedKey::Tab) => {
+                    let mut app = state.write();
+                    if let Some(ref mut hud) = app.dim_hud
+                        && !hud.fields.is_empty()
+                    {
+                        hud.active_idx = (hud.active_idx + 1) % hud.fields.len();
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let has_hud = state.read().dim_hud.is_some();
+                    if has_hud {
+                        let mut app = state.write();
+                        app.commit_dim_hud();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                }
+                Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("z") => {
+                    let mut app = state.write();
+                    if let Err(err) = app.undo() {
+                        app.toast = Some((true, format!("Undo failed: {err}")));
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                }
+                Key::Character(ch)
+                    if (ctrl && ch.eq_ignore_ascii_case("y"))
+                        || (ctrl && shift && ch.eq_ignore_ascii_case("z")) =>
+                {
+                    let mut app = state.write();
+                    if let Err(err) = app.redo() {
+                        app.toast = Some((true, format!("Redo failed: {err}")));
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                }
+                Key::Character(ch) if ctrl && ch == "1" => {
+                    state.write().toggle_feature_inspector();
+                }
+                Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("o") => {
+                    let mut app = state.write();
+                    let default_path = app
+                        .history
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| app.doc_title.clone());
+                    app.file_prompt = Some(FilePromptState {
+                        mode: FilePromptMode::Open,
+                        path_input: default_path,
+                    });
+                }
+                Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("s") => {
+                    let mut app = state.write();
+                    if let Some(existing) = app.history.file_path.clone() {
+                        if let Err(err) = app.save_document(&existing) {
+                            app.toast = Some((true, format!("Save failed: {err}")));
+                        }
+                    } else {
+                        let default_path = app.doc_title.clone();
+                        app.file_prompt = Some(FilePromptState {
+                            mode: FilePromptMode::Save,
+                            path_input: default_path,
+                        });
+                    }
+                }
+                Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("e") => {
+                    state.write().open_export_modal();
+                }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
                     state.write().toggle_command_palette();
+                }
+                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("d") => {
+                    state.write().open_dim_hud();
                 }
                 Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("z") => {
                     let mut app = state.write();

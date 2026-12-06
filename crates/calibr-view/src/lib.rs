@@ -35,4 +35,4 @@ pub use section::{
     compute_section_cap_segments,
 };
 pub use theme::{ThemeMode, ThemePalette};
-pub use uniforms::FrameUniforms;
+pub use uniforms::{FrameUniforms, GpuBodyStyle, GpuSelectedFace, GridUniforms};

@@ -15,10 +15,11 @@ pub fn TopBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (doc_title, lifecycle, active_config, configs_len, workspace, theme, zen_mode) = {
+    let (doc_title, is_dirty, lifecycle, active_config, configs_len, workspace, theme, zen_mode) = {
         let app = state.read();
         (
             app.doc_title.clone(),
+            app.is_dirty(),
             app.lifecycle,
             app.active_config.clone(),
             app.configs.len(),
@@ -26,6 +27,11 @@ pub fn TopBar() -> Element {
             app.theme,
             app.zen_mode,
         )
+    };
+    let display_title = if is_dirty {
+        format!("{doc_title}*")
+    } else {
+        doc_title
     };
 
     let (lifecycle_label, lifecycle_cls) = match lifecycle {
@@ -43,7 +49,7 @@ pub fn TopBar() -> Element {
                     span { class: "brand-name", "Calibr" }
                 }
                 span { class: "breadcrumb-sep", "/" }
-                span { class: "doc-title", "{doc_title}" }
+                span { class: "doc-title", "{display_title}" }
                 span { class: "{lifecycle_cls}",
                     if lifecycle == LifecycleState::Released {
                         CadIconSvg { icon: CadIcon::Lock, size: 11 }
@@ -102,17 +108,25 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     class: "icon-btn",
-                    title: "Undo",
+                    title: "Undo (Ctrl+Z)",
                     onclick: move |_| {
-                        state.write().toast = Some((false, "Undo stack ready".to_string()));
+                        let mut app = state.write();
+                        if let Err(err) = app.undo() {
+                            app.toast = Some((true, format!("Undo failed: {err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Undo, size: 15 }
                 }
                 button {
                     class: "icon-btn",
-                    title: "Redo",
+                    title: "Redo (Ctrl+Y)",
                     onclick: move |_| {
-                        state.write().toast = Some((false, "Redo stack ready".to_string()));
+                        let mut app = state.write();
+                        if let Err(err) = app.redo() {
+                            app.toast = Some((true, format!("Redo failed: {err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Redo, size: 15 }
                 }

@@ -17,8 +17,191 @@ pub const FLAG_HATCH_CAPS: u32 = 1 << 3;
 /// Bitflag indicating fasteners are excluded from section cuts in `FrameUniforms::render_params[2]`.
 pub const FLAG_EXCLUDE_FASTENERS: u32 = 1 << 4;
 
+/// Per-body style bitflag indicating the entire body is selected.
+pub const BODY_FLAG_SELECTED: u32 = 1 << 0;
+/// Per-body style bitflag indicating the body is hovered.
+pub const BODY_FLAG_HOVERED: u32 = 1 << 1;
+/// Per-body style bitflag indicating the body is a fastener (excluded from section cuts when flag is set).
+pub const BODY_FLAG_FASTENER: u32 = 1 << 2;
+/// Per-body style bitflag indicating translucent X-ray rendering for this body.
+pub const BODY_FLAG_XRAY: u32 = 1 << 3;
+
 /// Sentinel value encoding `None` for body/face IDs inside `hover_select_ids`.
 pub const NO_ENTITY_ID: u32 = u32::MAX;
+
+/// Per-body GPU material and selection record stored in the shader storage buffer (`32` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuBodyStyle {
+    /// Body base albedo and opacity `[r, g, b, opacity]`.
+    pub base_color: [f32; 4],
+    /// Packed metadata `[body_id, body_flags, diff_tag, reserved]`.
+    pub meta: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GpuBodyStyle>() == 32);
+
+/// Selected `(body_id, face_id)` pair uploaded to the multi-selection storage buffer (`8` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuSelectedFace {
+    /// Owning body raw identifier.
+    pub body_id: u32,
+    /// Selected B-Rep face raw index.
+    pub face_id: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuSelectedFace>() == 8);
+
+/// 128-byte uniform block for the workplane-aligned infinite grid and RTE camera offset.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GridUniforms {
+    /// Column-major inverse of the RTE view-projection matrix (`64` bytes).
+    pub inv_view_proj: [[f32; 4]; 4],
+    /// Camera eye offset relative to the RTE origin `[dx, dy, dz, minor_grid_step]` (`16` bytes).
+    pub eye_offset_step: [f32; 4],
+    /// RTE origin in world space `[ox, oy, oz, fade_radius]` (`16` bytes).
+    pub rte_origin_fade: [f32; 4],
+    /// Minor grid line sRGB RGBA color (`16` bytes).
+    pub grid_minor_color: [f32; 4],
+    /// Major grid line sRGB RGBA color (`16` bytes).
+    pub grid_major_color: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GridUniforms>() == 128);
+
+impl GridUniforms {
+    /// Builds [`GridUniforms`] from `scene`, `rte_origin`, viewport `aspect`, and `theme`.
+    #[must_use]
+    pub fn from_scene_state(
+        scene: &CadScene,
+        rte_origin: [f64; 3],
+        aspect: f64,
+        theme: ThemeMode,
+    ) -> Self {
+        let palette = ThemePalette::for_mode(theme);
+        let view_proj = scene.camera.view_proj_rte_f32(rte_origin, aspect);
+        let inv_view_proj = invert_mat4_f32(view_proj).unwrap_or([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+        let eye_dx = scene.camera.eye[0] - rte_origin[0];
+        let eye_dy = scene.camera.eye[1] - rte_origin[1];
+        let eye_dz = scene.camera.eye[2] - rte_origin[2];
+        let cam_dist = (scene.camera.eye[0] - scene.camera.target[0])
+            .hypot(scene.camera.eye[1] - scene.camera.target[1])
+            .hypot(scene.camera.eye[2] - scene.camera.target[2])
+            .max(1.0);
+        let raw_step = (cam_dist * 0.08).max(0.1);
+        let exp = raw_step.log10().floor();
+        let minor_step = 10.0_f64.powf(exp).clamp(0.1, 1000.0) as f32;
+        let fade_radius = (cam_dist * 4.5).clamp(40.0, 50_000.0) as f32;
+
+        Self {
+            inv_view_proj,
+            eye_offset_step: [eye_dx as f32, eye_dy as f32, eye_dz as f32, minor_step],
+            rte_origin_fade: [
+                rte_origin[0] as f32,
+                rte_origin[1] as f32,
+                rte_origin[2] as f32,
+                fade_radius,
+            ],
+            grid_minor_color: palette.grid_minor,
+            grid_major_color: palette.grid_major,
+        }
+    }
+}
+
+/// Inverts a column-major 4x4 matrix in `f64` precision and returns it as `[[f32; 4]; 4]`.
+fn invert_mat4_f32(m: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
+    let mut a = [0.0_f64; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            a[col * 4 + row] = f64::from(m[col][row]);
+        }
+    }
+    let mut inv = [0.0_f64; 16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15]
+        + a[9] * a[7] * a[14]
+        + a[13] * a[6] * a[11]
+        - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15]
+        - a[8] * a[7] * a[14]
+        - a[12] * a[6] * a[11]
+        + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15]
+        + a[8] * a[7] * a[13]
+        + a[12] * a[5] * a[11]
+        - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14]
+        - a[8] * a[6] * a[13]
+        - a[12] * a[5] * a[10]
+        + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15]
+        - a[9] * a[3] * a[14]
+        - a[13] * a[2] * a[11]
+        + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15]
+        + a[8] * a[3] * a[14]
+        + a[12] * a[2] * a[11]
+        - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15]
+        - a[8] * a[3] * a[13]
+        - a[12] * a[1] * a[11]
+        + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14]
+        + a[8] * a[2] * a[13]
+        + a[12] * a[1] * a[10]
+        - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15]
+        + a[5] * a[3] * a[14]
+        + a[13] * a[2] * a[7]
+        - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15]
+        - a[4] * a[3] * a[14]
+        - a[12] * a[2] * a[7]
+        + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15]
+        + a[4] * a[3] * a[13]
+        + a[12] * a[1] * a[7]
+        - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14]
+        - a[4] * a[2] * a[13]
+        - a[12] * a[1] * a[6]
+        + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11]
+        - a[5] * a[3] * a[10]
+        - a[9] * a[2] * a[7]
+        + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11]
+        + a[4] * a[3] * a[10]
+        + a[8] * a[2] * a[7]
+        - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11]
+        - a[4] * a[3] * a[9]
+        - a[8] * a[1] * a[7]
+        + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10]
+        + a[4] * a[2] * a[9]
+        + a[8] * a[1] * a[6]
+        - a[8] * a[2] * a[5];
+
+    let det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if !det.is_finite() || det.abs() < 1e-18 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let mut out = [[0.0_f32; 4]; 4];
+    for col in 0..4 {
+        for row in 0..4 {
+            out[col][row] = (inv[col * 4 + row] * inv_det) as f32;
+        }
+    }
+    Some(out)
+}
 
 /// Exact 256-byte GPU uniform block uploaded once per frame/draw to WGSL shaders.
 #[repr(C)]

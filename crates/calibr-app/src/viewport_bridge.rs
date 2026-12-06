@@ -1,4 +1,5 @@
-//! Custom `dioxus-native` 3D CAD viewport bridge supporting zero-readback `wgpu` texture upload and headless CPU compositing.
+//! Custom `dioxus-native` 3D CAD viewport bridge supporting zero-readback `wgpu` rendering
+//! and headless CPU compositing via `VelloCpuImageRenderer`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -10,7 +11,7 @@ use calibr::model::LifecycleState;
 use calibr::sketch::{IconCullConfig, Sketch2d};
 use calibr::view::{
     CadScene, MeasurePrecision, MeasureResult, OverlayPrimitive, OverlayScene, RenderConfig,
-    ThemeMode, ThemePalette, render_scene,
+    ThemeMode, ThemePalette, WgpuViewportPipeline, render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -25,8 +26,8 @@ const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [243, 245, 248, 255];
 /// Immutable frame snapshot synchronized from [`StudioState`] into [`CalibrViewportWidget`].
 #[derive(Debug, Clone)]
 pub struct ViewportSnapshot {
-    /// Complete 3D CAD scene graph, camera, shading mode, section planes, and highlights.
-    pub scene: CadScene,
+    /// Reference-counted 3D CAD scene graph, camera, shading mode, section planes, and highlights.
+    pub scene: Arc<CadScene>,
     /// Pre-populated custom 2D viewport overlay primitives.
     pub overlay: OverlayScene,
     /// Active UI and viewport color theme.
@@ -47,14 +48,21 @@ pub struct ViewportSnapshot {
     pub witness_lines: Vec<([f64; 3], [f64; 3], [f32; 4])>,
     /// Monotonic revision counter bumped on every visual change.
     pub scene_revision: u64,
+    /// Monotonic revision counter bumped when 2D sketch/overlay geometry changes.
+    pub sketch_revision: u64,
 }
 
 impl ViewportSnapshot {
     /// Captures a [`ViewportSnapshot`] from `state`.
     #[must_use]
     pub fn from_state(state: &StudioState) -> Self {
+        let mut scene = state.scene.clone();
+        scene.theme = state.theme;
+        if state.lifecycle == LifecycleState::Released && scene.show_viewcube {
+            scene.show_viewcube = false;
+        }
         Self {
-            scene: state.scene.clone(),
+            scene: Arc::new(scene),
             overlay: state.overlay.clone(),
             theme: state.theme,
             lifecycle: state.lifecycle,
@@ -65,6 +73,7 @@ impl ViewportSnapshot {
             colored_callouts: state.colored_callouts.clone(),
             witness_lines: state.witness_lines.clone(),
             scene_revision: state.scene_revision,
+            sketch_revision: state.sketch_revision,
         }
     }
 }
@@ -72,8 +81,8 @@ impl ViewportSnapshot {
 /// Thread-safe shared state between Dioxus reactive components and [`CalibrViewportWidget`].
 #[derive(Debug)]
 pub struct ViewportBridgeState {
-    /// Latest synchronized [`ViewportSnapshot`].
-    pub latest: ViewportSnapshot,
+    /// Latest synchronized [`ViewportSnapshot`] stored behind `Arc` to eliminate per-frame clones.
+    pub latest: Arc<ViewportSnapshot>,
     /// Last painted physical pixel dimensions `(width, height)` reported by Blitz layout.
     pub last_size: (u32, u32),
     /// Whether a redraw is pending for the next paint cycle.
@@ -89,7 +98,7 @@ pub type SharedViewportBridge = Arc<Mutex<ViewportBridgeState>>;
 #[must_use]
 pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
-        latest: ViewportSnapshot::from_state(state),
+        latest: Arc::new(ViewportSnapshot::from_state(state)),
         last_size: state.viewport_size,
         dirty: true,
         last_render_ms: state.last_render_ms,
@@ -100,10 +109,11 @@ pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
 pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
     if let Ok(mut guard) = bridge.lock()
         && (guard.latest.scene_revision != state.scene_revision
+            || guard.latest.sketch_revision != state.sketch_revision
             || guard.latest.theme != state.theme
             || guard.latest.lifecycle != state.lifecycle)
     {
-        guard.latest = ViewportSnapshot::from_state(state);
+        guard.latest = Arc::new(ViewportSnapshot::from_state(state));
         guard.dirty = true;
     }
 }
@@ -209,7 +219,7 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
     combined
 }
 
-/// Renders `snap` into straight-alpha RGBA8 pixels (`width * height * 4` bytes) using `calibr-view`.
+/// Renders `snap` into straight-alpha RGBA8 pixels (`width * height * 4` bytes) for headless CPU compositing.
 #[must_use]
 pub fn render_snapshot_rgba8(
     snap: &ViewportSnapshot,
@@ -220,15 +230,23 @@ pub fn render_snapshot_rgba8(
     if width == 0 || height == 0 {
         return None;
     }
-    let mut scene = snap.scene.clone();
-    scene.theme = snap.theme;
-    if snap.lifecycle == LifecycleState::Released && scene.show_viewcube {
-        scene.show_viewcube = false;
-    }
     let overlay = build_overlay_scene(snap, width, height);
+    render_snapshot_rgba8_with_overlay(snap, &overlay, width, height, supersample)
+}
+
+fn render_snapshot_rgba8_with_overlay(
+    snap: &ViewportSnapshot,
+    overlay: &OverlayScene,
+    width: u32,
+    height: u32,
+    supersample: u8,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
     let frame = render_scene(
-        &scene,
-        Some(&overlay),
+        snap.scene.as_ref(),
+        Some(overlay),
         &RenderConfig {
             width,
             height,
@@ -239,15 +257,17 @@ pub fn render_snapshot_rgba8(
     Some(frame.rgba)
 }
 
-/// GPU texture target registered with `anyrender_vello_gpu`'s shared `wgpu` device.
+/// Zero-readback GPU render target registered with `anyrender_vello_gpu`'s shared `wgpu` device.
 struct GpuTextureTarget {
     handle: DeviceHandle,
+    pipeline: WgpuViewportPipeline,
     width: u32,
     height: u32,
-    texture: wgpu::Texture,
+    _texture: wgpu::Texture,
+    render_view: wgpu::TextureView,
     resource_id: ResourceId,
-    uploaded_revision: u64,
-    uploaded_theme: ThemeMode,
+    rendered_revision: u64,
+    rendered_theme: ThemeMode,
 }
 
 impl GpuTextureTarget {
@@ -257,8 +277,54 @@ impl GpuTextureTarget {
         width: u32,
         height: u32,
     ) -> Option<Self> {
+        let color_format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = handle.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("calibr-app viewport rgba8 texture"),
+            label: Some("calibr-app zero-readback viewport texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let render_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let resource_id = render_ctx
+            .try_register_custom_resource(Box::new(sample_view))
+            .ok()?;
+        let pipeline = WgpuViewportPipeline::new(
+            &handle.device,
+            color_format,
+            wgpu::TextureFormat::Depth32Float,
+            1,
+        );
+        Some(Self {
+            handle,
+            pipeline,
+            width,
+            height,
+            _texture: texture,
+            render_view,
+            resource_id,
+            rendered_revision: 0,
+            rendered_theme: ThemeMode::Dark,
+        })
+    }
+
+    fn resize(
+        &mut self,
+        render_ctx: &mut dyn RenderContext,
+        width: u32,
+        height: u32,
+    ) -> Option<()> {
+        render_ctx.unregister_resource(self.resource_id);
+        let texture = self.handle.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("calibr-app zero-readback viewport texture"),
             size: wgpu::Extent3d {
                 width,
                 height,
@@ -268,50 +334,33 @@ impl GpuTextureTarget {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let resource_id = render_ctx
-            .try_register_custom_resource(Box::new(view))
+        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let render_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.resource_id = render_ctx
+            .try_register_custom_resource(Box::new(sample_view))
             .ok()?;
-        Some(Self {
-            handle,
-            width,
-            height,
-            texture,
-            resource_id,
-            uploaded_revision: 0,
-            uploaded_theme: ThemeMode::Dark,
-        })
-    }
-
-    fn upload_rgba(&mut self, rgba: &[u8], revision: u64, theme: ThemeMode) {
-        self.handle.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(self.width.saturating_mul(4)),
-                rows_per_image: Some(self.height),
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.uploaded_revision = revision;
-        self.uploaded_theme = theme;
+        self._texture = texture;
+        self.render_view = render_view;
+        self.width = width;
+        self.height = height;
+        self.rendered_revision = 0;
+        Some(())
     }
 }
 
-/// Custom `dioxus-native` [`Widget`] rendering `calibr-view` scenes onto GPU textures or headless CPU blobs.
+/// Cached screen-space overlay keyed by `(sketch_revision, scene_revision, width, height)`.
+struct CachedOverlay {
+    sketch_revision: u64,
+    scene_revision: u64,
+    size: (u32, u32),
+    overlay: OverlayScene,
+}
+
+/// Custom `dioxus-native` [`Widget`] rendering `calibr-view` scenes directly onto GPU textures
+/// with zero CPU readback, or onto headless CPU blobs when no GPU context exists.
 pub struct CalibrViewportWidget {
     bridge: SharedViewportBridge,
     gpu_target: Option<GpuTextureTarget>,
@@ -320,6 +369,7 @@ pub struct CalibrViewportWidget {
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
     cached_blob: Option<Blob<u8>>,
+    cached_overlay: Option<CachedOverlay>,
 }
 
 impl CalibrViewportWidget {
@@ -334,6 +384,7 @@ impl CalibrViewportWidget {
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
             cached_blob: None,
+            cached_overlay: None,
         }
     }
 
@@ -344,6 +395,32 @@ impl CalibrViewportWidget {
             && self.last_frame_theme == snap.theme
     }
 
+    fn get_or_build_overlay(
+        &mut self,
+        snap: &ViewportSnapshot,
+        width: u32,
+        height: u32,
+    ) -> OverlayScene {
+        let valid = self.cached_overlay.as_ref().is_some_and(|c| {
+            c.sketch_revision == snap.sketch_revision
+                && c.scene_revision == snap.scene_revision
+                && c.size == (width, height)
+        });
+        if !valid {
+            let overlay = build_overlay_scene(snap, width, height);
+            self.cached_overlay = Some(CachedOverlay {
+                sketch_revision: snap.sketch_revision,
+                scene_revision: snap.scene_revision,
+                size: (width, height),
+                overlay,
+            });
+        }
+        match self.cached_overlay.as_ref() {
+            Some(c) => c.overlay.clone(),
+            None => snap.overlay.clone(),
+        }
+    }
+
     fn render_gpu_resource(
         &mut self,
         render_ctx: &mut dyn RenderContext,
@@ -351,25 +428,34 @@ impl CalibrViewportWidget {
         width: u32,
         height: u32,
     ) -> Option<(ResourceId, Option<f64>)> {
-        let needs_recreate = self
-            .gpu_target
-            .as_ref()
-            .is_none_or(|t| t.width != width || t.height != height);
-        if needs_recreate {
-            if let Some(old) = self.gpu_target.take() {
-                render_ctx.unregister_resource(old.resource_id);
-            }
+        if self.gpu_target.is_none() {
             let ctx_any = render_ctx.renderer_specific_context()?;
             let device_handle = ctx_any.downcast::<DeviceHandle>().ok()?;
             self.gpu_target = GpuTextureTarget::create(*device_handle, render_ctx, width, height);
+        } else if let Some(target) = self.gpu_target.as_mut()
+            && (target.width != width || target.height != height)
+        {
+            target.resize(render_ctx, width, height)?;
         }
 
         let target = self.gpu_target.as_mut()?;
         let mut measured_ms = None;
-        if target.uploaded_revision != snap.scene_revision || target.uploaded_theme != snap.theme {
+        if target.rendered_revision != snap.scene_revision || target.rendered_theme != snap.theme {
             let t0 = Instant::now();
-            let rgba = render_snapshot_rgba8(snap, width, height, 1)?;
-            target.upload_rgba(&rgba, snap.scene_revision, snap.theme);
+            target
+                .pipeline
+                .render_to_texture_view(
+                    &target.handle.device,
+                    &target.handle.queue,
+                    &target.render_view,
+                    width,
+                    height,
+                    snap.scene.as_ref(),
+                    snap.theme,
+                )
+                .ok()?;
+            target.rendered_revision = snap.scene_revision;
+            target.rendered_theme = snap.theme;
             measured_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
         self.last_frame_revision = snap.scene_revision;
@@ -391,7 +477,8 @@ impl CalibrViewportWidget {
             return self.cached_blob.clone().map(|b| (b, None));
         }
         let t0 = Instant::now();
-        let rgba = render_snapshot_rgba8(snap, width, height, 2)?;
+        let overlay_clone = self.get_or_build_overlay(snap, width, height);
+        let rgba = render_snapshot_rgba8_with_overlay(snap, &overlay_clone, width, height, 2)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let blob = Blob::from(rgba);
         self.cached_blob = Some(blob.clone());
@@ -405,6 +492,7 @@ impl CalibrViewportWidget {
 impl Widget for CalibrViewportWidget {
     fn destroy_surfaces(&mut self) {
         self.cached_blob = None;
+        self.cached_overlay = None;
         if let Some(target) = self.gpu_target.take() {
             self.pending_unregister.push(target.resource_id);
         }
@@ -435,11 +523,12 @@ impl Widget for CalibrViewportWidget {
             return out;
         }
 
+        // O(1) Arc clone instead of cloning the full CadScene on every paint.
         let snap = match self.bridge.lock() {
             Ok(mut guard) => {
                 guard.last_size = (width, height);
                 guard.dirty = false;
-                guard.latest.clone()
+                Arc::clone(&guard.latest)
             }
             Err(_) => return out,
         };
@@ -468,6 +557,7 @@ impl Widget for CalibrViewportWidget {
             return out;
         }
 
+        // Headless CPU fallback (used only when `renderer_specific_context()` is `None`).
         if let Some((data, measured_ms)) = self.render_cpu_frame(&snap, width, height) {
             if let Some(ms) = measured_ms
                 && let Ok(mut guard) = self.bridge.lock()

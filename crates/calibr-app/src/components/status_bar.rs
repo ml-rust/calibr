@@ -5,6 +5,7 @@ use calibr::view::NavPreset;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::CadIconSvg;
+use crate::document::compute_scene_mass_props;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, bridge_render_ms};
 
@@ -24,8 +25,27 @@ pub fn StatusBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (features, unit_label, dof_label, nav_preset, selection_label, state_render_ms, fps_label) = {
+    let (
+        features,
+        unit_label,
+        dof_label,
+        nav_preset,
+        selection_label,
+        state_render_ms,
+        fps_label,
+        mass_measure_label,
+    ) = {
         let app = state.read();
+        let mm_label = if let Some((res, _)) = app.active_measures.last() {
+            format!("Dist {:.2} mm", res.min_distance_mm)
+        } else {
+            let (vol_cm3, _area_cm2, mass_g) = compute_scene_mass_props(&app.scene);
+            if vol_cm3 > 1e-6 {
+                format!("{vol_cm3:.2} cm³ · {mass_g:.1} g")
+            } else {
+                "0.00 cm³ · 0.0 g".to_string()
+            }
+        };
         (
             app.features.clone(),
             app.unit_label.clone(),
@@ -34,6 +54,7 @@ pub fn StatusBar() -> Element {
             app.selection_label.clone(),
             app.last_render_ms,
             app.fps_label.clone(),
+            mm_label,
         )
     };
 
@@ -80,6 +101,8 @@ pub fn StatusBar() -> Element {
             }
 
             div { class: "status-right",
+                span { class: "status-chip mono", "{mass_measure_label}" }
+                div { class: "status-sep" }
                 span { class: "status-chip mono", "{render_time_label}" }
                 div { class: "status-sep" }
                 button {

@@ -5,11 +5,13 @@ use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::state::{InspectorPanel, StudioState};
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Right contextual inspector panel (`260 px`).
 #[component]
 pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let panel = state.read().inspector.clone();
 
     if !panel.is_docked() {
@@ -45,18 +47,86 @@ pub fn Inspector() -> Element {
                 match panel {
                     InspectorPanel::FeatureEdit { fields, mode_chips, .. } => rsx! {
                         div { class: "inspector-card",
-                            for (label, val) in fields {
-                                div { class: "field-row",
+                            for (idx, (label, val)) in fields.iter().enumerate() {
+                                div {
+                                    key: "field-{idx}-{label}",
+                                    class: "field-row",
                                     span { class: "field-label", "{label}" }
-                                    span { class: "field-value", "{val}" }
+                                    input {
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{val}",
+                                        oninput: {
+                                            let field_idx = idx;
+                                            move |evt: FormEvent| {
+                                                let next_val = evt.value();
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureEdit {
+                                                    ref mut fields, ..
+                                                } = app.inspector
+                                                    && let Some(slot) = fields.get_mut(field_idx)
+                                                {
+                                                    slot.1 = next_val;
+                                                }
+                                            }
+                                        },
+                                        onchange: {
+                                            let param_name = label.clone();
+                                            move |evt: FormEvent| {
+                                                let next_val = evt.value();
+                                                let mut app = state.write();
+                                                if let Err(err) =
+                                                    app.apply_param_edit(&param_name, &next_val)
+                                                {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                                button {
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let edits = match &app.inspector {
+                                            InspectorPanel::FeatureEdit { fields, .. } => {
+                                                fields.clone()
+                                            }
+                                            _ => Vec::new(),
+                                        };
+                                        for (name, expr) in edits {
+                                            if let Err(err) = app.apply_param_edit(&name, &expr) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Apply & Regen"
                                 }
                             }
                         }
                         if !mode_chips.is_empty() {
                             div { class: "chip-row",
-                                for (chip_label, active) in mode_chips {
-                                    span {
-                                        class: if active { "mode-chip active" } else { "mode-chip" },
+                                for (chip_idx, (chip_label, active)) in mode_chips.iter().enumerate() {
+                                    button {
+                                        key: "chip-{chip_idx}-{chip_label}",
+                                        class: if *active { "mode-chip active" } else { "mode-chip" },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureEdit {
+                                                ref mut mode_chips,
+                                                ..
+                                            } = app.inspector
+                                                && let Some(slot) = mode_chips.get_mut(chip_idx)
+                                            {
+                                                slot.1 = !slot.1;
+                                            }
+                                            app.bump_geometry_revision();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
                                         "{chip_label}"
                                     }
                                 }

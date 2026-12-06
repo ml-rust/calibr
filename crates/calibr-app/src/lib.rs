@@ -1,6 +1,7 @@
 //! Pure-Rust Dioxus Native desktop workbench and headless screenshot suite for Calibr Studio.
 
 pub mod components;
+pub mod document;
 pub mod error;
 pub mod scenes;
 pub mod screenshots;
@@ -8,13 +9,14 @@ pub mod state;
 pub mod viewport_bridge;
 
 pub use components::{BrandMark, CadIcon, CadIconSvg, RootApp, StudioRoot, StudioRootProps};
+pub use document::CommandHistory;
 pub use error::AppError;
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{render_state_png, render_state_rgba8};
 pub use state::{
-    BodyTreeRow, CommandPaletteItem, CommandPaletteState, FeatureTreeRow, InitialStudioState,
-    InspectorPanel, LayoutMetrics, ParamRow, StudioState, WorkspaceMode, WorldCallout,
-    compute_layout,
+    BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState, DimHudState,
+    FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState, InspectorPanel,
+    LayoutMetrics, ParamRow, StudioState, WorkspaceMode, WorldCallout, compute_layout,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

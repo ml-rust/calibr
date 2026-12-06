@@ -1,31 +1,50 @@
-//! Interactive 3D CAD viewport hosting [`CalibrViewportWidget`], pointer orbit/pan/zoom/pick,
-//! shading/projection HUD pills, Welcome startup modal, Export modal, Command Palette, and toasts.
+//! Interactive 3D CAD viewport hosting [`CalibrViewportWidget`], `NavPreset` pointer orbit/pan/zoom/pick,
+//! hover picking, `Select Other` scroll cycling, RMB context menu, floating numeric HUD,
+//! WAL crash recovery banner, file/export modals, dirty-close guard, and toasts.
 
-use calibr::view::{ProjectionMode, ShadingMode, StandardView};
+use std::path::Path;
+
+use calibr::view::{
+    NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode, StandardView,
+};
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
-use crate::state::{InspectorPanel, StudioState};
+use crate::state::{ContextMenuState, FilePromptMode, InspectorPanel, StudioState, WorkspaceMode};
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DragKind {
-    #[default]
-    None,
-    Orbit,
-    Pan,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 struct PointerDragState {
-    kind: DragKind,
+    action: Option<NavAction>,
+    button: Option<MouseButton>,
     last_x: f64,
     last_y: f64,
     moved_px: f64,
+}
+
+fn map_mouse_button(btn: Option<MouseButton>) -> Option<NavMouseButton> {
+    match btn {
+        Some(MouseButton::Primary) => Some(NavMouseButton::Left),
+        Some(MouseButton::Auxiliary) => Some(NavMouseButton::Middle),
+        Some(MouseButton::Secondary) => Some(NavMouseButton::Right),
+        _ => None,
+    }
+}
+
+fn export_ext_for_format(fmt: &str) -> &'static str {
+    match fmt {
+        "STL" => "stl",
+        "3MF" => "3mf",
+        "OBJ" => "obj",
+        "GLB" => "glb",
+        "DXF" => "dxf",
+        "SVG" => "svg",
+        _ => "step",
+    }
 }
 
 fn shading_label(mode: ShadingMode) -> &'static str {
@@ -74,6 +93,15 @@ pub fn Viewport() -> Element {
         toast,
         show_contrast_matrix,
         zen_mode,
+        dim_hud,
+        context_menu,
+        file_prompt,
+        hovered_file,
+        dirty_close_prompt,
+        wal_count,
+        export_path,
+        pick_hits_len,
+        isolated_body,
     ) = {
         let app = state.read();
         (
@@ -90,6 +118,15 @@ pub fn Viewport() -> Element {
             app.toast.clone(),
             app.show_contrast_matrix,
             app.zen_mode,
+            app.dim_hud.clone(),
+            app.context_menu,
+            app.file_prompt.clone(),
+            app.hovered_file.clone(),
+            app.dirty_close_prompt,
+            app.history.wal_recovery_patches.len(),
+            app.export_path.clone(),
+            app.last_pick_hits.len(),
+            app.isolated_body,
         )
     };
 
@@ -105,68 +142,135 @@ pub fn Viewport() -> Element {
                 onmousedown: move |evt| {
                     let coords = evt.element_coordinates();
                     let btn = evt.trigger_button();
-                    let shift = evt.modifiers().shift();
-                    if let Some((w, h)) = bridge_size(&bridge.read()) {
-                        state.write().set_viewport_size(w, h);
-                    }
-                    let kind = match btn {
-                        Some(MouseButton::Secondary) => DragKind::Pan,
-                        Some(MouseButton::Primary | MouseButton::Auxiliary) if shift => {
-                            DragKind::Pan
+                    let mods_in = evt.modifiers();
+                    let nav_mods = NavModifiers {
+                        shift: mods_in.shift(),
+                        ctrl: mods_in.ctrl(),
+                        alt: mods_in.alt(),
+                        meta: mods_in.meta(),
+                    };
+                    let action = {
+                        let mut app = state.write();
+                        app.context_menu = None;
+                        if let Some((w, h)) = bridge_size(&bridge.read()) {
+                            app.set_viewport_size(w, h);
                         }
-                        Some(MouseButton::Primary | MouseButton::Auxiliary) => DragKind::Orbit,
-                        _ => DragKind::None,
+                        map_mouse_button(btn)
+                            .and_then(|nb| app.nav_preset.resolve_drag(nb, nav_mods))
                     };
                     drag.set(PointerDragState {
-                        kind,
+                        action,
+                        button: btn,
                         last_x: coords.x,
                         last_y: coords.y,
                         moved_px: 0.0,
                     });
                 },
                 onmousemove: move |evt| {
-                    let cur = *drag.read();
-                    if cur.kind == DragKind::None {
-                        return;
-                    }
                     let coords = evt.element_coordinates();
-                    let dx = coords.x - cur.last_x;
-                    let dy = coords.y - cur.last_y;
-                    let step = dx.hypot(dy);
-                    drag.set(PointerDragState {
-                        kind: cur.kind,
-                        last_x: coords.x,
-                        last_y: coords.y,
-                        moved_px: cur.moved_px + step,
-                    });
-
-                    let mut app = state.write();
-                    match cur.kind {
-                        DragKind::Orbit => app.orbit_by(dx, dy),
-                        DragKind::Pan => app.pan_by(dx, dy),
-                        DragKind::None => {}
-                    }
-                    sync_bridge(&bridge.read(), &app);
-                },
-                onmouseup: move |evt| {
                     let cur = *drag.read();
-                    drag.set(PointerDragState::default());
-                    if cur.kind == DragKind::Orbit && cur.moved_px < 4.0 {
-                        let coords = evt.element_coordinates();
+                    if let Some(action) = cur.action {
+                        let dx = coords.x - cur.last_x;
+                        let dy = coords.y - cur.last_y;
+                        let step = dx.hypot(dy);
+                        drag.set(PointerDragState {
+                            action: cur.action,
+                            button: cur.button,
+                            last_x: coords.x,
+                            last_y: coords.y,
+                            moved_px: cur.moved_px + step,
+                        });
+
+                        let mut app = state.write();
+                        match action {
+                            NavAction::Orbit => app.orbit_by(dx, dy),
+                            NavAction::Pan => app.pan_by(dx, dy),
+                            NavAction::Zoom => {
+                                let (w, h) = app.viewport_size;
+                                let ndc_x = (coords.x / f64::from(w.max(1))) * 2.0 - 1.0;
+                                let ndc_y = 1.0 - (coords.y / f64::from(h.max(1))) * 2.0;
+                                app.zoom_by(dy, ndc_x, ndc_y);
+                            }
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    } else if cur.button.is_none() {
+                        // Live cached-BVH hover picking (repaints only when hovered entity changes).
                         let mut app = state.write();
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
-                        app.pick_at(coords.x, coords.y);
-                        sync_bridge(&bridge.read(), &app);
+                        let before_rev = app.scene_revision;
+                        app.hover_at(coords.x, coords.y);
+                        if app.scene_revision != before_rev {
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    } else {
+                        let dx = coords.x - cur.last_x;
+                        let dy = coords.y - cur.last_y;
+                        drag.set(PointerDragState {
+                            action: cur.action,
+                            button: cur.button,
+                            last_x: coords.x,
+                            last_y: coords.y,
+                            moved_px: cur.moved_px + dx.hypot(dy),
+                        });
+                    }
+                },
+                onmouseup: move |evt| {
+                    let cur = *drag.read();
+                    drag.set(PointerDragState::default());
+                    if cur.moved_px < 4.0 {
+                        let coords = evt.element_coordinates();
+                        if cur.button == Some(MouseButton::Primary) {
+                            let mut app = state.write();
+                            if let Some((w, h)) = bridge_size(&bridge.read()) {
+                                app.set_viewport_size(w, h);
+                            }
+                            app.pick_at(coords.x, coords.y);
+                            sync_bridge(&bridge.read(), &app);
+                        } else if cur.button == Some(MouseButton::Secondary) {
+                            let mut app = state.write();
+                            if let Some((w, h)) = bridge_size(&bridge.read()) {
+                                app.set_viewport_size(w, h);
+                            }
+                            app.pick_at(coords.x, coords.y);
+                            let body_id = app
+                                .last_pick_hits
+                                .first()
+                                .map(|h| h.body_id)
+                                .or_else(|| app.scene.hover.body_id);
+                            let face_id = app.scene.hover.face_id.or_else(|| {
+                                app.scene
+                                    .selection
+                                    .selected_faces
+                                    .iter()
+                                    .next()
+                                    .map(|&(_, f)| f)
+                            });
+                            app.context_menu = Some(ContextMenuState {
+                                x: coords.x,
+                                y: coords.y,
+                                body_id,
+                                face_id,
+                            });
+                            sync_bridge(&bridge.read(), &app);
+                        }
                     }
                 },
                 onwheel: move |evt| {
                     let delta_y = evt.delta().strip_units().y;
+                    let alt = evt.modifiers().alt();
                     let coords = evt.element_coordinates();
                     let mut app = state.write();
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
                         app.set_viewport_size(w, h);
+                    }
+                    // Scroll-to-cycle `Select Other` when Alt is held or RMB context menu is open.
+                    if (alt || app.context_menu.is_some()) && app.last_pick_hits.len() > 1 {
+                        let step = if delta_y >= 0.0 { 1 } else { -1 };
+                        app.cycle_select_other(step);
+                        sync_bridge(&bridge.read(), &app);
+                        return;
                     }
                     let (w, h) = app.viewport_size;
                     let ndc_x = (coords.x / f64::from(w.max(1))) * 2.0 - 1.0;
@@ -177,6 +281,42 @@ pub fn Viewport() -> Element {
                 object {
                     class: "viewport-surface",
                     data: widget_attr,
+                }
+            }
+
+            // WAL Crash Recovery Banner (when ModelStore detects uncommitted WAL patches)
+            if wal_count > 0 {
+                div { class: "wal-banner",
+                    span {
+                        "Crash recovery: {wal_count} uncommitted WAL edits found in ModelStore."
+                    }
+                    div { style: "display: flex; flex-direction: row; gap: 6px;",
+                        button {
+                            class: "primary-btn",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Err(err) = app.apply_wal_recovery() {
+                                    app.toast = Some((true, format!("Recovery failed: {err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Recover"
+                        }
+                        button {
+                            class: "secondary-btn",
+                            onclick: move |_| {
+                                state.write().discard_wal_recovery();
+                            },
+                            "Discard"
+                        }
+                    }
+                }
+            }
+
+            // Drag-and-drop hover indicator
+            if let Some(ref hovered_path) = hovered_file {
+                div { class: "drop-overlay",
+                    span { "Drop to open / import: {hovered_path.display()}" }
                 }
             }
 
@@ -191,6 +331,140 @@ pub fn Viewport() -> Element {
                     }
                     if let Some(summary) = mass_summary {
                         div { class: "hud-pill mono", "{summary}" }
+                    }
+                    if isolated_body.is_some() {
+                        button {
+                            class: "hud-pill accent",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                if let Some(bid) = app.isolated_body {
+                                    app.toggle_isolate_body(bid);
+                                    sync_bridge(&bridge.read(), &app);
+                                }
+                            },
+                            "Exit Isolate"
+                        }
+                    }
+                }
+            }
+
+            // Floating viewport numeric/expression HUD (`Tab` between dims, `Enter` commit)
+            if let Some(hud) = dim_hud {
+                div { class: "dim-hud",
+                    div { class: "dim-hud-header",
+                        span { "{hud.title}" }
+                        span { class: "kbd-chip", "Tab · Enter" }
+                    }
+                    for (idx, (name, val)) in hud.fields.iter().enumerate() {
+                        div {
+                            key: "hud-{idx}-{name}",
+                            class: if idx == hud.active_idx {
+                                "dim-hud-row active"
+                            } else {
+                                "dim-hud-row"
+                            },
+                            span { class: "field-label", "{name}" }
+                            input {
+                                class: "field-input",
+                                r#type: "text",
+                                value: "{val}",
+                                oninput: move |evt: FormEvent| {
+                                    let v = evt.value();
+                                    let mut app = state.write();
+                                    if let Some(ref mut h) = app.dim_hud
+                                        && let Some(slot) = h.fields.get_mut(idx)
+                                    {
+                                        slot.1 = v;
+                                        h.active_idx = idx;
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 4px;",
+                        button {
+                            class: "secondary-btn",
+                            onclick: move |_| {
+                                state.write().dim_hud = None;
+                            },
+                            "Cancel"
+                        }
+                        button {
+                            class: "primary-btn",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.commit_dim_hud();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Commit"
+                        }
+                    }
+                }
+            }
+
+            // Right-Mouse-Button (RMB) Context Menu
+            if let Some(menu) = context_menu {
+                div {
+                    class: "context-menu",
+                    style: format!("left: {:.0}px; top: {:.0}px;", menu.x, menu.y),
+                    button {
+                        class: "context-menu-item",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.context_menu = None;
+                            app.open_feature_inspector();
+                        },
+                        "Edit Feature"
+                    }
+                    button {
+                        class: "context-menu-item",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.context_menu = None;
+                            app.set_workspace(WorkspaceMode::Sketch);
+                            app.bump_sketch_revision();
+                            app.toast = Some((false, "New sketch started on picked face".to_string()));
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "New Sketch on Face"
+                    }
+                    button {
+                        class: "context-menu-item",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.context_menu = None;
+                            app.active_tool = Some(CadIcon::Measure);
+                            let label = app.live_mass_props_label();
+                            app.toast = Some((false, format!("Measure: {label}")));
+                        },
+                        "Measure"
+                    }
+                    if let Some(bid) = menu.body_id {
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                app.toggle_isolate_body(bid);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            if isolated_body == Some(bid) {
+                                "Show All Bodies"
+                            } else {
+                                "Isolate"
+                            }
+                        }
+                    }
+                    if pick_hits_len > 1 {
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.cycle_select_other(1);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Select Other ({pick_hits_len} hits · Scroll)"
+                        }
                     }
                 }
             }
@@ -262,7 +536,7 @@ pub fn Viewport() -> Element {
                 }
             }
 
-            // Contrast & DPI calibration matrix (when enabled in B17)
+            // Contrast & DPI calibration matrix
             if show_contrast_matrix {
                 div { class: "contrast-matrix",
                     div { class: "contrast-row",
@@ -383,7 +657,137 @@ pub fn Viewport() -> Element {
                 }
             }
 
-            // Unified Export modal
+            // Pure-Rust File Open / Save Path Prompt Modal (`Ctrl+O` / `Ctrl+S`)
+            if let Some(prompt) = file_prompt {
+                div { class: "modal-backdrop",
+                    div { class: "modal-card",
+                        div { class: "modal-header",
+                            span { class: "modal-title",
+                                match prompt.mode {
+                                    FilePromptMode::Open => "Open / Import CAD File",
+                                    FilePromptMode::Save => "Save .calibr Document",
+                                }
+                            }
+                            button {
+                                class: "icon-btn",
+                                onclick: move |_| {
+                                    state.write().file_prompt = None;
+                                },
+                                "×"
+                            }
+                        }
+                        div { class: "modal-body",
+                            div { class: "field-row",
+                                span { class: "field-label", "Path" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{prompt.path_input}",
+                                    oninput: move |evt: FormEvent| {
+                                        let v = evt.value();
+                                        if let Some(ref mut fp) = state.write().file_prompt {
+                                            fp.path_input = v;
+                                        }
+                                    },
+                                }
+                            }
+                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 8px;",
+                                button {
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        state.write().file_prompt = None;
+                                    },
+                                    "Cancel"
+                                }
+                                button {
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Some(fp) = app.file_prompt.clone() {
+                                            let path = Path::new(&fp.path_input);
+                                            let res = match fp.mode {
+                                                FilePromptMode::Open => app.open_file(path),
+                                                FilePromptMode::Save => {
+                                                    app.save_document(path).map(|_| ())
+                                                }
+                                            };
+                                            if let Err(err) = res {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                    match prompt.mode {
+                                        FilePromptMode::Open => "Open",
+                                        FilePromptMode::Save => "Save",
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dirty-Close Guard Confirmation Modal
+            if dirty_close_prompt {
+                div { class: "modal-backdrop",
+                    div { class: "modal-card",
+                        div { class: "modal-header",
+                            span { class: "modal-title", "Unsaved Changes" }
+                            button {
+                                class: "icon-btn",
+                                onclick: move |_| {
+                                    state.write().dirty_close_prompt = false;
+                                },
+                                "×"
+                            }
+                        }
+                        div { class: "modal-body",
+                            div { class: "error-detail",
+                                "This document has unsaved parametric edits. Save before closing?"
+                            }
+                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 8px;",
+                                button {
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        state.write().dirty_close_prompt = false;
+                                    },
+                                    "Cancel"
+                                }
+                                button {
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.history.dirty = false;
+                                        app.dirty_close_prompt = false;
+                                        app.toast = Some((false, "Unsaved changes discarded".to_string()));
+                                    },
+                                    "Discard Changes"
+                                }
+                                button {
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let target_path = app
+                                            .history
+                                            .file_path
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                std::path::PathBuf::from(&app.doc_title)
+                                            });
+                                        if let Err(err) = app.save_document(&target_path) {
+                                            app.toast = Some((true, format!("Save failed: {err}")));
+                                        }
+                                    },
+                                    "Save"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Unified Export modal (real disk write via calibr::step / calibr::io)
             if let InspectorPanel::ExportModal {
                 active_format,
                 unit,
@@ -408,17 +812,41 @@ pub fn Viewport() -> Element {
                         div { class: "modal-body",
                             div { class: "chip-row",
                                 for fmt in ["STEP AP242", "STL", "3MF", "OBJ", "GLB", "DXF", "SVG"] {
-                                    span {
+                                    button {
+                                        key: "exp-{fmt}",
                                         class: if active_format == fmt {
                                             "mode-chip active"
                                         } else {
                                             "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ExportModal {
+                                                ref mut active_format,
+                                                ..
+                                            } = app.inspector
+                                            {
+                                                *active_format = fmt.to_string();
+                                            }
+                                            let ext = export_ext_for_format(fmt);
+                                            app.export_path = format!("calibr_export.{ext}");
                                         },
                                         "{fmt}"
                                     }
                                 }
                             }
                             div { class: "inspector-card",
+                                div { class: "field-row",
+                                    span { class: "field-label", "Output Path" }
+                                    input {
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{export_path}",
+                                        oninput: move |evt: FormEvent| {
+                                            state.write().export_path = evt.value();
+                                        },
+                                    }
+                                }
                                 div { class: "field-row",
                                     span { class: "field-label", "Format" }
                                     span { class: "field-value", "{active_format}" }
@@ -452,8 +880,10 @@ pub fn Viewport() -> Element {
                                     class: "primary-btn",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        app.inspector = InspectorPanel::Hidden;
-                                        app.toast = Some((false, "Export queued".to_string()));
+                                        let out_path = app.export_path.clone();
+                                        if let Err(err) = app.export_to_disk(Path::new(&out_path)) {
+                                            app.toast = Some((true, format!("Export failed: {err}")));
+                                        }
                                     },
                                     "Export"
                                 }

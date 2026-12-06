@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::{
-    BrepModel, EdgeId, FaceId, RenderMeshF32, SolidId, TessellatedMesh, TessellationLod, VertexId,
+    BrepModel, EdgeId, FaceId, RenderMeshF32, SolidId, TessellatedEdge, TessellatedMesh,
+    TessellationLod, VertexId,
 };
 use calibr_model::BodyId;
 use serde::{Deserialize, Serialize};
@@ -180,6 +181,19 @@ pub struct SceneBody {
     pub is_fastener: bool,
     /// Unmatched free boundary edges (`(a, b)`) highlighted on open surfaces.
     pub open_boundary_edges: Vec<([f64; 3], [f64; 3])>,
+    /// Smooth same-face periodic UV seam edges omitted from display edges.
+    pub seam_edges: BTreeSet<EdgeId>,
+}
+
+impl SceneBody {
+    /// Iterates over non-seam B-Rep edges suitable for viewport edge rendering.
+    #[inline]
+    pub fn display_edges(&self) -> impl Iterator<Item = &TessellatedEdge> {
+        self.mesh
+            .edges
+            .iter()
+            .filter(|e| !self.seam_edges.contains(&e.edge))
+    }
 }
 
 /// Ephemeral pointer pre-selection hover state across topology hierarchy levels.
@@ -291,6 +305,7 @@ impl CadScene {
     ) -> Result<(), ViewError> {
         let render_mesh = mesh.to_render_buffers(self.camera.eye);
         let open_boundary_edges = detect_open_boundary_edges(&mesh);
+        let seam_edges = detect_seam_edges(&mesh);
         self.bodies.insert(
             id,
             SceneBody {
@@ -303,6 +318,7 @@ impl CadScene {
                 visible: true,
                 is_fastener,
                 open_boundary_edges,
+                seam_edges,
             },
         );
         Ok(())
@@ -378,4 +394,171 @@ fn detect_open_boundary_edges(mesh: &TessellatedMesh) -> Vec<([f64; 3], [f64; 3]
         }
     }
     out
+}
+
+/// Detects smooth same-face periodic UV seam edges (e.g., cylinder/torus seams) so bores
+/// do not render fake internal seam lines while multi-face G1 tangent edges remain visible.
+fn detect_seam_edges(mesh: &TessellatedMesh) -> BTreeSet<EdgeId> {
+    let mut edge_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (tri_idx, &[a, b, c]) in mesh.welded_triangles.iter().enumerate() {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u != v {
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_tris.entry(key).or_default().push(tri_idx);
+            }
+        }
+    }
+
+    let mut seams = BTreeSet::new();
+    for edge in &mesh.edges {
+        if edge.is_sharp {
+            continue;
+        }
+        let mut saw_segment = false;
+        let mut all_seam_segments = true;
+        for pair in edge.vertex_indices.windows(2) {
+            let u = pair[0];
+            let v = pair[1];
+            if u == v {
+                continue;
+            }
+            saw_segment = true;
+            let key = if u < v { (u, v) } else { (v, u) };
+            let Some(tris) = edge_tris.get(&key) else {
+                all_seam_segments = false;
+                break;
+            };
+            if tris.len() != 2 {
+                all_seam_segments = false;
+                break;
+            }
+            let t0 = tris[0];
+            let t1 = tris[1];
+            let (Some(&f0), Some(&f1)) = (mesh.triangle_faces.get(t0), mesh.triangle_faces.get(t1))
+            else {
+                all_seam_segments = false;
+                break;
+            };
+            if f0 != f1 {
+                all_seam_segments = false;
+                break;
+            }
+            let (Some(n0_u), Some(n1_u), Some(n0_v), Some(n1_v)) = (
+                tri_corner_normal(mesh, t0, u),
+                tri_corner_normal(mesh, t1, u),
+                tri_corner_normal(mesh, t0, v),
+                tri_corner_normal(mesh, t1, v),
+            ) else {
+                all_seam_segments = false;
+                break;
+            };
+            let dot_u = n0_u[0] * n1_u[0] + n0_u[1] * n1_u[1] + n0_u[2] * n1_u[2];
+            let dot_v = n0_v[0] * n1_v[0] + n0_v[1] * n1_v[1] + n0_v[2] * n1_v[2];
+            if dot_u < 0.999 || dot_v < 0.999 {
+                all_seam_segments = false;
+                break;
+            }
+        }
+        if saw_segment && all_seam_segments {
+            seams.insert(edge.edge);
+        }
+    }
+    seams
+}
+
+fn tri_corner_normal(mesh: &TessellatedMesh, tri_idx: usize, vert_idx: usize) -> Option<[f64; 3]> {
+    let tri = mesh.welded_triangles.get(tri_idx)?;
+    let nrms = mesh.face_normals.get(tri_idx)?;
+    for (k, &vi) in tri.iter().enumerate() {
+        if vi == vert_idx {
+            return Some(nrms[k]);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    use cadr::brep::{
+        ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d, extrude_profile,
+    };
+
+    use super::*;
+
+    #[test]
+    fn cylinder_bore_uv_seam_edge_is_hidden_while_tangent_fillets_remain() -> Result<(), ViewError>
+    {
+        let r = 4.0_f64;
+        let w = 40.0_f64;
+        let h = 30.0_f64;
+        let outer = ProfileLoop2d::from_segments(vec![
+            ProfileSegment2d::Line {
+                start: [r, 0.0],
+                end: [w - r, 0.0],
+            },
+            ProfileSegment2d::Arc {
+                center: [w - r, r],
+                radius: r,
+                start_angle: -FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+            ProfileSegment2d::Line {
+                start: [w, r],
+                end: [w, h - r],
+            },
+            ProfileSegment2d::Arc {
+                center: [w - r, h - r],
+                radius: r,
+                start_angle: 0.0,
+                sweep: FRAC_PI_2,
+            },
+            ProfileSegment2d::Line {
+                start: [w - r, h],
+                end: [r, h],
+            },
+            ProfileSegment2d::Arc {
+                center: [r, h - r],
+                radius: r,
+                start_angle: FRAC_PI_2,
+                sweep: FRAC_PI_2,
+            },
+            ProfileSegment2d::Line {
+                start: [0.0, h - r],
+                end: [0.0, r],
+            },
+            ProfileSegment2d::Arc {
+                center: [r, r],
+                radius: r,
+                start_angle: PI,
+                sweep: FRAC_PI_2,
+            },
+        ])?;
+        let hole = ProfileLoop2d::circle([20.0, 15.0], 5.0)?.with_segment_ids(vec![100])?;
+        let profile = Profile2d::xy(outer, vec![hole])?;
+
+        let mut model = BrepModel::new();
+        let (solid, _) = extrude_profile(
+            &mut model,
+            &profile,
+            ExtrudeConfig::new(10.0, false, OriginFeature::new(1, 0)),
+        )?;
+
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(1),
+            "PlateWithHole",
+            &model,
+            solid,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+
+        let body = scene.bodies.get(&BodyId(1)).ok_or(ViewError::EmptyScene)?;
+        assert_eq!(body.seam_edges.len(), 1);
+        assert_eq!(body.display_edges().count() + 1, body.mesh.edges.len());
+        assert!(body.display_edges().any(|e| !e.is_sharp));
+        Ok(())
+    }
 }

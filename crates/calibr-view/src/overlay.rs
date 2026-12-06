@@ -301,7 +301,7 @@ impl OverlayScene {
                     }
                 }
                 SketchSegmentKind::Arc { sweep, .. } => {
-                    let n = ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(8, 48);
+                    let n = ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(8, 64);
                     if let Some(pts) =
                         sample_and_project_segment(&seg.kind, n, sketch, camera, width, height)?
                     {
@@ -324,7 +324,7 @@ impl OverlayScene {
                 }
                 SketchSegmentKind::Circle { .. } => {
                     if let Some(pts) =
-                        sample_and_project_segment(&seg.kind, 48, sketch, camera, width, height)?
+                        sample_and_project_segment(&seg.kind, 64, sketch, camera, width, height)?
                     {
                         if is_broken && let Some(mid) = pts.first() {
                             scene.push(OverlayPrimitive::Badge {
@@ -534,10 +534,10 @@ fn project_profile_loop(
         let steps = match seg {
             ProfileSegment2d::Line { .. } => 1,
             ProfileSegment2d::Arc { sweep, .. } => {
-                ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(6, 48)
+                ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(8, 64)
             }
-            ProfileSegment2d::Circle { .. } => 48,
-            ProfileSegment2d::Nurbs(_) => 24,
+            ProfileSegment2d::Circle { .. } => 64,
+            ProfileSegment2d::Nurbs(_) => 32,
         };
         for k in 0..steps {
             let t = t0 + (t1 - t0) * ((k as f64) / (steps as f64));
@@ -641,6 +641,45 @@ mod tests {
             p,
             OverlayPrimitive::DimensionCallout { label, .. } if label == "20.000 mm"
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_from_sketch_extracts_inner_hole_cutout_loops() -> Result<(), SketchError> {
+        let mut sk = Sketch2d::xy();
+        let _l0 = sk.add_line([-32.0, -18.0], [32.0, -18.0], false, false)?;
+        let _l1 = sk.add_line([32.0, -18.0], [32.0, 18.0], false, false)?;
+        let _l2 = sk.add_line([32.0, 18.0], [-32.0, 18.0], false, false)?;
+        let _l3 = sk.add_line([-32.0, 18.0], [-32.0, -18.0], false, false)?;
+        let _hole = sk.add_circle([0.0, 0.0], 8.5, false, false)?;
+
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(
+            StandardView::Top,
+            Some(([-36.0, -22.0, -1.0], [36.0, 22.0, 1.0])),
+        );
+
+        let overlay = OverlayScene::from_sketch(
+            &sk,
+            &cam,
+            320,
+            240,
+            ThemeMode::Light,
+            1e-9,
+            &IconCullConfig::default(),
+        )?;
+
+        let hole_count = overlay
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                OverlayPrimitive::PolygonFill { outer, holes, .. } if outer.len() >= 4 => {
+                    Some(holes.len())
+                }
+                _ => None,
+            })
+            .ok_or(SketchError::NoClosedProfile)?;
+        assert_eq!(hole_count, 1);
         Ok(())
     }
 }

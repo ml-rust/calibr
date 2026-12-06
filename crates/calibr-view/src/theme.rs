@@ -63,6 +63,10 @@ pub struct ThemePalette {
     pub grid_major: [f32; 4],
     /// Foreground label and HUD ink color.
     pub text_fg: [f32; 4],
+    /// Secondary and muted label text color.
+    pub text_muted: [f32; 4],
+    /// Primary teal CAD action and parameter accent color.
+    pub accent_teal: [f32; 4],
 }
 
 /// Converts a `0xRRGGBB` hex color and alpha byte into normalized sRGB `[f32; 4]`.
@@ -128,6 +132,23 @@ pub fn linear_to_srgb(rgb: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Computes the WCAG 2.1 relative luminance of an sRGB color in `[0.0, 1.0]`.
+#[inline]
+pub fn relative_luminance(rgb: [f32; 3]) -> f32 {
+    let lin = srgb_to_linear(rgb);
+    0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`[1.0, 21.0]`) between two sRGB colors.
+#[inline]
+pub fn wcag_contrast_ratio(fg: [f32; 4], bg: [f32; 4]) -> f32 {
+    let lf = relative_luminance([fg[0], fg[1], fg[2]]);
+    let lb = relative_luminance([bg[0], bg[1], bg[2]]);
+    let hi = lf.max(lb);
+    let lo = lf.min(lb);
+    (hi + 0.05) / (lo + 0.05)
+}
+
 impl ThemePalette {
     /// Returns the default dark CAD viewport palette.
     #[inline]
@@ -152,10 +173,12 @@ impl ThemePalette {
             diff_removed: rgba_hex(0xEF4444, 150),
             diff_modified: rgba_hex(0xF59E0B, 255),
             free_boundary: rgba_hex(0xEC4899, 255),
-            hidden_line_fill: rgba_hex(0x20242C, 255),
+            hidden_line_fill: rgba_hex(0x1E222A, 255),
             grid_minor: rgba_hex(0x2B313B, 140),
             grid_major: rgba_hex(0x3E4756, 200),
             text_fg: rgba_hex(0xE5E7EB, 255),
+            text_muted: rgba_hex(0x94A0B2, 255),
+            accent_teal: rgba_hex(0x14B8A6, 255),
         }
     }
 
@@ -167,7 +190,7 @@ impl ThemePalette {
             bg_bottom: rgba_hex(0xECEFF4, 255),
             crease: rgba_hex(0x111827, 255),
             rim: rgba_hex(0xCBD5E1, 255),
-            tangent: rgba_hex(0x64748B, 255),
+            tangent: rgba_hex(0x475569, 255),
             hover: rgba_hex(0x0284C7, 255),
             select: rgba_hex(0x2563EB, 255),
             section_cap: rgba_hex(0xD97706, 255),
@@ -186,6 +209,8 @@ impl ThemePalette {
             grid_minor: rgba_hex(0xCBD5E1, 150),
             grid_major: rgba_hex(0x94A3B8, 210),
             text_fg: rgba_hex(0x111827, 255),
+            text_muted: rgba_hex(0x475569, 255),
+            accent_teal: rgba_hex(0x0F766E, 255),
         }
     }
 
@@ -203,5 +228,29 @@ impl Default for ThemePalette {
     #[inline]
     fn default() -> Self {
         Self::dark()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_mode_tokens_meet_wcag_aa_contrast_and_hidden_line_fills() {
+        let dark = ThemePalette::dark();
+        let light = ThemePalette::light();
+        let white = rgba_hex(0xFFFFFF, 255);
+
+        assert_eq!(dark.hidden_line_fill, rgba_hex(0x1E222A, 255));
+        assert_eq!(light.hidden_line_fill, rgba_hex(0xF8FAFC, 255));
+        assert_eq!(light.text_muted, rgba_hex(0x475569, 255));
+        assert_eq!(light.accent_teal, rgba_hex(0x0F766E, 255));
+
+        assert!(wcag_contrast_ratio(light.text_fg, white) > 4.5);
+        assert!(wcag_contrast_ratio(light.text_muted, white) > 4.5);
+        assert!(wcag_contrast_ratio(light.accent_teal, white) >= 5.1);
+        assert!(wcag_contrast_ratio(light.text_muted, light.bg_top) > 4.5);
+        assert!(wcag_contrast_ratio(light.accent_teal, light.bg_top) > 4.5);
+        assert!(wcag_contrast_ratio(light.accent_teal, light.bg_bottom) > 4.5);
     }
 }

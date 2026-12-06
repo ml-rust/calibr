@@ -7,13 +7,14 @@ use cadr::brep::EdgeId;
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{
-    add3, dot3, mul_mat4_f64, mul_mat4_vec4, norm3, normalize_or, orthonormal_basis, scale3, sub3,
+    ProjectionMode, add3, dot3, mul_mat4_f64, mul_mat4_vec4, norm3, normalize_or,
+    orthonormal_basis, scale3, sub3,
 };
 use crate::error::ViewError;
 use crate::overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
 use crate::scene::{CadScene, DiffTag, DisplayMaterial, SceneBody, ShadingMode};
 use crate::section::{SectionPlane, clip_triangle_against_planes, compute_section_cap_segments};
-use crate::theme::{ThemeMode, ThemePalette, linear_to_srgb_chan, srgb_to_linear};
+use crate::theme::{ThemeMode, ThemePalette, linear_to_srgb_chan, rgba_hex, srgb_to_linear};
 
 /// Offscreen rasterization configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,9 +291,11 @@ impl FrameBuffer {
                 } else {
                     0.0
                 };
-                if line.dashed && seg_len > 1.0 {
-                    let phase = (t * seg_len / (6.0 * self.ss)).fract();
-                    if phase > 0.58 {
+                if line.dashed {
+                    let period_ss = 8.0 * self.ss;
+                    let on_ss = 4.0 * self.ss;
+                    let dist_ss = line.dash_offset_px * self.ss + t * seg_len;
+                    if dist_ss.rem_euclid(period_ss) >= on_ss {
                         continue;
                     }
                 }
@@ -306,8 +309,18 @@ impl FrameBuffer {
                 if let (Some(za), Some(zb)) = (line.za, line.zb) {
                     let z = za + t * (zb - za) - line.depth_bias;
                     let idx = py * self.sw + px;
-                    if z > self.depth[idx] {
-                        continue;
+                    match line.depth_mode {
+                        DepthTestMode::None => {}
+                        DepthTestMode::VisibleOnly => {
+                            if z > self.depth[idx] {
+                                continue;
+                            }
+                        }
+                        DepthTestMode::OccludedOnly => {
+                            if !self.depth[idx].is_finite() || z <= self.depth[idx] {
+                                continue;
+                            }
+                        }
                     }
                 }
                 self.blend_pixel(px, py, col_lin, base_alpha * cov);
@@ -353,6 +366,13 @@ impl FrameBuffer {
 }
 
 #[derive(Clone, Copy)]
+enum DepthTestMode {
+    None,
+    VisibleOnly,
+    OccludedOnly,
+}
+
+#[derive(Clone, Copy)]
 struct AaLineArgs {
     a: [f32; 2],
     b: [f32; 2],
@@ -361,7 +381,19 @@ struct AaLineArgs {
     color: [f32; 4],
     width: f32,
     dashed: bool,
+    dash_offset_px: f32,
     depth_bias: f32,
+    depth_mode: DepthTestMode,
+}
+
+#[derive(Clone, Copy)]
+struct EdgeDrawOpts {
+    color: [f32; 4],
+    width: f32,
+    dashed: bool,
+    dash_offset_px: f32,
+    depth_bias: f32,
+    depth_mode: DepthTestMode,
 }
 
 struct ShadeContext<'a> {
@@ -464,16 +496,32 @@ pub fn render_scene(
         }
     }
 
-    // 3. Depth-tested infinite metric reference grid and 3D origin triad.
+    // 3. Depth-tested infinite metric reference grid.
     if scene.show_grid {
         rasterize_ground_grid(scene, &palette, &vp, aspect, &mut fb);
     }
-    if scene.show_triad {
-        draw_world_triad(scene, &vp, &mut fb);
-    }
 
-    // 4. Crisp anti-aliased depth-biased B-Rep edges, free boundary edges, and section cuts.
-    let depth_test_edges = scene.shading != ShadingMode::Wireframe;
+    // 4. Crisp anti-aliased depth-biased B-Rep edges, hidden-line occluded dashes, free
+    //    boundary edges, and dark section cap outlines.
+    let depth_mode = if scene.shading == ShadingMode::Wireframe {
+        DepthTestMode::None
+    } else {
+        DepthTestMode::VisibleOnly
+    };
+    if scene.shading == ShadingMode::HiddenLine {
+        for body in scene.bodies.values() {
+            if !body.visible {
+                continue;
+            }
+            let body_planes: &[SectionPlane] =
+                if body.is_fastener && scene.section.exclude_fasteners {
+                    &[]
+                } else {
+                    &active_planes
+                };
+            draw_body_occluded_edges(scene, &palette, body, body_planes, &vp, &mut fb);
+        }
+    }
     for body in scene.bodies.values() {
         if !body.visible {
             continue;
@@ -483,16 +531,13 @@ pub fn render_scene(
         } else {
             &active_planes
         };
-        draw_body_edges(
-            scene,
-            &palette,
-            body,
-            body_planes,
-            &vp,
-            depth_test_edges,
-            &mut fb,
-        );
+        draw_body_edges(scene, &palette, body, body_planes, &vp, depth_mode, &mut fb);
     }
+    let cap_outline_col = if scene.section.show_caps {
+        rgba_hex(0x111827, 255)
+    } else {
+        palette.cut
+    };
     for (p_idx, a, b) in all_cap_segments {
         let mut other_planes = Vec::with_capacity(active_planes.len().saturating_sub(1));
         for (idx, &pl) in active_planes.iter().enumerate() {
@@ -500,15 +545,19 @@ pub fn render_scene(
                 other_planes.push(pl);
             }
         }
-        draw_3d_clipped_edge(
+        let _ = draw_3d_clipped_edge(
             &a,
             &b,
             &other_planes,
             &vp,
-            palette.cut,
-            2.0,
-            depth_test_edges,
-            2.5e-4,
+            EdgeDrawOpts {
+                color: cap_outline_col,
+                width: 1.5,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 2.5e-4,
+                depth_mode,
+            },
             &mut fb,
         );
     }
@@ -518,7 +567,10 @@ pub fn render_scene(
         draw_overlay_scene(ov, &mut fb);
     }
 
-    // 6. Interactive 76x76 ViewCube in top-right corner.
+    // 6. Screen-space corner orientation triad (bottom-left) and 76x76 ViewCube (top-right).
+    if scene.show_triad {
+        draw_corner_triad(scene, &mut fb);
+    }
     if scene.show_viewcube {
         draw_viewcube(scene, &palette, &mut fb);
     }
@@ -820,22 +872,24 @@ fn rasterize_screen_tri(
 
             let mut lit = shade_fragment(ctx, n, view_dir, curv);
 
-            // Apply diff tag and hover/select tints in linear space.
-            lit = apply_diff_tint(lit, ctx.body.diff_tag, ctx.palette);
-            if is_selected {
-                let sel_lin = srgb_to_linear([
-                    ctx.palette.select[0],
-                    ctx.palette.select[1],
-                    ctx.palette.select[2],
-                ]);
-                lit = mix_rgb(lit, sel_lin, 0.36);
-            } else if is_hovered {
-                let hov_lin = srgb_to_linear([
-                    ctx.palette.hover[0],
-                    ctx.palette.hover[1],
-                    ctx.palette.hover[2],
-                ]);
-                lit = mix_rgb(lit, hov_lin, 0.24);
+            // Apply diff tag and hover/select tints in linear space (keep HiddenLine faces matte neutral).
+            if ctx.scene.shading != ShadingMode::HiddenLine {
+                lit = apply_diff_tint(lit, ctx.body.diff_tag, ctx.palette);
+                if is_selected {
+                    let sel_lin = srgb_to_linear([
+                        ctx.palette.select[0],
+                        ctx.palette.select[1],
+                        ctx.palette.select[2],
+                    ]);
+                    lit = mix_rgb(lit, sel_lin, 0.36);
+                } else if is_hovered {
+                    let hov_lin = srgb_to_linear([
+                        ctx.palette.hover[0],
+                        ctx.palette.hover[1],
+                        ctx.palette.hover[2],
+                    ]);
+                    lit = mix_rgb(lit, hov_lin, 0.24);
+                }
             }
 
             if translucent {
@@ -1076,7 +1130,11 @@ fn rasterize_section_cap(
     ]);
     let cap_lin = srgb_to_linear(base_srgb);
     let key_dir = normalize_or([0.55, -0.45, 0.70], [0.0, 0.0, 1.0]);
-    let shade = (0.72 + 0.28 * dot3(plane_n, key_dir).abs()) as f32;
+    let fill_dir = normalize_or([-0.60, 0.50, 0.35], [0.0, 0.0, 1.0]);
+    let hemi = (0.5 + 0.5 * plane_n[2]) as f32;
+    let ndotl = dot3(plane_n, key_dir).max(0.0) as f32;
+    let ndot_fill = dot3(plane_n, fill_dir).max(0.0) as f32;
+    let shade = (0.34 + 0.30 * hemi + 0.52 * ndotl + 0.16 * ndot_fill).clamp(0.32, 1.08);
     let lit_cap = [cap_lin[0] * shade, cap_lin[1] * shade, cap_lin[2] * shade];
     let hatch_pitch = ((max_u - min_u).abs() / 18.0).max(0.5);
 
@@ -1119,7 +1177,12 @@ fn rasterize_section_cap(
 
             let mut col = lit_cap;
             if scene.section.hatch_caps {
-                let diag = ((uv[0] + uv[1]) / hatch_pitch).rem_euclid(1.0);
+                let hatch_coord = if plane_idx.is_multiple_of(2) {
+                    uv[0] + uv[1]
+                } else {
+                    uv[0] - uv[1]
+                };
+                let diag = (hatch_coord / hatch_pitch).rem_euclid(1.0);
                 if !(0.18..=0.82).contains(&diag) {
                     col = [col[0] * 0.62, col[1] * 0.62, col[2] * 0.62];
                 }
@@ -1224,26 +1287,86 @@ fn rasterize_ground_grid(
     }
 }
 
-fn draw_world_triad(scene: &CadScene, vp: &[[f64; 4]; 4], fb: &mut FrameBuffer) {
-    let scale = norm3(sub3(scene.camera.target, scene.camera.eye)).max(1.0) * 0.14;
-    let origin = [0.0, 0.0, 0.0];
-    let axes = [
-        ([scale, 0.0, 0.0], [0.92_f32, 0.25, 0.25, 0.90]),
-        ([0.0, scale, 0.0], [0.22_f32, 0.82, 0.38, 0.90]),
-        ([0.0, 0.0, scale], [0.25_f32, 0.56, 0.96, 0.90]),
+fn draw_corner_triad(scene: &CadScene, fb: &mut FrameBuffer) {
+    let ss = fb.ss;
+    let logical_w = (fb.sw as f32) / ss;
+    let logical_h = (fb.sh as f32) / ss;
+    if logical_w < 96.0 || logical_h < 96.0 {
+        return;
+    }
+
+    let origin = [46.0_f32, logical_h - 46.0];
+    let axis_len_px = 28.0_f32;
+    let (s, u, f) = scene.camera.basis();
+    let (col_x, col_y, col_z, center_col) = match scene.theme {
+        ThemeMode::Dark => (
+            [0.95_f32, 0.28, 0.28, 1.0],
+            [0.24_f32, 0.85, 0.42, 1.0],
+            [0.28_f32, 0.60, 0.98, 1.0],
+            [0.85_f32, 0.88, 0.92, 0.95],
+        ),
+        ThemeMode::Light => (
+            [0.80_f32, 0.14, 0.14, 1.0],
+            [0.08_f32, 0.52, 0.22, 1.0],
+            [0.11_f32, 0.36, 0.82, 1.0],
+            [0.20_f32, 0.25, 0.33, 0.95],
+        ),
+    };
+
+    let raw_axes = [
+        ([1.0_f64, 0.0, 0.0], col_x, "X", false),
+        ([0.0_f64, 1.0, 0.0], col_y, "Y", false),
+        ([0.0_f64, 0.0, 1.0], col_z, "Z", true),
     ];
-    for (tip, col) in axes {
-        draw_3d_clipped_edge(&origin, &tip, &[], vp, col, 1.6, true, 1e-4, fb);
+
+    type TriadAxis<'a> = (f64, f32, f32, f32, [f32; 4], &'a str);
+    let mut axes: Vec<TriadAxis<'_>> = Vec::with_capacity(3);
+    for (axis, col, lbl, is_z) in raw_axes {
+        let sx = dot3(axis, s) as f32;
+        let sy = dot3(axis, u) as f32;
+        let dx = sx * axis_len_px;
+        let dy = -sy * axis_len_px;
+        let proj_len = dx.hypot(dy);
+        if is_z && scene.camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 {
+            continue;
+        }
+        let depth = dot3(axis, scale3(f, -1.0));
+        axes.push((depth, dx, dy, proj_len, col, lbl));
+    }
+    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    draw_overlay_circle(origin, 2.2, center_col, 1.0, true, fb);
+    for (_, dx, dy, proj_len, col, lbl) in axes {
+        let tip = [origin[0] + dx, origin[1] + dy];
+        fb.draw_aa_line(AaLineArgs {
+            a: [origin[0] * ss, origin[1] * ss],
+            b: [tip[0] * ss, tip[1] * ss],
+            za: None,
+            zb: None,
+            color: col,
+            width: 2.0,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+        let (lx, ly) = if proj_len > 0.5 {
+            let ux = dx / proj_len;
+            let uy = dy / proj_len;
+            (tip[0] + ux * 6.5 - 2.5, tip[1] + uy * 6.5 - 3.5)
+        } else {
+            (origin[0] + 5.0, origin[1] - 11.0)
+        };
+        draw_bitmap_text(lbl, [lx, ly], col, 1.0, fb);
     }
 }
 
-fn draw_body_edges(
+fn draw_body_occluded_edges(
     scene: &CadScene,
     palette: &ThemePalette,
     body: &SceneBody,
     planes: &[SectionPlane],
     vp: &[[f64; 4]; 4],
-    depth_test: bool,
     fb: &mut FrameBuffer,
 ) {
     let mut edge_selected: BTreeSet<EdgeId> = BTreeSet::new();
@@ -1253,7 +1376,60 @@ fn draw_body_edges(
         }
     }
 
-    for edge in &body.mesh.edges {
+    let base_col = match scene.theme {
+        ThemeMode::Dark => palette.rim,
+        ThemeMode::Light => palette.crease,
+    };
+    let hidden_col = [base_col[0], base_col[1], base_col[2], 0.45];
+
+    for edge in body.display_edges() {
+        let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
+        let is_sel = edge_selected.contains(&edge.edge);
+        if !edge.is_sharp || is_hov || is_sel {
+            continue;
+        }
+        let mut dash_offset_px = 0.0_f32;
+        for pair in edge.vertex_indices.windows(2) {
+            let a = body.mesh.welded_positions[pair[0]];
+            let b = body.mesh.welded_positions[pair[1]];
+            if let Some(len_px) = draw_3d_clipped_edge(
+                &a,
+                &b,
+                planes,
+                vp,
+                EdgeDrawOpts {
+                    color: hidden_col,
+                    width: 1.0,
+                    dashed: true,
+                    dash_offset_px,
+                    depth_bias: 2.2e-4,
+                    depth_mode: DepthTestMode::OccludedOnly,
+                },
+                fb,
+            ) {
+                dash_offset_px += len_px;
+            }
+        }
+    }
+}
+
+fn draw_body_edges(
+    scene: &CadScene,
+    palette: &ThemePalette,
+    body: &SceneBody,
+    planes: &[SectionPlane],
+    vp: &[[f64; 4]; 4],
+    depth_mode: DepthTestMode,
+    fb: &mut FrameBuffer,
+) {
+    let mut edge_selected: BTreeSet<EdgeId> = BTreeSet::new();
+    for &(bid, eid) in &scene.selection.selected_edges {
+        if bid == body.id {
+            edge_selected.insert(eid);
+        }
+    }
+
+    for edge in body.display_edges() {
         let is_hov = scene.hover.body_id == Some(body.id) && scene.hover.edge_id == Some(edge.edge);
         let is_sel = edge_selected.contains(&edge.edge);
 
@@ -1265,28 +1441,55 @@ fn draw_body_edges(
             let a = body.mesh.welded_positions[pair[0]];
             let b = body.mesh.welded_positions[pair[1]];
             if is_sel {
-                draw_3d_clipped_edge(
+                let _ = draw_3d_clipped_edge(
                     &a,
                     &b,
                     planes,
                     vp,
-                    palette.select,
-                    2.6,
-                    depth_test,
-                    3e-4,
+                    EdgeDrawOpts {
+                        color: palette.select,
+                        width: 2.6,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 3e-4,
+                        depth_mode,
+                    },
                     fb,
                 );
             } else if is_hov {
-                draw_3d_clipped_edge(&a, &b, planes, vp, palette.hover, 2.4, depth_test, 3e-4, fb);
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: palette.hover,
+                        width: 2.4,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 3e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
             } else if edge.is_sharp {
-                if scene.theme == ThemeMode::Dark
-                    && matches!(
-                        scene.shading,
-                        ShadingMode::ShadedWithEdges | ShadingMode::HiddenLine
-                    )
-                {
+                if scene.theme == ThemeMode::Dark && scene.shading == ShadingMode::ShadedWithEdges {
                     let rim = [palette.rim[0], palette.rim[1], palette.rim[2], 0.45];
-                    draw_3d_clipped_edge(&a, &b, planes, vp, rim, 2.1, depth_test, 1.6e-4, fb);
+                    let _ = draw_3d_clipped_edge(
+                        &a,
+                        &b,
+                        planes,
+                        vp,
+                        EdgeDrawOpts {
+                            color: rim,
+                            width: 2.1,
+                            dashed: false,
+                            dash_offset_px: 0.0,
+                            depth_bias: 1.6e-4,
+                            depth_mode,
+                        },
+                        fb,
+                    );
                 }
                 let crease_col = if scene.theme == ThemeMode::Dark
                     && matches!(
@@ -1297,7 +1500,21 @@ fn draw_body_edges(
                 } else {
                     palette.crease
                 };
-                draw_3d_clipped_edge(&a, &b, planes, vp, crease_col, 1.35, depth_test, 2.2e-4, fb);
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: crease_col,
+                        width: 1.35,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 2.2e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
             } else {
                 let tan_alpha = if scene.shading == ShadingMode::Wireframe {
                     0.85
@@ -1310,39 +1527,53 @@ fn draw_body_edges(
                     palette.tangent[2],
                     tan_alpha,
                 ];
-                draw_3d_clipped_edge(&a, &b, planes, vp, tan_col, 0.9, depth_test, 1.5e-4, fb);
+                let _ = draw_3d_clipped_edge(
+                    &a,
+                    &b,
+                    planes,
+                    vp,
+                    EdgeDrawOpts {
+                        color: tan_col,
+                        width: 0.9,
+                        dashed: false,
+                        dash_offset_px: 0.0,
+                        depth_bias: 1.5e-4,
+                        depth_mode,
+                    },
+                    fb,
+                );
             }
         }
     }
 
     // Bright magenta free-boundary edges on open surfaces.
     for &(a, b) in &body.open_boundary_edges {
-        draw_3d_clipped_edge(
+        let _ = draw_3d_clipped_edge(
             &a,
             &b,
             planes,
             vp,
-            palette.free_boundary,
-            2.2,
-            depth_test,
-            3.2e-4,
+            EdgeDrawOpts {
+                color: palette.free_boundary,
+                width: 2.2,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 3.2e-4,
+                depth_mode,
+            },
             fb,
         );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_3d_clipped_edge(
     a_in: &[f64; 3],
     b_in: &[f64; 3],
     planes: &[SectionPlane],
     vp: &[[f64; 4]; 4],
-    color: [f32; 4],
-    width: f32,
-    depth_test: bool,
-    depth_bias: f32,
+    opts: EdgeDrawOpts,
     fb: &mut FrameBuffer,
-) {
+) -> Option<f32> {
     let mut a = *a_in;
     let mut b = *b_in;
     for plane in planes {
@@ -1352,7 +1583,7 @@ fn draw_3d_clipped_edge(
         let da = plane.signed_distance(a);
         let db = plane.signed_distance(b);
         if (da > 1e-9 && db >= -1e-12) || (db > 1e-9 && da >= -1e-12) {
-            return;
+            return None;
         }
         if da > 1e-9 {
             let t = (da / (da - db)).clamp(0.0, 1.0);
@@ -1372,7 +1603,7 @@ fn draw_3d_clipped_edge(
             (ca[2], cb[2])
         };
         if da < 0.0 && db < 0.0 {
-            return;
+            return None;
         }
         if da < 0.0 {
             let t = (da / (da - db)).clamp(0.0, 1.0);
@@ -1383,7 +1614,7 @@ fn draw_3d_clipped_edge(
         }
     }
     if ca[3] < 1e-5 || cb[3] < 1e-5 {
-        return;
+        return None;
     }
 
     let sw_f = fb.sw as f64;
@@ -1392,17 +1623,22 @@ fn draw_3d_clipped_edge(
     let sy0 = ((1.0 - ca[1] / ca[3]) * 0.5 * sh_f) as f32;
     let sx1 = ((cb[0] / cb[3] + 1.0) * 0.5 * sw_f) as f32;
     let sy1 = ((1.0 - cb[1] / cb[3]) * 0.5 * sh_f) as f32;
+    let seg_len_px = (sx1 - sx0).hypot(sy1 - sy0) / fb.ss;
+    let use_depth = !matches!(opts.depth_mode, DepthTestMode::None);
 
     fb.draw_aa_line(AaLineArgs {
         a: [sx0, sy0],
         b: [sx1, sy1],
-        za: depth_test.then_some((ca[2] / ca[3]) as f32),
-        zb: depth_test.then_some((cb[2] / cb[3]) as f32),
-        color,
-        width,
-        dashed: false,
-        depth_bias,
+        za: use_depth.then_some((ca[2] / ca[3]) as f32),
+        zb: use_depth.then_some((cb[2] / cb[3]) as f32),
+        color: opts.color,
+        width: opts.width,
+        dashed: opts.dashed,
+        dash_offset_px: opts.dash_offset_px,
+        depth_bias: opts.depth_bias,
+        depth_mode: opts.depth_mode,
     });
+    Some(seg_len_px)
 }
 
 #[inline]
@@ -1441,7 +1677,9 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                     color: *color,
                     width: *width,
                     dashed: *dashed,
+                    dash_offset_px: 0.0,
                     depth_bias: 0.0,
+                    depth_mode: DepthTestMode::None,
                 });
             }
             OverlayPrimitive::Polyline {
@@ -1451,6 +1689,7 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                 width,
                 dashed,
             } => {
+                let mut dash_offset_px = 0.0_f32;
                 for pair in points.windows(2) {
                     fb.draw_aa_line(AaLineArgs {
                         a: [pair[0][0] * ss, pair[0][1] * ss],
@@ -1460,8 +1699,11 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                         color: *color,
                         width: *width,
                         dashed: *dashed,
+                        dash_offset_px,
                         depth_bias: 0.0,
+                        depth_mode: DepthTestMode::None,
                     });
+                    dash_offset_px += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
                 }
                 if *closed
                     && points.len() >= 2
@@ -1475,7 +1717,9 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                         color: *color,
                         width: *width,
                         dashed: *dashed,
+                        dash_offset_px,
                         depth_bias: 0.0,
+                        depth_mode: DepthTestMode::None,
                     });
                 }
             }
@@ -1503,7 +1747,9 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                     color: *color,
                     width: 1.25,
                     dashed: true,
+                    dash_offset_px: 0.0,
                     depth_bias: 0.0,
+                    depth_mode: DepthTestMode::None,
                 });
                 draw_bitmap_text(label, *text_pos, *color, 1.5, fb);
             }
@@ -1527,7 +1773,9 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                         color: col,
                         width: 2.0,
                         dashed: false,
+                        dash_offset_px: 0.0,
                         depth_bias: 0.0,
+                        depth_mode: DepthTestMode::None,
                     });
                     draw_bitmap_text(lbl, [tip[0] + 4.0, tip[1] - 4.0], col, 1.0, fb);
                 }
@@ -1558,11 +1806,14 @@ fn draw_overlay_polygon(
     let mut max_x = f32::NEG_INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    for &[x, y] in outer {
+    for &[x, y] in outer.iter().chain(holes.iter().flatten()) {
         min_x = min_x.min(x * ss);
         max_x = max_x.max(x * ss);
         min_y = min_y.min(y * ss);
         max_y = max_y.max(y * ss);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return;
     }
 
     let x0 = (min_x.floor() as isize).max(0) as usize;
@@ -1580,29 +1831,49 @@ fn draw_overlay_polygon(
         let fy = ((py as f32) + 0.5) / ss;
         for px in x0..=x1 {
             let fx = ((px as f32) + 0.5) / ss;
-            if point_in_poly_2d_f32([fx, fy], outer)
-                && !holes.iter().any(|h| point_in_poly_2d_f32([fx, fy], h))
-            {
+            if point_in_polygon_even_odd_f32([fx, fy], outer, holes) {
                 fb.blend_pixel(px, py, col_lin, alpha);
             }
         }
     }
 }
 
+fn point_in_polygon_even_odd_f32(
+    pt: [f32; 2],
+    outer: &[[f32; 2]],
+    holes: &[Vec<[f32; 2]>],
+) -> bool {
+    let mut crossings = count_ray_crossings_2d_f32(pt, outer);
+    for hole in holes {
+        if hole.len() >= 3 {
+            crossings += count_ray_crossings_2d_f32(pt, hole);
+        }
+    }
+    (crossings & 1) == 1
+}
+
+#[inline]
 fn point_in_poly_2d_f32(pt: [f32; 2], ring: &[[f32; 2]]) -> bool {
+    (count_ray_crossings_2d_f32(pt, ring) & 1) == 1
+}
+
+fn count_ray_crossings_2d_f32(pt: [f32; 2], ring: &[[f32; 2]]) -> usize {
     let n = ring.len();
-    let mut inside = false;
+    if n < 3 {
+        return 0;
+    }
+    let mut crossings = 0usize;
     for i in 0..n {
         let a = ring[i];
         let b = ring[(i + 1) % n];
         if (a[1] > pt[1]) != (b[1] > pt[1]) {
             let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
             if pt[0] < x_int {
-                inside = !inside;
+                crossings += 1;
             }
         }
     }
-    inside
+    crossings
 }
 
 fn draw_overlay_circle(
@@ -1723,14 +1994,14 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
         ([3, 0, 4, 7], [-1.0, 0.0, 0.0], "L"),
         ([1, 2, 6, 5], [1.0, 0.0, 0.0], "R"),
         ([4, 5, 6, 7], [0.0, 0.0, 1.0], "T"),
-        ([3, 2, 1, 0], [0.0, 0.0, -1.0], "U"),
+        ([3, 2, 1, 0], [0.0, 0.0, -1.0], "D"),
     ];
 
-    let mut visible_faces: Vec<(f64, [usize; 4], [f64; 3], &str)> = faces
+    let mut visible_faces: Vec<(f64, [usize; 4], &str)> = faces
         .into_iter()
         .filter_map(|(idxs, normal, lbl)| {
             let facing = dot3(normal, scale3(f, -1.0));
-            (facing > 0.02).then_some((facing, idxs, normal, lbl))
+            (facing > 0.02).then_some((facing, idxs, lbl))
         })
         .collect();
     visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1740,8 +2011,12 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
         ThemeMode::Light => [0.86_f32, 0.89, 0.93],
     };
     let border_col = palette.rim;
+    let vc_x0 = logical_w - margin - size;
+    let vc_x1 = logical_w - margin;
+    let vc_y0 = margin;
+    let vc_y1 = margin + size;
 
-    for (facing, idxs, _, lbl) in visible_faces {
+    for (facing, idxs, lbl) in visible_faces {
         let quad = [
             [pts[idxs[0]][0], pts[idxs[0]][1]],
             [pts[idxs[1]][0], pts[idxs[1]][1]],
@@ -1764,12 +2039,54 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
                 color: border_col,
                 width: 1.0,
                 dashed: false,
+                dash_offset_px: 0.0,
                 depth_bias: 0.0,
+                depth_mode: DepthTestMode::None,
             });
         }
-        let q_cx = (quad[0][0] + quad[1][0] + quad[2][0] + quad[3][0]) / (4.0 * ss);
-        let q_cy = (quad[0][1] + quad[1][1] + quad[2][1] + quad[3][1]) / (4.0 * ss);
-        draw_bitmap_text(lbl, [q_cx - 2.5, q_cy - 3.5], palette.text_fg, 1.0, fb);
+        if facing > 0.25 {
+            let quad_log = quad.map(|p| [p[0] / ss, p[1] / ss]);
+            let q_cx = 0.25 * (quad_log[0][0] + quad_log[1][0] + quad_log[2][0] + quad_log[3][0]);
+            let q_cy = 0.25 * (quad_log[0][1] + quad_log[1][1] + quad_log[2][1] + quad_log[3][1]);
+            let f_min_x = quad_log.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let f_max_x = quad_log
+                .iter()
+                .map(|p| p[0])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let f_min_y = quad_log.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+            let f_max_y = quad_log
+                .iter()
+                .map(|p| p[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let glyph_w = 5.0_f32;
+            let glyph_h = 7.0_f32;
+            let face_margin = 1.5_f32;
+            let min_gx = f_min_x + face_margin;
+            let max_gx = f_max_x - glyph_w - face_margin;
+            let min_gy = f_min_y + face_margin;
+            let max_gy = f_max_y - glyph_h - face_margin;
+            if min_gx <= max_gx && min_gy <= max_gy {
+                let gx = (q_cx - 0.5 * glyph_w)
+                    .clamp(min_gx, max_gx)
+                    .clamp(vc_x0 + 1.0, vc_x1 - glyph_w - 1.0);
+                let gy = (q_cy - 0.5 * glyph_h)
+                    .clamp(min_gy, max_gy)
+                    .clamp(vc_y0 + 1.0, vc_y1 - glyph_h - 1.0);
+                let padded_corners = [
+                    [gx - 1.0, gy - 1.0],
+                    [gx + glyph_w + 1.0, gy - 1.0],
+                    [gx + glyph_w + 1.0, gy + glyph_h + 1.0],
+                    [gx - 1.0, gy + glyph_h + 1.0],
+                ];
+                if padded_corners
+                    .iter()
+                    .all(|&pt| point_in_poly_2d_f32(pt, &quad_log))
+                {
+                    draw_bitmap_text(lbl, [gx, gy], palette.text_fg, 1.0, fb);
+                }
+            }
+        }
     }
 }
 
@@ -2048,6 +2365,331 @@ mod tests {
         let section_frame = render_scene(&scene, None, &cfg)?;
         assert!(frame_a.ssim(&section_frame) < 0.98);
         assert!(luminance_variance(&section_frame) > 0.002);
+        Ok(())
+    }
+
+    #[test]
+    fn corner_triad_replaces_world_spike_and_hides_ortho_foreshortened_z() -> Result<(), ViewError>
+    {
+        // A cube covering world origin (0,0,0) must not show a blue Z-axis spike on its top face
+        // when rendered with `show_triad = true`; instead the corner triad draws at (46, h - 46).
+        let mut model = BrepModel::new();
+        let box_s = model.make_box([-20.0, -20.0, -20.0], [40.0, 40.0, 40.0])?;
+
+        let mut scene = CadScene::new();
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.add_solid(
+            BodyId(1),
+            "CenterCube",
+            &model,
+            box_s,
+            TessellationLod::Fine,
+            DisplayMaterial::ceramic_white(),
+        )?;
+        scene.camera.projection = ProjectionMode::Orthographic;
+        scene
+            .camera
+            .snap_view(StandardView::Top, scene.bounding_box());
+
+        let cfg = RenderConfig {
+            width: 320,
+            height: 240,
+            supersample: 1,
+        };
+        scene.show_triad = false;
+        let without_triad = render_scene(&scene, None, &cfg)?;
+        scene.show_triad = true;
+        let with_triad = render_scene(&scene, None, &cfg)?;
+
+        // Center pixel (over world origin 0,0,0) must remain identical (no world Z-axis spike).
+        let center_idx = (120 * 320 + 160) * 4;
+        assert_eq!(
+            &without_triad.rgba[center_idx..center_idx + 4],
+            &with_triad.rgba[center_idx..center_idx + 4]
+        );
+
+        // Bottom-left corner (46, height - 46) draws red X and green Y arms, while foreshortened
+        // Z arm (< 4 px in Ortho Top) is hidden (no blue pixels in the corner triad region).
+        let mut has_red = false;
+        let mut has_green = false;
+        let mut has_blue = false;
+        for py in (240 - 84)..(240 - 8) {
+            for px in 8..84 {
+                let idx = (py * 320 + px) * 4;
+                let r = with_triad.rgba[idx];
+                let g = with_triad.rgba[idx + 1];
+                let b = with_triad.rgba[idx + 2];
+                if r > 150 && g < 110 && b < 110 {
+                    has_red = true;
+                }
+                if g > 150 && r < 110 && b < 110 {
+                    has_green = true;
+                }
+                if b > 150 && r < 110 {
+                    has_blue = true;
+                }
+            }
+        }
+        assert!(has_red);
+        assert!(has_green);
+        assert!(!has_blue);
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_line_renders_neutral_matte_faces_and_dashed_occluded_edges() -> Result<(), ViewError>
+    {
+        let mut model = BrepModel::new();
+        let box_s = model.make_box([0.0, 0.0, 0.0], [30.0, 20.0, 15.0])?;
+
+        let mut scene = CadScene::new();
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+        scene.shading = ShadingMode::HiddenLine;
+        scene.hover.body_id = Some(BodyId(1));
+        scene.add_solid(
+            BodyId(1),
+            "Block",
+            &model,
+            box_s,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene
+            .camera
+            .snap_view(StandardView::Isometric, scene.bounding_box());
+
+        let cfg = RenderConfig {
+            width: 240,
+            height: 180,
+            supersample: 1,
+        };
+        let dark_hlr = render_scene(&scene, None, &cfg)?;
+
+        // Center pixel sits on a matte Dark HiddenLine face near #1E222A (not cyan-tinted!).
+        let c_idx = (90 * 240 + 120) * 4;
+        let cr = dark_hlr.rgba[c_idx];
+        let cg = dark_hlr.rgba[c_idx + 1];
+        let cb = dark_hlr.rgba[c_idx + 2];
+        assert!((24..=36).contains(&cr) && (28..=40).contains(&cg) && (36..=50).contains(&cb));
+        assert!(cb.saturating_sub(cr) <= 16);
+
+        // Verify dashed occluded edges along the back vertical edge [0, 20, 0] -> [0, 20, 15],
+        // which passes cleanly behind the matte top face far from visible creases.
+        let proj_a = scene
+            .camera
+            .project_point([0.0, 20.0, 0.0], 240, 180)
+            .ok_or(ViewError::EmptyScene)?;
+        let proj_b = scene
+            .camera
+            .project_point([0.0, 20.0, 15.0], 240, 180)
+            .ok_or(ViewError::EmptyScene)?;
+        let mut on_dash_samples = 0usize;
+        let mut off_gap_samples = 0usize;
+        for step in 0..=24 {
+            let t = 0.18 + ((step as f32) / 24.0) * 0.64;
+            let px = (proj_a[0] + t * (proj_b[0] - proj_a[0])).round() as isize;
+            let py = (proj_a[1] + t * (proj_b[1] - proj_a[1])).round() as isize;
+            if !(0..180).contains(&py) {
+                continue;
+            }
+            let mut max_r = 0_u8;
+            for dx in -1_isize..=1 {
+                let x = px + dx;
+                if (0..240).contains(&x) {
+                    let idx = ((py as usize) * 240 + (x as usize)) * 4;
+                    max_r = max_r.max(dark_hlr.rgba[idx]);
+                }
+            }
+            if (70..=135).contains(&max_r) {
+                on_dash_samples += 1;
+            } else if max_r <= 38 {
+                off_gap_samples += 1;
+            }
+        }
+        assert!(on_dash_samples >= 5);
+        assert!(off_gap_samples >= 5);
+
+        scene.theme = ThemeMode::Light;
+        let light_hlr = render_scene(&scene, None, &cfg)?;
+        let lc_idx = (90 * 240 + 120) * 4;
+        assert!(light_hlr.rgba[lc_idx] >= 235);
+        assert!(light_hlr.rgba[lc_idx + 1] >= 238);
+        assert!(light_hlr.rgba[lc_idx + 2] >= 242);
+        Ok(())
+    }
+
+    #[test]
+    fn viewcube_skips_glancing_face_label_to_prevent_clipping() -> Result<(), ViewError> {
+        let mut scene = CadScene::new();
+        scene.theme = ThemeMode::Light;
+        scene.show_grid = false;
+        scene.show_triad = false;
+        scene.show_viewcube = true;
+        scene.camera.snap_view(
+            StandardView::Top,
+            Some(([-42.0, -28.0, -6.0], [42.0, 28.0, 4.0])),
+        );
+        scene.camera.orbit(-0.18, -0.26);
+
+        let cfg = RenderConfig {
+            width: 240,
+            height: 180,
+            supersample: 1,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+
+        // Top (`T`) label renders near ViewCube center with dark #111827 ink.
+        let mut center_ink = 0usize;
+        for py in 25..75 {
+            for px in 180..202 {
+                let idx = (py * 240 + px) * 4;
+                if frame.rgba[idx] < 60 && frame.rgba[idx + 1] < 60 && frame.rgba[idx + 2] < 60 {
+                    center_ink += 1;
+                }
+            }
+        }
+        assert!(center_ink >= 5);
+
+        // Right (`R`) sliver (`facing ~ 0.046 <= 0.25`) must emit zero dark glyph ink at x >= 205.
+        let mut sliver_ink = 0usize;
+        for py in 12..88 {
+            for px in 205..228 {
+                let idx = (py * 240 + px) * 4;
+                if frame.rgba[idx] < 60 && frame.rgba[idx + 1] < 60 && frame.rgba[idx + 2] < 60 {
+                    sliver_ink += 1;
+                }
+            }
+        }
+        assert_eq!(sliver_ink, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_plane_section_caps_draw_dark_outlines_and_distinct_plane_shading()
+    -> Result<(), ViewError> {
+        let mut model = BrepModel::new();
+        let box_s = model.make_box([0.0, 0.0, 0.0], [40.0, 40.0, 40.0])?;
+
+        let mut scene = CadScene::new();
+        scene.theme = ThemeMode::Dark;
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+        scene.section.show_caps = true;
+        scene.section.hatch_caps = false;
+        scene
+            .section
+            .planes
+            .push(SectionPlane::new([20.0, 20.0, 20.0], [0.0, -1.0, 0.0])?);
+        scene
+            .section
+            .planes
+            .push(SectionPlane::new([20.0, 20.0, 20.0], [0.0, 0.0, 1.0])?);
+        scene.add_solid(
+            BodyId(1),
+            "SectionCube",
+            &model,
+            box_s,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene
+            .camera
+            .snap_view(StandardView::Isometric, scene.bounding_box());
+
+        let cfg = RenderConfig {
+            width: 240,
+            height: 180,
+            supersample: 1,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+
+        let top_cap_p = scene
+            .camera
+            .project_point([20.0, 30.0, 20.0], 240, 180)
+            .ok_or(ViewError::EmptyScene)?;
+        let front_cap_p = scene
+            .camera
+            .project_point([20.0, 20.0, 10.0], 240, 180)
+            .ok_or(ViewError::EmptyScene)?;
+        let top_idx = ((top_cap_p[1].round() as usize) * 240 + (top_cap_p[0].round() as usize)) * 4;
+        let front_idx =
+            ((front_cap_p[1].round() as usize) * 240 + (front_cap_p[0].round() as usize)) * 4;
+        let top_r = frame.rgba[top_idx];
+        let front_r = frame.rgba[front_idx];
+        assert!(top_r > 200);
+        assert!(front_r > 150 && front_r < 230);
+        assert!(top_r.abs_diff(front_r) >= 20);
+
+        // Section cap boundary loop [0..40, 40, 20] must show #111827 dark outline pixels.
+        let edge_p = scene
+            .camera
+            .project_point([20.0, 40.0, 20.0], 240, 180)
+            .ok_or(ViewError::EmptyScene)?;
+        let sx = edge_p[0].round() as isize;
+        let sy = edge_p[1].round() as isize;
+        let mut has_dark_outline = false;
+        for dy in -2_isize..=2 {
+            for dx in -2_isize..=2 {
+                let x = sx + dx;
+                let y = sy + dy;
+                if (0..240).contains(&x) && (0..180).contains(&y) {
+                    let idx = ((y as usize) * 240 + (x as usize)) * 4;
+                    if frame.rgba[idx] < 55 && frame.rgba[idx + 1] < 60 && frame.rgba[idx + 2] < 75
+                    {
+                        has_dark_outline = true;
+                    }
+                }
+            }
+        }
+        assert!(has_dark_outline);
+        Ok(())
+    }
+
+    #[test]
+    fn sketch_hole_cutout_even_odd_leaves_hole_interior_unfilled() -> Result<(), ViewError> {
+        let mut scene = CadScene::new();
+        scene.theme = ThemeMode::Light;
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+
+        let mut ov = OverlayScene::new();
+        ov.push(OverlayPrimitive::PolygonFill {
+            outer: vec![[40.0, 40.0], [200.0, 40.0], [200.0, 140.0], [40.0, 140.0]],
+            holes: vec![vec![
+                [100.0, 70.0],
+                [100.0, 110.0],
+                [140.0, 110.0],
+                [140.0, 70.0],
+            ]],
+            color: ThemePalette::light().sketch_profile_fill,
+        });
+
+        let cfg = RenderConfig {
+            width: 240,
+            height: 180,
+            supersample: 1,
+        };
+        let bg_only = render_scene(&scene, None, &cfg)?;
+        let with_ov = render_scene(&scene, Some(&ov), &cfg)?;
+
+        // Inside the outer ring (60, 90): cyan tinted relative to background.
+        let ring_idx = (90 * 240 + 60) * 4;
+        assert_ne!(
+            &bg_only.rgba[ring_idx..ring_idx + 4],
+            &with_ov.rgba[ring_idx..ring_idx + 4]
+        );
+
+        // Inside the inner hole (120, 90): clean cutout matching background verbatim.
+        let hole_idx = (90 * 240 + 120) * 4;
+        assert_eq!(
+            &bg_only.rgba[hole_idx..hole_idx + 4],
+            &with_ov.rgba[hole_idx..hole_idx + 4]
+        );
         Ok(())
     }
 }

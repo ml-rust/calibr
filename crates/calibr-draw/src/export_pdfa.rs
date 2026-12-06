@@ -11,8 +11,9 @@ use std::io::Write as _;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use crate::annotations::{DrawingSheet, SheetOverlay, SheetText};
+use crate::annotations::{DrawingSheet, SheetOverlay, SheetText, StyledSheetText, TextAlignment};
 use crate::error::DrawError;
+use crate::sheet::CtbPlotStyle;
 use crate::util::{canon_f64, group_sheet_curves_by_layer, sample_nurbs2d, xml_escape};
 use crate::view::{DrawingLayer, ViewCurve2d};
 
@@ -194,16 +195,19 @@ fn build_content_stream(sheet: &DrawingSheet, overlay: SheetOverlay) -> Result<S
         if curves.is_empty() {
             continue;
         }
-        write_layer_state(&mut s, layer);
+        write_layer_state(&mut s, layer, sheet.plot_style.as_ref());
         for curve in curves {
             write_pdf_curve(&mut s, curve)?;
         }
     }
 
-    if !overlay.texts.is_empty() {
-        write_layer_state(&mut s, DrawingLayer::Text);
+    if !overlay.texts.is_empty() || !overlay.styled_texts.is_empty() {
+        write_layer_state(&mut s, DrawingLayer::Text, sheet.plot_style.as_ref());
         for t in &overlay.texts {
             write_stroked_text(&mut s, t);
+        }
+        for t in &overlay.styled_texts {
+            write_stroked_styled_text(&mut s, t);
         }
     }
 
@@ -211,20 +215,35 @@ fn build_content_stream(sheet: &DrawingSheet, overlay: SheetOverlay) -> Result<S
     Ok(s)
 }
 
-fn write_layer_state(out: &mut String, layer: DrawingLayer) {
-    let (r, g, b, w, dash) = match layer {
-        DrawingLayer::Visible => ("0.07", "0.09", "0.15", "0.35", "[] 0 d"),
-        DrawingLayer::Hidden => ("0.29", "0.33", "0.39", "0.18", "[3 2] 0 d"),
-        DrawingLayer::Center => ("0.86", "0.15", "0.15", "0.18", "[6 2 1 2] 0 d"),
-        DrawingLayer::BendUp => ("0.15", "0.39", "0.92", "0.25", "[4 2] 0 d"),
-        DrawingLayer::BendDown => ("0.92", "0.35", "0.05", "0.25", "[4 2 1 2] 0 d"),
-        DrawingLayer::Hatch => ("0.42", "0.45", "0.50", "0.15", "[] 0 d"),
-        DrawingLayer::Dim => ("0.01", "0.41", "0.63", "0.18", "[] 0 d"),
-        DrawingLayer::Gdt => ("0.49", "0.23", "0.93", "0.22", "[] 0 d"),
-        DrawingLayer::Border => ("0.07", "0.09", "0.15", "0.25", "[] 0 d"),
-        DrawingLayer::Text => ("0.07", "0.09", "0.15", "0.20", "[] 0 d"),
+fn write_layer_state(out: &mut String, layer: DrawingLayer, plot_style: Option<&CtbPlotStyle>) {
+    let (default_rgb, default_w, dash) = match layer {
+        DrawingLayer::Visible => ([18u8, 23, 38], 0.35, "[] 0 d"),
+        DrawingLayer::Hidden => ([74, 84, 99], 0.18, "[3 2] 0 d"),
+        DrawingLayer::Center => ([219, 38, 38], 0.18, "[6 2 1 2] 0 d"),
+        DrawingLayer::BendUp => ([38, 99, 235], 0.25, "[4 2] 0 d"),
+        DrawingLayer::BendDown => ([235, 89, 13], 0.25, "[4 2 1 2] 0 d"),
+        DrawingLayer::Hatch => ([107, 115, 128], 0.15, "[] 0 d"),
+        DrawingLayer::Dim => ([3, 105, 161], 0.18, "[] 0 d"),
+        DrawingLayer::Gdt => ([125, 59, 237], 0.22, "[] 0 d"),
+        DrawingLayer::Border => ([18, 23, 38], 0.25, "[] 0 d"),
+        DrawingLayer::Text => ([18, 23, 38], 0.20, "[] 0 d"),
     };
-    let _ = writeln!(out, "{r} {g} {b} RG {w} w {dash}");
+    let (rgb, w) = if let Some(ctb) = plot_style {
+        ctb.resolve_layer(layer, default_rgb, default_w)
+    } else {
+        (default_rgb, default_w)
+    };
+    let r = (rgb[0] as f64) / 255.0;
+    let g = (rgb[1] as f64) / 255.0;
+    let b = (rgb[2] as f64) / 255.0;
+    let _ = writeln!(
+        out,
+        "{:.2} {:.2} {:.2} RG {} w {dash}",
+        r,
+        g,
+        b,
+        fmt_pdf_f64(w)
+    );
 }
 
 fn write_pdf_curve(out: &mut String, curve: &ViewCurve2d) -> Result<(), DrawError> {
@@ -360,6 +379,48 @@ fn write_stroked_text(out: &mut String, t: &SheetText) {
             }
         }
         cursor_x += advance;
+    }
+}
+
+fn write_stroked_styled_text(out: &mut String, t: &StyledSheetText) {
+    let h = t.height_mm;
+    let advance = 0.68 * h;
+    let glyph_w = 0.52 * h;
+    let char_count = t.text.chars().count();
+    let total_w = if char_count == 0 {
+        0.0
+    } else {
+        ((char_count - 1) as f64) * advance + glyph_w
+    };
+    let start_local_x = match t.alignment {
+        TextAlignment::Left => 0.0,
+        TextAlignment::Center => -0.5 * total_w,
+        TextAlignment::Right => -total_w,
+    };
+    let (sin_r, cos_r) = t.rotation_deg.to_radians().sin_cos();
+    let map_pt = |lx: f64, ly: f64| -> [f64; 2] {
+        [
+            t.pos[0] + lx * cos_r - ly * sin_r,
+            t.pos[1] + lx * sin_r + ly * cos_r,
+        ]
+    };
+
+    let _ = writeln!(out, "{} w", fmt_pdf_f64((0.08 * h).clamp(0.10, 0.35)));
+    let mut local_x = start_local_x;
+    for ch in t.text.chars() {
+        let strokes = vector_glyph_strokes(ch);
+        for poly in strokes {
+            if let Some(&first) = poly.first() {
+                let p0 = map_pt(local_x + first.0 * glyph_w, first.1 * h);
+                let _ = write!(out, "{} {} m", fmt_pdf_f64(p0[0]), fmt_pdf_f64(p0[1]));
+                for &pt in poly.iter().skip(1) {
+                    let p = map_pt(local_x + pt.0 * glyph_w, pt.1 * h);
+                    let _ = write!(out, " {} {} l", fmt_pdf_f64(p[0]), fmt_pdf_f64(p[1]));
+                }
+                let _ = writeln!(out, " S");
+            }
+        }
+        local_x += advance;
     }
 }
 

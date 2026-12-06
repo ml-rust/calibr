@@ -3,8 +3,9 @@
 use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
-use crate::annotations::{DrawingSheet, SheetText};
+use crate::annotations::{DrawingSheet, SheetText, StyledSheetText, TextAlignment};
 use crate::error::DrawError;
+use crate::sheet::CtbPlotStyle;
 use crate::util::{canon_f64, group_sheet_curves_by_layer, sample_nurbs2d, xml_escape};
 use crate::view::{DrawingLayer, ViewCurve2d};
 
@@ -50,7 +51,11 @@ pub fn export_sheet_svg(sheet: &DrawingSheet) -> Result<String, DrawError> {
     );
 
     for layer in LAYER_ORDER {
-        let _ = writeln!(out, "  {}", layer_open_tag(layer));
+        let _ = writeln!(
+            out,
+            "  {}",
+            layer_open_tag(layer, sheet.plot_style.as_ref())
+        );
         if let Some(curves) = by_layer.get(&layer) {
             for curve in curves {
                 write_svg_curve(&mut out, curve, height_mm)?;
@@ -59,48 +64,70 @@ pub fn export_sheet_svg(sheet: &DrawingSheet) -> Result<String, DrawError> {
         out.push_str("  </g>\n");
     }
 
-    out.push_str(
-        "  <g id=\"TEXT\" fill=\"#111827\" stroke=\"none\" font-family=\"monospace, sans-serif\">\n",
+    let (text_rgb, _) = resolve_svg_layer_style(DrawingLayer::Text, sheet.plot_style.as_ref());
+    let _ = writeln!(
+        out,
+        "  <g id=\"TEXT\" fill=\"#{:02x}{:02x}{:02x}\" stroke=\"none\" font-family=\"monospace, sans-serif\">",
+        text_rgb[0], text_rgb[1], text_rgb[2]
     );
     for t in &overlay.texts {
         write_svg_text(&mut out, t, height_mm);
+    }
+    for t in &overlay.styled_texts {
+        write_svg_styled_text(&mut out, t, height_mm);
     }
     out.push_str("  </g>\n");
     out.push_str("</svg>\n");
     Ok(out)
 }
 
-fn layer_open_tag(layer: DrawingLayer) -> &'static str {
+fn default_layer_rgb_weight(layer: DrawingLayer) -> ([u8; 3], f64, Option<&'static str>, bool) {
     match layer {
-        DrawingLayer::Border => {
-            "<g id=\"BORDER\" fill=\"none\" stroke=\"#111827\" stroke-width=\"0.25\">"
-        }
-        DrawingLayer::Visible => {
-            "<g id=\"VISIBLE\" fill=\"none\" stroke=\"#111827\" stroke-width=\"0.35\" stroke-linecap=\"round\">"
-        }
-        DrawingLayer::Hidden => {
-            "<g id=\"HIDDEN\" fill=\"none\" stroke=\"#4b5563\" stroke-width=\"0.18\" stroke-dasharray=\"3,2\">"
-        }
-        DrawingLayer::Center => {
-            "<g id=\"CENTER\" fill=\"none\" stroke=\"#dc2626\" stroke-width=\"0.18\" stroke-dasharray=\"6,2,1,2\">"
-        }
-        DrawingLayer::BendUp => {
-            "<g id=\"BEND_UP\" fill=\"none\" stroke=\"#2563eb\" stroke-width=\"0.25\" stroke-dasharray=\"4,2\">"
-        }
-        DrawingLayer::BendDown => {
-            "<g id=\"BEND_DOWN\" fill=\"none\" stroke=\"#ea580c\" stroke-width=\"0.25\" stroke-dasharray=\"4,2,1,2\">"
-        }
-        DrawingLayer::Hatch => {
-            "<g id=\"HATCH\" fill=\"none\" stroke=\"#6b7280\" stroke-width=\"0.15\">"
-        }
-        DrawingLayer::Dim => {
-            "<g id=\"DIM\" fill=\"none\" stroke=\"#0369a1\" stroke-width=\"0.18\">"
-        }
-        DrawingLayer::Gdt => {
-            "<g id=\"GDT\" fill=\"none\" stroke=\"#7c3aed\" stroke-width=\"0.22\">"
-        }
-        DrawingLayer::Text => "<g id=\"TEXT\" fill=\"#111827\" stroke=\"none\">",
+        DrawingLayer::Border => ([0x11, 0x18, 0x27], 0.25, None, false),
+        DrawingLayer::Visible => ([0x11, 0x18, 0x27], 0.35, None, true),
+        DrawingLayer::Hidden => ([0x4b, 0x55, 0x63], 0.18, Some("3,2"), false),
+        DrawingLayer::Center => ([0xdc, 0x26, 0x26], 0.18, Some("6,2,1,2"), false),
+        DrawingLayer::BendUp => ([0x25, 0x63, 0xeb], 0.25, Some("4,2"), false),
+        DrawingLayer::BendDown => ([0xea, 0x58, 0x0c], 0.25, Some("4,2,1,2"), false),
+        DrawingLayer::Hatch => ([0x6b, 0x72, 0x80], 0.15, None, false),
+        DrawingLayer::Dim => ([0x03, 0x69, 0xa1], 0.18, None, false),
+        DrawingLayer::Gdt => ([0x7c, 0x3a, 0xed], 0.22, None, false),
+        DrawingLayer::Text => ([0x11, 0x18, 0x27], 0.20, None, false),
     }
+}
+
+fn resolve_svg_layer_style(
+    layer: DrawingLayer,
+    plot_style: Option<&CtbPlotStyle>,
+) -> ([u8; 3], f64) {
+    let (default_rgb, default_weight, _, _) = default_layer_rgb_weight(layer);
+    if let Some(ctb) = plot_style {
+        ctb.resolve_layer(layer, default_rgb, default_weight)
+    } else {
+        (default_rgb, default_weight)
+    }
+}
+
+fn layer_open_tag(layer: DrawingLayer, plot_style: Option<&CtbPlotStyle>) -> String {
+    let (_, _, dash, round_cap) = default_layer_rgb_weight(layer);
+    let (rgb, weight) = resolve_svg_layer_style(layer, plot_style);
+    let hex = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+    let id = layer.as_str();
+    if layer == DrawingLayer::Text {
+        return format!("<g id=\"{id}\" fill=\"{hex}\" stroke=\"none\">");
+    }
+    let mut tag = format!(
+        "<g id=\"{id}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"{}\"",
+        fmt_f64(weight)
+    );
+    if round_cap {
+        tag.push_str(" stroke-linecap=\"round\"");
+    }
+    if let Some(d) = dash {
+        let _ = write!(tag, " stroke-dasharray=\"{d}\"");
+    }
+    tag.push('>');
+    tag
 }
 
 fn write_svg_curve(out: &mut String, curve: &ViewCurve2d, sheet_h: f64) -> Result<(), DrawError> {
@@ -207,6 +234,30 @@ fn write_svg_text(out: &mut String, t: &SheetText, sheet_h: f64) {
         "    <text x=\"{}\" y=\"{}\" font-size=\"{}\"{anchor_attr}>{}</text>",
         fmt_f64(t.pos[0]),
         fmt_f64(sheet_h - t.pos[1]),
+        fmt_f64(t.height_mm),
+        xml_escape(&t.text),
+    );
+}
+
+fn write_svg_styled_text(out: &mut String, t: &StyledSheetText, sheet_h: f64) {
+    let x = fmt_f64(t.pos[0]);
+    let y = fmt_f64(sheet_h - t.pos[1]);
+    let anchor_attr = match t.alignment {
+        TextAlignment::Left => "",
+        TextAlignment::Center => " text-anchor=\"middle\"",
+        TextAlignment::Right => " text-anchor=\"end\"",
+    };
+    let transform_attr = if t.rotation_deg.abs() > 1e-9 {
+        format!(
+            " transform=\"rotate({} {x} {y})\"",
+            fmt_f64(-t.rotation_deg)
+        )
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "    <text x=\"{x}\" y=\"{y}\" font-size=\"{}\"{anchor_attr}{transform_attr}>{}</text>",
         fmt_f64(t.height_mm),
         xml_escape(&t.text),
     );

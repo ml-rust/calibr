@@ -7,9 +7,12 @@ pub mod error;
 pub mod geometry;
 pub mod icons;
 pub mod ids;
+pub mod layers;
 pub mod ops;
 pub mod profile;
 pub mod projection;
+pub mod scribble;
+pub mod snap;
 pub mod solver;
 
 pub use constraints::{
@@ -28,9 +31,12 @@ pub use ids::{
     PointHandle, ProfileRegionId, SketchConstraintId, SketchEntityRef, SketchPointId,
     SketchSegmentId,
 };
+pub use layers::{BlockDef, BlockInsert, LayerDef, LayerId, LayerTable, LineType};
 pub use ops::{extend_segment, fillet_corner, mirror_entities, offset_segments, trim_segment};
 pub use profile::{ExtractedProfile, extract_profiles};
 pub use projection::{ProjectedEdgeRef, project_brep_edge, update_projected_edges};
+pub use scribble::fit_scribble_nurbs;
+pub use snap::{OsnapConfig, OsnapKind, SnapCandidate, snap_cursor_2d};
 pub use solver::{
     DragTarget, SketchSolveReport, SketchSolverConfig, commit_exit, drag_solve, solve_if_immediate,
     solve_sketch,

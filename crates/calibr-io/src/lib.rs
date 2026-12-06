@@ -12,7 +12,11 @@ pub mod svg;
 pub mod threemf;
 pub mod urdf;
 
-pub use dxf::{DxfExportConfig, export_dxf_profiles, import_dxf_profiles};
+pub use dxf::{
+    DxfBlockDef, DxfBlockInsert, DxfDocument, DxfEntity, DxfExportConfig, DxfLayerDef,
+    DxfLinetypeDef, DxfLwVertex, export_dxf_document, export_dxf_profiles, import_dxf_document,
+    import_dxf_profiles,
+};
 pub use error::IoError;
 pub use gltf::{export_glb, import_glb};
 pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit};
@@ -21,6 +25,6 @@ pub use stl::{
     StlFormat, StlImportReport, export_stl_ascii, export_stl_binary, import_stl,
     import_stl_with_report,
 };
-pub use svg::{SvgExportConfig, export_svg_profiles};
+pub use svg::{SvgExportConfig, export_svg_profiles, import_svg_profiles};
 pub use threemf::{ThreeMfConfig, export_3mf, import_3mf};
 pub use urdf::{UrdfBundle, UrdfJointKind, UrdfJointSpec, UrdfLinkSpec, export_urdf_robot};

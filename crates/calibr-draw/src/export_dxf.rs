@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use cadr::nurbs::NurbsCurve2d;
 
-use crate::annotations::{DrawingSheet, SheetText};
+use crate::annotations::{DrawingSheet, SheetText, StyledSheetText, TextAlignment};
 use crate::error::DrawError;
 use crate::util::canon_f64;
 use crate::view::{DrawingLayer, ViewCurve2d};
@@ -82,6 +82,9 @@ pub fn export_sheet_dxf(sheet: &DrawingSheet) -> Result<String, DrawError> {
     }
     for text in &overlay.texts {
         write_dxf_text(&mut out, text);
+    }
+    for text in &overlay.styled_texts {
+        write_dxf_styled_text(&mut out, text);
     }
 
     out.push_str("0\nENDSEC\n0\nEOF\n");
@@ -242,6 +245,32 @@ fn write_dxf_text(out: &mut String, text: &SheetText) {
         fmt_f64(x),
         fmt_f64(text.pos[1]),
         fmt_f64(text.height_mm),
+    );
+}
+
+fn write_dxf_styled_text(out: &mut String, text: &StyledSheetText) {
+    let clean = sanitize_dxf_text(&text.text);
+    if clean.is_empty() {
+        return;
+    }
+    let char_count = clean.chars().count() as f64;
+    let w = char_count * 0.6 * text.height_mm;
+    let dx = match text.alignment {
+        TextAlignment::Left => 0.0,
+        TextAlignment::Center => -0.5 * w,
+        TextAlignment::Right => -w,
+    };
+    let (sin_r, cos_r) = text.rotation_deg.to_radians().sin_cos();
+    let x = text.pos[0] + dx * cos_r;
+    let y = text.pos[1] + dx * sin_r;
+    let _ = writeln!(
+        out,
+        "0\nTEXT\n8\n{}\n10\n{}\n20\n{}\n30\n0.0\n40\n{}\n50\n{}\n1\n{clean}",
+        text.layer.as_str(),
+        fmt_f64(x),
+        fmt_f64(y),
+        fmt_f64(text.height_mm),
+        fmt_f64(text.rotation_deg),
     );
 }
 

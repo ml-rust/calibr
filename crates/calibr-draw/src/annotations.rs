@@ -11,6 +11,7 @@ use crate::anchor::{DrawingAnchor, ResolvedAnchor2d, resolve_anchor};
 use crate::error::DrawError;
 use crate::gdt::FeatureControlFrame;
 use crate::iso286::{FitClass, lookup_iso286_fit};
+use crate::sheet::{CtbPlotStyle, XrefSheet};
 use crate::util::{canon_f64, canon_pt2};
 use crate::view::{DrawingCurve, DrawingLayer, ProjectedView, ProjectionStandard, ViewCurve2d};
 
@@ -584,6 +585,90 @@ pub struct SurfaceFinishCallout {
     pub removal_required: bool,
 }
 
+/// Horizontal text alignment for multi-line [`TextNote`] annotations.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum TextAlignment {
+    /// Left-aligned to the anchor point.
+    #[default]
+    Left,
+    /// Horizontally centered on the anchor point.
+    Center,
+    /// Right-aligned to the anchor point.
+    Right,
+}
+
+/// Multi-line engineering text note placed on a [`DrawingSheet`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextNote {
+    /// Anchor position `[x_mm, y_mm]` in sheet coordinates.
+    pub position_mm: [f64; 2],
+    /// Ordered text lines rendered top-to-bottom from `position_mm`.
+    pub lines: Vec<String>,
+    /// Character height in millimetres.
+    pub height_mm: f64,
+    /// Counter-clockwise text baseline rotation in degrees.
+    pub rotation_deg: f64,
+    /// Horizontal alignment relative to `position_mm`.
+    pub alignment: TextAlignment,
+}
+
+/// Multi-line leader callout with arrowhead, elbow, horizontal landing, and note lines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiLeader {
+    /// Arrow tip coordinates `[x_mm, y_mm]` pointing to the target feature.
+    pub arrow_point_mm: [f64; 2],
+    /// Leader elbow bend coordinates `[x_mm, y_mm]`.
+    pub elbow_mm: [f64; 2],
+    /// Horizontal landing end coordinates `[x_mm, y_mm]` where note lines attach.
+    pub landing_mm: [f64; 2],
+    /// Ordered note lines placed adjacent to `landing_mm`.
+    pub note_lines: Vec<String>,
+    /// Character height in millimetres.
+    pub text_height_mm: f64,
+}
+
+/// Measurement axis for an [`OrdinateDimension`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum OrdinateAxis {
+    /// Measures horizontal X offset `feature_point_mm[0] - datum_origin_mm[0]`.
+    #[default]
+    X,
+    /// Measures vertical Y offset `feature_point_mm[1] - datum_origin_mm[1]`.
+    Y,
+}
+
+/// Ordinate dimension reporting a feature coordinate relative to a sheet datum origin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrdinateDimension {
+    /// Datum origin `[x_mm, y_mm]` from which the coordinate is measured.
+    pub datum_origin_mm: [f64; 2],
+    /// Feature point `[x_mm, y_mm]` being measured.
+    pub feature_point_mm: [f64; 2],
+    /// Leader end coordinates `[x_mm, y_mm]` where the coordinate value is placed.
+    pub leader_end_mm: [f64; 2],
+    /// Coordinate axis measured by this ordinate dimension.
+    pub axis: OrdinateAxis,
+    /// Optional explicit text override replacing the computed coordinate value.
+    pub label_override: Option<String>,
+}
+
+/// Consecutive end-to-end linear chain dimension sharing a common dimension line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChainDimension {
+    /// Ordered feature points `[x_mm, y_mm]` (requires at least 2 points).
+    pub points_mm: Vec<[f64; 2]>,
+    /// Signed offset of the shared dimension line in millimetres perpendicular to the chain axis.
+    pub offset_mm: f64,
+    /// When `true`, measures horizontal X spans; when `false`, measures vertical Y spans.
+    pub horizontal: bool,
+    /// Character height in millimetres.
+    pub text_height_mm: f64,
+}
+
 /// GD&T feature control frame annotation placed on a [`DrawingSheet`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GdtAnnotation {
@@ -746,6 +831,18 @@ pub struct DrawingSheet {
     pub revision_clouds: Vec<RevisionCloud>,
     /// Engineering Change Order revision delta triangles.
     pub eco_triangles: Vec<EcoTriangle>,
+    /// Multi-line engineering text notes.
+    pub text_notes: Vec<TextNote>,
+    /// Multi-line leader callouts.
+    pub multi_leaders: Vec<MultiLeader>,
+    /// Datum-referenced ordinate dimensions.
+    pub ordinate_dimensions: Vec<OrdinateDimension>,
+    /// Consecutive end-to-end chain dimensions.
+    pub chain_dimensions: Vec<ChainDimension>,
+    /// Optional color/layer plot style table applied during SVG and PDF/A-2b export.
+    pub plot_style: Option<CtbPlotStyle>,
+    /// External reference underlay sheets attached to this drawing.
+    pub xrefs: Vec<XrefSheet>,
     /// Cached resolved annotation geometry refreshed by [`Self::update_all_annotations`].
     pub resolved_cache: ResolvedSheetCache,
 }
@@ -773,6 +870,12 @@ impl DrawingSheet {
             revisions: Vec::new(),
             revision_clouds: Vec::new(),
             eco_triangles: Vec::new(),
+            text_notes: Vec::new(),
+            multi_leaders: Vec::new(),
+            ordinate_dimensions: Vec::new(),
+            chain_dimensions: Vec::new(),
+            plot_style: None,
+            xrefs: Vec::new(),
             resolved_cache: ResolvedSheetCache::default(),
         }
     }
@@ -868,6 +971,11 @@ impl DrawingSheet {
         let margin = 10.0_f64;
         let mut curves = Vec::new();
         let mut texts = Vec::new();
+        let mut styled_texts = Vec::new();
+
+        if let Some(style) = &self.plot_style {
+            style.validate()?;
+        }
 
         append_rect_outline(&mut curves, DrawingLayer::Border, 0.0, 0.0, w, h);
         append_rect_outline(
@@ -992,7 +1100,31 @@ impl DrawingSheet {
             append_surface_finish(&mut curves, &mut texts, finish)?;
         }
 
-        Ok(SheetOverlay { curves, texts })
+        for note in &self.text_notes {
+            append_text_note(&mut styled_texts, note)?;
+        }
+
+        for leader in &self.multi_leaders {
+            append_multi_leader(&mut curves, &mut styled_texts, leader)?;
+        }
+
+        for ord in &self.ordinate_dimensions {
+            append_ordinate_dimension(&mut curves, &mut styled_texts, ord)?;
+        }
+
+        for chain in &self.chain_dimensions {
+            append_chain_dimension(&mut curves, &mut styled_texts, chain)?;
+        }
+
+        for xref in &self.xrefs {
+            append_xref_sheet(&mut curves, &mut styled_texts, xref)?;
+        }
+
+        Ok(SheetOverlay {
+            curves,
+            texts,
+            styled_texts,
+        })
     }
 }
 
@@ -1005,10 +1137,21 @@ pub(crate) struct SheetText {
     pub(crate) text: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StyledSheetText {
+    pub(crate) layer: DrawingLayer,
+    pub(crate) pos: [f64; 2],
+    pub(crate) height_mm: f64,
+    pub(crate) rotation_deg: f64,
+    pub(crate) alignment: TextAlignment,
+    pub(crate) text: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SheetOverlay {
     pub(crate) curves: Vec<DrawingCurve>,
     pub(crate) texts: Vec<SheetText>,
+    pub(crate) styled_texts: Vec<StyledSheetText>,
 }
 
 fn push_sheet_line(curves: &mut Vec<DrawingCurve>, layer: DrawingLayer, a: [f64; 2], b: [f64; 2]) {
@@ -1795,6 +1938,287 @@ fn append_surface_finish(
             height_mm: 2.0,
             align_center: false,
             text: fmt_dim_value(allow),
+        });
+    }
+    Ok(())
+}
+
+fn append_text_note(
+    styled_texts: &mut Vec<StyledSheetText>,
+    note: &TextNote,
+) -> Result<(), DrawError> {
+    if !note.position_mm[0].is_finite()
+        || !note.position_mm[1].is_finite()
+        || !note.height_mm.is_finite()
+        || note.height_mm <= 0.0
+        || !note.rotation_deg.is_finite()
+    {
+        return Err(DrawError::InvalidDimension(
+            "text note position, height_mm, and rotation_deg must be finite with height_mm > 0"
+                .to_string(),
+        ));
+    }
+    let rad = note.rotation_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let line_step = 1.4 * note.height_mm;
+    // Downward step perpendicular to rotated baseline: (sin_r, -cos_r).
+    for (idx, line) in note.lines.iter().enumerate() {
+        let offset = (idx as f64) * line_step;
+        let pos = [
+            canon_f64(note.position_mm[0] + offset * sin_r),
+            canon_f64(note.position_mm[1] - offset * cos_r),
+        ];
+        styled_texts.push(StyledSheetText {
+            layer: DrawingLayer::Text,
+            pos,
+            height_mm: note.height_mm,
+            rotation_deg: canon_f64(note.rotation_deg),
+            alignment: note.alignment,
+            text: line.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn append_multi_leader(
+    curves: &mut Vec<DrawingCurve>,
+    styled_texts: &mut Vec<StyledSheetText>,
+    leader: &MultiLeader,
+) -> Result<(), DrawError> {
+    for (label, pt) in [
+        ("arrow_point_mm", leader.arrow_point_mm),
+        ("elbow_mm", leader.elbow_mm),
+        ("landing_mm", leader.landing_mm),
+    ] {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            return Err(DrawError::InvalidDimension(format!(
+                "multi-leader {label} has non-finite coordinates"
+            )));
+        }
+    }
+    if !leader.text_height_mm.is_finite() || leader.text_height_mm <= 0.0 {
+        return Err(DrawError::InvalidDimension(
+            "multi-leader text_height_mm must be finite and positive".to_string(),
+        ));
+    }
+
+    push_sheet_line(
+        curves,
+        DrawingLayer::Dim,
+        leader.arrow_point_mm,
+        leader.elbow_mm,
+    );
+    push_sheet_line(
+        curves,
+        DrawingLayer::Dim,
+        leader.elbow_mm,
+        leader.landing_mm,
+    );
+
+    // Arrowhead at arrow_point_mm pointing from elbow_mm.
+    let dx = leader.elbow_mm[0] - leader.arrow_point_mm[0];
+    let dy = leader.elbow_mm[1] - leader.arrow_point_mm[1];
+    let len = dx.hypot(dy);
+    if len > 1e-6 {
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+        let arrow_len = 2.5_f64.min(0.4 * len);
+        let arrow_half_w = 0.7_f64;
+        let base = [
+            leader.arrow_point_mm[0] + arrow_len * ux,
+            leader.arrow_point_mm[1] + arrow_len * uy,
+        ];
+        let wing_a = [base[0] + arrow_half_w * nx, base[1] + arrow_half_w * ny];
+        let wing_b = [base[0] - arrow_half_w * nx, base[1] - arrow_half_w * ny];
+        push_sheet_line(curves, DrawingLayer::Dim, leader.arrow_point_mm, wing_a);
+        push_sheet_line(curves, DrawingLayer::Dim, leader.arrow_point_mm, wing_b);
+        push_sheet_line(curves, DrawingLayer::Dim, wing_a, wing_b);
+    }
+
+    let right_side = leader.landing_mm[0] >= leader.elbow_mm[0];
+    let alignment = if right_side {
+        TextAlignment::Left
+    } else {
+        TextAlignment::Right
+    };
+    let text_x = if right_side {
+        leader.landing_mm[0] + 1.5
+    } else {
+        leader.landing_mm[0] - 1.5
+    };
+    let line_step = 1.4 * leader.text_height_mm;
+    for (idx, line) in leader.note_lines.iter().enumerate() {
+        let y = leader.landing_mm[1] - (idx as f64) * line_step;
+        styled_texts.push(StyledSheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(text_x), canon_f64(y)],
+            height_mm: leader.text_height_mm,
+            rotation_deg: 0.0,
+            alignment,
+            text: line.clone(),
+        });
+    }
+    Ok(())
+}
+
+fn append_ordinate_dimension(
+    curves: &mut Vec<DrawingCurve>,
+    styled_texts: &mut Vec<StyledSheetText>,
+    ord: &OrdinateDimension,
+) -> Result<(), DrawError> {
+    for (label, pt) in [
+        ("datum_origin_mm", ord.datum_origin_mm),
+        ("feature_point_mm", ord.feature_point_mm),
+        ("leader_end_mm", ord.leader_end_mm),
+    ] {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            return Err(DrawError::InvalidDimension(format!(
+                "ordinate dimension {label} has non-finite coordinates"
+            )));
+        }
+    }
+
+    let dx = ord.leader_end_mm[0] - ord.feature_point_mm[0];
+    let dy = ord.leader_end_mm[1] - ord.feature_point_mm[1];
+    let len = dx.hypot(dy);
+    if len > 1e-6 {
+        let gap = 0.8_f64.min(0.2 * len);
+        let start = [
+            ord.feature_point_mm[0] + gap * (dx / len),
+            ord.feature_point_mm[1] + gap * (dy / len),
+        ];
+        push_sheet_line(curves, DrawingLayer::Dim, start, ord.leader_end_mm);
+    }
+
+    let value = match ord.axis {
+        OrdinateAxis::X => ord.feature_point_mm[0] - ord.datum_origin_mm[0],
+        OrdinateAxis::Y => ord.feature_point_mm[1] - ord.datum_origin_mm[1],
+    };
+    let label = ord
+        .label_override
+        .clone()
+        .unwrap_or_else(|| fmt_dim_value(value.abs()));
+    let (pos, rotation_deg, alignment) = match ord.axis {
+        OrdinateAxis::X => (
+            [
+                canon_f64(ord.leader_end_mm[0]),
+                canon_f64(ord.leader_end_mm[1] + 1.5),
+            ],
+            90.0,
+            TextAlignment::Left,
+        ),
+        OrdinateAxis::Y => (
+            [
+                canon_f64(ord.leader_end_mm[0] + 1.5),
+                canon_f64(ord.leader_end_mm[1]),
+            ],
+            0.0,
+            TextAlignment::Left,
+        ),
+    };
+    styled_texts.push(StyledSheetText {
+        layer: DrawingLayer::Text,
+        pos,
+        height_mm: 2.5,
+        rotation_deg,
+        alignment,
+        text: label,
+    });
+    Ok(())
+}
+
+fn append_chain_dimension(
+    curves: &mut Vec<DrawingCurve>,
+    styled_texts: &mut Vec<StyledSheetText>,
+    chain: &ChainDimension,
+) -> Result<(), DrawError> {
+    if chain.points_mm.len() < 2 {
+        return Err(DrawError::InvalidDimension(
+            "chain dimension requires at least 2 points".to_string(),
+        ));
+    }
+    if !chain.offset_mm.is_finite()
+        || !chain.text_height_mm.is_finite()
+        || chain.text_height_mm <= 0.0
+    {
+        return Err(DrawError::InvalidDimension(
+            "chain dimension offset_mm and text_height_mm must be finite with text_height_mm > 0"
+                .to_string(),
+        ));
+    }
+    for (idx, pt) in chain.points_mm.iter().enumerate() {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            return Err(DrawError::InvalidDimension(format!(
+                "chain dimension points_mm[{idx}] has non-finite coordinates"
+            )));
+        }
+    }
+
+    let ref_coord = if chain.horizontal {
+        chain.points_mm[0][1] + chain.offset_mm
+    } else {
+        chain.points_mm[0][0] + chain.offset_mm
+    };
+
+    for pair in chain.points_mm.windows(2) {
+        let p1 = pair[0];
+        let p2 = pair[1];
+        let (d1, d2, span) = if chain.horizontal {
+            (
+                [p1[0], ref_coord],
+                [p2[0], ref_coord],
+                (p2[0] - p1[0]).abs(),
+            )
+        } else {
+            (
+                [ref_coord, p1[1]],
+                [ref_coord, p2[1]],
+                (p2[1] - p1[1]).abs(),
+            )
+        };
+        let label = fmt_dim_value(span);
+        let graphic = build_linear_graphic(p1, p2, d1, d2, &label);
+        for &(a, b) in &graphic.lines {
+            push_sheet_line(curves, DrawingLayer::Dim, a, b);
+        }
+        styled_texts.push(StyledSheetText {
+            layer: DrawingLayer::Text,
+            pos: graphic.label_pos_mm,
+            height_mm: chain.text_height_mm,
+            rotation_deg: 0.0,
+            alignment: TextAlignment::Center,
+            text: graphic.text,
+        });
+    }
+    Ok(())
+}
+
+fn append_xref_sheet(
+    curves: &mut Vec<DrawingCurve>,
+    styled_texts: &mut Vec<StyledSheetText>,
+    xref: &XrefSheet,
+) -> Result<(), DrawError> {
+    xref.validate()?;
+    if !xref.loaded {
+        return Ok(());
+    }
+    if xref.clip_polygon.len() >= 3 {
+        let n = xref.clip_polygon.len();
+        for i in 0..n {
+            let a = xref.clip_polygon[i];
+            let b = xref.clip_polygon[(i + 1) % n];
+            push_sheet_line(curves, DrawingLayer::Hidden, a, b);
+        }
+        let anchor = xref.clip_polygon[0];
+        styled_texts.push(StyledSheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(anchor[0] + 1.5), canon_f64(anchor[1] + 1.5)],
+            height_mm: 2.2,
+            rotation_deg: 0.0,
+            alignment: TextAlignment::Left,
+            text: format!("XREF: {}", xref.name),
         });
     }
     Ok(())

@@ -1,44 +1,39 @@
-//! Canonical parametric CST IR, multi-body/configuration feature DAG, and
-//! persistent topological naming for Calibr.
+//! Canonical parametric CST IR, multi-body/configuration feature DAG,
+//! persistent topological naming, and optional local cache for Calibr.
 
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
+pub mod config;
+pub mod cst;
+pub mod dag;
+pub mod error;
+pub mod expr;
+pub mod ids;
+pub mod lifecycle;
+pub mod patch;
+pub mod ptn;
+#[cfg(feature = "store")]
+pub mod store;
+pub mod units;
 
-/// Errors returned by parametric model and DAG operations.
-#[derive(Debug, Error)]
-pub enum ModelError {
-    /// A referenced feature node does not exist in the document DAG.
-    #[error("unknown feature id: {0}")]
-    UnknownFeature(u64),
-    /// A cyclic dependency was detected between feature nodes.
-    #[error("dependency cycle detected at feature id: {0}")]
-    DependencyCycle(u64),
-}
-
-/// Stable identifier for a feature node inside a Calibr document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct FeatureId(pub u64);
-
-/// Release lifecycle state for a part or assembly document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LifecycleState {
-    /// Active engineering edit state.
-    InWork,
-    /// Frozen pending ECO review.
-    InReview,
-    /// Released for manufacturing.
-    Released,
-    /// Superseded by a newer revision.
-    Obsolete,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn feature_id_ordering_is_deterministic() {
-        assert!(FeatureId(1) < FeatureId(2));
-        assert_eq!(LifecycleState::InWork, LifecycleState::InWork);
-    }
-}
+pub use config::{Configuration, FamilyTable, ResolvedModelState};
+pub use cst::{
+    BodyDecl, ConfigDecl, CstDocument, CstItem, DocumentHeader, FeatureDecl, HeaderDirective,
+    HeaderLine, ParamDecl, RawSpan, Trivia, TriviaKind,
+};
+pub use dag::{BodyRecord, EvaluationPlan, FeatureDag, FeatureNode, RollbackCursor};
+pub use error::{ErrorContext, ModelError};
+pub use expr::{
+    BinaryOp, BuiltinFn, Expr, MathConst, ParameterTable, UnaryOp, is_valid_param_name,
+};
+pub use ids::{BodyId, ConfigId, ContentHash, FeatureId, RevisionId};
+pub use lifecycle::LifecycleState;
+pub use patch::{CstPatch, PatchOp};
+pub use ptn::{
+    CurveKindDto, DisambiguationStageDto, EdgeSignatureDto, EntityAnchor, EntityKindDto,
+    ExactRationalDto, FaceSignatureDto, LocalRoleDto, OriginFeatureDto, PersistentRefDto,
+    PtnResolution, PtnResolver, SurfaceKindDto, TopoTagDto, VertexSignatureDto,
+};
+#[cfg(feature = "store")]
+pub use store::{
+    CheckpointEntry, CheckpointKey, ModelStore, ModelStoreConfig, UndoEntry, UndoStack,
+};
+pub use units::{Dimension, Quantity, Unit, parse_unit, to_unit};

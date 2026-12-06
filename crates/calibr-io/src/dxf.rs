@@ -1,0 +1,875 @@
+//! True-arc ASCII DXF 2D profile import and export (`LINE`, `CIRCLE`, `ARC`, `SPLINE`, `LWPOLYLINE`).
+
+use std::collections::BTreeMap;
+use std::f64::consts::{PI, TAU};
+
+use cadr::brep::{Profile2d, ProfileLoop2d, ProfileSegment2d};
+use cadr::nurbs::NurbsCurve2d;
+
+use crate::error::IoError;
+use crate::math::{canon_f64, fmt_f64};
+use crate::model::IoUnit;
+
+const CHAIN_TOL: f64 = 1e-6;
+const SNAP_MIN_GAP: f64 = 1e-12;
+const BUCKET_SIZE: f64 = 1e-5;
+
+/// Configuration options controlling true-arc DXF 2D profile export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxfExportConfig {
+    /// DXF layer name written to group code `8`.
+    pub layer: String,
+    /// Unit metadata recorded in `$INSUNITS` and `$MEASUREMENT`.
+    pub unit: IoUnit,
+}
+
+impl Default for DxfExportConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            layer: "0".to_string(),
+            unit: IoUnit::Millimetre,
+        }
+    }
+}
+
+/// Exports 2D [`Profile2d`] boundaries as true-arc ASCII DXF entities (`LINE`, `CIRCLE`, `ARC`, `SPLINE`).
+pub fn export_dxf_profiles(
+    profiles: &[Profile2d],
+    cfg: &DxfExportConfig,
+) -> Result<String, IoError> {
+    let layer = sanitize_dxf_layer(&cfg.layer);
+    let (insunits, measurement) = match cfg.unit {
+        IoUnit::Millimetre => (4, 1),
+        IoUnit::Metre => (6, 1),
+        IoUnit::Inch => (1, 0),
+    };
+
+    let mut out = String::with_capacity(1024 + profiles.len() * 1024);
+    out.push_str("0\nSECTION\n2\nHEADER\n");
+    out.push_str("9\n$ACADVER\n1\nAC1015\n");
+    out.push_str(&format!("9\n$INSUNITS\n70\n{insunits}\n"));
+    out.push_str(&format!("9\n$MEASUREMENT\n70\n{measurement}\n"));
+    out.push_str("0\nENDSEC\n");
+
+    out.push_str("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n");
+    out.push_str(&format!(
+        "0\nLAYER\n2\n{layer}\n70\n0\n62\n7\n6\nCONTINUOUS\n"
+    ));
+    out.push_str("0\nENDTAB\n0\nENDSEC\n");
+
+    out.push_str("0\nSECTION\n2\nENTITIES\n");
+
+    for profile in profiles {
+        let norm = profile.validate_and_normalize()?;
+        for loop_2d in std::iter::once(&norm.outer).chain(norm.holes.iter()) {
+            for seg in &loop_2d.segments {
+                write_dxf_segment(&mut out, seg, &layer)?;
+            }
+        }
+    }
+
+    out.push_str("0\nENDSEC\n0\nEOF\n");
+    Ok(out)
+}
+
+/// Imports true-arc DXF geometry (`LINE`, `ARC`, `CIRCLE`, `SPLINE`, and bulged `LWPOLYLINE`)
+/// and chains closed loops into nested [`Profile2d`] shapes.
+pub fn import_dxf_profiles(input: &str) -> Result<Vec<Profile2d>, IoError> {
+    let pairs = parse_dxf_pairs(input)?;
+    let (closed_from_entities, open_segs) = parse_dxf_entities(&pairs)?;
+
+    let mut all_loops = closed_from_entities;
+    if !open_segs.is_empty() {
+        let chained = chain_open_segments(open_segs)?;
+        all_loops.extend(chained);
+    }
+
+    if all_loops.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    build_nested_profiles(all_loops)
+}
+
+fn write_dxf_segment(out: &mut String, seg: &ProfileSegment2d, layer: &str) -> Result<(), IoError> {
+    match seg {
+        ProfileSegment2d::Line { start, end } => {
+            out.push_str("0\nLINE\n8\n");
+            out.push_str(layer);
+            out.push_str("\n10\n");
+            out.push_str(&fmt_f64(start[0]));
+            out.push_str("\n20\n");
+            out.push_str(&fmt_f64(start[1]));
+            out.push_str("\n30\n0.0\n11\n");
+            out.push_str(&fmt_f64(end[0]));
+            out.push_str("\n21\n");
+            out.push_str(&fmt_f64(end[1]));
+            out.push_str("\n31\n0.0\n");
+        }
+        ProfileSegment2d::Circle { center, radius, .. } => {
+            write_dxf_circle(out, *center, *radius, layer);
+        }
+        ProfileSegment2d::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => {
+            if (sweep.abs() - TAU).abs() <= 1e-9 {
+                write_dxf_circle(out, *center, *radius, layer);
+            } else {
+                // DXF ARC always runs counter-clockwise from start_deg (50) to end_deg (51).
+                let (a_start, a_end) = if *sweep >= 0.0 {
+                    (*start_angle, *start_angle + *sweep)
+                } else {
+                    (*start_angle + *sweep, *start_angle)
+                };
+                let deg_start = normalize_deg(a_start.to_degrees());
+                let deg_end = normalize_deg(a_end.to_degrees());
+
+                out.push_str("0\nARC\n8\n");
+                out.push_str(layer);
+                out.push_str("\n10\n");
+                out.push_str(&fmt_f64(center[0]));
+                out.push_str("\n20\n");
+                out.push_str(&fmt_f64(center[1]));
+                out.push_str("\n30\n0.0\n40\n");
+                out.push_str(&fmt_f64(*radius));
+                out.push_str("\n50\n");
+                out.push_str(&fmt_f64(deg_start));
+                out.push_str("\n51\n");
+                out.push_str(&fmt_f64(deg_end));
+                out.push('\n');
+            }
+        }
+        ProfileSegment2d::Nurbs(nc) => {
+            let ctrl_h = nc.control_points();
+            let knots = nc.knots();
+            let is_rational = ctrl_h.iter().any(|&[_, _, w]| (w - 1.0).abs() > 1e-12);
+            let flags = 8u32 | if is_rational { 4u32 } else { 0u32 };
+
+            out.push_str("0\nSPLINE\n8\n");
+            out.push_str(layer);
+            out.push_str(&format!(
+                "\n70\n{flags}\n71\n{}\n72\n{}\n73\n{}\n74\n0\n",
+                nc.degree(),
+                knots.len(),
+                ctrl_h.len()
+            ));
+            for &k in knots {
+                out.push_str("40\n");
+                out.push_str(&fmt_f64(k));
+                out.push('\n');
+            }
+            if is_rational {
+                for &[_, _, w] in ctrl_h {
+                    out.push_str("41\n");
+                    out.push_str(&fmt_f64(w));
+                    out.push('\n');
+                }
+            }
+            for &[wx, wy, w] in ctrl_h {
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(IoError::InvalidInput(
+                        "NURBS spline control point has non-positive weight".to_string(),
+                    ));
+                }
+                out.push_str("10\n");
+                out.push_str(&fmt_f64(wx / w));
+                out.push_str("\n20\n");
+                out.push_str(&fmt_f64(wy / w));
+                out.push_str("\n30\n0.0\n");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_dxf_circle(out: &mut String, center: [f64; 2], radius: f64, layer: &str) {
+    out.push_str("0\nCIRCLE\n8\n");
+    out.push_str(layer);
+    out.push_str("\n10\n");
+    out.push_str(&fmt_f64(center[0]));
+    out.push_str("\n20\n");
+    out.push_str(&fmt_f64(center[1]));
+    out.push_str("\n30\n0.0\n40\n");
+    out.push_str(&fmt_f64(radius));
+    out.push('\n');
+}
+
+fn sanitize_dxf_layer(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { '_' } else { c })
+        .collect();
+    if cleaned.is_empty() {
+        "0".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn normalize_deg(deg: f64) -> f64 {
+    let wrapped = deg.rem_euclid(360.0);
+    if wrapped >= 360.0 - 1e-13 || wrapped.abs() < 1e-13 {
+        0.0
+    } else {
+        canon_f64(wrapped)
+    }
+}
+
+fn parse_dxf_pairs(input: &str) -> Result<Vec<(i32, &str)>, IoError> {
+    let mut lines = input.lines().enumerate();
+    let mut pairs = Vec::new();
+    while let Some((line_idx, code_raw)) = lines.next() {
+        let code_trimmed = code_raw.trim();
+        let Some((_, val_raw)) = lines.next() else {
+            if code_trimmed.is_empty() {
+                break;
+            }
+            return Err(IoError::Parse {
+                format: "DXF".to_string(),
+                message: format!("line {}: truncated DXF group code/value pair", line_idx + 1),
+            });
+        };
+        let code: i32 = code_trimmed.parse().map_err(|_| IoError::Parse {
+            format: "DXF".to_string(),
+            message: format!(
+                "line {}: invalid DXF group code '{code_trimmed}'",
+                line_idx + 1
+            ),
+        })?;
+        pairs.push((code, val_raw.trim()));
+    }
+    Ok(pairs)
+}
+
+#[derive(Debug, Default)]
+struct RawEntity<'a> {
+    kind: &'a str,
+    pairs: Vec<(i32, &'a str)>,
+}
+
+fn parse_dxf_entities(
+    pairs: &[(i32, &str)],
+) -> Result<(Vec<ProfileLoop2d>, Vec<ProfileSegment2d>), IoError> {
+    let has_sections = pairs
+        .iter()
+        .any(|&(c, v)| c == 0 && v.eq_ignore_ascii_case("SECTION"));
+    let mut in_entities = !has_sections;
+    let mut expecting_section_name = false;
+
+    let mut raw_entities: Vec<RawEntity<'_>> = Vec::new();
+    let mut current: Option<RawEntity<'_>> = None;
+
+    for &(code, val) in pairs {
+        if has_sections {
+            if code == 0 && val.eq_ignore_ascii_case("SECTION") {
+                if let Some(ent) = current.take() {
+                    raw_entities.push(ent);
+                }
+                expecting_section_name = true;
+                continue;
+            }
+            if expecting_section_name {
+                expecting_section_name = false;
+                if code == 2 {
+                    in_entities = val.eq_ignore_ascii_case("ENTITIES");
+                    continue;
+                }
+            }
+            if code == 0 && (val.eq_ignore_ascii_case("ENDSEC") || val.eq_ignore_ascii_case("EOF"))
+            {
+                if let Some(ent) = current.take() {
+                    raw_entities.push(ent);
+                }
+                in_entities = false;
+                continue;
+            }
+            if !in_entities {
+                continue;
+            }
+        } else if code == 0 && val.eq_ignore_ascii_case("EOF") {
+            break;
+        }
+
+        if code == 0 {
+            if let Some(ent) = current.take() {
+                raw_entities.push(ent);
+            }
+            current = Some(RawEntity {
+                kind: val,
+                pairs: Vec::new(),
+            });
+        } else if let Some(ent) = current.as_mut() {
+            ent.pairs.push((code, val));
+        }
+    }
+    if let Some(ent) = current {
+        raw_entities.push(ent);
+    }
+
+    let mut closed_loops = Vec::new();
+    let mut open_segs = Vec::new();
+    for ent in raw_entities {
+        decode_dxf_entity(ent, &mut closed_loops, &mut open_segs)?;
+    }
+
+    Ok((closed_loops, open_segs))
+}
+
+fn decode_dxf_entity(
+    ent: RawEntity<'_>,
+    closed_loops: &mut Vec<ProfileLoop2d>,
+    open_segs: &mut Vec<ProfileSegment2d>,
+) -> Result<(), IoError> {
+    if ent.kind.eq_ignore_ascii_case("LINE") {
+        let mut x0 = None;
+        let mut y0 = None;
+        let mut x1 = None;
+        let mut y1 = None;
+        for (c, v) in ent.pairs {
+            match c {
+                10 => x0 = Some(parse_dxf_f64(v, "LINE x0")?),
+                20 => y0 = Some(parse_dxf_f64(v, "LINE y0")?),
+                11 => x1 = Some(parse_dxf_f64(v, "LINE x1")?),
+                21 => y1 = Some(parse_dxf_f64(v, "LINE y1")?),
+                _ => {}
+            }
+        }
+        let start = [
+            x0.ok_or_else(|| dxf_missing("LINE", 10))?,
+            y0.ok_or_else(|| dxf_missing("LINE", 20))?,
+        ];
+        let end = [
+            x1.ok_or_else(|| dxf_missing("LINE", 11))?,
+            y1.ok_or_else(|| dxf_missing("LINE", 21))?,
+        ];
+        if dist2(start, end) > SNAP_MIN_GAP {
+            open_segs.push(ProfileSegment2d::Line { start, end });
+        }
+    } else if ent.kind.eq_ignore_ascii_case("CIRCLE") {
+        let mut cx = None;
+        let mut cy = None;
+        let mut r = None;
+        for (c, v) in ent.pairs {
+            match c {
+                10 => cx = Some(parse_dxf_f64(v, "CIRCLE cx")?),
+                20 => cy = Some(parse_dxf_f64(v, "CIRCLE cy")?),
+                40 => r = Some(parse_dxf_f64(v, "CIRCLE radius")?),
+                _ => {}
+            }
+        }
+        let center = [
+            cx.ok_or_else(|| dxf_missing("CIRCLE", 10))?,
+            cy.ok_or_else(|| dxf_missing("CIRCLE", 20))?,
+        ];
+        let radius = r.ok_or_else(|| dxf_missing("CIRCLE", 40))?;
+        closed_loops.push(ProfileLoop2d::circle(center, radius)?);
+    } else if ent.kind.eq_ignore_ascii_case("ARC") {
+        let mut cx = None;
+        let mut cy = None;
+        let mut r = None;
+        let mut a0_deg = None;
+        let mut a1_deg = None;
+        for (c, v) in ent.pairs {
+            match c {
+                10 => cx = Some(parse_dxf_f64(v, "ARC cx")?),
+                20 => cy = Some(parse_dxf_f64(v, "ARC cy")?),
+                40 => r = Some(parse_dxf_f64(v, "ARC radius")?),
+                50 => a0_deg = Some(parse_dxf_f64(v, "ARC start_angle")?),
+                51 => a1_deg = Some(parse_dxf_f64(v, "ARC end_angle")?),
+                _ => {}
+            }
+        }
+        let center = [
+            cx.ok_or_else(|| dxf_missing("ARC", 10))?,
+            cy.ok_or_else(|| dxf_missing("ARC", 20))?,
+        ];
+        let radius = r.ok_or_else(|| dxf_missing("ARC", 40))?;
+        let start_deg = a0_deg.ok_or_else(|| dxf_missing("ARC", 50))?;
+        let end_deg = a1_deg.ok_or_else(|| dxf_missing("ARC", 51))?;
+        let start_angle = start_deg.to_radians();
+        let end_angle = end_deg.to_radians();
+        let sweep = (end_angle - start_angle).rem_euclid(TAU);
+        if sweep <= 1e-12 || (sweep - TAU).abs() <= 1e-12 {
+            closed_loops.push(ProfileLoop2d::circle(center, radius)?);
+        } else {
+            open_segs.push(ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            });
+        }
+    } else if ent.kind.eq_ignore_ascii_case("SPLINE") {
+        decode_dxf_spline(&ent.pairs, closed_loops, open_segs)?;
+    } else if ent.kind.eq_ignore_ascii_case("LWPOLYLINE") {
+        decode_dxf_lwpolyline(&ent.pairs, open_segs)?;
+    }
+    Ok(())
+}
+
+fn decode_dxf_spline(
+    pairs: &[(i32, &str)],
+    closed_loops: &mut Vec<ProfileLoop2d>,
+    open_segs: &mut Vec<ProfileSegment2d>,
+) -> Result<(), IoError> {
+    let mut degree: Option<usize> = None;
+    let mut knots: Vec<f64> = Vec::new();
+    let mut weights: Vec<f64> = Vec::new();
+    let mut ctrl_pts: Vec<[f64; 2]> = Vec::new();
+    let mut pending_x: Option<f64> = None;
+
+    for &(c, v) in pairs {
+        match c {
+            71 => {
+                degree = Some(v.parse().map_err(|_| IoError::Parse {
+                    format: "DXF".to_string(),
+                    message: format!("invalid SPLINE degree '{v}'"),
+                })?);
+            }
+            40 => knots.push(parse_dxf_f64(v, "SPLINE knot")?),
+            41 => weights.push(parse_dxf_f64(v, "SPLINE weight")?),
+            10 => {
+                if pending_x.is_some() {
+                    return Err(IoError::Parse {
+                        format: "DXF".to_string(),
+                        message: "SPLINE control point missing Y coordinate (20)".to_string(),
+                    });
+                }
+                pending_x = Some(parse_dxf_f64(v, "SPLINE ctrl_x")?);
+            }
+            20 => {
+                let x = pending_x.take().ok_or_else(|| IoError::Parse {
+                    format: "DXF".to_string(),
+                    message: "SPLINE Y coordinate (20) without preceding X (10)".to_string(),
+                })?;
+                let y = parse_dxf_f64(v, "SPLINE ctrl_y")?;
+                ctrl_pts.push([x, y]);
+            }
+            _ => {}
+        }
+    }
+    if pending_x.is_some() {
+        return Err(IoError::Parse {
+            format: "DXF".to_string(),
+            message: "trailing SPLINE control point missing Y coordinate (20)".to_string(),
+        });
+    }
+
+    let deg = degree.ok_or_else(|| dxf_missing("SPLINE", 71))?;
+    if ctrl_pts.is_empty() {
+        return Err(IoError::Parse {
+            format: "DXF".to_string(),
+            message: "SPLINE contains no control points (only fit-point splines unsupported)"
+                .to_string(),
+        });
+    }
+    if weights.is_empty() {
+        weights.resize(ctrl_pts.len(), 1.0);
+    } else if weights.len() != ctrl_pts.len() {
+        return Err(IoError::Parse {
+            format: "DXF".to_string(),
+            message: format!(
+                "SPLINE weight count ({}) != control point count ({})",
+                weights.len(),
+                ctrl_pts.len()
+            ),
+        });
+    }
+
+    let nc = NurbsCurve2d::from_cartesian_weights(deg, knots, &ctrl_pts, &weights)?;
+    let seg = ProfileSegment2d::Nurbs(nc);
+    let p0 = seg.start_point()?;
+    let p1 = seg.end_point()?;
+    if dist2(p0, p1) <= 1e-9 {
+        closed_loops.push(ProfileLoop2d::from_segments(vec![seg])?);
+    } else {
+        open_segs.push(seg);
+    }
+    Ok(())
+}
+
+fn decode_dxf_lwpolyline(
+    pairs: &[(i32, &str)],
+    open_segs: &mut Vec<ProfileSegment2d>,
+) -> Result<(), IoError> {
+    #[derive(Clone, Copy)]
+    struct LwVert {
+        pt: [f64; 2],
+        bulge: f64,
+    }
+
+    let mut is_closed = false;
+    let mut verts: Vec<LwVert> = Vec::new();
+    let mut cur_x: Option<f64> = None;
+    let mut cur_y: Option<f64> = None;
+    let mut cur_bulge = 0.0_f64;
+
+    for &(c, v) in pairs {
+        match c {
+            70 => {
+                let flags: u32 = v.parse().map_err(|_| IoError::Parse {
+                    format: "DXF".to_string(),
+                    message: format!("invalid LWPOLYLINE flags '{v}'"),
+                })?;
+                is_closed = (flags & 1) != 0;
+            }
+            10 => {
+                if let (Some(x), Some(y)) = (cur_x, cur_y) {
+                    verts.push(LwVert {
+                        pt: [x, y],
+                        bulge: cur_bulge,
+                    });
+                    cur_bulge = 0.0;
+                    cur_y = None;
+                } else if cur_x.is_some() {
+                    return Err(IoError::Parse {
+                        format: "DXF".to_string(),
+                        message: "LWPOLYLINE vertex missing Y coordinate (20)".to_string(),
+                    });
+                }
+                cur_x = Some(parse_dxf_f64(v, "LWPOLYLINE x")?);
+            }
+            20 => {
+                cur_y = Some(parse_dxf_f64(v, "LWPOLYLINE y")?);
+            }
+            42 => {
+                cur_bulge = parse_dxf_f64(v, "LWPOLYLINE bulge")?;
+            }
+            _ => {}
+        }
+    }
+    if let (Some(x), Some(y)) = (cur_x, cur_y) {
+        verts.push(LwVert {
+            pt: [x, y],
+            bulge: cur_bulge,
+        });
+    } else if cur_x.is_some() {
+        return Err(IoError::Parse {
+            format: "DXF".to_string(),
+            message: "trailing LWPOLYLINE vertex missing Y coordinate (20)".to_string(),
+        });
+    }
+
+    if verts.len() < 2 {
+        return Ok(());
+    }
+
+    let edge_count = if is_closed {
+        verts.len()
+    } else {
+        verts.len() - 1
+    };
+    for i in 0..edge_count {
+        let a = verts[i];
+        let b = verts[(i + 1) % verts.len()];
+        let dx = b.pt[0] - a.pt[0];
+        let dy = b.pt[1] - a.pt[1];
+        let chord = dx.hypot(dy);
+        if chord <= SNAP_MIN_GAP {
+            continue;
+        }
+        if a.bulge.abs() <= 1e-12 {
+            open_segs.push(ProfileSegment2d::Line {
+                start: a.pt,
+                end: b.pt,
+            });
+        } else {
+            let bul = a.bulge;
+            let h = 0.5 * chord;
+            let ux = dx / chord;
+            let uy = dy / chord;
+            let nx = -uy;
+            let ny = ux;
+            let offset = h * (1.0 - bul * bul) / (2.0 * bul);
+            let cx = 0.5 * (a.pt[0] + b.pt[0]) + offset * nx;
+            let cy = 0.5 * (a.pt[1] + b.pt[1]) + offset * ny;
+            let radius = h * (1.0 + bul * bul) / (2.0 * bul.abs());
+            let start_angle = (a.pt[1] - cy).atan2(a.pt[0] - cx);
+            let sweep = 4.0 * bul.atan();
+            open_segs.push(ProfileSegment2d::Arc {
+                center: [canon_f64(cx), canon_f64(cy)],
+                radius,
+                start_angle,
+                sweep,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn chain_open_segments(segs: Vec<ProfileSegment2d>) -> Result<Vec<ProfileLoop2d>, IoError> {
+    let n = segs.len();
+    let mut ends = Vec::with_capacity(n);
+    let mut buckets: BTreeMap<[i64; 2], Vec<(usize, bool)>> = BTreeMap::new();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        let s = seg.start_point()?;
+        let e = seg.end_point()?;
+        ends.push((s, e));
+        buckets.entry(quant_2d(s)).or_default().push((idx, true));
+        buckets.entry(quant_2d(e)).or_default().push((idx, false));
+    }
+
+    let mut used = vec![false; n];
+    let mut loops = Vec::new();
+
+    for start_idx in 0..n {
+        if used[start_idx] {
+            continue;
+        }
+        used[start_idx] = true;
+        let mut chain = vec![segs[start_idx].clone()];
+        let loop_start = ends[start_idx].0;
+        let mut curr_end = ends[start_idx].1;
+
+        while dist2(curr_end, loop_start) > CHAIN_TOL {
+            let Some((next_idx, forward)) = find_next_segment(curr_end, &ends, &used, &buckets)?
+            else {
+                return Err(IoError::Parse {
+                    format: "DXF".to_string(),
+                    message: format!(
+                        "unclosed 2D DXF contour ending at [{:.6}, {:.6}]",
+                        curr_end[0], curr_end[1]
+                    ),
+                });
+            };
+            used[next_idx] = true;
+            let (seg, next_end) = if forward {
+                (segs[next_idx].clone(), ends[next_idx].1)
+            } else {
+                (segs[next_idx].reversed(), ends[next_idx].0)
+            };
+            chain.push(seg);
+            curr_end = next_end;
+        }
+
+        snap_chain_gaps(&mut chain)?;
+        loops.push(ProfileLoop2d::from_segments(chain)?);
+    }
+
+    Ok(loops)
+}
+
+fn find_next_segment(
+    pt: [f64; 2],
+    ends: &[([f64; 2], [f64; 2])],
+    used: &[bool],
+    buckets: &BTreeMap<[i64; 2], Vec<(usize, bool)>>,
+) -> Result<Option<(usize, bool)>, IoError> {
+    let base = quant_2d(pt);
+    let mut best: Option<(f64, usize, bool)> = None;
+
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            let key = [base[0] + dx, base[1] + dy];
+            if let Some(candidates) = buckets.get(&key) {
+                for &(idx, forward) in candidates {
+                    if used[idx] {
+                        continue;
+                    }
+                    let cand_pt = if forward { ends[idx].0 } else { ends[idx].1 };
+                    let d = dist2(pt, cand_pt);
+                    if d <= CHAIN_TOL {
+                        match best {
+                            None => best = Some((d, idx, forward)),
+                            Some((bd, b_idx, _))
+                                if d < bd - 1e-15 || ((d - bd).abs() <= 1e-15 && idx < b_idx) =>
+                            {
+                                best = Some((d, idx, forward));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(best.map(|(_, idx, fwd)| (idx, fwd)))
+}
+
+fn snap_chain_gaps(chain: &mut [ProfileSegment2d]) -> Result<(), IoError> {
+    let m = chain.len();
+    if m < 2 {
+        return Ok(());
+    }
+    for i in 0..m {
+        let next = (i + 1) % m;
+        let end_p = chain[i].end_point()?;
+        let start_p = chain[next].start_point()?;
+        let gap = dist2(end_p, start_p);
+        if gap > SNAP_MIN_GAP && gap <= CHAIN_TOL {
+            let cur_is_line = matches!(chain[i], ProfileSegment2d::Line { .. });
+            let next_is_line = matches!(chain[next], ProfileSegment2d::Line { .. });
+            if cur_is_line && next_is_line {
+                let mid = [0.5 * (end_p[0] + start_p[0]), 0.5 * (end_p[1] + start_p[1])];
+                if let ProfileSegment2d::Line { end, .. } = &mut chain[i] {
+                    *end = mid;
+                }
+                if let ProfileSegment2d::Line { start, .. } = &mut chain[next] {
+                    *start = mid;
+                }
+            } else if cur_is_line {
+                if let ProfileSegment2d::Line { end, .. } = &mut chain[i] {
+                    *end = start_p;
+                }
+            } else if next_is_line && let ProfileSegment2d::Line { start, .. } = &mut chain[next] {
+                *start = end_p;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_nested_profiles(loops: Vec<ProfileLoop2d>) -> Result<Vec<Profile2d>, IoError> {
+    let mut with_areas: Vec<(f64, ProfileLoop2d)> = Vec::with_capacity(loops.len());
+    for lp in loops {
+        let area = lp.signed_area()?.abs();
+        with_areas.push((area, lp));
+    }
+    with_areas.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let ordered: Vec<ProfileLoop2d> = with_areas.into_iter().map(|(_, lp)| lp).collect();
+    let n = ordered.len();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+
+    for i in 0..n {
+        let probe = loop_interior_probe(&ordered[i])?;
+        for j in (0..i).rev() {
+            if loop_contains_point(&ordered[j], probe)? {
+                parent[i] = Some(j);
+                break;
+            }
+        }
+    }
+
+    let mut depth = vec![0usize; n];
+    for i in 0..n {
+        if let Some(p) = parent[i] {
+            depth[i] = depth[p] + 1;
+        }
+    }
+
+    let mut profiles = Vec::new();
+    for i in 0..n {
+        if depth[i].is_multiple_of(2) {
+            let mut holes = Vec::new();
+            for j in (i + 1)..n {
+                if parent[j] == Some(i) {
+                    holes.push(ordered[j].clone());
+                }
+            }
+            profiles.push(Profile2d::xy(ordered[i].clone(), holes)?);
+        }
+    }
+    Ok(profiles)
+}
+
+fn loop_interior_probe(lp: &ProfileLoop2d) -> Result<[f64; 2], IoError> {
+    let first = lp.segments.first().ok_or_else(|| IoError::Parse {
+        format: "DXF".to_string(),
+        message: "empty loop encountered during nesting".to_string(),
+    })?;
+    let (t0, t1) = first.domain();
+    Ok(first.eval(0.5 * (t0 + t1))?)
+}
+
+fn loop_contains_point(lp: &ProfileLoop2d, pt: [f64; 2]) -> Result<bool, IoError> {
+    if let [ProfileSegment2d::Circle { center, radius, .. }] = lp.segments.as_slice() {
+        let d = (pt[0] - center[0]).hypot(pt[1] - center[1]);
+        return Ok(d < *radius - 1e-10);
+    }
+
+    let poly = sample_loop_polygon(lp)?;
+    if poly.len() < 3 {
+        return Ok(false);
+    }
+    let mut inside = false;
+    let m = poly.len();
+    for i in 0..m {
+        let a = poly[i];
+        let b = poly[(i + 1) % m];
+        let cond_a = a[1] > pt[1];
+        let cond_b = b[1] > pt[1];
+        if cond_a != cond_b {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    Ok(inside)
+}
+
+fn sample_loop_polygon(lp: &ProfileLoop2d) -> Result<Vec<[f64; 2]>, IoError> {
+    let mut pts = Vec::new();
+    for seg in &lp.segments {
+        match seg {
+            ProfileSegment2d::Line { start, .. } => pts.push(*start),
+            ProfileSegment2d::Arc { sweep, .. } => {
+                let divs = ((sweep.abs() / (PI / 32.0)).ceil() as usize).clamp(8, 256);
+                let (t0, t1) = seg.domain();
+                for k in 0..divs {
+                    let t = t0 + (t1 - t0) * (k as f64) / (divs as f64);
+                    pts.push(seg.eval(t)?);
+                }
+            }
+            ProfileSegment2d::Circle { .. } => {
+                let divs = 64usize;
+                for k in 0..divs {
+                    pts.push(seg.eval((k as f64) / (divs as f64))?);
+                }
+            }
+            ProfileSegment2d::Nurbs(nc) => {
+                let (t0, t1) = nc.domain();
+                let divs = (nc.knots().len() * 12).clamp(24, 256);
+                for k in 0..divs {
+                    let t = t0 + (t1 - t0) * (k as f64) / (divs as f64);
+                    pts.push(nc.eval(t.clamp(t0, t1))?);
+                }
+            }
+        }
+    }
+    Ok(pts)
+}
+
+#[inline]
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+#[inline]
+fn quant_2d(p: [f64; 2]) -> [i64; 2] {
+    [
+        (p[0] / BUCKET_SIZE).round() as i64,
+        (p[1] / BUCKET_SIZE).round() as i64,
+    ]
+}
+
+fn parse_dxf_f64(raw: &str, label: &str) -> Result<f64, IoError> {
+    let v: f64 = raw.parse().map_err(|_| IoError::Parse {
+        format: "DXF".to_string(),
+        message: format!("invalid {label} float '{raw}'"),
+    })?;
+    if !v.is_finite() {
+        return Err(IoError::Parse {
+            format: "DXF".to_string(),
+            message: format!("non-finite {label} float"),
+        });
+    }
+    Ok(canon_f64(v))
+}
+
+#[inline]
+fn dxf_missing(entity: &str, code: i32) -> IoError {
+    IoError::Parse {
+        format: "DXF".to_string(),
+        message: format!("DXF {entity} missing required group code {code}"),
+    }
+}

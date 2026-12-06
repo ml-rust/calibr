@@ -19,6 +19,7 @@ solvr = { version = "0.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 redb = "4.4"
 rkyv = { version = "0.8", features = ["bytecheck"] }

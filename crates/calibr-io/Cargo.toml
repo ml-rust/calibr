@@ -3,7 +3,7 @@ name = "calibr-io"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Mesh (STL, 3MF, OBJ, glTF) and 2D vector (true-arc DXF, SVG) interchange for Calibr"
+description = "Mesh (STL, 3MF, OBJ, glTF), 2D vector (true-arc DXF, SVG), and URDF interchange for Calibr"
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -11,6 +11,9 @@ publish.workspace = true
 [dependencies]
 cadr = { workspace = true, default-features = false }
 calibr-step = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

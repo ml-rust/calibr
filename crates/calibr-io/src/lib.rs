@@ -1,40 +1,23 @@
-//! Mesh (STL, 3MF, OBJ, glTF) and 2D vector (true-arc DXF, SVG) interchange
+//! Mesh (STL, 3MF, OBJ, glTF), 2D vector (true-arc DXF, SVG), and URDF interchange
 //! for Calibr.
 
-use thiserror::Error;
+pub mod dxf;
+pub mod error;
+pub mod gltf;
+mod math;
+pub mod model;
+pub mod obj;
+pub mod stl;
+pub mod svg;
+pub mod threemf;
+pub mod urdf;
 
-/// Errors returned by CAD mesh and vector interchange routines.
-#[derive(Debug, Error)]
-pub enum IoError {
-    /// Underlying STEP codec error.
-    #[error(transparent)]
-    Step(#[from] calibr_step::StepError),
-    /// Unsupported file format or extension.
-    #[error("unsupported format: {0}")]
-    UnsupportedFormat(String),
-}
-
-/// Interchange formats supported by Calibr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportFormat {
-    /// ISO 10303-21 STEP B-Rep.
-    Step,
-    /// Binary STL triangle mesh.
-    Stl,
-    /// 3MF manufacturing package.
-    ThreeMf,
-    /// glTF 2.0 binary scene.
-    Glb,
-    /// True-arc ASCII DXF.
-    Dxf,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn export_format_variants_exist() {
-        assert_ne!(ExportFormat::Step, ExportFormat::Dxf);
-    }
-}
+pub use dxf::{DxfExportConfig, export_dxf_profiles, import_dxf_profiles};
+pub use error::IoError;
+pub use gltf::{export_glb, import_glb};
+pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit};
+pub use obj::{export_obj, import_obj};
+pub use stl::{StlFormat, export_stl_ascii, export_stl_binary, import_stl};
+pub use svg::{SvgExportConfig, export_svg_profiles};
+pub use threemf::{ThreeMfConfig, export_3mf, import_3mf};
+pub use urdf::{UrdfBundle, UrdfJointKind, UrdfJointSpec, UrdfLinkSpec, export_urdf_robot};

@@ -1,38 +1,30 @@
-//! Multi-body 3D feature modeling, direct-edit delta operations, and V-die
-//! sheet metal for Calibr.
+//! Multi-body 3D feature modeling, direct-edit delta operations, patterns, and
+//! deterministic configuration evaluation for Calibr.
 
-use thiserror::Error;
+pub mod direct_edit;
+pub mod error;
+pub mod evaluator;
+pub mod kernel;
+pub mod pattern;
+pub mod spec;
 
-/// Errors returned by 3D feature evaluation.
-#[derive(Debug, Error)]
-pub enum FeatureError {
-    /// Feature input parameter is out of valid geometric bounds.
-    #[error("invalid feature parameter: {0}")]
-    InvalidParameter(String),
-    /// Underlying geometry kernel error.
-    #[error("kernel error: {0}")]
-    Kernel(String),
-}
-
-/// Non-destructive direct-edit operation layered on native or imported solids.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum DirectEditOp {
-    /// Offset selected faces along their outward normals.
-    OffsetFace {
-        /// Signed offset distance in millimeters.
-        distance_mm: f64,
-    },
-    /// Remove selected faces and heal the surrounding boundary.
-    DeleteFace,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn direct_edit_op_preserves_distance() {
-        let op = DirectEditOp::OffsetFace { distance_mm: 1.5 };
-        assert_eq!(op, DirectEditOp::OffsetFace { distance_mm: 1.5 });
-    }
-}
+pub use direct_edit::{DirectEditOp, apply_direct_edit};
+pub use error::FeatureError;
+pub use evaluator::{
+    BodyState, EvaluatorConfig, PartEvaluation, evaluate_document, evaluate_document_with_ops,
+};
+pub use kernel::{
+    HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap, enrich_step_history,
+    kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_extrude,
+    kernel_fillet, kernel_hole, kernel_revolve, retarget_direct_edit_history,
+    shift_profile_along_normal, transform_solid,
+};
+pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
+/// Re-exported `rayon` parallel runtime primitives when feature `rayon` is enabled.
+#[cfg(feature = "rayon")]
+pub use rayon;
+pub use spec::{
+    BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp, EdgeSelection, ExtrudeOp, FeatureOp,
+    FeatureTargetBody, FilletOp, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp, ProfileSource,
+    RevolveOp, SketchFeatureOp, SketchPlaneSpec, parse_entity_anchor, parse_feature_op,
+};

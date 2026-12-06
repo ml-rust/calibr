@@ -1,37 +1,30 @@
-//! Associative 2D manufacturing drawings, hole tables, cosmetic threads,
-//! ISO 286 fits, GD&T/MBD, and PDF/A-2b + DXF export for Calibr.
+//! Associative shop-ready 2D manufacturing drawings, ISO 286 fits, hole tables,
+//! cosmetic threads, GD&T/MBD, and multi-layer SVG / AC1015 DXF / PDF/A-2b exporters.
 
-use thiserror::Error;
+pub mod anchor;
+pub mod annotations;
+pub mod error;
+pub mod export_dxf;
+pub mod export_pdfa;
+pub mod export_svg;
+pub mod gdt;
+pub mod iso286;
+mod util;
+pub mod view;
 
-/// Errors returned during 2D drawing projection and export.
-#[derive(Debug, Error)]
-pub enum DrawError {
-    /// Drawing view projection failed.
-    #[error("projection error: {0}")]
-    Projection(String),
-    /// Referenced topology anchor no longer resolves.
-    #[error("dangling annotation reference: {0}")]
-    DanglingRef(String),
-}
-
-/// Drafting projection standard for orthographic drawing views.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectionStandard {
-    /// ISO first-angle projection.
-    IsoFirstAngle,
-    /// ASME third-angle projection.
-    AsmeThirdAngle,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn projection_standards_are_distinct() {
-        assert_ne!(
-            ProjectionStandard::IsoFirstAngle,
-            ProjectionStandard::AsmeThirdAngle
-        );
-    }
-}
+pub use anchor::{DrawingAnchor, ResolvedAnchor2d, resolve_anchor};
+pub use annotations::{
+    AssociativeDimension, BomBalloon, CosmeticThread, DimensionKind, DrawingSheet, EcoTriangle,
+    GdtAnnotation, HoleTable, HoleTableEntry, PartMetadata, ResolvedDimGraphic, ResolvedSheetCache,
+    RevisionCloud, RevisionRow, SheetSize, ThreadSide, build_hole_table,
+};
+pub use error::DrawError;
+pub use export_dxf::export_sheet_dxf;
+pub use export_pdfa::export_sheet_pdfa2b;
+pub use export_svg::export_sheet_svg;
+pub use gdt::{DatumRef, FeatureControlFrame, GdtCharacteristic, ToleranceModifier};
+pub use iso286::{FitClass, FitKind, FitResult, lookup_iso286_fit};
+pub use view::{
+    DrawingCurve, DrawingLayer, HlrFilter, OrthoDirection, ProjectedView, ProjectionStandard,
+    ViewCurve2d, ViewSpec, project_detail_view, project_view, recommended_ortho_origin_mm,
+};

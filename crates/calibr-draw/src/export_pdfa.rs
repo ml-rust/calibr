@@ -1,0 +1,946 @@
+//! Pure-Rust deterministic ISO 19005-2 (PDF/A-2b) vector drawing sheet exporter.
+//!
+//! Renders curves with exact cubic Bezier circular arcs (`kappa = 4/3 * tan(sweep/4)`) and draws
+//! all dimension, table, GD&T, and title-block text via self-contained geometric vector glyph
+//! strokes so zero unembedded font references exist.
+
+use std::f64::consts::{FRAC_PI_2, TAU};
+use std::fmt::Write as _;
+use std::io::Write as _;
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+
+use crate::annotations::{DrawingSheet, SheetOverlay, SheetText};
+use crate::error::DrawError;
+use crate::util::{canon_f64, group_sheet_curves_by_layer, sample_nurbs2d, xml_escape};
+use crate::view::{DrawingLayer, ViewCurve2d};
+
+const MM_TO_PT: f64 = 72.0 / 25.4;
+
+const LAYER_ORDER: [DrawingLayer; 9] = [
+    DrawingLayer::Border,
+    DrawingLayer::Visible,
+    DrawingLayer::Hidden,
+    DrawingLayer::Center,
+    DrawingLayer::BendUp,
+    DrawingLayer::BendDown,
+    DrawingLayer::Hatch,
+    DrawingLayer::Dim,
+    DrawingLayer::Gdt,
+];
+
+/// Exports `sheet` as a deterministic, self-contained ISO 19005-2 (`PDF/A-2b`) vector document.
+pub fn export_sheet_pdfa2b(sheet: &DrawingSheet) -> Result<Vec<u8>, DrawError> {
+    let [width_mm, height_mm] = sheet.size.dimensions_mm();
+    if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 0.0 || height_mm <= 0.0 {
+        return Err(DrawError::Export(
+            "drawing sheet dimensions must be finite and positive".to_string(),
+        ));
+    }
+
+    let overlay = sheet.collect_sheet_overlay()?;
+    let raw_stream = build_content_stream(sheet, overlay)?;
+    let compressed_stream = zlib_compress(raw_stream.as_bytes())?;
+
+    let xmp = build_xmp_metadata(sheet);
+    let icc_raw = build_minimal_srgb_icc_profile();
+    let icc_compressed = zlib_compress(&icc_raw)?;
+
+    let width_pt = width_mm * MM_TO_PT;
+    let height_pt = height_mm * MM_TO_PT;
+
+    let mut id_hasher = blake3::Hasher::new();
+    id_hasher.update(b"calibr-pdfa2b-v1");
+    id_hasher.update(&width_mm.to_bits().to_le_bytes());
+    id_hasher.update(&height_mm.to_bits().to_le_bytes());
+    id_hasher.update(&compressed_stream);
+    id_hasher.update(xmp.as_bytes());
+    id_hasher.update(&icc_compressed);
+    let digest = id_hasher.finalize();
+    let mut file_id = String::with_capacity(32);
+    for &byte in &digest.as_bytes()[..16] {
+        let _ = write!(file_id, "{byte:02x}");
+    }
+
+    let mut pdf = Vec::with_capacity(4096 + compressed_stream.len() + icc_compressed.len());
+    pdf.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets = [0usize; 8];
+
+    // Object 1: Catalog
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /OutputIntents [6 0 R] >>\nendobj\n",
+    );
+
+    // Object 2: Pages
+    offsets[2] = pdf.len();
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    // Object 3: Page (empty Resources: zero external font requirements)
+    offsets[3] = pdf.len();
+    let page_obj = format!(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << >> /Contents 4 0 R >>\nendobj\n",
+        fmt_pdf_f64(width_pt),
+        fmt_pdf_f64(height_pt),
+    );
+    pdf.extend_from_slice(page_obj.as_bytes());
+
+    // Object 4: Flate-compressed vector content stream
+    offsets[4] = pdf.len();
+    let obj4_hdr = format!(
+        "4 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+        compressed_stream.len()
+    );
+    pdf.extend_from_slice(obj4_hdr.as_bytes());
+    pdf.extend_from_slice(&compressed_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    // Object 5: Uncompressed PDF/A-2b XMP metadata stream
+    offsets[5] = pdf.len();
+    let obj5_hdr = format!(
+        "5 0 obj\n<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n",
+        xmp.len()
+    );
+    pdf.extend_from_slice(obj5_hdr.as_bytes());
+    pdf.extend_from_slice(xmp.as_bytes());
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    // Object 6: OutputIntent (/GTS_PDFA2)
+    offsets[6] = pdf.len();
+    pdf.extend_from_slice(
+        b"6 0 obj\n<< /Type /OutputIntent /S /GTS_PDFA2 /OutputConditionIdentifier (sRGB IEC61966-2.1) /RegistryName (http://www.color.org) /Info (sRGB IEC61966-2.1) /DestOutputProfile 7 0 R >>\nendobj\n",
+    );
+
+    // Object 7: Embedded compressed sRGB ICC profile
+    offsets[7] = pdf.len();
+    let obj7_hdr = format!(
+        "7 0 obj\n<< /N 3 /Length {} /Filter /FlateDecode >>\nstream\n",
+        icc_compressed.len()
+    );
+    pdf.extend_from_slice(obj7_hdr.as_bytes());
+    pdf.extend_from_slice(&icc_compressed);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 8\n0000000000 65535 f \n");
+    for &off in &offsets[1..=7] {
+        let entry = format!("{off:010} 00000 n \n");
+        pdf.extend_from_slice(entry.as_bytes());
+    }
+
+    let trailer = format!(
+        "trailer\n<< /Size 8 /Root 1 0 R /ID [<{file_id}><{file_id}>] >>\nstartxref\n{xref_offset}\n%%EOF\n"
+    );
+    pdf.extend_from_slice(trailer.as_bytes());
+
+    Ok(pdf)
+}
+
+fn build_content_stream(sheet: &DrawingSheet, overlay: SheetOverlay) -> Result<String, DrawError> {
+    let by_layer = group_sheet_curves_by_layer(sheet, overlay.curves);
+
+    let mut s = String::with_capacity(8192);
+    let _ = writeln!(s, "q");
+    let _ = writeln!(s, "1 J 1 j");
+    let scale_str = fmt_pdf_f64(MM_TO_PT);
+    let _ = writeln!(s, "{scale_str} 0 0 {scale_str} 0 0 cm");
+
+    for layer in LAYER_ORDER {
+        let Some(curves) = by_layer.get(&layer) else {
+            continue;
+        };
+        if curves.is_empty() {
+            continue;
+        }
+        write_layer_state(&mut s, layer);
+        for curve in curves {
+            write_pdf_curve(&mut s, curve)?;
+        }
+    }
+
+    if !overlay.texts.is_empty() {
+        write_layer_state(&mut s, DrawingLayer::Text);
+        for t in &overlay.texts {
+            write_stroked_text(&mut s, t);
+        }
+    }
+
+    let _ = writeln!(s, "Q");
+    Ok(s)
+}
+
+fn write_layer_state(out: &mut String, layer: DrawingLayer) {
+    let (r, g, b, w, dash) = match layer {
+        DrawingLayer::Visible => ("0.07", "0.09", "0.15", "0.35", "[] 0 d"),
+        DrawingLayer::Hidden => ("0.29", "0.33", "0.39", "0.18", "[3 2] 0 d"),
+        DrawingLayer::Center => ("0.86", "0.15", "0.15", "0.18", "[6 2 1 2] 0 d"),
+        DrawingLayer::BendUp => ("0.15", "0.39", "0.92", "0.25", "[4 2] 0 d"),
+        DrawingLayer::BendDown => ("0.92", "0.35", "0.05", "0.25", "[4 2 1 2] 0 d"),
+        DrawingLayer::Hatch => ("0.42", "0.45", "0.50", "0.15", "[] 0 d"),
+        DrawingLayer::Dim => ("0.01", "0.41", "0.63", "0.18", "[] 0 d"),
+        DrawingLayer::Gdt => ("0.49", "0.23", "0.93", "0.22", "[] 0 d"),
+        DrawingLayer::Border => ("0.07", "0.09", "0.15", "0.25", "[] 0 d"),
+        DrawingLayer::Text => ("0.07", "0.09", "0.15", "0.20", "[] 0 d"),
+    };
+    let _ = writeln!(out, "{r} {g} {b} RG {w} w {dash}");
+}
+
+fn write_pdf_curve(out: &mut String, curve: &ViewCurve2d) -> Result<(), DrawError> {
+    match curve {
+        ViewCurve2d::Line { a, b } => {
+            let _ = writeln!(
+                out,
+                "{} {} m {} {} l S",
+                fmt_pdf_f64(a[0]),
+                fmt_pdf_f64(a[1]),
+                fmt_pdf_f64(b[0]),
+                fmt_pdf_f64(b[1]),
+            );
+        }
+        ViewCurve2d::Circle { center, radius } => {
+            write_pdf_arc(out, *center, *radius, 0.0, TAU, true);
+        }
+        ViewCurve2d::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => {
+            if sweep.abs() <= 1e-9 {
+                return Ok(());
+            }
+            let closed = (sweep.abs() - TAU).abs() <= 1e-6;
+            write_pdf_arc(out, *center, *radius, *start_angle, *sweep, closed);
+        }
+        ViewCurve2d::Nurbs(nc) => {
+            let pts = sample_nurbs2d(nc)?;
+            if let Some(first) = pts.first() {
+                let _ = write!(out, "{} {} m", fmt_pdf_f64(first[0]), fmt_pdf_f64(first[1]));
+                for p in pts.iter().skip(1) {
+                    let _ = write!(out, " {} {} l", fmt_pdf_f64(p[0]), fmt_pdf_f64(p[1]));
+                }
+                let _ = writeln!(out, " S");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emits exact cubic Bezier arc segments with `kappa = 4/3 * tan(dtheta / 4)`.
+fn write_pdf_arc(
+    out: &mut String,
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+    closed: bool,
+) {
+    let n_segs = ((sweep.abs() / FRAC_PI_2).ceil() as usize).clamp(1, 16);
+    let dtheta = sweep / (n_segs as f64);
+    let kappa = (4.0 / 3.0) * (0.25 * dtheta).tan();
+
+    let p0 = [
+        center[0] + radius * start_angle.cos(),
+        center[1] + radius * start_angle.sin(),
+    ];
+    let _ = writeln!(out, "{} {} m", fmt_pdf_f64(p0[0]), fmt_pdf_f64(p0[1]));
+
+    for k in 0..n_segs {
+        let a0 = start_angle + (k as f64) * dtheta;
+        let a1 = a0 + dtheta;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let cp1 = [
+            center[0] + radius * (c0 - kappa * s0),
+            center[1] + radius * (s0 + kappa * c0),
+        ];
+        let cp2 = [
+            center[0] + radius * (c1 + kappa * s1),
+            center[1] + radius * (s1 - kappa * c1),
+        ];
+        let end = [center[0] + radius * c1, center[1] + radius * s1];
+        let _ = writeln!(
+            out,
+            "{} {} {} {} {} {} c",
+            fmt_pdf_f64(cp1[0]),
+            fmt_pdf_f64(cp1[1]),
+            fmt_pdf_f64(cp2[0]),
+            fmt_pdf_f64(cp2[1]),
+            fmt_pdf_f64(end[0]),
+            fmt_pdf_f64(end[1]),
+        );
+    }
+
+    if closed {
+        let _ = writeln!(out, "h S");
+    } else {
+        let _ = writeln!(out, "S");
+    }
+}
+
+fn write_stroked_text(out: &mut String, t: &SheetText) {
+    let h = t.height_mm;
+    let advance = 0.68 * h;
+    let glyph_w = 0.52 * h;
+    let char_count = t.text.chars().count();
+    let total_w = if char_count == 0 {
+        0.0
+    } else {
+        ((char_count - 1) as f64) * advance + glyph_w
+    };
+    let mut cursor_x = if t.align_center {
+        t.pos[0] - 0.5 * total_w
+    } else {
+        t.pos[0]
+    };
+    let base_y = t.pos[1];
+
+    let _ = writeln!(out, "{} w", fmt_pdf_f64((0.08 * h).clamp(0.10, 0.35)));
+    for ch in t.text.chars() {
+        let strokes = vector_glyph_strokes(ch);
+        for poly in strokes {
+            if let Some(&first) = poly.first() {
+                let _ = write!(
+                    out,
+                    "{} {} m",
+                    fmt_pdf_f64(cursor_x + first.0 * glyph_w),
+                    fmt_pdf_f64(base_y + first.1 * h),
+                );
+                for &pt in poly.iter().skip(1) {
+                    let _ = write!(
+                        out,
+                        " {} {} l",
+                        fmt_pdf_f64(cursor_x + pt.0 * glyph_w),
+                        fmt_pdf_f64(base_y + pt.1 * h),
+                    );
+                }
+                let _ = writeln!(out, " S");
+            }
+        }
+        cursor_x += advance;
+    }
+}
+
+type GlyphPoly = &'static [(f64, f64)];
+type GlyphDef = &'static [GlyphPoly];
+
+/// Self-contained normalized single-stroke geometric vector glyph table in `[0..1] x [0..1]`.
+fn vector_glyph_strokes(ch: char) -> GlyphDef {
+    match ch.to_ascii_uppercase() {
+        ' ' | '\t' | '\n' | '\r' => &[],
+        '0' => &[
+            &[
+                (0.15, 0.0),
+                (0.85, 0.0),
+                (1.0, 0.2),
+                (1.0, 0.8),
+                (0.85, 1.0),
+                (0.15, 1.0),
+                (0.0, 0.8),
+                (0.0, 0.2),
+                (0.15, 0.0),
+            ],
+            &[(0.1, 0.15), (0.9, 0.85)],
+        ],
+        '1' => &[
+            &[(0.2, 0.75), (0.5, 1.0), (0.5, 0.0)],
+            &[(0.15, 0.0), (0.85, 0.0)],
+        ],
+        '2' => &[&[
+            (0.0, 0.8),
+            (0.2, 1.0),
+            (0.8, 1.0),
+            (1.0, 0.8),
+            (1.0, 0.55),
+            (0.0, 0.0),
+            (1.0, 0.0),
+        ]],
+        '3' => &[&[
+            (0.0, 0.85),
+            (0.2, 1.0),
+            (0.8, 1.0),
+            (1.0, 0.8),
+            (1.0, 0.6),
+            (0.4, 0.5),
+            (1.0, 0.4),
+            (1.0, 0.2),
+            (0.8, 0.0),
+            (0.2, 0.0),
+            (0.0, 0.15),
+        ]],
+        '4' => &[&[(0.8, 0.0), (0.8, 1.0), (0.0, 0.3), (1.0, 0.3)]],
+        '5' => &[&[
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (0.0, 0.55),
+            (0.8, 0.55),
+            (1.0, 0.35),
+            (1.0, 0.15),
+            (0.8, 0.0),
+            (0.15, 0.0),
+            (0.0, 0.15),
+        ]],
+        '6' => &[&[
+            (0.9, 0.88),
+            (0.7, 1.0),
+            (0.25, 1.0),
+            (0.0, 0.75),
+            (0.0, 0.2),
+            (0.2, 0.0),
+            (0.8, 0.0),
+            (1.0, 0.2),
+            (1.0, 0.45),
+            (0.8, 0.6),
+            (0.0, 0.6),
+        ]],
+        '7' => &[&[(0.0, 1.0), (1.0, 1.0), (0.35, 0.0)]],
+        '8' => &[&[
+            (0.2, 0.52),
+            (0.0, 0.7),
+            (0.0, 0.85),
+            (0.2, 1.0),
+            (0.8, 1.0),
+            (1.0, 0.85),
+            (1.0, 0.7),
+            (0.8, 0.52),
+            (0.2, 0.52),
+            (0.0, 0.35),
+            (0.0, 0.15),
+            (0.2, 0.0),
+            (0.8, 0.0),
+            (1.0, 0.15),
+            (1.0, 0.35),
+            (0.8, 0.52),
+        ]],
+        '9' => &[&[
+            (1.0, 0.45),
+            (0.2, 0.45),
+            (0.0, 0.6),
+            (0.0, 0.85),
+            (0.2, 1.0),
+            (0.8, 1.0),
+            (1.0, 0.85),
+            (1.0, 0.2),
+            (0.75, 0.0),
+            (0.2, 0.0),
+        ]],
+        'A' => &[
+            &[(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)],
+            &[(0.2, 0.35), (0.8, 0.35)],
+        ],
+        'B' => &[
+            &[
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (0.75, 1.0),
+                (0.95, 0.85),
+                (0.95, 0.65),
+                (0.75, 0.52),
+                (0.0, 0.52),
+            ],
+            &[
+                (0.75, 0.52),
+                (1.0, 0.38),
+                (1.0, 0.15),
+                (0.75, 0.0),
+                (0.0, 0.0),
+            ],
+        ],
+        'C' => &[&[
+            (1.0, 0.85),
+            (0.8, 1.0),
+            (0.2, 1.0),
+            (0.0, 0.8),
+            (0.0, 0.2),
+            (0.2, 0.0),
+            (0.8, 0.0),
+            (1.0, 0.15),
+        ]],
+        'D' => &[&[
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (0.7, 1.0),
+            (1.0, 0.75),
+            (1.0, 0.25),
+            (0.7, 0.0),
+            (0.0, 0.0),
+        ]],
+        'E' => &[
+            &[(1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0)],
+            &[(0.0, 0.52), (0.75, 0.52)],
+        ],
+        'F' => &[
+            &[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+            &[(0.0, 0.52), (0.75, 0.52)],
+        ],
+        'G' => &[&[
+            (1.0, 0.85),
+            (0.8, 1.0),
+            (0.2, 1.0),
+            (0.0, 0.8),
+            (0.0, 0.2),
+            (0.2, 0.0),
+            (0.85, 0.0),
+            (1.0, 0.2),
+            (1.0, 0.45),
+            (0.55, 0.45),
+        ]],
+        'H' => &[
+            &[(0.0, 0.0), (0.0, 1.0)],
+            &[(1.0, 0.0), (1.0, 1.0)],
+            &[(0.0, 0.5), (1.0, 0.5)],
+        ],
+        'I' => &[
+            &[(0.2, 1.0), (0.8, 1.0)],
+            &[(0.5, 1.0), (0.5, 0.0)],
+            &[(0.2, 0.0), (0.8, 0.0)],
+        ],
+        'J' => &[
+            &[(0.2, 1.0), (0.9, 1.0)],
+            &[(0.8, 1.0), (0.8, 0.2), (0.6, 0.0), (0.2, 0.0), (0.0, 0.2)],
+        ],
+        'K' => &[
+            &[(0.0, 0.0), (0.0, 1.0)],
+            &[(1.0, 1.0), (0.0, 0.45), (1.0, 0.0)],
+        ],
+        'L' => &[&[(0.0, 1.0), (0.0, 0.0), (1.0, 0.0)]],
+        'M' => &[&[(0.0, 0.0), (0.0, 1.0), (0.5, 0.35), (1.0, 1.0), (1.0, 0.0)]],
+        'N' => &[&[(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]],
+        'O' => &[&[
+            (0.2, 0.0),
+            (0.8, 0.0),
+            (1.0, 0.2),
+            (1.0, 0.8),
+            (0.8, 1.0),
+            (0.2, 1.0),
+            (0.0, 0.8),
+            (0.0, 0.2),
+            (0.2, 0.0),
+        ]],
+        'P' => &[&[
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (0.8, 1.0),
+            (1.0, 0.85),
+            (1.0, 0.6),
+            (0.8, 0.48),
+            (0.0, 0.48),
+        ]],
+        'Q' => &[
+            &[
+                (0.2, 0.0),
+                (0.8, 0.0),
+                (1.0, 0.2),
+                (1.0, 0.8),
+                (0.8, 1.0),
+                (0.2, 1.0),
+                (0.0, 0.8),
+                (0.0, 0.2),
+                (0.2, 0.0),
+            ],
+            &[(0.6, 0.25), (1.0, 0.0)],
+        ],
+        'R' => &[
+            &[
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (0.8, 1.0),
+                (1.0, 0.85),
+                (1.0, 0.6),
+                (0.8, 0.48),
+                (0.0, 0.48),
+            ],
+            &[(0.45, 0.48), (1.0, 0.0)],
+        ],
+        'S' => &[&[
+            (1.0, 0.85),
+            (0.8, 1.0),
+            (0.2, 1.0),
+            (0.0, 0.85),
+            (0.0, 0.65),
+            (0.2, 0.52),
+            (0.8, 0.48),
+            (1.0, 0.35),
+            (1.0, 0.15),
+            (0.8, 0.0),
+            (0.2, 0.0),
+            (0.0, 0.15),
+        ]],
+        'T' => &[&[(0.0, 1.0), (1.0, 1.0)], &[(0.5, 1.0), (0.5, 0.0)]],
+        'U' => &[&[
+            (0.0, 1.0),
+            (0.0, 0.2),
+            (0.2, 0.0),
+            (0.8, 0.0),
+            (1.0, 0.2),
+            (1.0, 1.0),
+        ]],
+        'V' => &[&[(0.0, 1.0), (0.5, 0.0), (1.0, 1.0)]],
+        'W' => &[&[(0.0, 1.0), (0.25, 0.0), (0.5, 0.6), (0.75, 0.0), (1.0, 1.0)]],
+        'X' => &[&[(0.0, 0.0), (1.0, 1.0)], &[(0.0, 1.0), (1.0, 0.0)]],
+        'Y' => &[
+            &[(0.0, 1.0), (0.5, 0.48), (1.0, 1.0)],
+            &[(0.5, 0.48), (0.5, 0.0)],
+        ],
+        'Z' => &[&[(0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0)]],
+        '-' => &[&[(0.1, 0.5), (0.9, 0.5)]],
+        '+' => &[&[(0.1, 0.5), (0.9, 0.5)], &[(0.5, 0.15), (0.5, 0.85)]],
+        '.' => &[&[
+            (0.45, 0.0),
+            (0.55, 0.0),
+            (0.55, 0.1),
+            (0.45, 0.1),
+            (0.45, 0.0),
+        ]],
+        ',' => &[&[(0.55, 0.12), (0.4, -0.05)]],
+        ':' => &[&[(0.45, 0.7), (0.55, 0.7)], &[(0.45, 0.2), (0.55, 0.2)]],
+        '/' => &[&[(0.0, 0.0), (1.0, 1.0)]],
+        '|' => &[&[(0.5, 0.0), (0.5, 1.0)]],
+        '(' => &[&[(0.7, 1.0), (0.35, 0.7), (0.35, 0.3), (0.7, 0.0)]],
+        ')' => &[&[(0.3, 1.0), (0.65, 0.7), (0.65, 0.3), (0.3, 0.0)]],
+        '[' => &[&[(0.7, 1.0), (0.3, 1.0), (0.3, 0.0), (0.7, 0.0)]],
+        ']' => &[&[(0.3, 1.0), (0.7, 1.0), (0.7, 0.0), (0.3, 0.0)]],
+        '_' => &[&[(0.0, 0.0), (1.0, 0.0)]],
+        '°' => &[&[(0.3, 0.7), (0.7, 0.7), (0.7, 0.95), (0.3, 0.95), (0.3, 0.7)]],
+        '±' => &[
+            &[(0.1, 0.6), (0.9, 0.6)],
+            &[(0.5, 0.3), (0.5, 0.9)],
+            &[(0.1, 0.1), (0.9, 0.1)],
+        ],
+        'µ' | 'μ' => &[
+            &[(0.15, -0.2), (0.15, 0.7)],
+            &[(0.15, 0.15), (0.85, 0.15)],
+            &[(0.85, 0.7), (0.85, 0.0), (1.0, 0.0)],
+        ],
+        // Diameter Ø and GD&T geometric symbols
+        'Ø' | 'ø' | '∅' => &[
+            &[
+                (0.2, 0.1),
+                (0.8, 0.1),
+                (1.0, 0.3),
+                (1.0, 0.7),
+                (0.8, 0.9),
+                (0.2, 0.9),
+                (0.0, 0.7),
+                (0.0, 0.3),
+                (0.2, 0.1),
+            ],
+            &[(0.0, 0.0), (1.0, 1.0)],
+        ],
+        '⏤' => &[&[(0.0, 0.5), (1.0, 0.5)]],
+        '⏥' => &[&[
+            (0.0, 0.25),
+            (0.75, 0.25),
+            (1.0, 0.75),
+            (0.25, 0.75),
+            (0.0, 0.25),
+        ]],
+        '○' => &[&[
+            (0.2, 0.1),
+            (0.8, 0.1),
+            (1.0, 0.3),
+            (1.0, 0.7),
+            (0.8, 0.9),
+            (0.2, 0.9),
+            (0.0, 0.7),
+            (0.0, 0.3),
+            (0.2, 0.1),
+        ]],
+        '⌭' => &[
+            &[
+                (0.2, 0.2),
+                (0.8, 0.2),
+                (0.9, 0.5),
+                (0.8, 0.8),
+                (0.2, 0.8),
+                (0.1, 0.5),
+                (0.2, 0.2),
+            ],
+            &[(0.0, 0.1), (0.25, 0.9)],
+            &[(0.75, 0.1), (1.0, 0.9)],
+        ],
+        '⌒' => &[&[
+            (0.0, 0.25),
+            (0.25, 0.7),
+            (0.5, 0.85),
+            (0.75, 0.7),
+            (1.0, 0.25),
+        ]],
+        '⌓' => &[&[
+            (0.0, 0.25),
+            (0.25, 0.7),
+            (0.5, 0.85),
+            (0.75, 0.7),
+            (1.0, 0.25),
+            (0.0, 0.25),
+        ]],
+        '∥' => &[&[(0.15, 0.0), (0.45, 1.0)], &[(0.55, 0.0), (0.85, 1.0)]],
+        '⊥' => &[&[(0.0, 0.1), (1.0, 0.1)], &[(0.5, 0.1), (0.5, 0.95)]],
+        '∠' => &[&[(1.0, 0.9), (0.0, 0.1), (1.0, 0.1)]],
+        '⌖' => &[
+            &[(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8), (0.2, 0.2)],
+            &[(0.5, 0.0), (0.5, 1.0)],
+            &[(0.0, 0.5), (1.0, 0.5)],
+        ],
+        '◎' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.7), (0.3, 0.3)],
+        ],
+        '⌯' => &[
+            &[(0.0, 0.5), (1.0, 0.5)],
+            &[(0.2, 0.8), (0.8, 0.8)],
+            &[(0.2, 0.2), (0.8, 0.2)],
+        ],
+        '↗' => &[
+            &[(0.1, 0.1), (0.9, 0.9)],
+            &[(0.4, 0.9), (0.9, 0.9), (0.9, 0.4)],
+        ],
+        '⌰' => &[
+            &[(0.0, 0.1), (0.55, 0.9)],
+            &[(0.45, 0.1), (1.0, 0.9)],
+            &[(0.0, 0.1), (0.45, 0.1)],
+        ],
+        'Ⓜ' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[
+                (0.25, 0.25),
+                (0.25, 0.75),
+                (0.5, 0.45),
+                (0.75, 0.75),
+                (0.75, 0.25),
+            ],
+        ],
+        'Ⓛ' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[(0.3, 0.75), (0.3, 0.25), (0.75, 0.25)],
+        ],
+        'Ⓢ' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[
+                (0.7, 0.75),
+                (0.3, 0.75),
+                (0.3, 0.5),
+                (0.7, 0.5),
+                (0.7, 0.25),
+                (0.3, 0.25),
+            ],
+        ],
+        'Ⓟ' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[
+                (0.3, 0.25),
+                (0.3, 0.75),
+                (0.7, 0.75),
+                (0.7, 0.5),
+                (0.3, 0.5),
+            ],
+        ],
+        'Ⓕ' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[(0.3, 0.25), (0.3, 0.75), (0.7, 0.75)],
+            &[(0.3, 0.5), (0.6, 0.5)],
+        ],
+        'Ⓣ' => &[
+            &[(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9), (0.1, 0.1)],
+            &[(0.25, 0.75), (0.75, 0.75)],
+            &[(0.5, 0.75), (0.5, 0.25)],
+        ],
+        _ => &[&[(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8), (0.2, 0.2)]],
+    }
+}
+
+fn build_xmp_metadata(sheet: &DrawingSheet) -> String {
+    let title = xml_escape(&sheet.metadata.title);
+    let creator = xml_escape(&sheet.metadata.drawn_by);
+    let part_no = xml_escape(&sheet.metadata.part_number);
+    format!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+ <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+  <rdf:Description rdf:about=\"\"\n\
+    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n\
+    xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"\n\
+    xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"\n\
+    xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">\n\
+   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{part_no} - {title}</rdf:li></rdf:Alt></dc:title>\n\
+   <dc:creator><rdf:Seq><rdf:li>{creator}</rdf:li></rdf:Seq></dc:creator>\n\
+   <pdf:Producer>Calibr PDF/A-2b Vector Exporter</pdf:Producer>\n\
+   <xmp:CreatorTool>Calibr</xmp:CreatorTool>\n\
+   <pdfaid:part>2</pdfaid:part>\n\
+   <pdfaid:conformance>B</pdfaid:conformance>\n\
+  </rdf:Description>\n\
+ </rdf:RDF>\n\
+</x:xmpmeta>\n\
+<?xpacket end=\"w\"?>"
+    )
+}
+
+/// Constructs a valid ICC v2.1 sRGB display monitor profile for `/DestOutputProfile`.
+fn build_minimal_srgb_icc_profile() -> Vec<u8> {
+    let mut prof = vec![0u8; 128];
+    // Version 2.1.0, class 'mntr', color space 'RGB ', PCS 'XYZ '
+    prof[8..12].copy_from_slice(&0x0210_0000_u32.to_be_bytes());
+    prof[12..16].copy_from_slice(b"mntr");
+    prof[16..20].copy_from_slice(b"RGB ");
+    prof[20..24].copy_from_slice(b"XYZ ");
+    // Creation date 2025-01-01 00:00:00
+    prof[24..26].copy_from_slice(&2025_u16.to_be_bytes());
+    prof[26..28].copy_from_slice(&1_u16.to_be_bytes());
+    prof[28..30].copy_from_slice(&1_u16.to_be_bytes());
+    // Magic 'acsp'
+    prof[36..40].copy_from_slice(b"acsp");
+    // PCS illuminant D50 (0.9642, 1.0, 0.8249) in s15Fixed16
+    prof[68..72].copy_from_slice(&0x0000_F6D6_i32.to_be_bytes());
+    prof[72..76].copy_from_slice(&0x0001_0000_i32.to_be_bytes());
+    prof[76..80].copy_from_slice(&0x0000_D32D_i32.to_be_bytes());
+
+    // D65 media white point & Bradford-adapted D50 RGB primaries
+    let payloads = [
+        (*b"desc", build_icc_desc_tag(b"sRGB IEC61966-2.1\0")),
+        (*b"cprt", build_icc_text_tag(b"Public Domain\0")),
+        (*b"wtpt", build_icc_xyz_tag(0.9505, 1.0000, 1.0891)),
+        (*b"rXYZ", build_icc_xyz_tag(0.4361, 0.2225, 0.0139)),
+        (*b"gXYZ", build_icc_xyz_tag(0.3851, 0.7169, 0.0971)),
+        (*b"bXYZ", build_icc_xyz_tag(0.1431, 0.0606, 0.7141)),
+    ];
+    let trc = build_icc_curv_gamma22();
+
+    // 9 tags total (`desc`, `cprt`, `wtpt`, `rXYZ`, `gXYZ`, `bXYZ`, `rTRC`, `gTRC`, `bTRC`).
+    let tag_count = 9u32;
+    prof.extend_from_slice(&tag_count.to_be_bytes());
+    let dir_start = prof.len();
+    prof.resize(dir_start + (tag_count as usize) * 12, 0);
+
+    let mut cursor_tag = 0usize;
+    for (sig, data) in &payloads {
+        let off = prof.len() as u32;
+        let len = data.len() as u32;
+        let slot = dir_start + cursor_tag * 12;
+        prof[slot..slot + 4].copy_from_slice(sig);
+        prof[slot + 4..slot + 8].copy_from_slice(&off.to_be_bytes());
+        prof[slot + 8..slot + 12].copy_from_slice(&len.to_be_bytes());
+        prof.extend_from_slice(data);
+        while !prof.len().is_multiple_of(4) {
+            prof.push(0);
+        }
+        cursor_tag += 1;
+    }
+
+    let trc_off = prof.len() as u32;
+    let trc_len = trc.len() as u32;
+    for sig in [*b"rTRC", *b"gTRC", *b"bTRC"] {
+        let slot = dir_start + cursor_tag * 12;
+        prof[slot..slot + 4].copy_from_slice(&sig);
+        prof[slot + 4..slot + 8].copy_from_slice(&trc_off.to_be_bytes());
+        prof[slot + 8..slot + 12].copy_from_slice(&trc_len.to_be_bytes());
+        cursor_tag += 1;
+    }
+    prof.extend_from_slice(&trc);
+    while !prof.len().is_multiple_of(4) {
+        prof.push(0);
+    }
+
+    let total_size = prof.len() as u32;
+    prof[0..4].copy_from_slice(&total_size.to_be_bytes());
+    prof
+}
+
+fn build_icc_desc_tag(ascii_nul: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(90 + ascii_nul.len());
+    out.extend_from_slice(b"desc");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&(ascii_nul.len() as u32).to_be_bytes());
+    out.extend_from_slice(ascii_nul);
+    out.extend_from_slice(&0u32.to_be_bytes()); // unicode language code
+    out.extend_from_slice(&0u32.to_be_bytes()); // unicode count
+    out.extend_from_slice(&0u16.to_be_bytes()); // scriptcode
+    out.push(0); // scriptcode count
+    out.extend_from_slice(&[0u8; 67]);
+    out
+}
+
+fn build_icc_text_tag(ascii_nul: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + ascii_nul.len());
+    out.extend_from_slice(b"text");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(ascii_nul);
+    out
+}
+
+fn build_icc_xyz_tag(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    out.extend_from_slice(b"XYZ ");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    for v in [x, y, z] {
+        let fixed = (v * 65536.0).round() as i32;
+        out.extend_from_slice(&fixed.to_be_bytes());
+    }
+    out
+}
+
+fn build_icc_curv_gamma22() -> Vec<u8> {
+    let mut out = Vec::with_capacity(14);
+    out.extend_from_slice(b"curv");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&0x0233_u16.to_be_bytes());
+    out
+}
+
+fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, DrawError> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(data)
+        .map_err(|err| DrawError::Export(format!("PDF FlateDecode write failed: {err}")))?;
+    encoder
+        .finish()
+        .map_err(|err| DrawError::Export(format!("PDF FlateDecode finish failed: {err}")))
+}
+
+fn fmt_pdf_f64(x: f64) -> String {
+    let c = canon_f64(x);
+    let s = format!("{c:.5}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotations::PartMetadata;
+    use crate::view::ProjectionStandard;
+
+    #[test]
+    fn pdfa2b_export_is_deterministic_with_xmp_and_icc() -> Result<(), DrawError> {
+        let mut sheet = DrawingSheet::new(
+            crate::annotations::SheetSize::A3,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        sheet.revisions.push(crate::annotations::RevisionRow {
+            rev: "A".to_string(),
+            description: "INITIAL RELEASE".to_string(),
+            author: "ENG".to_string(),
+            date: "2026-01-15".to_string(),
+        });
+
+        let a = export_sheet_pdfa2b(&sheet)?;
+        let b = export_sheet_pdfa2b(&sheet)?;
+        assert_eq!(a, b);
+        assert!(a.starts_with(b"%PDF-1.7\n"));
+        assert!(a.ends_with(b"%%EOF\n"));
+        let txt = String::from_utf8_lossy(&a);
+        assert!(txt.contains("pdfaid:part>2</pdfaid:part"));
+        assert!(txt.contains("pdfaid:conformance>B</pdfaid:conformance"));
+        assert!(txt.contains("/GTS_PDFA2"));
+        assert!(txt.contains("/DestOutputProfile 7 0 R"));
+        assert!(!txt.contains("/Font"));
+        Ok(())
+    }
+}

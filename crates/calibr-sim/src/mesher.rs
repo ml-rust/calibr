@@ -617,9 +617,9 @@ pub fn generate_tet_mesh_from_solid(
         del.insert_point(v)?;
     }
 
-    // Recover every boundary edge and boundary triangle as actual tetrahedral edges/faces.
-    del.recover_boundary_edges(10)?;
-    del.recover_boundary_faces(12)?;
+    // Recover sharp B-Rep ridges and all boundary edges/faces as actual tetrahedral entities.
+    del.recover_boundary_edges(32)?;
+    del.recover_boundary_faces(64)?;
 
     // Extract strictly interior tets inside the closed surface membrane using solid-angle winding.
     let (raw_nodes, raw_tets, raw_surf_tris) = del.extract_interior_mesh()?;
@@ -1233,9 +1233,22 @@ fn generate_interior_points(
     let dy = (bmax[1] - bmin[1]).max(1e-6);
     let dz = (bmax[2] - bmin[2]).max(1e-6);
 
-    let nx = (dx / target_edge_mm).round().clamp(1.0, 32.0) as usize;
-    let ny = (dy / target_edge_mm).round().clamp(1.0, 32.0) as usize;
-    let nz = (dz / target_edge_mm).round().clamp(1.0, 32.0) as usize;
+    const MAX_AXIS_DIVS: f64 = 128.0;
+    const MAX_INTERIOR_GRID_BUDGET: f64 = 65_536.0;
+
+    let mut nx_f = (dx / target_edge_mm).round().clamp(1.0, MAX_AXIS_DIVS);
+    let mut ny_f = (dy / target_edge_mm).round().clamp(1.0, MAX_AXIS_DIVS);
+    let mut nz_f = (dz / target_edge_mm).round().clamp(1.0, MAX_AXIS_DIVS);
+    let total_cells = nx_f * ny_f * nz_f;
+    if total_cells > MAX_INTERIOR_GRID_BUDGET {
+        let scale = (MAX_INTERIOR_GRID_BUDGET / total_cells).cbrt();
+        nx_f = (nx_f * scale).floor().clamp(1.0, MAX_AXIS_DIVS);
+        ny_f = (ny_f * scale).floor().clamp(1.0, MAX_AXIS_DIVS);
+        nz_f = (nz_f * scale).floor().clamp(1.0, MAX_AXIS_DIVS);
+    }
+    let nx = nx_f as usize;
+    let ny = ny_f as usize;
+    let nz = nz_f as usize;
 
     let min_clearance_sq = (0.32 * target_edge_mm) * (0.32 * target_edge_mm);
     let tri_boxes: Vec<([f64; 3], [f64; 3])> = surf_tris
@@ -1841,24 +1854,161 @@ impl Delaunay3d {
         faces
     }
 
+    fn identify_sharp_ridge_edges(&self) -> BTreeSet<(usize, usize)> {
+        type EdgeIncidenceMap = BTreeMap<(usize, usize), Vec<(FaceId, [f64; 3])>>;
+        const COS_SHARP_DIHEDRAL: f64 = 0.866_025_403_784_438_6; // cos(30 deg)
+        let mut edge_inc: EdgeIncidenceMap = BTreeMap::new();
+        for &(tri, fid) in &self.surf_tris {
+            let n_raw = cross3(
+                sub3(self.pts[tri[1]], self.pts[tri[0]]),
+                sub3(self.pts[tri[2]], self.pts[tri[0]]),
+            );
+            let n_len = norm3(n_raw);
+            let normal = if n_len > 1e-15 {
+                scale3(n_raw, n_len.recip())
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edge_inc
+                    .entry(sorted_edge_key(a, b))
+                    .or_default()
+                    .push((fid, normal));
+            }
+        }
+
+        let mut ridges = BTreeSet::new();
+        for (ek, inc) in edge_inc {
+            if inc.len() >= 2 {
+                let mut is_ridge = false;
+                for i in 0..inc.len() {
+                    for j in (i + 1)..inc.len() {
+                        if inc[i].0 != inc[j].0 || dot3(inc[i].1, inc[j].1) < COS_SHARP_DIHEDRAL {
+                            is_ridge = true;
+                            break;
+                        }
+                    }
+                    if is_ridge {
+                        break;
+                    }
+                }
+                if is_ridge {
+                    ridges.insert(ek);
+                }
+            }
+        }
+        ridges
+    }
+
+    fn try_recover_edge_by_23_flip(
+        &mut self,
+        a: usize,
+        b: usize,
+        locked_edges: &BTreeSet<(usize, usize)>,
+    ) -> Result<bool, SimError> {
+        let pa = self.pts[a];
+        let pb = self.pts[b];
+        for t0 in 0..self.tets.len() {
+            if !self.tets[t0].alive {
+                continue;
+            }
+            let v0 = self.tets[t0].v;
+            let Some(k_a) = v0.iter().position(|&v| v == a) else {
+                continue;
+            };
+            let Some(t1) = self.tets[t0].nbr[k_a] else {
+                continue;
+            };
+            if !self.tets[t1].alive {
+                continue;
+            }
+            let v1 = self.tets[t1].v;
+            if !v1.contains(&b) {
+                continue;
+            }
+            let face = tet_opposite_face_oriented(v0, k_a);
+            let [p, q, r] = face;
+            if v1
+                .iter()
+                .filter(|&&vx| vx == p || vx == q || vx == r)
+                .count()
+                != 3
+            {
+                continue;
+            }
+            // Do not break any already-locked ridge edge.
+            if locked_edges.contains(&sorted_edge_key(p, q))
+                || locked_edges.contains(&sorted_edge_key(q, r))
+                || locked_edges.contains(&sorted_edge_key(r, p))
+            {
+                continue;
+            }
+            // Segment (a, b) must strictly pierce triangle (p, q, r) for a valid 2-3 flip.
+            if segment_crosses_triangle(pa, pb, self.pts[p], self.pts[q], self.pts[r])? {
+                let cands = [[a, b, p, q], [a, b, q, r], [a, b, r, p]];
+                let mut valid = true;
+                for &cand in &cands {
+                    if make_positive_tet(&self.pts, cand)?.is_none() {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid {
+                    let _created = self.replace_cavity(&[t0, t1], &cands)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn recover_boundary_edges(&mut self, max_rounds: usize) -> Result<(), SimError> {
+        let mut locked_ridges = BTreeSet::new();
         for _round in 0..max_rounds {
             let tet_edges = self.existing_edges();
-            let mut missing: Vec<(usize, usize)> = Vec::new();
+            let ridge_edges = self.identify_sharp_ridge_edges();
+            let mut missing_ridges: Vec<(usize, usize)> = Vec::new();
+            let mut missing_other: Vec<(usize, usize)> = Vec::new();
             let mut seen = BTreeSet::new();
             for (tri, _) in &self.surf_tris {
                 for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
                     let key = sorted_edge_key(a, b);
-                    if seen.insert(key) && !tet_edges.contains(&key) {
-                        missing.push(key);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    if tet_edges.contains(&key) {
+                        if ridge_edges.contains(&key) {
+                            locked_ridges.insert(key);
+                        }
+                    } else if ridge_edges.contains(&key) {
+                        missing_ridges.push(key);
+                    } else {
+                        missing_other.push(key);
                     }
                 }
             }
-            if missing.is_empty() {
+            if missing_ridges.is_empty() && missing_other.is_empty() {
                 return Ok(());
             }
 
-            for (a, b) in missing {
+            // Constrained 2-3 flip recovery for sharp B-Rep ridges before Steiner midpoint splitting.
+            let mut recovered_ridge_by_flip = false;
+            for &(a, b) in &missing_ridges {
+                if self.try_recover_edge_by_23_flip(a, b, &locked_ridges)? {
+                    locked_ridges.insert((a, b));
+                    recovered_ridge_by_flip = true;
+                }
+            }
+            if recovered_ridge_by_flip {
+                continue;
+            }
+
+            let to_split = if !missing_ridges.is_empty() {
+                missing_ridges
+            } else {
+                missing_other
+            };
+            for (a, b) in to_split {
                 let pa = self.pts[a];
                 let pb = self.pts[b];
                 let mid = [
@@ -1890,31 +2040,39 @@ impl Delaunay3d {
 
     fn recover_boundary_faces(&mut self, max_rounds: usize) -> Result<(), SimError> {
         let mut locked_edges_faces = BTreeSet::new();
-        for _round in 0..max_rounds {
+        let mut seen_flip_states: BTreeSet<Vec<[usize; 3]>> = BTreeSet::new();
+        let rounds = max_rounds.min(64);
+        for _round in 0..rounds {
             let tet_faces = self.existing_faces();
             let mut missing_indices = Vec::new();
+            let mut missing_keys = Vec::new();
             for (idx, &(tri, _)) in self.surf_tris.iter().enumerate() {
                 let fk = sorted_tri_key(tri[0], tri[1], tri[2]);
                 if tet_faces.contains(&fk) {
                     locked_edges_faces.insert(fk);
                 } else {
                     missing_indices.push(idx);
+                    missing_keys.push(fk);
                 }
             }
             if missing_indices.is_empty() {
                 return Ok(());
             }
+            missing_keys.sort_unstable();
 
-            // Try targeted 3-2 flips across edges piercing missing faces first.
-            let mut recovered_by_flip = false;
-            for &mi in &missing_indices {
-                let tri = self.surf_tris[mi].0;
-                if self.try_recover_face_by_32_flip(tri, &locked_edges_faces)? {
-                    recovered_by_flip = true;
+            // Adaptive 3-2 flip recovery with cycle detection: if the exact missing-face state
+            // repeats after flipping, skip flipping to break the cycle via conforming centroid split.
+            if seen_flip_states.insert(missing_keys) {
+                let mut recovered_by_flip = false;
+                for &mi in &missing_indices {
+                    let tri = self.surf_tris[mi].0;
+                    if self.try_recover_face_by_32_flip(tri, &locked_edges_faces)? {
+                        recovered_by_flip = true;
+                    }
                 }
-            }
-            if recovered_by_flip {
-                continue;
+                if recovered_by_flip {
+                    continue;
+                }
             }
 
             // Conforming midpoint/centroid split on still-missing boundary faces.

@@ -11,13 +11,14 @@ pub mod mesher;
 pub mod tolerance;
 
 pub use dfm::{DfmConfig, DfmFinding, DfmFindingKind, DfmReport, run_dfm_check};
-pub use error::SimError;
+pub use error::{CsrMatrix, SimError};
 pub use fcm::{FcmBoundaryCondition, FcmConfig, FcmResult, solve_immersed_fcm};
 pub use fea::{
     BucklingFeaResult, DirichletBc, FixedTemperatureBc, IsotropicMaterial, ModalFeaResult,
     NodalLoad, SimpConfig, SimpResult, StaticFeaResult, SurfaceHeatFlux, SurfaceTraction,
-    ThermalFeaResult, bridge_hex8_static_femr, check_boundary_conditions, solve_simp_topology,
-    solve_tet_buckling, solve_tet_modal, solve_tet_static, solve_tet_thermal,
+    ThermalFeaResult, assemble_tet_stiffness_csr, bridge_hex8_static_femr,
+    check_boundary_conditions, solve_simp_topology, solve_tet_buckling, solve_tet_modal,
+    solve_tet_static, solve_tet_thermal,
 };
 pub use handoff::{export_gmsh_msh41, export_inp};
 pub use mesher::{

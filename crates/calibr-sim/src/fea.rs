@@ -17,8 +17,8 @@ use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    SimError, check_finite_slice, check_float_dtype, cross3, dot3, invert_jac_3x3_t, norm3, scale3,
-    solve_spd_jacobi_numr, sub3, tensor_from_f64, tensor_to_f64,
+    CsrBuilder, CsrMatrix, SimError, check_finite_slice, check_float_dtype, cross3, dot3,
+    invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr, sub3, tensor_from_f64, tensor_to_f64,
 };
 use crate::mesher::{
     ElementOrder, TetMesh, sorted_edge_key, tet_det4, tet_gauss4, tet10_eval_jacobian,
@@ -488,8 +488,11 @@ where
         ));
     }
 
-    let k_ff = extract_submatrix(&k_global, n_dof, &free_dofs, &free_dofs);
-    let m_ff = extract_submatrix(&m_global, n_dof, &free_dofs, &free_dofs);
+    let global_to_free = build_global_to_free_map(n_dof, &free_dofs);
+    let k_ff_csr = k_global.extract_principal_submatrix(&free_dofs, &global_to_free);
+    let m_ff_csr = m_global.extract_principal_submatrix(&free_dofs, &global_to_free);
+    let k_ff = k_ff_csr.to_dense();
+    let m_ff = m_ff_csr.to_dense();
 
     let k_scale = (0..nf)
         .map(|i| k_ff[i * nf + i].abs())
@@ -541,17 +544,11 @@ where
     let mut frequencies_hz = Vec::with_capacity(keep);
     let mut mode_shapes = Vec::with_capacity(keep);
 
+    let mut m_phi = vec![0.0_f64; nf];
     for &(col, lambda) in pairs.iter().take(keep) {
         let mut phi_f: Vec<f64> = (0..nf).map(|row| phi_data[row * nf + col]).collect();
-        let mut m_norm = 0.0_f64;
-        for (i, &vi) in phi_f.iter().enumerate() {
-            let row_off = i * nf;
-            let mut row_dot = 0.0_f64;
-            for (j, &vj) in phi_f.iter().enumerate() {
-                row_dot += m_ff[row_off + j] * vj;
-            }
-            m_norm += vi * row_dot;
-        }
+        m_ff_csr.matvec(&phi_f, &mut m_phi)?;
+        let m_norm: f64 = phi_f.iter().zip(m_phi.iter()).map(|(&a, &b)| a * b).sum();
         if m_norm.is_finite() && m_norm > 0.0 {
             let inv_s = m_norm.sqrt().recip();
             for v in &mut phi_f {
@@ -703,11 +700,11 @@ where
     )?;
     let k_g_global = assemble_tet_geometric_stiffness(mesh, &d_mat, &full_u)?;
 
-    let k_ff = extract_submatrix(&k_global, n_dof, &free_dofs, &free_dofs);
-    let neg_kg_ff: Vec<f64> = extract_submatrix(&k_g_global, n_dof, &free_dofs, &free_dofs)
-        .into_iter()
-        .map(|v| -v)
-        .collect();
+    let global_to_free = build_global_to_free_map(n_dof, &free_dofs);
+    let k_ff_csr = k_global.extract_principal_submatrix(&free_dofs, &global_to_free);
+    let kg_ff_csr = k_g_global.extract_principal_submatrix(&free_dofs, &global_to_free);
+    let k_ff = k_ff_csr.to_dense();
+    let neg_kg_ff: Vec<f64> = kg_ff_csr.to_dense().into_iter().map(|v| -v).collect();
 
     let mut inv_sqrt_d = Vec::with_capacity(nf);
     for i in 0..nf {
@@ -1232,10 +1229,28 @@ pub(crate) fn partition_structural_dofs(
     (free, cons, u_c)
 }
 
+/// Assembles the global 3D linear-elastic stiffness matrix in Compressed Sparse Row (CSR) format.
+pub fn assemble_tet_stiffness_csr(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+) -> Result<CsrMatrix, SimError> {
+    validate_mesh_for_fea(mesh)?;
+    let d_mat = material.elasticity_matrix()?;
+    assemble_tet_stiffness(mesh, &d_mat, None)
+}
+
+fn build_global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Option<usize>> {
+    let mut map = vec![None; n_dof];
+    for (f_idx, &g_dof) in free.iter().enumerate() {
+        map[g_dof] = Some(f_idx);
+    }
+    map
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_partitioned_static<R>(
     client: &R::Client,
-    k_global: &[f64],
+    k_global: &CsrMatrix,
     f_global: &[f64],
     free: &[usize],
     cons: &[usize],
@@ -1256,37 +1271,26 @@ where
         return Ok((full_u, 0.0));
     }
 
-    let k_ff = extract_submatrix(k_global, n_dof, free, free);
+    let global_to_free = build_global_to_free_map(n_dof, free);
+    let k_ff = k_global.extract_principal_submatrix(free, &global_to_free);
     let mut rhs: Vec<f64> = free.iter().map(|&g| f_global[g]).collect();
 
     if !cons.is_empty() && u_c.iter().any(|&v| v != 0.0) {
-        let k_fc = extract_submatrix(k_global, n_dof, free, cons);
-        let nc = cons.len();
-        for (i, rhs_slot) in rhs.iter_mut().enumerate() {
-            let row_off = i * nc;
-            let mut shift = 0.0_f64;
-            for (j, &uc_j) in u_c.iter().enumerate() {
-                shift += k_fc[row_off + j] * uc_j;
-            }
-            *rhs_slot -= shift;
-        }
+        k_global.subtract_constrained_rhs(free, &full_u, &mut rhs);
     }
 
-    let u_f = solve_spd_jacobi_numr::<R>(client, &k_ff, &rhs, nf, dtype)?;
+    let u_f = solve_spd_csr_numr::<R>(client, &k_ff, &rhs, dtype)?;
     for (&g, &val) in free.iter().zip(u_f.iter()) {
         full_u[g] = val;
     }
 
-    let mut res_sq = 0.0_f64;
-    for (i, &rhs_i) in rhs.iter().enumerate() {
-        let row_off = i * nf;
-        let mut ku = 0.0_f64;
-        for (j, &uj) in u_f.iter().enumerate() {
-            ku += k_ff[row_off + j] * uj;
-        }
-        let diff = ku - rhs_i;
-        res_sq += diff * diff;
-    }
+    let mut ku = vec![0.0_f64; nf];
+    k_ff.matvec(&u_f, &mut ku)?;
+    let res_sq: f64 = ku
+        .iter()
+        .zip(rhs.iter())
+        .map(|(&kui, &rhsi)| (kui - rhsi) * (kui - rhsi))
+        .sum();
 
     Ok((full_u, res_sq.sqrt()))
 }
@@ -1337,17 +1341,6 @@ fn finalize_nodal_stress_average(nodal_sum: Vec<[f64; 6]>, nodal_cnt: Vec<usize>
         }
     }
     nodal_stress_mpa
-}
-
-fn extract_submatrix(mat: &[f64], dim: usize, rows: &[usize], cols: &[usize]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(rows.len() * cols.len());
-    for &r in rows {
-        let row_off = r * dim;
-        for &c in cols {
-            out.push(mat[row_off + c]);
-        }
-    }
-    out
 }
 
 fn tet4_linear_grads(coords: &[[f64; 3]; 4]) -> Result<(f64, [[f64; 3]; 4]), SimError> {
@@ -1488,15 +1481,15 @@ fn assemble_tet_stiffness(
     mesh: &TetMesh,
     d_mat: &[[f64; 6]; 6],
     scales: Option<&[f64]>,
-) -> Result<Vec<f64>, SimError> {
+) -> Result<CsrMatrix, SimError> {
     let n_dof = mesh.nodes.len() * 3;
-    let mut k_global = vec![0.0_f64; n_dof * n_dof];
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
     for (ei, elem) in mesh.elements.iter().enumerate() {
         let (ke, _, _) = tet_element_stiffness(mesh, elem, d_mat)?;
         let scale = scales.map_or(1.0, |s| s[ei]);
-        scatter_element_matrix(elem, &ke, scale, 3, n_dof, &mut k_global);
+        scatter_element_matrix_csr(elem, &ke, scale, 3, &mut builder);
     }
-    Ok(k_global)
+    Ok(builder.build())
 }
 
 struct PrecomputedTetElements {
@@ -1530,21 +1523,20 @@ fn assemble_tet_stiffness_from_precomputed(
     kes: &[Vec<f64>],
     scales: &[f64],
     n_dof: usize,
-) -> Vec<f64> {
-    let mut k_global = vec![0.0_f64; n_dof * n_dof];
+) -> CsrMatrix {
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
     for (ei, elem) in elements.iter().enumerate() {
-        scatter_element_matrix(elem, &kes[ei], scales[ei], 3, n_dof, &mut k_global);
+        scatter_element_matrix_csr(elem, &kes[ei], scales[ei], 3, &mut builder);
     }
-    k_global
+    builder.build()
 }
 
-fn scatter_element_matrix(
+fn scatter_element_matrix_csr(
     elem: &[usize],
     ke: &[f64],
     scale: f64,
     dofs_per_node: usize,
-    global_dim: usize,
-    global_mat: &mut [f64],
+    builder: &mut CsrBuilder,
 ) {
     let nen = elem.len();
     let edof = nen * dofs_per_node;
@@ -1553,22 +1545,21 @@ fn scatter_element_matrix(
         for da in 0..dofs_per_node {
             let la = a * dofs_per_node + da;
             let ga = ga_base + da;
-            let g_row = ga * global_dim;
             let l_row = la * edof;
             for (b, &nb) in elem.iter().enumerate() {
                 let gb_base = nb * dofs_per_node;
                 for db in 0..dofs_per_node {
                     let lb = b * dofs_per_node + db;
-                    global_mat[g_row + gb_base + db] += scale * ke[l_row + lb];
+                    builder.add(ga, gb_base + db, scale * ke[l_row + lb]);
                 }
             }
         }
     }
 }
 
-fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<Vec<f64>, SimError> {
+fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<CsrMatrix, SimError> {
     let n_dof = mesh.nodes.len() * 3;
-    let mut m_global = vec![0.0_f64; n_dof * n_dof];
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
 
     match mesh.order {
         ElementOrder::Tet4 => {
@@ -1591,7 +1582,7 @@ fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<Ve
                     for (b, &nb) in elem.iter().enumerate() {
                         let w = if a == b { diag } else { off };
                         for d in 0..3 {
-                            m_global[(3 * na + d) * n_dof + (3 * nb + d)] += w;
+                            builder.add(3 * na + d, 3 * nb + d, w);
                         }
                     }
                 }
@@ -1628,9 +1619,9 @@ fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<Ve
                         for d in 0..3 {
                             let gi = 3 * elem[i] + d;
                             let gj = 3 * elem[j] + d;
-                            m_global[gi * n_dof + gj] += val;
+                            builder.add(gi, gj, val);
                             if i != j {
-                                m_global[gj * n_dof + gi] += val;
+                                builder.add(gj, gi, val);
                             }
                         }
                     }
@@ -1638,12 +1629,12 @@ fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<Ve
             }
         }
     }
-    Ok(m_global)
+    Ok(builder.build())
 }
 
-fn assemble_tet_thermal_conductivity(mesh: &TetMesh, k_w_mmk: f64) -> Result<Vec<f64>, SimError> {
+fn assemble_tet_thermal_conductivity(mesh: &TetMesh, k_w_mmk: f64) -> Result<CsrMatrix, SimError> {
     let n_nodes = mesh.nodes.len();
-    let mut k_global = vec![0.0_f64; n_nodes * n_nodes];
+    let mut builder = CsrBuilder::new(n_nodes, n_nodes);
 
     for elem in &mesh.elements {
         match mesh.order {
@@ -1657,7 +1648,7 @@ fn assemble_tet_thermal_conductivity(mesh: &TetMesh, k_w_mmk: f64) -> Result<Vec
                 let c = k_w_mmk * vol;
                 for i in 0..4 {
                     for j in 0..4 {
-                        k_global[elem[i] * n_nodes + elem[j]] += c * dot3(grads[i], grads[j]);
+                        builder.add(elem[i], elem[j], c * dot3(grads[i], grads[j]));
                     }
                 }
             }
@@ -1676,24 +1667,24 @@ fn assemble_tet_thermal_conductivity(mesh: &TetMesh, k_w_mmk: f64) -> Result<Vec
                     let c = k_w_mmk * det_j * w_ref;
                     for i in 0..10 {
                         for j in 0..10 {
-                            k_global[elem[i] * n_nodes + elem[j]] += c * dot3(grads[i], grads[j]);
+                            builder.add(elem[i], elem[j], c * dot3(grads[i], grads[j]));
                         }
                     }
                 }
             }
         }
     }
-    Ok(k_global)
+    Ok(builder.build())
 }
 
 fn assemble_tet_geometric_stiffness(
     mesh: &TetMesh,
     d_mat: &[[f64; 6]; 6],
     full_u: &[f64],
-) -> Result<Vec<f64>, SimError> {
+) -> Result<CsrMatrix, SimError> {
     let n_nodes = mesh.nodes.len();
     let n_dof = n_nodes * 3;
-    let mut k_g = vec![0.0_f64; n_dof * n_dof];
+    let mut builder = CsrBuilder::new(n_dof, n_dof);
     let max_nen = mesh.elements.iter().map(Vec::len).max().unwrap_or(0);
     let mut u_e = vec![0.0_f64; max_nen * 3];
     let mut kg_scalar = vec![0.0_f64; max_nen * max_nen];
@@ -1742,12 +1733,12 @@ fn assemble_tet_geometric_stiffness(
             for j in 0..nen {
                 let val = kg_slice[i * nen + j];
                 for d in 0..3 {
-                    k_g[(3 * elem[i] + d) * n_dof + (3 * elem[j] + d)] += val;
+                    builder.add(3 * elem[i] + d, 3 * elem[j] + d, val);
                 }
             }
         }
     }
-    Ok(k_g)
+    Ok(builder.build())
 }
 
 fn accumulate_geom_stiff_gp(

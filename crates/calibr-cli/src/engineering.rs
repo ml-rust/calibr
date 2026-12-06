@@ -125,6 +125,165 @@ impl CliMaterial {
     }
 }
 
+/// Supported compute runtime backends for `calibr fea` and `calibr dfm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBackend {
+    /// CPU runtime backend.
+    Cpu,
+    /// WebGPU runtime backend (requires `--features wgpu`).
+    Wgpu,
+    /// CUDA runtime backend (requires `--features cuda`).
+    Cuda,
+}
+
+impl CliBackend {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Wgpu => "wgpu",
+            Self::Cuda => "cuda",
+        }
+    }
+
+    fn validate_available(self) -> Result<(), CliError> {
+        match self {
+            Self::Cpu => Ok(()),
+            Self::Wgpu => {
+                #[cfg(feature = "wgpu")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "wgpu"))]
+                {
+                    Err(CliError::InvalidArgs(
+                        "backend `wgpu` is not enabled in this build; rebuild with `--features wgpu` or use `--backend cpu`"
+                            .to_string(),
+                    ))
+                }
+            }
+            Self::Cuda => {
+                #[cfg(feature = "cuda")]
+                {
+                    Ok(())
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    Err(CliError::InvalidArgs(
+                        "backend `cuda` is not enabled in this build; rebuild with `--features cuda` or use `--backend cpu`"
+                            .to_string(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Axis-aligned bounding-box boundary plane selector for `calibr fea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBoundaryAxis {
+    /// Minimum-X boundary plane.
+    #[value(name = "x-min")]
+    XMin,
+    /// Maximum-X boundary plane.
+    #[value(name = "x-max")]
+    XMax,
+    /// Minimum-Y boundary plane.
+    #[value(name = "y-min")]
+    YMin,
+    /// Maximum-Y boundary plane.
+    #[value(name = "y-max")]
+    YMax,
+    /// Minimum-Z boundary plane.
+    #[value(name = "z-min")]
+    ZMin,
+    /// Maximum-Z boundary plane.
+    #[value(name = "z-max")]
+    ZMax,
+}
+
+impl CliBoundaryAxis {
+    const fn set_name(self) -> &'static str {
+        match self {
+            Self::XMin => "x_min",
+            Self::XMax => "x_max",
+            Self::YMin => "y_min",
+            Self::YMax => "y_max",
+            Self::ZMin => "z_min",
+            Self::ZMax => "z_max",
+        }
+    }
+
+    const fn axis_index(self) -> usize {
+        match self {
+            Self::XMin | Self::XMax => 0,
+            Self::YMin | Self::YMax => 1,
+            Self::ZMin | Self::ZMax => 2,
+        }
+    }
+
+    const fn is_max(self) -> bool {
+        matches!(self, Self::XMax | Self::YMax | Self::ZMax)
+    }
+
+    const fn opposite(self) -> Self {
+        match self {
+            Self::XMin => Self::XMax,
+            Self::XMax => Self::XMin,
+            Self::YMin => Self::YMax,
+            Self::YMax => Self::YMin,
+            Self::ZMin => Self::ZMax,
+            Self::ZMax => Self::ZMin,
+        }
+    }
+
+    const fn default_inward_load_dir(self) -> [f64; 3] {
+        match self {
+            Self::XMin => [1.0, 0.0, 0.0],
+            Self::XMax => [-1.0, 0.0, 0.0],
+            Self::YMin => [0.0, 1.0, 0.0],
+            Self::YMax => [0.0, -1.0, 0.0],
+            Self::ZMin => [0.0, 0.0, 1.0],
+            Self::ZMax => [0.0, 0.0, -1.0],
+        }
+    }
+}
+
+/// Cardinal load force direction vector for `calibr fea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliLoadDir {
+    /// Positive X axis `[1, 0, 0]`.
+    #[value(name = "x")]
+    PosX,
+    /// Positive Y axis `[0, 1, 0]`.
+    #[value(name = "y")]
+    PosY,
+    /// Positive Z axis `[0, 0, 1]`.
+    #[value(name = "z")]
+    PosZ,
+    /// Negative X axis `[-1, 0, 0]`.
+    #[value(name = "-x")]
+    NegX,
+    /// Negative Y axis `[0, -1, 0]`.
+    #[value(name = "-y")]
+    NegY,
+    /// Negative Z axis `[0, 0, -1]`.
+    #[value(name = "-z")]
+    NegZ,
+}
+
+impl CliLoadDir {
+    const fn unit_vector(self) -> [f64; 3] {
+        match self {
+            Self::PosX => [1.0, 0.0, 0.0],
+            Self::PosY => [0.0, 1.0, 0.0],
+            Self::PosZ => [0.0, 0.0, 1.0],
+            Self::NegX => [-1.0, 0.0, 0.0],
+            Self::NegY => [0.0, -1.0, 0.0],
+            Self::NegZ => [0.0, 0.0, -1.0],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrawOutputFormat {
     Svg,
@@ -237,6 +396,8 @@ pub struct DfmBodyReport {
 pub struct DfmReportSummary {
     /// Source `.calibr` document path.
     pub input: String,
+    /// Active compute backend (`cpu`, `wgpu`, or `cuda`).
+    pub backend: String,
     /// `true` when every evaluated body passed all DFM checks.
     pub passed: bool,
     /// Active DFM limits used for inspection.
@@ -256,6 +417,8 @@ pub struct DfmReportSummary {
 pub struct FeaReport {
     /// Source `.calibr` document path.
     pub input: String,
+    /// Active compute backend (`cpu`, `wgpu`, or `cuda`).
+    pub backend: String,
     /// Evaluated primary body identifier.
     pub body_id: u64,
     /// Evaluated primary body name.
@@ -515,8 +678,10 @@ pub fn cmd_dfm(
     min_wall: Option<f64>,
     min_draft_deg: Option<f64>,
     max_aspect: Option<f64>,
+    backend: CliBackend,
     json: bool,
 ) -> Result<String, CliError> {
+    backend.validate_available()?;
     let mut cfg = DfmConfig::default();
     if let Some(v) = min_wall {
         if !v.is_finite() || v <= 0.0 {
@@ -599,6 +764,7 @@ pub fn cmd_dfm(
 
     let report = DfmReportSummary {
         input: input.display().to_string(),
+        backend: backend.as_str().to_string(),
         passed: all_passed,
         config: cfg,
         total_faces_checked,
@@ -648,10 +814,15 @@ pub fn cmd_fea(
     material: CliMaterial,
     load_n: f64,
     max_edge_mm: Option<f64>,
+    backend: CliBackend,
+    fix_axis: Option<CliBoundaryAxis>,
+    load_axis: Option<CliBoundaryAxis>,
+    load_dir_flag: Option<CliLoadDir>,
     export_msh: Option<&Path>,
     export_inp_path: Option<&Path>,
     json: bool,
 ) -> Result<String, CliError> {
+    backend.validate_available()?;
     if !load_n.is_finite() || load_n <= 0.0 {
         return Err(CliError::InvalidArgs(format!(
             "load-n must be finite and positive, got {load_n}"
@@ -686,7 +857,7 @@ pub fn cmd_fea(
     )?;
 
     let (fixed_name, loaded_name, fixed_nodes, load_nodes, load_dir) =
-        select_boundary_node_sets(&mesh.nodes)?;
+        select_boundary_node_sets(&mesh.nodes, fix_axis, load_axis, load_dir_flag)?;
     mesh.named_sets
         .insert(fixed_name.to_string(), fixed_nodes.clone());
     mesh.named_sets
@@ -742,6 +913,7 @@ pub fn cmd_fea(
 
     let report = FeaReport {
         input: input.display().to_string(),
+        backend: backend.as_str().to_string(),
         body_id: body.id.0,
         body_name: body.name.clone(),
         material: material.as_str().to_string(),
@@ -880,7 +1052,31 @@ type BoundarySelection = (
     [f64; 3],
 );
 
-fn select_boundary_node_sets(nodes: &[[f64; 3]]) -> Result<BoundarySelection, CliError> {
+fn select_nodes_on_axis_plane(
+    nodes: &[[f64; 3]],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+    axis: CliBoundaryAxis,
+) -> BTreeSet<usize> {
+    let d = axis.axis_index();
+    let span = (bmax[d] - bmin[d]).abs();
+    let tol = (span * 1e-4).max(1e-4);
+    let target = if axis.is_max() { bmax[d] } else { bmin[d] };
+    let mut selected = BTreeSet::new();
+    for (idx, p) in nodes.iter().enumerate() {
+        if (p[d] - target).abs() <= tol {
+            selected.insert(idx);
+        }
+    }
+    selected
+}
+
+fn select_boundary_node_sets(
+    nodes: &[[f64; 3]],
+    fix_axis: Option<CliBoundaryAxis>,
+    load_axis: Option<CliBoundaryAxis>,
+    load_dir_flag: Option<CliLoadDir>,
+) -> Result<BoundarySelection, CliError> {
     if nodes.is_empty() {
         return Err(CliError::CheckFailed(
             "generated tetrahedral mesh contains zero nodes".to_string(),
@@ -896,36 +1092,67 @@ fn select_boundary_node_sets(nodes: &[[f64; 3]]) -> Result<BoundarySelection, Cl
         }
     }
 
-    let span_z = (bmax[2] - bmin[2]).abs();
-    let tol_z = (span_z * 1e-4).max(1e-4);
-    let mut z_min = BTreeSet::new();
-    let mut z_max = BTreeSet::new();
-    for (idx, p) in nodes.iter().enumerate() {
-        if (p[2] - bmin[2]).abs() <= tol_z {
-            z_min.insert(idx);
+    if fix_axis.is_some() || load_axis.is_some() {
+        let resolved_fix = fix_axis
+            .or_else(|| load_axis.map(CliBoundaryAxis::opposite))
+            .unwrap_or(CliBoundaryAxis::ZMin);
+        let resolved_load = load_axis.unwrap_or_else(|| resolved_fix.opposite());
+        if resolved_fix == resolved_load {
+            return Err(CliError::InvalidArgs(format!(
+                "fix-axis and load-axis must be distinct, got `{}` for both",
+                resolved_fix.set_name()
+            )));
         }
-        if (p[2] - bmax[2]).abs() <= tol_z {
-            z_max.insert(idx);
+        let fixed_nodes = select_nodes_on_axis_plane(nodes, bmin, bmax, resolved_fix);
+        let load_nodes = select_nodes_on_axis_plane(nodes, bmin, bmax, resolved_load);
+        if fixed_nodes.len() < 3 {
+            return Err(CliError::CheckFailed(format!(
+                "boundary plane `{}` has fewer than 3 nodes ({})",
+                resolved_fix.set_name(),
+                fixed_nodes.len()
+            )));
         }
-    }
-    if z_min.len() >= 3 && !z_max.is_empty() && z_min.is_disjoint(&z_max) {
-        return Ok(("z_min", "z_max", z_min, z_max, [0.0, 0.0, -1.0]));
+        if load_nodes.is_empty() {
+            return Err(CliError::CheckFailed(format!(
+                "boundary plane `{}` matched zero nodes",
+                resolved_load.set_name()
+            )));
+        }
+        if !fixed_nodes.is_disjoint(&load_nodes) {
+            return Err(CliError::InvalidArgs(format!(
+                "boundary planes `{}` and `{}` share nodes; choose disjoint faces",
+                resolved_fix.set_name(),
+                resolved_load.set_name()
+            )));
+        }
+        let dir = load_dir_flag
+            .map(CliLoadDir::unit_vector)
+            .unwrap_or_else(|| resolved_load.default_inward_load_dir());
+        return Ok((
+            resolved_fix.set_name(),
+            resolved_load.set_name(),
+            fixed_nodes,
+            load_nodes,
+            dir,
+        ));
     }
 
-    let span_x = (bmax[0] - bmin[0]).abs();
-    let tol_x = (span_x * 1e-4).max(1e-4);
-    let mut x_min = BTreeSet::new();
-    let mut x_max = BTreeSet::new();
-    for (idx, p) in nodes.iter().enumerate() {
-        if (p[0] - bmin[0]).abs() <= tol_x {
-            x_min.insert(idx);
-        }
-        if (p[0] - bmax[0]).abs() <= tol_x {
-            x_max.insert(idx);
-        }
+    let z_min = select_nodes_on_axis_plane(nodes, bmin, bmax, CliBoundaryAxis::ZMin);
+    let z_max = select_nodes_on_axis_plane(nodes, bmin, bmax, CliBoundaryAxis::ZMax);
+    if z_min.len() >= 3 && !z_max.is_empty() && z_min.is_disjoint(&z_max) {
+        let dir = load_dir_flag
+            .map(CliLoadDir::unit_vector)
+            .unwrap_or([0.0, 0.0, -1.0]);
+        return Ok(("z_min", "z_max", z_min, z_max, dir));
     }
+
+    let x_min = select_nodes_on_axis_plane(nodes, bmin, bmax, CliBoundaryAxis::XMin);
+    let x_max = select_nodes_on_axis_plane(nodes, bmin, bmax, CliBoundaryAxis::XMax);
     if x_min.len() >= 3 && !x_max.is_empty() && x_min.is_disjoint(&x_max) {
-        return Ok(("x_min", "x_max", x_min, x_max, [-1.0, 0.0, 0.0]));
+        let dir = load_dir_flag
+            .map(CliLoadDir::unit_vector)
+            .unwrap_or([-1.0, 0.0, 0.0]);
+        return Ok(("x_min", "x_max", x_min, x_max, dir));
     }
 
     Err(CliError::CheckFailed(
@@ -1200,6 +1427,103 @@ mod tests {
         assert_eq!(r1["id"], serde_json::json!(10));
         assert_eq!(r2["id"], serde_json::json!(11));
         assert_eq!(r2["result"]["isError"], serde_json::json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_fea_flexible_bc_and_backend_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("fea_bc")?;
+        let part_path = guard.0.join("cantilever.calibr");
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "active_config 1\n",
+            "param width = 60 mm\n",
+            "param depth = 12 mm\n",
+            "param height = 10 mm\n",
+            "body 1 \"Cantilever\"\n",
+            "feature 1 box \"Beam\" body=1 {\n",
+            "    width = width\n",
+            "    depth = depth\n",
+            "    height = height\n",
+            "}\n",
+            "config 1 \"Default\" {\n",
+            "}\n",
+        );
+        fs::write(&part_path, src)?;
+
+        let fea_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--material",
+            "steel",
+            "--load-n",
+            "100.0",
+            "--max-edge-mm",
+            "15.0",
+            "--backend",
+            "cpu",
+            "--fix-axis",
+            "x-min",
+            "--load-axis",
+            "x-max",
+            "--load-dir",
+            "-z",
+            "--json",
+        ])?;
+        let fea_json = dispatch(fea_cli)?;
+        let parsed: serde_json::Value = serde_json::from_str(&fea_json)?;
+        assert_eq!(parsed["backend"], serde_json::json!("cpu"));
+        assert_eq!(parsed["fixed_face"], serde_json::json!("x_min"));
+        assert_eq!(parsed["loaded_face"], serde_json::json!("x_max"));
+        let max_disp = parsed["max_displacement_mm"]
+            .as_f64()
+            .ok_or("missing max_displacement_mm")?;
+        let res = parsed["equilibrium_residual"]
+            .as_f64()
+            .ok_or("missing equilibrium_residual")?;
+        assert!(max_disp > 0.0 && max_disp.is_finite());
+        assert!(res < 1e-5);
+
+        // Verify disabled GPU backends return actionable errors on both `fea` and `dfm`.
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let wgpu_fea = Cli::try_parse_from([
+                "calibr",
+                "fea",
+                &part_path.display().to_string(),
+                "--backend",
+                "wgpu",
+            ])?;
+            let err = dispatch(wgpu_fea).err().ok_or("expected wgpu fea error")?;
+            assert!(err.to_string().contains("--features wgpu"));
+
+            let wgpu_dfm = Cli::try_parse_from([
+                "calibr",
+                "dfm",
+                &part_path.display().to_string(),
+                "--backend",
+                "wgpu",
+            ])?;
+            let err_dfm = dispatch(wgpu_dfm).err().ok_or("expected wgpu dfm error")?;
+            assert!(err_dfm.to_string().contains("--features wgpu"));
+        }
+
+        #[cfg(not(feature = "cuda"))]
+        {
+            let cuda_fea = Cli::try_parse_from([
+                "calibr",
+                "fea",
+                &part_path.display().to_string(),
+                "--backend",
+                "cuda",
+            ])?;
+            let err = dispatch(cuda_fea).err().ok_or("expected cuda fea error")?;
+            assert!(err.to_string().contains("--features cuda"));
+        }
+
         Ok(())
     }
 }

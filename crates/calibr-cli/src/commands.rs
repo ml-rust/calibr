@@ -20,7 +20,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::engineering::{CliDrawingStandard, CliMaterial, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp};
+use crate::engineering::{
+    CliBackend, CliBoundaryAxis, CliDrawingStandard, CliLoadDir, CliMaterial, cmd_dfm, cmd_draw,
+    cmd_fea, cmd_mcp,
+};
 
 /// Top-level command-line interface for headless Calibr parametric CAD operations.
 #[derive(Debug, Parser)]
@@ -160,6 +163,9 @@ pub enum Command {
         /// Maximum allowed pocket or hole aspect ratio (L/D).
         #[arg(long)]
         max_aspect: Option<f64>,
+        /// Compute runtime backend (`cpu`, `wgpu`, or `cuda`).
+        #[arg(long, value_enum, default_value_t = CliBackend::Cpu)]
+        backend: CliBackend,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -177,6 +183,18 @@ pub enum Command {
         /// Maximum target tetrahedral edge length in millimetres.
         #[arg(long)]
         max_edge_mm: Option<f64>,
+        /// Compute runtime backend (`cpu`, `wgpu`, or `cuda`).
+        #[arg(long, value_enum, default_value_t = CliBackend::Cpu)]
+        backend: CliBackend,
+        /// Boundary plane to fix (`x-min`, `x-max`, `y-min`, `y-max`, `z-min`, or `z-max`).
+        #[arg(long, value_enum)]
+        fix_axis: Option<CliBoundaryAxis>,
+        /// Boundary plane to load (`x-min`, `x-max`, `y-min`, `y-max`, `z-min`, or `z-max`).
+        #[arg(long, value_enum)]
+        load_axis: Option<CliBoundaryAxis>,
+        /// Load force direction (`x`, `y`, `z`, `-x`, `-y`, or `-z`).
+        #[arg(long, value_enum, allow_hyphen_values = true)]
+        load_dir: Option<CliLoadDir>,
         /// Optional output path for MSH 4.1 mesh export.
         #[arg(long)]
         export_msh: Option<PathBuf>,
@@ -525,13 +543,18 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             min_wall,
             min_draft_deg,
             max_aspect,
+            backend,
             json,
-        } => cmd_dfm(&input, min_wall, min_draft_deg, max_aspect, json),
+        } => cmd_dfm(&input, min_wall, min_draft_deg, max_aspect, backend, json),
         Command::Fea {
             input,
             material,
             load_n,
             max_edge_mm,
+            backend,
+            fix_axis,
+            load_axis,
+            load_dir,
             export_msh,
             export_inp,
             json,
@@ -540,6 +563,10 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             material,
             load_n,
             max_edge_mm,
+            backend,
+            fix_axis,
+            load_axis,
+            load_dir,
             export_msh.as_deref(),
             export_inp.as_deref(),
             json,

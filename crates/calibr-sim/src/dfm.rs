@@ -224,8 +224,7 @@ where
             Surface::Nurbs(ns) => {
                 let (u0, u1) = ns.domain_u();
                 let (v0, v1) = ns.domain_v();
-                if let Some(r_conc) =
-                    nurbs_min_concave_radius(face, 0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                if let Some(r_conc) = nurbs_grid_min_concave_radius(face, u0, u1, v0, v1, 5, 5)
                     && r_conc < cfg.min_internal_radius_mm
                 {
                     findings.push(DfmFinding {
@@ -244,9 +243,10 @@ where
         }
     }
 
-    // 2. Build stratified sample set across all faces (capped cleanly so tensor ops stay < 2 ms).
+    // 2. Build adaptive area-weighted sample set across all faces (up to 2,048 points).
+    const MAX_DFM_SAMPLES: usize = 2_048;
     let (sample_pts, sample_normals, sample_faces) =
-        collect_face_samples(&face_ids, &face_tris, pts, 192);
+        collect_face_samples(&face_ids, &face_tris, pts, MAX_DFM_SAMPLES);
     let m = sample_pts.len();
     if m == 0 {
         return Ok(DfmReport {
@@ -532,24 +532,28 @@ fn collect_face_samples(
     pts: &[[f64; 3]],
     max_total: usize,
 ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<FaceId>) {
-    let per_face_cap = (max_total / face_ids.len().max(1)).clamp(2, 16);
-    let mut sample_pts = Vec::new();
-    let mut sample_normals = Vec::new();
-    let mut sample_faces = Vec::new();
+    struct FaceTriSample {
+        centroid: [f64; 3],
+        normal: [f64; 3],
+        cum_area: f64,
+    }
+    struct FaceBucket {
+        fid: FaceId,
+        total_area: f64,
+        tris: Vec<FaceTriSample>,
+    }
+
+    let mut buckets: Vec<FaceBucket> = Vec::with_capacity(face_ids.len());
+    let mut total_area_all = 0.0_f64;
+    let mut total_valid_tris = 0usize;
 
     for &fid in face_ids {
         let Some(tris) = face_tris.get(&fid) else {
             continue;
         };
-        if tris.is_empty() {
-            continue;
-        }
-        let step = (tris.len() / per_face_cap).max(1);
-        let mut taken = 0usize;
-        for tri in tris.iter().step_by(step) {
-            if taken >= per_face_cap {
-                break;
-            }
+        let mut face_samples = Vec::with_capacity(tris.len());
+        let mut cum_area = 0.0_f64;
+        for &tri in tris {
             let p0 = pts[tri[0]];
             let p1 = pts[tri[1]];
             let p2 = pts[tri[2]];
@@ -558,19 +562,135 @@ fn collect_face_samples(
             if n_len <= 1e-15 {
                 continue;
             }
+            let area = 0.5 * n_len;
+            cum_area += area;
             let n = scale3(n_raw, n_len.recip());
             let c = [
                 (p0[0] + p1[0] + p2[0]) / 3.0,
                 (p0[1] + p1[1] + p2[1]) / 3.0,
                 (p0[2] + p1[2] + p2[2]) / 3.0,
             ];
-            sample_pts.push(c);
-            sample_normals.push(n);
-            sample_faces.push(fid);
-            taken += 1;
+            face_samples.push(FaceTriSample {
+                centroid: c,
+                normal: n,
+                cum_area,
+            });
+        }
+        if !face_samples.is_empty() {
+            total_area_all += cum_area;
+            total_valid_tris += face_samples.len();
+            buckets.push(FaceBucket {
+                fid,
+                total_area: cum_area,
+                tris: face_samples,
+            });
         }
     }
+
+    if buckets.is_empty() || max_total == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let target_total = total_valid_tris.min(max_total);
+    let mut quotas = vec![0usize; buckets.len()];
+    let mut assigned = 0usize;
+
+    // Guarantee at least one sample per non-empty face when budget allows.
+    for (i, q) in quotas.iter_mut().enumerate() {
+        if assigned < target_total && !buckets[i].tris.is_empty() {
+            *q = 1;
+            assigned += 1;
+        }
+    }
+
+    // Distribute remaining sample budget proportionally to face surface area.
+    let remaining = target_total.saturating_sub(assigned);
+    if remaining > 0 && total_area_all > 0.0 {
+        for (i, bucket) in buckets.iter().enumerate() {
+            let cap = bucket.tris.len();
+            if quotas[i] >= cap {
+                continue;
+            }
+            let share =
+                ((remaining as f64) * (bucket.total_area / total_area_all)).round() as usize;
+            let add = share.min(cap - quotas[i]).min(target_total - assigned);
+            quotas[i] += add;
+            assigned += add;
+        }
+        // Assign any rounding remainder to faces with spare triangles in deterministic order.
+        for (i, bucket) in buckets.iter().enumerate() {
+            if assigned >= target_total {
+                break;
+            }
+            let spare = bucket.tris.len().saturating_sub(quotas[i]);
+            if spare > 0 {
+                let add = spare.min(target_total - assigned);
+                quotas[i] += add;
+                assigned += add;
+            }
+        }
+    }
+
+    let mut sample_pts = Vec::with_capacity(assigned);
+    let mut sample_normals = Vec::with_capacity(assigned);
+    let mut sample_faces = Vec::with_capacity(assigned);
+
+    for (bucket, &quota) in buckets.iter().zip(quotas.iter()) {
+        if quota == 0 {
+            continue;
+        }
+        if quota >= bucket.tris.len() {
+            for s in &bucket.tris {
+                sample_pts.push(s.centroid);
+                sample_normals.push(s.normal);
+                sample_faces.push(bucket.fid);
+            }
+            continue;
+        }
+        // Deterministic area-weighted stratified quantile sampling over the face's triangles.
+        let mut cursor = 0usize;
+        for k in 0..quota {
+            let target_a = bucket.total_area * ((k as f64 + 0.5) / (quota as f64));
+            while cursor + 1 < bucket.tris.len() && bucket.tris[cursor].cum_area < target_a {
+                cursor += 1;
+            }
+            let s = &bucket.tris[cursor];
+            sample_pts.push(s.centroid);
+            sample_normals.push(s.normal);
+            sample_faces.push(bucket.fid);
+            if cursor + 1 < bucket.tris.len() {
+                cursor += 1;
+            }
+        }
+    }
+
     (sample_pts, sample_normals, sample_faces)
+}
+
+fn nurbs_grid_min_concave_radius(
+    face: &cadr::brep::Face,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+    nu: usize,
+    nv: usize,
+) -> Option<f64> {
+    let nu = nu.max(5);
+    let nv = nv.max(5);
+    let mut min_r: Option<f64> = None;
+    for iu in 0..nu {
+        let su = 0.05 + 0.90 * (iu as f64) / ((nu - 1) as f64);
+        let u = u0 + su * (u1 - u0);
+        for iv in 0..nv {
+            let sv = 0.05 + 0.90 * (iv as f64) / ((nv - 1) as f64);
+            let v = v0 + sv * (v1 - v0);
+            if let Some(r) = nurbs_min_concave_radius(face, u, v) {
+                min_r = Some(min_r.map_or(r, |cur| cur.min(r)));
+            }
+        }
+    }
+    min_r
 }
 
 fn nurbs_min_concave_radius(face: &cadr::brep::Face, u: f64, v: f64) -> Option<f64> {

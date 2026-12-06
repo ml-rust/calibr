@@ -9,7 +9,9 @@ use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::Runtime;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{SimError, check_float_dtype, cross3, norm3, solid_angle_winding, sub3};
+use crate::error::{
+    CsrBuilder, SimError, check_float_dtype, cross3, norm3, solid_angle_winding, sub3,
+};
 use crate::fea::{
     DirichletBc, IsotropicMaterial, check_boundary_conditions, collect_dirichlet_maps,
     hex8_cartesian_stiffness_subbox, hex8_element_stress, hex8_shape_dref,
@@ -199,7 +201,7 @@ where
 
     let n_cells = cfg.nx * cfg.ny * cfg.nz;
     let n_dof = n_nodes * 3;
-    let mut k_global = vec![0.0_f64; n_dof * n_dof];
+    let mut k_builder = CsrBuilder::new(n_dof, n_dof);
     let mut cell_classes = Vec::with_capacity(n_cells);
     let mut cell_conn = Vec::with_capacity(n_cells);
     let mut node_active = vec![false; n_nodes];
@@ -247,12 +249,13 @@ where
                     }
                 }
 
-                scatter_hex8_ke(&conn, &ke_cell, n_dof, &mut k_global);
+                scatter_hex8_ke_csr(&conn, &ke_cell, &mut k_builder);
                 cell_classes.push(class);
                 cell_conn.push(conn);
             }
         }
     }
+    let k_global = k_builder.build();
 
     if active_cells == 0 {
         return Err(SimError::MeshQuality(
@@ -609,18 +612,18 @@ fn point_inside_mesh(p: [f64; 3], surf_pts: &[[f64; 3]], surf_tris: &[[usize; 3]
     solid_angle_winding(p, surf_pts, surf_tris.iter().copied()) > 0.5
 }
 
-fn scatter_hex8_ke(conn: &[usize; 8], ke: &[f64], n_dof: usize, k_global: &mut [f64]) {
+fn scatter_hex8_ke_csr(conn: &[usize; 8], ke: &[f64], builder: &mut CsrBuilder) {
     for (a, &na) in conn.iter().enumerate() {
         let ga_base = na * 3;
         for da in 0..3 {
             let la = a * 3 + da;
-            let row_g = (ga_base + da) * n_dof;
+            let ga = ga_base + da;
             let row_l = la * 24;
             for (b, &nb) in conn.iter().enumerate() {
                 let gb_base = nb * 3;
                 for db in 0..3 {
                     let lb = b * 3 + db;
-                    k_global[row_g + gb_base + db] += ke[row_l + lb];
+                    builder.add(ga, gb_base + db, ke[row_l + lb]);
                 }
             }
         }

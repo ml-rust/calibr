@@ -13,10 +13,11 @@ use calibr_model::{ConfigId, CstDocument, FamilyTable, FeatureId};
 use calibr_sim::{
     DfmConfig, DfmFindingKind, DirichletBc, DistributionKind, ElementOrder, FcmBoundaryCondition,
     FcmConfig, FixedTemperatureBc, IsotropicMaterial, NodalLoad, SimError, SimpConfig,
-    StackDimension, StackSpec, SurfaceTraction, bridge_hex8_static_femr, check_boundary_conditions,
-    compute_rss, defeature_for_fea, export_gmsh_msh41, export_inp, generate_tet_mesh_from_box,
-    generate_tet_mesh_from_solid, run_dfm_check, run_monte_carlo, solve_immersed_fcm,
-    solve_simp_topology, solve_tet_buckling, solve_tet_modal, solve_tet_static, solve_tet_thermal,
+    StackDimension, StackSpec, SurfaceTraction, assemble_tet_stiffness_csr,
+    bridge_hex8_static_femr, check_boundary_conditions, compute_rss, defeature_for_fea,
+    export_gmsh_msh41, export_inp, generate_tet_mesh_from_box, generate_tet_mesh_from_solid,
+    run_dfm_check, run_monte_carlo, solve_immersed_fcm, solve_simp_topology, solve_tet_buckling,
+    solve_tet_modal, solve_tet_static, solve_tet_thermal,
 };
 use numr::dtype::DType;
 use numr::runtime::Runtime;
@@ -835,4 +836,105 @@ fn build_hex8_axial_bar(
         })
         .collect();
     (nodes, elems, bcs, loads)
+}
+
+#[test]
+fn gate_6_sparse_csr_high_dof_scaling() -> Result<(), Box<dyn std::error::Error>> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+
+    let length = 100.0;
+    let width = 20.0;
+    let height = 20.0;
+    let sigma_x = 10.0;
+    let mat = IsotropicMaterial::steel();
+
+    // 25 x 13 x 12 = 3,900 nodes -> 11,700 DOFs (>= 10,000 DOFs), 15,840 Tet4 elements.
+    let mesh = generate_tet_mesh_from_box(
+        [0.0, 0.0, 0.0],
+        [length, width, height],
+        24,
+        12,
+        11,
+        ElementOrder::Tet4,
+    )?;
+    let n_dof = mesh.nodes.len() * 3;
+    assert!(
+        n_dof >= 10_000,
+        "expected >= 10,000 DOFs for scaling test, got {n_dof}"
+    );
+
+    let csr = assemble_tet_stiffness_csr(&mesh, &mat)?;
+    let dense_entries = n_dof * n_dof;
+    assert!(
+        csr.nnz() * 50 < dense_entries,
+        "CSR stiffness matrix is not sufficiently sparse: nnz={} vs dense={dense_entries}",
+        csr.nnz()
+    );
+
+    let x_min = mesh.named_sets.get("x_min").ok_or("missing x_min set")?;
+    let x_max = mesh.named_sets.get("x_max").ok_or("missing x_max set")?;
+    let x_min_y0: BTreeSet<usize> = x_min
+        .iter()
+        .copied()
+        .filter(|&ni| mesh.nodes[ni][1].abs() < 1e-6)
+        .collect();
+    let x_min_z0: BTreeSet<usize> = x_min
+        .iter()
+        .copied()
+        .filter(|&ni| mesh.nodes[ni][2].abs() < 1e-6)
+        .collect();
+    let bcs = vec![
+        DirichletBc {
+            nodes: x_min.clone(),
+            fix_xyz: [true, false, false],
+            prescribed_mm: [0.0; 3],
+        },
+        DirichletBc {
+            nodes: x_min_y0,
+            fix_xyz: [false, true, false],
+            prescribed_mm: [0.0; 3],
+        },
+        DirichletBc {
+            nodes: x_min_z0,
+            fix_xyz: [false, false, true],
+            prescribed_mm: [0.0; 3],
+        },
+    ];
+
+    let tip_tris = mesh.boundary_triangles_in_set("x_max");
+    assert!(!tip_tris.is_empty());
+    let tractions = vec![SurfaceTraction {
+        triangles: tip_tris,
+        traction_mpa: [sigma_x, 0.0, 0.0],
+    }];
+
+    let t0 = Instant::now();
+    let sol =
+        solve_tet_static::<CpuRuntime>(&mesh, &mat, &bcs, &[], &tractions, &client, DType::F64)?;
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    assert!(
+        elapsed_s < 5.0,
+        "high-DOF ({n_dof} DOFs, nnz={}) sparse CSR solve exceeded 5 s budget: {elapsed_s:.3} s",
+        csr.nnz()
+    );
+    assert!(
+        sol.equilibrium_residual < 1e-5,
+        "high-DOF sparse CSR residual too large: {:.3e}",
+        sol.equilibrium_residual
+    );
+
+    let expected_ux = sigma_x * length / mat.youngs_modulus_mpa;
+    let mean_tip_ux: f64 = x_max
+        .iter()
+        .map(|&ni| sol.displacements_mm[ni][0])
+        .sum::<f64>()
+        / (x_max.len() as f64);
+    let rel_err = (mean_tip_ux - expected_ux).abs() / expected_ux;
+    assert!(
+        rel_err < 1e-4,
+        "high-DOF axial deflection {mean_tip_ux:.8} vs exact {expected_ux:.8} (err={rel_err:.3e})"
+    );
+
+    Ok(())
 }

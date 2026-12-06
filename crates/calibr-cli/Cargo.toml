@@ -21,5 +21,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+default = []
+wgpu = ["calibr/wgpu", "numr/wgpu"]
+cuda = ["calibr/cuda", "numr/cuda"]
+
 [lints]
 workspace = true

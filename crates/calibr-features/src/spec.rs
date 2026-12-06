@@ -270,12 +270,24 @@ pub struct SketchFeatureOp {
     pub inline_profile: Option<ProfileSource>,
 }
 
+/// Termination condition governing linear extrusion depth.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub enum ExtrudeEndCondition {
+    /// Extrude to the explicit distance(s) specified on [`ExtrudeOp`].
+    #[default]
+    Blind,
+    /// Extrude completely through the target body along the profile normal.
+    ThroughAll,
+    /// Terminate the extrusion cleanly on a resolved planar face of the target body.
+    UpToFace(FaceSelector),
+}
+
 /// Parametric linear extrusion feature specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtrudeOp {
     /// Profile cross-section source.
     pub profile: ProfileSource,
-    /// Total extrusion distance in millimeters (`> 0`).
+    /// Forward extrusion distance in millimeters (`> 0` for `Blind`, ignored when overridden by `end_condition`).
     pub distance_mm: f64,
     /// When `true`, extrudes symmetrically in `[-distance_mm / 2, +distance_mm / 2]`.
     pub symmetric: bool,
@@ -286,6 +298,18 @@ pub struct ExtrudeOp {
     /// Semantic solid or hole role assigned when creating a new body.
     #[serde(default)]
     pub role: BodyRole,
+    /// Optional draft taper angle in degrees (`> 0` tapers inward along extrusion direction).
+    #[serde(default)]
+    pub draft_deg: Option<f64>,
+    /// Optional thin-wall thickness in millimeters extruding open or closed profiles as a hollow wall.
+    #[serde(default)]
+    pub thin_wall_mm: Option<f64>,
+    /// Optional asymmetric backward extrusion depth in millimeters (`-neg_depth` along normal).
+    #[serde(default)]
+    pub neg_depth: Option<f64>,
+    /// Termination end condition (`Blind`, `ThroughAll`, or `UpToFace`).
+    #[serde(default)]
+    pub end_condition: ExtrudeEndCondition,
 }
 
 /// Parametric solid revolution feature specification.
@@ -341,6 +365,16 @@ pub enum HoleKindSpec {
         csink_diameter_mm: f64,
         /// Included conical countersink angle in radians `(0, PI)`.
         csink_angle_rad: f64,
+    },
+    /// Tapped threaded hole drilled to `minor_diameter_mm` while recording `pitch_mm` metadata.
+    Tapped {
+        /// Thread pitch in millimeters (`> 0`).
+        pitch_mm: f64,
+        /// Tap-drill minor diameter in millimeters (`> 0`).
+        minor_diameter_mm: f64,
+        /// Optional axial blind depth in millimeters (`None` for through-hole).
+        #[serde(default)]
+        depth_mm: Option<f64>,
     },
 }
 
@@ -612,6 +646,9 @@ pub enum NurbsLoftEndCondition {
 pub struct NurbsSweepFeatureSpec {
     /// Closed profile curve in local `(r, s, t)` frame coordinates (typically in `z = 0`).
     pub profile: NurbsSectionSpec,
+    /// Optional named 2D [`Sketch2d`] profile overriding [`Self::profile`] when present.
+    #[serde(default)]
+    pub profile_sketch: Option<String>,
     /// Ordered 3D spine interpolation points `[x, y, z]` in millimeters (`>= 2`, or `>= 3` when closed).
     pub spine_points: Vec<[f64; 3]>,
     /// When `true`, closes the spine back to its first point to form a periodic closed sweep.
@@ -629,6 +666,9 @@ pub struct NurbsSweepFeatureSpec {
 pub struct NurbsLoftFeatureSpec {
     /// Ordered closed 3D NURBS cross-section specifications (`>= 2`).
     pub sections: Vec<NurbsSectionSpec>,
+    /// Optional named 2D [`Sketch2d`] section profiles overriding [`Self::sections`] when non-empty.
+    #[serde(default)]
+    pub section_sketches: Vec<String>,
     /// Continuity condition at the start section (`v = 0`).
     pub start_condition: NurbsLoftEndCondition,
     /// Continuity condition at the end section (`v = 1`).
@@ -1163,14 +1203,27 @@ pub fn parse_feature_op(
         "extrude_rect" => parse_extrude_rect_op(decl, params, default_body),
         "extrude" | "cut" => {
             let cut = kind == "cut" || opt_bool(decl, "cut")?.unwrap_or(false);
-            let distance_mm = req_len(decl, params, &["distance", "depth", "thickness", "height"])?;
-            if distance_mm <= 0.0 {
-                return Err(FeatureError::InvalidParameter(format!(
-                    "feature {} `{}` distance must be positive, got {distance_mm}",
-                    decl.id, decl.name
-                )));
-            }
+            let end_condition = parse_extrude_end_condition(decl, params)?;
+            let distance_mm = match end_condition {
+                ExtrudeEndCondition::Blind => {
+                    let d = req_len(decl, params, &["distance", "depth", "thickness", "height"])?;
+                    if d <= 0.0 {
+                        return Err(FeatureError::InvalidParameter(format!(
+                            "feature {} `{}` distance must be positive, got {d}",
+                            decl.id, decl.name
+                        )));
+                    }
+                    d
+                }
+                ExtrudeEndCondition::ThroughAll | ExtrudeEndCondition::UpToFace(_) => {
+                    opt_len(decl, params, &["distance", "depth", "thickness", "height"])?
+                        .unwrap_or(0.0)
+                }
+            };
             let symmetric = opt_bool(decl, "symmetric")?.unwrap_or(false);
+            let draft_deg = opt_deg(decl, params, &["draft_deg", "draft", "draft_angle"])?;
+            let thin_wall_mm = opt_len(decl, params, &["thin_wall_mm", "thin_wall", "wall"])?;
+            let neg_depth = opt_len(decl, params, &["neg_depth", "depth_neg", "back_depth"])?;
             let profile = parse_profile_source(decl, params, Some(decl.name.clone()))?;
             let target = resolve_generative_target(decl, default_body, cut)?;
             let role = opt_body_role(decl)?;
@@ -1181,6 +1234,10 @@ pub fn parse_feature_op(
                 cut,
                 target,
                 role,
+                draft_deg,
+                thin_wall_mm,
+                neg_depth,
+                end_condition,
             }))
         }
         "revolve" => {
@@ -1439,6 +1496,7 @@ fn parse_nurbs_sweep_op(
     params: &ParameterTable,
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
+    let profile_sketch = opt_string(decl, "profile_sketch");
     let profile = if let Some(radius_mm) = opt_len(decl, params, &["profile_radius", "radius"])? {
         let center_mm = opt_len_vec3(decl, params, &["profile_center"])?.unwrap_or([0.0, 0.0, 0.0]);
         let u_axis = opt_dir_vec3(decl, params, &["profile_u_axis"])?.unwrap_or([1.0, 0.0, 0.0]);
@@ -1452,6 +1510,17 @@ fn parse_nurbs_sweep_op(
     } else if let Some(raw_prof) = opt_string(decl, "profile") {
         let degree = opt_usize(decl, params, &["profile_degree", "degree"])?.unwrap_or(3);
         parse_nurbs_section_expr(&raw_prof, params, degree)?
+    } else if let Some(raw_pts) = opt_string(decl, "profile_points") {
+        let points_mm = parse_len_points_2d_or_3d(&raw_pts, params)?;
+        let degree = opt_usize(decl, params, &["profile_degree", "degree"])?.unwrap_or(3);
+        NurbsSectionSpec::Points { points_mm, degree }
+    } else if profile_sketch.is_some() {
+        NurbsSectionSpec::Circle {
+            center_mm: [0.0, 0.0, 0.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+            radius_mm: 1.0,
+        }
     } else {
         let raw_pts = req_string(decl, &["profile_points"])?;
         let points_mm = parse_len_points_2d_or_3d(&raw_pts, params)?;
@@ -1468,6 +1537,7 @@ fn parse_nurbs_sweep_op(
 
     Ok(FeatureOp::NurbsSweep(NurbsSweepFeatureSpec {
         profile,
+        profile_sketch,
         spine_points,
         closed_spine,
         spine_samples,
@@ -1481,28 +1551,43 @@ fn parse_nurbs_loft_op(
     params: &ParameterTable,
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
-    let raw_sections = req_string(decl, &["sections"])?;
-    let degree = opt_usize(decl, params, &["section_degree", "degree"])?.unwrap_or(3);
-    let trimmed = strip_quotes(raw_sections.trim());
-    let parts = split_top_level_items(trimmed, '|');
-    let parts = if parts.len() == 1 {
-        split_top_level_items(trimmed, ';')
+    let section_sketches = if let Some(raw_sketches) = opt_string(decl, "section_sketches") {
+        let trimmed = strip_quotes(raw_sketches.trim())
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        trimmed
+            .split([',', ';', '|'])
+            .map(|s| strip_quotes(s.trim()).to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
     } else {
-        parts
+        Vec::new()
     };
-    let mut sections = Vec::with_capacity(parts.len());
-    for part in parts {
-        let p = part.trim();
-        if !p.is_empty() {
-            sections.push(parse_nurbs_section_expr(p, params, degree)?);
+
+    let sections = if let Some(raw_sections) = opt_string(decl, "sections") {
+        let degree = opt_usize(decl, params, &["section_degree", "degree"])?.unwrap_or(3);
+        let trimmed = strip_quotes(raw_sections.trim());
+        let parts = split_top_level_items(trimmed, '|');
+        let parts = if parts.len() == 1 {
+            split_top_level_items(trimmed, ';')
+        } else {
+            parts
+        };
+        let mut secs = Vec::with_capacity(parts.len());
+        for part in parts {
+            let p = part.trim();
+            if !p.is_empty() {
+                secs.push(parse_nurbs_section_expr(p, params, degree)?);
+            }
         }
-    }
-    if sections.len() < 2 {
+        secs
+    } else {
+        Vec::new()
+    };
+    if sections.len() < 2 && section_sketches.len() < 2 {
         return Err(FeatureError::InvalidParameter(format!(
-            "nurbs_loft feature {} `{}` requires at least 2 sections, got {}",
-            decl.id,
-            decl.name,
-            sections.len()
+            "nurbs_loft feature {} `{}` requires at least 2 sections or section_sketches",
+            decl.id, decl.name,
         )));
     }
     let start_condition = match opt_string(decl, "start_condition") {
@@ -1541,6 +1626,7 @@ fn parse_nurbs_loft_op(
 
     Ok(FeatureOp::NurbsLoft(NurbsLoftFeatureSpec {
         sections,
+        section_sketches,
         start_condition,
         end_condition,
         guides,
@@ -2560,6 +2646,10 @@ fn parse_box_op(
         cut,
         target,
         role,
+        draft_deg: None,
+        thin_wall_mm: None,
+        neg_depth: None,
+        end_condition: ExtrudeEndCondition::Blind,
     }))
 }
 
@@ -2592,6 +2682,10 @@ fn parse_cylinder_op(
         cut,
         target,
         role,
+        draft_deg: None,
+        thin_wall_mm: None,
+        neg_depth: None,
+        end_condition: ExtrudeEndCondition::Blind,
     }))
 }
 
@@ -2616,6 +2710,11 @@ fn parse_extrude_rect_op(
     let target = resolve_generative_target(decl, default_body, cut)?;
     let role = opt_body_role(decl)?;
 
+    let draft_deg = opt_deg(decl, params, &["draft_deg", "draft", "draft_angle"])?;
+    let thin_wall_mm = opt_len(decl, params, &["thin_wall_mm", "thin_wall", "wall"])?;
+    let neg_depth = opt_len(decl, params, &["neg_depth", "depth_neg", "back_depth"])?;
+    let end_condition = parse_extrude_end_condition(decl, params)?;
+
     Ok(FeatureOp::Extrude(ExtrudeOp {
         profile: ProfileSource::Rect {
             plane,
@@ -2628,6 +2727,10 @@ fn parse_extrude_rect_op(
         cut,
         target,
         role,
+        draft_deg,
+        thin_wall_mm,
+        neg_depth,
+        end_condition,
     }))
 }
 
@@ -2942,35 +3045,49 @@ fn parse_hole_op(
     params: &ParameterTable,
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
-    let diameter_mm = req_len(decl, params, &["diameter", "d"])?;
     let depth_mm = match opt_string(decl, "depth") {
         Some(raw) if raw.eq_ignore_ascii_case("through") => None,
         Some(_) => Some(req_len(decl, params, &["depth"])?),
         None => None,
     };
 
-    let kind = if decl.params.contains_key("cbore_diameter") {
-        HoleKindSpec::Counterbore {
-            diameter_mm,
-            depth_mm,
-            cbore_diameter_mm: req_len(decl, params, &["cbore_diameter"])?,
-            cbore_depth_mm: req_len(decl, params, &["cbore_depth"])?,
-        }
-    } else if decl.params.contains_key("csink_diameter") {
-        HoleKindSpec::Countersink {
-            diameter_mm,
-            depth_mm,
-            csink_diameter_mm: req_len(decl, params, &["csink_diameter"])?,
-            csink_angle_rad: req_angle(decl, params, &["csink_angle"])?,
-        }
-    } else {
-        let tip_angle_rad = opt_angle(decl, params, &["tip_angle"])?;
-        HoleKindSpec::Simple {
-            diameter_mm,
-            depth_mm,
-            tip_angle_rad,
-        }
-    };
+    let kind =
+        if let Some(pitch_mm) = opt_len(decl, params, &["pitch", "pitch_mm", "thread_pitch"])? {
+            let minor_diameter_mm = req_len(
+                decl,
+                params,
+                &["minor_diameter", "minor_diameter_mm", "diameter", "d"],
+            )?;
+            HoleKindSpec::Tapped {
+                pitch_mm,
+                minor_diameter_mm,
+                depth_mm,
+            }
+        } else {
+            let diameter_mm = req_len(decl, params, &["diameter", "d"])?;
+            if decl.params.contains_key("cbore_diameter") {
+                HoleKindSpec::Counterbore {
+                    diameter_mm,
+                    depth_mm,
+                    cbore_diameter_mm: req_len(decl, params, &["cbore_diameter"])?,
+                    cbore_depth_mm: req_len(decl, params, &["cbore_depth"])?,
+                }
+            } else if decl.params.contains_key("csink_diameter") {
+                HoleKindSpec::Countersink {
+                    diameter_mm,
+                    depth_mm,
+                    csink_diameter_mm: req_len(decl, params, &["csink_diameter"])?,
+                    csink_angle_rad: req_angle(decl, params, &["csink_angle"])?,
+                }
+            } else {
+                let tip_angle_rad = opt_angle(decl, params, &["tip_angle"])?;
+                HoleKindSpec::Simple {
+                    diameter_mm,
+                    depth_mm,
+                    tip_angle_rad,
+                }
+            }
+        };
 
     let on_face = match opt_string(decl, "on_face") {
         Some(raw) => Some(parse_entity_anchor(&raw, EntityKindDto::Face)?),
@@ -3552,6 +3669,61 @@ fn opt_angle(
         }
     }
     Ok(None)
+}
+
+fn opt_deg(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    keys: &[&str],
+) -> Result<Option<f64>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = decl.params.get(*k) {
+            let qty = params.eval_expr(strip_quotes(raw.trim()))?;
+            let deg = if qty.dim == Dimension::DIMENSIONLESS {
+                qty.value
+            } else {
+                to_unit(qty, Unit::Deg)?
+            };
+            return Ok(Some(deg));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_extrude_end_condition(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<ExtrudeEndCondition, FeatureError> {
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+    if let Some(raw_face) = opt_string(decl, "up_to_face") {
+        let sel = parse_single_face_selector(&raw_face, params, tol_mm)?;
+        return Ok(ExtrudeEndCondition::UpToFace(sel));
+    }
+    if opt_bool(decl, "through_all")?.unwrap_or(false) {
+        return Ok(ExtrudeEndCondition::ThroughAll);
+    }
+    if let Some(raw) = opt_string(decl, "end_condition") {
+        let clean = strip_quotes(raw.trim());
+        let lower = clean.to_ascii_lowercase();
+        if lower == "blind" {
+            return Ok(ExtrudeEndCondition::Blind);
+        }
+        if lower == "through_all" || lower == "through" {
+            return Ok(ExtrudeEndCondition::ThroughAll);
+        }
+        if let Some(rest) = clean
+            .strip_prefix("up_to_face:")
+            .or_else(|| clean.strip_prefix("up_to:"))
+        {
+            let sel = parse_single_face_selector(rest.trim(), params, tol_mm)?;
+            return Ok(ExtrudeEndCondition::UpToFace(sel));
+        }
+        return Err(FeatureError::InvalidParameter(format!(
+            "invalid end_condition `{clean}` in feature {} `{}`",
+            decl.id, decl.name
+        )));
+    }
+    Ok(ExtrudeEndCondition::Blind)
 }
 
 fn req_angle(

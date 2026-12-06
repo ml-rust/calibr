@@ -1,6 +1,6 @@
 //! Strict kernel boundary isolating all `cadr::brep` arena, topology, and transform operations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 use cadr::brep::{
@@ -17,7 +17,7 @@ use cadr::brep::{
 };
 use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr::predicates::{ExactPlane, ExactRational};
-use calibr_model::{ContentHash, EntityAnchor, FeatureId, PtnResolution, PtnResolver};
+use calibr_model::{BodyId, ContentHash, EntityAnchor, FeatureId, PtnResolution, PtnResolver};
 
 use crate::error::FeatureError;
 use crate::spec::{
@@ -4585,6 +4585,515 @@ pub(crate) fn hash_mass_properties(hasher: &mut blake3::Hasher, mass: &MassPrope
     hash_vec3(hasher, mass.principal_moments);
     hash_vec3(hasher, mass.bounding_box.0);
     hash_vec3(hasher, mass.bounding_box.1);
+}
+
+/// Propagates from `seed_edges` along tangent-continuous (G1) B-Rep edges of `solid` whose
+/// unit tangent vectors agree within `angle_tol_deg` degrees at shared vertices.
+///
+/// Returns the discovered edge chain in deterministic BFS order without duplicates.
+pub fn propagate_tangent_chain(
+    solid: &KernelSolid,
+    seed_edges: &[EdgeId],
+    angle_tol_deg: f64,
+) -> Vec<EdgeId> {
+    if seed_edges.is_empty() || !angle_tol_deg.is_finite() {
+        return Vec::new();
+    }
+    let Ok(adj) = collect_adjacency(solid) else {
+        return Vec::new();
+    };
+    let cos_tol = angle_tol_deg.clamp(0.0, 180.0).to_radians().cos();
+
+    let mut visited: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut queue: VecDeque<EdgeId> = VecDeque::new();
+    let mut result: Vec<EdgeId> = Vec::new();
+
+    for &eid in seed_edges {
+        if solid.model.edges.contains(eid) && visited.insert(eid) {
+            queue.push_back(eid);
+            result.push(eid);
+        }
+    }
+
+    while let Some(cur_eid) = queue.pop_front() {
+        let Some(cur_edge) = solid.model.edges.get(cur_eid) else {
+            continue;
+        };
+        if cur_edge.start == cur_edge.end {
+            continue;
+        }
+        for &(vid, is_end) in &[(cur_edge.start, false), (cur_edge.end, true)] {
+            let Some(t_in) = edge_incoming_tangent_at(cur_edge, is_end) else {
+                continue;
+            };
+            let Some(inc_edges) = adj.vertex_edges.get(&vid) else {
+                continue;
+            };
+            let mut best_next: Option<(f64, EdgeId)> = None;
+            for &cand_eid in inc_edges {
+                if cand_eid == cur_eid || visited.contains(&cand_eid) {
+                    continue;
+                }
+                let Some(cand_edge) = solid.model.edges.get(cand_eid) else {
+                    continue;
+                };
+                if cand_edge.start == cand_edge.end {
+                    continue;
+                }
+                let cand_is_start = cand_edge.start == vid;
+                if !cand_is_start && cand_edge.end != vid {
+                    continue;
+                }
+                let Some(t_out) = edge_outgoing_tangent_at(cand_edge, cand_is_start) else {
+                    continue;
+                };
+                let alignment = dot3(t_in, t_out);
+                if alignment >= cos_tol
+                    && best_next.is_none_or(|(best_align, _)| alignment > best_align)
+                {
+                    best_next = Some((alignment, cand_eid));
+                }
+            }
+            if let Some((_, next_eid)) = best_next
+                && visited.insert(next_eid)
+            {
+                queue.push_back(next_eid);
+                result.push(next_eid);
+            }
+        }
+    }
+
+    result
+}
+
+fn edge_incoming_tangent_at(edge: &Edge, at_end: bool) -> Option<[f64; 3]> {
+    let t = if at_end {
+        edge.t_range.1
+    } else {
+        edge.t_range.0
+    };
+    let raw = edge.curve.tangent(t).ok()?;
+    let unit = normalize3(raw, "edge tangent").ok()?;
+    if at_end {
+        Some(unit)
+    } else {
+        Some([-unit[0], -unit[1], -unit[2]])
+    }
+}
+
+fn edge_outgoing_tangent_at(edge: &Edge, at_start: bool) -> Option<[f64; 3]> {
+    let t = if at_start {
+        edge.t_range.0
+    } else {
+        edge.t_range.1
+    };
+    let raw = edge.curve.tangent(t).ok()?;
+    let unit = normalize3(raw, "edge tangent").ok()?;
+    if at_start {
+        Some(unit)
+    } else {
+        Some([-unit[0], -unit[1], -unit[2]])
+    }
+}
+
+/// Converts a closed 2D [`Profile2d`] into a hollow thin-walled [`Profile2d`] by offsetting
+/// the outer boundary inward by `wall_thickness_mm` and adding the inner boundary as a hole loop.
+pub fn make_thin_wall_profile(
+    profile: &Profile2d,
+    wall_thickness_mm: f64,
+) -> Result<Profile2d, FeatureError> {
+    if !wall_thickness_mm.is_finite() || wall_thickness_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "thin_wall_mm must be finite and positive, got {wall_thickness_mm}"
+        )));
+    }
+    let norm = profile.validate_and_normalize()?;
+    let segs = &norm.outer.segments;
+
+    let inner_loop = if segs.len() == 1
+        && let ProfileSegment2d::Circle { center, radius, .. } = segs[0]
+    {
+        let r_in = radius - wall_thickness_mm;
+        if r_in <= 1e-6 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "thin_wall_mm ({wall_thickness_mm}) must be smaller than circle radius ({radius})"
+            )));
+        }
+        ProfileLoop2d::circle(center, r_in)?
+    } else if segs
+        .iter()
+        .all(|s| matches!(s, ProfileSegment2d::Line { .. }))
+    {
+        offset_polygon_loop_inward(segs, wall_thickness_mm)?
+    } else {
+        offset_general_loop_inward(segs, wall_thickness_mm)?
+    };
+
+    let mut holes = norm.holes;
+    holes.push(inner_loop);
+    Ok(Profile2d::new(
+        norm.plane_origin,
+        norm.u_axis,
+        norm.v_axis,
+        norm.outer,
+        holes,
+    )?)
+}
+
+fn offset_polygon_loop_inward(
+    segs: &[ProfileSegment2d],
+    thickness: f64,
+) -> Result<ProfileLoop2d, FeatureError> {
+    let n = segs.len();
+    if n < 3 {
+        return Err(FeatureError::InvalidParameter(
+            "thin-wall polygon requires at least 3 edges".to_string(),
+        ));
+    }
+    let mut dirs: Vec<[f64; 2]> = Vec::with_capacity(n);
+    let mut off_pts: Vec<[f64; 2]> = Vec::with_capacity(n);
+    for seg in segs {
+        let ProfileSegment2d::Line { start, end } = *seg else {
+            return Err(FeatureError::InvalidParameter(
+                "expected line segment in polygon thin-wall offset".to_string(),
+            ));
+        };
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-9 {
+            return Err(FeatureError::InvalidParameter(
+                "degenerate zero-length edge in thin-wall profile".to_string(),
+            ));
+        }
+        let u = [dx / len, dy / len];
+        let n_in = [-u[1], u[0]];
+        dirs.push(u);
+        off_pts.push([
+            start[0] + thickness * n_in[0],
+            start[1] + thickness * n_in[1],
+        ]);
+    }
+
+    let mut inner_verts: Vec<[f64; 2]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let u0 = dirs[prev];
+        let u1 = dirs[i];
+        let q0 = off_pts[prev];
+        let q1 = off_pts[i];
+        let denom = u0[0] * u1[1] - u0[1] * u1[0];
+        let v = if denom.abs() <= 1e-9 {
+            q1
+        } else {
+            let rhs = [q1[0] - q0[0], q1[1] - q0[1]];
+            let s = (rhs[0] * u1[1] - rhs[1] * u1[0]) / denom;
+            [q0[0] + s * u0[0], q0[1] + s * u0[1]]
+        };
+        inner_verts.push(v);
+    }
+
+    let mut area2 = 0.0_f64;
+    for i in 0..n {
+        let a = inner_verts[i];
+        let b = inner_verts[(i + 1) % n];
+        let edge_vec = [b[0] - a[0], b[1] - a[1]];
+        if edge_vec[0] * dirs[i][0] + edge_vec[1] * dirs[i][1] <= 1e-6 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "thin_wall_mm ({thickness}) collapses or inverts profile edge {i}"
+            )));
+        }
+        area2 += a[0] * b[1] - a[1] * b[0];
+    }
+    if area2 <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "thin_wall_mm ({thickness}) exceeds profile interior width"
+        )));
+    }
+
+    // Hole loop is oriented CW (reverse of CCW inner_verts) or normalized by Profile2d::new.
+    Ok(ProfileLoop2d::polygon(&inner_verts)?)
+}
+
+fn offset_general_loop_inward(
+    segs: &[ProfileSegment2d],
+    thickness: f64,
+) -> Result<ProfileLoop2d, FeatureError> {
+    let mut inner_segs: Vec<ProfileSegment2d> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        match *seg {
+            ProfileSegment2d::Line { start, end } => {
+                let dx = end[0] - start[0];
+                let dy = end[1] - start[1];
+                let len = dx.hypot(dy);
+                if len <= 1e-9 {
+                    continue;
+                }
+                let n_in = [-dy / len, dx / len];
+                inner_segs.push(ProfileSegment2d::Line {
+                    start: [
+                        start[0] + thickness * n_in[0],
+                        start[1] + thickness * n_in[1],
+                    ],
+                    end: [end[0] + thickness * n_in[0], end[1] + thickness * n_in[1]],
+                });
+            }
+            ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let r_in = if sweep >= 0.0 {
+                    radius - thickness
+                } else {
+                    radius + thickness
+                };
+                if r_in <= 1e-6 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "thin_wall_mm ({thickness}) exceeds arc radius ({radius})"
+                    )));
+                }
+                inner_segs.push(ProfileSegment2d::Arc {
+                    center,
+                    radius: r_in,
+                    start_angle,
+                    sweep,
+                });
+            }
+            ProfileSegment2d::Circle {
+                center,
+                radius,
+                ccw,
+            } => {
+                let r_in = radius - thickness;
+                if r_in <= 1e-6 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "thin_wall_mm ({thickness}) exceeds circle radius ({radius})"
+                    )));
+                }
+                inner_segs.push(ProfileSegment2d::Circle {
+                    center,
+                    radius: r_in,
+                    ccw,
+                });
+            }
+            ProfileSegment2d::Nurbs(_) => {
+                return Err(FeatureError::UnsupportedFeature(
+                    "thin_wall_mm is not yet supported on NURBS profile segments".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(ProfileLoop2d::from_segments(inner_segs)?)
+}
+
+/// Extrudes `profile` by `distance_mm` (optionally `symmetric`) with an optional draft taper
+/// angle `draft_deg` in degrees (`> 0` tapers inward along `+plane_normal`).
+pub fn kernel_extrude_drafted(
+    profile: &Profile2d,
+    distance_mm: f64,
+    symmetric: bool,
+    draft_deg: f64,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !draft_deg.is_finite() || draft_deg.abs() >= 89.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "extrude draft_deg must be finite and in (-89, 89), got {draft_deg}"
+        )));
+    }
+    if draft_deg.abs() <= 1e-9 {
+        return kernel_extrude(profile, ExtrudeConfig::new(distance_mm, symmetric, origin));
+    }
+
+    let norm = profile.validate_and_normalize()?;
+    let n_hat = norm.plane_normal()?;
+
+    // Exact analytical frustum for circular profiles.
+    if norm.holes.is_empty()
+        && norm.outer.segments.len() == 1
+        && let ProfileSegment2d::Circle { center, radius, .. } = norm.outer.segments[0]
+    {
+        let tan_a = draft_deg.to_radians().tan();
+        let (z_bot, r_bot, r_top) = if symmetric {
+            let half = 0.5 * distance_mm;
+            (-half, radius + half * tan_a, radius - half * tan_a)
+        } else {
+            (0.0, radius, radius - distance_mm * tan_a)
+        };
+        if r_bot <= 1e-6 || r_top < 0.0 || (r_top <= 1e-6 && r_bot <= 1e-6) {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude draft_deg ({draft_deg}) collapses circular profile (r_bot={r_bot}, r_top={r_top})"
+            )));
+        }
+        let base_center = [
+            norm.plane_origin[0]
+                + center[0] * norm.u_axis[0]
+                + center[1] * norm.v_axis[0]
+                + z_bot * n_hat[0],
+            norm.plane_origin[1]
+                + center[0] * norm.u_axis[1]
+                + center[1] * norm.v_axis[1]
+                + z_bot * n_hat[1],
+            norm.plane_origin[2]
+                + center[0] * norm.u_axis[2]
+                + center[1] * norm.v_axis[2]
+                + z_bot * n_hat[2],
+        ];
+        let cone_spec = ConeSpec {
+            body: BodyId(0),
+            base_center,
+            axis: n_hat,
+            bottom_radius: r_bot,
+            top_radius: r_top,
+            height: distance_mm,
+            role: crate::spec::BodyRole::Solid,
+        };
+        return kernel_cone(&cone_spec, origin);
+    }
+
+    let (base_solid, _base_hist) =
+        kernel_extrude(&norm, ExtrudeConfig::new(distance_mm, symmetric, origin))?;
+    let draft_spec = DraftSpec {
+        body: BodyId(0),
+        pull_direction: n_hat,
+        neutral_plane_origin_mm: norm.plane_origin,
+        neutral_face: None,
+        angle_deg: draft_deg,
+        faces: Vec::new(),
+    };
+    kernel_draft(
+        &base_solid,
+        &draft_spec,
+        norm.plane_origin,
+        n_hat,
+        &[],
+        origin,
+    )
+}
+
+/// Converts a validated closed [`Profile2d`] into a [`NurbsSectionSpec`] either in local
+/// `(u, v, 0)` coordinates (for [`NurbsSweepFeatureSpec`]) or in 3D world coordinates on the
+/// profile's supporting plane (for [`NurbsLoftFeatureSpec`]).
+pub fn profile2d_to_nurbs_section(
+    profile: &Profile2d,
+    in_local_frame: bool,
+) -> Result<NurbsSectionSpec, FeatureError> {
+    let norm = profile.validate_and_normalize()?;
+    let segs = &norm.outer.segments;
+    if segs.len() == 1
+        && let ProfileSegment2d::Circle { center, radius, .. } = segs[0]
+    {
+        if in_local_frame {
+            return Ok(NurbsSectionSpec::Circle {
+                center_mm: [center[0], center[1], 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+                radius_mm: radius,
+            });
+        }
+        let c3 = [
+            norm.plane_origin[0] + center[0] * norm.u_axis[0] + center[1] * norm.v_axis[0],
+            norm.plane_origin[1] + center[0] * norm.u_axis[1] + center[1] * norm.v_axis[1],
+            norm.plane_origin[2] + center[0] * norm.u_axis[2] + center[1] * norm.v_axis[2],
+        ];
+        return Ok(NurbsSectionSpec::Circle {
+            center_mm: c3,
+            u_axis: norm.u_axis,
+            v_axis: norm.v_axis,
+            radius_mm: radius,
+        });
+    }
+
+    let mut uv_pts: Vec<[f64; 2]> = Vec::new();
+    let mut has_curved = false;
+    for seg in segs {
+        match seg {
+            ProfileSegment2d::Line { start, .. } => {
+                push_uv_dedup(&mut uv_pts, *start);
+            }
+            ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                has_curved = true;
+                let steps = ((sweep.abs() / FRAC_PI_4).ceil() as usize).clamp(4, 32);
+                for k in 0..steps {
+                    let ang = start_angle + sweep * (k as f64 / steps as f64);
+                    let (s, c) = ang.sin_cos();
+                    push_uv_dedup(
+                        &mut uv_pts,
+                        [center[0] + radius * c, center[1] + radius * s],
+                    );
+                }
+            }
+            ProfileSegment2d::Circle {
+                center,
+                radius,
+                ccw,
+            } => {
+                has_curved = true;
+                let steps = 32usize;
+                let sign = if *ccw { 1.0 } else { -1.0 };
+                for k in 0..steps {
+                    let ang = sign * TAU * (k as f64 / steps as f64);
+                    let (s, c) = ang.sin_cos();
+                    push_uv_dedup(
+                        &mut uv_pts,
+                        [center[0] + radius * c, center[1] + radius * s],
+                    );
+                }
+            }
+            ProfileSegment2d::Nurbs(nc) => {
+                has_curved = true;
+                let (t0, t1) = nc.domain();
+                let steps = 16usize;
+                for k in 0..steps {
+                    let t = t0 + (t1 - t0) * (k as f64 / steps as f64);
+                    if let Ok(p) = nc.eval(t) {
+                        push_uv_dedup(&mut uv_pts, p);
+                    }
+                }
+            }
+        }
+    }
+
+    if uv_pts.len() < 3 {
+        return Err(FeatureError::InvalidParameter(
+            "sketch profile yielded fewer than 3 distinct points for NURBS section".to_string(),
+        ));
+    }
+
+    let points_mm: Vec<[f64; 3]> = uv_pts
+        .into_iter()
+        .map(|[u, v]| {
+            if in_local_frame {
+                [u, v, 0.0]
+            } else {
+                [
+                    norm.plane_origin[0] + u * norm.u_axis[0] + v * norm.v_axis[0],
+                    norm.plane_origin[1] + u * norm.u_axis[1] + v * norm.v_axis[1],
+                    norm.plane_origin[2] + u * norm.u_axis[2] + v * norm.v_axis[2],
+                ]
+            }
+        })
+        .collect();
+
+    Ok(NurbsSectionSpec::Points {
+        points_mm,
+        degree: if has_curved { 3 } else { 1 },
+    })
+}
+
+fn push_uv_dedup(pts: &mut Vec<[f64; 2]>, p: [f64; 2]) {
+    if let Some(&last) = pts.last()
+        && (last[0] - p[0]).hypot(last[1] - p[1]) <= 1e-7
+    {
+        return;
+    }
+    pts.push(p);
 }
 
 #[cfg(test)]

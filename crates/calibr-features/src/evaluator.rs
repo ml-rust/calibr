@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::{
     BooleanOp, EvolutionHistory, ExtrudeConfig, HoleKind, HoleSpec, MassProperties, OriginFeature,
-    RevolveConfig,
+    Profile2d, ProfileLoop2d, RevolveConfig,
 };
 use calibr_model::{
     BodyId, CheckpointKey, ConfigId, ContentHash, CstDocument, FamilyTable, FeatureDag,
     FeatureDecl, FeatureId, ModelStore, ResolvedModelState, RollbackCursor,
 };
-use calibr_sketch::Sketch2d;
+use calibr_sketch::{Sketch2d, SketchSegmentKind};
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,11 @@ use crate::error::FeatureError;
 use crate::kernel::{
     HistoryRoleKind, KernelSolid, KernelTransform, enrich_step_history, hash_mass_properties,
     kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_cone,
-    kernel_draft, kernel_extrude, kernel_fillet, kernel_helix_thread, kernel_hole,
-    kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve,
-    kernel_rib, kernel_shell, kernel_sphere, kernel_text3d, kernel_torus, kernel_variable_fillet,
-    kernel_wedge, transform_solid,
+    kernel_draft, kernel_extrude, kernel_extrude_drafted, kernel_fillet, kernel_helix_thread,
+    kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism,
+    kernel_revolve, kernel_rib, kernel_shell, kernel_sphere, kernel_text3d, kernel_torus,
+    kernel_variable_fillet, kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section,
+    shift_profile_along_normal, transform_solid,
 };
 use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
 use crate::sheet_metal::{
@@ -34,11 +35,11 @@ use crate::sheet_metal::{
 use crate::spec::{
     AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, CircularPatternOp, DatumAxisSource,
     DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec,
-    DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeOp, FaceSelector, FeatureOp,
-    FeatureTargetBody, FilletOp, GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp,
-    MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
-    RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
-    ShellSpec, SketchPlaneSpec, VariableFilletSpec, parse_feature_op,
+    DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeEndCondition, ExtrudeOp, FaceSelector,
+    FeatureOp, FeatureTargetBody, FilletOp, GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp,
+    LinearPatternOp, MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec,
+    ProfileSource, RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec,
+    SheetJogSpec, ShellSpec, SketchPlaneSpec, VariableFilletSpec, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -118,6 +119,23 @@ struct DatumRegistry {
     points: BTreeMap<String, DatumPoint>,
 }
 
+/// Recorded thread metadata for a tapped hole feature on a solid body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TappedHoleMetadata {
+    /// Feature identifier that drilled the tapped hole.
+    pub feature_id: FeatureId,
+    /// Thread pitch in millimeters (`> 0`).
+    pub pitch_mm: f64,
+    /// Tap-drill minor diameter in millimeters (`> 0`).
+    pub minor_diameter_mm: f64,
+    /// Optional axial blind depth in millimeters (`None` for through-hole).
+    pub depth_mm: Option<f64>,
+    /// Entry point `[x, y, z]` in millimeters.
+    pub entry_point_mm: [f64; 3],
+    /// Drilling direction vector.
+    pub direction: [f64; 3],
+}
+
 /// Evaluated live B-Rep state, mass properties, and provenance chain for one solid body.
 #[derive(Debug, Clone)]
 pub struct BodyState {
@@ -135,6 +153,8 @@ pub struct BodyState {
     pub history: Vec<EvolutionHistory>,
     /// Unfolded true-arc sheet-metal flat pattern when this body was built from sheet-metal features.
     pub flat_pattern: Option<FlatPattern>,
+    /// Thread metadata recorded for tapped holes drilled into this body.
+    pub tapped_holes: Vec<TappedHoleMetadata>,
 }
 
 /// Complete deterministic result returned by regenerating a parametric Calibr document.
@@ -410,6 +430,7 @@ pub(crate) struct EvalOutput {
     pub(crate) emitted_datum_axis: Option<DatumAxis>,
     pub(crate) emitted_datum_point: Option<DatumPoint>,
     pub(crate) updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
+    pub(crate) emitted_tapped_hole: Option<(BodyId, TappedHoleMetadata)>,
 }
 
 impl EvalOutput {
@@ -423,6 +444,7 @@ impl EvalOutput {
             emitted_datum_axis: None,
             emitted_datum_point: None,
             updated_sheet_model: None,
+            emitted_tapped_hole: None,
         }
     }
 }
@@ -629,6 +651,7 @@ struct DagEvalState {
     body_names: BTreeMap<BodyId, String>,
     datums: DatumRegistry,
     sheet_models: BTreeMap<BodyId, SheetMetalModel>,
+    tapped_holes: BTreeMap<BodyId, Vec<TappedHoleMetadata>>,
 }
 
 struct WaveEvalCtx<'a> {
@@ -662,6 +685,7 @@ fn evaluate_dag_waves(
     let mut feature_histories: BTreeMap<FeatureId, Vec<EvolutionHistory>> = BTreeMap::new();
     let mut datums = DatumRegistry::default();
     let mut sheet_models: BTreeMap<BodyId, SheetMetalModel> = BTreeMap::new();
+    let mut tapped_holes: BTreeMap<BodyId, Vec<TappedHoleMetadata>> = BTreeMap::new();
     let mut feature_keys: BTreeMap<FeatureId, ContentHash> = BTreeMap::new();
     let mut body_keys: BTreeMap<BodyId, ContentHash> = BTreeMap::new();
 
@@ -866,6 +890,9 @@ fn evaluate_dag_waves(
             if let Some((bid, sm)) = out.updated_sheet_model {
                 sheet_models.insert(bid, sm);
             }
+            if let Some((bid, th)) = out.emitted_tapped_hole {
+                tapped_holes.entry(bid).or_default().push(th);
+            }
             feature_histories.insert(fid, out.emitted_histories);
             feature_keys.insert(fid, key_hash);
             completed.insert(fid);
@@ -880,6 +907,7 @@ fn evaluate_dag_waves(
         body_names,
         datums,
         sheet_models,
+        tapped_holes,
     })
 }
 
@@ -979,8 +1007,8 @@ fn evaluate_single_feature(
         FeatureOp::Shell(sh) => eval_shell_feature(fid, sh, slots, origin),
         FeatureOp::OffsetSolid(off) => eval_offset_solid_feature(fid, off, slots, origin),
         FeatureOp::VariableFillet(vf) => eval_variable_fillet_feature(fid, vf, slots, origin),
-        FeatureOp::NurbsSweep(sw) => eval_nurbs_sweep_feature(fid, sw, slots, origin),
-        FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, slots, origin),
+        FeatureOp::NurbsSweep(sw) => eval_nurbs_sweep_feature(fid, sw, ctx, origin),
+        FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, ctx, origin),
         FeatureOp::SheetBaseFlange(sb) => eval_sheet_base_flange_feature(fid, sb, origin),
         FeatureOp::SheetEdgeFlange(se) => {
             eval_sheet_edge_flange_feature(fid, se, slots, ctx.sheet_models, origin)
@@ -1262,15 +1290,290 @@ fn eval_extrude_feature(
     ctx: &WaveEvalCtx<'_>,
 ) -> Result<EvalOutput, FeatureError> {
     let origin = OriginFeature::new(fid.0, 0);
-    let profile = resolve_profile(&ex.profile, ctx.sketch_registry, ctx.sketches, ctx.datums)?;
-    let (tool_solid, tool_hist) = kernel_extrude(
-        &profile,
-        ExtrudeConfig::new(ex.distance_mm, ex.symmetric, origin),
-    )?;
+    let base_profile = resolve_extrude_profile(ex, ctx)?;
+    let profile = if let Some(t) = ex.thin_wall_mm {
+        if !t.is_finite() || t <= 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude {fid} thin_wall_mm must be finite and positive, got {t}"
+            )));
+        }
+        // Open sketches are already thickened in `resolve_extrude_profile`.
+        if base_profile.holes.is_empty() && is_open_sketch_profile(&ex.profile, ctx.sketches) {
+            base_profile
+        } else {
+            make_thin_wall_profile(&base_profile, t)?
+        }
+    } else {
+        base_profile
+    };
+
+    let norm_profile = profile.validate_and_normalize()?;
+    let n_hat = norm_profile.plane_normal()?;
+
+    let (work_profile, effective_dist, effective_sym) = match &ex.end_condition {
+        ExtrudeEndCondition::Blind => {
+            if let Some(d_neg) = ex.neg_depth {
+                if !d_neg.is_finite() || d_neg < 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "extrude {fid} neg_depth must be finite and non-negative, got {d_neg}"
+                    )));
+                }
+                if ex.symmetric && d_neg > 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "extrude {fid} cannot combine symmetric=true with positive neg_depth"
+                    )));
+                }
+                if d_neg > 0.0 {
+                    let shifted = shift_profile_along_normal(&norm_profile, -d_neg)?;
+                    (shifted, ex.distance_mm + d_neg, false)
+                } else {
+                    (norm_profile, ex.distance_mm, ex.symmetric)
+                }
+            } else {
+                (norm_profile, ex.distance_mm, ex.symmetric)
+            }
+        }
+        ExtrudeEndCondition::ThroughAll => {
+            let target_bid = match ex.target {
+                FeatureTargetBody::MergeInto(bid) | FeatureTargetBody::NewBody(bid) => bid,
+            };
+            if let Some(base) = ctx.slots.get(&target_bid) {
+                let mut s_min = f64::INFINITY;
+                let mut s_max = f64::NEG_INFINITY;
+                for vid in base.solid.vertex_ids() {
+                    if let Some(v) = base.solid.model.vertices.get(vid) {
+                        let p = v.point;
+                        let s = (p[0] - norm_profile.plane_origin[0]) * n_hat[0]
+                            + (p[1] - norm_profile.plane_origin[1]) * n_hat[1]
+                            + (p[2] - norm_profile.plane_origin[2]) * n_hat[2];
+                        s_min = s_min.min(s);
+                        s_max = s_max.max(s);
+                    }
+                }
+                if !s_min.is_finite() || !s_max.is_finite() {
+                    (norm_profile, ex.distance_mm.max(1.0), ex.symmetric)
+                } else if ex.symmetric {
+                    let lo = s_min.min(0.0) - 1.0;
+                    let hi = s_max.max(0.0) + 1.0;
+                    let shifted = shift_profile_along_normal(&norm_profile, lo)?;
+                    (shifted, hi - lo, false)
+                } else if s_max > 0.0 {
+                    (norm_profile, s_max + 1.0, false)
+                } else {
+                    let lo = s_min - 1.0;
+                    let shifted = shift_profile_along_normal(&norm_profile, lo)?;
+                    (shifted, (-lo).max(1.0), false)
+                }
+            } else {
+                if ex.distance_mm <= 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "extrude {fid} ThroughAll without existing target body requires positive distance_mm"
+                    )));
+                }
+                (norm_profile, ex.distance_mm, ex.symmetric)
+            }
+        }
+        ExtrudeEndCondition::UpToFace(selector) => {
+            let target_bid = match ex.target {
+                FeatureTargetBody::MergeInto(bid) => bid,
+                FeatureTargetBody::NewBody(bid) => bid,
+            };
+            let base = ctx
+                .slots
+                .get(&target_bid)
+                .ok_or(FeatureError::MissingBody(target_bid))?;
+            let face_id = resolve_face_selector(&base.solid, &base.history, selector, fid)?;
+            let (face_origin, face_normal) = base.solid.face_plane_info(face_id)?;
+            let denom =
+                n_hat[0] * face_normal[0] + n_hat[1] * face_normal[1] + n_hat[2] * face_normal[2];
+            if denom.abs() <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "extrude {fid} UpToFace target plane is perpendicular to extrusion normal"
+                )));
+            }
+            let delta = [
+                face_origin[0] - norm_profile.plane_origin[0],
+                face_origin[1] - norm_profile.plane_origin[1],
+                face_origin[2] - norm_profile.plane_origin[2],
+            ];
+            let signed_dist =
+                (delta[0] * face_normal[0] + delta[1] * face_normal[1] + delta[2] * face_normal[2])
+                    / denom;
+            if !signed_dist.is_finite() || signed_dist.abs() <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "extrude {fid} UpToFace target plane coincides with sketch plane (dist={signed_dist})"
+                )));
+            }
+            if signed_dist > 0.0 {
+                (norm_profile, signed_dist, false)
+            } else {
+                let shifted = shift_profile_along_normal(&norm_profile, signed_dist)?;
+                (shifted, -signed_dist, false)
+            }
+        }
+    };
+
+    let (tool_solid, tool_hist) = if let Some(draft_deg) = ex.draft_deg {
+        kernel_extrude_drafted(
+            &work_profile,
+            effective_dist,
+            effective_sym,
+            draft_deg,
+            origin,
+        )?
+    } else {
+        kernel_extrude(
+            &work_profile,
+            ExtrudeConfig::new(effective_dist, effective_sym, origin),
+        )?
+    };
 
     apply_generative_target(
         ex.target, ex.cut, ex.role, fid, origin, tool_solid, tool_hist, ctx.slots,
     )
+}
+
+fn is_open_sketch_profile(source: &ProfileSource, sketches: &BTreeMap<String, Sketch2d>) -> bool {
+    let ProfileSource::Sketch { name, .. } = source else {
+        return false;
+    };
+    let Some(sk) = sketches.get(name) else {
+        return false;
+    };
+    calibr_sketch::extract_profiles(sk)
+        .map(|p| p.is_empty())
+        .unwrap_or(true)
+}
+
+fn resolve_extrude_profile(
+    ex: &ExtrudeOp,
+    ctx: &WaveEvalCtx<'_>,
+) -> Result<Profile2d, FeatureError> {
+    if let Some(t) = ex.thin_wall_mm
+        && let ProfileSource::Sketch { name, .. } = &ex.profile
+        && let Some(sk) = ctx.sketches.get(name)
+        && is_open_sketch_profile(&ex.profile, ctx.sketches)
+    {
+        return thicken_open_sketch(sk, t);
+    }
+    resolve_profile(&ex.profile, ctx.sketch_registry, ctx.sketches, ctx.datums)
+}
+
+fn thicken_open_sketch(
+    sketch: &Sketch2d,
+    wall_thickness_mm: f64,
+) -> Result<Profile2d, FeatureError> {
+    if !wall_thickness_mm.is_finite() || wall_thickness_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "thin_wall_mm must be finite and positive, got {wall_thickness_mm}"
+        )));
+    }
+    let mut raw_lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for seg in sketch.segments.values() {
+        if seg.is_construction {
+            continue;
+        }
+        if let SketchSegmentKind::Line { start, end } = seg.kind {
+            raw_lines.push((start, end));
+        }
+    }
+    if raw_lines.is_empty() {
+        return Err(FeatureError::InvalidParameter(
+            "open sketch thin-wall extrude requires at least one non-construction line segment"
+                .to_string(),
+        ));
+    }
+
+    // Chain connected line segments into an ordered polyline.
+    let mut chain: Vec<[f64; 2]> = vec![raw_lines[0].0, raw_lines[0].1];
+    let mut used = vec![false; raw_lines.len()];
+    used[0] = true;
+    loop {
+        let mut extended = false;
+        let tail = chain[chain.len() - 1];
+        for (idx, &(a, b)) in raw_lines.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            if (a[0] - tail[0]).hypot(a[1] - tail[1]) <= 1e-6 {
+                chain.push(b);
+                used[idx] = true;
+                extended = true;
+                break;
+            } else if (b[0] - tail[0]).hypot(b[1] - tail[1]) <= 1e-6 {
+                chain.push(a);
+                used[idx] = true;
+                extended = true;
+                break;
+            }
+        }
+        if !extended {
+            break;
+        }
+    }
+
+    let half_t = 0.5 * wall_thickness_mm;
+    let m = chain.len();
+    let mut left_side: Vec<[f64; 2]> = Vec::with_capacity(m);
+    let mut right_side: Vec<[f64; 2]> = Vec::with_capacity(m);
+    for i in 0..m {
+        let n_avg = if i == 0 {
+            seg_left_normal(chain[0], chain[1])?
+        } else if i + 1 == m {
+            seg_left_normal(chain[m - 2], chain[m - 1])?
+        } else {
+            let n0 = seg_left_normal(chain[i - 1], chain[i])?;
+            let n1 = seg_left_normal(chain[i], chain[i + 1])?;
+            let sx = n0[0] + n1[0];
+            let sy = n0[1] + n1[1];
+            let len = sx.hypot(sy);
+            if len <= 1e-9 {
+                n0
+            } else {
+                let cos_half = (n0[0] * sx + n0[1] * sy) / len;
+                let scale = if cos_half.abs() > 0.2 {
+                    1.0 / cos_half
+                } else {
+                    1.0
+                };
+                [(sx / len) * scale, (sy / len) * scale]
+            }
+        };
+        left_side.push([
+            chain[i][0] + half_t * n_avg[0],
+            chain[i][1] + half_t * n_avg[1],
+        ]);
+        right_side.push([
+            chain[i][0] - half_t * n_avg[0],
+            chain[i][1] - half_t * n_avg[1],
+        ]);
+    }
+
+    let mut poly = Vec::with_capacity(2 * m);
+    poly.extend_from_slice(&right_side);
+    for p in left_side.into_iter().rev() {
+        poly.push(p);
+    }
+    let outer = ProfileLoop2d::polygon(&poly)?;
+    Ok(Profile2d::new(
+        sketch.plane.origin,
+        sketch.plane.u_axis,
+        sketch.plane.v_axis,
+        outer,
+        Vec::new(),
+    )?)
+}
+
+fn seg_left_normal(a: [f64; 2], b: [f64; 2]) -> Result<[f64; 2], FeatureError> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len <= 1e-9 {
+        return Err(FeatureError::InvalidParameter(
+            "degenerate zero-length segment in open thin-wall sketch".to_string(),
+        ));
+    }
+    Ok([-dy / len, dx / len])
 }
 
 fn eval_revolve_feature(
@@ -1416,6 +1719,7 @@ fn eval_hole_feature(
         (entry, dir)
     };
 
+    let mut tapped_meta: Option<TappedHoleMetadata> = None;
     let kind = match h.kind {
         HoleKindSpec::Simple {
             diameter_mm,
@@ -1448,11 +1752,40 @@ fn eval_hole_feature(
             csink_diameter: csink_diameter_mm,
             csink_angle: csink_angle_rad,
         },
+        HoleKindSpec::Tapped {
+            pitch_mm,
+            minor_diameter_mm,
+            depth_mm,
+        } => {
+            if !pitch_mm.is_finite() || pitch_mm <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "tapped hole {fid} pitch_mm must be finite and positive, got {pitch_mm}"
+                )));
+            }
+            if !minor_diameter_mm.is_finite() || minor_diameter_mm <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "tapped hole {fid} minor_diameter_mm must be finite and positive, got {minor_diameter_mm}"
+                )));
+            }
+            tapped_meta = Some(TappedHoleMetadata {
+                feature_id: fid,
+                pitch_mm,
+                minor_diameter_mm,
+                depth_mm,
+                entry_point_mm: entry_point,
+                direction,
+            });
+            HoleKind::Simple {
+                diameter: minor_diameter_mm,
+                depth: depth_mm,
+                tip_angle: None,
+            }
+        }
     };
 
     let spec = HoleSpec::new(entry_point, direction, kind, origin);
     let (out_solid, hist) = kernel_hole(&base.solid, spec)?;
-    finalize_single_body_edit(
+    let mut output = finalize_single_body_edit(
         fid,
         h.target_body,
         base,
@@ -1460,7 +1793,11 @@ fn eval_hole_feature(
         hist,
         origin,
         HistoryRoleKind::Boolean,
-    )
+    )?;
+    if let Some(meta) = tapped_meta {
+        output.emitted_tapped_hole = Some((h.target_body, meta));
+    }
+    Ok(output)
 }
 
 fn eval_fillet_feature(
@@ -1593,10 +1930,29 @@ fn eval_variable_fillet_feature(
 fn eval_nurbs_sweep_feature(
     fid: FeatureId,
     sw: &NurbsSweepFeatureSpec,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let (tool_solid, mut tool_hist) = kernel_nurbs_sweep(sw)?;
+    let resolved_spec;
+    let effective = if let Some(sketch_name) = &sw.profile_sketch {
+        let prof = resolve_profile(
+            &ProfileSource::Sketch {
+                name: sketch_name.clone(),
+                region_index: 0,
+            },
+            ctx.sketch_registry,
+            ctx.sketches,
+            ctx.datums,
+        )?;
+        let section = profile2d_to_nurbs_section(&prof, true)?;
+        let mut cloned = sw.clone();
+        cloned.profile = section;
+        resolved_spec = cloned;
+        &resolved_spec
+    } else {
+        sw
+    };
+    let (tool_solid, mut tool_hist) = kernel_nurbs_sweep(effective)?;
     enrich_step_history(
         None,
         None,
@@ -1613,17 +1969,39 @@ fn eval_nurbs_sweep_feature(
         origin,
         tool_solid,
         tool_hist,
-        slots,
+        ctx.slots,
     )
 }
 
 fn eval_nurbs_loft_feature(
     fid: FeatureId,
     lf: &NurbsLoftFeatureSpec,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let (tool_solid, mut tool_hist) = kernel_nurbs_loft(lf)?;
+    let resolved_spec;
+    let effective = if !lf.section_sketches.is_empty() {
+        let mut sections = Vec::with_capacity(lf.section_sketches.len());
+        for sketch_name in &lf.section_sketches {
+            let prof = resolve_profile(
+                &ProfileSource::Sketch {
+                    name: sketch_name.clone(),
+                    region_index: 0,
+                },
+                ctx.sketch_registry,
+                ctx.sketches,
+                ctx.datums,
+            )?;
+            sections.push(profile2d_to_nurbs_section(&prof, false)?);
+        }
+        let mut cloned = lf.clone();
+        cloned.sections = sections;
+        resolved_spec = cloned;
+        &resolved_spec
+    } else {
+        lf
+    };
+    let (tool_solid, mut tool_hist) = kernel_nurbs_loft(effective)?;
     enrich_step_history(
         None,
         None,
@@ -1640,7 +2018,7 @@ fn eval_nurbs_loft_feature(
         origin,
         tool_solid,
         tool_hist,
-        slots,
+        ctx.slots,
     )
 }
 
@@ -2655,17 +3033,32 @@ fn finalize_bodies(
                         slot,
                         &state.body_names,
                         flat_patterns.get(&bid).cloned(),
+                        state.tapped_holes.get(&bid).cloned().unwrap_or_default(),
                         cfg,
                         density_mm,
                     )
                 })
                 .collect::<Result<Vec<_>, FeatureError>>()?
         } else {
-            finalize_bodies_seq(ordered, &state.body_names, &flat_patterns, cfg, density_mm)?
+            finalize_bodies_seq(
+                ordered,
+                &state.body_names,
+                &flat_patterns,
+                &state.tapped_holes,
+                cfg,
+                density_mm,
+            )?
         }
 
         #[cfg(not(feature = "rayon"))]
-        finalize_bodies_seq(ordered, &state.body_names, &flat_patterns, cfg, density_mm)?
+        finalize_bodies_seq(
+            ordered,
+            &state.body_names,
+            &flat_patterns,
+            &state.tapped_holes,
+            cfg,
+            density_mm,
+        )?
     };
 
     let mut bodies = BTreeMap::new();
@@ -2679,6 +3072,7 @@ fn finalize_bodies_seq(
     ordered: Vec<(BodyId, LiveBodySlot)>,
     body_names: &BTreeMap<BodyId, String>,
     flat_patterns: &BTreeMap<BodyId, FlatPattern>,
+    tapped_holes: &BTreeMap<BodyId, Vec<TappedHoleMetadata>>,
     cfg: &EvaluatorConfig,
     density_mm: f64,
 ) -> Result<Vec<BodyState>, FeatureError> {
@@ -2690,6 +3084,7 @@ fn finalize_bodies_seq(
                 slot,
                 body_names,
                 flat_patterns.get(&bid).cloned(),
+                tapped_holes.get(&bid).cloned().unwrap_or_default(),
                 cfg,
                 density_mm,
             )
@@ -2702,6 +3097,7 @@ fn build_body_state(
     slot: LiveBodySlot,
     body_names: &BTreeMap<BodyId, String>,
     flat_pattern: Option<FlatPattern>,
+    tapped_holes: Vec<TappedHoleMetadata>,
     cfg: &EvaluatorConfig,
     density_mm: f64,
 ) -> Result<BodyState, FeatureError> {
@@ -2725,6 +3121,7 @@ fn build_body_state(
         mass,
         history: slot.history,
         flat_pattern,
+        tapped_holes,
     })
 }
 

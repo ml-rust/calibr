@@ -14,17 +14,19 @@ pub use direct_edit::{DirectEditOp, apply_direct_edit};
 pub use error::FeatureError;
 pub use evaluator::{
     BodyState, DatumAxis, DatumPlane, DatumPoint, EvaluatorConfig, PartEvaluation, RegenCacheStats,
-    evaluate_document, evaluate_document_with_ops, evaluate_document_with_ops_and_store,
-    evaluate_document_with_store,
+    TappedHoleMetadata, evaluate_document, evaluate_document_with_ops,
+    evaluate_document_with_ops_and_store, evaluate_document_with_store,
 };
 pub use kernel::{
     CylinderFaceInfo, HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap,
     enrich_step_history, kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass,
-    kernel_cone, kernel_draft, kernel_extrude, kernel_extrude_cylinder_or_ring, kernel_fillet,
-    kernel_helix_thread, kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid,
-    kernel_prism, kernel_revolve, kernel_rib, kernel_shell, kernel_sphere, kernel_text3d,
-    kernel_torus, kernel_variable_fillet, kernel_wedge, retarget_direct_edit_history,
-    shift_profile_along_normal, text3d_analytical_volume, transform_solid,
+    kernel_cone, kernel_draft, kernel_extrude, kernel_extrude_cylinder_or_ring,
+    kernel_extrude_drafted, kernel_fillet, kernel_helix_thread, kernel_hole, kernel_nurbs_loft,
+    kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve, kernel_rib,
+    kernel_shell, kernel_sphere, kernel_text3d, kernel_torus, kernel_variable_fillet, kernel_wedge,
+    make_thin_wall_profile, profile2d_to_nurbs_section, propagate_tangent_chain,
+    retarget_direct_edit_history, shift_profile_along_normal, text3d_analytical_volume,
+    transform_solid,
 };
 pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
 /// Re-exported `rayon` parallel runtime primitives when feature `rayon` is enabled.
@@ -32,20 +34,25 @@ pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eva
 pub use rayon;
 pub use sheet_metal::{
     BendAllowanceModel, BendCalculation, BendCollisionReport, BendDirection, BendLine2d,
-    BendStepCollision, BendTable, BendTableEntry, FlangeEdge, FlangeSpec, FlatPattern, HemKind,
-    HemSpec, JogSpec, PunchProfile, ReliefKind, ReliefValidation, SheetMetalModel, SheetMetalPart,
-    VDieProfile, build_sheet_metal_model_solid, build_sheet_metal_solid, compute_bend,
-    preview_press_brake_sequence, unfold_sheet_metal, unfold_sheet_metal_model,
-    validate_corner_relief,
+    BendStepCollision, BendTable, BendTableEntry, BendZoneSpan, ChainedFlangeSpec,
+    ChainedSheetMetalPart, ContourFlangeSpec, FlangeEdge, FlangeSpec, FlatPattern, HemKind,
+    HemSpec, JogSpec, PunchProfile, RebentSheetResult, ReliefKind, ReliefValidation, SheetCutout2d,
+    SheetMetalModel, SheetMetalPart, UnbendCutRebendSpec, UnbentSheetState, VDieProfile,
+    apply_cutouts_to_unbent_sheet, build_chained_sheet_metal_solid, build_contour_flange_solid,
+    build_sheet_metal_model_solid, build_sheet_metal_solid, compute_bend, eval_unbend_cut_rebend,
+    preview_press_brake_sequence, rebend_sheet_metal, recognize_sheet_metal_thickness,
+    unbend_sheet_metal, unfold_chained_sheet_metal, unfold_contour_flange, unfold_sheet_metal,
+    unfold_sheet_metal_model, validate_corner_relief,
 };
 pub use spec::{
     AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp,
     ConeSpec, DatumAxisSource, DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec, DatumPointSource,
-    DatumPointSpec, DraftSpec, DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeOp,
-    FaceSelector, FeatureOp, FeatureTargetBody, FilletOp, FilletRadiusLaw, GroupSpec,
-    HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp, NurbsLoftEndCondition,
-    NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, PrismSpec,
-    ProfileSource, RevolveOp, RibSide, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec,
-    SheetHemSpec, SheetJogSpec, ShellSpec, SketchFeatureOp, SketchPlaneSpec, SphereSpec,
-    Text3dSpec, TorusSpec, VariableFilletSpec, WedgeSpec, parse_entity_anchor, parse_feature_op,
+    DatumPointSpec, DraftSpec, DropToWorkplaneSpec, EdgeSelection, EdgeSelector,
+    ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp,
+    FilletRadiusLaw, GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp,
+    NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec,
+    OffsetSolidSpec, PrismSpec, ProfileSource, RevolveOp, RibSide, RibSpec, SheetBaseFlangeSpec,
+    SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec, ShellSpec, SketchFeatureOp, SketchPlaneSpec,
+    SphereSpec, Text3dSpec, TorusSpec, VariableFilletSpec, WedgeSpec, parse_entity_anchor,
+    parse_feature_op,
 };

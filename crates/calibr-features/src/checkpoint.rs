@@ -16,7 +16,9 @@ use calibr_sketch::Sketch2d;
 use serde::{Deserialize, Serialize};
 
 use crate::error::FeatureError;
-use crate::evaluator::{DatumAxis, DatumPlane, DatumPoint, EvalOutput, UpdatedBody};
+use crate::evaluator::{
+    DatumAxis, DatumPlane, DatumPoint, EvalOutput, TappedHoleMetadata, UpdatedBody,
+};
 use crate::kernel::KernelSolid;
 use crate::sheet_metal::SheetMetalModel;
 use crate::spec::{BodyRole, FeatureOp, ProfileSource};
@@ -120,6 +122,7 @@ pub(crate) fn encode_eval_output(output: &EvalOutput) -> Result<Vec<u8>, Feature
         emitted_datum_axis: output.emitted_datum_axis.clone(),
         emitted_datum_point: output.emitted_datum_point.clone(),
         updated_sheet_model: output.updated_sheet_model.clone(),
+        emitted_tapped_hole: output.emitted_tapped_hole.clone(),
     };
 
     serde_json::to_vec(&dto).map_err(|err| {
@@ -164,6 +167,7 @@ pub(crate) fn decode_eval_output(bytes: &[u8]) -> Result<EvalOutput, FeatureErro
         emitted_datum_axis: dto.emitted_datum_axis,
         emitted_datum_point: dto.emitted_datum_point,
         updated_sheet_model: dto.updated_sheet_model,
+        emitted_tapped_hole: dto.emitted_tapped_hole,
     })
 }
 
@@ -191,6 +195,8 @@ struct CachedEvalOutput {
     emitted_datum_axis: Option<DatumAxis>,
     emitted_datum_point: Option<DatumPoint>,
     updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
+    #[serde(default)]
+    emitted_tapped_hole: Option<(BodyId, TappedHoleMetadata)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

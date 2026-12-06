@@ -6,6 +6,7 @@ pub mod error;
 pub mod evaluator;
 pub mod kernel;
 pub mod pattern;
+pub mod sheet_metal;
 pub mod spec;
 
 pub use direct_edit::{DirectEditOp, apply_direct_edit};
@@ -23,6 +24,13 @@ pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eva
 /// Re-exported `rayon` parallel runtime primitives when feature `rayon` is enabled.
 #[cfg(feature = "rayon")]
 pub use rayon;
+pub use sheet_metal::{
+    BendAllowanceModel, BendCalculation, BendCollisionReport, BendDirection, BendLine2d,
+    BendStepCollision, BendTable, BendTableEntry, FlangeEdge, FlangeSpec, FlatPattern,
+    PunchProfile, ReliefKind, ReliefValidation, SheetMetalPart, VDieProfile,
+    build_sheet_metal_solid, compute_bend, preview_press_brake_sequence, unfold_sheet_metal,
+    validate_corner_relief,
+};
 pub use spec::{
     BooleanKind, BooleanOpSpec, ChamferOp, CircularPatternOp, EdgeSelection, ExtrudeOp, FeatureOp,
     FeatureTargetBody, FilletOp, HoleKindSpec, HoleOp, LinearPatternOp, MirrorOp, ProfileSource,

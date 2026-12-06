@@ -3,13 +3,15 @@ name = "calibr-ai"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Local/BYOK MCP tool router, LSP server, and dry-run CST diff review for Calibr"
+description = "Local/BYOK MCP tool router, LSP server, 3D visual diff, and IDF 3.0 ECAD sync for Calibr"
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+calibr-features = { workspace = true, default-features = false }
 calibr-model = { workspace = true }
+calibr-sketch = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

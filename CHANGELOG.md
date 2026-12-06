@@ -7,6 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+- `calibr-view`, `calibr-app`: add zero-readback `wgpu` viewport (`WgpuViewportPipeline::render_to_texture_view`), Cook-Torrance GGX + ACES + HDRI IBL + SSAO (`ShadingMode::RealisticPbr`), cached `SceneBvh`, real Undo/Redo, editable `Ctrl+1` Inspector, OS I/O & WAL recovery, 5 Workspace Profiles, Drafting 2D bar, Maker Shape Bin, and Paper-Space layout tabs.
+- `calibr-sim`, `calibr-mbd`, `calibr-cam`: switch to device-resident `numr 1.1` sparse CG and shift-invert modal/buckling, add contact/friction, bolt preload, 3D beam & DKT shell, `J2` elastoplasticity, `calibr-mbd` RK4 dynamics + helical storyboards, and `calibr-cam` 2.5D/5-axis/lathe toolpaths + dexel gouge verification + G-code post-processors.
+- `calibr-features`, `calibr-frame`, `calibr-accel`: add Maker primitives (`Sphere`/`Cone`/`Torus`/`Wedge`/`Prism`/`Text3d`, `Solid`/`Hole`, `Group`/`Align`/`DropToWorkplane`), drafted/thin/asymmetric/`UpToFace` extrude, tapped holes, tangent-chain fillets, Sheet Metal v2 (`unbend -> cut -> rebend`), `ModelStore` incremental regen cache, `calibr-frame` structural weldments, and `calibr-accel` rules + calculators.
+- `calibr-model`, `calibr-step`, `calibr-assembly`, `calibr-sketch`, `calibr-draw`, `calibr-io`, `calibr-ai`: add CST assembly & `ExternalLink` directives, nested `NAUO` STEP + AnyCAD Hungarian PTN rebinding, ASME/DIN Content Center AutoDrop + shrinkwrap simplify, `F3` OSNAP/`F8` Ortho, layers/blocks/Scribble NURBS, PDF arrowheads/UTF-8/`TextNote`/`MultiLeader`/`XrefSheet`, SVG import, DXF tables/blocks, glTF 2.0 PBR, and sandboxed macro runner.
+
 ## [0.3.0] - 2026-12-06
 
 - `calibr-app`: migrate desktop studio to `dioxus-native`, `blitz-dom`/`blitz-paint` (`custom-widget`), and `anyrender_vello_gpu`/`anyrender_vello_cpu` with 7 workspace modes and dual-theme CSS design system.
@@ -31,7 +38,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust parametric CAD studio release (`calibr-model`, `calibr-sketch`, `calibr-features`, `calibr-step`, `calibr-io`, `calibr-draw`, `calibr-assembly`, `calibr-sim`, `calibr-ai`, `calibr-view`, `calibr`).
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ml-rust/calibr/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/calibr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ml-rust/calibr/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ml-rust/calibr/compare/v0.1.0...v0.1.1

@@ -8,6 +8,7 @@ pub mod error;
 pub mod gpu;
 pub mod measure;
 pub mod overlay;
+pub mod pbr;
 pub mod raster;
 pub mod scene;
 pub mod section;
@@ -26,6 +27,12 @@ pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
 };
 pub use overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
+pub use pbr::{
+    HdriEnvironment, aces_tonemap, aces_tonemap_channel, apply_screen_space_ao,
+    eval_cook_torrance_brdf, eval_cook_torrance_pbr, fresnel_schlick, fresnel_schlick_roughness,
+    ggx_distribution, ground_plane_shadow_attenuation, sample_hdri_irradiance,
+    sample_hdri_specular, smith_geometry_ggx,
+};
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
     CadScene, DiffTag, DisplayMaterial, HoverState, SceneBody, SelectionState, ShadingMode,

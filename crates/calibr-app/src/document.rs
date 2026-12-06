@@ -405,9 +405,11 @@ fn merge_io_meshes(meshes: &[IoMesh]) -> IoMesh {
         name: "calibr_export".to_string(),
         positions,
         normals: None,
+        uvs: Vec::new(),
         triangles,
         triangle_faces: Vec::new(),
         color: None,
+        material: None,
     }
 }
 

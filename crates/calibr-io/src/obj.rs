@@ -397,6 +397,8 @@ fn build_obj_group(
         triangles,
         triangle_faces: Vec::new(),
         color: None,
+        uvs: Vec::new(),
+        material: None,
     };
     mesh.validate()?;
     Ok(mesh)

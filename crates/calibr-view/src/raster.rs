@@ -12,6 +12,9 @@ use crate::camera::{
 };
 use crate::error::ViewError;
 use crate::overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
+use crate::pbr::{
+    aces_tonemap, apply_screen_space_ao, eval_cook_torrance_pbr, ground_plane_shadow_attenuation,
+};
 use crate::scene::{CadScene, DiffTag, DisplayMaterial, SceneBody, ShadingMode};
 use crate::section::{SectionPlane, clip_triangle_against_planes, compute_section_cap_segments};
 use crate::theme::{ThemeMode, ThemePalette, linear_to_srgb_chan, rgba_hex, srgb_to_linear};
@@ -462,6 +465,10 @@ pub fn render_scene(
                 rasterize_body_triangles(&ctx, body_planes, is_translucent, &mut fb);
             }
         }
+        if scene.enable_ssao || scene.shading == ShadingMode::RealisticPbr {
+            let ssao_radius = 3usize * usize::from(config.supersample.max(1));
+            apply_screen_space_ao(&mut fb.color, &fb.depth, fb.sw, fb.sh, ssao_radius, 0.35);
+        }
     }
 
     // 2. Solid hatched section caps + cut boundary outlines.
@@ -496,9 +503,9 @@ pub fn render_scene(
         }
     }
 
-    // 3. Depth-tested infinite metric reference grid.
-    if scene.show_grid {
-        rasterize_ground_grid(scene, &palette, &vp, aspect, &mut fb);
+    // 3. Depth-tested infinite metric reference grid + optional ground-plane shadow.
+    if scene.show_grid || scene.enable_ground_shadow || scene.shading == ShadingMode::RealisticPbr {
+        rasterize_ground_grid(scene, &palette, &vp, aspect, key_dir, &mut fb);
     }
 
     // 4. Crisp anti-aliased depth-biased B-Rep edges, hidden-line occluded dashes, free
@@ -955,6 +962,29 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
             let lin = srgb_to_linear(srgb);
             [lin[0] * shade, lin[1] * shade, lin[2] * shade]
         }
+        ShadingMode::RealisticPbr => {
+            let albedo = srgb_to_linear(ctx.body.material.base_rgb);
+            let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
+            let v_f32 = [view_dir[0] as f32, view_dir[1] as f32, view_dir[2] as f32];
+            let l_f32 = [
+                ctx.key_dir[0] as f32,
+                ctx.key_dir[1] as f32,
+                ctx.key_dir[2] as f32,
+            ];
+            let hemi_ao = (0.65 + 0.35 * (0.5 + 0.5 * n_f32[2])).clamp(0.0, 1.0);
+            let hdr = eval_cook_torrance_pbr(
+                albedo,
+                ctx.body.material.metallic,
+                ctx.body.material.roughness,
+                n_f32,
+                v_f32,
+                l_f32,
+                [2.6, 2.55, 2.48],
+                ctx.scene.hdri_env,
+                hemi_ao,
+            );
+            aces_tonemap(hdr)
+        }
     }
 }
 
@@ -1211,6 +1241,7 @@ fn rasterize_ground_grid(
     palette: &ThemePalette,
     vp: &[[f64; 4]; 4],
     aspect: f64,
+    key_dir: [f64; 3],
     fb: &mut FrameBuffer,
 ) {
     let dist = norm3(sub3(scene.camera.target, scene.camera.eye)).max(1.0);
@@ -1218,6 +1249,12 @@ fn rasterize_ground_grid(
     let minor_step = 10.0_f64.powf(step_exp).max(1.0);
     let major_step = minor_step * 5.0;
     let fade_radius = dist * 4.5;
+    let cast_shadow = scene.enable_ground_shadow || scene.shading == ShadingMode::RealisticPbr;
+    let scene_bounds = if cast_shadow {
+        scene.bounding_box()
+    } else {
+        None
+    };
 
     let minor_lin = srgb_to_linear([
         palette.grid_minor[0],
@@ -1254,6 +1291,16 @@ fn rasterize_ground_grid(
             let z_grid = (clip[2] / clip[3]) as f32;
             let idx = py * fb.sw + px;
             if !(0.0..=1.0).contains(&z_grid) || z_grid > fb.depth[idx] {
+                continue;
+            }
+
+            if cast_shadow {
+                let att = ground_plane_shadow_attenuation(hit, 0.0, key_dir, scene_bounds);
+                if att < 0.999 {
+                    fb.blend_pixel(px, py, [0.0, 0.0, 0.0], (1.0 - att) * 0.55);
+                }
+            }
+            if !scene.show_grid {
                 continue;
             }
 

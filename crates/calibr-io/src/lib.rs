@@ -18,8 +18,8 @@ pub use dxf::{
     import_dxf_profiles,
 };
 pub use error::IoError;
-pub use gltf::{export_glb, import_glb};
-pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit};
+pub use gltf::{GltfSceneNode, export_glb, export_glb_scene, import_glb};
+pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
 pub use obj::{export_obj, import_obj};
 pub use stl::{
     StlFormat, StlImportReport, export_stl_ascii, export_stl_binary, import_stl,

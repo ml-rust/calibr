@@ -274,6 +274,7 @@ impl FrameUniforms {
             ShadingMode::Zebra => 3,
             ShadingMode::Curvature => 4,
             ShadingMode::DraftAngle => 5,
+            ShadingMode::RealisticPbr => 6,
         };
 
         let mut flags = 0_u32;

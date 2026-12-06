@@ -356,6 +356,8 @@ impl WeldedMeshBuilder {
             triangles: self.triangles,
             triangle_faces: Vec::new(),
             color: None,
+            uvs: Vec::new(),
+            material: None,
         };
         mesh.validate()?;
         Ok(StlImportReport {

@@ -1480,9 +1480,11 @@ fn merge_io_meshes(meshes: &[IoMesh]) -> Result<IoMesh, CliError> {
         name,
         positions,
         normals,
+        uvs: Vec::new(),
         triangles,
         triangle_faces: Vec::new(),
         color: None,
+        material: None,
     })
 }
 

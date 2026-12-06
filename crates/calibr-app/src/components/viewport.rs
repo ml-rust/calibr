@@ -52,6 +52,7 @@ fn export_ext_for_format(fmt: &str) -> &'static str {
 fn shading_label(mode: ShadingMode) -> &'static str {
     match mode {
         ShadingMode::ShadedWithEdges => "Shaded + Edges",
+        ShadingMode::RealisticPbr => "Realistic PBR",
         ShadingMode::Wireframe => "Wireframe",
         ShadingMode::HiddenLine => "Hidden Line (HLR)",
         ShadingMode::Zebra => "Zebra Stripes",
@@ -60,8 +61,9 @@ fn shading_label(mode: ShadingMode) -> &'static str {
     }
 }
 
-const ALL_SHADING_MODES: [ShadingMode; 6] = [
+const ALL_SHADING_MODES: [ShadingMode; 7] = [
     ShadingMode::ShadedWithEdges,
+    ShadingMode::RealisticPbr,
     ShadingMode::HiddenLine,
     ShadingMode::Wireframe,
     ShadingMode::Zebra,

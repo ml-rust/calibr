@@ -131,8 +131,78 @@ fn sanitize_unit_f32(v: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Interchange triangle mesh with optional vertex normals, B-Rep face provenance, and color.
-#[derive(Debug, Clone, PartialEq)]
+/// Physically based metallic-roughness surface material for glTF 2.0 and mesh interchange.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PbrMaterial {
+    /// Human-readable material name.
+    pub name: String,
+    /// Linear RGBA base color factor `[r, g, b, a]` in `[0.0, 1.0]`.
+    pub base_color_factor: [f32; 4],
+    /// Metallic factor in `[0.0, 1.0]`.
+    pub metallic_factor: f32,
+    /// Perceptual roughness factor in `[0.0, 1.0]`.
+    pub roughness_factor: f32,
+    /// Linear RGB emissive radiance factor `[r, g, b]` (`>= 0.0`).
+    pub emissive_factor: [f32; 3],
+    /// Renders both front and back faces without culling when `true`.
+    pub double_sided: bool,
+}
+
+impl Default for PbrMaterial {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            name: "default".to_string(),
+            base_color_factor: [0.8, 0.8, 0.8, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 0.6,
+            emissive_factor: [0.0, 0.0, 0.0],
+            double_sided: false,
+        }
+    }
+}
+
+impl PbrMaterial {
+    /// Validates that all material scalar factors are finite and within valid PBR ranges.
+    pub fn validate(&self) -> Result<(), IoError> {
+        if self
+            .base_color_factor
+            .iter()
+            .any(|&c| !c.is_finite() || !(0.0..=1.0).contains(&c))
+        {
+            return Err(IoError::InvalidInput(format!(
+                "material '{}' base_color_factor channels must be finite and in [0.0, 1.0]",
+                self.name
+            )));
+        }
+        if !self.metallic_factor.is_finite() || !(0.0..=1.0).contains(&self.metallic_factor) {
+            return Err(IoError::InvalidInput(format!(
+                "material '{}' metallic_factor must be finite and in [0.0, 1.0]",
+                self.name
+            )));
+        }
+        if !self.roughness_factor.is_finite() || !(0.0..=1.0).contains(&self.roughness_factor) {
+            return Err(IoError::InvalidInput(format!(
+                "material '{}' roughness_factor must be finite and in [0.0, 1.0]",
+                self.name
+            )));
+        }
+        if self
+            .emissive_factor
+            .iter()
+            .any(|&c| !c.is_finite() || c < 0.0)
+        {
+            return Err(IoError::InvalidInput(format!(
+                "material '{}' emissive_factor channels must be finite and >= 0.0",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Interchange triangle mesh with optional vertex normals, UVs, B-Rep face provenance, and PBR material.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IoMesh {
     /// Mesh or object name.
     pub name: String,
@@ -143,9 +213,17 @@ pub struct IoMesh {
     /// Counter-clockwise outward triangle vertex triplets indexing `positions`.
     pub triangles: Vec<[usize; 3]>,
     /// Optional source [`FaceId`] per triangle (`triangles.len()` entries when populated).
+    #[serde(skip)]
     pub triangle_faces: Vec<FaceId>,
     /// Optional uniform PBR/display RGBA color.
+    #[serde(default)]
     pub color: Option<IoColorRgba>,
+    /// Optional per-vertex texture coordinates (`TEXCOORD_0`) aligned 1-to-1 with `positions`.
+    #[serde(default)]
+    pub uvs: Vec<[f32; 2]>,
+    /// Optional full PBR metallic-roughness material definition.
+    #[serde(default)]
+    pub material: Option<PbrMaterial>,
 }
 
 impl IoMesh {
@@ -190,6 +268,8 @@ impl IoMesh {
             triangles: mesh.welded_triangles.clone(),
             triangle_faces: mesh.triangle_faces.clone(),
             color,
+            uvs: Vec::new(),
+            material: None,
         }
     }
 
@@ -341,6 +421,28 @@ impl IoMesh {
                     self.name
                 )));
             }
+        }
+
+        if !self.uvs.is_empty() {
+            if self.uvs.len() != n_verts {
+                return Err(IoError::InvalidInput(format!(
+                    "mesh '{}' uvs count ({}) does not match positions count ({n_verts})",
+                    self.name,
+                    self.uvs.len()
+                )));
+            }
+            for (idx, &uv) in self.uvs.iter().enumerate() {
+                if !uv[0].is_finite() || !uv[1].is_finite() {
+                    return Err(IoError::InvalidInput(format!(
+                        "mesh '{}' uv {idx} has non-finite coordinates",
+                        self.name
+                    )));
+                }
+            }
+        }
+
+        if let Some(mat) = &self.material {
+            mat.validate()?;
         }
 
         Ok(())

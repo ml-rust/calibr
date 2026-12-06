@@ -5,6 +5,7 @@ pub mod diff;
 pub mod error;
 pub mod idf;
 pub mod lsp;
+pub mod macro_runner;
 pub mod mcp;
 
 pub use diff::{
@@ -19,6 +20,10 @@ pub use idf::{
 pub use lsp::{
     LspCompletion, LspDiagnostic, LspPosition, LspRange, LspServer, LspSymbol, complete_at,
     diagnose_document, document_symbols, hover_at,
+};
+pub use macro_runner::{
+    MAX_MACRO_STEPS, MacroExecutionReport, MacroExportRequest, MacroProgram, MacroStep,
+    execute_macro_program, parse_macro_script, run_macro_script,
 };
 pub use mcp::{
     ApplyPatchResponse, BodyMassReport, ComputeMassReport, MassPropertiesDto, McpServer,

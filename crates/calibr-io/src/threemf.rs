@@ -898,6 +898,8 @@ fn parse_3dmodel_xml(xml: &str) -> Result<(IoUnit, Vec<IoMesh>), IoError> {
                     triangles,
                     triangle_faces: Vec::new(),
                     color: first_color,
+                    uvs: Vec::new(),
+                    material: None,
                 };
                 mesh.validate()?;
                 out_meshes.push(mesh);
@@ -934,6 +936,8 @@ fn parse_3dmodel_xml(xml: &str) -> Result<(IoUnit, Vec<IoMesh>), IoError> {
                 triangles,
                 triangle_faces: Vec::new(),
                 color: first_color,
+                uvs: Vec::new(),
+                material: None,
             };
             mesh.validate()?;
             out_meshes.push(mesh);

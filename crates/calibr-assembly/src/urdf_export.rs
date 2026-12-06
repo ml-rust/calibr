@@ -329,8 +329,10 @@ fn box_io_mesh(name: &str, bbox: ([f64; 3], [f64; 3])) -> Result<IoMesh, Assembl
         name: name.to_string(),
         positions,
         normals: Some(normals),
+        uvs: Vec::new(),
         triangles,
         triangle_faces: Vec::new(),
         color: None,
+        material: None,
     })
 }

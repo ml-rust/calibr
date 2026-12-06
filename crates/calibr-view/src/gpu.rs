@@ -159,6 +159,65 @@ fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
     return false;
 }
 
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    let c = clamp(cos_theta, 0.0, 1.0);
+    return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - c, 5.0);
+}
+
+fn ggx_distribution(n_dot_h: f32, roughness: f32) -> f32 {
+    let r = clamp(roughness, 0.04, 1.0);
+    let a = r * r;
+    let a2 = a * a;
+    let ndh = clamp(n_dot_h, 0.0, 1.0);
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * denom * denom, 1e-6);
+}
+
+fn smith_geometry_ggx(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
+    let r = clamp(roughness, 0.04, 1.0);
+    let k = (r + 1.0) * (r + 1.0) * 0.125;
+    let ndv = clamp(n_dot_v, 0.0, 1.0);
+    let ndl = clamp(n_dot_l, 0.0, 1.0);
+    let gv = ndv / max(ndv * (1.0 - k) + k, 1e-6);
+    let gl = ndl / max(ndl * (1.0 - k) + k, 1e-6);
+    return clamp(gv * gl, 0.0, 1.0);
+}
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let v = max(x, vec3<f32>(0.0));
+    let num = v * (2.51 * v + vec3<f32>(0.03));
+    let den = v * (2.43 * v + vec3<f32>(0.59)) + vec3<f32>(0.14);
+    return clamp(num / max(den, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn eval_cook_torrance_pbr(
+    albedo: vec3<f32>,
+    metallic: f32,
+    roughness: f32,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    ambient: f32,
+) -> vec3<f32> {
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_l = max(dot(n, l), 0.0);
+    let h = normalize(v + l);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let h_dot_v = clamp(dot(h, v), 0.0, 1.0);
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f = fresnel_schlick(h_dot_v, f0);
+    let d = ggx_distribution(n_dot_h, roughness);
+    let g = smith_geometry_ggx(n_dot_v, n_dot_l, roughness);
+    let spec = f * ((d * g) / max(4.0 * n_dot_v * n_dot_l, 1e-4));
+    let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
+    let direct = (kd * albedo * 0.318309886 + spec) * vec3<f32>(2.6, 2.55, 2.48) * n_dot_l;
+    let hemi = 0.5 + 0.5 * n.z;
+    let ao = 0.60 + 0.40 * hemi;
+    let sky_irr = mix(vec3<f32>(0.22, 0.24, 0.28), vec3<f32>(0.72, 0.76, 0.84), hemi);
+    let ibl = (kd * albedo * sky_irr + f * sky_irr * (1.0 - 0.5 * roughness)) * (ambient + 0.35) * ao;
+    return aces_tonemap(direct + ibl);
+}
+
 @fragment
 fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
     // Evaluate screen-space derivatives in uniform control flow prior to section discard.
@@ -245,6 +304,9 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
             ramp = vec3<f32>(0.94 - 0.14 * u, 0.45 + 0.40 * u, 0.18);
         }
         rgb = ramp * (0.65 + 0.35 * max(dot(n, key_dir), 0.0));
+    } else if (mode == 6u) {
+        // Cook-Torrance GGX PBR with procedural hemisphere IBL and ACES tone mapping.
+        rgb = eval_cook_torrance_pbr(rgb, 0.65, 0.34, n, v_dir, key_dir, ambient);
     } else {
         // Matte dual-lobe PBR with hemisphere AO.
         let hemi = 0.5 + 0.5 * n.z;

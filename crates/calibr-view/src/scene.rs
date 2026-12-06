@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::OrbitCamera;
 use crate::error::ViewError;
+use crate::pbr::HdriEnvironment;
 use crate::section::SectionSet;
 use crate::theme::ThemeMode;
 
@@ -32,6 +33,8 @@ pub enum ShadingMode {
     Curvature,
     /// Draft angle analysis relative to the scene pull direction.
     DraftAngle,
+    /// Physically based Cook-Torrance GGX shading with HDRI IBL, ACES tone mapping, and SSAO.
+    RealisticPbr,
 }
 
 /// Generic diff classification tag for 3D model revision overlays.
@@ -251,6 +254,12 @@ pub struct CadScene {
     pub curvature_scale: f64,
     /// Stripe frequency for [`ShadingMode::Zebra`].
     pub zebra_freq: u32,
+    /// Active procedural HDRI environment used by [`ShadingMode::RealisticPbr`].
+    pub hdri_env: HdriEnvironment,
+    /// Enables screen-space depth ambient occlusion post-pass.
+    pub enable_ssao: bool,
+    /// Enables soft directional ground-plane shadow attenuation on the `z = 0` plane.
+    pub enable_ground_shadow: bool,
 }
 
 impl Default for CadScene {
@@ -277,6 +286,9 @@ impl CadScene {
             draft_pull_dir: [0.0, 0.0, 1.0],
             curvature_scale: 1.0,
             zebra_freq: 12,
+            hdri_env: HdriEnvironment::StudioSoftbox,
+            enable_ssao: false,
+            enable_ground_shadow: false,
         }
     }
 

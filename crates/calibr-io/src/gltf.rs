@@ -8,7 +8,7 @@ use crate::error::IoError;
 use crate::math::{
     canon_f32, canon_f64, compute_smooth_vertex_normals, cross3, dot3, normalize_or_default,
 };
-use crate::model::{IoColorRgba, IoMesh};
+use crate::model::{IoColorRgba, IoMesh, PbrMaterial};
 
 const GLB_MAGIC: [u8; 4] = *b"glTF";
 const GLB_VERSION: u32 = 2;
@@ -105,6 +105,10 @@ struct GltfMaterial {
     #[serde(skip_serializing_if = "Option::is_none")]
     pbr_metallic_roughness: Option<GltfPbrMetallicRoughness>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    emissive_factor: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    double_sided: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     alpha_mode: Option<String>,
 }
 
@@ -158,24 +162,52 @@ struct GltfBuffer {
     byte_length: usize,
 }
 
-/// Exports `meshes` as a glTF 2.0 binary (`.glb`) payload with `POSITION`, `NORMAL`,
-/// `UNSIGNED_INT` indices, and PBR `metallicRoughness` materials.
-pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
-    if meshes.is_empty() {
-        return Err(IoError::InvalidInput(
-            "cannot export GLB with zero meshes".to_string(),
-        ));
+/// Node inside a hierarchical glTF 2.0 scene graph for multi-body assembly export.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GltfSceneNode {
+    /// Human-readable node name.
+    pub name: String,
+    /// Optional mesh geometry attached to this node.
+    pub mesh: Option<IoMesh>,
+    /// Optional local translation `[x, y, z]`.
+    pub translation: Option<[f64; 3]>,
+    /// Optional local unit quaternion rotation `[x, y, z, w]`.
+    pub rotation: Option<[f64; 4]>,
+    /// Optional local scale `[sx, sy, sz]`.
+    pub scale: Option<[f64; 3]>,
+    /// Nested child nodes transformed relative to this node.
+    pub children: Vec<GltfSceneNode>,
+}
+
+struct GlbBuilder {
+    bin_buf: Vec<u8>,
+    buffer_views: Vec<GltfBufferView>,
+    accessors: Vec<GltfAccessor>,
+    materials: Vec<GltfMaterial>,
+    meshes: Vec<GltfMesh>,
+    nodes: Vec<GltfNode>,
+}
+
+impl GlbBuilder {
+    fn new() -> Self {
+        Self {
+            bin_buf: Vec::new(),
+            buffer_views: Vec::new(),
+            accessors: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            nodes: Vec::new(),
+        }
     }
 
-    let mut bin_buf: Vec<u8> = Vec::new();
-    let mut buffer_views: Vec<GltfBufferView> = Vec::new();
-    let mut accessors: Vec<GltfAccessor> = Vec::new();
-    let mut materials: Vec<GltfMaterial> = Vec::new();
-    let mut gltf_meshes: Vec<GltfMesh> = Vec::with_capacity(meshes.len());
-    let mut gltf_nodes: Vec<GltfNode> = Vec::with_capacity(meshes.len());
-    let mut scene_nodes: Vec<usize> = Vec::with_capacity(meshes.len());
+    #[inline]
+    fn align_bin_4(&mut self) {
+        while !self.bin_buf.len().is_multiple_of(4) {
+            self.bin_buf.push(0x00);
+        }
+    }
 
-    for (mesh_idx, mesh) in meshes.iter().enumerate() {
+    fn append_mesh(&mut self, mesh: &IoMesh) -> Result<usize, IoError> {
         mesh.validate()?;
         if mesh.positions.is_empty() || mesh.triangles.is_empty() {
             return Err(IoError::InvalidInput(format!(
@@ -184,7 +216,9 @@ pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
             )));
         }
 
-        let pos_offset = bin_buf.len();
+        // POSITION bufferView + accessor (4-byte aligned, with min/max bounds).
+        self.align_bin_4();
+        let pos_offset = self.bin_buf.len();
         let mut min_f32 = [f32::INFINITY; 3];
         let mut max_f32 = [f32::NEG_INFINITY; 3];
         for &p in &mesh.positions {
@@ -202,20 +236,20 @@ pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
             for k in 0..3 {
                 min_f32[k] = min_f32[k].min(pf[k]);
                 max_f32[k] = max_f32[k].max(pf[k]);
-                bin_buf.extend_from_slice(&pf[k].to_le_bytes());
+                self.bin_buf.extend_from_slice(&pf[k].to_le_bytes());
             }
         }
-        let pos_len = bin_buf.len() - pos_offset;
-        let pos_bv = buffer_views.len();
-        buffer_views.push(GltfBufferView {
+        let pos_len = self.bin_buf.len() - pos_offset;
+        let pos_bv = self.buffer_views.len();
+        self.buffer_views.push(GltfBufferView {
             buffer: 0,
             byte_offset: pos_offset,
             byte_length: pos_len,
             byte_stride: None,
             target: Some(TARGET_ARRAY_BUFFER),
         });
-        let pos_acc = accessors.len();
-        accessors.push(GltfAccessor {
+        let pos_acc = self.accessors.len();
+        self.accessors.push(GltfAccessor {
             buffer_view: Some(pos_bv),
             byte_offset: 0,
             component_type: COMPONENT_FLOAT,
@@ -233,6 +267,8 @@ pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
             ]),
         });
 
+        // NORMAL bufferView + accessor.
+        self.align_bin_4();
         let computed_normals;
         let normals: &[[f64; 3]] = match &mesh.normals {
             Some(n) => n,
@@ -241,86 +277,190 @@ pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
                 &computed_normals
             }
         };
-        let nrm_offset = bin_buf.len();
+        let nrm_offset = self.bin_buf.len();
+        let mut nrm_min = [f32::INFINITY; 3];
+        let mut nrm_max = [f32::NEG_INFINITY; 3];
         for &n in normals {
             let unit = normalize_or_default(n, [0.0, 0.0, 1.0]);
-            for coord in unit {
-                bin_buf.extend_from_slice(&canon_f32(coord as f32).to_le_bytes());
+            for (k, coord) in unit.into_iter().enumerate() {
+                let nf = canon_f32(coord as f32);
+                nrm_min[k] = nrm_min[k].min(nf);
+                nrm_max[k] = nrm_max[k].max(nf);
+                self.bin_buf.extend_from_slice(&nf.to_le_bytes());
             }
         }
-        let nrm_len = bin_buf.len() - nrm_offset;
-        let nrm_bv = buffer_views.len();
-        buffer_views.push(GltfBufferView {
+        let nrm_len = self.bin_buf.len() - nrm_offset;
+        let nrm_bv = self.buffer_views.len();
+        self.buffer_views.push(GltfBufferView {
             buffer: 0,
             byte_offset: nrm_offset,
             byte_length: nrm_len,
             byte_stride: None,
             target: Some(TARGET_ARRAY_BUFFER),
         });
-        let nrm_acc = accessors.len();
-        accessors.push(GltfAccessor {
+        let nrm_acc = self.accessors.len();
+        self.accessors.push(GltfAccessor {
             buffer_view: Some(nrm_bv),
             byte_offset: 0,
             component_type: COMPONENT_FLOAT,
             count: normals.len(),
             accessor_type: "VEC3".to_string(),
-            min: None,
-            max: None,
+            min: Some(vec![
+                canon_f64(nrm_min[0] as f64),
+                canon_f64(nrm_min[1] as f64),
+                canon_f64(nrm_min[2] as f64),
+            ]),
+            max: Some(vec![
+                canon_f64(nrm_max[0] as f64),
+                canon_f64(nrm_max[1] as f64),
+                canon_f64(nrm_max[2] as f64),
+            ]),
         });
 
-        let idx_offset = bin_buf.len();
+        // Optional TEXCOORD_0 bufferView + accessor.
+        let uv_acc = if !mesh.uvs.is_empty() {
+            self.align_bin_4();
+            let uv_offset = self.bin_buf.len();
+            let mut uv_min = [f32::INFINITY; 2];
+            let mut uv_max = [f32::NEG_INFINITY; 2];
+            for &uv in &mesh.uvs {
+                let uf = [canon_f32(uv[0]), canon_f32(uv[1])];
+                for k in 0..2 {
+                    uv_min[k] = uv_min[k].min(uf[k]);
+                    uv_max[k] = uv_max[k].max(uf[k]);
+                    self.bin_buf.extend_from_slice(&uf[k].to_le_bytes());
+                }
+            }
+            let uv_len = self.bin_buf.len() - uv_offset;
+            let uv_bv = self.buffer_views.len();
+            self.buffer_views.push(GltfBufferView {
+                buffer: 0,
+                byte_offset: uv_offset,
+                byte_length: uv_len,
+                byte_stride: None,
+                target: Some(TARGET_ARRAY_BUFFER),
+            });
+            let acc_i = self.accessors.len();
+            self.accessors.push(GltfAccessor {
+                buffer_view: Some(uv_bv),
+                byte_offset: 0,
+                component_type: COMPONENT_FLOAT,
+                count: mesh.uvs.len(),
+                accessor_type: "VEC2".to_string(),
+                min: Some(vec![
+                    canon_f64(uv_min[0] as f64),
+                    canon_f64(uv_min[1] as f64),
+                ]),
+                max: Some(vec![
+                    canon_f64(uv_max[0] as f64),
+                    canon_f64(uv_max[1] as f64),
+                ]),
+            });
+            Some(acc_i)
+        } else {
+            None
+        };
+
+        // UNSIGNED_INT triangle index bufferView + accessor.
+        self.align_bin_4();
+        let idx_offset = self.bin_buf.len();
+        let mut idx_min = u32::MAX;
+        let mut idx_max = 0u32;
         for &[a, b, c] in &mesh.triangles {
             for vi in [a, b, c] {
                 let u = u32::try_from(vi).map_err(|_| {
                     IoError::InvalidInput("GLB vertex index exceeds u32::MAX".to_string())
                 })?;
-                bin_buf.extend_from_slice(&u.to_le_bytes());
+                idx_min = idx_min.min(u);
+                idx_max = idx_max.max(u);
+                self.bin_buf.extend_from_slice(&u.to_le_bytes());
             }
         }
-        let idx_len = bin_buf.len() - idx_offset;
-        let idx_bv = buffer_views.len();
-        buffer_views.push(GltfBufferView {
+        let idx_len = self.bin_buf.len() - idx_offset;
+        let idx_bv = self.buffer_views.len();
+        self.buffer_views.push(GltfBufferView {
             buffer: 0,
             byte_offset: idx_offset,
             byte_length: idx_len,
             byte_stride: None,
             target: Some(TARGET_ELEMENT_ARRAY_BUFFER),
         });
-        let idx_acc = accessors.len();
-        accessors.push(GltfAccessor {
+        let idx_acc = self.accessors.len();
+        self.accessors.push(GltfAccessor {
             buffer_view: Some(idx_bv),
             byte_offset: 0,
             component_type: COMPONENT_UNSIGNED_INT,
             count: mesh.triangles.len() * 3,
             accessor_type: "SCALAR".to_string(),
-            min: None,
-            max: None,
+            min: Some(vec![f64::from(idx_min)]),
+            max: Some(vec![f64::from(idx_max)]),
         });
 
-        let material_idx = mesh.color.map(|c| {
-            let mat_i = materials.len();
-            let alpha_mode = if c.a < 1.0 - 1e-6 {
+        let material_idx = if let Some(mat) = &mesh.material {
+            let mat_i = self.materials.len();
+            let alpha_mode = if mat.base_color_factor[3] < 1.0 - 1e-6 {
                 Some("BLEND".to_string())
             } else {
                 None
             };
-            materials.push(GltfMaterial {
-                name: Some(format!("{}_material", mesh.name)),
+            let emissive = if mat.emissive_factor.iter().any(|&e| e > 0.0) {
+                Some([
+                    canon_f32(mat.emissive_factor[0]),
+                    canon_f32(mat.emissive_factor[1]),
+                    canon_f32(mat.emissive_factor[2]),
+                ])
+            } else {
+                None
+            };
+            self.materials.push(GltfMaterial {
+                name: Some(mat.name.clone()),
                 pbr_metallic_roughness: Some(GltfPbrMetallicRoughness {
-                    base_color_factor: Some([c.r, c.g, c.b, c.a]),
-                    metallic_factor: Some(0.0),
-                    roughness_factor: Some(0.6),
+                    base_color_factor: Some([
+                        canon_f32(mat.base_color_factor[0]),
+                        canon_f32(mat.base_color_factor[1]),
+                        canon_f32(mat.base_color_factor[2]),
+                        canon_f32(mat.base_color_factor[3]),
+                    ]),
+                    metallic_factor: Some(canon_f32(mat.metallic_factor)),
+                    roughness_factor: Some(canon_f32(mat.roughness_factor)),
                 }),
+                emissive_factor: emissive,
+                double_sided: if mat.double_sided { Some(true) } else { None },
                 alpha_mode,
             });
-            mat_i
-        });
+            Some(mat_i)
+        } else {
+            mesh.color.map(|c| {
+                let mat_i = self.materials.len();
+                let alpha_mode = if c.a < 1.0 - 1e-6 {
+                    Some("BLEND".to_string())
+                } else {
+                    None
+                };
+                self.materials.push(GltfMaterial {
+                    name: Some(format!("{}_material", mesh.name)),
+                    pbr_metallic_roughness: Some(GltfPbrMetallicRoughness {
+                        base_color_factor: Some([c.r, c.g, c.b, c.a]),
+                        metallic_factor: Some(0.0),
+                        roughness_factor: Some(0.6),
+                    }),
+                    emissive_factor: None,
+                    double_sided: None,
+                    alpha_mode,
+                });
+                mat_i
+            })
+        };
 
         let mut attributes = BTreeMap::new();
         attributes.insert("NORMAL".to_string(), nrm_acc);
         attributes.insert("POSITION".to_string(), pos_acc);
+        if let Some(u_acc) = uv_acc {
+            attributes.insert("TEXCOORD_0".to_string(), u_acc);
+        }
 
-        gltf_meshes.push(GltfMesh {
+        let mesh_idx = self.meshes.len();
+        self.meshes.push(GltfMesh {
             name: Some(mesh.name.clone()),
             primitives: vec![GltfPrimitive {
                 attributes,
@@ -329,7 +469,131 @@ pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
                 mode: Some(MODE_TRIANGLES),
             }],
         });
-        gltf_nodes.push(GltfNode {
+        Ok(mesh_idx)
+    }
+
+    fn append_scene_node(&mut self, node: &GltfSceneNode) -> Result<usize, IoError> {
+        if let Some(t) = node.translation
+            && t.iter().any(|v| !v.is_finite())
+        {
+            return Err(IoError::InvalidInput(format!(
+                "GLB node '{}' translation contains non-finite value",
+                node.name
+            )));
+        }
+        if let Some(r) = node.rotation
+            && r.iter().any(|v| !v.is_finite())
+        {
+            return Err(IoError::InvalidInput(format!(
+                "GLB node '{}' rotation contains non-finite value",
+                node.name
+            )));
+        }
+        if let Some(s) = node.scale
+            && s.iter().any(|v| !v.is_finite())
+        {
+            return Err(IoError::InvalidInput(format!(
+                "GLB node '{}' scale contains non-finite value",
+                node.name
+            )));
+        }
+
+        let mesh_idx = match &node.mesh {
+            Some(m) => Some(self.append_mesh(m)?),
+            None => None,
+        };
+
+        // Reserve parent slot before recursing so root indices stay deterministic.
+        let node_idx = self.nodes.len();
+        self.nodes.push(GltfNode {
+            name: Some(node.name.clone()),
+            mesh: mesh_idx,
+            children: Vec::new(),
+            matrix: None,
+            translation: node.translation,
+            rotation: node.rotation,
+            scale: node.scale,
+        });
+
+        let mut child_indices = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            child_indices.push(self.append_scene_node(child)?);
+        }
+        if let Some(slot) = self.nodes.get_mut(node_idx) {
+            slot.children = child_indices;
+        }
+        Ok(node_idx)
+    }
+
+    fn finish(mut self, scene_nodes: Vec<usize>) -> Result<Vec<u8>, IoError> {
+        self.align_bin_4();
+
+        let root = GltfRoot {
+            asset: GltfAsset {
+                version: "2.0".to_string(),
+                generator: Some("calibr-io".to_string()),
+            },
+            scene: Some(0),
+            scenes: vec![GltfScene { nodes: scene_nodes }],
+            nodes: self.nodes,
+            meshes: self.meshes,
+            materials: self.materials,
+            accessors: self.accessors,
+            buffer_views: self.buffer_views,
+            buffers: vec![GltfBuffer {
+                byte_length: self.bin_buf.len(),
+            }],
+        };
+
+        let mut json_buf = serde_json::to_vec(&root)?;
+        while !json_buf.len().is_multiple_of(4) {
+            json_buf.push(b' ');
+        }
+
+        let json_chunk_len = u32::try_from(json_buf.len())
+            .map_err(|_| IoError::InvalidInput("GLB JSON chunk exceeds u32::MAX".to_string()))?;
+        let bin_chunk_len = u32::try_from(self.bin_buf.len())
+            .map_err(|_| IoError::InvalidInput("GLB BIN chunk exceeds u32::MAX".to_string()))?;
+        let total_len = 12usize
+            .checked_add(8 + json_buf.len())
+            .and_then(|n| n.checked_add(8 + self.bin_buf.len()))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                IoError::InvalidInput("GLB total byte size exceeds u32::MAX".to_string())
+            })?;
+
+        let mut glb = Vec::with_capacity(total_len as usize);
+        glb.extend_from_slice(&GLB_MAGIC);
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&total_len.to_le_bytes());
+
+        glb.extend_from_slice(&json_chunk_len.to_le_bytes());
+        glb.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_buf);
+
+        glb.extend_from_slice(&bin_chunk_len.to_le_bytes());
+        glb.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
+        glb.extend_from_slice(&self.bin_buf);
+
+        Ok(glb)
+    }
+}
+
+/// Exports `meshes` as a glTF 2.0 binary (`.glb`) payload with `POSITION`, `NORMAL`,
+/// optional `TEXCOORD_0`, `UNSIGNED_INT` indices, and PBR `pbrMetallicRoughness` materials.
+pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
+    if meshes.is_empty() {
+        return Err(IoError::InvalidInput(
+            "cannot export GLB with zero meshes".to_string(),
+        ));
+    }
+
+    let mut builder = GlbBuilder::new();
+    let mut scene_nodes = Vec::with_capacity(meshes.len());
+    for mesh in meshes {
+        let mesh_idx = builder.append_mesh(mesh)?;
+        let node_idx = builder.nodes.len();
+        builder.nodes.push(GltfNode {
             name: Some(mesh.name.clone()),
             mesh: Some(mesh_idx),
             children: Vec::new(),
@@ -338,59 +602,26 @@ pub fn export_glb(meshes: &[IoMesh]) -> Result<Vec<u8>, IoError> {
             rotation: None,
             scale: None,
         });
-        scene_nodes.push(mesh_idx);
+        scene_nodes.push(node_idx);
+    }
+    builder.finish(scene_nodes)
+}
+
+/// Exports a multi-node hierarchical scene graph as a glTF 2.0 binary (`.glb`) payload
+/// with per-body `PbrMaterial`, `TEXCOORD_0`, and TRS node transforms.
+pub fn export_glb_scene(roots: &[GltfSceneNode]) -> Result<Vec<u8>, IoError> {
+    if roots.is_empty() {
+        return Err(IoError::InvalidInput(
+            "cannot export GLB scene with zero root nodes".to_string(),
+        ));
     }
 
-    while !bin_buf.len().is_multiple_of(4) {
-        bin_buf.push(0x00);
+    let mut builder = GlbBuilder::new();
+    let mut scene_nodes = Vec::with_capacity(roots.len());
+    for root in roots {
+        scene_nodes.push(builder.append_scene_node(root)?);
     }
-
-    let root = GltfRoot {
-        asset: GltfAsset {
-            version: "2.0".to_string(),
-            generator: Some("calibr-io".to_string()),
-        },
-        scene: Some(0),
-        scenes: vec![GltfScene { nodes: scene_nodes }],
-        nodes: gltf_nodes,
-        meshes: gltf_meshes,
-        materials,
-        accessors,
-        buffer_views,
-        buffers: vec![GltfBuffer {
-            byte_length: bin_buf.len(),
-        }],
-    };
-
-    let mut json_buf = serde_json::to_vec(&root)?;
-    while !json_buf.len().is_multiple_of(4) {
-        json_buf.push(b' ');
-    }
-
-    let json_chunk_len = u32::try_from(json_buf.len())
-        .map_err(|_| IoError::InvalidInput("GLB JSON chunk exceeds u32::MAX".to_string()))?;
-    let bin_chunk_len = u32::try_from(bin_buf.len())
-        .map_err(|_| IoError::InvalidInput("GLB BIN chunk exceeds u32::MAX".to_string()))?;
-    let total_len = 12usize
-        .checked_add(8 + json_buf.len())
-        .and_then(|n| n.checked_add(8 + bin_buf.len()))
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| IoError::InvalidInput("GLB total byte size exceeds u32::MAX".to_string()))?;
-
-    let mut glb = Vec::with_capacity(total_len as usize);
-    glb.extend_from_slice(&GLB_MAGIC);
-    glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
-    glb.extend_from_slice(&total_len.to_le_bytes());
-
-    glb.extend_from_slice(&json_chunk_len.to_le_bytes());
-    glb.extend_from_slice(&CHUNK_TYPE_JSON.to_le_bytes());
-    glb.extend_from_slice(&json_buf);
-
-    glb.extend_from_slice(&bin_chunk_len.to_le_bytes());
-    glb.extend_from_slice(&CHUNK_TYPE_BIN.to_le_bytes());
-    glb.extend_from_slice(&bin_buf);
-
-    Ok(glb)
+    builder.finish(scene_nodes)
 }
 
 /// Imports a glTF 2.0 binary (`.glb`) payload, validating header/chunk bounds and applying node transforms.
@@ -633,10 +864,13 @@ fn decode_gltf_mesh(
 
     let mut positions: Vec<[f64; 3]> = Vec::new();
     let mut normals_acc: Vec<[f64; 3]> = Vec::new();
+    let mut uvs_acc: Vec<[f32; 2]> = Vec::new();
     let mut all_have_normals = true;
     let mut any_has_normals = false;
+    let mut any_has_uvs = false;
     let mut triangles: Vec<[usize; 3]> = Vec::new();
     let mut color: Option<IoColorRgba> = None;
+    let mut material: Option<PbrMaterial> = None;
 
     for prim in &gltf_mesh.primitives {
         if let Some(mode) = prim.mode
@@ -678,6 +912,21 @@ fn decode_gltf_mesh(
             normals_acc.extend(std::iter::repeat_n([0.0, 0.0, 1.0], raw_pos.len()));
         }
 
+        if let Some(&uv_acc_idx) = prim.attributes.get("TEXCOORD_0") {
+            any_has_uvs = true;
+            let raw_uv = decode_vec2_f32_accessor(root, bin, uv_acc_idx, "TEXCOORD_0")?;
+            if raw_uv.len() != raw_pos.len() {
+                return Err(IoError::Parse {
+                    format: "GLB".to_string(),
+                    message: "TEXCOORD_0 accessor length does not match POSITION length"
+                        .to_string(),
+                });
+            }
+            uvs_acc.extend(raw_uv);
+        } else {
+            uvs_acc.extend(std::iter::repeat_n([0.0_f32, 0.0_f32], raw_pos.len()));
+        }
+
         let raw_indices: Vec<usize> = match prim.indices {
             Some(idx_acc) => decode_index_accessor(root, bin, idx_acc)?,
             None => (0..raw_pos.len()).collect(),
@@ -702,18 +951,44 @@ fn decode_gltf_mesh(
             triangles.push([base_v + a, base_v + ib, base_v + ic]);
         }
 
-        if color.is_none()
+        if material.is_none()
             && let Some(mat_idx) = prim.material
         {
             let mat = root.materials.get(mat_idx).ok_or_else(|| IoError::Parse {
                 format: "GLB".to_string(),
                 message: format!("material index {mat_idx} out of bounds"),
             })?;
-            if let Some(pbr) = &mat.pbr_metallic_roughness
-                && let Some(rgba) = pbr.base_color_factor
-            {
-                color = Some(IoColorRgba::new(rgba[0], rgba[1], rgba[2], rgba[3]));
-            }
+            let pbr = mat.pbr_metallic_roughness.as_ref();
+            let base = pbr
+                .and_then(|p| p.base_color_factor)
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let metallic = pbr.and_then(|p| p.metallic_factor).unwrap_or(1.0);
+            let roughness = pbr.and_then(|p| p.roughness_factor).unwrap_or(1.0);
+            let emissive = mat.emissive_factor.unwrap_or([0.0, 0.0, 0.0]);
+            let double_sided = mat.double_sided.unwrap_or(false);
+            let mat_name = mat
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("material_{mat_idx}"));
+            color = Some(IoColorRgba::new(base[0], base[1], base[2], base[3]));
+            material = Some(PbrMaterial {
+                name: mat_name,
+                base_color_factor: [
+                    base[0].clamp(0.0, 1.0),
+                    base[1].clamp(0.0, 1.0),
+                    base[2].clamp(0.0, 1.0),
+                    base[3].clamp(0.0, 1.0),
+                ],
+                metallic_factor: metallic.clamp(0.0, 1.0),
+                roughness_factor: roughness.clamp(0.0, 1.0),
+                emissive_factor: [
+                    emissive[0].max(0.0),
+                    emissive[1].max(0.0),
+                    emissive[2].max(0.0),
+                ],
+                double_sided,
+            });
         }
     }
 
@@ -725,6 +1000,8 @@ fn decode_gltf_mesh(
         None
     };
 
+    let uvs = if any_has_uvs { uvs_acc } else { Vec::new() };
+
     let mesh = IoMesh {
         name,
         positions,
@@ -732,6 +1009,8 @@ fn decode_gltf_mesh(
         triangles,
         triangle_faces: Vec::new(),
         color,
+        uvs,
+        material,
     };
     mesh.validate()?;
     Ok(mesh)
@@ -823,6 +1102,42 @@ fn resolve_accessor_bytes<'a>(
         comp_type: acc.component_type,
         acc_type: acc.accessor_type.as_str(),
     })
+}
+
+fn decode_vec2_f32_accessor(
+    root: &GltfRoot,
+    bin: &[u8],
+    acc_idx: usize,
+    attr_name: &str,
+) -> Result<Vec<[f32; 2]>, IoError> {
+    let slice = resolve_accessor_bytes(root, bin, acc_idx, 8)?;
+    if slice.acc_type != "VEC2" || slice.comp_type != COMPONENT_FLOAT {
+        return Err(IoError::Parse {
+            format: "GLB".to_string(),
+            message: format!(
+                "{attr_name} requires VEC2 FLOAT(5126), got {} ({})",
+                slice.acc_type, slice.comp_type
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(slice.count);
+    for i in 0..slice.count {
+        let off = i * slice.stride;
+        let s = slice.data.get(off..off + 8).ok_or_else(|| IoError::Parse {
+            format: "GLB".to_string(),
+            message: format!("{attr_name} slice out of bounds"),
+        })?;
+        let u = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let v = f32::from_le_bytes([s[4], s[5], s[6], s[7]]);
+        if !u.is_finite() || !v.is_finite() {
+            return Err(IoError::Parse {
+                format: "GLB".to_string(),
+                message: format!("non-finite float in {attr_name} accessor"),
+            });
+        }
+        out.push([canon_f32(u), canon_f32(v)]);
+    }
+    Ok(out)
 }
 
 fn decode_vec3_f32_accessor(
@@ -1074,4 +1389,179 @@ fn transform_normal(cof: &[[f64; 3]; 3], n: [f64; 3]) -> [f64; 3] {
         cof[2][0] * n[0] + cof[2][1] * n[1] + cof[2][2] * n[2],
     ];
     normalize_or_default(raw, [0.0, 0.0, 1.0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_quad_mesh(name: &str, mat: PbrMaterial) -> IoMesh {
+        IoMesh {
+            name: name.to_string(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 0.0],
+            ],
+            normals: Some(vec![[0.0, 0.0, 1.0]; 4]),
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            triangle_faces: Vec::new(),
+            color: None,
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            material: Some(mat),
+        }
+    }
+
+    #[test]
+    fn glb_pbr_texcoord_and_schema_roundtrip() -> Result<(), IoError> {
+        let mat = PbrMaterial {
+            name: "anodized_teal".to_string(),
+            base_color_factor: [0.12, 0.56, 0.72, 1.0],
+            metallic_factor: 0.82,
+            roughness_factor: 0.28,
+            emissive_factor: [0.01, 0.02, 0.03],
+            double_sided: true,
+        };
+        let mesh = unit_quad_mesh("plate", mat.clone());
+        let glb = export_glb(std::slice::from_ref(&mesh))?;
+
+        // Validate 4-byte aligned GLB header and JSON/BIN chunk framing.
+        assert!(glb.len() >= 28);
+        assert_eq!(&glb[0..4], b"glTF");
+        let version = u32::from_le_bytes([glb[4], glb[5], glb[6], glb[7]]);
+        let total_len = u32::from_le_bytes([glb[8], glb[9], glb[10], glb[11]]) as usize;
+        assert_eq!(version, 2);
+        assert_eq!(total_len, glb.len());
+        assert_eq!(total_len % 4, 0);
+
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let json_type = u32::from_le_bytes([glb[16], glb[17], glb[18], glb[19]]);
+        assert_eq!(json_type, CHUNK_TYPE_JSON);
+        assert_eq!(json_len % 4, 0);
+
+        let bin_hdr_off = 20 + json_len;
+        let bin_len = u32::from_le_bytes([
+            glb[bin_hdr_off],
+            glb[bin_hdr_off + 1],
+            glb[bin_hdr_off + 2],
+            glb[bin_hdr_off + 3],
+        ]) as usize;
+        let bin_type = u32::from_le_bytes([
+            glb[bin_hdr_off + 4],
+            glb[bin_hdr_off + 5],
+            glb[bin_hdr_off + 6],
+            glb[bin_hdr_off + 7],
+        ]);
+        assert_eq!(bin_type, CHUNK_TYPE_BIN);
+        assert_eq!(bin_len % 4, 0);
+        assert_eq!(bin_hdr_off + 8 + bin_len, glb.len());
+
+        // Validate glTF 2.0 JSON schema fields.
+        let json_val: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len])?;
+        assert_eq!(json_val["asset"]["version"], "2.0");
+        assert!(json_val["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].is_u64());
+        assert!(json_val["accessors"][0]["min"].is_array());
+        assert!(json_val["accessors"][0]["max"].is_array());
+        assert!(json_val["materials"][0]["pbrMetallicRoughness"].is_object());
+        for bv in json_val["bufferViews"].as_array().into_iter().flatten() {
+            let off = bv["byteOffset"].as_u64().unwrap_or(0);
+            assert_eq!(off % 4, 0, "bufferView byteOffset must be 4-byte aligned");
+        }
+
+        // Round-trip through import_glb and verify UVs, PBR material, and zero NaNs.
+        let imported = import_glb(&glb)?;
+        assert_eq!(imported.len(), 1);
+        let rt = &imported[0];
+        assert_eq!(rt.uvs.len(), mesh.uvs.len());
+        for (a, b) in rt.uvs.iter().zip(mesh.uvs.iter()) {
+            assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5);
+        }
+        let rt_mat = rt.material.as_ref().ok_or_else(|| {
+            IoError::InvalidInput("expected PbrMaterial on round-trip mesh".to_string())
+        })?;
+        assert_eq!(rt_mat.name, mat.name);
+        for k in 0..4 {
+            assert!((rt_mat.base_color_factor[k] - mat.base_color_factor[k]).abs() < 1e-5);
+        }
+        assert!((rt_mat.metallic_factor - mat.metallic_factor).abs() < 1e-5);
+        assert!((rt_mat.roughness_factor - mat.roughness_factor).abs() < 1e-5);
+        for k in 0..3 {
+            assert!((rt_mat.emissive_factor[k] - mat.emissive_factor[k]).abs() < 1e-5);
+        }
+        assert_eq!(rt_mat.double_sided, mat.double_sided);
+        for p in &rt.positions {
+            assert!(p[0].is_finite() && p[1].is_finite() && p[2].is_finite());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glb_scene_multi_node_hierarchy_preserves_materials_and_transforms() -> Result<(), IoError> {
+        let steel = PbrMaterial {
+            name: "steel".to_string(),
+            base_color_factor: [0.55, 0.58, 0.62, 1.0],
+            metallic_factor: 0.90,
+            roughness_factor: 0.35,
+            emissive_factor: [0.0, 0.0, 0.0],
+            double_sided: false,
+        };
+        let brass = PbrMaterial {
+            name: "brass".to_string(),
+            base_color_factor: [0.85, 0.68, 0.30, 1.0],
+            metallic_factor: 0.92,
+            roughness_factor: 0.25,
+            emissive_factor: [0.0, 0.0, 0.0],
+            double_sided: false,
+        };
+
+        let root = GltfSceneNode {
+            name: "assembly_root".to_string(),
+            mesh: None,
+            translation: Some([100.0, 0.0, 0.0]),
+            rotation: None,
+            scale: None,
+            children: vec![
+                GltfSceneNode {
+                    name: "base_plate".to_string(),
+                    mesh: Some(unit_quad_mesh("base_plate", steel)),
+                    translation: Some([0.0, 0.0, 0.0]),
+                    rotation: None,
+                    scale: None,
+                    children: Vec::new(),
+                },
+                GltfSceneNode {
+                    name: "brass_cap".to_string(),
+                    mesh: Some(unit_quad_mesh("brass_cap", brass)),
+                    translation: Some([0.0, 20.0, 5.0]),
+                    rotation: None,
+                    scale: None,
+                    children: Vec::new(),
+                },
+            ],
+        };
+
+        let glb = export_glb_scene(&[root])?;
+        let imported = import_glb(&glb)?;
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].name, "base_plate");
+        assert_eq!(imported[1].name, "brass_cap");
+        // Verify parent + child translations composed accurately.
+        assert!((imported[0].positions[0][0] - 100.0).abs() < 1e-4);
+        assert!((imported[1].positions[0][0] - 100.0).abs() < 1e-4);
+        assert!((imported[1].positions[0][1] - 20.0).abs() < 1e-4);
+        assert!((imported[1].positions[0][2] - 5.0).abs() < 1e-4);
+        let m0 = imported[0]
+            .material
+            .as_ref()
+            .ok_or_else(|| IoError::InvalidInput("missing steel material".to_string()))?;
+        let m1 = imported[1]
+            .material
+            .as_ref()
+            .ok_or_else(|| IoError::InvalidInput("missing brass material".to_string()))?;
+        assert_eq!(m0.name, "steel");
+        assert_eq!(m1.name, "brass");
+        assert!((m1.base_color_factor[0] - 0.85).abs() < 1e-5);
+        Ok(())
+    }
 }

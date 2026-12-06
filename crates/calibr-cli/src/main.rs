@@ -1,6 +1,7 @@
 //! Headless CLI binary entry point for Calibr.
 
 mod commands;
+mod engineering;
 
 use std::process::ExitCode;
 

@@ -20,6 +20,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::engineering::{CliDrawingStandard, CliMaterial, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp};
+
 /// Top-level command-line interface for headless Calibr parametric CAD operations.
 #[derive(Debug, Parser)]
 #[command(
@@ -125,6 +127,78 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Generate a 3-view orthographic + isometric shop drawing sheet (`.svg`, `.dxf`, or `.pdf`).
+    Draw {
+        /// Source `.calibr` document path.
+        input: PathBuf,
+        /// Destination drawing file path (`.svg`, `.dxf`, or `.pdf`).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Projection standard (`iso` first-angle or `asme` third-angle).
+        #[arg(long, value_enum, default_value_t = CliDrawingStandard::Iso)]
+        standard: CliDrawingStandard,
+        /// Primary view scale factor (defaults to `1.0`).
+        #[arg(long)]
+        scale: Option<f64>,
+        /// Optional title-block drawing title override.
+        #[arg(long)]
+        title: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run live Design-for-Manufacturing (DFM) checks on a `.calibr` document.
+    Dfm {
+        /// Source `.calibr` document path.
+        input: PathBuf,
+        /// Minimum allowed wall thickness in millimetres.
+        #[arg(long)]
+        min_wall: Option<f64>,
+        /// Minimum required wall draft angle in degrees.
+        #[arg(long)]
+        min_draft_deg: Option<f64>,
+        /// Maximum allowed pocket or hole aspect ratio (L/D).
+        #[arg(long)]
+        max_aspect: Option<f64>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mesh the primary solid and run linear static Tet10 FEA on a `.calibr` document.
+    Fea {
+        /// Source `.calibr` document path.
+        input: PathBuf,
+        /// Isotropic material preset (`steel`, `aluminum`, or `titanium`).
+        #[arg(long, value_enum, default_value_t = CliMaterial::Steel)]
+        material: CliMaterial,
+        /// Total applied load magnitude in Newtons on the opposing face.
+        #[arg(long, default_value_t = 1000.0)]
+        load_n: f64,
+        /// Maximum target tetrahedral edge length in millimetres.
+        #[arg(long)]
+        max_edge_mm: Option<f64>,
+        /// Optional output path for MSH 4.1 mesh export.
+        #[arg(long)]
+        export_msh: Option<PathBuf>,
+        /// Optional output path for structural `.inp` solver deck export.
+        #[arg(long)]
+        export_inp: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the local MCP JSON-RPC 2.0 server over stdio or execute a single request.
+    Mcp {
+        /// Optional `.calibr` document path loaded into the MCP server.
+        #[arg(long)]
+        doc: Option<PathBuf>,
+        /// Run newline-delimited JSON-RPC 2.0 over stdin/stdout until EOF (default when `--call` is omitted).
+        #[arg(long)]
+        stdio: bool,
+        /// Execute a single JSON-RPC 2.0 request payload and exit.
+        #[arg(long)]
+        call: Option<String>,
+    },
 }
 
 /// Supported tessellation level-of-detail flags for `calibr convert`.
@@ -202,6 +276,15 @@ pub enum CliError {
     /// Mesh interchange import or export failure.
     #[error("interchange error: {0}")]
     Interchange(#[from] calibr::io::IoError),
+    /// 2D drawing projection or export failure.
+    #[error("drawing error: {0}")]
+    Draw(#[from] calibr::draw::DrawError),
+    /// DFM, meshing, or FEA simulation failure.
+    #[error("simulation error: {0}")]
+    Sim(#[from] calibr::sim::SimError),
+    /// MCP or AI tooling failure.
+    #[error("AI/MCP error: {0}")]
+    Ai(#[from] calibr::ai::AiError),
 }
 
 /// Per-body summary emitted by `calibr regen`.
@@ -429,6 +512,39 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             tol,
             json,
         } => cmd_heal(&input, &output, tol, json),
+        Command::Draw {
+            input,
+            output,
+            standard,
+            scale,
+            title,
+            json,
+        } => cmd_draw(&input, &output, standard, scale, title.as_deref(), json),
+        Command::Dfm {
+            input,
+            min_wall,
+            min_draft_deg,
+            max_aspect,
+            json,
+        } => cmd_dfm(&input, min_wall, min_draft_deg, max_aspect, json),
+        Command::Fea {
+            input,
+            material,
+            load_n,
+            max_edge_mm,
+            export_msh,
+            export_inp,
+            json,
+        } => cmd_fea(
+            &input,
+            material,
+            load_n,
+            max_edge_mm,
+            export_msh.as_deref(),
+            export_inp.as_deref(),
+            json,
+        ),
+        Command::Mcp { doc, stdio, call } => cmd_mcp(doc.as_deref(), stdio, call.as_deref()),
     }
 }
 
@@ -1107,7 +1223,7 @@ fn export_evaluation_to_step(eval: &PartEvaluation, name: &str) -> Result<String
     Ok(export_step(&combined, &step_bodies, &export_cfg)?)
 }
 
-fn copy_solid_into_model(
+pub(crate) fn copy_solid_into_model(
     src: &BrepModel,
     solid_id: SolidId,
     dst: &mut BrepModel,
@@ -1364,7 +1480,7 @@ fn step_rgb_to_rgba(rgb: StepRgb) -> IoColorRgba {
     IoColorRgba::rgb(rgb.r as f32, rgb.g as f32, rgb.b as f32)
 }
 
-fn stem_or_default(path: &Path) -> String {
+pub(crate) fn stem_or_default(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
         .map(str::trim)
@@ -1387,7 +1503,7 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, CliError> {
     })
 }
 
-fn write_output_bytes(path: &Path, bytes: &[u8]) -> Result<usize, CliError> {
+pub(crate) fn write_output_bytes(path: &Path, bytes: &[u8]) -> Result<usize, CliError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1403,7 +1519,7 @@ fn write_output_bytes(path: &Path, bytes: &[u8]) -> Result<usize, CliError> {
     Ok(bytes.len())
 }
 
-fn read_and_parse(path: &Path) -> Result<CstDocument, CliError> {
+pub(crate) fn read_and_parse(path: &Path) -> Result<CstDocument, CliError> {
     let raw = fs::read_to_string(path).map_err(|source| CliError::Io {
         path: path.display().to_string(),
         source,

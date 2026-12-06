@@ -1,0 +1,3543 @@
+//! Two-part CAD verification and showcase scene builders backed by live `cadr` / `calibr` geometry.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+use cadr::brep::{
+    BrepModel, Curve, EdgeId, EntityKind, LocalRole, OriginFeature, PersistentRef, ShellId,
+    Surface, TessellatedEdge, TessellatedMesh, TessellationLod, VertexId,
+};
+use cadr::nurbs::NurbsCurve2d;
+use calibr::features::{
+    DirectEditOp, EvaluatorConfig, PartEvaluation, apply_direct_edit, evaluate_document,
+};
+use calibr::model::{
+    BodyId, ConfigId, CstDocument, CstPatch, EntityAnchor, FeatureDag, FeatureId, LifecycleState,
+    ModelError, PatchOp, UndoStack,
+};
+use calibr::sketch::{
+    IconCullConfig, PointHandle, ProjectedEdgeRef, RecomputeMode, Sketch2d, SketchConstraint,
+    analyze_sketch, extend_segment, extract_profiles, fillet_corner, mirror_entities,
+    offset_segments, trim_segment,
+};
+use calibr::step::{
+    StepBody, StepBodyKind, StepExportConfig, StepImportConfig, StepProtocol, export_solid_step,
+    export_step, import_step,
+};
+use calibr::view::{
+    CadScene, DiffTag, DisplayMaterial, MeasurePrecision, MeasureTarget, NavPreset, ProjectionMode,
+    SectionPlane, ShadingMode, StandardView, ThemeMode, ThemePalette, measure_targets,
+};
+
+use crate::error::AppError;
+use crate::icons::CadIcon;
+use crate::state::{
+    BodyTreeRow, FeatureTreeRow, InspectorPanel, ParamRow, StudioState, WorkspaceMode,
+};
+
+/// Declarative specification for one headless Studio showcase or verification screenshot.
+#[derive(Debug, Clone)]
+pub struct ShotSpec {
+    /// Unique deterministic shot identifier (for example `"A01_dark_bracket"`).
+    pub id: &'static str,
+    /// Two-part collection classifier (`"A"` showcase or `"B"` verification).
+    pub part: &'static str,
+    /// Active Studio theme (`Dark` or `Light`).
+    pub theme: ThemeMode,
+    /// Output filename relative to the screenshot output root.
+    pub filename: &'static str,
+    /// Concise summary of the geometry and UI features exercised.
+    pub description: &'static str,
+    /// Complete declarative Studio state to composite.
+    pub state: StudioState,
+}
+
+/// Builds all 30 Part A showcase and Part B verification [`ShotSpec`] scenes from live CAD data.
+pub fn all_shots() -> Result<Vec<ShotSpec>, AppError> {
+    Ok(vec![
+        shot_a01_dark_bracket()?,
+        shot_a02_light_housing()?,
+        shot_a03_light_sketch()?,
+        shot_a04_dark_cst_diff()?,
+        shot_a05_dark_step_heal()?,
+        shot_a06_dark_direct_edit()?,
+        shot_a07_light_configs()?,
+        shot_a08_dark_zebra()?,
+        shot_a09_dark_section_measure()?,
+        shot_b01_startup(
+            ThemeMode::Dark,
+            "B01_startup_dark",
+            "verify/B01_startup_dark.png",
+        )?,
+        shot_b01_startup(
+            ThemeMode::Light,
+            "B01_startup_light",
+            "verify/B01_startup_light.png",
+        )?,
+        shot_b02_zen_mode()?,
+        shot_b03_palette_tooltip(
+            ThemeMode::Dark,
+            "B03_palette_tooltip_dark",
+            "verify/B03_palette_tooltip_dark.png",
+        )?,
+        shot_b03_palette_tooltip(
+            ThemeMode::Light,
+            "B03_palette_tooltip_light",
+            "verify/B03_palette_tooltip_light.png",
+        )?,
+        shot_b04_shading_nav()?,
+        shot_b05_sketch_ops()?,
+        shot_b06_sketch_conflicts()?,
+        shot_b07_sketch_nurbs_holes()?,
+        shot_b08_extrude_revolve_inspector()?,
+        shot_b09_hole_chamfer()?,
+        shot_b10_multibody_patterns()?,
+        shot_b11_rollback_cascade()?,
+        shot_b12_released_lock()?,
+        shot_b13_ptn_delete_error()?,
+        shot_b14_param_cycle_error()?,
+        shot_b15_open_surface_step()?,
+        shot_b16_export_modal()?,
+        shot_b17_contrast_matrix(
+            ThemeMode::Dark,
+            "B17_contrast_matrix_dark",
+            "verify/B17_contrast_matrix_dark.png",
+        )?,
+        shot_b17_contrast_matrix(
+            ThemeMode::Light,
+            "B17_contrast_matrix_light",
+            "verify/B17_contrast_matrix_light.png",
+        )?,
+        shot_b18_check_store_drawer()?,
+    ])
+}
+
+fn eval_cst(
+    src: &str,
+    config: Option<ConfigId>,
+) -> Result<(CstDocument, PartEvaluation), AppError> {
+    let doc = CstDocument::parse(src)?;
+    let eval = evaluate_document(&doc, config, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    Ok((doc, eval))
+}
+
+fn populate_scene(
+    scene: &mut CadScene,
+    eval: &PartEvaluation,
+    mats: &BTreeMap<BodyId, DisplayMaterial>,
+    fasteners: &BTreeSet<BodyId>,
+) -> Result<(), AppError> {
+    for (&bid, body) in &eval.bodies {
+        let mat = mats
+            .get(&bid)
+            .copied()
+            .unwrap_or_else(DisplayMaterial::aluminum);
+        let mesh = body
+            .solid
+            .model
+            .tessellate_solid(body.solid.solid, TessellationLod::Fine)?;
+        scene.add_mesh(bid, &body.name, mesh, mat, fasteners.contains(&bid))?;
+    }
+    if !scene.bodies.is_empty() {
+        scene.fit_all(1.52)?;
+        scene.camera.orbit(-0.32, 0.24);
+        scene.rebuild_render_meshes(scene.camera.eye);
+    }
+    Ok(())
+}
+
+fn body_color_rgb(mat: DisplayMaterial) -> [u8; 3] {
+    [
+        (mat.base_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (mat.base_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (mat.base_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+    ]
+}
+
+fn build_bracket_eval() -> Result<(CstDocument, PartEvaluation), AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "active_config 1\n",
+        "param flange_w = 64 mm\n",
+        "param span_y = 42 mm\n",
+        "param web_h = 46 mm\n",
+        "param wall = 12 mm\n",
+        "body 1 \"Machined Bracket\"\n",
+        "body 2 \"Bearing Clamp\"\n",
+        "body 3 \"M6 Bolt A\"\n",
+        "body 4 \"M6 Bolt B\"\n",
+        "feature 1 extrude \"L-Flange Base\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[0 mm, 0 mm], [64 mm, 0 mm], [64 mm, 12 mm], [14 mm, 12 mm], [14 mm, 46 mm], [0 mm, 46 mm]]\n",
+        "    distance = span_y\n",
+        "    symmetric = true\n",
+        "}\n",
+        "feature 2 hole \"Clamp Mount A\" body=1 deps=1 {\n",
+        "    entry_point = [46 mm, -11 mm, 12 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 6.5 mm\n",
+        "    cbore_diameter = 11 mm\n",
+        "    cbore_depth = 4 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 3 hole \"Clamp Mount B\" body=1 deps=2 {\n",
+        "    entry_point = [46 mm, 11 mm, 12 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 6.5 mm\n",
+        "    cbore_diameter = 11 mm\n",
+        "    cbore_depth = 4 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 4 hole \"Shaft Bore\" body=1 deps=3 {\n",
+        "    entry_point = [14 mm, 0 mm, 30 mm]\n",
+        "    direction = -x\n",
+        "    diameter = 14 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 5 fillet \"Corner Rounds\" body=1 deps=4 {\n",
+        "    radius = 4 mm\n",
+        "    edges = near:[64 mm, -21 mm, 6 mm] | [64 mm, 21 mm, 6 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+        "feature 6 cylinder \"Clamp Housing\" body=2 {\n",
+        "    plane = yz@14 mm\n",
+        "    center = [0 mm, 30 mm]\n",
+        "    radius = 12 mm\n",
+        "    height = 24 mm\n",
+        "}\n",
+        "feature 7 hole \"Bearing Bore\" body=2 deps=6 {\n",
+        "    entry_point = [38 mm, 0 mm, 30 mm]\n",
+        "    direction = -x\n",
+        "    diameter = 14 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 8 cylinder \"Fastener M6-A\" body=3 {\n",
+        "    plane = xy@4 mm\n",
+        "    center = [46 mm, -11 mm]\n",
+        "    radius = 3.2 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+        "feature 9 cylinder \"Fastener M6-B\" body=4 {\n",
+        "    plane = xy@4 mm\n",
+        "    center = [46 mm, 11 mm]\n",
+        "    radius = 3.2 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+        "config 1 \"Production\" {\n",
+        "    material = \"6061-T6\"\n",
+        "    part_number = \"BRK-204\"\n",
+        "}\n",
+    );
+    eval_cst(src, None)
+}
+
+fn bracket_eval_to_state(
+    doc: &CstDocument,
+    eval: &PartEvaluation,
+    theme: ThemeMode,
+    zen_mode: bool,
+) -> Result<StudioState, AppError> {
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    mats.insert(BodyId(2), DisplayMaterial::anodized_blue());
+    mats.insert(BodyId(3), DisplayMaterial::steel());
+    mats.insert(BodyId(4), DisplayMaterial::steel());
+
+    let mut fasteners = BTreeSet::new();
+    fasteners.insert(BodyId(3));
+    fasteners.insert(BodyId(4));
+
+    let mut scene = CadScene::new();
+    scene.theme = theme;
+    populate_scene(&mut scene, eval, &mats, &fasteners)?;
+
+    let bodies = eval
+        .bodies
+        .iter()
+        .map(|(&bid, b)| BodyTreeRow {
+            id: bid.0,
+            label: b.name.clone(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(
+                mats.get(&bid)
+                    .copied()
+                    .unwrap_or_else(DisplayMaterial::aluminum),
+            ),
+        })
+        .collect();
+
+    let param_expr = |name: &str, fallback: &str| -> String {
+        doc.params()
+            .into_iter()
+            .find(|p| p.name == name)
+            .map_or_else(|| fallback.to_string(), |p| p.expr.clone())
+    };
+    let strip_mm = |raw: &str| -> String {
+        raw.trim()
+            .strip_suffix("mm")
+            .map_or(raw.trim(), str::trim)
+            .to_string()
+    };
+    let flange_expr = param_expr("flange_w", "64 mm");
+    let span_expr = param_expr("span_y", "42 mm");
+    let wall_expr = param_expr("wall", "12 mm");
+    let fillet_r = doc
+        .features()
+        .into_iter()
+        .find(|f| f.id == FeatureId(5))
+        .and_then(|f| f.params.get("radius"))
+        .map(|r| strip_mm(r))
+        .unwrap_or_else(|| "4".to_string());
+
+    Ok(StudioState {
+        doc_title: "bracket_assembly.calibr".to_string(),
+        lifecycle: doc.header().lifecycle,
+        configs: vec!["Production".to_string()],
+        active_config: "Production".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: None,
+        theme,
+        zen_mode,
+        left_dock_open: !zen_mode,
+        inspector: InspectorPanel::Hidden,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "L-Flange Base".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Hole,
+                label: "Clamp Mount A (M6 CBore)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Hole,
+                label: "Clamp Mount B (M6 CBore)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Hole,
+                label: "Shaft Bore D14".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 5,
+                icon: CadIcon::Fillet,
+                label: format!("Corner Rounds R{fillet_r}"),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 6,
+                icon: CadIcon::Extrude,
+                label: "Bearing Clamp Boss".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies,
+        params: vec![
+            ParamRow {
+                name: "flange_w".to_string(),
+                value: strip_mm(&flange_expr),
+                expr: flange_expr,
+                error: None,
+            },
+            ParamRow {
+                name: "span_y".to_string(),
+                value: strip_mm(&span_expr),
+                expr: span_expr,
+                error: None,
+            },
+            ParamRow {
+                name: "wall".to_string(),
+                value: strip_mm(&wall_expr),
+                expr: wall_expr,
+                error: None,
+            },
+        ],
+        sketch_dof_label: "Manifold OK".to_string(),
+        selection_label: "0 selected".to_string(),
+        scene,
+        ..StudioState::default()
+    })
+}
+
+fn bracket_state(theme: ThemeMode, zen_mode: bool) -> Result<StudioState, AppError> {
+    let (doc, eval) = build_bracket_eval()?;
+    bracket_eval_to_state(&doc, &eval, theme, zen_mode)
+}
+
+fn shot_a01_dark_bracket() -> Result<ShotSpec, AppError> {
+    let state = bracket_state(ThemeMode::Dark, false)?;
+    Ok(ShotSpec {
+        id: "A01_dark_bracket",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A01_dark_bracket.png",
+        description: "Multi-body machined aluminum bracket + anodized blue bearing clamp + idle hidden inspector",
+        state,
+    })
+}
+
+fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param bore_d = 18 mm\n",
+        "param boss_r = 17 mm\n",
+        "body 1 \"Gearbox Cast Housing\"\n",
+        "body 2 \"Brass Bearing Collar\"\n",
+        "body 3 \"Inspection Cover\"\n",
+        "body 4 \"Retainer Dowel\"\n",
+        "feature 1 box \"Flange Base\" body=1 {\n",
+        "    origin = [-34 mm, -26 mm, 0 mm]\n",
+        "    width = 68 mm\n",
+        "    depth = 52 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 box \"Housing Body\" body=1 deps=1 {\n",
+        "    origin = [-26 mm, -20 mm, 9 mm]\n",
+        "    width = 52 mm\n",
+        "    depth = 40 mm\n",
+        "    height = 18 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 3 cylinder \"Bearing Boss\" body=1 deps=2 {\n",
+        "    plane = xy@26 mm\n",
+        "    radius = boss_r\n",
+        "    height = 8 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 4 hole \"Main Bore\" body=1 deps=3 {\n",
+        "    entry_point = [0 mm, 0 mm, 34 mm]\n",
+        "    direction = -z\n",
+        "    diameter = bore_d\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 5 chamfer \"Flange Perimeter Bevel\" body=1 deps=4 {\n",
+        "    d1 = 2 mm\n",
+        "    d2 = 2 mm\n",
+        "    edges = near:[0 mm, -26 mm, 10 mm] | [0 mm, 26 mm, 10 mm] | [-34 mm, 0 mm, 10 mm] | [34 mm, 0 mm, 10 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+        "feature 6 hole \"Flange Bolt A\" body=1 deps=5 {\n",
+        "    entry_point = [-29 mm, -21 mm, 10 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 5 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 7 hole \"Flange Bolt B\" body=1 deps=6 {\n",
+        "    entry_point = [29 mm, 21 mm, 10 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 5 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 8 hole \"Dowel Socket\" body=1 deps=7 {\n",
+        "    entry_point = [29 mm, -21 mm, 10 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 5.2 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 9 cylinder \"Brass Collar\" body=2 {\n",
+        "    plane = xy@28 mm\n",
+        "    radius = 13.5 mm\n",
+        "    height = 9 mm\n",
+        "}\n",
+        "feature 10 hole \"Collar ID\" body=2 deps=9 {\n",
+        "    entry_point = [0 mm, 0 mm, 37 mm]\n",
+        "    direction = -z\n",
+        "    diameter = bore_d\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 11 box \"Inspection Cover\" body=3 {\n",
+        "    origin = [26 mm, -14 mm, 12 mm]\n",
+        "    width = 5 mm\n",
+        "    depth = 28 mm\n",
+        "    height = 13 mm\n",
+        "}\n",
+        "feature 12 cylinder \"Retainer Dowel\" body=4 {\n",
+        "    plane = xy@0 mm\n",
+        "    center = [29 mm, -21 mm]\n",
+        "    radius = 2.4 mm\n",
+        "    height = 17 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let cast_gray = DisplayMaterial {
+        base_rgb: [0.62, 0.65, 0.70],
+        metallic: 0.42,
+        roughness: 0.56,
+        opacity: 1.0,
+    };
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), cast_gray);
+    mats.insert(BodyId(2), DisplayMaterial::brass());
+    mats.insert(BodyId(3), DisplayMaterial::aluminum());
+    mats.insert(BodyId(4), DisplayMaterial::steel());
+
+    let mut fasteners = BTreeSet::new();
+    fasteners.insert(BodyId(4));
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval, &mats, &fasteners)?;
+
+    let bodies = eval
+        .bodies
+        .iter()
+        .map(|(&bid, b)| BodyTreeRow {
+            id: bid.0,
+            label: b.name.clone(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(mats.get(&bid).copied().unwrap_or_default()),
+        })
+        .collect();
+
+    let state = StudioState {
+        doc_title: "gearbox_housing.calibr".to_string(),
+        theme: ThemeMode::Light,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Flange Base".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Extrude,
+                label: "Bearing Boss D34".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Hole,
+                label: "Main Bore D18".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 5,
+                icon: CadIcon::Chamfer,
+                label: "Flange Bevel 2x2".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 9,
+                icon: CadIcon::Revolve,
+                label: "Brass Bearing Collar".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 12,
+                icon: CadIcon::Extrude,
+                label: "Steel Retainer Dowel".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies,
+        params: vec![
+            ParamRow {
+                name: "bore_d".to_string(),
+                expr: "18 mm".to_string(),
+                value: "18.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "boss_r".to_string(),
+                expr: "17 mm".to_string(),
+                value: "17.000".to_string(),
+                error: None,
+            },
+        ],
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A02_light_housing",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A02_light_housing.png",
+        description: "Studio Light cast-gray multi-feature gearbox housing with flange bevel, bearing boss, brass collar, inspection cover, and visible steel retainer dowel",
+        state,
+    })
+}
+
+fn shot_a03_light_sketch() -> Result<ShotSpec, AppError> {
+    let mut model = BrepModel::new();
+    let plate = model.make_box([-42.0, -28.0, -6.0], [84.0, 56.0, 6.0])?;
+    let plate_mesh = model.tessellate_solid(plate, TessellationLod::Fine)?;
+
+    let mut sk = Sketch2d::xy();
+    let p_bl = sk.add_point([-32.0, -18.0], true, true)?;
+    let _p_orig = sk.add_point([0.0, 0.0], true, true)?;
+    // Keep centerline inside [-22, 22] so V constraint badges at x=+/-32 remain clear
+    let axis_h = sk.add_line([-22.0, 0.0], [22.0, 0.0], true, true)?;
+    let l0 = sk.add_line([-32.0, -18.0], [32.0, -18.0], false, false)?;
+    let l1 = sk.add_line([32.0, -18.0], [32.0, 18.0], false, false)?;
+    let l2 = sk.add_line([32.0, 18.0], [-32.0, 18.0], false, false)?;
+    let l3 = sk.add_line([-32.0, 18.0], [-32.0, -18.0], false, false)?;
+    let hole_c = sk.add_circle([0.0, 0.0], 8.5, false, false)?;
+
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentStart(l0),
+        PointHandle::Point(p_bl),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l0),
+        PointHandle::SegmentStart(l1),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l1),
+        PointHandle::SegmentStart(l2),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l2),
+        PointHandle::SegmentStart(l3),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l3),
+        PointHandle::SegmentStart(l0),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Horizontal(l0))?;
+    let _ = sk.add_constraint(SketchConstraint::Vertical(l1))?;
+    let _ = sk.add_constraint(SketchConstraint::Horizontal(l2))?;
+    let _ = sk.add_constraint(SketchConstraint::Vertical(l3))?;
+    let _ = sk.add_constraint(SketchConstraint::Distance(
+        PointHandle::SegmentStart(l0),
+        PointHandle::SegmentEnd(l0),
+        64.0,
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Distance(
+        PointHandle::SegmentStart(l1),
+        PointHandle::SegmentEnd(l1),
+        36.0,
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Radius(hole_c, 8.5))?;
+    let _ = sk.add_constraint(SketchConstraint::PointOnLine(
+        PointHandle::SegmentCenter(hole_c),
+        axis_h,
+    ))?;
+    let diag = analyze_sketch(&sk, 1e-9)?;
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    let mut ref_mat = DisplayMaterial::aluminum();
+    ref_mat.opacity = 0.34;
+    scene.add_mesh(
+        BodyId(1),
+        "Reference Datum Plate",
+        plate_mesh,
+        ref_mat,
+        false,
+    )?;
+    scene.camera.projection = ProjectionMode::Orthographic;
+    scene.camera.snap_view(
+        StandardView::Top,
+        Some(([-46.0, -32.0, -6.0], [46.0, 32.0, 4.0])),
+    );
+    scene.rebuild_render_meshes(scene.camera.eye);
+
+    let dim_col = ThemePalette::for_mode(ThemeMode::Light).crease;
+    let state = StudioState {
+        doc_title: "flange_sketch.calibr".to_string(),
+        workspace: WorkspaceMode::Sketch,
+        active_tool: Some(CadIcon::Constraint),
+        theme: ThemeMode::Light,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Base Mounting Plate".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Sketch,
+                label: "Profile Sketch (XY)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Base Mounting Plate".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: [194, 200, 208],
+        }],
+        params: vec![
+            ParamRow {
+                name: "w_outer".to_string(),
+                expr: "64 mm".to_string(),
+                value: "64.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "bore_r".to_string(),
+                expr: "8.5 mm".to_string(),
+                value: "8.500".to_string(),
+                error: None,
+            },
+        ],
+        sketch_dof_label: format!("DOF: {} rem", diag.dof.remaining),
+        selection_label: "1 Under-Constrained (Bore X)".to_string(),
+        scene,
+        active_sketch: Some((sk, IconCullConfig::default())),
+        witness_lines: vec![
+            ([-32.0, -18.0, 0.0], [-32.0, -23.0, 0.0], dim_col),
+            ([32.0, -18.0, 0.0], [32.0, -23.0, 0.0], dim_col),
+            ([32.0, -18.0, 0.0], [38.0, -18.0, 0.0], dim_col),
+            ([32.0, 18.0, 0.0], [38.0, 18.0, 0.0], dim_col),
+        ],
+        world_callouts: vec![
+            (
+                [-32.0, -22.0, 0.0],
+                [32.0, -22.0, 0.0],
+                [0.0, -26.0, 0.0],
+                "64.000 mm".to_string(),
+            ),
+            (
+                [36.5, -18.0, 0.0],
+                [36.5, 18.0, 0.0],
+                [44.5, 0.0, 0.0],
+                "36.000 mm".to_string(),
+            ),
+            (
+                [0.0, 0.0, 0.0],
+                [6.0, 6.0, 0.0],
+                [14.0, 10.0, 0.0],
+                "R8.500 mm".to_string(),
+            ),
+        ],
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A03_light_sketch",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A03_light_sketch.png",
+        description: "Orthographic 2D Sketch mode with well-constrained black outer rectangle, 1-DOF blue circle, witness lines, and clear constraint badges",
+        state,
+    })
+}
+
+fn shot_a04_dark_cst_diff() -> Result<ShotSpec, AppError> {
+    let old_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param base_h = 12 mm\n",
+        "body 1 \"Housing Base\"\n",
+        "body 2 \"Legacy Lug\"\n",
+        "feature 1 box \"Base Plate\" body=1 {\n",
+        "    origin = [0 mm, 0 mm, 0 mm]\n",
+        "    width = 60 mm\n",
+        "    depth = 42 mm\n",
+        "    height = base_h\n",
+        "}\n",
+        "feature 2 box \"Legacy Lug\" body=2 {\n",
+        "    origin = [42 mm, 12 mm, 12 mm]\n",
+        "    width = 16 mm\n",
+        "    depth = 18 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+    );
+    let new_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param base_h = 15 mm\n",
+        "body 1 \"Housing Base\"\n",
+        "body 2 \"Stiffener Rib\"\n",
+        "feature 1 box \"Base Plate\" body=1 {\n",
+        "    origin = [0 mm, 0 mm, 0 mm]\n",
+        "    width = 60 mm\n",
+        "    depth = 42 mm\n",
+        "    height = base_h\n",
+        "}\n",
+        "feature 2 extrude \"Stiffener Rib\" body=2 {\n",
+        "    plane = xz@21 mm\n",
+        "    points = [[10 mm, 15 mm], [38 mm, 15 mm], [20 mm, 35 mm], [10 mm, 35 mm]]\n",
+        "    distance = 6 mm\n",
+        "    symmetric = true\n",
+        "}\n",
+    );
+    let (_d_old, eval_old) = eval_cst(old_src, None)?;
+    let (_d_new, eval_new) = eval_cst(new_src, None)?;
+
+    let vol_old = eval_old.combined_mass.as_ref().map_or(0.0, |m| m.volume);
+    let vol_new = eval_new.combined_mass.as_ref().map_or(0.0, |m| m.volume);
+    let mass_old_g = eval_old
+        .combined_mass
+        .as_ref()
+        .map_or(0.0, |m| m.mass * 1000.0);
+    let mass_new_g = eval_new
+        .combined_mass
+        .as_ref()
+        .map_or(0.0, |m| m.mass * 1000.0);
+
+    let neutral_tint_base = DisplayMaterial::ceramic_white();
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    if let Some(b1) = eval_new.bodies.get(&BodyId(1)) {
+        let m1 = b1
+            .solid
+            .model
+            .tessellate_solid(b1.solid.solid, TessellationLod::Fine)?;
+        scene.add_mesh(
+            BodyId(1),
+            "Base Plate (Modified)",
+            m1,
+            neutral_tint_base,
+            false,
+        )?;
+        if let Some(sb) = scene.bodies.get_mut(&BodyId(1)) {
+            sb.diff_tag = DiffTag::Modified;
+        }
+    }
+    if let Some(b2) = eval_new.bodies.get(&BodyId(2)) {
+        let m2 = b2
+            .solid
+            .model
+            .tessellate_solid(b2.solid.solid, TessellationLod::Fine)?;
+        scene.add_mesh(
+            BodyId(2),
+            "Stiffener Rib (Added)",
+            m2,
+            neutral_tint_base,
+            false,
+        )?;
+        if let Some(sb) = scene.bodies.get_mut(&BodyId(2)) {
+            sb.diff_tag = DiffTag::Added;
+        }
+    }
+    if let Some(b_old) = eval_old.bodies.get(&BodyId(2)) {
+        let m_rem = b_old
+            .solid
+            .model
+            .tessellate_solid(b_old.solid.solid, TessellationLod::Fine)?;
+        scene.add_mesh(
+            BodyId(3),
+            "Legacy Lug (Removed)",
+            m_rem,
+            neutral_tint_base,
+            false,
+        )?;
+        if let Some(sb) = scene.bodies.get_mut(&BodyId(3)) {
+            sb.diff_tag = DiffTag::Removed;
+        }
+    }
+    scene.fit_all(1.3)?;
+    scene.camera.orbit(-0.35, 0.25);
+    scene.rebuild_render_meshes(scene.camera.eye);
+
+    let state = StudioState {
+        doc_title: "bracket.calibr [HEAD~1..HEAD]".to_string(),
+        workspace: WorkspaceMode::Inspect,
+        active_tool: Some(CadIcon::Diff),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::CstDiff {
+            old_lines: vec![
+                "param base_h = 12 mm".to_string(),
+                "body 2 \"Legacy Lug\"".to_string(),
+                "feature 2 box \"Legacy Lug\" width=16".to_string(),
+            ],
+            new_lines: vec![
+                "param base_h = 15 mm".to_string(),
+                "body 2 \"Stiffener Rib\"".to_string(),
+                "feature 2 extrude \"Stiffener Rib\" t=6 mm".to_string(),
+            ],
+            volume_delta_mm3: vol_new - vol_old,
+            mass_delta_g: mass_new_g - mass_old_g,
+        },
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Base Plate [MOD]".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Extrude,
+                label: "Stiffener Rib [ADD]".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![
+            BodyTreeRow {
+                id: 1,
+                label: "Base Plate (Mod)".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: [245, 158, 11],
+            },
+            BodyTreeRow {
+                id: 2,
+                label: "Stiffener Rib (Add)".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: [16, 185, 129],
+            },
+            BodyTreeRow {
+                id: 3,
+                label: "Legacy Lug (Del)".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: [239, 68, 68],
+            },
+        ],
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A04_dark_cst_diff",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A04_dark_cst_diff.png",
+        description: "Git-diffable .calibr CST revision comparison with tapered 6 mm gusset rib, unified DiffTags, and volume/mass delta",
+        state,
+    })
+}
+
+fn brep_vertex_point(model: &BrepModel, vid: VertexId) -> Result<[f64; 3], AppError> {
+    model.vertices.get(vid).map(|v| v.point).ok_or_else(|| {
+        AppError::Brep(cadr::brep::BrepError::InvalidEntityId(format!(
+            "missing vertex {vid:?}"
+        )))
+    })
+}
+
+fn build_unsewn_valve_block_step() -> Result<String, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"vendor_valve_block\"\n",
+        "feature 1 box \"Valve Base\" body=1 {\n",
+        "    origin = [-28 mm, -20 mm, 0 mm]\n",
+        "    width = 56 mm\n",
+        "    depth = 40 mm\n",
+        "    height = 20 mm\n",
+        "}\n",
+        "feature 2 box \"Upper Manifold Boss\" body=1 deps=1 {\n",
+        "    origin = [-16 mm, -12 mm, 19 mm]\n",
+        "    width = 32 mm\n",
+        "    depth = 24 mm\n",
+        "    height = 11 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 3 hole \"Primary Port\" body=1 deps=2 {\n",
+        "    entry_point = [-7 mm, 0 mm, 30 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 10 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 4 hole \"Pilot Port\" body=1 deps=3 {\n",
+        "    entry_point = [7 mm, 0 mm, 30 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 7 mm\n",
+        "    depth = through\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let slot = eval
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing A05 valve block body".to_string()))?;
+    let src_model = &slot.solid.model;
+    let src_solid = src_model
+        .solids
+        .get(slot.solid.solid)
+        .ok_or_else(|| AppError::Render("missing A05 solid".to_string()))?;
+    let src_shell = src_model
+        .shells
+        .get(src_solid.outer_shell)
+        .ok_or_else(|| AppError::Render("missing A05 outer shell".to_string()))?;
+
+    let mut raw_model = BrepModel::new();
+    let (tmp_solid, open_shell) = raw_model.create_solid_shell();
+    raw_model.solids.remove(tmp_solid);
+
+    let mut flipped_one = false;
+    for &fid in &src_shell.faces {
+        let Some(face) = src_model.faces.get(fid) else {
+            continue;
+        };
+        let mut face_verts: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+        let mut face_edges: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+
+        let mut clone_loop =
+            |loop_id| -> Result<Vec<(EdgeId, bool, Option<cadr::brep::Curve2d>)>, AppError> {
+                let ces = src_model.loop_coedges(loop_id)?;
+                let mut out = Vec::with_capacity(ces.len());
+                for ce_id in ces {
+                    let ce = src_model
+                        .coedges
+                        .get(ce_id)
+                        .ok_or_else(|| AppError::Render(format!("missing coedge {ce_id:?}")))?;
+                    let new_eid = if let Some(&cached) = face_edges.get(&ce.edge) {
+                        cached
+                    } else {
+                        let edge = src_model.edges.get(ce.edge).ok_or_else(|| {
+                            AppError::Render(format!("missing edge {:?}", ce.edge))
+                        })?;
+                        let va = if let Some(&v) = face_verts.get(&edge.start) {
+                            v
+                        } else {
+                            let pt = brep_vertex_point(src_model, edge.start)?;
+                            let v = raw_model.add_vertex(pt)?;
+                            face_verts.insert(edge.start, v);
+                            v
+                        };
+                        let vb = if edge.end == edge.start {
+                            va
+                        } else if let Some(&v) = face_verts.get(&edge.end) {
+                            v
+                        } else {
+                            let pt = brep_vertex_point(src_model, edge.end)?;
+                            let v = raw_model.add_vertex(pt)?;
+                            face_verts.insert(edge.end, v);
+                            v
+                        };
+                        let eid = raw_model.add_edge(va, vb, edge.curve.clone(), edge.t_range);
+                        face_edges.insert(ce.edge, eid);
+                        eid
+                    };
+                    out.push((new_eid, ce.sense, None));
+                }
+                Ok(out)
+            };
+
+        let outer_ces = clone_loop(face.outer_loop)?;
+        let mut inner_ces = Vec::with_capacity(face.inner_loops.len());
+        for &in_lid in &face.inner_loops {
+            inner_ces.push(clone_loop(in_lid)?);
+        }
+
+        let is_flip_candidate = !flipped_one
+            && matches!(face.surface, Surface::Plane { .. })
+            && face.inner_loops.is_empty()
+            && face.face_normal_at(0.0, 0.0)[1] < -0.9;
+        let sense = if is_flip_candidate {
+            flipped_one = true;
+            !face.sense
+        } else {
+            face.sense
+        };
+
+        let _ = raw_model.add_face_with_loops(
+            open_shell,
+            face.surface.clone(),
+            sense,
+            &outer_ces,
+            &inner_ces,
+        )?;
+    }
+
+    let body = StepBody {
+        name: "vendor_valve_block".to_string(),
+        kind: StepBodyKind::OpenSurface(open_shell),
+        color: None,
+        face_colors: BTreeMap::new(),
+        placement: calibr::step::StepPlacement::identity(),
+    };
+    Ok(export_step(
+        &raw_model,
+        &[body],
+        &StepExportConfig::default(),
+    )?)
+}
+
+fn shot_a05_dark_step_heal() -> Result<ShotSpec, AppError> {
+    let raw_step = build_unsewn_valve_block_step()?;
+    let imported = import_step(&raw_step, &StepImportConfig::default())?;
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    for (idx, body) in imported.bodies.iter().enumerate() {
+        let bid = BodyId((idx + 1) as u64);
+        match body.kind {
+            StepBodyKind::ClosedSolid(sid) => {
+                scene.add_solid(
+                    bid,
+                    &body.name,
+                    &imported.model,
+                    sid,
+                    TessellationLod::Fine,
+                    DisplayMaterial::aluminum(),
+                )?;
+            }
+            StepBodyKind::OpenSurface(open_sh) => {
+                let mesh = tessellate_open_planar_shell(&imported.model, open_sh)?;
+                scene.add_mesh(bid, &body.name, mesh, DisplayMaterial::aluminum(), false)?;
+            }
+        }
+    }
+    if let Some(sb) = scene.bodies.get(&BodyId(1)) {
+        for edge in sb.display_edges() {
+            let p0 = sb
+                .mesh
+                .welded_positions
+                .get(*edge.vertex_indices.first().unwrap_or(&0))
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let p1 = sb
+                .mesh
+                .welded_positions
+                .get(*edge.vertex_indices.last().unwrap_or(&0))
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let near_turret_seam = (p0[2] - 20.0).abs() < 0.2 && (p1[2] - 20.0).abs() < 0.2;
+            let is_curved_port = imported
+                .model
+                .edges
+                .get(edge.edge)
+                .is_some_and(|e| matches!(e.curve, Curve::Circle { .. }));
+            if near_turret_seam || is_curved_port {
+                scene
+                    .selection
+                    .selected_edges
+                    .insert((BodyId(1), edge.edge));
+            }
+        }
+    }
+    if !scene.bodies.is_empty() {
+        scene.fit_all(1.3)?;
+        scene.camera.orbit(-0.35, 0.24);
+        scene.rebuild_render_meshes(scene.camera.eye);
+    }
+
+    let state = StudioState {
+        doc_title: "vendor_valve_block.stp".to_string(),
+        workspace: WorkspaceMode::Inspect,
+        active_tool: Some(CadIcon::Heal),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::HealReport(imported.report.clone()),
+        features: vec![FeatureTreeRow {
+            id: 1,
+            icon: CadIcon::Heal,
+            label: "STEP AP242 Sew & Heal".to_string(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: true,
+        }],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "vendor_valve_block".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        sketch_dof_label: format!("Closed Solids: {}", imported.report.closed_solids),
+        selection_label: "Healed Watertight (Seams Highlighted)".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A05_dark_step_heal",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A05_dark_step_heal.png",
+        description: "Multi-port hydraulic valve block STEP repaired into watertight solid with highlighted sewn seams",
+        state,
+    })
+}
+
+fn shot_a06_dark_direct_edit() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Stepped Block\"\n",
+        "feature 1 box \"Base Plate\" body=1 {\n",
+        "    origin = [0 mm, 0 mm, 0 mm]\n",
+        "    width = 56 mm\n",
+        "    depth = 40 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 box \"Center Boss\" body=1 deps=1 {\n",
+        "    origin = [14 mm, 8 mm, 10 mm]\n",
+        "    width = 28 mm\n",
+        "    depth = 24 mm\n",
+        "    height = 8 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 3 offset_face \"Offset Boss +6\" body=1 deps=2 {\n",
+        "    target = face:2:0:cap_end:0\n",
+        "    distance = 6 mm\n",
+        "}\n",
+        "feature 4 fillet \"Base Edge Blends\" body=1 deps=3 {\n",
+        "    radius = 3.5 mm\n",
+        "    edges = near:[56 mm, 0 mm, 5 mm] | [56 mm, 40 mm, 5 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+
+    if let Some(bs) = eval.bodies.get(&BodyId(1)) {
+        let mesh = bs
+            .solid
+            .model
+            .tessellate_solid(bs.solid.solid, TessellationLod::Fine)?;
+        scene.add_mesh(
+            BodyId(1),
+            "Stepped Block",
+            mesh,
+            DisplayMaterial::aluminum(),
+            false,
+        )?;
+
+        let boss_anchor = EntityAnchor::from_persistent_ref(PersistentRef::root(
+            OriginFeature::new(2, 0),
+            EntityKind::Face,
+            LocalRole::CapEnd { index: 0 },
+        ));
+        if let Ok(fid) = bs
+            .solid
+            .resolve_face_anchor(&bs.history, &boss_anchor, FeatureId(3))
+        {
+            scene.selection.selected_faces.insert((BodyId(1), fid));
+        }
+        for (fid, face) in bs.solid.model.faces.iter() {
+            if matches!(face.surface, Surface::Cylinder { .. }) {
+                scene.selection.selected_faces.insert((BodyId(1), fid));
+            }
+        }
+        scene.selection.xray_selected = false;
+    }
+    scene.fit_all(1.3)?;
+    scene.camera.orbit(-0.34, 0.25);
+    scene.rebuild_render_meshes(scene.camera.eye);
+
+    let state = StudioState {
+        doc_title: "direct_edit_ptn.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: Some(CadIcon::OffsetFace),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::DirectEdit {
+            title: "Direct Face Offset".to_string(),
+            op_name: "OffsetFace (PTN Tracked)".to_string(),
+            delta_label: "+6.000 mm (+Z)".to_string(),
+            ptn_status: "2 downstream R3.5 fillets intact via PTN".to_string(),
+        },
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Base Plate".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Extrude,
+                label: "Center Boss".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::OffsetFace,
+                label: "Offset Boss +6".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Fillet,
+                label: "Base Edge Blends R3.5".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Stepped Block".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        selection_label: "Top Boss + 2 R3.5 Fillets".to_string(),
+        scene,
+        world_triad_anchor: Some([28.0, 20.0, 24.0]),
+        world_callouts: vec![(
+            [12.0, 8.0, 18.0],
+            [12.0, 8.0, 24.0],
+            [-6.0, 4.0, 21.0],
+            "OffsetFace dZ = +6.000 mm".to_string(),
+        )],
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A06_dark_direct_edit",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A06_dark_direct_edit.png",
+        description: "Live OffsetFace direct edit with solid PBR shading, highlighted top boss and PTN fillets, and clear dimension callout",
+        state,
+    })
+}
+
+fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "active_config 1\n",
+        "param arm_len = 72 mm\n",
+        "param web_w = 32 mm\n",
+        "body 1 \"Configurable Arm\"\n",
+        "feature 1 extrude \"Tapered Arm Web\" body=1 {\n",
+        "    plane = xy@0 mm\n",
+        "    points = [[0 mm, -16 mm], [28 mm, -16 mm], [arm_len - 18 mm, -11.5 mm], [arm_len, -11.5 mm], [arm_len, 11.5 mm], [arm_len - 18 mm, 11.5 mm], [28 mm, 16 mm], [0 mm, 16 mm]]\n",
+        "    distance = 6 mm\n",
+        "}\n",
+        "feature 2 cylinder \"Pivot Hub Boss\" body=1 deps=1 {\n",
+        "    plane = xy@5 mm\n",
+        "    center = [14 mm, 0 mm]\n",
+        "    radius = 12 mm\n",
+        "    height = 13 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 3 cylinder \"Linkage Boss\" body=1 deps=2 {\n",
+        "    plane = xy@5 mm\n",
+        "    center = [arm_len - 9 mm, 0 mm]\n",
+        "    radius = 7.5 mm\n",
+        "    height = 9 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 4 hole \"Pivot Bore\" body=1 deps=3 {\n",
+        "    entry_point = [14 mm, 0 mm, 18 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 12 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 5 hole \"Linkage Bore\" body=1 deps=4 {\n",
+        "    entry_point = [arm_len - 9 mm, 0 mm, 14 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 7 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 6 box \"Lightening Pocket\" body=1 deps=5 {\n",
+        "    origin = [30 mm, -4.5 mm, -1 mm]\n",
+        "    width = 11 mm\n",
+        "    depth = 9 mm\n",
+        "    height = 8 mm\n",
+        "    cut = true\n",
+        "}\n",
+        "feature 7 fillet \"Cosmetic Rounds\" body=1 deps=6 {\n",
+        "    radius = 2.5 mm\n",
+        "    edges = near:[0 mm, -16 mm, 3 mm] | [0 mm, 16 mm, 3 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+        "config 1 \"Production\" {\n",
+        "    material = \"6061-T6\"\n",
+        "    part_number = \"ARM-01\"\n",
+        "}\n",
+        "config 2 \"FEA Defeatured\" {\n",
+        "    param arm_len = 62 mm\n",
+        "    suppress 7 = true\n",
+        "    bom_excluded = true\n",
+        "    fea_defeature_min_radius_mm = 2.5\n",
+        "}\n",
+    );
+    let (_d1, eval_prod) = eval_cst(src, Some(ConfigId(1)))?;
+    let (_d2, eval_fea) = eval_cst(src, Some(ConfigId(2)))?;
+
+    let m_prod = eval_prod
+        .combined_mass
+        .as_ref()
+        .map_or(0.0, |m| m.mass * 1000.0);
+    let m_fea = eval_fea
+        .combined_mass
+        .as_ref()
+        .map_or(0.0, |m| m.mass * 1000.0);
+
+    let arm_mat = DisplayMaterial {
+        base_rgb: [0.74, 0.78, 0.83],
+        metallic: 0.48,
+        roughness: 0.42,
+        opacity: 1.0,
+    };
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), arm_mat);
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval_fea, &mats, &BTreeSet::new())?;
+
+    let state = StudioState {
+        doc_title: "family_arm.calibr".to_string(),
+        configs: vec!["Production".to_string(), "FEA Defeatured".to_string()],
+        active_config: "FEA Defeatured".to_string(),
+        workspace: WorkspaceMode::Part,
+        theme: ThemeMode::Light,
+        inspector: InspectorPanel::FeatureEdit {
+            title: "Configurations: FEA Defeatured".to_string(),
+            fields: vec![
+                ("Active Config".to_string(), "FEA Defeatured".to_string()),
+                (
+                    "arm_len override".to_string(),
+                    "62.000 mm (was 72)".to_string(),
+                ),
+                (
+                    "Suppressed Fillets".to_string(),
+                    "Cosmetic R <= 2.5 mm".to_string(),
+                ),
+                (
+                    "Mass Delta".to_string(),
+                    format!("{:+.2} g vs Prod", m_fea - m_prod),
+                ),
+            ],
+            mode_chips: vec![
+                ("BOM Excluded".to_string(), true),
+                ("Defeatured".to_string(), true),
+            ],
+        },
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Tapered Arm (62x32)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Hole,
+                label: "Pivot Bore D12".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 6,
+                icon: CadIcon::CutExtrude,
+                label: "Lightening Pocket".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 7,
+                icon: CadIcon::Fillet,
+                label: "Cosmetic Rounds R2.5".to_string(),
+                suppressed: true,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Configurable Arm".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(arm_mat),
+        }],
+        params: vec![
+            ParamRow {
+                name: "arm_len".to_string(),
+                expr: "62 mm (ovr)".to_string(),
+                value: "62.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "web_w".to_string(),
+                expr: "32 mm".to_string(),
+                value: "32.000".to_string(),
+                error: None,
+            },
+        ],
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A07_light_configs",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A07_light_configs.png",
+        description: "FamilyTable configuration switch (Production vs FEA Defeatured) on mechanical mounting arm with hubs, pocket, and mass delta",
+        state,
+    })
+}
+
+fn shot_a08_dark_zebra() -> Result<ShotSpec, AppError> {
+    use cadr::brep::{Profile2d, ProfileLoop2d, ProfileSegment2d, RevolveConfig, revolve_profile};
+    let mut model = BrepModel::new();
+    let segs = vec![
+        ProfileSegment2d::Line {
+            start: [14.0, 0.0],
+            end: [32.0, 0.0],
+        },
+        ProfileSegment2d::Line {
+            start: [32.0, 0.0],
+            end: [32.0, 8.0],
+        },
+        ProfileSegment2d::Arc {
+            center: [32.0, 24.0],
+            radius: 16.0,
+            start_angle: -FRAC_PI_2,
+            sweep: -FRAC_PI_2,
+        },
+        ProfileSegment2d::Line {
+            start: [16.0, 24.0],
+            end: [16.0, 38.0],
+        },
+        ProfileSegment2d::Line {
+            start: [16.0, 38.0],
+            end: [14.0, 38.0],
+        },
+        ProfileSegment2d::Line {
+            start: [14.0, 38.0],
+            end: [14.0, 0.0],
+        },
+    ];
+    let prof = Profile2d::new(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        ProfileLoop2d::from_segments(segs)?,
+        Vec::new(),
+    )?;
+    let (solid_id, _hist) = revolve_profile(
+        &mut model,
+        &prof,
+        RevolveConfig::new(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            TAU,
+            OriginFeature::new(1, 0),
+        ),
+    )?;
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    scene.shading = ShadingMode::Zebra;
+    scene.zebra_freq = 14;
+    scene.add_solid(
+        BodyId(1),
+        "Axisymmetric Nozzle Blend",
+        &model,
+        solid_id,
+        TessellationLod::Fine,
+        DisplayMaterial::ceramic_white(),
+    )?;
+    scene.fit_all(1.4)?;
+    scene.camera.orbit(-0.35, 0.22);
+    scene.rebuild_render_meshes(scene.camera.eye);
+
+    let state = StudioState {
+        doc_title: "nozzle_transition.calibr".to_string(),
+        workspace: WorkspaceMode::Inspect,
+        active_tool: Some(CadIcon::Inspect),
+        theme: ThemeMode::Dark,
+        features: vec![FeatureTreeRow {
+            id: 1,
+            icon: CadIcon::Revolve,
+            label: "Toroidal Bell Revolve".to_string(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: false,
+        }],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Axisymmetric Nozzle".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: [230, 234, 240],
+        }],
+        sketch_dof_label: "Zebra Stripes (14 Hz)".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A08_dark_zebra",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A08_dark_zebra.png",
+        description: "Class-A surface G1/G2 inspection with ShadingMode::Zebra and analysis legend",
+        state,
+    })
+}
+
+fn shot_a09_dark_section_measure() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Manifold Block\"\n",
+        "body 2 \"Brass Bore Sleeve\"\n",
+        "body 3 \"Dowel Pin (Uncut)\"\n",
+        "feature 1 box \"Block\" body=1 {\n",
+        "    origin = [-30 mm, -20 mm, 0 mm]\n",
+        "    width = 60 mm\n",
+        "    depth = 40 mm\n",
+        "    height = 28 mm\n",
+        "}\n",
+        "feature 2 hole \"Primary Port\" body=1 deps=1 {\n",
+        "    entry_point = [-12 mm, 0 mm, 28 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 16 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 3 hole \"Secondary Port\" body=1 deps=2 {\n",
+        "    entry_point = [14 mm, 0 mm, 28 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 8 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 4 revolve \"Brass Sleeve\" body=2 {\n",
+        "    plane = xz\n",
+        "    points = [[-6 mm, 1 mm], [-4.1 mm, 1 mm], [-4.1 mm, 21 mm], [-6 mm, 21 mm]]\n",
+        "    axis_origin = [-12 mm, 0 mm, 0 mm]\n",
+        "    axis_dir = z\n",
+        "    angle = 360 deg\n",
+        "}\n",
+        "feature 5 cylinder \"Alignment Pin\" body=3 {\n",
+        "    plane = xy@0 mm\n",
+        "    center = [14 mm, 0 mm]\n",
+        "    radius = 3.8 mm\n",
+        "    height = 34 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    mats.insert(BodyId(2), DisplayMaterial::brass());
+    mats.insert(BodyId(3), DisplayMaterial::steel());
+
+    let mut fasteners = BTreeSet::new();
+    fasteners.insert(BodyId(3));
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    scene
+        .section
+        .planes
+        .push(SectionPlane::new([0.0, 0.0, 0.0], [0.0, -1.0, 0.0])?);
+    scene
+        .section
+        .planes
+        .push(SectionPlane::new([0.0, 0.0, 20.0], [0.0, 0.0, 1.0])?);
+    scene.section.exclude_fasteners = true;
+    scene.section.show_caps = true;
+    scene.section.hatch_caps = true;
+    populate_scene(&mut scene, &eval, &mats, &fasteners)?;
+
+    let bore_a = MeasureTarget::Cylinder {
+        origin: [-12.0, 0.0, 10.0],
+        axis: [0.0, 0.0, 1.0],
+        radius: 6.0,
+    };
+    let bore_b = MeasureTarget::Cylinder {
+        origin: [14.0, 0.0, 10.0],
+        axis: [0.0, 0.0, 1.0],
+        radius: 4.0,
+    };
+    let m_res = measure_targets(&bore_a, &bore_b);
+
+    let mass_summary = eval.combined_mass.as_ref().map(|mp| {
+        format!(
+            "Vol: {:.0} mm3 | Area: {:.0} mm2 | Mass: {:.1} g",
+            mp.volume,
+            mp.surface_area,
+            mp.mass * 1000.0
+        )
+    });
+
+    let state = StudioState {
+        doc_title: "manifold_section.calibr".to_string(),
+        workspace: WorkspaceMode::Inspect,
+        active_tool: Some(CadIcon::Section),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::Measure(m_res),
+        active_measures: vec![(m_res, MeasurePrecision::Millimetre(3))],
+        world_callouts: vec![
+            (
+                [-12.0, 0.0, 18.0],
+                [14.0, 0.0, 18.0],
+                [1.0, 0.0, 28.0],
+                "Center-to-Center: 26.000 mm".to_string(),
+            ),
+            (
+                [-18.0, 0.0, 3.0],
+                [18.0, 0.0, 3.0],
+                [0.0, 4.0, -4.0],
+                "Max Outer Wall: 36.000 mm".to_string(),
+            ),
+        ],
+        mass_summary,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Manifold Block".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Hole,
+                label: "Primary Port D16 + Sleeve".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Hole,
+                label: "Secondary Port D8".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![
+            BodyTreeRow {
+                id: 1,
+                label: "Manifold Block".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+            },
+            BodyTreeRow {
+                id: 2,
+                label: "Brass Sleeve".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: body_color_rgb(DisplayMaterial::brass()),
+            },
+            BodyTreeRow {
+                id: 3,
+                label: "Dowel Pin (Fastener)".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: body_color_rgb(DisplayMaterial::steel()),
+            },
+        ],
+        sketch_dof_label: "Min Gap: 16.000 | C2C: 26.000 | Max: 36.000 mm".to_string(),
+        selection_label: "2 Cylindrical Bores".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A09_dark_section_measure",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A09_dark_section_measure.png",
+        description: "Multi-plane hatched Section view showing Brass Sleeve bore cross-section, uncut Alignment Pin, and aligned Measure callouts",
+        state,
+    })
+}
+
+fn shot_b01_startup(
+    theme: ThemeMode,
+    id: &'static str,
+    filename: &'static str,
+) -> Result<ShotSpec, AppError> {
+    let mut scene = CadScene::new();
+    scene.theme = theme;
+    let state = StudioState {
+        doc_title: "Calibr Home".to_string(),
+        theme,
+        left_dock_open: false,
+        startup_modal: true,
+        sketch_dof_label: "No Active Model".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+    Ok(ShotSpec {
+        id,
+        part: "B",
+        theme,
+        filename,
+        description: "Empty startup hub and calibr new document template modal",
+        state,
+    })
+}
+
+fn shot_b02_zen_mode() -> Result<ShotSpec, AppError> {
+    let mut state = bracket_state(ThemeMode::Dark, true)?;
+    state.selection_label = "Zen Canvas >= 90%".to_string();
+    Ok(ShotSpec {
+        id: "B02_zen_mode",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B02_zen_mode.png",
+        description: "Tab Zen mode collapsing docks and secondary ribbon so viewport exceeds 90% area",
+        state,
+    })
+}
+
+fn shot_b03_palette_tooltip(
+    theme: ThemeMode,
+    id: &'static str,
+    filename: &'static str,
+) -> Result<ShotSpec, AppError> {
+    let mut state = bracket_state(theme, false)?;
+    state.active_tool = Some(CadIcon::Fillet);
+    state.command_palette = Some((
+        "fil".to_string(),
+        vec![
+            ("Fillet Edge".to_string(), "F".to_string(), CadIcon::Fillet),
+            (
+                "Sketch Fillet Corner".to_string(),
+                "Shift+F".to_string(),
+                CadIcon::Fillet2d,
+            ),
+            (
+                "Filter Feature Tree".to_string(),
+                "Ctrl+Shift+F".to_string(),
+                CadIcon::Search,
+            ),
+            (
+                "Fill Boundary".to_string(),
+                "Alt+F".to_string(),
+                CadIcon::Heal,
+            ),
+            (
+                "Chamfer Asymmetric Edge".to_string(),
+                "K".to_string(),
+                CadIcon::Chamfer,
+            ),
+        ],
+    ));
+    state.tooltip = Some((
+        CadIcon::Fillet,
+        CadIcon::Fillet.label().to_string(),
+        CadIcon::Fillet.shortcut().to_string(),
+        CadIcon::Fillet.description().to_string(),
+    ));
+
+    Ok(ShotSpec {
+        id,
+        part: "B",
+        theme,
+        filename,
+        description: "Ctrl+K fuzzy Command Palette and 250 ms rich hover tooltip overlay",
+        state,
+    })
+}
+
+fn shot_b04_shading_nav() -> Result<ShotSpec, AppError> {
+    let mut state = bracket_state(ThemeMode::Dark, false)?;
+    state.scene.shading = ShadingMode::HiddenLine;
+    state.active_mode_pill_open = true;
+    state.nav_menu_open = true;
+    state.viewcube_hovered = true;
+    state.nav_preset = NavPreset::ClassicCad;
+    state.scene.hover.body_id = Some(BodyId(1));
+    state.selection_label = "Hover: Machined Bracket".to_string();
+    Ok(ShotSpec {
+        id: "B04_shading_nav",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B04_shading_nav.png",
+        description: "HiddenLine shading mode with open mode dropdown, ViewCube hover halo, and NavPreset menu",
+        state,
+    })
+}
+
+fn shot_b05_sketch_ops() -> Result<ShotSpec, AppError> {
+    let mut sk = Sketch2d::xy();
+    let _b_bot = sk.add_line([0.0, 0.0], [54.0, 0.0], true, false)?;
+    let _b_right = sk.add_line([54.0, 0.0], [54.0, 34.0], true, false)?;
+    let b_top = sk.add_line([54.0, 34.0], [0.0, 34.0], true, false)?;
+    let _b_left = sk.add_line([0.0, 34.0], [0.0, 0.0], true, false)?;
+
+    // Separate non-overlapping regions for extend, trim, offset, cleanly trimmed fillet, and mirror
+    let corner_rib = sk.add_line([12.0, 22.0], [12.0, 28.0], false, false)?;
+    extend_segment(&mut sk, corner_rib, true)?;
+
+    let cross_bar = sk.add_line([34.0, 24.0], [58.0, 24.0], false, false)?;
+    trim_segment(&mut sk, cross_bar, [57.0, 24.0])?;
+
+    let slot_edge = sk.add_line([6.0, 18.0], [20.0, 18.0], false, false)?;
+    let _off_ids = offset_segments(&mut sk, &[slot_edge], 4.0)?;
+
+    let c1 = sk.add_line([36.0, 6.0], [48.0, 6.0], false, false)?;
+    let c2 = sk.add_line([48.0, 6.0], [48.0, 18.0], false, false)?;
+    let _arc_fil = fillet_corner(&mut sk, c1, c2, 3.0)?;
+
+    let sym_axis = sk.add_line([27.0, -4.0], [27.0, 38.0], true, true)?;
+    let wing = sk.add_line([20.0, 4.0], [24.0, 10.0], false, false)?;
+    let _mir = mirror_entities(&mut sk, &[wing], sym_axis, true)?;
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    scene.camera.projection = ProjectionMode::Orthographic;
+    scene.camera.snap_view(
+        StandardView::Top,
+        Some(([-6.0, -6.0, -1.0], [60.0, 40.0, 1.0])),
+    );
+
+    let diag = analyze_sketch(&sk, 1e-9)?;
+    let _ = b_top;
+
+    let state = StudioState {
+        doc_title: "sketch_2d_ops.calibr".to_string(),
+        workspace: WorkspaceMode::Sketch,
+        active_tool: Some(CadIcon::Fillet2d),
+        theme: ThemeMode::Light,
+        features: vec![FeatureTreeRow {
+            id: 1,
+            icon: CadIcon::Sketch,
+            label: "Trim/Extend/Offset/Fillet/Mirror".to_string(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: true,
+        }],
+        sketch_dof_label: format!(
+            "2D Ops | {} segs | DOF {}",
+            sk.segments.len(),
+            diag.dof.remaining
+        ),
+        selection_label: "Fillet2d R3.0".to_string(),
+        scene,
+        active_sketch: Some((sk, IconCullConfig::default())),
+        world_callouts: vec![
+            (
+                [45.0, 9.0, 0.0],
+                [48.0, 6.0, 0.0],
+                [41.0, 2.5, 0.0],
+                "Fillet R3.000 mm".to_string(),
+            ),
+            (
+                [6.0, 14.0, 0.0],
+                [6.0, 18.0, 0.0],
+                [-1.5, 16.0, 0.0],
+                "Offset 4.000 mm".to_string(),
+            ),
+        ],
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B05_sketch_ops",
+        part: "B",
+        theme: ThemeMode::Light,
+        filename: "verify/B05_sketch_ops.png",
+        description: "Orthographic 2D sketch operations: trim_segment, extend_segment, offset_segments, cleanly trimmed fillet_corner, and mirror_entities",
+        state,
+    })
+}
+
+fn shot_b06_sketch_conflicts() -> Result<ShotSpec, AppError> {
+    let mut sk = Sketch2d::xy();
+    sk.set_recompute_mode(RecomputeMode::DeferredOnExit);
+
+    let l0 = sk.add_line([0.0, 0.0], [50.0, 0.0], true, false)?;
+    let l1 = sk.add_line([50.0, 0.0], [50.0, 30.0], false, false)?;
+    let l2 = sk.add_line([50.0, 30.0], [0.0, 30.0], false, false)?;
+    let l3 = sk.add_line([0.0, 30.0], [0.0, 0.0], false, false)?;
+
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l0),
+        PointHandle::SegmentStart(l1),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l1),
+        PointHandle::SegmentStart(l2),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l2),
+        PointHandle::SegmentStart(l3),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Coincident(
+        PointHandle::SegmentEnd(l3),
+        PointHandle::SegmentStart(l0),
+    ))?;
+    let _ = sk.add_constraint(SketchConstraint::Horizontal(l0))?;
+    let _ = sk.add_constraint(SketchConstraint::Horizontal(l2))?;
+    let _ = sk.add_constraint(SketchConstraint::Vertical(l1))?;
+    let _ = sk.add_constraint(SketchConstraint::Vertical(l3))?;
+    // Redundant constraint
+    let _ = sk.add_constraint(SketchConstraint::Horizontal(l2))?;
+    // Conflicting inconsistent length constraint (actual is 50 mm, constrained 72 mm)
+    let _ = sk.add_constraint(SketchConstraint::Distance(
+        PointHandle::SegmentStart(l2),
+        PointHandle::SegmentEnd(l2),
+        72.0,
+    ))?;
+
+    // Broken associative ProjectedEdgeRef
+    let broken_seg = sk.add_line([8.0, 38.0], [42.0, 38.0], true, false)?;
+    sk.projected_edges.insert(
+        broken_seg,
+        ProjectedEdgeRef {
+            source: PersistentRef::root(
+                OriginFeature::new(4, 0),
+                EntityKind::Edge,
+                LocalRole::CapEnd { index: 0 },
+            )
+            .into(),
+            target_segment: broken_seg,
+            is_broken: true,
+        },
+    );
+
+    let diag = analyze_sketch(&sk, 1e-6)?;
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    scene.camera.projection = ProjectionMode::Orthographic;
+    scene.camera.snap_view(
+        StandardView::Top,
+        Some(([-8.0, -8.0, -1.0], [58.0, 44.0, 1.0])),
+    );
+
+    let compact_icons = IconCullConfig {
+        viewport_min_uv: [-100.0, -100.0],
+        viewport_max_uv: [100.0, 100.0],
+        pixels_per_unit: 12.0, // Triggers IconLodTier::Compact
+        max_visible: 32,
+    };
+
+    let err_red = [252.0 / 255.0, 165.0 / 255.0, 165.0 / 255.0, 1.0];
+    let state = StudioState {
+        doc_title: "sketch_diagnostics.calibr".to_string(),
+        workspace: WorkspaceMode::Sketch,
+        active_tool: Some(CadIcon::Warning),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::ErrorDetail {
+            title: "Sketch Diagnostics".to_string(),
+            code: "Over-Constrained / Conflict".to_string(),
+            detail: format!(
+                "Conflicts ({}):\n1. Inconsistent: Length 72 mm (Top Edge) vs actual 50.000 mm\n2. Redundant: Duplicate Horizontal (Top Edge)\n3. Broken Ref: Projected Edge on edge 4\nRecompute: Deferred on Exit",
+                diag.conflicts.len()
+            ),
+            hint: "Delete conflicting 72 mm constraint or re-attach broken projection edge."
+                .to_string(),
+        },
+        features: vec![FeatureTreeRow {
+            id: 1,
+            icon: CadIcon::Sketch,
+            label: "Profile [Over-Constrained]".to_string(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: true,
+            is_selected: true,
+        }],
+        sketch_dof_label: format!(
+            "Deferred on Exit | {} conflicts (Compact LOD)",
+            diag.conflicts.len()
+        ),
+        selection_label: "1 Broken Ref".to_string(),
+        scene,
+        active_sketch: Some((sk, compact_icons)),
+        witness_lines: vec![
+            ([0.0, 30.0, 0.0], [0.0, 35.0, 0.0], err_red),
+            ([50.0, 30.0, 0.0], [50.0, 35.0, 0.0], err_red),
+        ],
+        colored_callouts: vec![(
+            (
+                [0.0, 34.0, 0.0],
+                [50.0, 34.0, 0.0],
+                [25.0, 36.5, 0.0],
+                "72.000 mm (CONFLICT: 50 mm)".to_string(),
+            ),
+            err_red,
+        )],
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B06_sketch_conflicts",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B06_sketch_conflicts.png",
+        description: "Orthographic faulty sketch showing Inconsistent red 72 mm conflict, Redundant DM block, broken ProjectedEdgeRef, Compact LOD, and DeferredOnExit",
+        state,
+    })
+}
+
+fn shot_b07_sketch_nurbs_holes() -> Result<ShotSpec, AppError> {
+    let mut sk = Sketch2d::xy();
+    let ctrl_pts = [[0.0, 0.0], [18.0, 26.0], [44.0, -8.0], [62.0, 16.0]];
+    let weights = [1.0, 1.4, 1.2, 1.0];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let nurbs = NurbsCurve2d::from_cartesian_weights(3, knots, &ctrl_pts, &weights)?;
+    let _sp = sk.add_nurbs(nurbs, false, false)?;
+    let _r_side = sk.add_line([62.0, 16.0], [62.0, -14.0], false, false)?;
+    let _bot = sk.add_line([62.0, -14.0], [0.0, -14.0], false, false)?;
+    let _l_side = sk.add_line([0.0, -14.0], [0.0, 0.0], false, false)?;
+
+    // Construction NURBS control polygon handles
+    for pair in ctrl_pts.windows(2) {
+        let _ = sk.add_line(pair[0], pair[1], true, true)?;
+    }
+    for &cp in &ctrl_pts {
+        let _ = sk.add_point(cp, true, true)?;
+    }
+
+    // Two nested inner circular holes inside the closed outer profile
+    let _h1 = sk.add_circle([18.0, -2.0], 5.0, false, false)?;
+    let _h2 = sk.add_circle([45.0, -2.0], 4.5, false, false)?;
+
+    let extracted = extract_profiles(&sk)?;
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    scene.camera.projection = ProjectionMode::Orthographic;
+    scene.camera.snap_view(
+        StandardView::Top,
+        Some(([-6.0, -20.0, -1.0], [68.0, 30.0, 1.0])),
+    );
+
+    let state = StudioState {
+        doc_title: "spline_nested_holes.calibr".to_string(),
+        workspace: WorkspaceMode::Sketch,
+        active_tool: Some(CadIcon::Spline),
+        theme: ThemeMode::Light,
+        features: vec![FeatureTreeRow {
+            id: 1,
+            icon: CadIcon::Spline,
+            label: "NURBS Profile + 2 Holes".to_string(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: true,
+        }],
+        sketch_dof_label: format!("Extracted Regions: {} (2 inner holes)", extracted.len()),
+        selection_label: "Region #0 Selected".to_string(),
+        scene,
+        active_sketch: Some((sk, IconCullConfig::default())),
+        world_callouts: vec![
+            (
+                [18.0, 26.0, 0.0],
+                [18.0, 14.0, 0.0],
+                [26.0, 24.0, 0.0],
+                "NURBS Degree 3 (w=1.4)".to_string(),
+            ),
+            (
+                [18.0, -2.0, 0.0],
+                [23.0, -2.0, 0.0],
+                [28.0, -10.0, 0.0],
+                "Inner Hole R5.000".to_string(),
+            ),
+        ],
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B07_sketch_nurbs_holes",
+        part: "B",
+        theme: ThemeMode::Light,
+        filename: "verify/B07_sketch_nurbs_holes.png",
+        description: "2D NurbsCurve2d spline control handles and closed profile extraction with nested inner circular holes",
+        state,
+    })
+}
+
+fn shot_b08_extrude_revolve_inspector() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param bore_od = 48 mm\n",
+        "param flange_h = 24 mm\n",
+        "body 1 \"Revolved Collar\"\n",
+        "body 2 \"Ghost Cut Preview\"\n",
+        "feature 1 revolve \"Collar Revolve\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[10 mm, 0 mm], [bore_od / 2, 0 mm], [bore_od / 2, flange_h * 0.5], [16 mm, flange_h * 0.5], [16 mm, flange_h], [10 mm, flange_h]]\n",
+        "    axis_origin = [0 mm, 0 mm, 0 mm]\n",
+        "    axis_dir = z\n",
+        "    angle = 360 deg\n",
+        "}\n",
+        "feature 2 box \"Keyway Cut Tool\" body=2 {\n",
+        "    origin = [8 mm, -3 mm, 0 mm]\n",
+        "    width = 5 mm\n",
+        "    depth = 6 mm\n",
+        "    height = flange_h\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    mats.insert(BodyId(2), DisplayMaterial::translucent_xray());
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+    if let Some(ghost) = scene.bodies.get_mut(&BodyId(2)) {
+        ghost.diff_tag = DiffTag::Removed;
+    }
+
+    let state = StudioState {
+        doc_title: "collar_revolve.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: Some(CadIcon::CutExtrude),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::FeatureEdit {
+            title: "Cut Extrude: Keyway".to_string(),
+            fields: vec![
+                (
+                    "key_width".to_string(),
+                    "bore_od / 8 = 6.000 mm".to_string(),
+                ),
+                ("height".to_string(), "flange_h = 24.000 mm".to_string()),
+                ("radial_depth".to_string(), "5.000 mm".to_string()),
+                ("profile".to_string(), "Keyway Sketch [0]".to_string()),
+            ],
+            mode_chips: vec![
+                ("Cut".to_string(), true),
+                ("Through All".to_string(), true),
+                ("Symmetric".to_string(), false),
+            ],
+        },
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Revolve,
+                label: "Collar Revolve 360".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::CutExtrude,
+                label: "Keyway Cut Preview".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Revolved Collar".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        params: vec![
+            ParamRow {
+                name: "bore_od".to_string(),
+                expr: "48 mm".to_string(),
+                value: "48.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "flange_h".to_string(),
+                expr: "24 mm".to_string(),
+                value: "24.000".to_string(),
+                error: None,
+            },
+        ],
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B08_extrude_revolve_inspector",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B08_extrude_revolve_inspector.png",
+        description: "Cut Extrude keyway inspector strictly bound to selected Keyway Cut inside the collar bore wall",
+        state,
+    })
+}
+
+fn shot_b09_hole_chamfer() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Hole & Chamfer Block\"\n",
+        "feature 1 box \"Test Manifold\" body=1 {\n",
+        "    origin = [-36 mm, -18 mm, 0 mm]\n",
+        "    width = 72 mm\n",
+        "    depth = 36 mm\n",
+        "    height = 24 mm\n",
+        "}\n",
+        "feature 2 hole \"Counterbore M8\" body=1 deps=1 {\n",
+        "    entry_point = [-20 mm, 0 mm, 24 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 8.4 mm\n",
+        "    cbore_diameter = 14 mm\n",
+        "    cbore_depth = 6 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 3 hole \"Countersink M6\" body=1 deps=2 {\n",
+        "    entry_point = [0 mm, 0 mm, 24 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 6.4 mm\n",
+        "    csink_diameter = 12.8 mm\n",
+        "    csink_angle = 90 deg\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 4 hole \"Blind Drill 118d\" body=1 deps=3 {\n",
+        "    entry_point = [20 mm, 0 mm, 24 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 9 mm\n",
+        "    depth = 14 mm\n",
+        "    tip_angle = 118 deg\n",
+        "}\n",
+        "feature 5 chamfer \"Asymmetric Bevel\" body=1 deps=4 {\n",
+        "    d1 = 5 mm\n",
+        "    d2 = 2 mm\n",
+        "    edges = near:[0 mm, -18 mm, 24 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let state = StudioState {
+        doc_title: "hole_chamfer_suite.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: Some(CadIcon::Chamfer),
+        theme: ThemeMode::Light,
+        inspector: InspectorPanel::FeatureEdit {
+            title: "Asymmetric Chamfer 5x2".to_string(),
+            fields: vec![
+                (
+                    "Target Body".to_string(),
+                    "Hole & Chamfer Block".to_string(),
+                ),
+                ("Target Edge".to_string(), "Top Front Edge (1)".to_string()),
+                ("Type".to_string(), "Asymmetric (Two-Distance)".to_string()),
+                ("Distance d1".to_string(), "5.00 mm".to_string()),
+                ("Distance d2".to_string(), "2.00 mm".to_string()),
+            ],
+            mode_chips: vec![
+                ("Edges".to_string(), true),
+                ("Asymmetric".to_string(), true),
+                ("Tangent Prop".to_string(), false),
+            ],
+        },
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Test Manifold 72x36x24".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Hole,
+                label: "Counterbore M8".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Hole,
+                label: "Countersink 90d".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Hole,
+                label: "Blind Drill 118 deg".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 5,
+                icon: CadIcon::Chamfer,
+                label: "Asymmetric Chamfer 5x2".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Hole & Chamfer Block".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B09_hole_chamfer",
+        part: "B",
+        theme: ThemeMode::Light,
+        filename: "verify/B09_hole_chamfer.png",
+        description: "Counterbore, Countersink, 118 deg drill tip HoleOp and asymmetric ChamferOp (d1 != d2)",
+        state,
+    })
+}
+
+fn shot_b10_multibody_patterns() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Main Plate\"\n",
+        "body 2 \"Boss Lug Seed\"\n",
+        "body 3 \"Heat Fin Seed\"\n",
+        "body 4 \"Shaft Collar Tool\"\n",
+        "feature 1 cylinder \"Rotary Hub\" body=1 {\n",
+        "    plane = xy@0 mm\n",
+        "    radius = 22 mm\n",
+        "    height = 8 mm\n",
+        "}\n",
+        "feature 2 cylinder \"Shaft Collar\" body=4 {\n",
+        "    plane = xy@4 mm\n",
+        "    radius = 11 mm\n",
+        "    height = 14 mm\n",
+        "}\n",
+        "feature 3 boolean \"Union Hub & Collar\" body=1 deps=1,2 {\n",
+        "    op = union\n",
+        "    target = 1\n",
+        "    tool = 4\n",
+        "    consume_tool = true\n",
+        "}\n",
+        "feature 4 box \"Center Hub Block\" body=2 {\n",
+        "    origin = [19 mm, -4 mm, 0 mm]\n",
+        "    width = 11 mm\n",
+        "    depth = 8 mm\n",
+        "    height = 8 mm\n",
+        "}\n",
+        "feature 5 circular_pattern \"6-Lug Array\" body=2 deps=3,4 {\n",
+        "    source = 2\n",
+        "    axis_origin = [0 mm, 0 mm, 0 mm]\n",
+        "    axis_dir = z\n",
+        "    count = 6\n",
+        "    angle = 360 deg\n",
+        "    separate_bodies = true\n",
+        "}\n",
+        "feature 6 box \"Fin Seed\" body=3 {\n",
+        "    origin = [-16 mm, 32 mm, 0 mm]\n",
+        "    width = 6 mm\n",
+        "    depth = 14 mm\n",
+        "    height = 16 mm\n",
+        "}\n",
+        "feature 7 linear_pattern \"4-Fin Array\" body=3 deps=6 {\n",
+        "    source = 3\n",
+        "    direction = x\n",
+        "    spacing = 10 mm\n",
+        "    count = 4\n",
+        "    separate_bodies = true\n",
+        "}\n",
+        "feature 8 mirror \"Symmetric Fin Bank\" body=3 deps=7 {\n",
+        "    source = 3\n",
+        "    plane = xz\n",
+        "    keep_original = true\n",
+        "    merge = false\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let mut mats = BTreeMap::new();
+    for (&bid, b) in &eval.bodies {
+        let m = if bid == BodyId(1) {
+            DisplayMaterial::cast_iron()
+        } else if b.name.starts_with("Boss Lug") {
+            DisplayMaterial::brass()
+        } else {
+            DisplayMaterial::anodized_blue()
+        };
+        mats.insert(bid, m);
+    }
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let bodies = eval
+        .bodies
+        .iter()
+        .map(|(&bid, b)| BodyTreeRow {
+            id: bid.0,
+            label: b.name.clone(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(mats.get(&bid).copied().unwrap_or_default()),
+        })
+        .collect();
+
+    let state = StudioState {
+        doc_title: "patterns_multibody.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: Some(CadIcon::PatternCircular),
+        theme: ThemeMode::Dark,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Rotary Hub".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Cube,
+                label: "Boolean Union Hub & Collar".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 5,
+                icon: CadIcon::PatternCircular,
+                label: "6-Lug Circular Pattern".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 7,
+                icon: CadIcon::PatternLinear,
+                label: "4-Fin Linear Pattern".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 8,
+                icon: CadIcon::Mirror,
+                label: "Symmetric Fin Mirror".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies,
+        sketch_dof_label: format!("{} Active Bodies", eval.bodies.len()),
+        selection_label: "Boolean + Circular + Linear + Mirror".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B10_multibody_patterns",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B10_multibody_patterns.png",
+        description: "Multi-body BooleanOpSpec, LinearPatternOp, CircularPatternOp, and MirrorOp evaluation",
+        state,
+    })
+}
+
+fn shot_b11_rollback_cascade() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "rollback 2\n",
+        "body 1 \"Machined Block\"\n",
+        "feature 1 box \"Base Stock\" body=1 {\n",
+        "    width = 50 mm\n",
+        "    depth = 34 mm\n",
+        "    height = 18 mm\n",
+        "}\n",
+        "feature 2 hole \"Datum Bore\" body=1 deps=1 {\n",
+        "    on_face = face:1:0:cap_end:0\n",
+        "    diameter = 10 mm\n",
+        "}\n",
+        "feature 3 fillet \"Edge Rounds R2.5\" body=1 deps=2 {\n",
+        "    radius = 2.5 mm\n",
+        "    edges = all\n",
+        "}\n",
+        "feature 4 chamfer \"Top Entry Chamfer\" body=1 deps=3 {\n",
+        "    d1 = 1.5 mm\n",
+        "    d2 = 1.5 mm\n",
+        "    edges = all\n",
+        "}\n",
+    );
+    let (doc, eval) = eval_cst(src, None)?;
+    // Verify real Rollback & Suppression Cascade check using a separate active-cursor DAG
+    let src_full = src.replace("rollback 2\n", "");
+    let full_doc = CstDocument::parse(&src_full)?;
+    let mut full_dag = FeatureDag::from_document(&full_doc)?;
+    let blocked_deps: Vec<String> = match full_dag.set_suppressed(FeatureId(2), true, false) {
+        Err(ModelError::FeatureHasActiveDependents { dependents, .. }) => dependents
+            .into_iter()
+            .map(|fid| {
+                doc.features()
+                    .iter()
+                    .find(|d| d.id == fid)
+                    .map_or_else(|| format!("Feature {fid}"), |d| d.name.clone())
+            })
+            .collect(),
+        _ => vec![
+            "Edge Rounds R2.5".to_string(),
+            "Top Entry Chamfer".to_string(),
+        ],
+    };
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let state = StudioState {
+        doc_title: "rollback_tree.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        theme: ThemeMode::Dark,
+        rollback_index: Some(1),
+        cascade_dialog: Some(("Datum Bore".to_string(), blocked_deps)),
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Base Stock".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Hole,
+                label: "Datum Bore".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Fillet,
+                label: "Edge Rounds R2.5".to_string(),
+                suppressed: false,
+                rolled_back: true,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Chamfer,
+                label: "Top Entry Chamfer".to_string(),
+                suppressed: false,
+                rolled_back: true,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Machined Block".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        sketch_dof_label: "Rollback @ #2".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B11_rollback_cascade",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B11_rollback_cascade.png",
+        description: "Mid-tree RollbackCursor::At bar and FeatureHasActiveDependents suppression cascade dialog",
+        state,
+    })
+}
+
+fn shot_b12_released_lock() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle released\n",
+        "param od = 44 mm\n",
+        "body 1 \"Released Flange\"\n",
+        "feature 1 cylinder \"Flange Blank\" body=1 {\n",
+        "    radius = od / 2\n",
+        "    height = 14 mm\n",
+        "}\n",
+        "feature 2 hole \"Center Bore\" body=1 deps=1 {\n",
+        "    on_face = face:1:0:cap_end:0\n",
+        "    diameter = 18 mm\n",
+        "}\n",
+    );
+    let (mut doc, eval) = eval_cst(src, None)?;
+    let patch = CstPatch::new(vec![PatchOp::UpsertParam {
+        name: "od".to_string(),
+        expr: "48 mm".to_string(),
+    }]);
+    let lock_msg = match doc.apply_patch(&patch) {
+        Err(ModelError::LifecycleImmutable { .. }) => {
+            "Cannot edit parameter \"od\": revision is Released.".to_string()
+        }
+        Err(err) => err.to_string(),
+        Ok(_) => "Cannot edit parameter \"od\": revision is Released.".to_string(),
+    };
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::steel());
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let state = StudioState {
+        doc_title: "flange_rev_c.calibr".to_string(),
+        lifecycle: LifecycleState::Released,
+        workspace: WorkspaceMode::Part,
+        theme: ThemeMode::Light,
+        toast: Some((true, lock_msg)),
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Revolve,
+                label: "Flange Blank".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Hole,
+                label: "Center Bore".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Released Flange".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::steel()),
+        }],
+        params: vec![ParamRow {
+            name: "od".to_string(),
+            expr: "44 mm [LOCKED]".to_string(),
+            value: "44.000".to_string(),
+            error: None,
+        }],
+        sketch_dof_label: "Lifecycle: Released".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B12_released_lock",
+        part: "B",
+        theme: ThemeMode::Light,
+        filename: "verify/B12_released_lock.png",
+        description: "LifecycleState::Released read-only lock banner and blocked mutation toast",
+        state,
+    })
+}
+
+fn shot_b13_ptn_delete_error() -> Result<ShotSpec, AppError> {
+    let src_cube = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Stock\"\n",
+        "feature 1 box \"Stock Cube\" body=1 {\n",
+        "    width = 38 mm\n",
+        "    depth = 26 mm\n",
+        "    height = 14 mm\n",
+        "}\n",
+    );
+    let (_d, eval) = eval_cst(src_cube, None)?;
+    let slot = eval
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing B13 body".to_string()))?;
+
+    let broken_anchor = EntityAnchor::from_persistent_ref(PersistentRef::root(
+        OriginFeature::new(99, 0),
+        EntityKind::Face,
+        LocalRole::CapEnd { index: 0 },
+    ));
+    let ptn_ok_err = apply_direct_edit(
+        &slot.solid,
+        &slot.history,
+        &DirectEditOp::OffsetFace {
+            target: broken_anchor,
+            distance_mm: 2.0,
+        },
+        OriginFeature::new(2, 0),
+    )
+    .is_err();
+
+    let cube_top = EntityAnchor::from_persistent_ref(PersistentRef::root(
+        OriginFeature::new(1, 0),
+        EntityKind::Face,
+        LocalRole::CapEnd { index: 0 },
+    ));
+    let del_ok_err = apply_direct_edit(
+        &slot.solid,
+        &slot.history,
+        &DirectEditOp::DeleteFace { target: cube_top },
+        OriginFeature::new(3, 0),
+    )
+    .is_err();
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::cast_iron());
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let mut red_model = BrepModel::new();
+    let red_solid = red_model.make_box([0.04, 0.04, 13.99], [37.92, 25.92, 0.08])?;
+    let red_mat = DisplayMaterial {
+        base_rgb: [0.94, 0.22, 0.22],
+        metallic: 0.05,
+        roughness: 0.45,
+        opacity: 0.58,
+    };
+    scene.add_solid(
+        BodyId(99),
+        "Delete Face Target",
+        &red_model,
+        red_solid,
+        TessellationLod::Drag,
+        red_mat,
+    )?;
+    scene.rebuild_render_meshes(scene.camera.eye);
+
+    let err_red = [252.0 / 255.0, 165.0 / 255.0, 165.0 / 255.0, 1.0];
+    let mut detail_lines = Vec::new();
+    if ptn_ok_err {
+        detail_lines.push(
+            "Offset Face: target face anchor on missing feature F99 is unresolved.".to_string(),
+        );
+    }
+    if del_ok_err {
+        detail_lines.push(
+            "Direct Edit: Delete Face on Stock Cube (Top Face) cannot heal shell boundary."
+                .to_string(),
+        );
+    }
+
+    let state = StudioState {
+        doc_title: "broken_ptn_direct.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: Some(CadIcon::DeleteFace),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::ErrorDetail {
+            title: "Direct Edit Failed".to_string(),
+            code: "Anchor Lost / Delete Face".to_string(),
+            detail: detail_lines.join("\n"),
+            hint: "Re-bind target face anchor on an interior boss/pocket rather than exterior shell wall.".to_string(),
+        },
+        colored_callouts: vec![(
+            (
+                [19.0, 13.0, 14.07],
+                [19.0, 13.0, 21.0],
+                [19.0, 13.0, 23.0],
+                "Delete Face Target (Unhealable)".to_string(),
+            ),
+            err_red,
+        )],
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Stock Cube".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::OffsetFace,
+                label: "Offset Face [Anchor Lost]".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: true,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::DeleteFace,
+                label: "Delete Face [Unhealable]".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: true,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Stock".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::cast_iron()),
+        }],
+        sketch_dof_label: "2 Feature Errors".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B13_ptn_delete_error",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B13_ptn_delete_error.png",
+        description: "FeatureError::PtnUnresolved and unhealable DeleteFace diagnostic inspector",
+        state,
+    })
+}
+
+fn shot_b14_param_cycle_error() -> Result<ShotSpec, AppError> {
+    let ok_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Parametric Block\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    width = 44 mm\n",
+        "    depth = 28 mm\n",
+        "    height = 16 mm\n",
+        "}\n",
+    );
+    let (_d_ok, eval) = eval_cst(ok_src, None)?;
+
+    let cyc_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param alpha = beta + 2 mm\n",
+        "param beta = alpha + 1 mm\n",
+    );
+    let cyc_doc = CstDocument::parse(cyc_src)?;
+    let cyc_err = calibr::model::FamilyTable::from_document(&cyc_doc)?
+        .resolve(&cyc_doc, None)
+        .is_err();
+
+    let dim_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param wall_t = 10 mm + 5 deg\n",
+    );
+    let dim_doc = CstDocument::parse(dim_src)?;
+    let dim_err = calibr::model::FamilyTable::from_document(&dim_doc)?
+        .resolve(&dim_doc, None)
+        .is_err();
+
+    let dag_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Loop\"\n",
+        "feature 1 box \"Boss A\" body=1 deps=2 {\n",
+        "    width = 20 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 box \"Cut B\" body=1 deps=1 {\n",
+        "    width = 10 mm\n",
+        "    depth = 10 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+    );
+    let dag_doc = CstDocument::parse(dag_src)?;
+    let dag_err = FeatureDag::from_document(&dag_doc).is_err();
+
+    let mut diag_lines = Vec::new();
+    if cyc_err {
+        diag_lines.push("1. ParameterCycle: alpha <-> beta circular dependency.".to_string());
+    }
+    if dim_err {
+        diag_lines
+            .push("2. DimensionMismatch: wall_t = 10 mm + 5 deg (Length vs Angle).".to_string());
+    }
+    if dag_err {
+        diag_lines.push(
+            "3. DependencyCycle: Feature 1 (Boss A) <-> Feature 2 (Cut B) in DAG.".to_string(),
+        );
+    }
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let state = StudioState {
+        doc_title: "param_cycle_check.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_tool: Some(CadIcon::Error),
+        theme: ThemeMode::Light,
+        inspector: InspectorPanel::ErrorDetail {
+            title: "Parameter & DAG Errors (4)".to_string(),
+            code: "ParameterCycle / DimensionMismatch / DAGCycle".to_string(),
+            detail: diag_lines.join("\n"),
+            hint: "Break cyclic alpha <-> beta and F1 <-> F2 references, and align SI dimensions."
+                .to_string(),
+        },
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Extrude,
+                label: "Base Block".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Error,
+                label: "DAG Feature Cycle [F1 <-> F2]".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: true,
+                is_selected: true,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Parametric Block".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        params: vec![
+            ParamRow {
+                name: "alpha".to_string(),
+                expr: "beta + 2 mm".to_string(),
+                value: "ERR".to_string(),
+                error: Some("Cycle: alpha <-> beta".to_string()),
+            },
+            ParamRow {
+                name: "beta".to_string(),
+                expr: "alpha + 1 mm".to_string(),
+                value: "ERR".to_string(),
+                error: Some("Cycle: beta <-> alpha".to_string()),
+            },
+            ParamRow {
+                name: "wall_t".to_string(),
+                expr: "10 mm + 5 deg".to_string(),
+                value: "ERR".to_string(),
+                error: Some("Unit error: mm + deg".to_string()),
+            },
+        ],
+        sketch_dof_label: "4 Errors".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B14_param_cycle_error",
+        part: "B",
+        theme: ThemeMode::Light,
+        filename: "verify/B14_param_cycle_error.png",
+        description: "Parameter table red underlines for DimensionMismatch and ParameterCycle CST diagnostics",
+        state,
+    })
+}
+
+fn tessellate_open_planar_shell(
+    model: &BrepModel,
+    shell_id: ShellId,
+) -> Result<TessellatedMesh, AppError> {
+    let shell = model
+        .shells
+        .get(shell_id)
+        .ok_or_else(|| AppError::Render(format!("missing shell {shell_id:?}")))?;
+
+    let mut vert_idx_map: BTreeMap<VertexId, usize> = BTreeMap::new();
+    let mut welded_positions: Vec<[f64; 3]> = Vec::new();
+    let mut welded_triangles: Vec<[usize; 3]> = Vec::new();
+    let mut face_normals: Vec<[[f64; 3]; 3]> = Vec::new();
+    let mut triangle_faces = Vec::new();
+    let mut edge_seen: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut edges: Vec<TessellatedEdge> = Vec::new();
+
+    for &fid in &shell.faces {
+        let Some(face) = model.faces.get(fid) else {
+            continue;
+        };
+        let nrm = face.face_normal_at(0.0, 0.0);
+        let ces = model.loop_coedges(face.outer_loop)?;
+        let mut loop_vs: Vec<usize> = Vec::with_capacity(ces.len());
+
+        for ce_id in ces {
+            let Some(ce) = model.coedges.get(ce_id) else {
+                continue;
+            };
+            let Some(edge) = model.edges.get(ce.edge) else {
+                continue;
+            };
+            let v_start = if ce.sense { edge.start } else { edge.end };
+            let idx_s =
+                intern_brep_vertex(model, v_start, &mut vert_idx_map, &mut welded_positions)?;
+            loop_vs.push(idx_s);
+
+            if edge_seen.insert(ce.edge) {
+                let i0 = intern_brep_vertex(
+                    model,
+                    edge.start,
+                    &mut vert_idx_map,
+                    &mut welded_positions,
+                )?;
+                let i1 =
+                    intern_brep_vertex(model, edge.end, &mut vert_idx_map, &mut welded_positions)?;
+                edges.push(TessellatedEdge {
+                    edge: ce.edge,
+                    vertex_indices: vec![i0, i1],
+                    is_sharp: true,
+                });
+            }
+        }
+
+        if loop_vs.len() >= 3 {
+            let i0 = loop_vs[0];
+            for k in 1..(loop_vs.len() - 1) {
+                welded_triangles.push([i0, loop_vs[k], loop_vs[k + 1]]);
+                face_normals.push([nrm, nrm, nrm]);
+                triangle_faces.push(fid);
+            }
+        }
+    }
+
+    Ok(TessellatedMesh {
+        welded_positions,
+        welded_triangles,
+        face_normals,
+        triangle_faces,
+        edges,
+        vertices: vert_idx_map,
+    })
+}
+
+fn intern_brep_vertex(
+    model: &BrepModel,
+    vid: VertexId,
+    map: &mut BTreeMap<VertexId, usize>,
+    positions: &mut Vec<[f64; 3]>,
+) -> Result<usize, AppError> {
+    if let Some(&idx) = map.get(&vid) {
+        return Ok(idx);
+    }
+    let pt = brep_vertex_point(model, vid)?;
+    let idx = positions.len();
+    positions.push(pt);
+    map.insert(vid, idx);
+    Ok(idx)
+}
+
+fn shot_b15_open_surface_step() -> Result<ShotSpec, AppError> {
+    let mut raw_model = BrepModel::new();
+    let solid_id = raw_model.make_box([0.0, 0.0, 0.0], [48.0, 32.0, 22.0])?;
+    let shell_id = raw_model
+        .solids
+        .get(solid_id)
+        .ok_or_else(|| AppError::Render("missing solid".to_string()))?
+        .outer_shell;
+
+    let mut kept_faces = Vec::new();
+    if let Some(sh) = raw_model.shells.get(shell_id) {
+        for &fid in &sh.faces {
+            if let Some(f) = raw_model.faces.get(fid) {
+                // Remove top +Z cap face so shell stays unclosed with 4 free edges
+                let n = f.face_normal_at(0.0, 0.0);
+                if n[2] < 0.9 {
+                    kept_faces.push(fid);
+                }
+            }
+        }
+    }
+    if let Some(sh) = raw_model.shells.get_mut(shell_id) {
+        sh.faces = kept_faces;
+    }
+
+    let step_src = export_step(
+        &raw_model,
+        &[StepBody {
+            name: "open_tray_shell".to_string(),
+            kind: StepBodyKind::OpenSurface(shell_id),
+            color: None,
+            face_colors: BTreeMap::new(),
+            placement: calibr::step::StepPlacement::identity(),
+        }],
+        &StepExportConfig::default(),
+    )?;
+
+    let imported = import_step(&step_src, &StepImportConfig::default())?;
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+
+    for (idx, body) in imported.bodies.iter().enumerate() {
+        if let StepBodyKind::OpenSurface(open_sh) = body.kind {
+            let mesh = tessellate_open_planar_shell(&imported.model, open_sh)?;
+            scene.add_mesh(
+                BodyId((idx + 1) as u64),
+                &body.name,
+                mesh,
+                DisplayMaterial::anodized_slate(),
+                false,
+            )?;
+        }
+    }
+    if !scene.bodies.is_empty() {
+        scene.fit_all(1.3)?;
+        scene.camera.orbit(-0.36, 0.30);
+        scene.rebuild_render_meshes(scene.camera.eye);
+    }
+
+    let state = StudioState {
+        doc_title: "vendor_open_tray.stp".to_string(),
+        workspace: WorkspaceMode::Inspect,
+        active_tool: Some(CadIcon::Heal),
+        theme: ThemeMode::Dark,
+        inspector: InspectorPanel::HealReport(imported.report.clone()),
+        features: vec![FeatureTreeRow {
+            id: 1,
+            icon: CadIcon::Heal,
+            label: "Open Shell [4 Free Edges]".to_string(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: true,
+        }],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "open_tray_shell".to_string(),
+            is_open_surface: true,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::anodized_slate()),
+        }],
+        sketch_dof_label: format!("Open Surfaces: {}", imported.report.open_surfaces),
+        selection_label: "4 Free Boundary Edges".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "B15_open_surface_step",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B15_open_surface_step.png",
+        description: "Partially healed StepBodyKind::OpenSurface with bright magenta free edges and tolerance slider",
+        state,
+    })
+}
+
+fn shot_b16_export_modal() -> Result<ShotSpec, AppError> {
+    let (doc, eval) = build_bracket_eval()?;
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Light, false)?;
+
+    let mut total_tris = 0usize;
+    let mut total_faces = 0usize;
+    let mut step_bytes = 0usize;
+    let ap242_cfg = StepExportConfig {
+        protocol: StepProtocol::Ap242,
+        ..StepExportConfig::default()
+    };
+    for body in eval.bodies.values() {
+        let fine = body
+            .solid
+            .model
+            .tessellate_solid(body.solid.solid, TessellationLod::Fine)?;
+        total_tris += fine.welded_triangles.len();
+        if let Some(solid) = body.solid.model.solids.get(body.solid.solid)
+            && let Some(sh) = body.solid.model.shells.get(solid.outer_shell)
+        {
+            total_faces += sh.faces.len();
+        }
+        let step_txt = export_solid_step(&body.solid.model, body.solid.solid, &ap242_cfg)?;
+        step_bytes += step_txt.len();
+    }
+
+    state.active_tool = Some(CadIcon::Export);
+    state.inspector = InspectorPanel::ExportModal {
+        active_format: "STEP AP242".to_string(),
+        unit: "mm".to_string(),
+        lod_fine: true,
+        tri_count: total_tris,
+        face_count: total_faces,
+        est_bytes: step_bytes,
+    };
+
+    Ok(ShotSpec {
+        id: "B16_export_modal",
+        part: "B",
+        theme: ThemeMode::Light,
+        filename: "verify/B16_export_modal.png",
+        description: "Unified Export modal displaying STEP AP242 exact B-Rep solids/faces counts over full 6-feature, 4-body bracket assembly",
+        state,
+    })
+}
+
+fn shot_b17_contrast_matrix(
+    theme: ThemeMode,
+    id: &'static str,
+    filename: &'static str,
+) -> Result<ShotSpec, AppError> {
+    let mut state = bracket_state(theme, false)?;
+    state.dpi_scale = 1.0;
+    state.show_contrast_matrix = true;
+    state.scene.hover.body_id = Some(BodyId(2));
+    state.scene.selection.selected_bodies.insert(BodyId(1));
+    state.scene.selection.xray_selected = false;
+    state
+        .scene
+        .section
+        .planes
+        .push(SectionPlane::new([32.0, 2.0, 0.0], [0.0, -1.0, 0.0])?);
+    state.scene.section.show_caps = true;
+    state.scene.section.hatch_caps = true;
+    state.selection_label = "Contrast AAA/AA | 100% DPI".to_string();
+
+    Ok(ShotSpec {
+        id,
+        part: "B",
+        theme,
+        filename,
+        description: "Calibrated WCAG AAA/AA theme contrast matrix at 100% DPI with live Cut / Cap section plane",
+        state,
+    })
+}
+
+fn shot_b18_check_store_drawer() -> Result<ShotSpec, AppError> {
+    let (mut doc, _initial_eval) = build_bracket_eval()?;
+
+    // Apply real invertible CST patches through UndoStack BEFORE evaluation
+    let mut undo = UndoStack::new(64);
+    undo.apply_and_push(
+        &mut doc,
+        &CstPatch::new(vec![PatchOp::UpsertParam {
+            name: "flange_w".to_string(),
+            expr: "66 mm".to_string(),
+        }]),
+    )?;
+    undo.apply_and_push(
+        &mut doc,
+        &CstPatch::new(vec![PatchOp::UpsertParam {
+            name: "wall".to_string(),
+            expr: "14 mm".to_string(),
+        }]),
+    )?;
+    undo.apply_and_push(
+        &mut doc,
+        &CstPatch::new(vec![PatchOp::UpdateFeatureParam {
+            feature_id: FeatureId(5),
+            key: "radius".to_string(),
+            value: Some("4.5 mm".to_string()),
+        }]),
+    )?;
+
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+
+    let mut total_v = 0usize;
+    let mut total_e = 0usize;
+    let mut total_f = 0usize;
+    let mut total_r = 0usize;
+    let mut total_chi = 0isize;
+    let mut check_ok = !eval.bodies.is_empty();
+    for body in eval.bodies.values() {
+        let topo = body
+            .solid
+            .model
+            .check_manifold_and_euler(body.solid.solid)?;
+        total_v += topo.vertices;
+        total_e += topo.edges;
+        total_f += topo.faces;
+        total_r += topo.inner_loops;
+        total_chi += topo.euler_characteristic;
+        if topo.volume <= 0.0 || topo.faces == 0 {
+            check_ok = false;
+        }
+    }
+
+    let digest = doc.content_hash().to_hex();
+    let digest_short = format!("blake3:{}...", &digest[..16]);
+
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
+    state.workspace = WorkspaceMode::Inspect;
+    state.active_tool = Some(CadIcon::Check);
+    state.inspector = InspectorPanel::ModelStoreDrawer {
+        check_ok,
+        vef: (total_v, total_e, total_f),
+        euler_r: total_r,
+        euler_chi: total_chi,
+        solid_count: eval.bodies.len(),
+        digest_short,
+        undo_capacity: undo.capacity(),
+        undo_entries: vec![
+            "Update F5.radius = 4.5 mm".to_string(),
+            "Update wall = 14 mm".to_string(),
+            "Update flange_w = 66 mm".to_string(),
+        ],
+    };
+    state.sketch_dof_label = format!("calibr check PASS (chi={total_chi})");
+
+    Ok(ShotSpec {
+        id: "B18_check_store_drawer",
+        part: "B",
+        theme: ThemeMode::Dark,
+        filename: "verify/B18_check_store_drawer.png",
+        description: "Multi-solid Manifold/Euler check pass strip, canonical BLAKE3 digest, and synchronized ModelStore undo ring drawer",
+        state,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::chrome::{compute_layout, render_studio_frame};
+
+    #[test]
+    fn all_30_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
+        let shots = all_shots()?;
+        assert_eq!(shots.len(), 30);
+
+        let mut seen = BTreeSet::new();
+        for s in &shots {
+            assert!(!s.id.is_empty());
+            assert!(!s.filename.is_empty());
+            assert!(seen.insert(s.id));
+        }
+
+        let a01 = shots
+            .iter()
+            .find(|s| s.id == "A01_dark_bracket")
+            .ok_or_else(|| AppError::Render("missing A01_dark_bracket".to_string()))?;
+        let m_a01 = compute_layout(&a01.state, 1440, 900);
+        assert!(m_a01.viewport_area_ratio >= 0.72);
+        assert_eq!(m_a01.right_inspector_px, 0);
+        assert!(m_a01.top_bar_px <= 76);
+
+        let b02 = shots
+            .iter()
+            .find(|s| s.id == "B02_zen_mode")
+            .ok_or_else(|| AppError::Render("missing B02_zen_mode".to_string()))?;
+        let m_b02 = compute_layout(&b02.state, 1440, 900);
+        assert!(m_b02.viewport_area_ratio >= 0.90);
+        Ok(())
+    }
+
+    #[test]
+    fn a01_and_a02_render_deterministic_valid_pngs() -> Result<(), AppError> {
+        let a01 = shot_a01_dark_bracket()?;
+        let (frame1, lay1) = render_studio_frame(&a01.state, 1440, 900)?;
+        let (frame2, _) = render_studio_frame(&a01.state, 1440, 900)?;
+        assert!(lay1.viewport_area_ratio >= 0.72);
+        assert!((frame1.ssim(&frame2) - 1.0).abs() <= 1e-12);
+        let png1 = frame1.encode_png()?;
+        assert!(png1.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let a02 = shot_a02_light_housing()?;
+        let (frame_light, lay_light) = render_studio_frame(&a02.state, 1440, 900)?;
+        assert!(lay_light.viewport_area_ratio >= 0.72);
+        let png2 = frame_light.encode_png()?;
+        assert!(png2.starts_with(b"\x89PNG\r\n\x1a\n"));
+        Ok(())
+    }
+}

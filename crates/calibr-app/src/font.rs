@@ -8,33 +8,42 @@ use tiny_skia::PixmapMut;
 static SHARED_FONTS: OnceLock<FontSet> = OnceLock::new();
 
 const REGULAR_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+    "/usr/share/fonts/truetype/inter/Inter-Medium.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "C:\\Windows\\Fonts\\segoeui.ttf",
     "C:\\Windows\\Fonts\\arial.ttf",
 ];
 
 const BOLD_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
+    "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
+    "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
+    "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "C:\\Windows\\Fonts\\segoeuib.ttf",
     "C:\\Windows\\Fonts\\arialbd.ttf",
 ];
 
 const MONO_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Medium.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
     "/System/Library/Fonts/Supplemental/Courier New.ttf",
     "C:\\Windows\\Fonts\\consola.ttf",
 ];
@@ -243,8 +252,8 @@ impl FontSet {
         if let Some(font) = self.font_for(style) {
             let scale = PxScale::from(size);
             let scaled = font.as_scaled(scale);
-            let baseline_y = y_top + scaled.ascent();
-            let mut caret_x = x;
+            let baseline_y = (y_top + scaled.ascent()).round();
+            let mut caret_x = x.round();
             let mut prev: Option<GlyphId> = None;
             let buf = pixmap.data_mut();
             let stride_px = pw as usize;
@@ -254,7 +263,7 @@ impl FontSet {
                 if let Some(p) = prev {
                     caret_x += scaled.kern(p, gid);
                 }
-                let glyph = gid.with_scale_and_position(scale, point(caret_x, baseline_y));
+                let glyph = gid.with_scale_and_position(scale, point(caret_x.round(), baseline_y));
                 if let Some(outlined) = font.outline_glyph(glyph) {
                     let bounds = outlined.px_bounds();
                     let bx = bounds.min.x.floor() as i32;
@@ -319,25 +328,71 @@ fn load_first_font(candidates: &[&str]) -> Option<FontVec> {
 }
 
 #[inline]
-fn blend_premultiplied_rgba(dst: &mut [u8], src_straight: [u8; 4], coverage: f32) {
-    let alpha = (f32::from(src_straight[3]) / 255.0) * coverage;
-    if alpha <= 0.0 {
-        return;
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
     }
-    let inv = 1.0 - alpha;
+}
+
+#[inline]
+fn linear_to_srgb(v: f32) -> f32 {
+    let clamped = v.clamp(0.0, 1.0);
+    if clamped <= 0.0031308 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn blend_premultiplied_rgba(dst: &mut [u8], src_straight: [u8; 4], coverage: f32) {
     let sr = f32::from(src_straight[0]) / 255.0;
     let sg = f32::from(src_straight[1]) / 255.0;
     let sb = f32::from(src_straight[2]) / 255.0;
 
-    let dr_p = f32::from(dst[0]) / 255.0;
-    let dg_p = f32::from(dst[1]) / 255.0;
-    let db_p = f32::from(dst[2]) / 255.0;
+    // Gamma-corrected coverage prevents dark-mode stem thinning on small glyphs.
+    let src_luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+    let adj_cov = if src_luma > 0.5 {
+        coverage.clamp(0.0, 1.0).powf(0.75)
+    } else {
+        coverage.clamp(0.0, 1.0)
+    };
+    let alpha = (f32::from(src_straight[3]) / 255.0) * adj_cov;
+    if alpha <= 0.0 {
+        return;
+    }
+    let inv = 1.0 - alpha;
+
     let da = f32::from(dst[3]) / 255.0;
+    let dr_s = if da > 0.0 {
+        (f32::from(dst[0]) / 255.0 / da).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dg_s = if da > 0.0 {
+        (f32::from(dst[1]) / 255.0 / da).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let db_s = if da > 0.0 {
+        (f32::from(dst[2]) / 255.0 / da).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
     let out_a = (alpha + da * inv).clamp(0.0, 1.0);
-    let out_r = (sr * alpha + dr_p * inv).clamp(0.0, out_a);
-    let out_g = (sg * alpha + dg_p * inv).clamp(0.0, out_a);
-    let out_b = (sb * alpha + db_p * inv).clamp(0.0, out_a);
+    if out_a <= 0.0 {
+        return;
+    }
+    let out_r_lin = (srgb_to_linear(sr) * alpha + srgb_to_linear(dr_s) * da * inv) / out_a;
+    let out_g_lin = (srgb_to_linear(sg) * alpha + srgb_to_linear(dg_s) * da * inv) / out_a;
+    let out_b_lin = (srgb_to_linear(sb) * alpha + srgb_to_linear(db_s) * da * inv) / out_a;
+
+    let out_r = (linear_to_srgb(out_r_lin) * out_a).clamp(0.0, out_a);
+    let out_g = (linear_to_srgb(out_g_lin) * out_a).clamp(0.0, out_a);
+    let out_b = (linear_to_srgb(out_b_lin) * out_a).clamp(0.0, out_a);
 
     dst[0] = (out_r * 255.0 + 0.5) as u8;
     dst[1] = (out_g * 255.0 + 0.5) as u8;

@@ -1062,3 +1062,307 @@
   font-weight: 600;
   z-index: 30;
 }
+
+/* Workspace Profile Selector Pill */
+.profile-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.profile-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.profile-pill.active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+/* Status Bar Live Toggle Chips (F3 OSNAP / F8 ORTHO) */
+.status-toggle {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.status-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.status-toggle.active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+/* Compact Bottom 2D Command Bar */
+.drafting-cmd-bar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 8px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-hud);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-hud);
+  z-index: 12;
+}
+
+.drafting-cmd-chips {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.drafting-cmd-chip {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.drafting-cmd-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.drafting-cmd-chip.active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.drafting-cmd-input-wrap {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 160px;
+  max-width: 340px;
+}
+
+.drafting-cmd-prompt {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.drafting-cmd-input {
+  flex: 1;
+  min-width: 80px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-size: 10px;
+}
+
+.drafting-cmd-input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.drafting-cmd-run {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* 2D Paper-Space Frame Overlay & Sheet Layout Tabs */
+.paper-space-frame {
+  position: absolute;
+  inset: 14px 14px 48px 14px;
+  pointer-events: none;
+  z-index: 4;
+  display: flex;
+}
+
+.paper-space-border {
+  position: relative;
+  flex: 1;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 4px var(--bg-app), inset 0 0 0 5px var(--border-subtle);
+}
+
+.paper-title-block {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-hud);
+  border-radius: 2px;
+}
+
+.paper-title-main {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.paper-title-meta {
+  font-size: 9px;
+  color: var(--text-secondary);
+}
+
+.paper-sheet-tabs {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  z-index: 13;
+}
+
+.paper-sheet-tabs.above-cmd-bar {
+  bottom: 44px;
+}
+
+.sheet-tab {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-hud);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sheet-tab:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.sheet-tab.active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sheet-tab.add-sheet {
+  border-style: dashed;
+}
+
+/* Maker Profile Sidebar Shape Library Bin */
+.maker-shape-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.maker-shape-btn {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.maker-shape-btn:hover {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.maker-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.maker-action-btn {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.maker-action-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.maker-action-btn.active {
+  background-color: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.body-hole-chip {
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background-color: var(--danger-soft);
+  color: var(--danger);
+  flex-shrink: 0;
+}

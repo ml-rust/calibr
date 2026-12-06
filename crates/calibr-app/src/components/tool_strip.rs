@@ -3,13 +3,233 @@
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{InspectorPanel, StudioState, WorkspaceMode};
+use crate::state::{InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile};
 
-#[derive(Clone, Copy)]
-struct ToolSpec {
-    icon: CadIcon,
-    label: &'static str,
-    flyout: bool,
+/// One button descriptor inside the Row 2 context-sensitive tool strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSpec {
+    /// Vector icon displayed inside the tool button.
+    pub icon: CadIcon,
+    /// Concise button label.
+    pub label: &'static str,
+    /// Whether a flyout dropdown caret is shown beside the label.
+    pub flyout: bool,
+}
+
+const MAKER_TOOLS: &[&[ToolSpec]] = &[
+    &[
+        ToolSpec {
+            icon: CadIcon::Extrude,
+            label: "Add",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::CutExtrude,
+            label: "Hole",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Fillet,
+            label: "Round",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Shell,
+            label: "Hollow",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Mirror,
+            label: "Mirror",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::PatternLinear,
+            label: "Array",
+            flyout: true,
+        },
+    ],
+    &[ToolSpec {
+        icon: CadIcon::Export,
+        label: "Export 3MF/STL",
+        flyout: false,
+    }],
+];
+
+const DRAFTING_2D_TOOLS: &[&[ToolSpec]] = &[
+    &[
+        ToolSpec {
+            icon: CadIcon::Line,
+            label: "Line",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Circle,
+            label: "Circle",
+            flyout: true,
+        },
+        ToolSpec {
+            icon: CadIcon::Arc,
+            label: "Arc",
+            flyout: true,
+        },
+        ToolSpec {
+            icon: CadIcon::Rectangle,
+            label: "Rect",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Spline,
+            label: "Spline",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Offset2d,
+            label: "Offset",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Trim,
+            label: "Trim",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Extend,
+            label: "Extend",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Fillet2d,
+            label: "Fillet",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Measure,
+            label: "Dim",
+            flyout: true,
+        },
+        ToolSpec {
+            icon: CadIcon::Layers,
+            label: "Layers",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Export,
+            label: "Export DXF/SVG",
+            flyout: false,
+        },
+    ],
+];
+
+const SIM_CAM_TOOLS: &[&[ToolSpec]] = &[
+    &[
+        ToolSpec {
+            icon: CadIcon::Sim,
+            label: "Mesh",
+            flyout: true,
+        },
+        ToolSpec {
+            icon: CadIcon::Lock,
+            label: "Fixture",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::MoveFace,
+            label: "Load",
+            flyout: true,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Inspect,
+            label: "Von Mises",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Check,
+            label: "Factor of Safety",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Section,
+            label: "Section",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Measure,
+            label: "Probe",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Export,
+            label: "Export",
+            flyout: false,
+        },
+    ],
+];
+
+const VIZ_TOOLS: &[&[ToolSpec]] = &[
+    &[
+        ToolSpec {
+            icon: CadIcon::Inspect,
+            label: "Zebra",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Section,
+            label: "Section",
+            flyout: true,
+        },
+        ToolSpec {
+            icon: CadIcon::Measure,
+            label: "Measure",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Layers,
+            label: "Appearances",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Export,
+            label: "Export GLB",
+            flyout: false,
+        },
+    ],
+];
+
+/// Returns the profile-filtered tool groups for `profile` and `mode`.
+#[must_use]
+pub fn tools_for_profile_and_workspace(
+    profile: WorkspaceProfile,
+    mode: WorkspaceMode,
+) -> &'static [&'static [ToolSpec]] {
+    match profile {
+        WorkspaceProfile::Mcad => tools_for_workspace(mode),
+        WorkspaceProfile::Maker => MAKER_TOOLS,
+        WorkspaceProfile::Drafting2d => DRAFTING_2D_TOOLS,
+        WorkspaceProfile::SimCam => SIM_CAM_TOOLS,
+        WorkspaceProfile::Viz => VIZ_TOOLS,
+    }
+}
+
+/// Returns flat ordered tool labels visible in [`ToolStrip`] for `profile` and `mode`.
+#[must_use]
+pub fn visible_tool_labels(profile: WorkspaceProfile, mode: WorkspaceMode) -> Vec<&'static str> {
+    tools_for_profile_and_workspace(profile, mode)
+        .iter()
+        .flat_map(|group| group.iter().map(|spec| spec.label))
+        .collect()
 }
 
 fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
@@ -307,12 +527,12 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
 #[component]
 pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
-    let (workspace, active_tool) = {
+    let (workspace, active_profile, active_tool) = {
         let app = state.read();
-        (app.workspace, app.active_tool)
+        (app.workspace, app.active_profile, app.active_tool)
     };
 
-    let groups = tools_for_workspace(workspace);
+    let groups = tools_for_profile_and_workspace(active_profile, workspace);
 
     rsx! {
         div { class: "tool-strip",
@@ -374,5 +594,62 @@ pub fn ToolStrip() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{tools_for_profile_and_workspace, visible_tool_labels};
+    use crate::state::{WorkspaceMode, WorkspaceProfile};
+
+    #[test]
+    fn switching_workspace_profile_filters_tool_strip_across_all_five_profiles() {
+        let mut seen_sets: BTreeSet<Vec<&'static str>> = BTreeSet::new();
+
+        for profile in WorkspaceProfile::ALL {
+            let labels = visible_tool_labels(profile, WorkspaceMode::Part);
+            assert!(
+                !labels.is_empty(),
+                "profile {profile:?} must expose at least one tool"
+            );
+            assert!(
+                labels.len() <= 12,
+                "profile {profile:?} tool strip must stay compact, got {} tools",
+                labels.len()
+            );
+            seen_sets.insert(labels);
+        }
+
+        assert_eq!(
+            seen_sets.len(),
+            5,
+            "all 5 profiles must produce distinct filtered tool strips"
+        );
+
+        let maker = visible_tool_labels(WorkspaceProfile::Maker, WorkspaceMode::Part);
+        assert!(maker.contains(&"Add"));
+        assert!(maker.contains(&"Hole"));
+        assert!(!maker.contains(&"Von Mises"));
+
+        let draft = visible_tool_labels(WorkspaceProfile::Drafting2d, WorkspaceMode::Part);
+        assert!(draft.contains(&"Line"));
+        assert!(draft.contains(&"Offset"));
+        assert!(draft.contains(&"Trim"));
+        assert!(!draft.contains(&"Extrude"));
+
+        let sim = visible_tool_labels(WorkspaceProfile::SimCam, WorkspaceMode::Part);
+        assert!(sim.contains(&"Mesh"));
+        assert!(sim.contains(&"Fixture"));
+        assert!(sim.contains(&"Von Mises"));
+
+        let viz = visible_tool_labels(WorkspaceProfile::Viz, WorkspaceMode::Part);
+        assert!(viz.contains(&"Zebra"));
+        assert!(viz.contains(&"Appearances"));
+        assert!(
+            tools_for_profile_and_workspace(WorkspaceProfile::Mcad, WorkspaceMode::Sketch).len()
+                >= 3
+        );
     }
 }

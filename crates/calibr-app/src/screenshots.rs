@@ -164,4 +164,24 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn renders_maker_and_drafting_drawing_profiles_headlessly() -> Result<(), AppError> {
+        use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
+
+        let mut maker = StudioState::default();
+        maker.set_profile(WorkspaceProfile::Maker);
+        let (maker_png, _) = render_state_png(&maker, 640, 400)?;
+        assert!(maker_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(maker_png.len() > 1024);
+
+        let mut drafting = StudioState::default();
+        drafting.set_profile(WorkspaceProfile::Drafting2d);
+        drafting.set_workspace(WorkspaceMode::Drawing);
+        let (draft_png, _) = render_state_png(&drafting, 640, 400)?;
+        assert!(draft_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(draft_png.len() > 1024);
+
+        Ok(())
+    }
 }

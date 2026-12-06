@@ -17,6 +17,7 @@ use crate::components::viewport::Viewport;
 use crate::scenes::default_launch_state;
 use crate::state::{
     FilePromptMode, FilePromptState, InitialStudioState, StudioState, WorkspaceMode,
+    WorkspaceProfile,
 };
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
@@ -178,6 +179,15 @@ fn GlobalShortcutsHost() -> Element {
                         let mut app = state.write();
                         app.commit_dim_hud();
                         sync_bridge(&bridge.read(), &app);
+                    } else if state.read().is_drafting_bar_visible()
+                        && !state.read().drafting_command_input.trim().is_empty()
+                    {
+                        let mut app = state.write();
+                        let raw = app.drafting_command_input.clone();
+                        if let Err(err) = app.dispatch_drafting_command(&raw) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
                     }
                 }
                 Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("z") => {
@@ -230,10 +240,43 @@ fn GlobalShortcutsHost() -> Element {
                 Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("e") => {
                     state.write().open_export_modal();
                 }
+                Key::Named(NamedKey::F3) => {
+                    state.write().toggle_osnap();
+                }
+                Key::Named(NamedKey::F8) => {
+                    state.write().toggle_ortho();
+                }
+                Key::Character(ch) if ctrl && !shift && ch.eq_ignore_ascii_case("g") => {
+                    let mut app = state.write();
+                    if let Err(err) = app.group_maker_selection() {
+                        app.toast = Some((true, format!("Group failed: {err}")));
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
                     state.write().toggle_command_palette();
                 }
+                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("h") => {
+                    let mut app = state.write();
+                    if app.active_profile == WorkspaceProfile::Maker {
+                        if let Err(err) = app.toggle_active_body_hole_role() {
+                            app.toast = Some((true, format!("Role toggle failed: {err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                }
                 Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("d") => {
+                    let mut app = state.write();
+                    if app.active_profile == WorkspaceProfile::Maker {
+                        if let Err(err) = app.drop_to_workplane() {
+                            app.toast = Some((true, format!("Drop failed: {err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    } else {
+                        app.open_dim_hud();
+                    }
+                }
+                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("n") => {
                     state.write().open_dim_hud();
                 }
                 Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("z") => {

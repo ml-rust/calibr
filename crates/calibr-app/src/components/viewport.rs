@@ -12,7 +12,9 @@ use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
-use crate::state::{ContextMenuState, FilePromptMode, InspectorPanel, StudioState, WorkspaceMode};
+use crate::state::{
+    ContextMenuState, DraftingCommand, FilePromptMode, InspectorPanel, StudioState, WorkspaceMode,
+};
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
 };
@@ -102,6 +104,13 @@ pub fn Viewport() -> Element {
         export_path,
         pick_hits_len,
         isolated_body,
+        workspace,
+        drafting_bar_visible,
+        drafting_input,
+        paper_sheets,
+        active_sheet_index,
+        doc_title,
+        unit_label,
     ) = {
         let app = state.read();
         (
@@ -127,6 +136,13 @@ pub fn Viewport() -> Element {
             app.export_path.clone(),
             app.last_pick_hits.len(),
             app.isolated_body,
+            app.workspace,
+            app.is_drafting_bar_visible(),
+            app.drafting_command_input.clone(),
+            app.paper_sheets.clone(),
+            app.active_sheet_index,
+            app.doc_title.clone(),
+            app.unit_label.clone(),
         )
     };
 
@@ -917,6 +933,101 @@ pub fn Viewport() -> Element {
                                     div { class: "error-hint mono", "• {dep}" }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // 2D Paper-Space Frame Overlay & Interactive Sheet Layout Tabs (`Drawing` mode)
+            if !zen_mode && workspace == WorkspaceMode::Drawing {
+                div { class: "paper-space-frame",
+                    div { class: "paper-space-border",
+                        div { class: "paper-title-block",
+                            span { class: "paper-title-main",
+                                "{paper_sheets.get(active_sheet_index).map_or(\"Sheet 1\", String::as_str)}"
+                            }
+                            span { class: "paper-title-meta mono",
+                                "{doc_title} · 1:1 · {unit_label} · Third-Angle"
+                            }
+                        }
+                    }
+                }
+                div {
+                    class: if drafting_bar_visible {
+                        "paper-sheet-tabs above-cmd-bar"
+                    } else {
+                        "paper-sheet-tabs"
+                    },
+                    for (idx, sheet_name) in paper_sheets.iter().enumerate() {
+                        button {
+                            key: "sheet-{idx}-{sheet_name}",
+                            class: if idx == active_sheet_index {
+                                "sheet-tab active"
+                            } else {
+                                "sheet-tab"
+                            },
+                            onclick: move |_| {
+                                state.write().select_paper_sheet(idx);
+                            },
+                            "{sheet_name}"
+                        }
+                    }
+                    button {
+                        class: "sheet-tab add-sheet",
+                        title: "Add Paper-Space Layout Sheet",
+                        onclick: move |_| {
+                            state.write().add_paper_sheet();
+                        },
+                        "+ Sheet"
+                    }
+                }
+            }
+
+            // Compact Bottom 2D Command Bar (`Drafting2d` profile or `Sketch` / `Drawing` modes)
+            if drafting_bar_visible {
+                div { class: "drafting-cmd-bar",
+                    div { class: "drafting-cmd-chips",
+                        for cmd in DraftingCommand::ALL {
+                            button {
+                                key: "cmd2d-{cmd.keyword()}",
+                                class: if active_tool == Some(cmd.icon()) {
+                                    "drafting-cmd-chip active mono"
+                                } else {
+                                    "drafting-cmd-chip mono"
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.dispatch_drafting_command(cmd.keyword()) {
+                                        app.toast = Some((true, format!("{err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "{cmd.keyword()}"
+                            }
+                        }
+                    }
+                    div { class: "drafting-cmd-input-wrap",
+                        span { class: "drafting-cmd-prompt mono", "2D>" }
+                        input {
+                            class: "drafting-cmd-input mono",
+                            r#type: "text",
+                            placeholder: "LINE, CIRCLE, ARC, OFFSET, TRIM, LAYER, BLOCK, DIM",
+                            value: "{drafting_input}",
+                            oninput: move |evt: FormEvent| {
+                                state.write().drafting_command_input = evt.value();
+                            },
+                        }
+                        button {
+                            class: "drafting-cmd-run",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                let raw = app.drafting_command_input.clone();
+                                if let Err(err) = app.dispatch_drafting_command(&raw) {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Run"
                         }
                     }
                 }

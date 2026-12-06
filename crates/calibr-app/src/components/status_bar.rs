@@ -34,6 +34,8 @@ pub fn StatusBar() -> Element {
         state_render_ms,
         fps_label,
         mass_measure_label,
+        osnap_enabled,
+        ortho_enabled,
     ) = {
         let app = state.read();
         let mm_label = if let Some((res, _)) = app.active_measures.last() {
@@ -55,6 +57,8 @@ pub fn StatusBar() -> Element {
             app.last_render_ms,
             app.fps_label.clone(),
             mm_label,
+            app.osnap_enabled,
+            app.ortho_enabled,
         )
     };
 
@@ -78,6 +82,30 @@ pub fn StatusBar() -> Element {
             div { class: "status-left",
                 span { class: "status-chip mono", "{unit_label}" }
                 span { class: "status-chip", "{dof_label}" }
+                button {
+                    class: if osnap_enabled {
+                        "status-chip status-toggle active mono"
+                    } else {
+                        "status-chip status-toggle mono"
+                    },
+                    title: "Toggle Object Snap (F3)",
+                    onclick: move |_| {
+                        state.write().toggle_osnap();
+                    },
+                    "F3 OSNAP"
+                }
+                button {
+                    class: if ortho_enabled {
+                        "status-chip status-toggle active mono"
+                    } else {
+                        "status-chip status-toggle mono"
+                    },
+                    title: "Toggle Orthogonal Lock (F8)",
+                    onclick: move |_| {
+                        state.write().toggle_ortho();
+                    },
+                    "F8 ORTHO"
+                }
             }
 
             div { class: "status-center",

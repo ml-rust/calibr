@@ -1,10 +1,14 @@
 //! Declarative Studio workbench state driving layout, inspectors, overlays, and 3D scene composition.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cadr::brep::FaceId;
-use calibr::model::{BodyId, CstDocument, CstPatch, LifecycleState, ModelStore};
+use calibr::model::{
+    BodyId, CstDocument, CstItem, CstPatch, FeatureDecl, FeatureId, LifecycleState, ModelStore,
+    PatchOp,
+};
 use calibr::sketch::{IconCullConfig, Sketch2d};
 use calibr::step::StepImportReport;
 use calibr::view::{
@@ -106,6 +110,293 @@ impl WorkspaceMode {
             7 => Some(Self::Inspect),
             _ => None,
         }
+    }
+}
+
+/// High-level workflow profile that filters toolbars, default navigation, and command ranking.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum WorkspaceProfile {
+    /// Full parametric mechanical CAD workbench (default).
+    #[default]
+    Mcad,
+    /// Direct solid/hole primitive assembly for fast maker modeling.
+    Maker,
+    /// Planar 2D drafting with command bar, OSNAP, Ortho, and paper-space sheets.
+    Drafting2d,
+    /// Structural simulation, meshing, fixtures, loads, and CAM preparation.
+    SimCam,
+    /// Visual inspection, zebra/curvature analysis, sectioning, and presentation.
+    Viz,
+}
+
+impl WorkspaceProfile {
+    /// All 5 workspace profiles in canonical selector order.
+    pub const ALL: [Self; 5] = [
+        Self::Mcad,
+        Self::Maker,
+        Self::Drafting2d,
+        Self::SimCam,
+        Self::Viz,
+    ];
+
+    /// Compact display label shown in the top-bar profile selector pill.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mcad => "MCAD",
+            Self::Maker => "Maker",
+            Self::Drafting2d => "Drafting 2D",
+            Self::SimCam => "Sim/CAM",
+            Self::Viz => "Viz",
+        }
+    }
+
+    /// Returns the next profile in cyclic selector order.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Mcad => Self::Maker,
+            Self::Maker => Self::Drafting2d,
+            Self::Drafting2d => Self::SimCam,
+            Self::SimCam => Self::Viz,
+            Self::Viz => Self::Mcad,
+        }
+    }
+
+    /// Returns the default viewport [`NavPreset`] paired with this profile.
+    #[must_use]
+    pub const fn default_nav_preset(self) -> NavPreset {
+        match self {
+            Self::Mcad => NavPreset::Calibr,
+            Self::Maker => NavPreset::RightDrag,
+            Self::Drafting2d => NavPreset::ShiftMiddleOrbit,
+            Self::SimCam => NavPreset::ClassicCad,
+            Self::Viz => NavPreset::AltLeftOrbit,
+        }
+    }
+}
+
+/// Primitive 3D shapes available in the Maker profile sidebar shape library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MakerShapeKind {
+    /// Axis-aligned rectangular box solid.
+    Box,
+    /// Right circular cylinder solid.
+    Cylinder,
+    /// Closed spherical solid.
+    Sphere,
+    /// Circular cone or frustum solid.
+    Cone,
+    /// Torus ring solid.
+    Torus,
+    /// Sloped triangular wedge solid.
+    Wedge,
+    /// Regular polygonal prism solid.
+    Prism,
+    /// Extruded 3D text solid.
+    Text3d,
+}
+
+impl MakerShapeKind {
+    /// All 8 Maker shape library primitives in display order.
+    pub const ALL: [Self; 8] = [
+        Self::Box,
+        Self::Cylinder,
+        Self::Sphere,
+        Self::Cone,
+        Self::Torus,
+        Self::Wedge,
+        Self::Prism,
+        Self::Text3d,
+    ];
+
+    /// Human-readable button label for the Maker shape bin.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Cylinder => "Cylinder",
+            Self::Sphere => "Sphere",
+            Self::Cone => "Cone",
+            Self::Torus => "Torus",
+            Self::Wedge => "Wedge",
+            Self::Prism => "Prism",
+            Self::Text3d => "Text 3D",
+        }
+    }
+
+    /// Canonical CST feature kind keyword for this primitive.
+    #[must_use]
+    pub const fn cst_kind(self) -> &'static str {
+        match self {
+            Self::Box => "primitive_box",
+            Self::Cylinder => "primitive_cylinder",
+            Self::Sphere => "primitive_sphere",
+            Self::Cone => "primitive_cone",
+            Self::Torus => "primitive_torus",
+            Self::Wedge => "primitive_wedge",
+            Self::Prism => "primitive_prism",
+            Self::Text3d => "primitive_text3d",
+        }
+    }
+
+    /// Vector icon representing this primitive in the sidebar and feature tree.
+    #[must_use]
+    pub const fn icon(self) -> CadIcon {
+        match self {
+            Self::Box | Self::Wedge | Self::Prism => CadIcon::Cube,
+            Self::Cylinder | Self::Cone => CadIcon::Extrude,
+            Self::Sphere | Self::Torus => CadIcon::Revolve,
+            Self::Text3d => CadIcon::Sketch,
+        }
+    }
+
+    /// Default deterministic CST parameters for this primitive.
+    #[must_use]
+    pub fn default_params(self) -> BTreeMap<String, String> {
+        let mut params = BTreeMap::new();
+        params.insert("role".to_string(), "solid".to_string());
+        match self {
+            Self::Box => {
+                params.insert("width".to_string(), "20 mm".to_string());
+                params.insert("depth".to_string(), "20 mm".to_string());
+                params.insert("height".to_string(), "20 mm".to_string());
+            }
+            Self::Cylinder => {
+                params.insert("radius".to_string(), "10 mm".to_string());
+                params.insert("height".to_string(), "20 mm".to_string());
+            }
+            Self::Sphere => {
+                params.insert("radius".to_string(), "10 mm".to_string());
+            }
+            Self::Cone => {
+                params.insert("base_radius".to_string(), "10 mm".to_string());
+                params.insert("top_radius".to_string(), "0 mm".to_string());
+                params.insert("height".to_string(), "20 mm".to_string());
+            }
+            Self::Torus => {
+                params.insert("major_radius".to_string(), "12 mm".to_string());
+                params.insert("minor_radius".to_string(), "3 mm".to_string());
+            }
+            Self::Wedge => {
+                params.insert("width".to_string(), "20 mm".to_string());
+                params.insert("depth".to_string(), "20 mm".to_string());
+                params.insert("height".to_string(), "15 mm".to_string());
+            }
+            Self::Prism => {
+                params.insert("sides".to_string(), "6".to_string());
+                params.insert("radius".to_string(), "10 mm".to_string());
+                params.insert("height".to_string(), "20 mm".to_string());
+            }
+            Self::Text3d => {
+                params.insert("text".to_string(), "CALIBR".to_string());
+                params.insert("height".to_string(), "10 mm".to_string());
+                params.insert("depth".to_string(), "4 mm".to_string());
+            }
+        }
+        params
+    }
+}
+
+/// Supported commands for the compact 2D Drafting command bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DraftingCommand {
+    /// Draw a straight 2D line segment (`LINE` / `L`).
+    Line,
+    /// Draw a 2D circle (`CIRCLE` / `C`).
+    Circle,
+    /// Draw a circular 2D arc (`ARC` / `A`).
+    Arc,
+    /// Offset a 2D curve or profile (`OFFSET` / `O`).
+    Offset,
+    /// Trim a 2D segment at intersections (`TRIM` / `TR`).
+    Trim,
+    /// Manage 2D drafting layers (`LAYER` / `LA`).
+    Layer,
+    /// Insert or define a reusable 2D block (`BLOCK` / `B`).
+    Block,
+    /// Add a linear, angular, or radial 2D dimension (`DIM` / `D`).
+    Dim,
+}
+
+impl DraftingCommand {
+    /// All 8 quick-dispatch 2D commands in canonical command-bar order.
+    pub const ALL: [Self; 8] = [
+        Self::Line,
+        Self::Circle,
+        Self::Arc,
+        Self::Offset,
+        Self::Trim,
+        Self::Layer,
+        Self::Block,
+        Self::Dim,
+    ];
+
+    /// Canonical uppercase keyword shown in the 2D command bar.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Line => "LINE",
+            Self::Circle => "CIRCLE",
+            Self::Arc => "ARC",
+            Self::Offset => "OFFSET",
+            Self::Trim => "TRIM",
+            Self::Layer => "LAYER",
+            Self::Block => "BLOCK",
+            Self::Dim => "DIM",
+        }
+    }
+
+    /// Vector icon activated when this command is dispatched.
+    #[must_use]
+    pub const fn icon(self) -> CadIcon {
+        match self {
+            Self::Line => CadIcon::Line,
+            Self::Circle => CadIcon::Circle,
+            Self::Arc => CadIcon::Arc,
+            Self::Offset => CadIcon::Offset2d,
+            Self::Trim => CadIcon::Trim,
+            Self::Layer => CadIcon::Layers,
+            Self::Block => CadIcon::Folder,
+            Self::Dim => CadIcon::Measure,
+        }
+    }
+
+    /// Parses a raw 2D command string (keyword or alias plus optional arguments).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Cli`] if the command is empty or unrecognized.
+    pub fn parse(raw: &str) -> Result<(Self, Option<String>), AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Cli("empty 2D command".to_string()));
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let head = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let arg = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let cmd = match head.as_str() {
+            "LINE" | "L" => Self::Line,
+            "CIRCLE" | "C" => Self::Circle,
+            "ARC" | "A" => Self::Arc,
+            "OFFSET" | "O" => Self::Offset,
+            "TRIM" | "TR" => Self::Trim,
+            "LAYER" | "LA" => Self::Layer,
+            "BLOCK" | "B" => Self::Block,
+            "DIM" | "D" => Self::Dim,
+            _ => {
+                return Err(AppError::Cli(format!(
+                    "unknown 2D command '{head}' (expected LINE, CIRCLE, ARC, OFFSET, TRIM, LAYER, BLOCK, DIM)"
+                )));
+            }
+        };
+        Ok((cmd, arg))
     }
 }
 
@@ -401,6 +692,22 @@ pub struct StudioState {
     pub active_config: String,
     /// Active workspace tab (`Part`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`).
     pub workspace: WorkspaceMode,
+    /// Active workflow profile (`Mcad`, `Maker`, `Drafting2d`, `SimCam`, `Viz`).
+    pub active_profile: WorkspaceProfile,
+    /// Object snap toggle (`F3`) for 2D drafting and sketching.
+    pub osnap_enabled: bool,
+    /// Orthogonal cursor lock toggle (`F8`) for 2D drafting and sketching.
+    pub ortho_enabled: bool,
+    /// Current text inside the compact bottom 2D command bar.
+    pub drafting_command_input: String,
+    /// Ordered history of dispatched 2D drafting commands.
+    pub drafting_command_log: Vec<String>,
+    /// Paper-space drawing sheet tab names (`Sheet 1`, `Sheet 2`, ...).
+    pub paper_sheets: Vec<String>,
+    /// Active zero-based index into `paper_sheets`.
+    pub active_sheet_index: usize,
+    /// Body IDs currently marked with the subtractive Hole role in Maker mode.
+    pub hole_bodies: BTreeSet<u64>,
     /// Active tool button highlighted in Row 2.
     pub active_tool: Option<CadIcon>,
     /// UI and viewport color theme (`Dark` or `Light`).
@@ -511,6 +818,14 @@ impl Default for StudioState {
             configs: vec!["Default".to_string()],
             active_config: "Default".to_string(),
             workspace: WorkspaceMode::Part,
+            active_profile: WorkspaceProfile::Mcad,
+            osnap_enabled: true,
+            ortho_enabled: false,
+            drafting_command_input: String::new(),
+            drafting_command_log: Vec::new(),
+            paper_sheets: vec!["Sheet 1".to_string(), "Sheet 2".to_string()],
+            active_sheet_index: 0,
+            hole_bodies: BTreeSet::new(),
             active_tool: None,
             theme: ThemeMode::Dark,
             zen_mode: false,
@@ -691,12 +1006,348 @@ impl StudioState {
         self.active_tool = None;
     }
 
-    /// Toggles the `Ctrl+K` command palette overlay.
+    /// Switches active [`WorkspaceProfile`], updates default [`NavPreset`], and refreshes command ranking.
+    pub fn set_profile(&mut self, profile: WorkspaceProfile) {
+        self.active_profile = profile;
+        self.nav_preset = profile.default_nav_preset();
+        self.active_tool = None;
+        if let Some((ref query, ref mut items)) = self.command_palette {
+            let ranked = palette_items_for_profile(profile);
+            if query.is_empty() {
+                *items = ranked;
+            } else {
+                let q = query.to_ascii_lowercase();
+                *items = ranked
+                    .into_iter()
+                    .filter(|(label, _, _)| label.to_ascii_lowercase().contains(&q))
+                    .collect();
+            }
+        }
+        self.toast = Some((
+            false,
+            format!(
+                "Profile: {} · Nav: {}",
+                profile.label(),
+                self.nav_preset.label()
+            ),
+        ));
+    }
+
+    /// Cycles to the next [`WorkspaceProfile`] in canonical selector order.
+    pub fn cycle_profile(&mut self) {
+        self.set_profile(self.active_profile.next());
+    }
+
+    /// Toggles `F3` object snap state and returns the new value.
+    pub fn toggle_osnap(&mut self) -> bool {
+        self.osnap_enabled = !self.osnap_enabled;
+        self.toast = Some((
+            false,
+            if self.osnap_enabled {
+                "OSNAP enabled (F3)".to_string()
+            } else {
+                "OSNAP disabled (F3)".to_string()
+            },
+        ));
+        self.osnap_enabled
+    }
+
+    /// Toggles `F8` orthogonal lock state and returns the new value.
+    pub fn toggle_ortho(&mut self) -> bool {
+        self.ortho_enabled = !self.ortho_enabled;
+        self.toast = Some((
+            false,
+            if self.ortho_enabled {
+                "ORTHO enabled (F8)".to_string()
+            } else {
+                "ORTHO disabled (F8)".to_string()
+            },
+        ));
+        self.ortho_enabled
+    }
+
+    /// Returns `true` when the compact bottom 2D command bar is visible.
+    #[must_use]
+    pub const fn is_drafting_bar_visible(&self) -> bool {
+        !self.zen_mode
+            && (matches!(self.active_profile, WorkspaceProfile::Drafting2d)
+                || matches!(
+                    self.workspace,
+                    WorkspaceMode::Sketch | WorkspaceMode::Drawing
+                ))
+    }
+
+    /// Parses and dispatches a 2D drafting command string, updating tool state and command log.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Cli`] if `raw` is empty or unrecognized.
+    pub fn dispatch_drafting_command(&mut self, raw: &str) -> Result<String, AppError> {
+        let (cmd, arg) = DraftingCommand::parse(raw)?;
+        self.active_tool = Some(cmd.icon());
+        let entry = match arg {
+            Some(ref a) => format!("{} {a}", cmd.keyword()),
+            None => cmd.keyword().to_string(),
+        };
+        self.drafting_command_log.push(entry.clone());
+        self.drafting_command_input.clear();
+        let snap_tag = if self.osnap_enabled { "OSNAP" } else { "FREE" };
+        let ortho_tag = if self.ortho_enabled { " · ORTHO" } else { "" };
+        self.toast = Some((false, format!("2D: {entry} [{snap_tag}{ortho_tag}]")));
+        self.bump_sketch_revision();
+        Ok(entry)
+    }
+
+    /// Appends a new paper-space layout sheet (`Sheet N`) and selects it, returning its index.
+    pub fn add_paper_sheet(&mut self) -> usize {
+        let next_num = self.paper_sheets.len() + 1;
+        let name = format!("Sheet {next_num}");
+        self.paper_sheets.push(name.clone());
+        let idx = self.paper_sheets.len().saturating_sub(1);
+        self.active_sheet_index = idx;
+        self.toast = Some((false, format!("Added drawing layout: {name}")));
+        idx
+    }
+
+    /// Selects paper-space layout sheet at `index` if in bounds.
+    pub fn select_paper_sheet(&mut self, index: usize) {
+        if index < self.paper_sheets.len() {
+            self.active_sheet_index = index;
+        }
+    }
+
+    /// Returns the active paper-space sheet title.
+    #[must_use]
+    pub fn active_sheet_name(&self) -> &str {
+        self.paper_sheets
+            .get(self.active_sheet_index)
+            .map_or("Sheet 1", String::as_str)
+    }
+
+    fn next_feature_id(&self) -> FeatureId {
+        let max_doc = self
+            .history
+            .doc
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::Feature(f) => Some(f.id.0),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_ui = self.features.iter().map(|f| f.id).max().unwrap_or(0);
+        FeatureId(max_doc.max(max_ui).saturating_add(1))
+    }
+
+    /// Appends a Maker primitive shape feature to the CST document through [`CommandHistory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    pub fn append_maker_shape(&mut self, shape: MakerShapeKind) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let label = format!("{} {}", shape.label(), fid.0);
+        let decl = FeatureDecl::new(fid, shape.cst_kind(), label.clone())
+            .with_params(shape.default_params());
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        for row in &mut self.features {
+            row.is_selected = false;
+        }
+        self.features.push(FeatureTreeRow {
+            id: fid.0,
+            icon: shape.icon(),
+            label: label.clone(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: true,
+        });
+        self.selection_label = format!("Feature: {label}");
+        self.toast = Some((false, format!("Added Maker shape: {label}")));
+        Ok(fid)
+    }
+
+    /// Toggles the active body or selected Maker feature between Solid and Hole roles (`H`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Model`] if recording the role change in CST history fails.
+    pub fn toggle_active_body_hole_role(&mut self) -> Result<bool, AppError> {
+        let target_body_id = self
+            .scene
+            .selection
+            .selected_bodies
+            .iter()
+            .next()
+            .map(|b| b.0)
+            .or_else(|| {
+                self.scene
+                    .selection
+                    .selected_faces
+                    .iter()
+                    .next()
+                    .map(|(b, _)| b.0)
+            })
+            .or_else(|| self.bodies.first().map(|b| b.id))
+            .unwrap_or(1);
+
+        let is_now_hole = if self.hole_bodies.contains(&target_body_id) {
+            self.hole_bodies.remove(&target_body_id);
+            false
+        } else {
+            self.hole_bodies.insert(target_body_id);
+            true
+        };
+        let role_str = if is_now_hole { "hole" } else { "solid" };
+
+        let selected_fid = self
+            .features
+            .iter()
+            .find(|f| f.is_selected)
+            .map(|f| FeatureId(f.id));
+        let in_doc = selected_fid.is_some_and(|fid| {
+            self.history
+                .doc
+                .items()
+                .iter()
+                .any(|item| matches!(item, CstItem::Feature(f) if f.id == fid))
+        });
+
+        let patch = if let Some(fid) = selected_fid
+            && in_doc
+        {
+            CstPatch::single(PatchOp::UpdateFeatureParam {
+                feature_id: fid,
+                key: "role".to_string(),
+                value: Some(role_str.to_string()),
+            })
+        } else {
+            let fid = self.next_feature_id();
+            let mut params = BTreeMap::new();
+            params.insert("body".to_string(), target_body_id.to_string());
+            params.insert("role".to_string(), role_str.to_string());
+            let decl = FeatureDecl::new(fid, "body_role", format!("Role Body {target_body_id}"))
+                .with_params(params);
+            CstPatch::single(PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(decl),
+            })
+        };
+
+        self.apply_cst_patch(patch, format!("Set Body {target_body_id} {role_str}"))?;
+        self.toast = Some((
+            false,
+            format!("Body {target_body_id} role: {}", role_str.to_uppercase()),
+        ));
+        Ok(is_now_hole)
+    }
+
+    /// Appends a Maker boolean Group feature (`Ctrl+G`) through [`CommandHistory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    pub fn group_maker_selection(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let label = format!("Group {}", fid.0);
+        let mut params = BTreeMap::new();
+        params.insert("mode".to_string(), "union_cut".to_string());
+        params.insert("holes".to_string(), self.hole_bodies.len().to_string());
+        let decl = FeatureDecl::new(fid, "maker_group", label.clone()).with_params(params);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Group {label}"))?;
+        for row in &mut self.features {
+            row.is_selected = false;
+        }
+        self.features.push(FeatureTreeRow {
+            id: fid.0,
+            icon: CadIcon::Layers,
+            label: label.clone(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: true,
+        });
+        self.toast = Some((false, format!("Grouped selection: {label} (Ctrl+G)")));
+        Ok(fid)
+    }
+
+    /// Appends a Maker Align feature through [`CommandHistory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    pub fn align_maker_selection(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let label = format!("Align {}", fid.0);
+        let mut params = BTreeMap::new();
+        params.insert("axes".to_string(), "center_xy".to_string());
+        let decl = FeatureDecl::new(fid, "maker_align", label.clone()).with_params(params);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Align {label}"))?;
+        self.features.push(FeatureTreeRow {
+            id: fid.0,
+            icon: CadIcon::Constraint,
+            label: label.clone(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: false,
+        });
+        self.toast = Some((false, format!("Aligned selection: {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a Maker Drop-to-Workplane feature (`D`) through [`CommandHistory`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    pub fn drop_to_workplane(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let label = format!("Drop Workplane {}", fid.0);
+        let mut params = BTreeMap::new();
+        params.insert("plane".to_string(), "XY".to_string());
+        params.insert("z_offset".to_string(), "0 mm".to_string());
+        let decl = FeatureDecl::new(fid, "drop_workplane", label.clone()).with_params(params);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Drop to workplane ({label})"))?;
+        self.features.push(FeatureTreeRow {
+            id: fid.0,
+            icon: CadIcon::MoveFace,
+            label: label.clone(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: false,
+        });
+        self.toast = Some((false, "Dropped active body to XY workplane (D)".to_string()));
+        Ok(fid)
+    }
+
+    /// Toggles the `Ctrl+K` command palette overlay with commands prioritized for `active_profile`.
     pub fn toggle_command_palette(&mut self) {
         if self.command_palette.is_some() {
             self.command_palette = None;
         } else {
-            self.command_palette = Some((String::new(), default_palette_items()));
+            self.command_palette = Some((
+                String::new(),
+                palette_items_for_profile(self.active_profile),
+            ));
         }
     }
 
@@ -1290,43 +1941,135 @@ impl StudioState {
     }
 }
 
-/// Default deterministic command list shown in the `Ctrl+K` command palette.
+/// Default deterministic command list shown in the `Ctrl+K` command palette for MCAD.
 #[must_use]
 pub fn default_palette_items() -> Vec<CommandPaletteItem> {
-    vec![
-        (
-            "Extrude Boss".to_string(),
-            "E".to_string(),
-            CadIcon::Extrude,
-        ),
-        (
-            "Cut Extrude".to_string(),
-            "Shift+E".to_string(),
-            CadIcon::CutExtrude,
-        ),
-        ("Fillet Edges".to_string(), "F".to_string(), CadIcon::Fillet),
-        (
-            "Chamfer Edges".to_string(),
-            "C".to_string(),
-            CadIcon::Chamfer,
-        ),
-        (
-            "Measure Distance".to_string(),
-            "M".to_string(),
-            CadIcon::Measure,
-        ),
-        (
-            "Section Plane".to_string(),
-            "X".to_string(),
-            CadIcon::Section,
-        ),
-        ("Toggle Zen Mode".to_string(), "Z".to_string(), CadIcon::Zen),
-        (
-            "Export STEP / Mesh".to_string(),
-            "Ctrl+Shift+E".to_string(),
-            CadIcon::Export,
-        ),
-    ]
+    palette_items_for_profile(WorkspaceProfile::Mcad)
+}
+
+/// Returns `Ctrl+K` command palette entries prioritized for `profile`.
+#[must_use]
+pub fn palette_items_for_profile(profile: WorkspaceProfile) -> Vec<CommandPaletteItem> {
+    let mut items = match profile {
+        WorkspaceProfile::Mcad => vec![
+            (
+                "Extrude Boss".to_string(),
+                "E".to_string(),
+                CadIcon::Extrude,
+            ),
+            (
+                "Cut Extrude".to_string(),
+                "Shift+E".to_string(),
+                CadIcon::CutExtrude,
+            ),
+            ("Fillet Edges".to_string(), "F".to_string(), CadIcon::Fillet),
+            (
+                "Chamfer Edges".to_string(),
+                "C".to_string(),
+                CadIcon::Chamfer,
+            ),
+            (
+                "Measure Distance".to_string(),
+                "M".to_string(),
+                CadIcon::Measure,
+            ),
+            (
+                "Section Plane".to_string(),
+                "X".to_string(),
+                CadIcon::Section,
+            ),
+        ],
+        WorkspaceProfile::Maker => vec![
+            (
+                "Add Box Primitive".to_string(),
+                "".to_string(),
+                CadIcon::Cube,
+            ),
+            (
+                "Toggle Solid / Hole".to_string(),
+                "H".to_string(),
+                CadIcon::CutExtrude,
+            ),
+            (
+                "Group Selection".to_string(),
+                "Ctrl+G".to_string(),
+                CadIcon::Layers,
+            ),
+            (
+                "Drop to Workplane".to_string(),
+                "D".to_string(),
+                CadIcon::MoveFace,
+            ),
+            (
+                "Quick Dimensions HUD".to_string(),
+                "N".to_string(),
+                CadIcon::Measure,
+            ),
+        ],
+        WorkspaceProfile::Drafting2d => vec![
+            ("2D Line".to_string(), "LINE".to_string(), CadIcon::Line),
+            (
+                "2D Circle".to_string(),
+                "CIRCLE".to_string(),
+                CadIcon::Circle,
+            ),
+            (
+                "2D Offset".to_string(),
+                "OFFSET".to_string(),
+                CadIcon::Offset2d,
+            ),
+            ("2D Trim".to_string(), "TRIM".to_string(), CadIcon::Trim),
+            (
+                "Toggle OSNAP".to_string(),
+                "F3".to_string(),
+                CadIcon::Constraint,
+            ),
+            (
+                "Toggle ORTHO".to_string(),
+                "F8".to_string(),
+                CadIcon::Measure,
+            ),
+        ],
+        WorkspaceProfile::SimCam => vec![
+            (
+                "Generate FEA Mesh".to_string(),
+                "".to_string(),
+                CadIcon::Sim,
+            ),
+            ("Apply Fixture".to_string(), "".to_string(), CadIcon::Lock),
+            (
+                "Apply Structural Load".to_string(),
+                "".to_string(),
+                CadIcon::MoveFace,
+            ),
+            (
+                "Von Mises Stress".to_string(),
+                "".to_string(),
+                CadIcon::Inspect,
+            ),
+        ],
+        WorkspaceProfile::Viz => vec![
+            (
+                "Zebra Stripes".to_string(),
+                "".to_string(),
+                CadIcon::Inspect,
+            ),
+            (
+                "Section Plane".to_string(),
+                "X".to_string(),
+                CadIcon::Section,
+            ),
+            ("Toggle Theme".to_string(), "".to_string(), CadIcon::Sun),
+        ],
+    };
+
+    items.push(("Toggle Zen Mode".to_string(), "Z".to_string(), CadIcon::Zen));
+    items.push((
+        "Export STEP / Mesh".to_string(),
+        "Ctrl+Shift+E".to_string(),
+        CadIcon::Export,
+    ));
+    items
 }
 
 #[cfg(test)]
@@ -1448,5 +2191,127 @@ mod tests {
         assert!(state.redo()?);
         assert_eq!(state.history.doc.to_text(), edited_src);
         Ok(())
+    }
+
+    #[test]
+    fn profile_switch_updates_nav_preset_and_prioritizes_palette_commands() {
+        let mut state = StudioState::default();
+        assert_eq!(state.active_profile, WorkspaceProfile::Mcad);
+        assert_eq!(state.nav_preset, NavPreset::Calibr);
+
+        state.toggle_command_palette();
+        for profile in WorkspaceProfile::ALL {
+            state.set_profile(profile);
+            assert_eq!(state.active_profile, profile);
+            assert_eq!(state.nav_preset, profile.default_nav_preset());
+            let ranked = palette_items_for_profile(profile);
+            assert!(!ranked.is_empty());
+            if let Some((_, ref live_items)) = state.command_palette {
+                assert_eq!(
+                    live_items.first().map(|i| &i.0),
+                    ranked.first().map(|i| &i.0)
+                );
+            }
+        }
+
+        let maker_top = palette_items_for_profile(WorkspaceProfile::Maker);
+        assert!(
+            maker_top
+                .iter()
+                .take(4)
+                .any(|(l, _, _)| l.contains("Solid / Hole"))
+        );
+        let draft_top = palette_items_for_profile(WorkspaceProfile::Drafting2d);
+        assert!(
+            draft_top
+                .iter()
+                .take(4)
+                .any(|(l, _, _)| l.contains("2D Line"))
+        );
+    }
+
+    #[test]
+    fn f3_f8_toggle_osnap_ortho_and_drafting_command_bar_dispatches_cleanly() -> Result<(), AppError>
+    {
+        let mut state = StudioState::default();
+        assert!(state.osnap_enabled);
+        assert!(!state.ortho_enabled);
+        assert!(!state.is_drafting_bar_visible());
+
+        assert!(!state.toggle_osnap());
+        assert!(!state.osnap_enabled);
+        assert!(state.toggle_osnap());
+        assert!(state.osnap_enabled);
+
+        assert!(state.toggle_ortho());
+        assert!(state.ortho_enabled);
+        assert!(!state.toggle_ortho());
+        assert!(!state.ortho_enabled);
+
+        state.set_profile(WorkspaceProfile::Drafting2d);
+        assert!(state.is_drafting_bar_visible());
+
+        for cmd in DraftingCommand::ALL {
+            let dispatched = state.dispatch_drafting_command(cmd.keyword())?;
+            assert_eq!(dispatched, cmd.keyword());
+            assert_eq!(state.active_tool, Some(cmd.icon()));
+        }
+
+        let alias_out = state.dispatch_drafting_command("  c 25 ")?;
+        assert_eq!(alias_out, "CIRCLE 25");
+        assert_eq!(state.active_tool, Some(CadIcon::Circle));
+        assert_eq!(
+            state.drafting_command_log.len(),
+            DraftingCommand::ALL.len() + 1
+        );
+
+        let err = state.dispatch_drafting_command("UNKNOWN_CMD");
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn maker_shape_bin_and_actions_append_undoable_cst_features() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        state.set_profile(WorkspaceProfile::Maker);
+        let initial_text = state.history.doc.to_text();
+
+        let box_id = state.append_maker_shape(MakerShapeKind::Box)?;
+        assert!(state.history.doc.to_text().contains("primitive_box"));
+        assert_eq!(state.features.last().map(|f| f.id), Some(box_id.0));
+
+        assert!(state.toggle_active_body_hole_role()?);
+        assert!(state.history.doc.to_text().contains("hole"));
+
+        let _grp = state.group_maker_selection()?;
+        assert!(state.history.doc.to_text().contains("maker_group"));
+
+        let _align = state.align_maker_selection()?;
+        assert!(state.history.doc.to_text().contains("maker_align"));
+
+        let _drop = state.drop_to_workplane()?;
+        assert!(state.history.doc.to_text().contains("drop_workplane"));
+
+        // Undo all 5 edits back to initial CST text
+        for _ in 0..5 {
+            assert!(state.undo()?);
+        }
+        assert_eq!(state.history.doc.to_text(), initial_text);
+        Ok(())
+    }
+
+    #[test]
+    fn paper_space_sheet_tabs_add_and_select_cleanly() {
+        let mut state = StudioState::default();
+        state.set_workspace(WorkspaceMode::Drawing);
+        assert!(state.is_drafting_bar_visible());
+        assert_eq!(state.active_sheet_name(), "Sheet 1");
+
+        state.select_paper_sheet(1);
+        assert_eq!(state.active_sheet_name(), "Sheet 2");
+
+        let idx = state.add_paper_sheet();
+        assert_eq!(idx, 2);
+        assert_eq!(state.active_sheet_name(), "Sheet 3");
     }
 }

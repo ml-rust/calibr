@@ -5,7 +5,7 @@ use calibr::model::LifecycleState;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::StudioState;
+use crate::state::{MakerShapeKind, StudioState, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Left Studio browser panel (`244 px`).
@@ -14,7 +14,17 @@ pub fn Sidebar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (features, rollback_index, bodies, params, configs, active_config, lifecycle) = {
+    let (
+        features,
+        rollback_index,
+        bodies,
+        params,
+        configs,
+        active_config,
+        lifecycle,
+        active_profile,
+        hole_bodies,
+    ) = {
         let app = state.read();
         (
             app.features.clone(),
@@ -24,6 +34,8 @@ pub fn Sidebar() -> Element {
             app.configs.clone(),
             app.active_config.clone(),
             app.lifecycle,
+            app.active_profile,
+            app.hole_bodies.clone(),
         )
     };
 
@@ -37,6 +49,87 @@ pub fn Sidebar() -> Element {
     rsx! {
         aside { class: "left-sidebar",
             div { class: "sidebar-scroll",
+                // MAKER SHAPE LIBRARY BIN (`Maker` profile only)
+                if active_profile == WorkspaceProfile::Maker {
+                    section { class: "panel-section maker-bin",
+                        div { class: "section-header",
+                            span { "Shape Library" }
+                            span { class: "section-count", "{MakerShapeKind::ALL.len()}" }
+                        }
+                        div { class: "maker-shape-grid",
+                            for shape in MakerShapeKind::ALL {
+                                button {
+                                    key: "shape-{shape.label()}",
+                                    class: "maker-shape-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.append_maker_shape(shape) {
+                                            app.toast = Some((true, format!("Add shape failed: {err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    CadIconSvg { icon: shape.icon(), size: 14 }
+                                    span { "{shape.label()}" }
+                                }
+                            }
+                        }
+                        div { class: "maker-actions-grid",
+                            button {
+                                class: if hole_bodies.is_empty() {
+                                    "maker-action-btn"
+                                } else {
+                                    "maker-action-btn active"
+                                },
+                                title: "Toggle Solid / Hole role (H)",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.toggle_active_body_hole_role() {
+                                        app.toast = Some((true, format!("Role toggle failed: {err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Solid / Hole (H)"
+                            }
+                            button {
+                                class: "maker-action-btn",
+                                title: "Group active selection (Ctrl+G)",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.group_maker_selection() {
+                                        app.toast = Some((true, format!("Group failed: {err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Group (Ctrl+G)"
+                            }
+                            button {
+                                class: "maker-action-btn",
+                                title: "Align selected shapes",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.align_maker_selection() {
+                                        app.toast = Some((true, format!("Align failed: {err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Align"
+                            }
+                            button {
+                                class: "maker-action-btn",
+                                title: "Drop active body to XY workplane (D)",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.drop_to_workplane() {
+                                        app.toast = Some((true, format!("Drop failed: {err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Drop (D)"
+                            }
+                        }
+                    }
+                }
+
                 // FEATURES TREE
                 section { class: "panel-section",
                     div { class: "section-header",
@@ -137,6 +230,9 @@ pub fn Sidebar() -> Element {
                                 span { class: "tree-row-label", "{body.label}" }
                                 if body.is_open_surface {
                                     span { class: "body-kind-chip", "Surface" }
+                                }
+                                if hole_bodies.contains(&body.id) {
+                                    span { class: "body-hole-chip", "Hole" }
                                 }
                                 if body.visible {
                                     CadIconSvg { icon: CadIcon::Eye, size: 13 }

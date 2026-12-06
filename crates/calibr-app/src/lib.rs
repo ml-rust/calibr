@@ -15,8 +15,9 @@ pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{render_state_png, render_state_rgba8};
 pub use state::{
     BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState, DimHudState,
-    FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState, InspectorPanel,
-    LayoutMetrics, ParamRow, StudioState, WorkspaceMode, WorldCallout, compute_layout,
+    DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
+    InspectorPanel, LayoutMetrics, MakerShapeKind, ParamRow, StudioState, WorkspaceMode,
+    WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

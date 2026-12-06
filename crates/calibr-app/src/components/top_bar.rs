@@ -6,7 +6,7 @@ use calibr::view::ThemeMode;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
-use crate::state::{StudioState, WorkspaceMode};
+use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Top-level studio header bar (`38 px`).
@@ -15,7 +15,17 @@ pub fn TopBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
 
-    let (doc_title, is_dirty, lifecycle, active_config, configs_len, workspace, theme, zen_mode) = {
+    let (
+        doc_title,
+        is_dirty,
+        lifecycle,
+        active_config,
+        configs_len,
+        workspace,
+        active_profile,
+        theme,
+        zen_mode,
+    ) = {
         let app = state.read();
         (
             app.doc_title.clone(),
@@ -24,6 +34,7 @@ pub fn TopBar() -> Element {
             app.active_config.clone(),
             app.configs.len(),
             app.workspace,
+            app.active_profile,
             app.theme,
             app.zen_mode,
         )
@@ -77,6 +88,22 @@ pub fn TopBar() -> Element {
                     if configs_len > 1 {
                         span { class: "tool-caret", "▾" }
                     }
+                }
+                button {
+                    class: if active_profile == WorkspaceProfile::Mcad {
+                        "profile-pill"
+                    } else {
+                        "profile-pill active"
+                    },
+                    title: "Switch Workspace Profile (MCAD / Maker / Drafting 2D / Sim/CAM / Viz)",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        app.cycle_profile();
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    CadIconSvg { icon: CadIcon::Cube, size: 12 }
+                    span { "{active_profile.label()}" }
+                    span { class: "tool-caret", "▾" }
                 }
             }
 

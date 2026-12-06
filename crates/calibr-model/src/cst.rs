@@ -747,6 +747,288 @@ impl ConfigDecl {
     }
 }
 
+/// Declarative assembly component declaration (`component <id> "<name>" ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentDecl {
+    /// Stable numeric component identifier.
+    pub id: u64,
+    /// User-visible component name.
+    pub name: String,
+    /// Whether this component is grounded in world coordinates.
+    pub grounded: bool,
+    /// Optional parent component identifier for nested sub-assemblies.
+    pub parent: Option<u64>,
+    /// Key-value component properties (for example `source`, `part_number`, `translation`).
+    pub properties: BTreeMap<String, String>,
+    /// Exact original text including internal comments and formatting.
+    pub raw: String,
+    /// Source byte span.
+    pub span: RawSpan,
+    meta: BlockMeta,
+}
+
+impl ComponentDecl {
+    /// Creates a new canonical [`ComponentDecl`] with empty properties.
+    pub fn new(id: u64, name: impl Into<String>) -> Self {
+        let mut decl = Self {
+            id,
+            name: name.into(),
+            grounded: false,
+            parent: None,
+            properties: BTreeMap::new(),
+            raw: String::new(),
+            span: RawSpan::default(),
+            meta: BlockMeta::new_empty(false),
+        };
+        decl.rerender_all();
+        decl
+    }
+
+    /// Sets whether this component is grounded.
+    pub fn with_grounded(mut self, grounded: bool) -> Self {
+        self.grounded = grounded;
+        self.rerender_all();
+        self
+    }
+
+    /// Sets the optional parent component identifier.
+    pub fn with_parent(mut self, parent: Option<u64>) -> Self {
+        self.parent = parent;
+        self.rerender_all();
+        self
+    }
+
+    /// Inserts or replaces a key-value property inside this component block.
+    pub fn with_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.properties.insert(key.into(), value.into());
+        self.meta.lines.clear();
+        self.meta.style = BlockStyle::MultiLine;
+        self.rerender_all();
+        self
+    }
+
+    fn format_header_prefix(&self) -> String {
+        let mut out = format!(
+            "{}component {} {}",
+            self.meta.indent,
+            self.id,
+            format_quoted_string(&self.name)
+        );
+        if self.grounded {
+            out.push_str(" grounded");
+        }
+        if let Some(pid) = self.parent {
+            out.push_str(&format!(" parent={pid}"));
+        }
+        out
+    }
+
+    fn rerender_all(&mut self) {
+        let prefix = self.format_header_prefix();
+        self.raw = render_kv_block(&prefix, &self.properties, &mut self.meta);
+    }
+
+    pub(crate) fn ensure_eol(&mut self, default_eol: &str) {
+        if self.meta.ensure_eol(default_eol).is_some() {
+            self.rerender_all();
+        }
+    }
+}
+
+/// Declarative assembly mate declaration (`mate <id> <kind> "<name>" ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MateDecl {
+    /// Stable numeric mate identifier.
+    pub id: u64,
+    /// Mate kind keyword (for example `coincident`, `concentric`, `distance`, `angle`).
+    pub kind: String,
+    /// User-visible mate name.
+    pub name: String,
+    /// Whether this mate is currently suppressed.
+    pub suppressed: bool,
+    /// Key-value mate parameter bindings inside the mate block.
+    pub params: BTreeMap<String, String>,
+    /// Exact original text including internal comments and formatting.
+    pub raw: String,
+    /// Source byte span.
+    pub span: RawSpan,
+    meta: BlockMeta,
+}
+
+impl MateDecl {
+    /// Creates a new canonical [`MateDecl`] with empty parameters.
+    pub fn new(id: u64, kind: impl Into<String>, name: impl Into<String>) -> Self {
+        let mut decl = Self {
+            id,
+            kind: kind.into(),
+            name: name.into(),
+            suppressed: false,
+            params: BTreeMap::new(),
+            raw: String::new(),
+            span: RawSpan::default(),
+            meta: BlockMeta::new_empty(false),
+        };
+        decl.rerender_all();
+        decl
+    }
+
+    /// Sets the suppression flag on this mate declaration.
+    pub fn with_suppressed(mut self, suppressed: bool) -> Self {
+        self.suppressed = suppressed;
+        self.rerender_all();
+        self
+    }
+
+    /// Inserts or replaces a key-value parameter inside this mate block.
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.insert(key.into(), value.into());
+        self.meta.lines.clear();
+        self.meta.style = BlockStyle::MultiLine;
+        self.rerender_all();
+        self
+    }
+
+    fn format_header_prefix(&self) -> String {
+        let mut out = format!(
+            "{}mate {} {} {}",
+            self.meta.indent,
+            self.id,
+            self.kind,
+            format_quoted_string(&self.name)
+        );
+        if self.suppressed {
+            out.push_str(" suppressed");
+        }
+        out
+    }
+
+    fn rerender_all(&mut self) {
+        let prefix = self.format_header_prefix();
+        self.raw = render_kv_block(&prefix, &self.params, &mut self.meta);
+    }
+
+    pub(crate) fn ensure_eol(&mut self, default_eol: &str) {
+        if self.meta.ensure_eol(default_eol).is_some() {
+            self.rerender_all();
+        }
+    }
+}
+
+/// Declarative assembly model-state declaration (`model_state <id> "<name>" { ... }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStateDecl {
+    /// Stable numeric model-state identifier.
+    pub id: u64,
+    /// User-visible model-state name.
+    pub name: String,
+    /// Key-value override bindings inside the model-state block.
+    pub overrides: BTreeMap<String, String>,
+    /// Exact original text including internal comments and formatting.
+    pub raw: String,
+    /// Source byte span.
+    pub span: RawSpan,
+    meta: BlockMeta,
+}
+
+impl ModelStateDecl {
+    /// Creates a new canonical [`ModelStateDecl`] with empty overrides.
+    pub fn new(id: u64, name: impl Into<String>) -> Self {
+        let mut decl = Self {
+            id,
+            name: name.into(),
+            overrides: BTreeMap::new(),
+            raw: String::new(),
+            span: RawSpan::default(),
+            meta: BlockMeta::new_empty(false),
+        };
+        decl.rerender_all();
+        decl
+    }
+
+    /// Inserts or replaces a key-value override inside this model-state block.
+    pub fn with_override(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.overrides.insert(key.into(), value.into());
+        self.meta.lines.clear();
+        self.meta.style = BlockStyle::MultiLine;
+        self.rerender_all();
+        self
+    }
+
+    fn format_header_prefix(&self) -> String {
+        format!(
+            "{}model_state {} {}",
+            self.meta.indent,
+            self.id,
+            format_quoted_string(&self.name)
+        )
+    }
+
+    fn rerender_all(&mut self) {
+        let prefix = self.format_header_prefix();
+        self.raw = render_kv_block(&prefix, &self.overrides, &mut self.meta);
+    }
+
+    pub(crate) fn ensure_eol(&mut self, default_eol: &str) {
+        if self.meta.ensure_eol(default_eol).is_some() {
+            self.rerender_all();
+        }
+    }
+}
+
+fn render_kv_block(
+    prefix: &str,
+    entries: &BTreeMap<String, String>,
+    meta: &mut BlockMeta,
+) -> String {
+    if entries.is_empty() && matches!(meta.style, BlockStyle::None) {
+        return format!("{}{}{}", prefix, meta.open_comment_suffix, meta.open_eol);
+    }
+    if entries.is_empty() && matches!(meta.style, BlockStyle::SingleLineEmpty) {
+        return format!(
+            "{} {{}}{}{}",
+            prefix, meta.open_comment_suffix, meta.open_eol
+        );
+    }
+    if matches!(meta.style, BlockStyle::SingleLineInline) {
+        let body = entries
+            .iter()
+            .map(|(k, v)| format!("{k} = {v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return if body.is_empty() {
+            format!(
+                "{} {{}}{}{}",
+                prefix, meta.open_comment_suffix, meta.open_eol
+            )
+        } else {
+            format!(
+                "{} {{ {} }}{}{}",
+                prefix, body, meta.open_comment_suffix, meta.open_eol
+            )
+        };
+    }
+
+    meta.style = BlockStyle::MultiLine;
+    let mut out = format!("{} {{{}{}", prefix, meta.open_comment_suffix, meta.open_eol);
+    if meta.lines.is_empty() {
+        for (k, v) in entries {
+            let line = format!("{}{} = {}\n", meta.child_indent, k, v);
+            meta.lines.push(BlockLine::Entry {
+                key: k.clone(),
+                raw: line.clone(),
+                indent: meta.child_indent.clone(),
+                comment_suffix: String::new(),
+                eol: "\n".to_string(),
+            });
+            out.push_str(&line);
+        }
+        out.push_str(&meta.close_raw);
+    } else {
+        meta.append_body_and_close(&mut out);
+    }
+    out
+}
+
 /// Top-level item inside a lossless [`CstDocument`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CstItem {
@@ -762,6 +1044,12 @@ pub enum CstItem {
     Feature(FeatureDecl),
     /// Configuration / family-table entry (`config ...`).
     Config(ConfigDecl),
+    /// Declarative assembly component (`component ...`).
+    Component(ComponentDecl),
+    /// Declarative assembly mate (`mate ...`).
+    Mate(MateDecl),
+    /// Declarative assembly model state (`model_state ...`).
+    ModelState(ModelStateDecl),
 }
 
 impl CstItem {
@@ -774,6 +1062,9 @@ impl CstItem {
             Self::Body(b) => &b.raw,
             Self::Feature(f) => &f.raw,
             Self::Config(c) => &c.raw,
+            Self::Component(c) => &c.raw,
+            Self::Mate(m) => &m.raw,
+            Self::ModelState(ms) => &ms.raw,
         }
     }
 
@@ -789,6 +1080,9 @@ impl CstItem {
             Self::Body(b) => b.ensure_eol(default_eol),
             Self::Feature(f) => f.ensure_eol(default_eol),
             Self::Config(c) => c.ensure_eol(default_eol),
+            Self::Component(c) => c.ensure_eol(default_eol),
+            Self::Mate(m) => m.ensure_eol(default_eol),
+            Self::ModelState(ms) => ms.ensure_eol(default_eol),
         }
     }
 }
@@ -837,6 +1131,9 @@ impl CstDocument {
         let mut seen_bodies = BTreeSet::new();
         let mut seen_features = BTreeSet::new();
         let mut seen_configs = BTreeSet::new();
+        let mut seen_components = BTreeSet::new();
+        let mut seen_mates = BTreeSet::new();
+        let mut seen_model_states = BTreeSet::new();
 
         let mut idx = 0usize;
         while idx < lines.len() {
@@ -1037,6 +1334,42 @@ impl CstDocument {
                     items.push(CstItem::Config(decl));
                     idx = next_idx;
                 }
+                "component" => {
+                    let (decl, next_idx) =
+                        parse_component_decl(&lines, idx, indent, code, comment_suffix, eol)?;
+                    if !seen_components.insert(decl.id) {
+                        return Err(parse_err(
+                            line_no,
+                            format!("duplicate component id `{}`", decl.id),
+                        ));
+                    }
+                    items.push(CstItem::Component(decl));
+                    idx = next_idx;
+                }
+                "mate" => {
+                    let (decl, next_idx) =
+                        parse_mate_decl(&lines, idx, indent, code, comment_suffix, eol)?;
+                    if !seen_mates.insert(decl.id) {
+                        return Err(parse_err(
+                            line_no,
+                            format!("duplicate mate id `{}`", decl.id),
+                        ));
+                    }
+                    items.push(CstItem::Mate(decl));
+                    idx = next_idx;
+                }
+                "model_state" => {
+                    let (decl, next_idx) =
+                        parse_model_state_decl(&lines, idx, indent, code, comment_suffix, eol)?;
+                    if !seen_model_states.insert(decl.id) {
+                        return Err(parse_err(
+                            line_no,
+                            format!("duplicate model_state id `{}`", decl.id),
+                        ));
+                    }
+                    items.push(CstItem::ModelState(decl));
+                    idx = next_idx;
+                }
                 other => {
                     return Err(parse_err(
                         line_no,
@@ -1153,6 +1486,64 @@ impl CstDocument {
             }
             out.push_str("}\n");
         }
+        for comp in self.components() {
+            out.push_str(&format!(
+                "component {} {}",
+                comp.id,
+                format_quoted_string(&comp.name)
+            ));
+            if comp.grounded {
+                out.push_str(" grounded");
+            }
+            if let Some(pid) = comp.parent {
+                out.push_str(&format!(" parent={pid}"));
+            }
+            if comp.properties.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(" {\n");
+                for (k, v) in &comp.properties {
+                    out.push_str(&format!("    {k} = {v}\n"));
+                }
+                out.push_str("}\n");
+            }
+        }
+        for mate in self.mates() {
+            out.push_str(&format!(
+                "mate {} {} {}",
+                mate.id,
+                mate.kind,
+                format_quoted_string(&mate.name)
+            ));
+            if mate.suppressed {
+                out.push_str(" suppressed");
+            }
+            if mate.params.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(" {\n");
+                for (k, v) in &mate.params {
+                    out.push_str(&format!("    {k} = {v}\n"));
+                }
+                out.push_str("}\n");
+            }
+        }
+        for ms in self.model_states() {
+            out.push_str(&format!(
+                "model_state {} {}",
+                ms.id,
+                format_quoted_string(&ms.name)
+            ));
+            if ms.overrides.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(" {\n");
+                for (k, v) in &ms.overrides {
+                    out.push_str(&format!("    {k} = {v}\n"));
+                }
+                out.push_str("}\n");
+            }
+        }
         out
     }
 
@@ -1210,6 +1601,39 @@ impl CstDocument {
             .iter()
             .filter_map(|item| match item {
                 CstItem::Config(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all declarative assembly component declarations in document order.
+    pub fn components(&self) -> Vec<&ComponentDecl> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::Component(c) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all declarative assembly mate declarations in document order.
+    pub fn mates(&self) -> Vec<&MateDecl> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::Mate(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all declarative assembly model-state declarations in document order.
+    pub fn model_states(&self) -> Vec<&ModelStateDecl> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::ModelState(ms) => Some(ms),
                 _ => None,
             })
             .collect()
@@ -2076,6 +2500,374 @@ fn parse_string_or_bare(val: &str, line_no: usize) -> Result<String, ModelError>
     }
 }
 
+struct ParsedKvBlock {
+    entries: BTreeMap<String, String>,
+    raw: String,
+    span: RawSpan,
+    meta: BlockMeta,
+    next_idx: usize,
+}
+
+fn parse_optional_kv_block(
+    lines: &[(usize, usize, &str)],
+    start_idx: usize,
+    indent: &str,
+    comment_suffix: &str,
+    eol: &str,
+    brace_tail: Option<&str>,
+    label: &str,
+) -> Result<ParsedKvBlock, ModelError> {
+    let line_no = start_idx + 1;
+    let (start_byte, first_end, first_raw) = lines[start_idx];
+    let mut entries = BTreeMap::new();
+
+    match brace_tail {
+        None => Ok(ParsedKvBlock {
+            entries,
+            raw: first_raw.to_string(),
+            span: RawSpan {
+                start: start_byte,
+                end: first_end,
+            },
+            meta: BlockMeta {
+                style: BlockStyle::None,
+                indent: indent.to_string(),
+                open_comment_suffix: comment_suffix.to_string(),
+                open_eol: eol.to_string(),
+                lines: Vec::new(),
+                close_raw: String::new(),
+                close_eol: String::new(),
+                child_indent: format!("{indent}    "),
+            },
+            next_idx: start_idx + 1,
+        }),
+        Some(after_open) => {
+            let inner_trimmed = after_open.trim();
+            if let Some(inside) = inner_trimmed.strip_suffix('}') {
+                let inside_trimmed = inside.trim();
+                let style = if inside_trimmed.is_empty() {
+                    BlockStyle::SingleLineEmpty
+                } else {
+                    for seg in inside_trimmed.split(';') {
+                        let seg_trimmed = seg.trim();
+                        if seg_trimmed.is_empty() {
+                            continue;
+                        }
+                        let Some((k, v)) = seg_trimmed.split_once('=') else {
+                            return Err(parse_err(
+                                line_no,
+                                format!("expected `key = value` in inline {label} block"),
+                            ));
+                        };
+                        let key = k.trim();
+                        let val = v.trim();
+                        if key.is_empty() || val.is_empty() {
+                            return Err(parse_err(
+                                line_no,
+                                format!("empty key or value in {label} block"),
+                            ));
+                        }
+                        if entries.insert(key.to_string(), val.to_string()).is_some() {
+                            return Err(parse_err(
+                                line_no,
+                                format!("duplicate key `{key}` in {label}"),
+                            ));
+                        }
+                    }
+                    BlockStyle::SingleLineInline
+                };
+                return Ok(ParsedKvBlock {
+                    entries,
+                    raw: first_raw.to_string(),
+                    span: RawSpan {
+                        start: start_byte,
+                        end: first_end,
+                    },
+                    meta: BlockMeta {
+                        style,
+                        indent: indent.to_string(),
+                        open_comment_suffix: comment_suffix.to_string(),
+                        open_eol: eol.to_string(),
+                        lines: Vec::new(),
+                        close_raw: String::new(),
+                        close_eol: String::new(),
+                        child_indent: format!("{indent}    "),
+                    },
+                    next_idx: start_idx + 1,
+                });
+            }
+            if !inner_trimmed.is_empty() {
+                return Err(parse_err(
+                    line_no,
+                    format!("unexpected trailing tokens after `{{` on {label} block"),
+                ));
+            }
+
+            let mut block_lines = Vec::new();
+            let mut raw = String::from(first_raw);
+            let mut child_indent = format!("{indent}    ");
+            let mut cur = start_idx + 1;
+
+            while cur < lines.len() {
+                let cur_line_no = cur + 1;
+                let (b_start, b_end, b_raw) = lines[cur];
+                raw.push_str(b_raw);
+                let (b_no_eol, b_eol) = split_eol(b_raw);
+                let (b_indent, b_rest) = split_leading_ws(b_no_eol);
+                let b_trimmed = b_rest.trim();
+
+                if let Some(trivia) = parse_block_trivia(b_raw, b_start, b_end, b_trimmed) {
+                    block_lines.push(trivia);
+                    cur += 1;
+                    continue;
+                }
+
+                let (b_code_part, b_comment_suffix) = split_inline_comment(b_rest);
+                let b_code = b_code_part.trim();
+                if b_code == "}" {
+                    return Ok(ParsedKvBlock {
+                        entries,
+                        raw,
+                        span: RawSpan {
+                            start: start_byte,
+                            end: b_end,
+                        },
+                        meta: BlockMeta {
+                            style: BlockStyle::MultiLine,
+                            indent: indent.to_string(),
+                            open_comment_suffix: comment_suffix.to_string(),
+                            open_eol: eol.to_string(),
+                            lines: block_lines,
+                            close_raw: b_raw.to_string(),
+                            close_eol: b_eol.to_string(),
+                            child_indent,
+                        },
+                        next_idx: cur + 1,
+                    });
+                }
+
+                if !b_indent.is_empty() {
+                    child_indent = b_indent.to_string();
+                }
+                let Some((k, v)) = b_code.split_once('=') else {
+                    return Err(parse_err(
+                        cur_line_no,
+                        format!("expected `key = value` inside {label}"),
+                    ));
+                };
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    return Err(parse_err(
+                        cur_line_no,
+                        format!("empty key or value in {label}"),
+                    ));
+                }
+                if entries.insert(key.to_string(), val.to_string()).is_some() {
+                    return Err(parse_err(
+                        cur_line_no,
+                        format!("duplicate key `{key}` in {label}"),
+                    ));
+                }
+                block_lines.push(BlockLine::Entry {
+                    key: key.to_string(),
+                    raw: b_raw.to_string(),
+                    indent: b_indent.to_string(),
+                    comment_suffix: b_comment_suffix.to_string(),
+                    eol: b_eol.to_string(),
+                });
+                cur += 1;
+            }
+
+            Err(parse_err(
+                line_no,
+                format!("unterminated block for {label}"),
+            ))
+        }
+    }
+}
+
+fn parse_component_decl(
+    lines: &[(usize, usize, &str)],
+    start_idx: usize,
+    indent: &str,
+    code: &str,
+    comment_suffix: &str,
+    eol: &str,
+) -> Result<(ComponentDecl, usize), ModelError> {
+    let line_no = start_idx + 1;
+    let (_, rest) = split_first_token(code);
+    let (id_str, rest) = split_first_token(rest.trim());
+    let id = id_str
+        .parse::<u64>()
+        .map_err(|_| parse_err(line_no, "invalid `component` id"))?;
+    let (name, after_name) =
+        parse_quoted_string(rest.trim()).map_err(|msg| parse_err(line_no, msg))?;
+
+    let (modifiers_str, brace_tail) = split_block_open(after_name);
+    let mut grounded = false;
+    let mut parent = None;
+    let mut mod_rest = modifiers_str;
+    while !mod_rest.is_empty() {
+        let (tok, next_rest) = split_first_token(mod_rest);
+        if tok == "grounded" {
+            if grounded {
+                return Err(parse_err(line_no, "duplicate `grounded` modifier"));
+            }
+            grounded = true;
+        } else if let Some(pid_str) = tok.strip_prefix("parent=") {
+            if parent.is_some() {
+                return Err(parse_err(line_no, "duplicate `parent=` modifier"));
+            }
+            let pid = pid_str
+                .parse::<u64>()
+                .map_err(|_| parse_err(line_no, format!("invalid `parent=` id `{pid_str}`")))?;
+            parent = Some(pid);
+        } else {
+            return Err(parse_err(
+                line_no,
+                format!("unknown component modifier `{tok}`"),
+            ));
+        }
+        mod_rest = next_rest.trim();
+    }
+
+    let label = format!("component `{id}`");
+    let block = parse_optional_kv_block(
+        lines,
+        start_idx,
+        indent,
+        comment_suffix,
+        eol,
+        brace_tail,
+        &label,
+    )?;
+    Ok((
+        ComponentDecl {
+            id,
+            name,
+            grounded,
+            parent,
+            properties: block.entries,
+            raw: block.raw,
+            span: block.span,
+            meta: block.meta,
+        },
+        block.next_idx,
+    ))
+}
+
+fn parse_mate_decl(
+    lines: &[(usize, usize, &str)],
+    start_idx: usize,
+    indent: &str,
+    code: &str,
+    comment_suffix: &str,
+    eol: &str,
+) -> Result<(MateDecl, usize), ModelError> {
+    let line_no = start_idx + 1;
+    let (_, rest) = split_first_token(code);
+    let (id_str, rest) = split_first_token(rest.trim());
+    let id = id_str
+        .parse::<u64>()
+        .map_err(|_| parse_err(line_no, "invalid `mate` id"))?;
+    let (kind_str, rest) = split_first_token(rest.trim());
+    if kind_str.is_empty() {
+        return Err(parse_err(line_no, "missing `mate` kind"));
+    }
+    let kind = kind_str.to_string();
+    let (name, after_name) =
+        parse_quoted_string(rest.trim()).map_err(|msg| parse_err(line_no, msg))?;
+
+    let (modifiers_str, brace_tail) = split_block_open(after_name);
+    let mut suppressed = false;
+    let mut mod_rest = modifiers_str;
+    while !mod_rest.is_empty() {
+        let (tok, next_rest) = split_first_token(mod_rest);
+        if tok == "suppressed" {
+            if suppressed {
+                return Err(parse_err(line_no, "duplicate `suppressed` modifier"));
+            }
+            suppressed = true;
+        } else {
+            return Err(parse_err(line_no, format!("unknown mate modifier `{tok}`")));
+        }
+        mod_rest = next_rest.trim();
+    }
+
+    let label = format!("mate `{id}`");
+    let block = parse_optional_kv_block(
+        lines,
+        start_idx,
+        indent,
+        comment_suffix,
+        eol,
+        brace_tail,
+        &label,
+    )?;
+    Ok((
+        MateDecl {
+            id,
+            kind,
+            name,
+            suppressed,
+            params: block.entries,
+            raw: block.raw,
+            span: block.span,
+            meta: block.meta,
+        },
+        block.next_idx,
+    ))
+}
+
+fn parse_model_state_decl(
+    lines: &[(usize, usize, &str)],
+    start_idx: usize,
+    indent: &str,
+    code: &str,
+    comment_suffix: &str,
+    eol: &str,
+) -> Result<(ModelStateDecl, usize), ModelError> {
+    let line_no = start_idx + 1;
+    let (_, rest) = split_first_token(code);
+    let (id_str, rest) = split_first_token(rest.trim());
+    let id = id_str
+        .parse::<u64>()
+        .map_err(|_| parse_err(line_no, "invalid `model_state` id"))?;
+    let (name, after_name) =
+        parse_quoted_string(rest.trim()).map_err(|msg| parse_err(line_no, msg))?;
+
+    let (before_brace, brace_tail) = split_block_open(after_name);
+    if !before_brace.is_empty() {
+        return Err(parse_err(
+            line_no,
+            format!("unexpected tokens before `{{` in model_state `{id}`: `{before_brace}`"),
+        ));
+    }
+
+    let label = format!("model_state `{id}`");
+    let block = parse_optional_kv_block(
+        lines,
+        start_idx,
+        indent,
+        comment_suffix,
+        eol,
+        brace_tail,
+        &label,
+    )?;
+    Ok((
+        ModelStateDecl {
+            id,
+            name,
+            overrides: block.entries,
+            raw: block.raw,
+            span: block.span,
+            meta: block.meta,
+        },
+        block.next_idx,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2152,6 +2944,91 @@ mod tests {
         let c = CstDocument::parse("calibr 1\nunits mm\nlifecycle in_work\nparam w = 12 mm\n")?;
         assert_eq!(a.content_hash(), b.content_hash());
         assert_ne!(a.content_hash(), c.content_hash());
+        Ok(())
+    }
+
+    #[test]
+    fn cst_assembly_directives_round_trip_and_canonical_format()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "\n",
+            "component 1 \"BaseFrame\" grounded {\n",
+            "    # main structural frame\n",
+            "    part_number = \"FRM-100\"\n",
+            "    source = \"parts/frame.calibr\"\n",
+            "}\n",
+            "component 2 \"ArmSub\" parent=1 { source = \"parts/arm.calibr\"; translation = [10, 0, 0] }\n",
+            "component 3 \"Fastener\" parent=2\n",
+            "\n",
+            "mate 1 concentric \"PivotPin\" {\n",
+            "    a = 1:face:1:0:side:0\n",
+            "    b = 2:face:1:0:side:0\n",
+            "}\n",
+            "mate 2 distance \"ClearanceStop\" suppressed { offset = 5 mm }\n",
+            "\n",
+            "model_state 1 \"ServiceOpen\" {\n",
+            "    suppress_mate = 2\n",
+            "    exploded = true\n",
+            "}\n",
+        );
+
+        let doc = CstDocument::parse(src)?;
+        assert_eq!(doc.to_text(), src);
+        assert_eq!(doc.components().len(), 3);
+        assert!(doc.components()[0].grounded);
+        assert_eq!(doc.components()[0].parent, None);
+        assert_eq!(
+            doc.components()[0]
+                .properties
+                .get("part_number")
+                .map(String::as_str),
+            Some("\"FRM-100\"")
+        );
+        assert_eq!(doc.components()[1].parent, Some(1));
+        assert_eq!(doc.components()[2].parent, Some(2));
+        assert!(doc.components()[2].properties.is_empty());
+
+        assert_eq!(doc.mates().len(), 2);
+        assert_eq!(doc.mates()[0].kind, "concentric");
+        assert!(!doc.mates()[0].suppressed);
+        assert_eq!(doc.mates()[1].kind, "distance");
+        assert!(doc.mates()[1].suppressed);
+
+        assert_eq!(doc.model_states().len(), 1);
+        assert_eq!(doc.model_states()[0].name, "ServiceOpen");
+        assert_eq!(
+            doc.model_states()[0]
+                .overrides
+                .get("exploded")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        let canonical = doc.to_canonical_text();
+        let reparsed = CstDocument::parse(&canonical)?;
+        assert_eq!(reparsed.content_hash(), doc.content_hash());
+        assert_eq!(reparsed.components().len(), 3);
+        assert_eq!(reparsed.mates().len(), 2);
+        assert_eq!(reparsed.model_states().len(), 1);
+
+        // Programmatic builders also serialize losslessly.
+        let built_comp = ComponentDecl::new(10, "Gear")
+            .with_grounded(false)
+            .with_parent(Some(1))
+            .with_property("teeth", "24");
+        let built_mate = MateDecl::new(10, "gear", "DriveRatio")
+            .with_suppressed(false)
+            .with_param("ratio", "2.0");
+        let built_ms = ModelStateDecl::new(10, "Compact").with_override("exploded", "false");
+        let rebuilt_src = format!(
+            "calibr 1\nunits mm\nlifecycle in_work\n{}{}{}",
+            built_comp.raw, built_mate.raw, built_ms.raw
+        );
+        let rebuilt_doc = CstDocument::parse(&rebuilt_src)?;
+        assert_eq!(rebuilt_doc.to_text(), rebuilt_src);
         Ok(())
     }
 }

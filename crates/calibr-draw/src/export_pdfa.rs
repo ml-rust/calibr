@@ -18,7 +18,7 @@ use crate::view::{DrawingLayer, ViewCurve2d};
 
 const MM_TO_PT: f64 = 72.0 / 25.4;
 
-const LAYER_ORDER: [DrawingLayer; 9] = [
+const LAYER_ORDER: [DrawingLayer; 10] = [
     DrawingLayer::Border,
     DrawingLayer::Visible,
     DrawingLayer::Hidden,
@@ -28,6 +28,7 @@ const LAYER_ORDER: [DrawingLayer; 9] = [
     DrawingLayer::Hatch,
     DrawingLayer::Dim,
     DrawingLayer::Gdt,
+    DrawingLayer::Text,
 ];
 
 /// Exports `sheet` as a deterministic, self-contained ISO 19005-2 (`PDF/A-2b`) vector document.
@@ -367,7 +368,7 @@ type GlyphDef = &'static [GlyphPoly];
 
 /// Self-contained normalized single-stroke geometric vector glyph table in `[0..1] x [0..1]`.
 fn vector_glyph_strokes(ch: char) -> GlyphDef {
-    match ch.to_ascii_uppercase() {
+    match ch {
         ' ' | '\t' | '\n' | '\r' => &[],
         '0' => &[
             &[
@@ -624,6 +625,246 @@ fn vector_glyph_strokes(ch: char) -> GlyphDef {
             &[(0.5, 0.48), (0.5, 0.0)],
         ],
         'Z' => &[&[(0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0)]],
+        'a' => &[
+            &[
+                (0.15, 0.52),
+                (0.35, 0.62),
+                (0.75, 0.62),
+                (0.9, 0.48),
+                (0.9, 0.0),
+            ],
+            &[
+                (0.9, 0.34),
+                (0.25, 0.34),
+                (0.05, 0.22),
+                (0.05, 0.1),
+                (0.25, 0.0),
+                (0.72, 0.0),
+                (0.9, 0.12),
+            ],
+        ],
+        'b' => &[
+            &[(0.1, 1.0), (0.1, 0.0)],
+            &[
+                (0.1, 0.48),
+                (0.3, 0.62),
+                (0.72, 0.62),
+                (0.92, 0.45),
+                (0.92, 0.16),
+                (0.72, 0.0),
+                (0.3, 0.0),
+                (0.1, 0.14),
+            ],
+        ],
+        'c' => &[&[
+            (0.9, 0.5),
+            (0.72, 0.62),
+            (0.28, 0.62),
+            (0.08, 0.46),
+            (0.08, 0.16),
+            (0.28, 0.0),
+            (0.72, 0.0),
+            (0.9, 0.12),
+        ]],
+        'd' => &[
+            &[(0.9, 1.0), (0.9, 0.0)],
+            &[
+                (0.9, 0.48),
+                (0.7, 0.62),
+                (0.28, 0.62),
+                (0.08, 0.45),
+                (0.08, 0.16),
+                (0.28, 0.0),
+                (0.7, 0.0),
+                (0.9, 0.14),
+            ],
+        ],
+        'e' => &[&[
+            (0.08, 0.32),
+            (0.92, 0.32),
+            (0.92, 0.46),
+            (0.74, 0.62),
+            (0.28, 0.62),
+            (0.08, 0.46),
+            (0.08, 0.16),
+            (0.28, 0.0),
+            (0.78, 0.0),
+            (0.9, 0.1),
+        ]],
+        'f' => &[
+            &[(0.82, 0.92), (0.64, 1.0), (0.44, 0.9), (0.44, 0.0)],
+            &[(0.18, 0.62), (0.76, 0.62)],
+        ],
+        'g' => &[
+            &[
+                (0.9, 0.62),
+                (0.9, -0.14),
+                (0.72, -0.26),
+                (0.25, -0.26),
+                (0.1, -0.16),
+            ],
+            &[
+                (0.9, 0.48),
+                (0.7, 0.62),
+                (0.28, 0.62),
+                (0.08, 0.45),
+                (0.08, 0.16),
+                (0.28, 0.0),
+                (0.7, 0.0),
+                (0.9, 0.14),
+            ],
+        ],
+        'h' => &[
+            &[(0.1, 1.0), (0.1, 0.0)],
+            &[
+                (0.1, 0.46),
+                (0.3, 0.62),
+                (0.72, 0.62),
+                (0.9, 0.46),
+                (0.9, 0.0),
+            ],
+        ],
+        'i' => &[
+            &[(0.5, 0.62), (0.5, 0.0)],
+            &[
+                (0.45, 0.84),
+                (0.55, 0.84),
+                (0.55, 0.92),
+                (0.45, 0.92),
+                (0.45, 0.84),
+            ],
+        ],
+        'j' => &[
+            &[
+                (0.62, 0.62),
+                (0.62, -0.14),
+                (0.46, -0.26),
+                (0.24, -0.26),
+                (0.12, -0.16),
+            ],
+            &[
+                (0.57, 0.84),
+                (0.67, 0.84),
+                (0.67, 0.92),
+                (0.57, 0.92),
+                (0.57, 0.84),
+            ],
+        ],
+        'k' => &[
+            &[(0.12, 1.0), (0.12, 0.0)],
+            &[(0.86, 0.62), (0.12, 0.28), (0.9, 0.0)],
+        ],
+        'l' => &[&[(0.42, 1.0), (0.42, 0.1), (0.58, 0.0), (0.72, 0.0)]],
+        'm' => &[
+            &[(0.04, 0.0), (0.04, 0.62)],
+            &[
+                (0.04, 0.48),
+                (0.2, 0.62),
+                (0.38, 0.62),
+                (0.5, 0.48),
+                (0.5, 0.0),
+            ],
+            &[
+                (0.5, 0.48),
+                (0.66, 0.62),
+                (0.84, 0.62),
+                (0.96, 0.48),
+                (0.96, 0.0),
+            ],
+        ],
+        'n' => &[
+            &[(0.1, 0.0), (0.1, 0.62)],
+            &[
+                (0.1, 0.46),
+                (0.3, 0.62),
+                (0.72, 0.62),
+                (0.9, 0.46),
+                (0.9, 0.0),
+            ],
+        ],
+        'o' => &[&[
+            (0.28, 0.0),
+            (0.72, 0.0),
+            (0.92, 0.18),
+            (0.92, 0.44),
+            (0.72, 0.62),
+            (0.28, 0.62),
+            (0.08, 0.44),
+            (0.08, 0.18),
+            (0.28, 0.0),
+        ]],
+        'p' => &[
+            &[(0.1, 0.62), (0.1, -0.26)],
+            &[
+                (0.1, 0.48),
+                (0.3, 0.62),
+                (0.72, 0.62),
+                (0.92, 0.45),
+                (0.92, 0.16),
+                (0.72, 0.0),
+                (0.3, 0.0),
+                (0.1, 0.14),
+            ],
+        ],
+        'q' => &[
+            &[(0.9, 0.62), (0.9, -0.26)],
+            &[
+                (0.9, 0.48),
+                (0.7, 0.62),
+                (0.28, 0.62),
+                (0.08, 0.45),
+                (0.08, 0.16),
+                (0.28, 0.0),
+                (0.7, 0.0),
+                (0.9, 0.14),
+            ],
+        ],
+        'r' => &[
+            &[(0.16, 0.0), (0.16, 0.62)],
+            &[(0.16, 0.42), (0.38, 0.62), (0.72, 0.62), (0.86, 0.5)],
+        ],
+        's' => &[&[
+            (0.88, 0.52),
+            (0.72, 0.62),
+            (0.26, 0.62),
+            (0.1, 0.52),
+            (0.1, 0.4),
+            (0.26, 0.32),
+            (0.74, 0.28),
+            (0.9, 0.18),
+            (0.9, 0.08),
+            (0.72, 0.0),
+            (0.26, 0.0),
+            (0.1, 0.1),
+        ]],
+        't' => &[
+            &[(0.44, 0.95), (0.44, 0.12), (0.6, 0.0), (0.82, 0.0)],
+            &[(0.18, 0.62), (0.76, 0.62)],
+        ],
+        'u' => &[
+            &[
+                (0.1, 0.62),
+                (0.1, 0.16),
+                (0.28, 0.0),
+                (0.7, 0.0),
+                (0.9, 0.16),
+            ],
+            &[(0.9, 0.62), (0.9, 0.0)],
+        ],
+        'v' => &[&[(0.08, 0.62), (0.5, 0.0), (0.92, 0.62)]],
+        'w' => &[&[
+            (0.04, 0.62),
+            (0.24, 0.0),
+            (0.5, 0.42),
+            (0.76, 0.0),
+            (0.96, 0.62),
+        ]],
+        'x' => &[&[(0.1, 0.62), (0.9, 0.0)], &[(0.1, 0.0), (0.9, 0.62)]],
+        'y' => &[
+            &[(0.1, 0.62), (0.5, 0.0)],
+            &[(0.9, 0.62), (0.36, -0.26), (0.18, -0.26)],
+        ],
+        'z' => &[&[(0.1, 0.62), (0.9, 0.62), (0.1, 0.0), (0.9, 0.0)]],
         '-' => &[&[(0.1, 0.5), (0.9, 0.5)]],
         '=' => &[&[(0.1, 0.35), (0.9, 0.35)], &[(0.1, 0.65), (0.9, 0.65)]],
         '+' => &[&[(0.1, 0.5), (0.9, 0.5)], &[(0.5, 0.15), (0.5, 0.85)]],
@@ -643,7 +884,17 @@ fn vector_glyph_strokes(ch: char) -> GlyphDef {
         '[' => &[&[(0.7, 1.0), (0.3, 1.0), (0.3, 0.0), (0.7, 0.0)]],
         ']' => &[&[(0.3, 1.0), (0.7, 1.0), (0.7, 0.0), (0.3, 0.0)]],
         '_' => &[&[(0.0, 0.0), (1.0, 0.0)]],
-        '°' => &[&[(0.3, 0.7), (0.7, 0.7), (0.7, 0.95), (0.3, 0.95), (0.3, 0.7)]],
+        '°' => &[&[
+            (0.36, 0.7),
+            (0.64, 0.7),
+            (0.75, 0.8),
+            (0.75, 0.9),
+            (0.64, 1.0),
+            (0.36, 1.0),
+            (0.25, 0.9),
+            (0.25, 0.8),
+            (0.36, 0.7),
+        ]],
         '±' => &[
             &[(0.1, 0.6), (0.9, 0.6)],
             &[(0.5, 0.3), (0.5, 0.9)],
@@ -1080,6 +1331,172 @@ mod tests {
 
         // Empty slice must error cleanly.
         assert!(export_sheets_pdfa2b(&[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pdfa2b_renders_linear_arrowheads_text_layer_lowercase_and_utf8_symbols()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read as _;
+
+        use cadr::brep::{
+            BrepModel, EntityKind, ExtrudeConfig, LocalRole, OriginFeature, PersistentRef,
+            Profile2d, ProfileLoop2d, extrude_profile,
+        };
+        use cadr::hlr::HlrConfig;
+        use calibr_model::EntityAnchor;
+        use flate2::read::ZlibDecoder;
+
+        use crate::anchor::DrawingAnchor;
+        use crate::annotations::{AssociativeDimension, DimensionKind, SheetSize};
+        use crate::view::{
+            DrawingCurve, HlrFilter, OrthoDirection, ViewCurve2d, ViewSpec, project_view,
+        };
+
+        // 1. Verify lowercase a..z and engineering symbols have dedicated strokes (not fallback box).
+        let fallback_box = vector_glyph_strokes('\u{FFFD}');
+        for ch in ('a'..='z').chain(['±', 'Ø', '°']) {
+            let strokes = vector_glyph_strokes(ch);
+            assert!(
+                !strokes.is_empty() && strokes != fallback_box,
+                "glyph `{ch}` must have dedicated strokes"
+            );
+        }
+        assert_ne!(vector_glyph_strokes('a'), vector_glyph_strokes('A'));
+        assert_ne!(vector_glyph_strokes('g'), vector_glyph_strokes('G'));
+
+        // 2. Build a box with an associative linear dimension and a Text-layer curve + UTF-8 callout.
+        let prof = Profile2d::xy(
+            ProfileLoop2d::polygon(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]])?,
+            vec![],
+        )?;
+        let mut model = BrepModel::new();
+        let orig = OriginFeature::new(1, 0);
+        let (solid, hist) =
+            extrude_profile(&mut model, &prof, ExtrudeConfig::new(10.0, false, orig))?;
+        let history = [hist];
+
+        let mut top = project_view(
+            1,
+            "TOP",
+            &model,
+            &[solid],
+            ViewSpec::Orthographic {
+                dir: OrthoDirection::Top,
+                standard: ProjectionStandard::AsmeThirdAngle,
+            },
+            &HlrFilter::default(),
+            [120.0, 120.0],
+            1.0,
+            &HlrConfig::default(),
+        )?;
+        // Add an explicit curve on DrawingLayer::Text to verify LAYER_ORDER includes Text.
+        top.curves.push(DrawingCurve {
+            layer: DrawingLayer::Text,
+            curve: ViewCurve2d::Line {
+                a: [10.0, 10.0],
+                b: [15.0, 10.0],
+            },
+            source_edge: None,
+        });
+
+        let mut sheet = DrawingSheet::new(
+            SheetSize::A3,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata {
+                title: "Shaft Ø20 ±0.05 mm 45°".to_string(),
+                ..PartMetadata::default()
+            },
+        );
+        sheet.add_view(top);
+        sheet.dimensions.push(AssociativeDimension {
+            id: 1,
+            kind: DimensionKind::LinearHorizontal,
+            primary: DrawingAnchor::new(
+                1,
+                EntityAnchor::from_persistent_ref(PersistentRef::root(
+                    orig,
+                    EntityKind::Face,
+                    LocalRole::Side { index: 3 },
+                )),
+            ),
+            secondary: Some(DrawingAnchor::new(
+                1,
+                EntityAnchor::from_persistent_ref(PersistentRef::root(
+                    orig,
+                    EntityKind::Face,
+                    LocalRole::Side { index: 1 },
+                )),
+            )),
+            offset_mm: 12.0,
+            iso286_fit: None,
+            resolved_value: None,
+            callout_text: String::new(),
+        });
+        sheet.update_all_annotations(&model, &history)?;
+
+        // Linear dimension must contain extension lines + dimension line + 2 closed arrowheads (9 segments).
+        let dim_graphic = sheet
+            .resolved_cache
+            .dims
+            .get(&1)
+            .ok_or("missing resolved linear dim")?;
+        assert_eq!(dim_graphic.lines.len(), 9);
+
+        // Export to PDF/A-2b and decompress the page content stream to verify strokes.
+        let pdf = export_sheet_pdfa2b(&sheet)?;
+        let stream_marker = b"4 0 obj\n";
+        let obj_start = pdf
+            .windows(stream_marker.len())
+            .position(|w| w == stream_marker)
+            .ok_or("missing object 4")?;
+        let after_obj = &pdf[obj_start..];
+        let s_marker = b"stream\n";
+        let s_rel = after_obj
+            .windows(s_marker.len())
+            .position(|w| w == s_marker)
+            .ok_or("missing stream start")?
+            + s_marker.len();
+        let e_marker = b"\nendstream";
+        let e_rel = after_obj[s_rel..]
+            .windows(e_marker.len())
+            .position(|w| w == e_marker)
+            .ok_or("missing stream end")?;
+        let compressed = &after_obj[s_rel..s_rel + e_rel];
+
+        let mut decoder = ZlibDecoder::new(compressed);
+        let mut content = String::new();
+        decoder.read_to_string(&mut content)?;
+
+        // Verify Text-layer curve (120+10=130, 120+10=130 -> 135, 130) was emitted.
+        assert!(content.contains("130 130 m 135 130 l S"));
+        // Verify arrowhead wings from dim_graphic were emitted on Dim layer.
+        let (a0, a1) = dim_graphic.lines[3];
+        let arrow_cmd = format!(
+            "{} {} m {} {} l S",
+            fmt_pdf_f64(a0[0]),
+            fmt_pdf_f64(a0[1]),
+            fmt_pdf_f64(a1[0]),
+            fmt_pdf_f64(a1[1]),
+        );
+        assert!(
+            content.contains(&arrow_cmd),
+            "expected arrowhead segment `{arrow_cmd}` in PDF content stream"
+        );
+        // Verify stroked text output is non-empty and renders ± and Ø strokes directly.
+        let mut sym_buf = String::new();
+        write_stroked_text(
+            &mut sym_buf,
+            &SheetText {
+                layer: DrawingLayer::Text,
+                pos: [10.0, 20.0],
+                height_mm: 3.0,
+                align_center: false,
+                text: "Ø20 ±0.05°".to_string(),
+            },
+        );
+        // Ø has 2 polylines, ± has 3 polylines, ° has 1 polyline -> total strokes > 10.
+        assert!(sym_buf.matches(" S\n").count() >= 12);
         Ok(())
     }
 }

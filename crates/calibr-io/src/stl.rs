@@ -5,11 +5,25 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::IoError;
-use crate::math::{canon_f32, canon_f64, fmt_f64, sanitize_token, triangle_face_normal};
+use crate::math::{
+    canon_f32, canon_f64, cross3, fmt_f64, norm3, sanitize_token, sub3, triangle_face_normal,
+};
 use crate::model::IoMesh;
 
 const QUANT_SCALE: f64 = 1e11;
 const QUANT_LIMIT: f64 = 4e7;
+const DEGEN_AREA_X2_TOL: f64 = 1e-24;
+
+/// Result returned by [`import_stl_with_report`] including skipped-degenerate diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StlImportReport {
+    /// Welded, validated triangle mesh with degenerate triangles omitted.
+    pub mesh: IoMesh,
+    /// Number of degenerate (collapsed or zero-area) triangles skipped during import.
+    pub skipped_degenerate_triangles: usize,
+    /// Non-fatal diagnostic warnings emitted during STL import.
+    pub warnings: Vec<String>,
+}
 
 /// STL encoding format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -112,8 +126,15 @@ pub fn export_stl_ascii(mesh: &IoMesh) -> Result<String, IoError> {
     Ok(out)
 }
 
-/// Imports a binary or ASCII STL payload, disambiguating `"solid"` headers and welding shared vertices.
+/// Imports a binary or ASCII STL payload, disambiguating `"solid"` headers, welding shared
+/// vertices, and skipping degenerate (collapsed or zero-area) triangles cleanly.
 pub fn import_stl(bytes: &[u8]) -> Result<IoMesh, IoError> {
+    import_stl_with_report(bytes).map(|report| report.mesh)
+}
+
+/// Imports a binary or ASCII STL payload and returns both the welded [`IoMesh`] and a
+/// [`StlImportReport`] counting any skipped degenerate triangles and warnings.
+pub fn import_stl_with_report(bytes: &[u8]) -> Result<StlImportReport, IoError> {
     if bytes.is_empty() {
         return Err(IoError::Parse {
             format: "STL".to_string(),
@@ -142,7 +163,7 @@ pub fn import_stl(bytes: &[u8]) -> Result<IoMesh, IoError> {
     })
 }
 
-fn parse_binary_stl(bytes: &[u8], tri_count: usize) -> Result<IoMesh, IoError> {
+fn parse_binary_stl(bytes: &[u8], tri_count: usize) -> Result<StlImportReport, IoError> {
     let header_slice = bytes.get(0..80).ok_or_else(|| IoError::Parse {
         format: "STL".to_string(),
         message: "truncated binary STL header".to_string(),
@@ -172,14 +193,14 @@ fn parse_binary_stl(bytes: &[u8], tri_count: usize) -> Result<IoMesh, IoError> {
         let p0 = read_f32_3(&rec[12..24], "vertex 0", t_idx)?;
         let p1 = read_f32_3(&rec[24..36], "vertex 1", t_idx)?;
         let p2 = read_f32_3(&rec[36..48], "vertex 2", t_idx)?;
-        builder.push_triangle(p0, p1, p2)?;
+        builder.push_triangle(p0, p1, p2);
         offset += 50;
     }
 
     builder.finish()
 }
 
-fn parse_ascii_stl(bytes: &[u8]) -> Result<IoMesh, IoError> {
+fn parse_ascii_stl(bytes: &[u8]) -> Result<StlImportReport, IoError> {
     let text = std::str::from_utf8(bytes).map_err(|e| IoError::Parse {
         format: "STL".to_string(),
         message: format!("ASCII STL is not valid UTF-8: {e}"),
@@ -248,7 +269,7 @@ fn parse_ascii_stl(bytes: &[u8]) -> Result<IoMesh, IoError> {
         let v2 = expect_vertex_line(&mut lines, line_idx + 1)?;
         expect_keyword_line(&mut lines, "endloop", None, line_idx + 1)?;
         expect_keyword_line(&mut lines, "endfacet", None, line_idx + 1)?;
-        builder.push_triangle(v0, v1, v2)?;
+        builder.push_triangle(v0, v1, v2);
     }
 
     if !found_endsolid {
@@ -278,6 +299,7 @@ struct WeldedMeshBuilder {
     positions: Vec<[f64; 3]>,
     triangles: Vec<[usize; 3]>,
     vertex_map: BTreeMap<[(u8, u64); 3], usize>,
+    skipped_degenerate: usize,
 }
 
 impl WeldedMeshBuilder {
@@ -287,6 +309,7 @@ impl WeldedMeshBuilder {
             positions: Vec::new(),
             triangles: Vec::new(),
             vertex_map: BTreeMap::new(),
+            skipped_degenerate: 0,
         }
     }
 
@@ -302,22 +325,30 @@ impl WeldedMeshBuilder {
         idx
     }
 
-    fn push_triangle(&mut self, p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Result<(), IoError> {
+    fn push_triangle(&mut self, p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) {
+        let k0 = quantized_bit_key(p0);
+        let k1 = quantized_bit_key(p1);
+        let k2 = quantized_bit_key(p2);
+        let area_x2 = norm3(cross3(sub3(p1, p0), sub3(p2, p0)));
+        if k0 == k1 || k1 == k2 || k2 == k0 || !area_x2.is_finite() || area_x2 <= DEGEN_AREA_X2_TOL
+        {
+            self.skipped_degenerate += 1;
+            return;
+        }
         let i0 = self.intern(p0);
         let i1 = self.intern(p1);
         let i2 = self.intern(p2);
-        if i0 == i1 || i1 == i2 || i2 == i0 {
-            return Err(IoError::Parse {
-                format: "STL".to_string(),
-                message: "degenerate STL triangle collapses to fewer than 3 distinct vertices"
-                    .to_string(),
-            });
-        }
         self.triangles.push([i0, i1, i2]);
-        Ok(())
     }
 
-    fn finish(self) -> Result<IoMesh, IoError> {
+    fn finish(self) -> Result<StlImportReport, IoError> {
+        let mut warnings = Vec::new();
+        if self.skipped_degenerate > 0 {
+            warnings.push(format!(
+                "skipped {} degenerate triangle(s) in STL '{}'",
+                self.skipped_degenerate, self.name
+            ));
+        }
         let mesh = IoMesh {
             name: self.name,
             positions: self.positions,
@@ -327,7 +358,11 @@ impl WeldedMeshBuilder {
             color: None,
         };
         mesh.validate()?;
-        Ok(mesh)
+        Ok(StlImportReport {
+            mesh,
+            skipped_degenerate_triangles: self.skipped_degenerate,
+            warnings,
+        })
     }
 }
 
@@ -515,4 +550,72 @@ fn parse_vec3_str(coords: &str, line_num: usize) -> Result<[f64; 3], IoError> {
         });
     }
     Ok([canon_f64(x), canon_f64(y), canon_f64(z)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_stl_skips_degenerate_triangles_with_report_warning()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // ASCII STL containing 1 valid triangle, 1 collapsed triangle (v0 == v1), and 1 collinear zero-area triangle.
+        let ascii = concat!(
+            "solid tolerant_test\n",
+            "  facet normal 0 0 1\n",
+            "    outer loop\n",
+            "      vertex 0 0 0\n",
+            "      vertex 10 0 0\n",
+            "      vertex 0 10 0\n",
+            "    endloop\n",
+            "  endfacet\n",
+            "  facet normal 0 0 1\n",
+            "    outer loop\n",
+            "      vertex 1 1 0\n",
+            "      vertex 1 1 0\n",
+            "      vertex 5 5 0\n",
+            "    endloop\n",
+            "  endfacet\n",
+            "  facet normal 0 0 1\n",
+            "    outer loop\n",
+            "      vertex 0 0 0\n",
+            "      vertex 5 0 0\n",
+            "      vertex 10 0 0\n",
+            "    endloop\n",
+            "  endfacet\n",
+            "endsolid tolerant_test\n",
+        );
+        let mesh = import_stl(ascii.as_bytes())?;
+        assert_eq!(mesh.triangles.len(), 1);
+        assert_eq!(mesh.positions.len(), 3);
+
+        let report = import_stl_with_report(ascii.as_bytes())?;
+        assert_eq!(report.mesh.triangles.len(), 1);
+        assert_eq!(report.skipped_degenerate_triangles, 2);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("2 degenerate triangle(s)"));
+
+        // Binary STL with 1 valid + 1 collapsed triangle.
+        let mut bin = vec![0u8; 80];
+        bin[..10].copy_from_slice(b"bin_degen\0");
+        bin.extend_from_slice(&2u32.to_le_bytes());
+        // Valid facet
+        write_f32_3(&mut bin, [0.0, 0.0, 1.0]);
+        write_f32_3(&mut bin, [0.0, 0.0, 0.0]);
+        write_f32_3(&mut bin, [4.0, 0.0, 0.0]);
+        write_f32_3(&mut bin, [0.0, 4.0, 0.0]);
+        bin.extend_from_slice(&0u16.to_le_bytes());
+        // Degenerate facet
+        write_f32_3(&mut bin, [0.0, 0.0, 1.0]);
+        write_f32_3(&mut bin, [2.0, 2.0, 0.0]);
+        write_f32_3(&mut bin, [2.0, 2.0, 0.0]);
+        write_f32_3(&mut bin, [3.0, 3.0, 0.0]);
+        bin.extend_from_slice(&0u16.to_le_bytes());
+
+        let bin_report = import_stl_with_report(&bin)?;
+        assert_eq!(bin_report.mesh.triangles.len(), 1);
+        assert_eq!(bin_report.skipped_degenerate_triangles, 1);
+        assert_eq!(bin_report.warnings.len(), 1);
+        Ok(())
+    }
 }

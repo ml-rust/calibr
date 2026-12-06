@@ -1,6 +1,7 @@
 //! Multi-body 3D feature modeling, direct-edit delta operations, patterns, and
 //! deterministic configuration evaluation for Calibr.
 
+mod checkpoint;
 pub mod direct_edit;
 pub mod error;
 pub mod evaluator;
@@ -12,8 +13,9 @@ pub mod spec;
 pub use direct_edit::{DirectEditOp, apply_direct_edit};
 pub use error::FeatureError;
 pub use evaluator::{
-    BodyState, DatumAxis, DatumPlane, DatumPoint, EvaluatorConfig, PartEvaluation,
-    evaluate_document, evaluate_document_with_ops,
+    BodyState, DatumAxis, DatumPlane, DatumPoint, EvaluatorConfig, PartEvaluation, RegenCacheStats,
+    evaluate_document, evaluate_document_with_ops, evaluate_document_with_ops_and_store,
+    evaluate_document_with_store,
 };
 pub use kernel::{
     CylinderFaceInfo, HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap,

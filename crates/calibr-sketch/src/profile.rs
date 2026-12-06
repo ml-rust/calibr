@@ -83,7 +83,6 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
         return Err(SketchError::NoClosedProfile);
     }
 
-    let n_segs = active_segs.len();
     let mut splits: Vec<Vec<f64>> = active_segs
         .iter()
         .map(|(_, kind)| match kind {
@@ -92,13 +91,16 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
         })
         .collect();
 
-    for i in 0..n_segs {
-        for j in (i + 1)..n_segs {
-            let hits = segment_intersections(&active_segs[i].1, &active_segs[j].1)?;
-            for (ta, tb, _) in hits {
-                splits[i].push(ta);
-                splits[j].push(tb);
-            }
+    let aabbs: Vec<([f64; 2], [f64; 2])> = active_segs
+        .iter()
+        .map(|(_, kind)| segment_aabb(kind))
+        .collect();
+    let candidate_pairs = collect_spatial_grid_pairs(&aabbs);
+    for (i, j) in candidate_pairs {
+        let hits = segment_intersections(&active_segs[i].1, &active_segs[j].1)?;
+        for (ta, tb, _) in hits {
+            splits[i].push(ta);
+            splits[j].push(tb);
         }
     }
 
@@ -200,14 +202,16 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
     }
 
     let mut vertices: Vec<[f64; 2]> = Vec::new();
+    let mut vertex_grid = VertexSpatialGrid::new(SNAP_TOL * 4.0);
     let mut undirected_edges: Vec<GraphEdge> = Vec::new();
+    let mut edges_by_endpoints: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
 
     for (sid, seg) in raw_pieces {
         let p0 = seg.start_point()?;
         let p1 = seg.end_point()?;
         let pm = seg.eval(mid_param(&seg))?;
-        let u = intern_vertex(&mut vertices, p0);
-        let v = intern_vertex(&mut vertices, p1);
+        let u = vertex_grid.intern(&mut vertices, p0);
+        let v = vertex_grid.intern(&mut vertices, p1);
         if u == v {
             continue;
         }
@@ -215,11 +219,13 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
         if snapped_seg.length()? <= SNAP_TOL {
             continue;
         }
-        let is_dup = undirected_edges.iter().any(|existing| {
-            ((existing.u == u && existing.v == v) || (existing.u == v && existing.v == u))
-                && dist2(existing.mid, pm) <= SNAP_TOL
+        let ep_key = if u < v { (u, v) } else { (v, u) };
+        let is_dup = edges_by_endpoints.get(&ep_key).is_some_and(|idxs| {
+            idxs.iter()
+                .any(|&ei| dist2(undirected_edges[ei].mid, pm) <= SNAP_TOL)
         });
         if !is_dup {
+            let edge_idx = undirected_edges.len();
             undirected_edges.push(GraphEdge {
                 u,
                 v,
@@ -228,6 +234,7 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
                 seg: snapped_seg,
                 alive: true,
             });
+            edges_by_endpoints.entry(ep_key).or_default().push(edge_idx);
         }
     }
 
@@ -355,14 +362,215 @@ struct HalfEdge {
     source_id: SketchSegmentId,
 }
 
-fn intern_vertex(vertices: &mut Vec<[f64; 2]>, pt: [f64; 2]) -> usize {
-    for (idx, &v) in vertices.iter().enumerate() {
-        if dist2(v, pt) <= SNAP_TOL {
-            return idx;
+struct VertexSpatialGrid {
+    cell_size: f64,
+    cells: BTreeMap<(i64, i64), Vec<usize>>,
+}
+
+impl VertexSpatialGrid {
+    fn new(cell_size: f64) -> Self {
+        Self {
+            cell_size: cell_size.max(SNAP_TOL * 2.0),
+            cells: BTreeMap::new(),
         }
     }
-    vertices.push(pt);
-    vertices.len() - 1
+
+    #[inline]
+    fn cell_coords(&self, pt: [f64; 2]) -> (i64, i64) {
+        (
+            (pt[0] / self.cell_size).floor() as i64,
+            (pt[1] / self.cell_size).floor() as i64,
+        )
+    }
+
+    fn intern(&mut self, vertices: &mut Vec<[f64; 2]>, pt: [f64; 2]) -> usize {
+        let (cx, cy) = self.cell_coords(pt);
+        let mut best: Option<usize> = None;
+        for dx in -1_i64..=1_i64 {
+            for dy in -1_i64..=1_i64 {
+                if let Some(bucket) = self.cells.get(&(cx + dx, cy + dy)) {
+                    for &idx in bucket {
+                        if dist2(vertices[idx], pt) <= SNAP_TOL {
+                            best = Some(best.map_or(idx, |prev| prev.min(idx)));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(idx) = best {
+            return idx;
+        }
+        let idx = vertices.len();
+        vertices.push(pt);
+        self.cells.entry((cx, cy)).or_default().push(idx);
+        idx
+    }
+}
+
+fn segment_aabb(kind: &SketchSegmentKind) -> ([f64; 2], [f64; 2]) {
+    match kind {
+        SketchSegmentKind::Line { start, end } => (
+            [start[0].min(end[0]), start[1].min(end[1])],
+            [start[0].max(end[0]), start[1].max(end[1])],
+        ),
+        SketchSegmentKind::Circle { center, radius } => (
+            [center[0] - radius, center[1] - radius],
+            [center[0] + radius, center[1] + radius],
+        ),
+        SketchSegmentKind::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => {
+            let (s0, c0) = start_angle.sin_cos();
+            let end_angle = start_angle + sweep;
+            let (s1, c1) = end_angle.sin_cos();
+            let p0 = [center[0] + radius * c0, center[1] + radius * s0];
+            let p1 = [center[0] + radius * c1, center[1] + radius * s1];
+            let mut mn = [p0[0].min(p1[0]), p0[1].min(p1[1])];
+            let mut mx = [p0[0].max(p1[0]), p0[1].max(p1[1])];
+            let abs_sw = sweep.abs();
+            for cardinal in [0.0, std::f64::consts::FRAC_PI_2, PI, 1.5 * PI] {
+                let delta = if *sweep >= 0.0 {
+                    (cardinal - start_angle).rem_euclid(TAU)
+                } else {
+                    (start_angle - cardinal).rem_euclid(TAU)
+                };
+                if delta <= abs_sw + 1e-9 {
+                    let (sn, cs) = cardinal.sin_cos();
+                    let pt = [center[0] + radius * cs, center[1] + radius * sn];
+                    mn[0] = mn[0].min(pt[0]);
+                    mn[1] = mn[1].min(pt[1]);
+                    mx[0] = mx[0].max(pt[0]);
+                    mx[1] = mx[1].max(pt[1]);
+                }
+            }
+            (mn, mx)
+        }
+        SketchSegmentKind::Nurbs(nc) => {
+            let mut mn = [f64::INFINITY, f64::INFINITY];
+            let mut mx = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for &[wx, wy, w] in nc.control_points() {
+                if w.abs() > 1e-15 {
+                    let x = wx / w;
+                    let y = wy / w;
+                    mn[0] = mn[0].min(x);
+                    mn[1] = mn[1].min(y);
+                    mx[0] = mx[0].max(x);
+                    mx[1] = mx[1].max(y);
+                }
+            }
+            if !mn[0].is_finite() {
+                ([0.0, 0.0], [0.0, 0.0])
+            } else {
+                (mn, mx)
+            }
+        }
+        SketchSegmentKind::Ellipse {
+            center,
+            major_end,
+            minor_radius,
+        } => {
+            let r = dist2(*center, *major_end).max(*minor_radius);
+            (
+                [center[0] - r, center[1] - r],
+                [center[0] + r, center[1] + r],
+            )
+        }
+        SketchSegmentKind::Slot {
+            center_a,
+            center_b,
+            radius,
+        } => (
+            [
+                center_a[0].min(center_b[0]) - radius,
+                center_a[1].min(center_b[1]) - radius,
+            ],
+            [
+                center_a[0].max(center_b[0]) + radius,
+                center_a[1].max(center_b[1]) + radius,
+            ],
+        ),
+        SketchSegmentKind::Polygon { center, radius, .. } => (
+            [center[0] - radius, center[1] - radius],
+            [center[0] + radius, center[1] + radius],
+        ),
+    }
+}
+
+#[inline]
+fn aabb_overlaps_2d(a: ([f64; 2], [f64; 2]), b: ([f64; 2], [f64; 2]), pad: f64) -> bool {
+    a.0[0] <= b.1[0] + pad
+        && b.0[0] <= a.1[0] + pad
+        && a.0[1] <= b.1[1] + pad
+        && b.0[1] <= a.1[1] + pad
+}
+
+fn collect_spatial_grid_pairs(aabbs: &[([f64; 2], [f64; 2])]) -> BTreeSet<(usize, usize)> {
+    let n = aabbs.len();
+    let mut pairs = BTreeSet::new();
+    if n < 2 {
+        return pairs;
+    }
+
+    let pad = SNAP_TOL * 4.0;
+    let mut sum_ext = 0.0_f64;
+    for &(mn, mx) in aabbs {
+        let ext = (mx[0] - mn[0]).max(mx[1] - mn[1]);
+        if ext.is_finite() && ext > 0.0 {
+            sum_ext += ext;
+        }
+    }
+    let cell_size = ((sum_ext / (n as f64)) * 2.0).clamp(SNAP_TOL * 1000.0, 1e6);
+
+    let mut grid: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    let mut overflow: Vec<usize> = Vec::new();
+
+    for (idx, &(mn, mx)) in aabbs.iter().enumerate() {
+        let x0 = ((mn[0] - pad) / cell_size).floor() as i64;
+        let x1 = ((mx[0] + pad) / cell_size).floor() as i64;
+        let y0 = ((mn[1] - pad) / cell_size).floor() as i64;
+        let y1 = ((mx[1] + pad) / cell_size).floor() as i64;
+        let span_x = x1.saturating_sub(x0).saturating_add(1);
+        let span_y = y1.saturating_sub(y0).saturating_add(1);
+        if span_x <= 0 || span_y <= 0 || span_x > 64 || span_y > 64 || span_x * span_y > 512 {
+            overflow.push(idx);
+            continue;
+        }
+        for cx in x0..=x1 {
+            for cy in y0..=y1 {
+                grid.entry((cx, cy)).or_default().push(idx);
+            }
+        }
+    }
+
+    for bucket in grid.values() {
+        let m = bucket.len();
+        for a in 0..m {
+            let i = bucket[a];
+            for &j in &bucket[(a + 1)..] {
+                if aabb_overlaps_2d(aabbs[i], aabbs[j], pad) {
+                    let pair = if i < j { (i, j) } else { (j, i) };
+                    pairs.insert(pair);
+                }
+            }
+        }
+    }
+
+    for &ov in &overflow {
+        for other in 0..n {
+            if other == ov {
+                continue;
+            }
+            if aabb_overlaps_2d(aabbs[ov], aabbs[other], pad) {
+                let pair = if ov < other { (ov, other) } else { (other, ov) };
+                pairs.insert(pair);
+            }
+        }
+    }
+
+    pairs
 }
 
 fn snap_segment_endpoints(seg: ProfileSegment2d, p0: [f64; 2], p1: [f64; 2]) -> ProfileSegment2d {
@@ -571,7 +779,7 @@ fn is_upper_half_plane(dir: [f64; 2], curvature: f64) -> bool {
     } else if dir[0] > 0.0 {
         curvature >= 0.0
     } else {
-        curvature <= 0.0
+        curvature < 0.0
     }
 }
 
@@ -1425,6 +1633,24 @@ mod tests {
         assert!(nested_regions[0].profile.holes[0].signed_area()? < 0.0);
         let expected_nested = 0.5 * 6.0 * hex_r * hex_r * (TAU / 6.0).sin() - PI * 3.0 * 1.5;
         assert!((nested_regions[0].area - expected_nested).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_profiles_dense_grid_scales_with_spatial_hash()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut sk = Sketch2d::xy();
+        let grid_n = 12usize;
+        // 13 horizontal + 13 vertical lines spanning [0, 12] x [0, 12] -> 144 unit cells.
+        for i in 0..=grid_n {
+            let v = i as f64;
+            sk.add_line([0.0, v], [grid_n as f64, v], false, false)?;
+            sk.add_line([v, 0.0], [v, grid_n as f64], false, false)?;
+        }
+        let regions = extract_profiles(&sk)?;
+        assert_eq!(regions.len(), grid_n * grid_n);
+        let total_area: f64 = regions.iter().map(|r| r.area).sum();
+        assert!((total_area - (grid_n * grid_n) as f64).abs() < 1e-6);
         Ok(())
     }
 }

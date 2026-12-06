@@ -7,8 +7,8 @@ use cadr::nurbs::{NurbsCurve, NurbsSurface};
 
 use crate::error::StepError;
 use crate::model::{
-    StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepPlacement, StepPmiAnnotation,
-    StepPmiKind, StepProtocol, StepRgb,
+    StepAssemblyNode, StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepPlacement,
+    StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb,
 };
 use crate::nurbs_norm::{compress_knots_to_step, slice_nurbs_curve_to_range};
 use crate::p21::{P21Entity, P21File, P21Header, P21Record, P21Value, write_p21};
@@ -206,6 +206,99 @@ pub fn export_step(
 
     if cfg.protocol == StepProtocol::Ap242 && !cfg.pmi_annotations.is_empty() {
         exp.emit_pmi_annotations(&cfg.pmi_annotations, pmi_pds_id, len_unit_id, geom_ctx_id)?;
+    }
+
+    Ok(write_p21(&exp.file))
+}
+
+/// Exports a multi-level nested STEP assembly hierarchy (`NEXT_ASSEMBLY_USAGE_OCCURRENCE` tree)
+/// referencing `bodies` from `model` as a deterministic STEP AP214/AP242 string.
+pub fn export_step_assembly(
+    model: &BrepModel,
+    bodies: &[StepBody],
+    assembly: &[StepAssemblyNode],
+    cfg: &StepExportConfig,
+) -> Result<String, StepError> {
+    if bodies.is_empty() {
+        return Err(StepError::Export(
+            "cannot export STEP with zero bodies".to_string(),
+        ));
+    }
+    if assembly.is_empty() {
+        return export_step(model, bodies, cfg);
+    }
+
+    let mut exp = Exporter::new(model, cfg);
+    let (prod_ctx_id, pd_ctx_id, geom_ctx_id, len_unit_id) = exp.emit_header_contexts();
+
+    let mut styled_items: Vec<u64> = Vec::new();
+    let mut body_reps: Vec<(u64, u64, u64)> = Vec::with_capacity(bodies.len());
+
+    for body in bodies {
+        let (shape_item_id, is_solid, face_step_map) = exp.emit_body(body)?;
+        if let Some(rgb) = body.color {
+            let si = exp.emit_styled_item(shape_item_id, rgb);
+            styled_items.push(si);
+        }
+        for (&fid, &rgb) in &body.face_colors {
+            if let Some(&face_step_id) = face_step_map.get(&fid) {
+                let si = exp.emit_styled_item(face_step_id, rgb);
+                styled_items.push(si);
+            }
+        }
+        let rep = exp.emit_body_shape_representation(
+            body,
+            shape_item_id,
+            geom_ctx_id,
+            prod_ctx_id,
+            pd_ctx_id,
+            is_solid,
+        )?;
+        body_reps.push(rep);
+    }
+
+    if !styled_items.is_empty() {
+        let styled_vals: Vec<P21Value> =
+            styled_items.into_iter().map(P21Value::EntityRef).collect();
+        exp.push_simple(
+            "MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::List(styled_vals),
+                P21Value::EntityRef(geom_ctx_id),
+            ],
+        );
+    }
+
+    let mut nauo_counter = 0usize;
+    let (_, root_pds, _) = if assembly.len() == 1 {
+        exp.emit_assembly_node(
+            &assembly[0],
+            &body_reps,
+            prod_ctx_id,
+            pd_ctx_id,
+            geom_ctx_id,
+            &mut nauo_counter,
+        )?
+    } else {
+        let synthetic_root = StepAssemblyNode {
+            name: cfg.name.clone(),
+            body_index: None,
+            placement: StepPlacement::identity(),
+            children: assembly.to_vec(),
+        };
+        exp.emit_assembly_node(
+            &synthetic_root,
+            &body_reps,
+            prod_ctx_id,
+            pd_ctx_id,
+            geom_ctx_id,
+            &mut nauo_counter,
+        )?
+    };
+
+    if cfg.protocol == StepProtocol::Ap242 && !cfg.pmi_annotations.is_empty() {
+        exp.emit_pmi_annotations(&cfg.pmi_annotations, root_pds, len_unit_id, geom_ctx_id)?;
     }
 
     Ok(write_p21(&exp.file))
@@ -454,6 +547,140 @@ impl<'a> Exporter<'a> {
                 args: vec![prefix_val, P21Value::Enum("METRE".to_string())],
             },
         ])
+    }
+
+    fn emit_assembly_node(
+        &mut self,
+        node: &StepAssemblyNode,
+        body_reps: &[(u64, u64, u64)],
+        prod_ctx_id: u64,
+        pd_ctx_id: u64,
+        geom_ctx_id: u64,
+        nauo_counter: &mut usize,
+    ) -> Result<(u64, u64, u64), StepError> {
+        if node.children.is_empty() {
+            let body_idx = node.body_index.ok_or_else(|| {
+                StepError::Export(format!(
+                    "leaf assembly node '{}' has neither children nor body_index",
+                    node.name
+                ))
+            })?;
+            let &rep = body_reps.get(body_idx).ok_or_else(|| {
+                StepError::Export(format!(
+                    "assembly node '{}' references out-of-range body_index {body_idx}",
+                    node.name
+                ))
+            })?;
+            return Ok(rep);
+        }
+
+        let sub_pd = self.emit_product_chain(&node.name, prod_ctx_id, pd_ctx_id);
+        let sub_pds = self.push_simple(
+            "PRODUCT_DEFINITION_SHAPE",
+            vec![
+                P21Value::String(String::new()),
+                P21Value::Omitted,
+                P21Value::EntityRef(sub_pd),
+            ],
+        );
+        let sub_origin = self.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+        let mut sub_items = vec![P21Value::EntityRef(sub_origin)];
+        let mut child_records: Vec<(u64, u64, &str, u64)> = Vec::with_capacity(node.children.len());
+
+        for child in &node.children {
+            let (child_pd, _, child_rep) = self.emit_assembly_node(
+                child,
+                body_reps,
+                prod_ctx_id,
+                pd_ctx_id,
+                geom_ctx_id,
+                nauo_counter,
+            )?;
+            let (p_origin, p_z, p_x) = child.placement.to_axis2();
+            let s_origin = [
+                p_origin[0] * self.unit_scale,
+                p_origin[1] * self.unit_scale,
+                p_origin[2] * self.unit_scale,
+            ];
+            let placed_ax = self.emit_axis2(s_origin, p_z, p_x)?;
+            sub_items.push(P21Value::EntityRef(placed_ax));
+            child_records.push((child_pd, child_rep, child.name.as_str(), placed_ax));
+        }
+
+        let sub_rep = self.push_simple(
+            "SHAPE_REPRESENTATION",
+            vec![
+                P21Value::String(node.name.clone()),
+                P21Value::List(sub_items),
+                P21Value::EntityRef(geom_ctx_id),
+            ],
+        );
+        self.push_simple(
+            "SHAPE_DEFINITION_REPRESENTATION",
+            vec![P21Value::EntityRef(sub_pds), P21Value::EntityRef(sub_rep)],
+        );
+
+        for (child_pd, child_rep, child_name, placed_ax) in child_records {
+            *nauo_counter += 1;
+            let child_origin =
+                self.emit_axis2([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+            let nauo_id = self.push_simple(
+                "NEXT_ASSEMBLY_USAGE_OCCURRENCE",
+                vec![
+                    P21Value::String(format!("NAUO_{}", *nauo_counter)),
+                    P21Value::String(child_name.to_string()),
+                    P21Value::String(String::new()),
+                    P21Value::EntityRef(sub_pd),
+                    P21Value::EntityRef(child_pd),
+                    P21Value::Omitted,
+                ],
+            );
+            let nauo_pds = self.push_simple(
+                "PRODUCT_DEFINITION_SHAPE",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::Omitted,
+                    P21Value::EntityRef(nauo_id),
+                ],
+            );
+            let idt_id = self.push_simple(
+                "ITEM_DEFINED_TRANSFORMATION",
+                vec![
+                    P21Value::String(String::new()),
+                    P21Value::String(String::new()),
+                    P21Value::EntityRef(child_origin),
+                    P21Value::EntityRef(placed_ax),
+                ],
+            );
+            let rep_rel_id = self.push_complex(vec![
+                P21Record {
+                    name: "REPRESENTATION_RELATIONSHIP".to_string(),
+                    args: vec![
+                        P21Value::String(String::new()),
+                        P21Value::String(String::new()),
+                        P21Value::EntityRef(child_rep),
+                        P21Value::EntityRef(sub_rep),
+                    ],
+                },
+                P21Record {
+                    name: "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION".to_string(),
+                    args: vec![P21Value::EntityRef(idt_id)],
+                },
+                P21Record {
+                    name: "SHAPE_REPRESENTATION_RELATIONSHIP".to_string(),
+                    args: Vec::new(),
+                },
+            ]);
+            self.push_simple(
+                "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION",
+                vec![
+                    P21Value::EntityRef(rep_rel_id),
+                    P21Value::EntityRef(nauo_pds),
+                ],
+            );
+        }
+
+        Ok((sub_pd, sub_pds, sub_rep))
     }
 
     fn emit_body_shape_representation(
@@ -1460,4 +1687,147 @@ fn encode_step_knots(knots: &[f64]) -> (Vec<P21Value>, Vec<P21Value>) {
 #[inline]
 fn canon(x: f64) -> f64 {
     if x == 0.0 { 0.0 } else { x }
+}
+
+#[cfg(test)]
+mod tests {
+    use cadr::brep::{
+        BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, extrude_profile,
+    };
+
+    use super::*;
+    use crate::import::import_step;
+    use crate::model::StepImportConfig;
+
+    #[test]
+    fn nested_three_level_assembly_step_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let mut model = BrepModel::new();
+        let prof_a = Profile2d::xy(
+            ProfileLoop2d::polygon(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]])?,
+            vec![],
+        )?;
+        let (solid_a, _) = extrude_profile(
+            &mut model,
+            &prof_a,
+            ExtrudeConfig::new(5.0, false, OriginFeature::new(1, 0)),
+        )?;
+        let prof_b = Profile2d::xy(
+            ProfileLoop2d::polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]])?,
+            vec![],
+        )?;
+        let (solid_b, _) = extrude_profile(
+            &mut model,
+            &prof_b,
+            ExtrudeConfig::new(8.0, false, OriginFeature::new(2, 0)),
+        )?;
+
+        let bodies = vec![
+            StepBody {
+                name: "BaseBlock".to_string(),
+                kind: StepBodyKind::ClosedSolid(solid_a),
+                color: None,
+                face_colors: BTreeMap::new(),
+                placement: StepPlacement::identity(),
+            },
+            StepBody {
+                name: "PinPart".to_string(),
+                kind: StepBodyKind::ClosedSolid(solid_b),
+                color: None,
+                face_colors: BTreeMap::new(),
+                placement: StepPlacement::identity(),
+            },
+        ];
+
+        let p_sub_a =
+            StepPlacement::from_axis2([100.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let p_sub_sub =
+            StepPlacement::from_axis2([10.0, 20.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let p_leaf1 = StepPlacement::from_axis2([5.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let p_leaf2 = StepPlacement::from_axis2([0.0, 15.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+
+        let tree = vec![StepAssemblyNode {
+            name: "RootAssembly".to_string(),
+            body_index: None,
+            placement: StepPlacement::identity(),
+            children: vec![StepAssemblyNode {
+                name: "Level2SubAssembly".to_string(),
+                body_index: None,
+                placement: p_sub_a,
+                children: vec![StepAssemblyNode {
+                    name: "Level3SubSubAssembly".to_string(),
+                    body_index: None,
+                    placement: p_sub_sub,
+                    children: vec![
+                        StepAssemblyNode {
+                            name: "LeafBlock".to_string(),
+                            body_index: Some(0),
+                            placement: p_leaf1,
+                            children: Vec::new(),
+                        },
+                        StepAssemblyNode {
+                            name: "LeafPin".to_string(),
+                            body_index: Some(1),
+                            placement: p_leaf2,
+                            children: Vec::new(),
+                        },
+                    ],
+                }],
+            }],
+        }];
+
+        let cfg = StepExportConfig {
+            name: "RootAssembly".to_string(),
+            ..StepExportConfig::default()
+        };
+        let step_text = export_step_assembly(&model, &bodies, &tree, &cfg)?;
+        assert_eq!(
+            step_text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE").count(),
+            4
+        );
+
+        let imported = import_step(&step_text, &StepImportConfig::default())?;
+        assert_eq!(imported.bodies.len(), 2);
+        assert_eq!(imported.assembly.len(), 1);
+
+        let root = &imported.assembly[0];
+        assert_eq!(root.name, "RootAssembly");
+        assert_eq!(root.body_index, None);
+        assert_eq!(root.children.len(), 1);
+
+        let lvl2 = &root.children[0];
+        assert_eq!(lvl2.name, "Level2SubAssembly");
+        assert_eq!(lvl2.body_index, None);
+        assert!((lvl2.placement.matrix[0][3] - 100.0).abs() < 1e-6);
+        assert_eq!(lvl2.children.len(), 1);
+
+        let lvl3 = &lvl2.children[0];
+        assert_eq!(lvl3.name, "Level3SubSubAssembly");
+        assert_eq!(lvl3.body_index, None);
+        assert!((lvl3.placement.matrix[0][3] - 10.0).abs() < 1e-6);
+        assert!((lvl3.placement.matrix[1][3] - 20.0).abs() < 1e-6);
+        assert_eq!(lvl3.children.len(), 2);
+
+        let leaf1 = &lvl3.children[0];
+        assert_eq!(leaf1.name, "LeafBlock");
+        assert!(leaf1.body_index.is_some());
+        assert!((leaf1.placement.matrix[0][3] - 5.0).abs() < 1e-6);
+        assert!((leaf1.placement.matrix[2][3] - 10.0).abs() < 1e-6);
+
+        let leaf2 = &lvl3.children[1];
+        assert_eq!(leaf2.name, "LeafPin");
+        assert!(leaf2.body_index.is_some());
+        assert!((leaf2.placement.matrix[1][3] - 15.0).abs() < 1e-6);
+
+        // Verify composed world placement propagated to each unique body.
+        let b0_idx = leaf1.body_index.ok_or("missing leaf1 body index")?;
+        let b1_idx = leaf2.body_index.ok_or("missing leaf2 body index")?;
+        let b0_world = imported.bodies[b0_idx].placement;
+        let b1_world = imported.bodies[b1_idx].placement;
+        assert!((b0_world.matrix[0][3] - 115.0).abs() < 1e-6);
+        assert!((b0_world.matrix[1][3] - 20.0).abs() < 1e-6);
+        assert!((b0_world.matrix[2][3] - 10.0).abs() < 1e-6);
+        assert!((b1_world.matrix[0][3] - 110.0).abs() < 1e-6);
+        assert!((b1_world.matrix[1][3] - 35.0).abs() < 1e-6);
+        Ok(())
+    }
 }

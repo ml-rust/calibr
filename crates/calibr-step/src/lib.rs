@@ -11,7 +11,7 @@ pub mod nurbs_norm;
 pub mod p21;
 
 pub use error::StepError;
-pub use export::{export_solid_step, export_step};
+pub use export::{export_solid_step, export_step, export_step_assembly};
 pub use heal::{HealResult, heal_imported_faces};
 pub use import::import_step;
 pub use model::{

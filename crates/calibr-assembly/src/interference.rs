@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::{
-    BooleanOp, OriginFeature, TessellatedMesh, TessellationLod, boolean_solids, tessellate_solid,
+    BooleanOp, BvhAabb, OriginFeature, TessellatedMesh, TessellationLod, TriangleBvh,
+    boolean_solids, tessellate_solid,
 };
 use calibr_features::{KernelSolid, transform_solid};
 #[cfg(feature = "rayon")]
@@ -89,6 +90,7 @@ struct WorldTriMesh {
     positions: Vec<[f64; 3]>,
     triangles: Vec<[usize; 3]>,
     tri_aabbs: Vec<([f64; 3], [f64; 3])>,
+    bvh: TriangleBvh,
 }
 
 struct PreparedInstance {
@@ -374,10 +376,12 @@ fn transform_tessellated_mesh(local: &TessellatedMesh, world: &Se3) -> WorldTriM
         .collect();
     let triangles = local.welded_triangles.clone();
     let tri_aabbs = compute_tri_aabbs(&positions, &triangles);
+    let bvh = TriangleBvh::from_mesh(&positions, &triangles);
     WorldTriMesh {
         positions,
         triangles,
         tri_aabbs,
+        bvh,
     }
 }
 
@@ -409,10 +413,12 @@ fn build_world_box_mesh(local_bbox: ([f64; 3], [f64; 3]), world: &Se3) -> WorldT
         [3, 4, 7],
     ];
     let tri_aabbs = compute_tri_aabbs(&positions, &triangles);
+    let bvh = TriangleBvh::from_mesh(&positions, &triangles);
     WorldTriMesh {
         positions,
         triangles,
         tri_aabbs,
+        bvh,
     }
 }
 
@@ -442,28 +448,70 @@ fn compute_tri_aabbs(
 }
 
 fn min_mesh_distance(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh, cutoff: f64) -> f64 {
+    if mesh_a.bvh.is_empty() || mesh_b.bvh.is_empty() {
+        return cutoff + 1.0;
+    }
+
     let mut best_sq = f64::INFINITY;
     let prune_sq = (cutoff + 1e-9) * (cutoff + 1e-9);
 
-    for (idx_a, &tri_a) in mesh_a.triangles.iter().enumerate() {
-        let box_a = mesh_a.tri_aabbs[idx_a];
-        let pa0 = mesh_a.positions[tri_a[0]];
-        let pa1 = mesh_a.positions[tri_a[1]];
-        let pa2 = mesh_a.positions[tri_a[2]];
+    // Phase 1: BVH-accelerated vertex-to-surface distances in O((V_a + V_b) log T).
+    for &p in &mesh_a.positions {
+        if let Some(hit) = mesh_b.bvh.point_distance_sq(p)
+            && hit.distance_sq < best_sq
+        {
+            best_sq = hit.distance_sq;
+            if best_sq == 0.0 {
+                return 0.0;
+            }
+        }
+    }
+    for &q in &mesh_b.positions {
+        if let Some(hit) = mesh_a.bvh.point_distance_sq(q)
+            && hit.distance_sq < best_sq
+        {
+            best_sq = hit.distance_sq;
+            if best_sq == 0.0 {
+                return 0.0;
+            }
+        }
+    }
 
-        for (idx_b, &tri_b) in mesh_b.triangles.iter().enumerate() {
-            let lb_sq = aabb_distance_sq(box_a, mesh_b.tri_aabbs[idx_b]);
-            if lb_sq >= best_sq || lb_sq > prune_sq {
+    // Phase 2: BVH-pruned edge-to-edge refinement for exact skew-edge clearance.
+    if let Some(root_b) = mesh_b.bvh.root_aabb() {
+        for (idx_a, &tri_a) in mesh_a.triangles.iter().enumerate() {
+            let box_a = mesh_a.tri_aabbs[idx_a];
+            let cur_rad = best_sq.sqrt().min(cutoff) + 1e-9;
+            let query = BvhAabb {
+                min: box_a.0,
+                max: box_a.1,
+            }
+            .expanded(cur_rad);
+            if !query.overlaps(&root_b) {
                 continue;
             }
-            let pb0 = mesh_b.positions[tri_b[0]];
-            let pb1 = mesh_b.positions[tri_b[1]];
-            let pb2 = mesh_b.positions[tri_b[2]];
-            let d2 = dist_sq_tri_tri([pa0, pa1, pa2], [pb0, pb1, pb2]);
-            if d2 < best_sq {
-                best_sq = d2;
-                if best_sq == 0.0 {
-                    return 0.0;
+            let pa = [
+                mesh_a.positions[tri_a[0]],
+                mesh_a.positions[tri_a[1]],
+                mesh_a.positions[tri_a[2]],
+            ];
+            for idx_b in mesh_b.bvh.aabb_query(&query) {
+                let lb_sq = aabb_distance_sq(box_a, mesh_b.tri_aabbs[idx_b]);
+                if lb_sq >= best_sq || lb_sq > prune_sq {
+                    continue;
+                }
+                let tri_b = mesh_b.triangles[idx_b];
+                let pb = [
+                    mesh_b.positions[tri_b[0]],
+                    mesh_b.positions[tri_b[1]],
+                    mesh_b.positions[tri_b[2]],
+                ];
+                let d2 = dist_sq_tri_edges(pa, pb);
+                if d2 < best_sq {
+                    best_sq = d2;
+                    if best_sq == 0.0 {
+                        return 0.0;
+                    }
                 }
             }
         }
@@ -476,14 +524,8 @@ fn min_mesh_distance(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh, cutoff: f64) 
     }
 }
 
-fn dist_sq_tri_tri(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> f64 {
+fn dist_sq_tri_edges(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> f64 {
     let mut best = f64::INFINITY;
-    for &p in &t1 {
-        best = best.min(dist_sq_point_tri(p, t2[0], t2[1], t2[2]));
-    }
-    for &q in &t2 {
-        best = best.min(dist_sq_point_tri(q, t1[0], t1[1], t1[2]));
-    }
     for i in 0..3 {
         let a0 = t1[i];
         let a1 = t1[(i + 1) % 3];
@@ -494,79 +536,6 @@ fn dist_sq_tri_tri(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> f64 {
         }
     }
     best
-}
-
-fn dist_sq_point_tri(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return norm_sq3(ap);
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return norm_sq3(bp);
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom.abs() > DEGEN_SEG_TOL {
-            d1 / denom
-        } else {
-            0.0
-        };
-        let q = add3(a, scale3(ab, v));
-        return norm_sq3(sub3(p, q));
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return norm_sq3(cp);
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom.abs() > DEGEN_SEG_TOL {
-            d2 / denom
-        } else {
-            0.0
-        };
-        let q = add3(a, scale3(ac, w));
-        return norm_sq3(sub3(p, q));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let bc = sub3(c, b);
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() > DEGEN_SEG_TOL {
-            (d4 - d3) / denom
-        } else {
-            0.0
-        };
-        let q = add3(b, scale3(bc, w));
-        return norm_sq3(sub3(p, q));
-    }
-
-    let denom_sum = va + vb + vc;
-    let inv_denom = if denom_sum.abs() > DEGEN_SEG_TOL {
-        1.0 / denom_sum
-    } else {
-        0.0
-    };
-    let v = vb * inv_denom;
-    let w = vc * inv_denom;
-    let q = add3(a, add3(scale3(ab, v), scale3(ac, w)));
-    norm_sq3(sub3(p, q))
 }
 
 fn dist_sq_seg_seg(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> f64 {

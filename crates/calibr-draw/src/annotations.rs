@@ -1815,7 +1815,7 @@ fn build_linear_graphic(
     d2: [f64; 2],
     text: &str,
 ) -> ResolvedDimGraphic {
-    let mut lines = Vec::with_capacity(3);
+    let mut lines = Vec::with_capacity(9);
     for (p, d) in [(p1, d1), (p2, d2)] {
         let vx = d[0] - p[0];
         let vy = d[1] - p[1];
@@ -1829,10 +1829,49 @@ fn build_linear_graphic(
             lines.push((canon_pt2(ext_start), canon_pt2(ext_end)));
         }
     }
-    lines.push((canon_pt2(d1), canon_pt2(d2)));
-    let mid = [0.5 * (d1[0] + d2[0]), 0.5 * (d1[1] + d2[1])];
+    let d1c = canon_pt2(d1);
+    let d2c = canon_pt2(d2);
+    lines.push((d1c, d2c));
+
     let dx = d2[0] - d1[0];
     let dy = d2[1] - d1[1];
+    let dim_len = dx.hypot(dy);
+    if dim_len > 1e-6 {
+        let ux = dx / dim_len;
+        let uy = dy / dim_len;
+        let px = -uy;
+        let py = ux;
+        let arrow_len = (2.6_f64).min(0.25 * dim_len);
+        let arrow_half = arrow_len * 0.35;
+
+        // Closed triangular arrowhead at d1 pointing along (-ux, -uy).
+        let w1a = canon_pt2([
+            d1[0] + arrow_len * ux + arrow_half * px,
+            d1[1] + arrow_len * uy + arrow_half * py,
+        ]);
+        let w1b = canon_pt2([
+            d1[0] + arrow_len * ux - arrow_half * px,
+            d1[1] + arrow_len * uy - arrow_half * py,
+        ]);
+        lines.push((d1c, w1a));
+        lines.push((d1c, w1b));
+        lines.push((w1a, w1b));
+
+        // Closed triangular arrowhead at d2 pointing along (+ux, +uy).
+        let w2a = canon_pt2([
+            d2[0] - arrow_len * ux + arrow_half * px,
+            d2[1] - arrow_len * uy + arrow_half * py,
+        ]);
+        let w2b = canon_pt2([
+            d2[0] - arrow_len * ux - arrow_half * px,
+            d2[1] - arrow_len * uy - arrow_half * py,
+        ]);
+        lines.push((d2c, w2a));
+        lines.push((d2c, w2b));
+        lines.push((w2a, w2b));
+    }
+
+    let mid = [0.5 * (d1[0] + d2[0]), 0.5 * (d1[1] + d2[1])];
     let label_pos_mm = if dy.abs() > dx.abs() {
         [canon_f64(mid[0] + 2.0), canon_f64(mid[1])]
     } else {

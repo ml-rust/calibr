@@ -16,8 +16,8 @@ pub mod units;
 
 pub use config::{Configuration, FamilyTable, ResolvedModelState};
 pub use cst::{
-    BodyDecl, ConfigDecl, CstDocument, CstItem, DocumentHeader, FeatureDecl, HeaderDirective,
-    HeaderLine, ParamDecl, RawSpan, Trivia, TriviaKind,
+    BodyDecl, ComponentDecl, ConfigDecl, CstDocument, CstItem, DocumentHeader, FeatureDecl,
+    HeaderDirective, HeaderLine, MateDecl, ModelStateDecl, ParamDecl, RawSpan, Trivia, TriviaKind,
 };
 pub use dag::{BodyRecord, EvaluationPlan, FeatureDag, FeatureNode, RollbackCursor};
 pub use error::{ErrorContext, ModelError};

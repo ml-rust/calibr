@@ -7,13 +7,15 @@ use cadr::brep::{
     RevolveConfig,
 };
 use calibr_model::{
-    BodyId, ConfigId, ContentHash, CstDocument, FamilyTable, FeatureDag, FeatureDecl, FeatureId,
-    ResolvedModelState,
+    BodyId, CheckpointKey, ConfigId, ContentHash, CstDocument, FamilyTable, FeatureDag,
+    FeatureDecl, FeatureId, ModelStore, ResolvedModelState, RollbackCursor,
 };
 use calibr_sketch::Sketch2d;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
+use crate::checkpoint::{decode_eval_output, encode_eval_output, hash_feature_op};
 use crate::direct_edit::apply_direct_edit;
 use crate::error::FeatureError;
 use crate::kernel::{
@@ -61,7 +63,7 @@ impl Default for EvaluatorConfig {
 }
 
 /// Resolved parametric reference datum plane stored in [`PartEvaluation`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatumPlane {
     /// Unique datum plane name.
     pub name: String,
@@ -87,7 +89,7 @@ impl DatumPlane {
 }
 
 /// Resolved parametric reference datum axis stored in [`PartEvaluation`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatumAxis {
     /// Unique datum axis name.
     pub name: String,
@@ -98,7 +100,7 @@ pub struct DatumAxis {
 }
 
 /// Resolved parametric reference datum point stored in [`PartEvaluation`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatumPoint {
     /// Unique datum point name.
     pub name: String,
@@ -157,6 +159,19 @@ pub struct PartEvaluation {
     pub digest: ContentHash,
 }
 
+/// Cache hit/miss statistics recorded during [`evaluate_document_with_store`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegenCacheStats {
+    /// Number of active features satisfied directly from [`ModelStore`] checkpoints.
+    pub cache_hits: usize,
+    /// Number of active features evaluated from scratch and written to [`ModelStore`].
+    pub cache_misses: usize,
+    /// Set of feature identifiers served from cached checkpoints.
+    pub hit_features: BTreeSet<FeatureId>,
+    /// Set of feature identifiers evaluated from scratch.
+    pub evaluated_features: BTreeSet<FeatureId>,
+}
+
 /// Evaluates a parametric [`CstDocument`] under `config_id` using `sketches` and `cfg`.
 pub fn evaluate_document(
     doc: &CstDocument,
@@ -167,6 +182,25 @@ pub fn evaluate_document(
     evaluate_document_with_ops(doc, config_id, sketches, &BTreeMap::new(), cfg)
 }
 
+/// Evaluates `doc` incrementally using `store` so unchanged upstream DAG waves hit cached
+/// checkpoints instead of re-evaluating from scratch on downstream edits.
+pub fn evaluate_document_with_store(
+    doc: &CstDocument,
+    config_id: Option<ConfigId>,
+    sketches: &BTreeMap<String, Sketch2d>,
+    store: &ModelStore,
+    cfg: &EvaluatorConfig,
+) -> Result<(PartEvaluation, RegenCacheStats), FeatureError> {
+    evaluate_document_with_ops_and_store(
+        doc,
+        config_id,
+        sketches,
+        &BTreeMap::new(),
+        Some(store),
+        cfg,
+    )
+}
+
 /// Evaluates `doc` with optional programmatic [`FeatureOp`] overrides keyed by [`FeatureId`].
 pub fn evaluate_document_with_ops(
     doc: &CstDocument,
@@ -175,6 +209,21 @@ pub fn evaluate_document_with_ops(
     op_overrides: &BTreeMap<FeatureId, FeatureOp>,
     cfg: &EvaluatorConfig,
 ) -> Result<PartEvaluation, FeatureError> {
+    let (eval, _) =
+        evaluate_document_with_ops_and_store(doc, config_id, sketches, op_overrides, None, cfg)?;
+    Ok(eval)
+}
+
+/// Evaluates `doc` with optional [`FeatureOp`] overrides and an optional [`ModelStore`] checkpoint
+/// cache for incremental DAG wave regeneration.
+pub fn evaluate_document_with_ops_and_store(
+    doc: &CstDocument,
+    config_id: Option<ConfigId>,
+    sketches: &BTreeMap<String, Sketch2d>,
+    op_overrides: &BTreeMap<FeatureId, FeatureOp>,
+    store: Option<&ModelStore>,
+    cfg: &EvaluatorConfig,
+) -> Result<(PartEvaluation, RegenCacheStats), FeatureError> {
     if !cfg.density_kg_m3.is_finite() || cfg.density_kg_m3 <= 0.0 {
         return Err(FeatureError::InvalidParameter(format!(
             "density_kg_m3 must be finite and positive, got {}",
@@ -191,12 +240,22 @@ pub fn evaluate_document_with_ops(
     let mut ops = parse_active_ops(&decl_map, &resolved, op_overrides)?;
     let sketch_registry = build_sketch_registry(&decl_map, &resolved, sketches, &mut ops)?;
 
+    let rollback = doc
+        .header()
+        .rollback
+        .map_or(RollbackCursor::End, RollbackCursor::At);
+    let mut cache_stats = RegenCacheStats::default();
+
     let active_bodies = evaluate_dag_waves(
         &resolved.dag,
         &resolved.plan.active_order,
         &ops,
         &sketch_registry,
         sketches,
+        resolved.active_config,
+        rollback,
+        store,
+        &mut cache_stats,
         cfg,
     )?;
 
@@ -223,19 +282,22 @@ pub fn evaluate_document_with_ops(
         density_mm,
     )?;
 
-    Ok(PartEvaluation {
-        doc_hash,
-        active_config: resolved.active_config,
-        bodies,
-        combined_mass,
-        datum_planes: datums.planes,
-        datum_axes: datums.axes,
-        datum_points: datums.points,
-        flat_patterns,
-        feature_histories,
-        skipped_features,
-        digest,
-    })
+    Ok((
+        PartEvaluation {
+            doc_hash,
+            active_config: resolved.active_config,
+            bodies,
+            combined_mass,
+            datum_planes: datums.planes,
+            datum_axes: datums.axes,
+            datum_points: datums.points,
+            flat_patterns,
+            feature_histories,
+            skipped_features,
+            digest,
+        },
+        cache_stats,
+    ))
 }
 
 fn parse_active_ops(
@@ -325,22 +387,22 @@ struct LiveBodySlot {
     history: Vec<EvolutionHistory>,
 }
 
-struct UpdatedBody {
-    id: BodyId,
-    name: Option<String>,
-    solid: KernelSolid,
-    history: Vec<EvolutionHistory>,
+pub(crate) struct UpdatedBody {
+    pub(crate) id: BodyId,
+    pub(crate) name: Option<String>,
+    pub(crate) solid: KernelSolid,
+    pub(crate) history: Vec<EvolutionHistory>,
 }
 
-struct EvalOutput {
-    feature_id: FeatureId,
-    updated_bodies: Vec<UpdatedBody>,
-    removed_bodies: Vec<BodyId>,
-    emitted_histories: Vec<EvolutionHistory>,
-    emitted_datum_plane: Option<DatumPlane>,
-    emitted_datum_axis: Option<DatumAxis>,
-    emitted_datum_point: Option<DatumPoint>,
-    updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
+pub(crate) struct EvalOutput {
+    pub(crate) feature_id: FeatureId,
+    pub(crate) updated_bodies: Vec<UpdatedBody>,
+    pub(crate) removed_bodies: Vec<BodyId>,
+    pub(crate) emitted_histories: Vec<EvolutionHistory>,
+    pub(crate) emitted_datum_plane: Option<DatumPlane>,
+    pub(crate) emitted_datum_axis: Option<DatumAxis>,
+    pub(crate) emitted_datum_point: Option<DatumPoint>,
+    pub(crate) updated_sheet_model: Option<(BodyId, SheetMetalModel)>,
 }
 
 impl EvalOutput {
@@ -535,12 +597,17 @@ struct WaveEvalCtx<'a> {
     parallel: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_dag_waves(
     dag: &FeatureDag,
     active_order: &[FeatureId],
     ops: &BTreeMap<FeatureId, FeatureOp>,
     sketch_registry: &BTreeMap<String, ProfileSource>,
     sketches: &BTreeMap<String, Sketch2d>,
+    active_config: Option<ConfigId>,
+    rollback: RollbackCursor,
+    store: Option<&ModelStore>,
+    cache_stats: &mut RegenCacheStats,
     cfg: &EvaluatorConfig,
 ) -> Result<DagEvalState, FeatureError> {
     let body_names: BTreeMap<BodyId, String> = dag
@@ -552,6 +619,8 @@ fn evaluate_dag_waves(
     let mut feature_histories: BTreeMap<FeatureId, Vec<EvolutionHistory>> = BTreeMap::new();
     let mut datums = DatumRegistry::default();
     let mut sheet_models: BTreeMap<BodyId, SheetMetalModel> = BTreeMap::new();
+    let mut feature_keys: BTreeMap<FeatureId, ContentHash> = BTreeMap::new();
+    let mut body_keys: BTreeMap<BodyId, ContentHash> = BTreeMap::new();
 
     let mut remaining: Vec<FeatureId> = active_order.to_vec();
     let mut completed: BTreeSet<FeatureId> = BTreeSet::new();
@@ -614,6 +683,52 @@ fn evaluate_dag_waves(
             .unwrap_or(0)
             .saturating_add(1);
 
+        let mut wave_cp_keys: BTreeMap<FeatureId, CheckpointKey> = BTreeMap::new();
+        let mut cached_outputs: BTreeMap<FeatureId, EvalOutput> = BTreeMap::new();
+        let mut miss_wave: Vec<FeatureId> = Vec::with_capacity(wave.len());
+
+        if let Some(st) = store {
+            for &fid in &wave {
+                let node = dag
+                    .nodes
+                    .get(&fid)
+                    .ok_or(FeatureError::MissingFeature(fid))?;
+                let op = ops.get(&fid).ok_or(FeatureError::MissingFeature(fid))?;
+                let touch = feature_touch(op);
+                let feat_hash = hash_feature_op(op, sketch_registry, sketches)?;
+
+                let mut input_hashes: Vec<ContentHash> = Vec::new();
+                for &dep in &node.deps {
+                    if let Some(&h) = feature_keys.get(&dep) {
+                        input_hashes.push(h);
+                    }
+                }
+                for &rbid in &touch.reads {
+                    if let Some(&h) = body_keys.get(&rbid) {
+                        input_hashes.push(h);
+                    }
+                }
+                let cp_key =
+                    CheckpointKey::derive(active_config, rollback, fid, feat_hash, &input_hashes);
+                wave_cp_keys.insert(fid, cp_key);
+
+                if let Some(entry) = st.get_checkpoint(cp_key)?
+                    && let Ok(decoded) = decode_eval_output(&entry.payload)
+                {
+                    cache_stats.cache_hits += 1;
+                    cache_stats.hit_features.insert(fid);
+                    for body in &decoded.updated_bodies {
+                        next_auto_body_id = next_auto_body_id.max(body.id.0.saturating_add(1));
+                    }
+                    cached_outputs.insert(fid, decoded);
+                    continue;
+                }
+                miss_wave.push(fid);
+            }
+        } else {
+            miss_wave.extend_from_slice(&wave);
+        }
+
         let wave_ctx = WaveEvalCtx {
             slots: &slots,
             sketch_registry,
@@ -623,11 +738,13 @@ fn evaluate_dag_waves(
             parallel: cfg.parallel,
         };
 
-        let wave_outputs = if cfg.parallel && wave.len() > 1 {
-            eval_wave_parallel(&wave, ops, &wave_ctx, next_auto_body_id)?
+        let evaluated_misses = if miss_wave.is_empty() {
+            Vec::new()
+        } else if cfg.parallel && miss_wave.len() > 1 {
+            eval_wave_parallel(&miss_wave, ops, &wave_ctx, next_auto_body_id)?
         } else {
-            let mut seq_out = Vec::with_capacity(wave.len());
-            for &fid in &wave {
+            let mut seq_out = Vec::with_capacity(miss_wave.len());
+            for &fid in &miss_wave {
                 let op = ops.get(&fid).ok_or(FeatureError::MissingFeature(fid))?;
                 let out = evaluate_single_feature(fid, op, &wave_ctx, next_auto_body_id)?;
                 for body in &out.updated_bodies {
@@ -638,24 +755,55 @@ fn evaluate_dag_waves(
             seq_out
         };
 
+        let mut miss_map: BTreeMap<FeatureId, EvalOutput> = BTreeMap::new();
+        for out in evaluated_misses {
+            cache_stats.cache_misses += 1;
+            cache_stats.evaluated_features.insert(out.feature_id);
+            if let Some(st) = store
+                && let Some(&cp_key) = wave_cp_keys.get(&out.feature_id)
+                && let Ok(payload) = encode_eval_output(&out)
+            {
+                let _ = st.put_checkpoint(cp_key, payload);
+            }
+            miss_map.insert(out.feature_id, out);
+        }
+
+        let mut wave_outputs = Vec::with_capacity(wave.len());
+        for &fid in &wave {
+            if let Some(out) = cached_outputs
+                .remove(&fid)
+                .or_else(|| miss_map.remove(&fid))
+            {
+                wave_outputs.push(out);
+            }
+        }
+
         for out in wave_outputs {
+            let fid = out.feature_id;
+            let key_hash = wave_cp_keys
+                .get(&fid)
+                .map(CheckpointKey::as_hash)
+                .unwrap_or_else(|| ContentHash::of_bytes(&fid.0.to_le_bytes()));
             for rem_id in out.removed_bodies {
                 slots.remove(&rem_id);
                 sheet_models.remove(&rem_id);
+                body_keys.remove(&rem_id);
             }
             for body in out.updated_bodies {
+                let bid = body.id;
                 let resolved_name = body
                     .name
-                    .or_else(|| body_names.get(&body.id).cloned())
-                    .unwrap_or_else(|| format!("Body {}", body.id));
+                    .or_else(|| body_names.get(&bid).cloned())
+                    .unwrap_or_else(|| format!("Body {bid}"));
                 slots.insert(
-                    body.id,
+                    bid,
                     LiveBodySlot {
                         name: resolved_name,
                         solid: body.solid,
                         history: body.history,
                     },
                 );
+                body_keys.insert(bid, key_hash);
             }
             if let Some(dp) = out.emitted_datum_plane {
                 datums.planes.insert(dp.name.clone(), dp);
@@ -669,8 +817,9 @@ fn evaluate_dag_waves(
             if let Some((bid, sm)) = out.updated_sheet_model {
                 sheet_models.insert(bid, sm);
             }
-            feature_histories.insert(out.feature_id, out.emitted_histories);
-            completed.insert(out.feature_id);
+            feature_histories.insert(fid, out.emitted_histories);
+            feature_keys.insert(fid, key_hash);
+            completed.insert(fid);
         }
 
         remaining = next_remaining;
@@ -2379,6 +2528,84 @@ mod tests {
         let rolled = evaluate_document(&rolled_doc, None, &sketches, &cfg)?;
         assert!(rolled.skipped_features.contains(&FeatureId(3)));
         assert_eq!(rolled.bodies.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_document_with_store_hits_upstream_checkpoints_and_is_bit_identical()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param len = 40 mm\n",
+            "param wid = 20 mm\n",
+            "param ht = 10 mm\n",
+            "param hole_d = 8 mm\n",
+            "body 1 \"Plate\"\n",
+            "body 2 \"Boss\"\n",
+            "feature 1 box \"PlateBox\" body=1 {\n",
+            "    width = len\n",
+            "    depth = wid\n",
+            "    height = ht\n",
+            "}\n",
+            "feature 2 hole \"CenterBore\" body=1 deps=1 {\n",
+            "    on_face = face:1:0:cap_end:0\n",
+            "    diameter = hole_d\n",
+            "}\n",
+            "feature 3 box \"BossBox\" body=2 {\n",
+            "    origin = [5 mm, 5 mm, 10 mm]\n",
+            "    width = 10 mm\n",
+            "    depth = 10 mm\n",
+            "    height = 5 mm\n",
+            "}\n",
+        );
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("calibr_regen_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let db_path = cache_dir.join("regen_cache.redb");
+        let store = ModelStore::open(&db_path)?;
+
+        let doc1 = CstDocument::parse(base_src)?;
+        let sketches = BTreeMap::new();
+        let cfg = EvaluatorConfig::default();
+
+        // 1. Cold run populates all 3 feature checkpoints.
+        let cold1 = evaluate_document(&doc1, None, &sketches, &cfg)?;
+        let (cached1, stats1) = evaluate_document_with_store(&doc1, None, &sketches, &store, &cfg)?;
+        assert_eq!(stats1.cache_hits, 0);
+        assert_eq!(stats1.cache_misses, 3);
+        assert_eq!(cached1.digest, cold1.digest);
+
+        // 2. Downstream parameter edit (hole_d: 8 -> 10 mm) skips upstream PlateBox (1) and BossBox (3).
+        let downstream_src = base_src.replace("param hole_d = 8 mm", "param hole_d = 10 mm");
+        let doc2 = CstDocument::parse(&downstream_src)?;
+        let cold2 = evaluate_document(&doc2, None, &sketches, &cfg)?;
+        let (cached2, stats2) = evaluate_document_with_store(&doc2, None, &sketches, &store, &cfg)?;
+        assert_eq!(stats2.cache_hits, 2);
+        assert_eq!(stats2.cache_misses, 1);
+        assert!(stats2.hit_features.contains(&FeatureId(1)));
+        assert!(stats2.hit_features.contains(&FeatureId(3)));
+        assert!(stats2.evaluated_features.contains(&FeatureId(2)));
+        assert_eq!(cached2.digest, cold2.digest);
+        assert_ne!(cached2.digest, cached1.digest);
+
+        // 3. Upstream parameter edit (len: 40 -> 50 mm) invalidates PlateBox (1) and CenterBore (2),
+        //    while untouched independent body BossBox (3) still hits cache.
+        let upstream_src = downstream_src.replace("param len = 40 mm", "param len = 50 mm");
+        let doc3 = CstDocument::parse(&upstream_src)?;
+        let cold3 = evaluate_document(&doc3, None, &sketches, &cfg)?;
+        let (cached3, stats3) = evaluate_document_with_store(&doc3, None, &sketches, &store, &cfg)?;
+        assert_eq!(stats3.cache_hits, 1);
+        assert_eq!(stats3.cache_misses, 2);
+        assert!(stats3.hit_features.contains(&FeatureId(3)));
+        assert!(stats3.evaluated_features.contains(&FeatureId(1)));
+        assert!(stats3.evaluated_features.contains(&FeatureId(2)));
+        assert_eq!(cached3.digest, cold3.digest);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&cache_dir);
         Ok(())
     }
 }

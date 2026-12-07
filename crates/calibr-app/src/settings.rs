@@ -10,8 +10,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use calibr_axp::{LlmConfig, LlmProviderPreset, RedactedSecret};
 use serde::{Deserialize, Serialize};
 
+use crate::vault;
+
 /// Current persisted settings schema version.
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+/// Minimum allowed context window token budget for an LLM profile.
+pub const MIN_CONTEXT_WINDOW_TOKENS: usize = 4_096;
+
+/// Default context window size in tokens for local Ollama and Blazr profiles.
+const DEFAULT_LOCAL_CONTEXT_WINDOW_TOKENS: usize = 8_192;
+
+/// Default context window size in tokens for Ollama Cloud and Custom profiles.
+const DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS: usize = 32_768;
+
+/// Default context window size in tokens for OpenAI profiles.
+const DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS: usize = 128_000;
 
 /// Default maximum tool-calling rounds for seeded LLM profiles.
 const DEFAULT_MAX_TOOL_ROUNDS: usize = 8;
@@ -82,6 +96,19 @@ pub fn settings_file_path() -> PathBuf {
         }
         std::env::temp_dir().join("calibr").join("settings.json")
     }
+}
+
+/// Returns the OS-native path to the persisted `rkyv` Assistant session archive
+/// (`~/.config/calibr/sessions/default.rkyv` on Linux).
+pub fn default_session_rkyv_path() -> PathBuf {
+    let settings_path = settings_file_path();
+    if let Some(parent) = settings_path.parent() {
+        return parent.join("sessions").join("default.rkyv");
+    }
+    std::env::temp_dir()
+        .join("calibr")
+        .join("sessions")
+        .join("default.rkyv")
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -191,6 +218,9 @@ pub struct LlmProfile {
     /// Maximum number of AXP meta-tool rounds per turn.
     #[serde(default = "default_max_tool_rounds")]
     pub max_tool_rounds: usize,
+    /// Maximum model context window budget in tokens (clamped to `>= 4096`).
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: usize,
 }
 
 impl fmt::Debug for LlmProfile {
@@ -204,6 +234,7 @@ impl fmt::Debug for LlmProfile {
             .field("model", &self.model)
             .field("temperature", &self.temperature)
             .field("max_tool_rounds", &self.max_tool_rounds)
+            .field("context_window_tokens", &self.context_window_tokens)
             .finish()
     }
 }
@@ -334,22 +365,38 @@ impl UserSettings {
             model: profile.model.clone(),
             max_tool_rounds: profile.max_tool_rounds,
             temperature: profile.temperature,
+            context_window_tokens: profile.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS),
             api_key_from_env: key_from_env,
         };
         (config, key_from_env)
     }
 
-    /// Atomically writes settings JSON to `path` with restricted permissions on Unix (`0o700`
-    /// parent directory, `0o600` file).
+    /// Atomically writes scrubbed settings JSON to `path` (`0o700` parent directory, `0o600` file
+    /// on Unix) and stores all non-empty API keys in the sibling encrypted `vault.rkyv`.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        let encoded = serde_json::to_string_pretty(self)
-            .map_err(|err| format!("failed to serialize user settings: {err}"))?;
-
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             create_private_dir_all(parent)?;
         }
+
+        let mut vault_keys = BTreeMap::new();
+        let mut scrubbed = self.clone();
+        for (id, profile) in &mut scrubbed.profiles {
+            let trimmed = profile.api_key.trim();
+            if !trimmed.is_empty() {
+                vault_keys.insert(id.clone(), trimmed.to_owned());
+            }
+            profile.api_key.clear();
+            profile.context_window_tokens =
+                profile.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
+        }
+
+        let vault_path = vault::vault_path_for_settings(path);
+        vault::save_vault_keys(&vault_path, &vault_keys)?;
+
+        let encoded = serde_json::to_string_pretty(&scrubbed)
+            .map_err(|err| format!("failed to serialize user settings: {err}"))?;
 
         let (tmp_path, mut file) = create_unique_temp_sibling(path)?;
         let write_result = (|| -> Result<(), String> {
@@ -387,8 +434,11 @@ impl UserSettings {
         Ok(())
     }
 
-    /// Loads settings from `path`, merging missing default profiles and migrating a legacy
-    /// sibling `copilot.json` once when `path` does not exist.
+    /// Loads settings from `path` and merges decrypted API keys from sibling `vault.rkyv`.
+    ///
+    /// Performs a one-time automatic migration whenever `settings.json` or legacy `copilot.json`
+    /// still contains plaintext API keys, moving them into encrypted `vault.rkyv` and rewriting a
+    /// scrubbed `settings.json`.
     ///
     /// Falls back cleanly to [`UserSettings::default`] if the file is missing or corrupt.
     pub fn load_from_path(path: &Path) -> Self {
@@ -400,6 +450,27 @@ impl UserSettings {
                 return Self::default();
             };
             loaded.merge_missing_defaults();
+
+            let had_plaintext_json_keys = loaded
+                .profiles
+                .values()
+                .any(|profile| !profile.api_key.trim().is_empty());
+
+            let vault_path = vault::vault_path_for_settings(path);
+            if let Ok(vault_keys) = vault::load_vault_keys(&vault_path) {
+                for (id, secret) in vault_keys {
+                    if let Some(profile) = loaded.profiles.get_mut(&id)
+                        && profile.api_key.trim().is_empty()
+                    {
+                        profile.api_key = secret;
+                    }
+                }
+            }
+
+            if had_plaintext_json_keys {
+                let _ = loaded.save_to_path(path);
+            }
+
             return loaded;
         }
 
@@ -420,8 +491,17 @@ impl UserSettings {
                 profile.model = legacy.model;
                 profile.temperature = legacy.temperature;
                 profile.max_tool_rounds = legacy.max_tool_rounds;
+                profile.context_window_tokens =
+                    legacy.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
             }
             settings.active_profile_id = target_id.to_owned();
+            if settings
+                .profiles
+                .values()
+                .any(|profile| !profile.api_key.trim().is_empty())
+            {
+                let _ = settings.save_to_path(path);
+            }
             return settings;
         }
 
@@ -444,6 +524,10 @@ impl UserSettings {
         }
         for (id, profile) in default_profiles() {
             self.profiles.entry(id).or_insert(profile);
+        }
+        for profile in self.profiles.values_mut() {
+            profile.context_window_tokens =
+                profile.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
         }
         if !self.profiles.contains_key(&self.active_profile_id) {
             self.active_profile_id = default_active_profile_id();
@@ -541,6 +625,19 @@ fn profile_id_for_preset(preset: LlmProviderPreset) -> &'static str {
     }
 }
 
+/// Returns the default context window size in tokens for `preset`.
+pub const fn default_context_window_for_preset(preset: LlmProviderPreset) -> usize {
+    match preset {
+        LlmProviderPreset::OllamaLocal | LlmProviderPreset::BlazrLocal => {
+            DEFAULT_LOCAL_CONTEXT_WINDOW_TOKENS
+        }
+        LlmProviderPreset::OllamaCloud | LlmProviderPreset::Custom => {
+            DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS
+        }
+        LlmProviderPreset::OpenAi => DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS,
+    }
+}
+
 fn seed_profile(
     id: &str,
     label: &str,
@@ -557,6 +654,7 @@ fn seed_profile(
         model: model.to_owned(),
         temperature: DEFAULT_TEMPERATURE,
         max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+        context_window_tokens: default_context_window_for_preset(preset),
     }
 }
 
@@ -620,6 +718,10 @@ const fn default_temperature() -> f32 {
 
 const fn default_max_tool_rounds() -> usize {
     DEFAULT_MAX_TOOL_ROUNDS
+}
+
+const fn default_context_window_tokens() -> usize {
+    DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS
 }
 
 const fn default_dark_theme() -> bool {
@@ -828,6 +930,7 @@ mod tests {
             model: "gpt-4.1".to_owned(),
             max_tool_rounds: 6,
             temperature: 0.1,
+            context_window_tokens: default_context_window_for_preset(LlmProviderPreset::OpenAi),
             api_key_from_env: false,
         };
         let encoded = serde_json::to_string_pretty(&legacy)
@@ -850,6 +953,119 @@ mod tests {
             .map_err(|err| format!("failed to write corrupt settings: {err}"))?;
         let recovered = UserSettings::load_from_path(&settings_path);
         assert_eq!(recovered, UserSettings::default());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_save_scrubs_json_and_persists_keys_in_encrypted_vault() -> Result<(), String> {
+        let dir = unique_test_dir("vault-scrub")?;
+        let settings_path = dir.join("settings.json");
+        let vault_path = vault::vault_path_for_settings(&settings_path);
+        let secret = "sk-live-calibr-never-in-json-777";
+
+        let mut settings = UserSettings {
+            active_profile_id: "openai".to_owned(),
+            ..UserSettings::default()
+        };
+        if let Some(profile) = settings.profiles.get_mut("openai") {
+            profile.api_key = secret.to_owned();
+            profile.context_window_tokens = 64_000;
+        }
+        if let Some(local) = settings.profiles.get_mut("ollama_local") {
+            local.context_window_tokens = 1_024;
+        }
+
+        settings.save_to_path(&settings_path)?;
+
+        let json_text = fs::read_to_string(&settings_path)
+            .map_err(|err| format!("failed to read settings json: {err}"))?;
+        assert!(
+            !json_text.contains(secret),
+            "settings.json on disk must never contain plaintext API keys"
+        );
+
+        assert!(vault_path.exists(), "encrypted vault.rkyv must exist");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let vault_meta = fs::metadata(&vault_path)
+                .map_err(|err| format!("failed to stat vault.rkyv: {err}"))?;
+            assert_eq!(vault_meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        let vault_bytes = fs::read(&vault_path)
+            .map_err(|err| format!("failed to read vault.rkyv bytes: {err}"))?;
+        assert!(
+            !vault_bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes()),
+            "vault.rkyv on disk must never contain raw plaintext API key bytes"
+        );
+
+        let loaded = UserSettings::load_from_path(&settings_path);
+        let openai = loaded
+            .profiles
+            .get("openai")
+            .ok_or_else(|| "missing openai profile".to_owned())?;
+        assert_eq!(openai.api_key, secret);
+        assert_eq!(openai.context_window_tokens, 64_000);
+
+        let local = loaded
+            .profiles
+            .get("ollama_local")
+            .ok_or_else(|| "missing ollama_local profile".to_owned())?;
+        assert_eq!(local.context_window_tokens, MIN_CONTEXT_WINDOW_TOKENS);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_migrates_plaintext_json_key_into_vault() -> Result<(), String> {
+        let dir = unique_test_dir("plaintext-migration")?;
+        let settings_path = dir.join("settings.json");
+        let vault_path = vault::vault_path_for_settings(&settings_path);
+        let legacy_secret = "ollama-legacy-plaintext-key-42";
+
+        let mut raw_settings = UserSettings {
+            active_profile_id: "ollama_cloud".to_owned(),
+            ..UserSettings::default()
+        };
+        if let Some(profile) = raw_settings.profiles.get_mut("ollama_cloud") {
+            profile.api_key = legacy_secret.to_owned();
+        }
+        let raw_json = serde_json::to_string_pretty(&raw_settings)
+            .map_err(|err| format!("failed to serialize raw plaintext settings: {err}"))?;
+        fs::write(&settings_path, &raw_json)
+            .map_err(|err| format!("failed to write raw plaintext settings: {err}"))?;
+
+        let loaded = UserSettings::load_from_path(&settings_path);
+        let cloud = loaded
+            .profiles
+            .get("ollama_cloud")
+            .ok_or_else(|| "missing ollama_cloud profile".to_owned())?;
+        assert_eq!(cloud.api_key, legacy_secret);
+
+        let scrubbed_json = fs::read_to_string(&settings_path)
+            .map_err(|err| format!("failed to read migrated settings.json: {err}"))?;
+        assert!(
+            !scrubbed_json.contains(legacy_secret),
+            "settings.json must be scrubbed after plaintext migration"
+        );
+        assert!(
+            vault_path.exists(),
+            "vault.rkyv must be created during plaintext migration"
+        );
+
+        let reloaded = UserSettings::load_from_path(&settings_path);
+        let reloaded_cloud = reloaded
+            .profiles
+            .get("ollama_cloud")
+            .ok_or_else(|| "missing ollama_cloud profile on reload".to_owned())?;
+        assert_eq!(reloaded_cloud.api_key, legacy_secret);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

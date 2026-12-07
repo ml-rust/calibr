@@ -13,7 +13,7 @@ use dioxus_native::winit::window::Window;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::state::{
     ConnectionStatus, CopilotMessage, CopilotPlaybookKind, CopilotTab, PopupDragMode,
-    PopupDragState, StudioState, ToolTraceEntry,
+    PopupDragState, StudioState, ToolTraceEntry, format_token_count,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -180,7 +180,16 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
         if prompt.is_empty() || state.read().copilot.is_running {
             return;
         }
-        dispatch_assistant_turn(state, active_cancel, prompt);
+        dispatch_assistant_turn(state, bridge, active_cancel, prompt);
+    };
+
+    let context_meter_text = copilot.context_meter_label();
+    let context_meter_class = if copilot.context_percent >= 80 {
+        "assistant-context-meter mono is-high"
+    } else if copilot.context_percent >= 65 {
+        "assistant-context-meter mono is-warn"
+    } else {
+        "assistant-context-meter mono"
     };
 
     rsx! {
@@ -481,6 +490,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                     }
                                 }
                             }
+                            div { class: "assistant-vault-badge", "Stored encrypted in vault.rkyv" }
                         }
 
                         div { class: "assistant-field-group",
@@ -503,6 +513,38 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                         p.model = val;
                                     }
                                     app.copilot.connection_status = ConnectionStatus::Idle;
+                                    app.copilot.settings_feedback = None;
+                                },
+                            }
+                        }
+
+                        div { class: "assistant-field-group",
+                            span { class: "field-label", "Context Limit (tokens)" }
+                            input {
+                                class: "field-input mono",
+                                r#type: "text",
+                                value: if copilot.context_limit_draft.is_empty() {
+                                    prof.context_window_tokens.to_string()
+                                } else {
+                                    copilot.context_limit_draft.clone()
+                                },
+                                onfocus: move |_| {
+                                    state.write().text_input_focused = true;
+                                },
+                                onblur: move |_| {
+                                    state.write().text_input_focused = false;
+                                },
+                                oninput: move |evt: FormEvent| {
+                                    let val = evt.value();
+                                    let mut app = state.write();
+                                    app.copilot.context_limit_draft = val.clone();
+                                    if let Ok(parsed) = val.trim().parse::<usize>() {
+                                        let id = app.copilot.settings.active_profile_id.clone();
+                                        if let Some(p) = app.copilot.settings.profiles.get_mut(&id) {
+                                            p.context_window_tokens = parsed;
+                                        }
+                                        app.copilot.sync_context_limit_from_settings();
+                                    }
                                     app.copilot.settings_feedback = None;
                                 },
                             }
@@ -602,16 +644,36 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             "@sketch"
                         }
                     }
-                    button {
-                        class: "assistant-hdr-btn",
-                        title: "Start a new conversation thread",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.assistant_new_thread();
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "New Thread"
+                    div { class: "assistant-header-actions",
+                        span {
+                            class: "{context_meter_class}",
+                            title: "Context window usage ({copilot.compacted_count} compactions)",
+                            "{context_meter_text}"
+                        }
+                        button {
+                            class: "assistant-hdr-btn",
+                            title: "Compact older turns into narrative memory",
+                            disabled: copilot.is_running || copilot.is_compacting,
+                            onclick: move |_| {
+                                dispatch_assistant_compact(state);
+                            },
+                            if copilot.is_compacting { "Compacting..." } else { "Compact" }
+                        }
+                        button {
+                            class: "assistant-hdr-btn",
+                            title: "Start a new conversation thread",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.assistant_new_thread();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "New Thread"
+                        }
                     }
+                }
+
+                if let Some(ref note) = copilot.context_note {
+                    div { class: "assistant-compact-note mono", "{note}" }
                 }
 
                 // Attached sidebar drag/click @mention chips
@@ -981,21 +1043,120 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     }
 }
 
-/// Spawns a non-blocking BYOK LLM turn onto `shared_axp_tokio_rt()` and drains
-/// [`calibr_axp::CopilotStreamEvent`] updates onto the Dioxus UI thread via `spawn`.
+#[cfg(not(target_arch = "wasm32"))]
+fn format_worker_label(worker: &str) -> String {
+    match worker.trim() {
+        "modeler" => "Worker: Modeler".to_owned(),
+        "analyst_and_mfg" => "Worker: Analyst & Mfg".to_owned(),
+        other if !other.is_empty() => format!("Worker: {other}"),
+        _ => "Worker".to_owned(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn truncate_worker_task(task: &str, max_chars: usize) -> String {
+    let trimmed = task.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TurnCompletionSync {
+    budget: calibr_axp::ContextBudgetStatus,
+    updated_cst: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn ensure_persistent_runtime(
+    guard: &mut Option<crate::state::PersistentAssistantRuntime>,
+    doc: calibr::model::CstDocument,
+    doc_cst: String,
+    workspace_root: std::path::PathBuf,
+) -> Result<&mut crate::state::PersistentAssistantRuntime, String> {
+    use axp_proto::EnforcementTier;
+    use calibr_axp::{AssistantHarness, CalibrAxpHost};
+
+    if guard.is_none() {
+        let host =
+            CalibrAxpHost::new(doc, None).map_err(|err| format!("AXP host init failed: {err}"))?;
+        let (session_id, _token) = host
+            .open_ai_session(&workspace_root, EnforcementTier::DevNone, None)
+            .await
+            .map_err(|err| format!("AXP session failed: {err}"))?;
+        let session_path = crate::settings::default_session_rkyv_path();
+        let harness = if session_path.exists() {
+            AssistantHarness::load_session_rkyv(&session_path)
+                .unwrap_or_else(|_| AssistantHarness::new())
+        } else {
+            AssistantHarness::new()
+        };
+        *guard = Some(crate::state::PersistentAssistantRuntime {
+            host,
+            session_id,
+            harness,
+            session_path,
+            workspace_root,
+            last_synced_cst: doc_cst,
+        });
+    } else if let Some(rt_state) = guard.as_mut() {
+        if rt_state.workspace_root != workspace_root {
+            rt_state
+                .host
+                .set_workspace_root(workspace_root.clone())
+                .await;
+            rt_state.workspace_root = workspace_root;
+        }
+        if doc_cst != rt_state.last_synced_cst {
+            let _ = rt_state.host.close_session(&rt_state.session_id);
+            let host = CalibrAxpHost::new(doc, None)
+                .map_err(|err| format!("AXP host re-sync failed: {err}"))?;
+            let (session_id, _token) = host
+                .open_ai_session(&rt_state.workspace_root, EnforcementTier::DevNone, None)
+                .await
+                .map_err(|err| format!("AXP session re-sync failed: {err}"))?;
+            rt_state.host = host;
+            rt_state.session_id = session_id;
+            rt_state.last_synced_cst = doc_cst;
+        }
+    }
+
+    guard
+        .as_mut()
+        .ok_or_else(|| "Assistant runtime initialization failed".to_owned())
+}
+
+/// Spawns a non-blocking BYOK LLM turn onto `shared_axp_tokio_rt()` using the persistent
+/// `CalibrAxpHost` + `AssistantHarness`, drains [`calibr_axp::CopilotStreamEvent`] updates onto
+/// the Dioxus UI thread, persists `default.rkyv`, and performs bidirectional CAD sync.
 #[cfg(not(target_arch = "wasm32"))]
 fn dispatch_assistant_turn(
     mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
     mut active_cancel: Signal<Option<Arc<AtomicBool>>>,
     prompt: String,
 ) {
-    use axp_proto::EnforcementTier;
-    use calibr_axp::{CalibrAxpHost, CopilotStreamEvent};
+    use calibr_axp::CopilotStreamEvent;
 
-    let (doc, config, history, selection, active_sketch, drawing_sheet, context_header) = {
+    let (
+        assistant_runtime,
+        doc,
+        doc_cst,
+        workspace_root,
+        config,
+        selection,
+        active_sketch,
+        drawing_sheet,
+        context_header,
+    ) = {
         let mut app = state.write();
-        let history = app.build_axp_chat_history();
         let context_header = app.assistant_active_context_summary();
+        let workspace_root = app.assistant_workspace_root();
         app.copilot.messages.push(CopilotMessage {
             is_user: true,
             text: prompt.clone(),
@@ -1018,10 +1179,13 @@ fn dispatch_assistant_turn(
         let sheet = app.last_eval.as_deref().and_then(|ev| {
             crate::document::build_hlr_drawing_sheet_from_eval(ev, &app.doc_title).ok()
         });
+        let doc_cst = app.history.doc.to_canonical_text();
         (
+            Arc::clone(&app.assistant_runtime),
             app.history.doc.clone(),
+            doc_cst,
+            workspace_root,
             cfg,
-            history,
             sel,
             sk,
             sheet,
@@ -1034,6 +1198,7 @@ fn dispatch_assistant_turn(
     active_cancel.set(Some(Arc::clone(&cancel_flag)));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CopilotStreamEvent>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<TurnCompletionSync>();
     let rt = match crate::state::shared_axp_tokio_rt() {
         Ok(rt) => rt,
         Err(err) => {
@@ -1051,45 +1216,46 @@ fn dispatch_assistant_turn(
 
     let worker_cancel = Arc::clone(&cancel_flag);
     rt.spawn(async move {
-        let host = match CalibrAxpHost::new(doc, None) {
-            Ok(h) => h,
-            Err(err) => {
-                let _ = tx.send(CopilotStreamEvent::Error(format!(
-                    "AXP host init failed: {err}"
-                )));
-                return;
-            }
-        };
-        host.engine().set_selection(selection).await;
+        let mut guard = assistant_runtime.lock().await;
+        let rt_state =
+            match ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root).await {
+                Ok(rt_state) => rt_state,
+                Err(err) => {
+                    let _ = tx.send(CopilotStreamEvent::Error(err));
+                    return;
+                }
+            };
+
+        rt_state.host.engine().set_selection(selection).await;
         if let Some(sk) = active_sketch {
-            host.engine().set_sketch("active", sk).await;
+            rt_state.host.engine().set_sketch("active", sk).await;
         }
-        host.engine().set_drawing_sheet(drawing_sheet).await;
+        rt_state
+            .host
+            .engine()
+            .set_drawing_sheet(drawing_sheet)
+            .await;
 
-        let (sid, _token) = match host
-            .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = tx.send(CopilotStreamEvent::Error(format!(
-                    "AXP session failed: {err}"
-                )));
-                return;
-            }
-        };
-
-        let _ = host
-            .chat_with_byok_llm_stream(
-                &sid,
+        let _ = rt_state
+            .harness
+            .chat_turn(
+                &rt_state.host,
+                &rt_state.session_id,
                 &config,
-                &history,
                 &contextualized_prompt,
                 &worker_cancel,
                 Some(&tx),
             )
             .await;
-        let _ = host.close_session(&sid);
+
+        let _ = rt_state.harness.save_session_rkyv(&rt_state.session_path);
+        let budget = rt_state.harness.context_usage(&config);
+        let updated_cst = rt_state.host.current_cst_source().await;
+        rt_state.last_synced_cst = updated_cst.clone();
+        let _ = done_tx.send(TurnCompletionSync {
+            budget,
+            updated_cst,
+        });
     });
 
     dioxus_native::prelude::spawn(async move {
@@ -1136,6 +1302,77 @@ fn dispatch_assistant_turn(
                         });
                     }
                 }
+                CopilotStreamEvent::WorkerStarted { worker, task } => {
+                    let base = format_worker_label(&worker);
+                    let preview = truncate_worker_task(&task, 42);
+                    let label = if preview.is_empty() {
+                        base
+                    } else {
+                        format!("{base} · {preview}")
+                    };
+                    app.copilot.active_tool_traces.push(ToolTraceEntry {
+                        tool: label,
+                        detail: task,
+                        done: false,
+                        ok: true,
+                        elapsed_ms: 0,
+                        summary: String::new(),
+                        expanded: false,
+                    });
+                }
+                CopilotStreamEvent::WorkerFinished {
+                    worker,
+                    ok,
+                    summary,
+                } => {
+                    let base = format_worker_label(&worker);
+                    let prefix = format!("{base} ·");
+                    if let Some(existing) = app
+                        .copilot
+                        .active_tool_traces
+                        .iter_mut()
+                        .rev()
+                        .find(|t| !t.done && (t.tool == base || t.tool.starts_with(&prefix)))
+                    {
+                        existing.done = true;
+                        existing.ok = ok;
+                        existing.summary = summary;
+                    } else {
+                        app.copilot.active_tool_traces.push(ToolTraceEntry {
+                            tool: base,
+                            detail: String::new(),
+                            done: true,
+                            ok,
+                            elapsed_ms: 0,
+                            summary,
+                            expanded: false,
+                        });
+                    }
+                }
+                CopilotStreamEvent::ContextCompacted {
+                    before_tokens,
+                    after_tokens,
+                    turns_folded,
+                } => {
+                    let limit = app.copilot.context_limit_tokens;
+                    let next_count = app.copilot.compacted_count.saturating_add(1);
+                    app.copilot
+                        .update_context_budget(after_tokens, limit, next_count);
+                    let note = if turns_folded > 0 {
+                        format!(
+                            "Compacted {} -> {} tokens ({turns_folded} turns folded)",
+                            format_token_count(before_tokens),
+                            format_token_count(after_tokens),
+                        )
+                    } else {
+                        format!(
+                            "Compacted {} -> {} tokens",
+                            format_token_count(before_tokens),
+                            format_token_count(after_tokens),
+                        )
+                    };
+                    app.copilot.context_note = Some(note);
+                }
                 CopilotStreamEvent::AssistantReply { reply, .. } => {
                     let traces = std::mem::take(&mut app.copilot.active_tool_traces);
                     app.copilot.messages.push(CopilotMessage {
@@ -1165,7 +1402,25 @@ fn dispatch_assistant_turn(
                 }
             }
         }
+
+        let sync = done_rx.await.ok();
         let mut app = state.write();
+        if let Some(sync) = sync {
+            app.copilot.update_context_budget(
+                sync.budget.used_tokens,
+                sync.budget.limit_tokens,
+                sync.budget.compacted_count,
+            );
+            match app.sync_document_from_assistant_cst(&sync.updated_cst) {
+                Ok(true) => {
+                    sync_bridge(&bridge.read(), &app);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    app.toast = Some((true, format!("CAD sync failed: {err}")));
+                }
+            }
+        }
         app.copilot.is_running = false;
         active_cancel.set(None);
     });
@@ -1174,6 +1429,7 @@ fn dispatch_assistant_turn(
 #[cfg(target_arch = "wasm32")]
 fn dispatch_assistant_turn(
     mut state: Signal<StudioState>,
+    _bridge: CopyValue<SharedViewportBridge>,
     _active_cancel: Signal<Option<Arc<AtomicBool>>>,
     prompt: String,
 ) {
@@ -1181,6 +1437,100 @@ fn dispatch_assistant_turn(
     if let Err(err) = app.copilot_submit_prompt(&prompt) {
         app.toast = Some((true, format!("{err}")));
     }
+}
+
+/// Triggers an asynchronous manual context compaction (`AssistantHarness::compact_now`)
+/// without blocking the Dioxus UI thread and persists `default.rkyv`.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
+    let (assistant_runtime, doc, doc_cst, workspace_root, config) = {
+        let mut app = state.write();
+        if app.copilot.is_running || app.copilot.is_compacting {
+            return;
+        }
+        app.copilot.is_compacting = true;
+        let (cfg, _) = app.copilot.settings.effective_llm_config();
+        let workspace_root = app.assistant_workspace_root();
+        let doc_cst = app.history.doc.to_canonical_text();
+        (
+            Arc::clone(&app.assistant_runtime),
+            app.history.doc.clone(),
+            doc_cst,
+            workspace_root,
+            cfg,
+        )
+    };
+
+    let rt = match crate::state::shared_axp_tokio_rt() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut app = state.write();
+            app.copilot.is_compacting = false;
+            app.copilot.context_note = Some(format!("Compact failed: {err}"));
+            return;
+        }
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<
+        Result<
+            (
+                calibr_axp::ContextBudgetStatus,
+                calibr_axp::CompactionReport,
+            ),
+            String,
+        >,
+    >();
+    rt.spawn(async move {
+        let mut guard = assistant_runtime.lock().await;
+        let outcome = async {
+            let rt_state =
+                ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root).await?;
+            let report = rt_state
+                .harness
+                .compact_now(&config)
+                .await
+                .map_err(|err| err.to_string())?;
+            let _ = rt_state.harness.save_session_rkyv(&rt_state.session_path);
+            let budget = rt_state.harness.context_usage(&config);
+            Ok((budget, report))
+        }
+        .await;
+        let _ = tx.send(outcome);
+    });
+
+    dioxus_native::prelude::spawn(async move {
+        let res = rx.await;
+        let mut app = state.write();
+        app.copilot.is_compacting = false;
+        match res {
+            Ok(Ok((budget, report))) => {
+                app.copilot.update_context_budget(
+                    budget.used_tokens,
+                    budget.limit_tokens,
+                    budget.compacted_count,
+                );
+                if report.skipped {
+                    app.copilot.context_note = Some("Nothing to compact yet.".to_owned());
+                } else {
+                    app.copilot.context_note = Some(format!(
+                        "Compacted {} -> {} tokens",
+                        format_token_count(report.before_tokens),
+                        format_token_count(report.after_tokens),
+                    ));
+                }
+            }
+            Ok(Err(err)) => {
+                app.copilot.context_note = Some(format!("Compact failed: {err}"));
+            }
+            Err(_) => {}
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
+    state.write().copilot.context_note =
+        Some("Context compaction unavailable in wasm32.".to_owned());
 }
 
 /// Spawns a non-blocking `calibr_axp::test_connection` probe onto `shared_axp_tokio_rt()`.

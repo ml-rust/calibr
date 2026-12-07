@@ -1550,6 +1550,53 @@
   color: var(--text-primary);
 }
 
+.assistant-hdr-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.assistant-header-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.assistant-context-meter {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.assistant-context-meter.is-warn {
+  border-color: var(--warning);
+  background-color: var(--warning-soft);
+  color: var(--warning);
+}
+
+.assistant-context-meter.is-high {
+  border-color: var(--cut-coral);
+  background-color: var(--cut-soft);
+  color: var(--cut-coral);
+}
+
+.assistant-compact-note {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
 .assistant-status-pill {
   padding: 1px 6px;
   border-radius: var(--radius-pill);
@@ -1938,6 +1985,12 @@
   border-radius: var(--radius-pill);
   background-color: var(--info-soft);
   color: var(--info);
+}
+
+.assistant-vault-badge {
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-top: 2px;
 }
 
 .assistant-key-box {

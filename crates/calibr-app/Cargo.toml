@@ -20,6 +20,7 @@ path = "src/bin/calibr_screenshots.rs"
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
 anyrender_vello_gpu = "0.12"
+blake3 = { workspace = true }
 blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }
 blitz-paint = { version = "=0.3.0-beta.6", features = ["custom-widget"] }
 blitz-traits = "=0.3.0-beta.6"
@@ -35,6 +36,7 @@ numr = { workspace = true, features = ["wgpu", "wgpu-raw-interop"] }
 peniko = "0.6"
 png = { workspace = true }
 rfd = "0.17"
+rkyv = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

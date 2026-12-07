@@ -7,6 +7,7 @@ pub mod scenes;
 pub mod screenshots;
 pub mod settings;
 pub mod state;
+pub mod vault;
 pub mod viewport_bridge;
 
 pub use components::{

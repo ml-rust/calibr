@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
-use axp_proto::EnforcementTier;
+use axp_proto::{EnforcementTier, SessionId};
 use cadr::brep::{
     BrepModel, EdgeId, FaceId, LocalRole, Profile2d, ProfileSegment2d, SolidId, TessellationLod,
 };
@@ -47,7 +47,7 @@ use calibr::view::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
-    CalibrAxpHost, ChatTurn, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
+    AssistantHarness, CalibrAxpHost, ChatTurn, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
     STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW, SelectionSummary,
     build_loopback_router, validate_base_url,
 };
@@ -65,7 +65,9 @@ use crate::document::{
     open_session_model_store, tessellated_to_half_edge, upsert_param_patch,
 };
 use crate::error::AppError;
-use crate::settings::{PopupGeometry, UserSettings};
+use crate::settings::{
+    MIN_CONTEXT_WINDOW_TOKENS, PopupGeometry, UserSettings, default_session_rkyv_path,
+};
 use crate::viewport_bridge::shared_numr_wgpu_client;
 
 /// Top-bar Row 1 height in logical pixels.
@@ -993,6 +995,49 @@ impl CopilotPlaybookKind {
     }
 }
 
+/// Persistent in-process AXP host and stateful [`AssistantHarness`] held across Assistant turns.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PersistentAssistantRuntime {
+    /// Persistent in-process AXP host owning the authoritative CAD session engine.
+    pub host: CalibrAxpHost,
+    /// Active AXP session identifier opened on `host`.
+    pub session_id: SessionId,
+    /// Stateful blackboard, specialist worker, compaction, and `rkyv` persistence harness.
+    pub harness: AssistantHarness,
+    /// On-disk `rkyv` session archive path (`~/.config/calibr/sessions/default.rkyv`).
+    pub session_path: PathBuf,
+    /// Workspace root directory currently configured on `host`.
+    pub workspace_root: PathBuf,
+    /// Canonical `.calibr` CST source text last synchronized with `StudioState`.
+    pub last_synced_cst: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for PersistentAssistantRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentAssistantRuntime")
+            .field("session_id", &self.session_id)
+            .field("session_path", &self.session_path)
+            .field("workspace_root", &self.workspace_root)
+            .field("turns", &self.harness.turns.len())
+            .finish()
+    }
+}
+
+/// Formats a token count into a compact human-readable label (for example `4.2k`, `32k`, `512`).
+#[must_use]
+pub fn format_token_count(tokens: usize) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let k = (tokens as f64) / 1_000.0;
+    if tokens.is_multiple_of(1_000) || (k - k.round()).abs() < 0.05 {
+        format!("{:.0}k", k.round())
+    } else {
+        format!("{k:.1}k")
+    }
+}
+
 /// Complete state of the floating / detachable AI-native Assistant panel.
 #[derive(Debug, Clone)]
 pub struct CopilotState {
@@ -1014,6 +1059,8 @@ pub struct CopilotState {
     pub detached_endpoint: Option<String>,
     /// Whether an asynchronous BYOK LLM turn is currently running.
     pub is_running: bool,
+    /// Whether an asynchronous manual context compaction is currently running.
+    pub is_compacting: bool,
     /// Live tool-call trace pills emitted during an in-flight turn.
     pub active_tool_traces: Vec<ToolTraceEntry>,
     /// Whether the `@mention` picker popover above the input bar is open.
@@ -1032,16 +1079,35 @@ pub struct CopilotState {
     pub api_key_editing: bool,
     /// Temporary draft text while replacing the API key.
     pub api_key_draft: String,
+    /// Draft string for the Settings `Context Limit (tokens)` numeric input.
+    pub context_limit_draft: String,
     /// Asynchronous `Test Connection` status displayed in the Settings tab.
     pub connection_status: ConnectionStatus,
     /// Inline feedback banner `(is_error, message)` in the Settings tab.
     pub settings_feedback: Option<(bool, String)>,
     /// Clickable `@mention` chips attached to the active chat context via sidebar drag or `@` click.
     pub attached_mentions: Vec<String>,
+    /// Current estimated or provider-reported context tokens used in the active thread.
+    pub context_used_tokens: usize,
+    /// Configured context window limit in tokens for the active provider profile.
+    pub context_limit_tokens: usize,
+    /// Current context window utilization percentage (`0..=100`).
+    pub context_percent: u8,
+    /// Total number of context compactions completed in the active thread.
+    pub compacted_count: u32,
+    /// Subtle status note displayed after automatic or manual context compaction.
+    pub context_note: Option<String>,
 }
 
 impl Default for CopilotState {
     fn default() -> Self {
+        let settings = UserSettings::default();
+        let limit = settings
+            .profiles
+            .get(&settings.active_profile_id)
+            .map_or(MIN_CONTEXT_WINDOW_TOKENS, |p| {
+                p.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS)
+            });
         Self {
             open: false,
             active_tab: CopilotTab::Chat,
@@ -1052,19 +1118,66 @@ impl Default for CopilotState {
             detached: false,
             detached_endpoint: None,
             is_running: false,
+            is_compacting: false,
             active_tool_traces: Vec::new(),
             mention_picker_open: false,
             prompt_history: Vec::new(),
             prompt_history_idx: None,
             unsent_draft: String::new(),
-            settings: UserSettings::default(),
+            settings,
             api_key_revealed: false,
             api_key_editing: false,
             api_key_draft: String::new(),
+            context_limit_draft: String::new(),
             connection_status: ConnectionStatus::Idle,
             settings_feedback: None,
             attached_mentions: Vec::new(),
+            context_used_tokens: 0,
+            context_limit_tokens: limit,
+            context_percent: 0,
+            compacted_count: 0,
+            context_note: None,
         }
+    }
+}
+
+impl CopilotState {
+    /// Formats the compact live context meter label (for example `"4.2k / 32k · 13%"`).
+    #[must_use]
+    pub fn context_meter_label(&self) -> String {
+        format!(
+            "{} / {} · {}%",
+            format_token_count(self.context_used_tokens),
+            format_token_count(self.context_limit_tokens.max(MIN_CONTEXT_WINDOW_TOKENS)),
+            self.context_percent,
+        )
+    }
+
+    /// Updates live context window utilization metrics and clamps `context_percent` to `0..=100`.
+    pub fn update_context_budget(
+        &mut self,
+        used_tokens: usize,
+        limit_tokens: usize,
+        compacted_count: u32,
+    ) {
+        let limit = limit_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
+        let pct = used_tokens.saturating_mul(100) / limit;
+        self.context_used_tokens = used_tokens;
+        self.context_limit_tokens = limit;
+        self.context_percent = u8::try_from(pct.min(100)).unwrap_or(100);
+        self.compacted_count = compacted_count;
+    }
+
+    /// Synchronizes `context_limit_tokens` and `context_percent` from the active settings profile.
+    pub fn sync_context_limit_from_settings(&mut self) {
+        let limit = self
+            .settings
+            .profiles
+            .get(&self.settings.active_profile_id)
+            .map_or(MIN_CONTEXT_WINDOW_TOKENS, |p| {
+                p.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS)
+            });
+        self.update_context_budget(self.context_used_tokens, limit, self.compacted_count);
     }
 }
 
@@ -1805,6 +1918,9 @@ pub struct StudioState {
     pub converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
     /// Toggleable floating AI-native Assistant state (`Chat`, `Playbooks`, `Settings`, `@mentions`, `dry_run` preview).
     pub copilot: CopilotState,
+    /// Persistent in-process `CalibrAxpHost` + `AssistantHarness` runtime shared across turns.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub assistant_runtime: Arc<tokio::sync::Mutex<Option<PersistentAssistantRuntime>>>,
     /// Active sidebar entity being dragged toward the Assistant chat drop zone, if any.
     pub sidebar_drag_item: Option<SidebarDragItem>,
     /// `true` while any text/URL/key `<input>` has keyboard focus (suppresses single-key CAD shortcuts).
@@ -1921,6 +2037,8 @@ impl Default for StudioState {
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),
             copilot: CopilotState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant_runtime: Arc::new(tokio::sync::Mutex::new(None)),
             sidebar_drag_item: None,
             text_input_focused: false,
             show_start_hub: false,
@@ -1960,6 +2078,7 @@ impl StudioState {
         state.copilot.popup = popup;
         state.copilot.prompt_history = settings.studio.prompt_history.clone();
         state.copilot.settings = settings;
+        state.copilot.sync_context_limit_from_settings();
         state
     }
 
@@ -7605,7 +7724,53 @@ impl StudioState {
         let _ = self.copilot.settings.save_default();
     }
 
-    /// Starts a fresh Assistant conversation thread without closing the popup.
+    /// Returns the workspace root directory for the Assistant (open project file's parent
+    /// directory, falling back to the current working directory).
+    #[must_use]
+    pub fn assistant_workspace_root(&self) -> PathBuf {
+        self.history
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Synchronizes `StudioState` from canonical `.calibr` CST text produced by the persistent
+    /// Assistant `CalibrAxpHost`, re-parsing and rebuilding the 3D scene, feature tree, and
+    /// parameter table when the CST differs from the active document.
+    ///
+    /// Returns `Ok(true)` when the document changed and was rebuilt, or `Ok(false)` if unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if parsing or parametric evaluation fails.
+    pub fn sync_document_from_assistant_cst(&mut self, cst_source: &str) -> Result<bool, AppError> {
+        if cst_source == self.history.doc.to_canonical_text() {
+            return Ok(false);
+        }
+        let parsed = CstDocument::parse(cst_source)?;
+        self.history.doc = parsed;
+        self.history.dirty = true;
+        self.sync_configs_from_doc();
+        self.last_eval = None;
+        self.last_eval_digest = None;
+        self.sync_params_from_history();
+        if !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        } else {
+            self.features.clear();
+            self.bodies.clear();
+            self.scene.bodies.clear();
+            self.bump_geometry_revision();
+        }
+        Ok(true)
+    }
+
+    /// Starts a fresh Assistant conversation thread without closing the popup,
+    /// resetting the persistent harness session and removing `default.rkyv`.
     pub fn assistant_new_thread(&mut self) {
         self.copilot.messages.clear();
         self.copilot.active_tool_traces.clear();
@@ -7613,7 +7778,32 @@ impl StudioState {
         self.copilot.mention_picker_open = false;
         self.copilot.prompt_history_idx = None;
         self.copilot.unsent_draft.clear();
+        self.copilot.context_note = None;
+        self.copilot
+            .update_context_budget(0, self.copilot.context_limit_tokens, 0);
+        self.copilot.sync_context_limit_from_settings();
         self.copilot_discard_pending_patch();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let session_path = default_session_rkyv_path();
+            let _ = std::fs::remove_file(&session_path);
+            if let Ok(mut guard) = self.assistant_runtime.try_lock() {
+                if let Some(rt_state) = guard.as_mut() {
+                    rt_state.harness = AssistantHarness::new();
+                    let _ = std::fs::remove_file(&rt_state.session_path);
+                }
+            } else if let Ok(rt) = shared_axp_tokio_rt() {
+                let runtime_arc = Arc::clone(&self.assistant_runtime);
+                rt.spawn(async move {
+                    let mut guard = runtime_arc.lock().await;
+                    if let Some(rt_state) = guard.as_mut() {
+                        rt_state.harness = AssistantHarness::new();
+                        let _ = std::fs::remove_file(&rt_state.session_path);
+                    }
+                });
+            }
+        }
     }
 
     /// Returns a concise label for the currently active Studio item shown in the Assistant context bar.
@@ -7923,8 +8113,10 @@ impl StudioState {
             self.copilot.api_key_revealed = false;
             self.copilot.api_key_editing = false;
             self.copilot.api_key_draft.clear();
+            self.copilot.context_limit_draft.clear();
             self.copilot.connection_status = ConnectionStatus::Idle;
             self.copilot.settings_feedback = None;
+            self.copilot.sync_context_limit_from_settings();
         }
     }
 
@@ -7944,10 +8136,25 @@ impl StudioState {
             self.copilot.api_key_revealed = false;
             self.copilot.api_key_draft.clear();
         }
+        if let Some(profile) = self.copilot.settings.profiles.get_mut(&active_id) {
+            let draft = self.copilot.context_limit_draft.trim();
+            if !draft.is_empty() {
+                let parsed = draft.parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid Context Limit `{draft}`: expected integer >= {MIN_CONTEXT_WINDOW_TOKENS}"
+                    )
+                })?;
+                profile.context_window_tokens = parsed;
+            }
+            profile.context_window_tokens =
+                profile.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
+            self.copilot.context_limit_draft = profile.context_window_tokens.to_string();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(profile) = self.copilot.settings.profiles.get(&active_id) {
             validate_base_url(&profile.base_url).map_err(|err| err.to_string())?;
         }
+        self.copilot.sync_context_limit_from_settings();
         self.copilot.popup.open = self.copilot.open;
         self.copilot.settings.copilot_popup = self.copilot.popup;
         self.copilot.settings.studio.prompt_history = self.copilot.prompt_history.clone();
@@ -10321,6 +10528,61 @@ mod tests {
             assert!(!summary.contains("notes.txt"));
             let _ = std::fs::remove_dir_all(&temp_dir);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn context_meter_formatting_and_window_limit_updates() -> Result<(), AppError> {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(512), "512");
+        assert_eq!(format_token_count(4_200), "4.2k");
+        assert_eq!(format_token_count(26_400), "26.4k");
+        assert_eq!(format_token_count(8_100), "8.1k");
+        assert_eq!(format_token_count(32_000), "32k");
+        assert_eq!(format_token_count(128_000), "128k");
+
+        let mut state = StudioState::default();
+        state.copilot.update_context_budget(4_200, 32_000, 1);
+        assert_eq!(state.copilot.context_used_tokens, 4_200);
+        assert_eq!(state.copilot.context_limit_tokens, 32_000);
+        assert_eq!(state.copilot.context_percent, 13);
+        assert_eq!(state.copilot.compacted_count, 1);
+        assert_eq!(state.copilot.context_meter_label(), "4.2k / 32k · 13%");
+
+        // Clamping floor at MIN_CONTEXT_WINDOW_TOKENS (4096)
+        state.copilot.update_context_budget(2_048, 1_024, 0);
+        assert_eq!(
+            state.copilot.context_limit_tokens,
+            MIN_CONTEXT_WINDOW_TOKENS
+        );
+        assert_eq!(state.copilot.context_percent, 50);
+
+        // Switching profiles syncs context_limit_tokens from profile.context_window_tokens.
+        state.assistant_select_profile("openai");
+        assert_eq!(state.copilot.context_limit_tokens, 128_000);
+
+        // Updating profile.context_window_tokens reflects in effective_llm_config and meter.
+        if let Some(prof) = state.copilot.settings.profiles.get_mut("openai") {
+            prof.context_window_tokens = 2_048;
+        }
+        state.copilot.sync_context_limit_from_settings();
+        assert_eq!(
+            state.copilot.context_limit_tokens,
+            MIN_CONTEXT_WINDOW_TOKENS
+        );
+        let (cfg, _) = state.copilot.settings.effective_llm_config();
+        assert_eq!(cfg.context_window_tokens, MIN_CONTEXT_WINDOW_TOKENS);
+
+        // Bidirectional CAD sync applies CST edits and skips no-op syncs.
+        let _ = state.evaluate_and_sync_scene()?;
+        let original_cst = state.history.doc.to_canonical_text();
+        assert!(!state.sync_document_from_assistant_cst(&original_cst)?);
+
+        let edited_cst = original_cst.replace("80 mm", "110 mm");
+        assert_ne!(edited_cst, original_cst);
+        assert!(state.sync_document_from_assistant_cst(&edited_cst)?);
+        assert!(state.history.doc.to_canonical_text().contains("110 mm"));
+        assert!(state.history.dirty);
         Ok(())
     }
 }

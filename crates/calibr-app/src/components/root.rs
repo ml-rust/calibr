@@ -11,6 +11,7 @@ use dioxus_native::winit::window::Window;
 use crate::components::copilot::CopilotDrawer;
 use crate::components::inspector::Inspector;
 use crate::components::sidebar::Sidebar;
+use crate::components::start_hub::StartHub;
 use crate::components::status_bar::StatusBar;
 use crate::components::tool_strip::ToolStrip;
 use crate::components::top_bar::TopBar;
@@ -48,7 +49,7 @@ pub fn RootApp() -> Element {
 pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_state = props.initial_state.0.clone();
 
-    let state = use_context_provider(|| Signal::new((*initial_state).clone()));
+    let mut state = use_context_provider(|| Signal::new((*initial_state).clone()));
     let _bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
@@ -56,7 +57,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
 
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
-    let (theme, zen_mode, left_open, right_open, copilot_open) = {
+    let (theme, zen_mode, left_open, right_open, copilot_open, show_start_hub, active_tutorial) = {
         let app = state.read();
         (
             app.theme,
@@ -64,6 +65,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             !app.zen_mode && app.left_dock_open,
             !app.zen_mode && (app.inspector.is_docked() || app.copilot.open),
             !app.zen_mode && app.copilot.open,
+            app.show_start_hub,
+            app.active_tutorial.clone(),
         )
     };
 
@@ -114,6 +117,41 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             }
             if !zen_mode {
                 StatusBar {}
+            }
+            if show_start_hub {
+                StartHub {}
+            } else if let Some(tut) = active_tutorial {
+                {
+                    let step_num = tut.current_step + 1;
+                    let total = tut.steps.len();
+                    let step_text = tut
+                        .steps
+                        .get(tut.current_step)
+                        .cloned()
+                        .unwrap_or_default();
+                    let is_last = step_num >= total;
+                    rsx! {
+                        div { class: "tutorial-hud",
+                            span { class: "start-hub-progress-badge", "{tut.title} · {step_num}/{total}" }
+                            span { class: "tutorial-hud-text", "{step_text}" }
+                            button {
+                                class: "primary-btn",
+                                onclick: move |_| {
+                                    state.write().advance_tutorial_step();
+                                },
+                                if is_last { "Finish" } else { "Next Step" }
+                            }
+                            button {
+                                class: "icon-btn",
+                                title: "Close Tutorial",
+                                onclick: move |_| {
+                                    state.write().active_tutorial = None;
+                                },
+                                "×"
+                            }
+                        }
+                    }
+                }
             }
         }
     }

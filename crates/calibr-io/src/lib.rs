@@ -2,9 +2,11 @@
 //! for Calibr.
 
 pub mod dxf;
+pub mod dxf_import;
 pub mod error;
 pub mod gltf;
 pub mod iges;
+pub mod kicad;
 mod math;
 pub mod model;
 pub mod obj;
@@ -19,11 +21,19 @@ pub use dxf::{
     DxfLinetypeDef, DxfLwVertex, export_dxf_document, export_dxf_profiles, import_dxf_document,
     import_dxf_profiles,
 };
+pub use dxf_import::{
+    ImportedSketch2d, SketchImportEntity, SketchPolylineVertex, import_dxf_sketch,
+    import_svg_sketch,
+};
 pub use error::IoError;
 pub use gltf::{GltfSceneNode, export_glb, export_glb_scene, import_glb};
 pub use iges::{
     IgesConfig, IgesImportReport, export_iges, export_solid_iges, import_iges,
     import_iges_with_config,
+};
+pub use kicad::{
+    KicadBoard, KicadComponent, KicadCopperPad, KicadDrillHole, KicadKeepoutZone,
+    KicadOutlineEntity, import_kicad_pcb, kicad_board_to_brep,
 };
 pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
 pub use obj::{export_obj, import_obj};

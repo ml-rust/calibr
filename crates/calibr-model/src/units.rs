@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ModelError;
 
-/// Exact physical dimension exponents in canonical `(length, angle, mass)` basis.
+/// Exact physical dimension exponents in canonical 7-SI + angle basis
+/// `(length, angle, mass, time, temperature, current, amount)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Dimension {
     /// Length exponent (`m^length`).
@@ -16,35 +17,129 @@ pub struct Dimension {
     pub angle: i8,
     /// Mass exponent (`kg^mass`).
     pub mass: i8,
+    /// Time exponent (`s^time`).
+    #[serde(default)]
+    pub time: i8,
+    /// Thermodynamic temperature exponent (`K^temperature`).
+    #[serde(default)]
+    pub temperature: i8,
+    /// Electric current exponent (`A^current`).
+    #[serde(default)]
+    pub current: i8,
+    /// Amount of substance exponent (`mol^amount`).
+    #[serde(default)]
+    pub amount: i8,
 }
 
 impl Dimension {
-    /// Dimensionless scalar (`L^0 A^0 M^0`).
+    /// Dimensionless scalar (`L^0 A^0 M^0 T^0 Theta^0 I^0 N^0`).
     pub const DIMENSIONLESS: Self = Self {
         length: 0,
         angle: 0,
         mass: 0,
+        time: 0,
+        temperature: 0,
+        current: 0,
+        amount: 0,
     };
 
-    /// Pure length (`L^1`).
+    /// Pure length (`m^1`).
     pub const LENGTH: Self = Self {
         length: 1,
         angle: 0,
         mass: 0,
+        time: 0,
+        temperature: 0,
+        current: 0,
+        amount: 0,
     };
 
-    /// Pure plane angle (`A^1`).
+    /// Pure plane angle (`rad^1`).
     pub const ANGLE: Self = Self {
         length: 0,
         angle: 1,
         mass: 0,
+        time: 0,
+        temperature: 0,
+        current: 0,
+        amount: 0,
     };
 
-    /// Pure mass (`M^1`).
+    /// Pure mass (`kg^1`).
     pub const MASS: Self = Self {
         length: 0,
         angle: 0,
         mass: 1,
+        time: 0,
+        temperature: 0,
+        current: 0,
+        amount: 0,
+    };
+
+    /// Pure time (`s^1`).
+    pub const TIME: Self = Self {
+        length: 0,
+        angle: 0,
+        mass: 0,
+        time: 1,
+        temperature: 0,
+        current: 0,
+        amount: 0,
+    };
+
+    /// Pure thermodynamic temperature (`K^1`).
+    pub const TEMPERATURE: Self = Self {
+        length: 0,
+        angle: 0,
+        mass: 0,
+        time: 0,
+        temperature: 1,
+        current: 0,
+        amount: 0,
+    };
+
+    /// Pure electric current (`A^1`).
+    pub const CURRENT: Self = Self {
+        length: 0,
+        angle: 0,
+        mass: 0,
+        time: 0,
+        temperature: 0,
+        current: 1,
+        amount: 0,
+    };
+
+    /// Pure amount of substance (`mol^1`).
+    pub const AMOUNT: Self = Self {
+        length: 0,
+        angle: 0,
+        mass: 0,
+        time: 0,
+        temperature: 0,
+        current: 0,
+        amount: 1,
+    };
+
+    /// Mechanical force (`kg * m * s^-2`).
+    pub const FORCE: Self = Self {
+        length: 1,
+        angle: 0,
+        mass: 1,
+        time: -2,
+        temperature: 0,
+        current: 0,
+        amount: 0,
+    };
+
+    /// Mechanical pressure or stress (`kg * m^-1 * s^-2`).
+    pub const PRESSURE: Self = Self {
+        length: -1,
+        angle: 0,
+        mass: 1,
+        time: -2,
+        temperature: 0,
+        current: 0,
+        amount: 0,
     };
 
     /// Multiplies two dimensions by adding their exponents with overflow checking.
@@ -61,10 +156,30 @@ impl Dimension {
             .mass
             .checked_add(other.mass)
             .ok_or(ModelError::NonFiniteValue)?;
+        let time = self
+            .time
+            .checked_add(other.time)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let temperature = self
+            .temperature
+            .checked_add(other.temperature)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let current = self
+            .current
+            .checked_add(other.current)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let amount = self
+            .amount
+            .checked_add(other.amount)
+            .ok_or(ModelError::NonFiniteValue)?;
         Ok(Self {
             length,
             angle,
             mass,
+            time,
+            temperature,
+            current,
+            amount,
         })
     }
 
@@ -82,10 +197,30 @@ impl Dimension {
             .mass
             .checked_sub(other.mass)
             .ok_or(ModelError::NonFiniteValue)?;
+        let time = self
+            .time
+            .checked_sub(other.time)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let temperature = self
+            .temperature
+            .checked_sub(other.temperature)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let current = self
+            .current
+            .checked_sub(other.current)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let amount = self
+            .amount
+            .checked_sub(other.amount)
+            .ok_or(ModelError::NonFiniteValue)?;
         Ok(Self {
             length,
             angle,
             mass,
+            time,
+            temperature,
+            current,
+            amount,
         })
     }
 
@@ -103,16 +238,43 @@ impl Dimension {
             .mass
             .checked_mul(exp)
             .ok_or(ModelError::NonFiniteValue)?;
+        let time = self
+            .time
+            .checked_mul(exp)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let temperature = self
+            .temperature
+            .checked_mul(exp)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let current = self
+            .current
+            .checked_mul(exp)
+            .ok_or(ModelError::NonFiniteValue)?;
+        let amount = self
+            .amount
+            .checked_mul(exp)
+            .ok_or(ModelError::NonFiniteValue)?;
         Ok(Self {
             length,
             angle,
             mass,
+            time,
+            temperature,
+            current,
+            amount,
         })
     }
 
     /// Takes the square-root dimension when all exponents are even.
     pub fn checked_sqrt(self) -> Result<Self, ModelError> {
-        if self.length % 2 != 0 || self.angle % 2 != 0 || self.mass % 2 != 0 {
+        if self.length % 2 != 0
+            || self.angle % 2 != 0
+            || self.mass % 2 != 0
+            || self.time % 2 != 0
+            || self.temperature % 2 != 0
+            || self.current % 2 != 0
+            || self.amount % 2 != 0
+        {
             return Err(ModelError::DimensionMismatch {
                 expected: "even dimension exponents for sqrt".to_string(),
                 actual: self.to_string(),
@@ -122,6 +284,10 @@ impl Dimension {
             length: self.length / 2,
             angle: self.angle / 2,
             mass: self.mass / 2,
+            time: self.time / 2,
+            temperature: self.temperature / 2,
+            current: self.current / 2,
+            amount: self.amount / 2,
         })
     }
 }
@@ -132,7 +298,15 @@ impl fmt::Display for Dimension {
             return f.write_str("dimensionless");
         }
         let mut first = true;
-        for (sym, exp) in [("m", self.length), ("rad", self.angle), ("kg", self.mass)] {
+        for (sym, exp) in [
+            ("m", self.length),
+            ("rad", self.angle),
+            ("kg", self.mass),
+            ("s", self.time),
+            ("K", self.temperature),
+            ("A", self.current),
+            ("mol", self.amount),
+        ] {
             if exp == 0 {
                 continue;
             }
@@ -175,9 +349,29 @@ pub enum Unit {
     G,
     /// International avoirdupois pounds (`0.45359237 kg`).
     Lb,
+    /// Kelvin (`1 K`, canonical SI thermodynamic temperature).
+    Kelvin,
+    /// Temperature difference in Kelvin (`1 K`).
+    DeltaKelvin,
+    /// Temperature difference in degrees Celsius (`1 K`).
+    DeltaCelsius,
+    /// Seconds (`1 s`, canonical SI time).
+    Second,
+    /// Newtons (`1 kg*m*s^-2`, canonical SI force).
+    Newton,
+    /// Pascals (`1 kg*m^-1*s^-2`, canonical SI pressure/stress).
+    Pascal,
+    /// Megapascals (`1e6 Pa`).
+    MegaPascal,
 }
 
 impl Unit {
+    /// Returns `true` when this unit is a pure length unit valid for document headers.
+    #[inline]
+    pub const fn is_length(self) -> bool {
+        matches!(self, Self::Mm | Self::Cm | Self::M | Self::In | Self::Ft)
+    }
+
     /// Physical dimension associated with this unit.
     #[inline]
     pub const fn dimension(self) -> Dimension {
@@ -186,24 +380,38 @@ impl Unit {
             Self::Mm | Self::Cm | Self::M | Self::In | Self::Ft => Dimension::LENGTH,
             Self::Rad | Self::Deg => Dimension::ANGLE,
             Self::Kg | Self::G | Self::Lb => Dimension::MASS,
+            Self::Kelvin | Self::DeltaKelvin | Self::DeltaCelsius => Dimension::TEMPERATURE,
+            Self::Second => Dimension::TIME,
+            Self::Newton => Dimension::FORCE,
+            Self::Pascal | Self::MegaPascal => Dimension::PRESSURE,
         }
     }
 
-    /// Conversion multiplier from `self` into canonical SI (`m`, `rad`, `kg`).
+    /// Conversion multiplier from `self` into canonical SI (`m`, `rad`, `kg`, `s`, `K`, `A`, `mol`).
     #[inline]
     pub const fn si_scale(self) -> f64 {
         match self {
-            Self::Dimensionless | Self::M | Self::Rad | Self::Kg => 1.0,
+            Self::Dimensionless
+            | Self::M
+            | Self::Rad
+            | Self::Kg
+            | Self::Kelvin
+            | Self::DeltaKelvin
+            | Self::DeltaCelsius
+            | Self::Second
+            | Self::Newton
+            | Self::Pascal => 1.0,
             Self::Mm | Self::G => 1e-3,
             Self::Cm => 1e-2,
             Self::In => 0.0254,
             Self::Ft => 0.3048,
             Self::Deg => std::f64::consts::PI / 180.0,
             Self::Lb => 0.453_592_37,
+            Self::MegaPascal => 1e6,
         }
     }
 
-    /// Canonical lowercase unit keyword.
+    /// Canonical unit symbol keyword.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -218,6 +426,13 @@ impl Unit {
             Self::Kg => "kg",
             Self::G => "g",
             Self::Lb => "lb",
+            Self::Kelvin => "K",
+            Self::DeltaKelvin => "dK",
+            Self::DeltaCelsius => "dC",
+            Self::Second => "s",
+            Self::Newton => "N",
+            Self::Pascal => "Pa",
+            Self::MegaPascal => "MPa",
         }
     }
 }
@@ -238,7 +453,18 @@ impl FromStr for Unit {
 
 /// Parses a physical unit symbol into a [`Unit`].
 pub fn parse_unit(input: &str) -> Result<Unit, ModelError> {
-    match input.trim().to_ascii_lowercase().as_str() {
+    let trimmed = input.trim();
+    match trimmed {
+        "K" => return Ok(Unit::Kelvin),
+        "dK" => return Ok(Unit::DeltaKelvin),
+        "dC" => return Ok(Unit::DeltaCelsius),
+        "s" => return Ok(Unit::Second),
+        "N" => return Ok(Unit::Newton),
+        "Pa" => return Ok(Unit::Pascal),
+        "MPa" => return Ok(Unit::MegaPascal),
+        _ => {}
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
         "dimensionless" | "unitless" => Ok(Unit::Dimensionless),
         "mm" => Ok(Unit::Mm),
         "cm" => Ok(Unit::Cm),
@@ -250,7 +476,14 @@ pub fn parse_unit(input: &str) -> Result<Unit, ModelError> {
         "kg" => Ok(Unit::Kg),
         "g" => Ok(Unit::G),
         "lb" => Ok(Unit::Lb),
-        _ => Err(ModelError::InvalidUnit(input.trim().to_string())),
+        "k" => Ok(Unit::Kelvin),
+        "dk" => Ok(Unit::DeltaKelvin),
+        "dc" => Ok(Unit::DeltaCelsius),
+        "s" => Ok(Unit::Second),
+        "n" => Ok(Unit::Newton),
+        "pa" => Ok(Unit::Pascal),
+        "mpa" => Ok(Unit::MegaPascal),
+        _ => Err(ModelError::InvalidUnit(trimmed.to_string())),
     }
 }
 
@@ -473,6 +706,42 @@ mod tests {
             Err(ModelError::DimensionMismatch { .. })
         ));
         assert!(parse_unit("parsec").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extended_si_units_and_is_length_guard_work() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(Unit::Mm.is_length());
+        assert!(Unit::M.is_length());
+        assert!(Unit::In.is_length());
+        assert!(!Unit::Kelvin.is_length());
+        assert!(!Unit::DeltaKelvin.is_length());
+        assert!(!Unit::DeltaCelsius.is_length());
+        assert!(!Unit::Second.is_length());
+        assert!(!Unit::Newton.is_length());
+        assert!(!Unit::Pascal.is_length());
+        assert!(!Unit::MegaPascal.is_length());
+
+        assert_eq!(parse_unit("K")?, Unit::Kelvin);
+        assert_eq!(parse_unit("dK")?, Unit::DeltaKelvin);
+        assert_eq!(parse_unit("dC")?, Unit::DeltaCelsius);
+        assert_eq!(parse_unit("s")?, Unit::Second);
+        assert_eq!(parse_unit("N")?, Unit::Newton);
+        assert_eq!(parse_unit("Pa")?, Unit::Pascal);
+        assert_eq!(parse_unit("MPa")?, Unit::MegaPascal);
+
+        let stress = Quantity::from_unit(250.0, Unit::MegaPascal)?;
+        assert!((to_unit(stress, Unit::Pascal)? - 250_000_000.0).abs() < 1e-6);
+
+        let area = Quantity::from_unit(10.0, Unit::Mm)?
+            .checked_mul(Quantity::from_unit(10.0, Unit::Mm)?)?;
+        let force = stress.checked_mul(area)?;
+        assert_eq!(force.dim, Dimension::FORCE);
+        assert!((to_unit(force, Unit::Newton)? - 25_000.0).abs() < 1e-6);
+
+        let dt = Quantity::from_unit(50.0, Unit::DeltaCelsius)?;
+        assert!((to_unit(dt, Unit::DeltaKelvin)? - 50.0).abs() < 1e-12);
+        assert!((to_unit(dt, Unit::Kelvin)? - 50.0).abs() < 1e-12);
         Ok(())
     }
 }

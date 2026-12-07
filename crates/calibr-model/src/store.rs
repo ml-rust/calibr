@@ -833,7 +833,14 @@ impl TryFrom<&PatchOp> for StoredPatchOp {
 
     fn try_from(op: &PatchOp) -> Result<Self, Self::Error> {
         Ok(match op {
-            PatchOp::SetHeaderUnits(u) => Self::SetHeaderUnits(unit_to_u8(*u)),
+            PatchOp::SetHeaderUnits(u) => {
+                if !u.is_length() {
+                    return Err(ModelError::InvalidUnit(format!(
+                        "header unit must be a length unit, got `{u}`"
+                    )));
+                }
+                Self::SetHeaderUnits(unit_to_u8(*u))
+            }
             PatchOp::SetLifecycle(s) => Self::SetLifecycle(lifecycle_to_u8(*s)),
             PatchOp::SetActiveConfig(c) => Self::SetActiveConfig(c.map(|id| id.0)),
             PatchOp::SetRollbackCursor(f) => Self::SetRollbackCursor(f.map(|id| id.0)),
@@ -889,7 +896,15 @@ impl TryFrom<StoredPatchOp> for PatchOp {
 
     fn try_from(op: StoredPatchOp) -> Result<Self, Self::Error> {
         Ok(match op {
-            StoredPatchOp::SetHeaderUnits(u) => Self::SetHeaderUnits(u8_to_unit(u)?),
+            StoredPatchOp::SetHeaderUnits(u) => {
+                let unit = u8_to_unit(u)?;
+                if !unit.is_length() {
+                    return Err(ModelError::Archive(format!(
+                        "header unit must be a length unit, got `{unit}`"
+                    )));
+                }
+                Self::SetHeaderUnits(unit)
+            }
             StoredPatchOp::SetLifecycle(s) => Self::SetLifecycle(u8_to_lifecycle(s)?),
             StoredPatchOp::SetActiveConfig(c) => Self::SetActiveConfig(c.map(ConfigId)),
             StoredPatchOp::SetRollbackCursor(f) => Self::SetRollbackCursor(f.map(FeatureId)),
@@ -1066,6 +1081,13 @@ const fn unit_to_u8(u: Unit) -> u8 {
         Unit::Kg => 8,
         Unit::G => 9,
         Unit::Lb => 10,
+        Unit::Kelvin => 11,
+        Unit::DeltaKelvin => 12,
+        Unit::DeltaCelsius => 13,
+        Unit::Second => 14,
+        Unit::Newton => 15,
+        Unit::Pascal => 16,
+        Unit::MegaPascal => 17,
     }
 }
 
@@ -1082,6 +1104,13 @@ fn u8_to_unit(tag: u8) -> Result<Unit, ModelError> {
         8 => Ok(Unit::Kg),
         9 => Ok(Unit::G),
         10 => Ok(Unit::Lb),
+        11 => Ok(Unit::Kelvin),
+        12 => Ok(Unit::DeltaKelvin),
+        13 => Ok(Unit::DeltaCelsius),
+        14 => Ok(Unit::Second),
+        15 => Ok(Unit::Newton),
+        16 => Ok(Unit::Pascal),
+        17 => Ok(Unit::MegaPascal),
         other => Err(ModelError::Archive(format!("unknown Unit tag {other}"))),
     }
 }

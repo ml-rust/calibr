@@ -11,6 +11,7 @@ categories = ["science", "simulation", "mathematics"]
 publish.workspace = true
 
 [dependencies]
+cadr = { workspace = true, default-features = false }
 calibr-assembly = { workspace = true, default-features = false }
 calibr-sim = { workspace = true, default-features = false }
 serde = { workspace = true }
@@ -18,9 +19,9 @@ thiserror = { workspace = true }
 
 [features]
 default = ["rayon"]
-rayon = ["calibr-assembly/rayon", "calibr-sim/rayon"]
-cuda = ["calibr-assembly/cuda", "calibr-sim/cuda"]
-wgpu = ["calibr-assembly/wgpu", "calibr-sim/wgpu"]
+rayon = ["cadr/rayon", "calibr-assembly/rayon", "calibr-sim/rayon"]
+cuda = ["cadr/cuda", "calibr-assembly/cuda", "calibr-sim/cuda"]
+wgpu = ["cadr/wgpu", "calibr-assembly/wgpu", "calibr-sim/wgpu"]
 
 [lints]
 workspace = true

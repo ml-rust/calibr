@@ -9,7 +9,7 @@ pub mod state;
 pub mod viewport_bridge;
 
 pub use components::{
-    BrandMark, CadIcon, CadIconSvg, CopilotDrawer, RootApp, StudioRoot, StudioRootProps,
+    BrandMark, CadIcon, CadIconSvg, CopilotDrawer, RootApp, StartHub, StudioRoot, StudioRootProps,
 };
 pub use document::{
     CommandHistory, export_file_dialog, export_scene_with_eval_and_meshes, has_native_file_dialog,
@@ -22,9 +22,10 @@ pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState,
     CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState, CopilotTab,
     DimHudState, DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState,
-    InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind, ParamRow, SimSetupState,
-    StudioState, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
-    palette_items_for_profile,
+    InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind, OnboardingTutorial,
+    ParamRow, SimSetupState, StartHubSample, StudioState, WorkspaceMode, WorkspaceProfile,
+    WorldCallout, compute_layout, palette_items_for_profile, start_hub_samples,
+    start_hub_tutorials,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

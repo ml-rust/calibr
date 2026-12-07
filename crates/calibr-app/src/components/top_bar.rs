@@ -26,6 +26,7 @@ pub fn TopBar() -> Element {
         theme,
         zen_mode,
         copilot_open,
+        show_start_hub,
     ) = {
         let app = state.read();
         (
@@ -39,6 +40,7 @@ pub fn TopBar() -> Element {
             app.theme,
             app.zen_mode,
             app.copilot.open,
+            app.show_start_hub,
         )
     };
     let display_title = if is_dirty {
@@ -119,6 +121,19 @@ pub fn TopBar() -> Element {
             }
 
             div { class: "top-bar-right",
+                button {
+                    class: if show_start_hub { "cmd-pill active" } else { "cmd-pill" },
+                    title: "Toggle Start / Home Hub",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if app.show_start_hub {
+                            app.dismiss_start_hub();
+                        } else {
+                            app.open_start_hub();
+                        }
+                    },
+                    span { "Home" }
+                }
                 button {
                     class: "cmd-pill",
                     onclick: move |_| {

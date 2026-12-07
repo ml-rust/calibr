@@ -13,9 +13,9 @@ serde_json = "1"
 thiserror = "2.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-axp-core = { path = "../../../axp/crates/axp-core" }
-axp-proto = { path = "../../../axp/crates/axp-proto" }
-axp-transport = { path = "../../../axp/crates/axp-transport" }
+axp-core = { path = "../../../axp/crates/axp-core", default-features = false }
+axp-proto = { path = "../../../axp/crates/axp-proto", features = ["rkyv"] }
+axp-transport = { path = "../../../axp/crates/axp-transport", default-features = false, features = ["sonic"] }
 axum = "0.8"
 bytes = "1"
 cadr = { path = "../../../cadr", default-features = false }

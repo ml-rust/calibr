@@ -455,6 +455,13 @@ fn expected_unit_label(unit: Unit) -> &'static str {
         Unit::Kg => "KG",
         Unit::G => "G",
         Unit::Lb => "LB",
+        Unit::Kelvin => "K",
+        Unit::DeltaKelvin => "DK",
+        Unit::DeltaCelsius => "DC",
+        Unit::Second => "S",
+        Unit::Newton => "N",
+        Unit::Pascal => "PA",
+        Unit::MegaPascal => "MPA",
         Unit::Dimensionless => "DIMENSIONLESS",
     }
 }

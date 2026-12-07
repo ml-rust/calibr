@@ -1720,11 +1720,7 @@ async fn dispatch_direct_tool(
         .get("dry_run")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let expected_revision = if pinned.revision_tag.is_empty() {
-        Some(host.engine().revision_tag().await)
-    } else {
-        Some(pinned.revision_tag.clone())
-    };
+    let expected_revision = Some(host.engine().revision_tag().await);
 
     let run_res = host
         .run_tool(

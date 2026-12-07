@@ -2183,6 +2183,10 @@ impl StudioState {
         let mut state = crate::scenes::default_launch_state();
         state.show_start_hub = true;
         let settings = UserSettings::load_default();
+        if !settings.studio.dark_theme {
+            state.theme = ThemeMode::Light;
+            state.scene.theme = ThemeMode::Light;
+        }
         let mut popup = settings.copilot_popup;
         popup.clamp_to_viewport(state.viewport_size.0 as f32, state.viewport_size.1 as f32);
         state.copilot.popup = popup;

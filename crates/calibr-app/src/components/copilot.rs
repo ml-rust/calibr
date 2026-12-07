@@ -1130,6 +1130,11 @@ async fn ensure_persistent_runtime(
             rt_state.host = host;
             rt_state.session_id = session_id;
             rt_state.last_synced_cst = doc_cst;
+            rt_state
+                .harness
+                .memory
+                .pinned
+                .refresh_from_blackboard(&rt_state.host, &rt_state.session_id);
         }
     }
 

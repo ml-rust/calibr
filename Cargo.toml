@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/*"]
+exclude = ["crates/calibr-axp"]
 default-members = [".", "crates/*"]
 resolver = "3"
 

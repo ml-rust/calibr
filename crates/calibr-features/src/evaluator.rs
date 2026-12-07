@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::{
-    BooleanOp, EvolutionHistory, ExtrudeConfig, HoleKind, HoleSpec, MassProperties, OriginFeature,
-    Profile2d, ProfileLoop2d, RevolveConfig,
+    BooleanOp, EvolutionHistory, ExtrudeConfig, FaceId, HoleKind, HoleSpec, MassProperties,
+    OriginFeature, Profile2d, ProfileLoop2d, RevolveConfig,
 };
 use calibr_model::{
     BodyId, CheckpointKey, ConfigId, ContentHash, CstDocument, FamilyTable, FeatureDag,
@@ -20,12 +20,14 @@ use crate::direct_edit::apply_direct_edit;
 use crate::error::FeatureError;
 use crate::kernel::{
     HistoryRoleKind, KernelSolid, KernelTransform, enrich_step_history, hash_mass_properties,
-    kernel_boolean, kernel_boolean_multi, kernel_chamfer, kernel_combine_mass, kernel_cone,
-    kernel_draft, kernel_extrude, kernel_extrude_drafted, kernel_fillet, kernel_helix_thread,
-    kernel_hole, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism,
-    kernel_revolve, kernel_rib, kernel_shell, kernel_sphere, kernel_text3d, kernel_torus,
-    kernel_variable_fillet, kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section,
-    shift_profile_along_normal, transform_solid,
+    kernel_boolean, kernel_boolean_multi, kernel_boundary_surface, kernel_chamfer,
+    kernel_combine_mass, kernel_cone, kernel_draft, kernel_extrude, kernel_extrude_drafted,
+    kernel_fillet, kernel_helix_thread, kernel_hole, kernel_loft_surface, kernel_nurbs_loft,
+    kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve, kernel_rib,
+    kernel_shell, kernel_sphere, kernel_surface_extend, kernel_surface_knit, kernel_surface_trim,
+    kernel_sweep_surface, kernel_text3d, kernel_thicken, kernel_torus, kernel_variable_fillet,
+    kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section, shift_profile_along_normal,
+    transform_solid,
 };
 use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
 use crate::sheet_metal::{
@@ -33,13 +35,15 @@ use crate::sheet_metal::{
     build_sheet_metal_model_solid, unfold_sheet_metal_model,
 };
 use crate::spec::{
-    AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, CircularPatternOp, DatumAxisSource,
-    DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec,
-    DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeEndCondition, ExtrudeOp, FaceSelector,
-    FeatureOp, FeatureTargetBody, FilletOp, GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp,
-    LinearPatternOp, MirrorOp, NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec,
-    ProfileSource, RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec,
-    SheetJogSpec, ShellSpec, SketchPlaneSpec, VariableFilletSpec, parse_feature_op,
+    AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, BoundarySurfaceSpec,
+    CircularPatternOp, DatumAxisSource, DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec,
+    DatumPointSource, DatumPointSpec, DraftSpec, DropToWorkplaneSpec, EdgeSelection, EdgeSelector,
+    ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp,
+    GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, LoftSurfaceSpec, MirrorOp,
+    NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource, RevolveOp,
+    RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec, ShellSpec,
+    SketchPlaneSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec,
+    ThickenSpec, VariableFilletSpec, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -143,10 +147,12 @@ pub struct BodyState {
     pub id: BodyId,
     /// Human-readable body name.
     pub name: String,
-    /// Semantic solid or hole role for grouping workflows.
+    /// Semantic solid, hole, or open surface role.
     pub role: BodyRole,
-    /// Live closed manifold B-Rep solid and its arena.
+    /// Live B-Rep solid (or open shell carrier when [`Self::open_shell`] is `Some`) and its arena.
     pub solid: KernelSolid,
+    /// Open shell face handles when [`Self::role`] is [`BodyRole::Surface`]; `None` for closed solids.
+    pub open_shell: Option<Vec<FaceId>>,
     /// Exact mass properties (`volume` in `mm^3`, `surface_area` in `mm^2`, `mass` in `kg`).
     pub mass: MassProperties,
     /// Ordered history of modeling steps applied to produce [`Self::solid`].
@@ -287,11 +293,15 @@ pub fn evaluate_document_with_ops_and_store(
     let (bodies, feature_histories, datums, flat_patterns) =
         finalize_bodies(active_bodies, cfg, density_mm)?;
 
-    let combined_mass = if bodies.is_empty() {
+    let solid_masses: Vec<MassProperties> = bodies
+        .values()
+        .filter(|b| b.open_shell.is_none())
+        .map(|b| b.mass.clone())
+        .collect();
+    let combined_mass = if solid_masses.is_empty() {
         None
     } else {
-        let parts: Vec<MassProperties> = bodies.values().map(|b| b.mass.clone()).collect();
-        Some(kernel_combine_mass(&parts)?)
+        Some(kernel_combine_mass(&solid_masses)?)
     };
 
     let doc_hash = doc.content_hash();
@@ -586,6 +596,41 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
         }
         FeatureOp::NurbsSweep(sw) => touch.touch_target(sw.target),
         FeatureOp::NurbsLoft(lf) => touch.touch_target(lf.target),
+        FeatureOp::LoftSurface(ls) => {
+            touch.writes.insert(ls.body);
+        }
+        FeatureOp::SweepSurface(ss) => {
+            touch.writes.insert(ss.body);
+        }
+        FeatureOp::BoundarySurface(bs) => {
+            touch.writes.insert(bs.body);
+        }
+        FeatureOp::SurfaceTrim(st) => {
+            touch.reads.insert(st.target_body);
+            touch.reads.insert(st.tool_body);
+            touch.writes.insert(st.target_body);
+            if st.consume_tool {
+                touch.writes.insert(st.tool_body);
+            }
+        }
+        FeatureOp::SurfaceExtend(se) => {
+            touch.reads.insert(se.body);
+            touch.writes.insert(se.body);
+        }
+        FeatureOp::SurfaceKnit(sk) => {
+            for &bid in &sk.source_bodies {
+                touch.reads.insert(bid);
+                if sk.consume_sources {
+                    touch.writes.insert(bid);
+                }
+            }
+            touch.writes.insert(sk.body);
+            touch.global_alloc = true;
+        }
+        FeatureOp::Thicken(th) => {
+            touch.reads.insert(th.body);
+            touch.writes.insert(th.body);
+        }
         FeatureOp::SheetBaseFlange(sb) => {
             touch.writes.insert(sb.body);
             touch.global_alloc = true;
@@ -1009,6 +1054,13 @@ fn evaluate_single_feature(
         FeatureOp::VariableFillet(vf) => eval_variable_fillet_feature(fid, vf, slots, origin),
         FeatureOp::NurbsSweep(sw) => eval_nurbs_sweep_feature(fid, sw, ctx, origin),
         FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, ctx, origin),
+        FeatureOp::LoftSurface(ls) => eval_loft_surface_feature(fid, ls, origin),
+        FeatureOp::SweepSurface(ss) => eval_sweep_surface_feature(fid, ss, origin),
+        FeatureOp::BoundarySurface(bs) => eval_boundary_surface_feature(fid, bs, origin),
+        FeatureOp::SurfaceTrim(st) => eval_surface_trim_feature(fid, st, slots, origin),
+        FeatureOp::SurfaceExtend(se) => eval_surface_extend_feature(fid, se, slots, origin),
+        FeatureOp::SurfaceKnit(sk) => eval_surface_knit_feature(fid, sk, slots, origin),
+        FeatureOp::Thicken(th) => eval_thicken_feature(fid, th, slots, origin),
         FeatureOp::SheetBaseFlange(sb) => eval_sheet_base_flange_feature(fid, sb, origin),
         FeatureOp::SheetEdgeFlange(se) => {
             eval_sheet_edge_flange_feature(fid, se, slots, ctx.sheet_models, origin)
@@ -1094,6 +1146,11 @@ fn eval_group_feature(
         match slot.role {
             BodyRole::Solid => solid_slots.push((bid, slot)),
             BodyRole::Hole => hole_slots.push((bid, slot)),
+            BodyRole::Surface => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "group feature {fid} cannot include open surface body {bid}"
+                )));
+            }
         }
     }
     if solid_slots.is_empty() {
@@ -3092,6 +3149,230 @@ fn finalize_bodies_seq(
         .collect()
 }
 
+fn eval_loft_surface_feature(
+    fid: FeatureId,
+    ls: &LoftSurfaceSpec,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (solid, hist) = kernel_loft_surface(ls, origin)?;
+    Ok(eval_primitive_output(
+        fid,
+        ls.body,
+        BodyRole::Surface,
+        solid,
+        hist,
+    ))
+}
+
+fn eval_sweep_surface_feature(
+    fid: FeatureId,
+    ss: &SweepSurfaceSpec,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (solid, hist) = kernel_sweep_surface(ss, origin)?;
+    Ok(eval_primitive_output(
+        fid,
+        ss.body,
+        BodyRole::Surface,
+        solid,
+        hist,
+    ))
+}
+
+fn eval_boundary_surface_feature(
+    fid: FeatureId,
+    bs: &BoundarySurfaceSpec,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let (solid, hist) = kernel_boundary_surface(bs, origin)?;
+    Ok(eval_primitive_output(
+        fid,
+        bs.body,
+        BodyRole::Surface,
+        solid,
+        hist,
+    ))
+}
+
+fn eval_surface_trim_feature(
+    fid: FeatureId,
+    st: &SurfaceTrimSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    if st.target_body == st.tool_body {
+        return Err(FeatureError::InvalidParameter(format!(
+            "surface_trim feature {fid} cannot use identical target and tool body {}",
+            st.target_body
+        )));
+    }
+    let target = slots
+        .get(&st.target_body)
+        .ok_or(FeatureError::MissingBody(st.target_body))?;
+    let tool = slots
+        .get(&st.tool_body)
+        .ok_or(FeatureError::MissingBody(st.tool_body))?;
+    let (out_solid, hist) = kernel_surface_trim(&target.solid, &tool.solid, st, origin)?;
+    let mut next_chain = target.history.clone();
+    next_chain.push(hist.clone());
+    let removed = if st.consume_tool {
+        vec![st.tool_body]
+    } else {
+        Vec::new()
+    };
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: st.target_body,
+            name: None,
+            role: Some(BodyRole::Surface),
+            solid: out_solid,
+            history: next_chain,
+        }],
+        removed_bodies: removed,
+        emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_surface_extend_feature(
+    fid: FeatureId,
+    se: &SurfaceExtendSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&se.body)
+        .ok_or(FeatureError::MissingBody(se.body))?;
+    let face_id = match &se.face {
+        Some(sel) => resolve_face_selector(&base.solid, &base.history, sel, fid)?,
+        None => *base.solid.face_ids().first().ok_or_else(|| {
+            FeatureError::NonManifold(format!("surface_extend {fid} target body has no faces"))
+        })?,
+    };
+    let (out_solid, hist) = kernel_surface_extend(&base.solid, face_id, se, origin)?;
+    let mut next_chain = base.history.clone();
+    next_chain.push(hist.clone());
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: se.body,
+            name: None,
+            role: Some(BodyRole::Surface),
+            solid: out_solid,
+            history: next_chain,
+        }],
+        emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_surface_knit_feature(
+    fid: FeatureId,
+    sk: &SurfaceKnitSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    if sk.source_bodies.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "surface_knit feature {fid} requires at least one source body"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(sk.source_bodies.len());
+    for &bid in &sk.source_bodies {
+        if seen.insert(bid) {
+            ordered.push(bid);
+        }
+    }
+    let mut sources = Vec::with_capacity(ordered.len());
+    for &bid in &ordered {
+        let slot = slots.get(&bid).ok_or(FeatureError::MissingBody(bid))?;
+        sources.push(&slot.solid);
+    }
+    let (out_solid, is_closed, hist) = kernel_surface_knit(&sources, sk, origin)?;
+    let role = if is_closed {
+        BodyRole::Solid
+    } else {
+        BodyRole::Surface
+    };
+    let removed = if sk.consume_sources {
+        ordered.into_iter().filter(|&bid| bid != sk.body).collect()
+    } else {
+        Vec::new()
+    };
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: sk.body,
+            name: None,
+            role: Some(role),
+            solid: out_solid,
+            history: vec![hist.clone()],
+        }],
+        removed_bodies: removed,
+        emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn eval_thicken_feature(
+    fid: FeatureId,
+    th: &ThickenSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&th.body)
+        .ok_or(FeatureError::MissingBody(th.body))?;
+    let (out_solid, hist) = kernel_thicken(&base.solid, th, origin)?;
+    let mut next_chain = base.history.clone();
+    next_chain.push(hist.clone());
+    Ok(EvalOutput {
+        updated_bodies: vec![UpdatedBody {
+            id: th.body,
+            name: None,
+            role: Some(BodyRole::Solid),
+            solid: out_solid,
+            history: next_chain,
+        }],
+        emitted_histories: vec![hist],
+        ..EvalOutput::empty(fid)
+    })
+}
+
+fn build_open_shell_body_state(
+    bid: BodyId,
+    slot: LiveBodySlot,
+    body_names: &BTreeMap<BodyId, String>,
+    flat_pattern: Option<FlatPattern>,
+    tapped_holes: Vec<TappedHoleMetadata>,
+    cfg: &EvaluatorConfig,
+    density_mm: f64,
+) -> Result<BodyState, FeatureError> {
+    if cfg.validate_topology {
+        slot.solid.validate_open_shell()?;
+    }
+    let mass = slot.solid.open_shell_mass_properties(density_mm)?;
+    let face_ids = slot.solid.face_ids();
+    let name = if slot.name.is_empty() {
+        body_names
+            .get(&bid)
+            .cloned()
+            .unwrap_or_else(|| format!("Body {bid}"))
+    } else {
+        slot.name
+    };
+    Ok(BodyState {
+        id: bid,
+        name,
+        role: BodyRole::Surface,
+        solid: slot.solid,
+        open_shell: Some(face_ids),
+        mass,
+        history: slot.history,
+        flat_pattern,
+        tapped_holes,
+    })
+}
+
 fn build_body_state(
     bid: BodyId,
     slot: LiveBodySlot,
@@ -3101,6 +3382,17 @@ fn build_body_state(
     cfg: &EvaluatorConfig,
     density_mm: f64,
 ) -> Result<BodyState, FeatureError> {
+    if slot.role == BodyRole::Surface {
+        return build_open_shell_body_state(
+            bid,
+            slot,
+            body_names,
+            flat_pattern,
+            tapped_holes,
+            cfg,
+            density_mm,
+        );
+    }
     if cfg.validate_topology {
         slot.solid.validate()?;
     }
@@ -3118,6 +3410,7 @@ fn build_body_state(
         name,
         role: slot.role,
         solid: slot.solid,
+        open_shell: None,
         mass,
         history: slot.history,
         flat_pattern,
@@ -3162,8 +3455,13 @@ fn compute_evaluation_digest(
         hasher.update(&[match body.role {
             BodyRole::Solid => 0,
             BodyRole::Hole => 1,
+            BodyRole::Surface => 2,
         }]);
-        let solid_hash = body.solid.canonical_hash(density_mm)?;
+        let solid_hash = if body.open_shell.is_some() {
+            body.solid.canonical_open_shell_hash(&body.mass)?
+        } else {
+            body.solid.canonical_hash(density_mm)?
+        };
         hasher.update(&solid_hash.0);
     }
 
@@ -3369,6 +3667,69 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&cache_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn surface_sweep_extend_and_thicken_cst_produces_watertight_solid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Open surface sweep only -> BodyRole::Surface, open_shell = Some(...), volume == 0.0.
+        let open_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Panel\"\n",
+            "feature 1 sweep_surface \"BaseSheet\" body=1 {\n",
+            "    profile_points = [[0 mm, 0 mm, 0 mm], [10 mm, 0 mm, 0 mm]]\n",
+            "    rail1 = [[0 mm, 0 mm, 0 mm], [0 mm, 20 mm, 0 mm]]\n",
+            "    rail2 = [[10 mm, 0 mm, 0 mm], [10 mm, 20 mm, 0 mm]]\n",
+            "}\n",
+        );
+        let open_doc = CstDocument::parse(open_src)?;
+        let sketches = BTreeMap::new();
+        let cfg = EvaluatorConfig::default();
+        let open_eval = evaluate_document(&open_doc, None, &sketches, &cfg)?;
+        let open_body = open_eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+        assert_eq!(open_body.role, BodyRole::Surface);
+        assert!(open_body.open_shell.as_ref().is_some_and(|f| !f.is_empty()));
+        assert_eq!(open_body.mass.volume, 0.0);
+
+        // 2. Full CST pipeline: SweepSurface -> SurfaceExtend (+5 mm along VMax) -> Thicken (2 mm)
+        //    produces a watertight closed solid with positive volume and zero free edges.
+        let full_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Panel\"\n",
+            "feature 1 sweep_surface \"BaseSheet\" body=1 {\n",
+            "    profile_points = [[0 mm, 0 mm, 0 mm], [10 mm, 0 mm, 0 mm]]\n",
+            "    rail1 = [[0 mm, 0 mm, 0 mm], [0 mm, 20 mm, 0 mm]]\n",
+            "    rail2 = [[10 mm, 0 mm, 0 mm], [10 mm, 20 mm, 0 mm]]\n",
+            "}\n",
+            "feature 2 surface_extend \"ExtendTip\" body=1 deps=1 {\n",
+            "    side = v_max\n",
+            "    distance = 5 mm\n",
+            "}\n",
+            "feature 3 thicken \"ThickenPanel\" body=1 deps=2 {\n",
+            "    thickness = 2 mm\n",
+            "}\n",
+        );
+        let full_doc = CstDocument::parse(full_src)?;
+        let full_eval = evaluate_document(&full_doc, None, &sketches, &cfg)?;
+        let solid_body = full_eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+        assert_eq!(solid_body.role, BodyRole::Solid);
+        assert!(solid_body.open_shell.is_none());
+        let topo = solid_body
+            .solid
+            .model
+            .check_manifold_and_euler(solid_body.solid.solid)?;
+        assert!(topo.volume > 0.0);
+        // 10 mm x (20 + 5) mm x 2 mm = 500 mm^3
+        assert!(
+            (solid_body.mass.volume - 500.0).abs() < 5.0,
+            "expected thickened extended panel volume ~500 mm^3, got {}",
+            solid_body.mass.volume
+        );
         Ok(())
     }
 }

@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::FeatureError;
 use crate::kernel::{
-    HistoryRoleKind, KernelSolid, enrich_step_history, kernel_boolean, kernel_extrude,
-    kernel_extrude_cylinder_or_ring, retarget_direct_edit_history, shift_profile_along_normal,
+    HistoryRoleKind, KernelSolid, enrich_step_history, kernel_boolean, kernel_draft,
+    kernel_extrude, kernel_extrude_cylinder_or_ring, kernel_offset_curved_face,
+    retarget_direct_edit_history, shift_profile_along_normal,
 };
+use crate::spec::DraftSpec;
 
 const MIN_EDIT_MAG_MM: f64 = 1e-6;
 
@@ -25,9 +27,10 @@ pub enum DirectEditOp {
         /// Desired 3D translation vector in millimeters; projected onto the face outward normal.
         delta_mm: [f64; 3],
     },
-    /// Offset a resolved planar face along its outward unit normal by `distance_mm`.
+    /// Offset a resolved face (`Plane`, `Cylinder`, `Sphere`, `Cone`, `Torus`, or `Nurbs`)
+    /// along its outward unit normal by `distance_mm`.
     OffsetFace {
-        /// Persistent topological anchor resolving strictly to a planar face.
+        /// Persistent topological anchor resolving strictly to the face to offset.
         target: EntityAnchor,
         /// Signed normal offset distance in millimeters (`> 0` grows outward, `< 0` shrinks inward).
         distance_mm: f64,
@@ -36,6 +39,17 @@ pub enum DirectEditOp {
     DeleteFace {
         /// Persistent topological anchor resolving strictly to the face to remove and heal.
         target: EntityAnchor,
+    },
+    /// Taper a resolved planar face around a neutral plane along `pull_direction` by `angle_deg`.
+    DraftFace {
+        /// Persistent topological anchor resolving strictly to a planar face.
+        face_ref: EntityAnchor,
+        /// Mold pull direction vector.
+        pull_direction: [f64; 3],
+        /// Point lying on the stationary neutral plane in millimeters.
+        neutral_plane_origin: [f64; 3],
+        /// Draft angle in degrees (`> 0` tapers inward along `pull_direction`).
+        angle_deg: f64,
     },
 }
 
@@ -79,9 +93,12 @@ pub fn apply_direct_edit(
                     *distance_mm,
                     origin,
                 ),
-                other => Err(FeatureError::UnsupportedFeature(format!(
-                    "OffsetFace on {other:?} face {face_id:?} is unsupported"
-                ))),
+                SurfaceKind::Sphere
+                | SurfaceKind::Cone
+                | SurfaceKind::Torus
+                | SurfaceKind::Nurbs => {
+                    kernel_offset_curved_face(body, history_chain, face_id, *distance_mm, origin)
+                }
             }
         }
         DirectEditOp::MoveFace { target, delta_mm } => {
@@ -129,6 +146,40 @@ pub fn apply_direct_edit(
             Err(FeatureError::UnsupportedFeature(format!(
                 "cannot heal surrounding geometry after deleting face {face_id:?}"
             )))
+        }
+        DirectEditOp::DraftFace {
+            face_ref,
+            pull_direction,
+            neutral_plane_origin,
+            angle_deg,
+        } => {
+            let face_id = body.resolve_face_anchor(history_chain, face_ref, feature)?;
+            let draft_spec = DraftSpec {
+                body: calibr_model::BodyId(0),
+                pull_direction: *pull_direction,
+                neutral_plane_origin_mm: *neutral_plane_origin,
+                neutral_face: None,
+                angle_deg: *angle_deg,
+                faces: Vec::new(),
+            };
+            let (out_solid, mut hist) = kernel_draft(
+                body,
+                &draft_spec,
+                *neutral_plane_origin,
+                *pull_direction,
+                &[face_id],
+                origin,
+            )?;
+            enrich_step_history(
+                Some((body, history_chain)),
+                None,
+                &out_solid,
+                origin,
+                HistoryRoleKind::DirectEdit,
+                &mut hist,
+            )?;
+            out_solid.validate()?;
+            Ok((out_solid, hist))
         }
     }
 }
@@ -482,6 +533,132 @@ mod tests {
             OriginFeature::new(11, 0),
         );
         assert!(matches!(cube_del, Err(FeatureError::UnsupportedFeature(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_edit_draft_face_and_curved_offset_face() -> Result<(), Box<dyn std::error::Error>> {
+        use std::f64::consts::PI;
+
+        use crate::kernel::{kernel_sphere, kernel_torus};
+        use crate::spec::{BodyRole, SphereSpec, TorusSpec};
+
+        // 1. DraftFace on a single side face of a [0, 10] x [0, 10] x [0, 10] box.
+        let orig_box = OriginFeature::new(1, 0);
+        let (box_solid, hist_box) = make_box_solid(orig_box, [0.0, 0.0], [10.0, 10.0], 0.0, 10.0)?;
+        let side_ref =
+            PersistentRef::root(orig_box, EntityKind::Face, LocalRole::Side { index: 1 });
+        let side_anchor = EntityAnchor::from_persistent_ref(side_ref);
+        let angle_deg = 10.0_f64;
+
+        let (drafted, hist_draft) = apply_direct_edit(
+            &box_solid,
+            std::slice::from_ref(&hist_box),
+            &DirectEditOp::DraftFace {
+                face_ref: side_anchor.clone(),
+                pull_direction: [0.0, 0.0, 1.0],
+                neutral_plane_origin: [0.0, 0.0, 0.0],
+                angle_deg,
+            },
+            OriginFeature::new(2, 0),
+        )?;
+        drafted.validate()?;
+        // Drafting one side face inward by angle_deg removes a triangular prism of volume
+        // 0.5 * (10 * tan(10 deg)) * 10 * 10.
+        let expected_draft_vol = 1000.0 - 0.5 * (10.0 * angle_deg.to_radians().tan()) * 10.0 * 10.0;
+        let actual_draft_vol = drafted.mass_properties(1.0)?.volume;
+        assert!(
+            (actual_draft_vol - expected_draft_vol).abs() < 1e-4,
+            "expected drafted volume {expected_draft_vol}, got {actual_draft_vol}"
+        );
+        let chain_draft = [hist_box, hist_draft];
+        let resolved_side = PtnResolver::new().resolve_face_anchor_in_model(
+            &drafted.model,
+            &chain_draft,
+            &side_anchor,
+        )?;
+        assert!(resolved_side.is_resolved());
+
+        // 2. Curved OffsetFace on a Sphere (r = 5 -> r = 7).
+        let orig_sph = OriginFeature::new(10, 0);
+        let (sph, hist_sph) = kernel_sphere(
+            &SphereSpec {
+                body: calibr_model::BodyId(1),
+                center: [0.0, 0.0, 0.0],
+                radius: 5.0,
+                role: BodyRole::Solid,
+            },
+            orig_sph,
+        )?;
+        let sph_fid = sph.face_ids()[0];
+        let sph_pref = hist_sph
+            .face_result_ref(sph_fid)
+            .ok_or("missing sphere face persistent ref")?;
+        let sph_anchor = EntityAnchor::from_persistent_ref(sph_pref);
+        let (off_sph, _) = apply_direct_edit(
+            &sph,
+            std::slice::from_ref(&hist_sph),
+            &DirectEditOp::OffsetFace {
+                target: sph_anchor.clone(),
+                distance_mm: 2.0,
+            },
+            OriginFeature::new(11, 0),
+        )?;
+        let expected_sph_vol = (4.0 / 3.0) * PI * 7.0_f64.powi(3);
+        let actual_sph_vol = off_sph.mass_properties(1.0)?.volume;
+        assert!(
+            (actual_sph_vol - expected_sph_vol).abs() < 1e-2,
+            "expected sphere volume {expected_sph_vol}, got {actual_sph_vol}"
+        );
+
+        // 3. Curved OffsetFace on a Torus (R = 10, r = 2 -> r = 3) and spindle foldback rejection.
+        let orig_tor = OriginFeature::new(20, 0);
+        let (tor, hist_tor) = kernel_torus(
+            &TorusSpec {
+                body: calibr_model::BodyId(2),
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                major_radius: 10.0,
+                minor_radius: 2.0,
+                role: BodyRole::Solid,
+            },
+            orig_tor,
+        )?;
+        let tor_fid = tor.face_ids()[0];
+        let tor_pref = hist_tor
+            .face_result_ref(tor_fid)
+            .ok_or("missing torus face persistent ref")?;
+        let tor_anchor = EntityAnchor::from_persistent_ref(tor_pref);
+        let (off_tor, _) = apply_direct_edit(
+            &tor,
+            std::slice::from_ref(&hist_tor),
+            &DirectEditOp::OffsetFace {
+                target: tor_anchor.clone(),
+                distance_mm: 1.0,
+            },
+            OriginFeature::new(21, 0),
+        )?;
+        let expected_tor_vol = 2.0 * PI * PI * 10.0 * 3.0_f64.powi(2);
+        let actual_tor_vol = off_tor.mass_properties(1.0)?.volume;
+        assert!(
+            (actual_tor_vol - expected_tor_vol).abs() < 1e-1,
+            "expected torus volume {expected_tor_vol}, got {actual_tor_vol}"
+        );
+
+        // Self-intersecting spindle torus offset (r + 9 = 11 >= R = 10) must propagate error.
+        let spindle_err = apply_direct_edit(
+            &tor,
+            std::slice::from_ref(&hist_tor),
+            &DirectEditOp::OffsetFace {
+                target: tor_anchor,
+                distance_mm: 9.0,
+            },
+            OriginFeature::new(22, 0),
+        );
+        assert!(matches!(
+            spindle_err,
+            Err(FeatureError::Kernel(BrepError::SelfIntersectingOffset(_)))
+        ));
         Ok(())
     }
 }

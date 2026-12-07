@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 use cadr::brep::{
-    BooleanOp, BrepError, BrepModel, CoEdge, Curve, Curve2d, DEFAULT_EXACT_TOL, Edge,
-    EdgeEvolution, EdgeId, EdgeSignature, EndCondition, EntityKind, EvolutionHistory,
+    BooleanOp, BoundaryFillSpec, BrepError, BrepModel, CoEdge, Curve, Curve2d, DEFAULT_EXACT_TOL,
+    Edge, EdgeEvolution, EdgeId, EdgeSignature, EndCondition, EntityKind, EvolutionHistory,
     EvolutionKind, ExtrudeConfig, Face, FaceEvolution, FaceId, FaceSignature, HoleSpec, LocalRole,
     Loop, MassProperties, NurbsLoftSpec, NurbsSweepSpec, OriginFeature, PersistentRef, Profile2d,
     ProfileLoop2d, ProfileSegment2d, RadiusLaw, RevolveConfig, SewConfig, Shell, ShellId,
-    ShellOffsetConfig, Solid, SolidId, Surface, SurfaceKind, TopoTag, Vertex, VertexEvolution,
-    VertexId, VertexSignature, boolean_solids, chamfer_edges, combine_mass_properties,
-    extrude_profile, fillet_edges, fillet_edges_variable, hole_feature, loft_nurbs_solid,
-    make_cone, make_sphere, make_torus, offset_solid, revolve_profile, sew_faces, shell_solid,
-    sweep_nurbs_solid,
+    ShellOffsetConfig, Solid, SolidId, Surface, SurfaceExtendSide, SurfaceKind, TopoTag, Vertex,
+    VertexEvolution, VertexId, VertexSignature, boolean_solids, chamfer_edges,
+    combine_mass_properties, extend_surface, extrude_profile, fill_surface_g2, fillet_edges,
+    fillet_edges_variable, hole_feature, knit_faces, loft_nurbs_solid, make_cone, make_sphere,
+    make_torus, offset_solid, revolve_profile, sew_faces, shell_solid, sweep_nurbs_solid,
+    sweep_nurbs_surface, sweep_nurbs_two_rail_surface, thicken_open_shell, trim_mutual_surfaces,
 };
 use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr::predicates::{ExactPlane, ExactRational};
@@ -21,9 +22,11 @@ use calibr_model::{BodyId, ContentHash, EntityAnchor, FeatureId, PtnResolution, 
 
 use crate::error::FeatureError;
 use crate::spec::{
-    ConeSpec, DraftSpec, FilletRadiusLaw, HelixThreadSpec, NurbsLoftEndCondition,
-    NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, PrismSpec, RibSide, RibSpec,
-    SphereSpec, Text3dSpec, TorusSpec, WedgeSpec,
+    BoundarySurfaceSpec, ConeSpec, DraftSpec, FilletRadiusLaw, HelixThreadSpec, LoftSurfaceSpec,
+    NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec,
+    PrismSpec, RibSide, RibSpec, SphereSpec, SurfaceExtendSideSpec, SurfaceExtendSpec,
+    SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec, Text3dSpec, ThickenSpec, TorusSpec,
+    WedgeSpec,
 };
 
 const ISO_TOL: f64 = 1e-8;
@@ -133,6 +136,110 @@ impl KernelSolid {
             )));
         }
         Ok(())
+    }
+
+    /// Validates an open surface shell: solid handle is live and contains at least one face.
+    pub fn validate_open_shell(&self) -> Result<(), FeatureError> {
+        if !self.model.solids.contains(self.solid) {
+            return Err(FeatureError::Kernel(BrepError::InvalidEntityId(format!(
+                "missing open shell carrier solid {:?}",
+                self.solid
+            ))));
+        }
+        if self.face_ids().is_empty() {
+            return Err(FeatureError::NonManifold(
+                "open surface shell contains zero faces".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes zero-volume mass properties (`volume = 0.0`, `mass = 0.0`) and bounding box
+    /// for an open surface shell body.
+    pub fn open_shell_mass_properties(&self, density: f64) -> Result<MassProperties, FeatureError> {
+        if !density.is_finite() || density <= 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "density must be finite and positive, got {density}"
+            )));
+        }
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        for vid in self.vertex_ids() {
+            if let Some(v) = self.model.vertices.get(vid) {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(v.point[k]);
+                    bmax[k] = bmax[k].max(v.point[k]);
+                }
+            }
+        }
+        if !bmin[0].is_finite() {
+            bmin = [0.0; 3];
+            bmax = [0.0; 3];
+        }
+        let centroid = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        Ok(MassProperties {
+            volume: 0.0,
+            surface_area: 0.0,
+            mass: 0.0,
+            density,
+            centroid,
+            inertia_origin: [[0.0; 3]; 3],
+            inertia_centroid: [[0.0; 3]; 3],
+            principal_moments: [0.0; 3],
+            principal_axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            bounding_box: (bmin, bmax),
+        })
+    }
+
+    /// Computes a deterministic BLAKE3 digest for an open surface shell using precomputed `mass`.
+    pub fn canonical_open_shell_hash(
+        &self,
+        mass: &MassProperties,
+    ) -> Result<ContentHash, FeatureError> {
+        let (v_cnt, e_cnt, f_cnt) = self.topology_counts();
+        let verts = self.vertex_ids();
+        let faces = self.face_ids();
+
+        let mut coords: Vec<[f64; 3]> = Vec::with_capacity(verts.len());
+        for vid in verts {
+            let p = self
+                .model
+                .vertices
+                .get(vid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {vid:?}")))?;
+            coords.push(canonical_vec3(p.point));
+        }
+        coords.sort_by(cmp_vec3);
+
+        let mut face_kinds: Vec<u8> = Vec::with_capacity(faces.len());
+        for fid in faces {
+            let face = self
+                .model
+                .faces
+                .get(fid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {fid:?}")))?;
+            face_kinds.push(surface_kind_tag(face.surface.kind()));
+        }
+        face_kinds.sort_unstable();
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"calibr-kernel-open-shell-v1");
+        hasher.update(&(v_cnt as u64).to_le_bytes());
+        hasher.update(&(e_cnt as u64).to_le_bytes());
+        hasher.update(&(f_cnt as u64).to_le_bytes());
+        hasher.update(&(coords.len() as u64).to_le_bytes());
+        for c in coords {
+            hash_vec3(&mut hasher, c);
+        }
+        hasher.update(&(face_kinds.len() as u64).to_le_bytes());
+        hasher.update(&face_kinds);
+        hash_mass_properties(&mut hasher, mass);
+
+        Ok(ContentHash(*hasher.finalize().as_bytes()))
     }
 
     /// Computes exact integral mass properties for uniform `density` (mass per cubic length unit).
@@ -3819,10 +3926,22 @@ pub fn kernel_helix_thread(
 
     let (e1, e2) = orthonormal_basis_from_normal(a_hat)?;
     let r_mid = 0.5 * (spec.major_radius_mm + spec.minor_radius_mm);
-    let r_prof = (0.5 * (spec.major_radius_mm - spec.minor_radius_mm)).min(0.35 * spec.pitch_mm);
-    if r_prof <= 1e-6 {
+    let thread_depth = spec.major_radius_mm - spec.minor_radius_mm;
+    if thread_depth <= 1e-6 {
         return Err(FeatureError::InvalidParameter(format!(
-            "helix thread profile radius ({r_prof}) is too small"
+            "helix thread depth ({thread_depth}) is too small"
+        )));
+    }
+
+    // True 60-degree ISO/Unified trapezoidal thread profile:
+    // crest flat = pitch / 8, 30-degree flank half-angle -> flank run = depth * tan(30 deg).
+    let w_crest = 0.125 * spec.pitch_mm;
+    let flank_run = thread_depth / 3.0_f64.sqrt();
+    let tooth_width = w_crest + 2.0 * flank_run;
+    if !tooth_width.is_finite() || tooth_width >= spec.pitch_mm {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix 60-degree trapezoidal thread profile self-intersects: tooth_width ({tooth_width:.6} mm) >= pitch ({:.6} mm)",
+            spec.pitch_mm
         )));
     }
 
@@ -3843,15 +3962,17 @@ pub fn kernel_helix_thread(
     }
 
     let spine = NurbsCurve::interpolate(&spine_pts, 3).map_err(BrepError::from)?;
-    let profile = NurbsCurve::circle_arc(
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        r_prof,
-        0.0,
-        TAU,
-    )
-    .map_err(BrepError::from)?;
+    let half_d = 0.5 * thread_depth;
+    let half_root = 0.5 * tooth_width;
+    let half_crest = 0.5 * w_crest;
+    let trap_pts = [
+        [-half_d, -half_root, 0.0],
+        [half_d, -half_crest, 0.0],
+        [half_d, half_crest, 0.0],
+        [-half_d, half_root, 0.0],
+        [-half_d, -half_root, 0.0],
+    ];
+    let profile = NurbsCurve::interpolate(&trap_pts, 1).map_err(BrepError::from)?;
 
     let spine_samples = if spec.spine_samples == 0 {
         ((spec.turns * 24.0).ceil() as usize).max(24)
@@ -3869,6 +3990,624 @@ pub fn kernel_helix_thread(
     let ks = KernelSolid::new(model, solid)?;
     ks.validate()?;
     Ok((ks, hist))
+}
+
+/// Converts a [`SurfaceExtendSideSpec`] into the kernel [`SurfaceExtendSide`].
+const fn to_cadr_extend_side(side: SurfaceExtendSideSpec) -> SurfaceExtendSide {
+    match side {
+        SurfaceExtendSideSpec::UMin => SurfaceExtendSide::UMin,
+        SurfaceExtendSideSpec::UMax => SurfaceExtendSide::UMax,
+        SurfaceExtendSideSpec::VMin => SurfaceExtendSide::VMin,
+        SurfaceExtendSideSpec::VMax => SurfaceExtendSide::VMax,
+    }
+}
+
+fn build_open_nurbs_face_solid(
+    surf: NurbsSurface,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut model = BrepModel::new();
+    let (solid_id, shell_id) = model.create_solid_shell();
+    let (u0, u1) = surf.domain_u();
+    let (v0, v1) = surf.domain_v();
+    let du = u1 - u0;
+    let dv = v1 - v0;
+
+    let v00 = model.add_vertex(surf.eval(u0, v0).map_err(BrepError::from)?)?;
+    let v10 = model.add_vertex(surf.eval(u1, v0).map_err(BrepError::from)?)?;
+    let v11 = model.add_vertex(surf.eval(u1, v1).map_err(BrepError::from)?)?;
+    let v01 = model.add_vertex(surf.eval(u0, v1).map_err(BrepError::from)?)?;
+
+    let e0 = model.add_edge(
+        v00,
+        v10,
+        Curve::Nurbs(surf.isocurve_v(v0).map_err(BrepError::from)?),
+        (u0, u1),
+    );
+    let e1 = model.add_edge(
+        v10,
+        v11,
+        Curve::Nurbs(surf.isocurve_u(u1).map_err(BrepError::from)?),
+        (v0, v1),
+    );
+    let e2 = model.add_edge(
+        v01,
+        v11,
+        Curve::Nurbs(surf.isocurve_v(v1).map_err(BrepError::from)?),
+        (u0, u1),
+    );
+    let e3 = model.add_edge(
+        v00,
+        v01,
+        Curve::Nurbs(surf.isocurve_u(u0).map_err(BrepError::from)?),
+        (v0, v1),
+    );
+
+    let _ = model.add_face_with_loops(
+        shell_id,
+        Surface::Nurbs(surf),
+        true,
+        &[
+            (
+                e0,
+                true,
+                Some(Curve2d::Line {
+                    origin: [u0, v0],
+                    dir: [du, 0.0],
+                }),
+            ),
+            (
+                e1,
+                true,
+                Some(Curve2d::Line {
+                    origin: [u1, v0],
+                    dir: [0.0, dv],
+                }),
+            ),
+            (
+                e2,
+                false,
+                Some(Curve2d::Line {
+                    origin: [u0, v1],
+                    dir: [du, 0.0],
+                }),
+            ),
+            (
+                e3,
+                false,
+                Some(Curve2d::Line {
+                    origin: [u0, v0],
+                    dir: [0.0, dv],
+                }),
+            ),
+        ],
+        &[],
+    )?;
+
+    let ks = KernelSolid::new(model, solid_id)?;
+    ks.validate_open_shell()?;
+    let mut hist = EvolutionHistory::new();
+    enrich_step_history(None, None, &ks, origin, HistoryRoleKind::Surface, &mut hist)?;
+    Ok((ks, hist))
+}
+
+fn pack_faces_into_open_shell_solid(
+    src: &BrepModel,
+    face_ids: &[FaceId],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if face_ids.is_empty() {
+        return Err(FeatureError::NonManifold(
+            "surface operation produced zero faces".to_string(),
+        ));
+    }
+    let mut dst = BrepModel::new();
+    let (solid_id, shell_id) = dst.create_solid_shell();
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+
+    for &old_fid in face_ids {
+        let old_face = src
+            .faces
+            .get(old_fid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {old_fid:?}")))?;
+        let outer_ces = src.loop_coedges(old_face.outer_loop)?;
+        let mut mapped_outer = Vec::with_capacity(outer_ces.len());
+        for ce_id in outer_ces {
+            let ce = src
+                .coedges
+                .get(ce_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}")))?;
+            let new_eid = intern_patch_edge(src, &mut dst, &mut v_map, &mut e_map, ce.edge)?;
+            mapped_outer.push((new_eid, ce.sense, ce.pcurve.clone()));
+        }
+        let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
+        for &in_lid in &old_face.inner_loops {
+            let ces = src.loop_coedges(in_lid)?;
+            let mut inner_vec = Vec::with_capacity(ces.len());
+            for ce_id in ces {
+                let ce = src.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                let new_eid = intern_patch_edge(src, &mut dst, &mut v_map, &mut e_map, ce.edge)?;
+                inner_vec.push((new_eid, ce.sense, ce.pcurve.clone()));
+            }
+            mapped_inners.push(inner_vec);
+        }
+        let new_fid = dst.add_face_with_loops(
+            shell_id,
+            old_face.surface.clone(),
+            old_face.sense,
+            &mapped_outer,
+            &mapped_inners,
+        )?;
+        if let Some(nf) = dst.faces.get_mut(new_fid) {
+            nf.exact_plane = old_face.exact_plane.clone();
+        }
+    }
+
+    let ks = KernelSolid::new(dst, solid_id)?;
+    ks.validate_open_shell()?;
+    let mut hist = EvolutionHistory::new();
+    enrich_step_history(None, None, &ks, origin, HistoryRoleKind::Surface, &mut hist)?;
+    Ok((ks, hist))
+}
+
+fn copy_body_faces_into_model(
+    src: &KernelSolid,
+    dst: &mut BrepModel,
+    dst_shell: ShellId,
+) -> Result<Vec<FaceId>, FeatureError> {
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    let mut out = Vec::new();
+
+    for old_fid in src.face_ids() {
+        let old_face = src
+            .model
+            .faces
+            .get(old_fid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {old_fid:?}")))?;
+        let outer_ces = src.model.loop_coedges(old_face.outer_loop)?;
+        let mut mapped_outer = Vec::with_capacity(outer_ces.len());
+        for ce_id in outer_ces {
+            let ce =
+                src.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+            let new_eid = intern_patch_edge(&src.model, dst, &mut v_map, &mut e_map, ce.edge)?;
+            mapped_outer.push((new_eid, ce.sense, ce.pcurve.clone()));
+        }
+        let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
+        for &in_lid in &old_face.inner_loops {
+            let ces = src.model.loop_coedges(in_lid)?;
+            let mut inner_vec = Vec::with_capacity(ces.len());
+            for ce_id in ces {
+                let ce = src.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                let new_eid = intern_patch_edge(&src.model, dst, &mut v_map, &mut e_map, ce.edge)?;
+                inner_vec.push((new_eid, ce.sense, ce.pcurve.clone()));
+            }
+            mapped_inners.push(inner_vec);
+        }
+        let new_fid = dst.add_face_with_loops(
+            dst_shell,
+            old_face.surface.clone(),
+            old_face.sense,
+            &mapped_outer,
+            &mapped_inners,
+        )?;
+        if let Some(nf) = dst.faces.get_mut(new_fid) {
+            nf.exact_plane = old_face.exact_plane.clone();
+        }
+        out.push(new_fid);
+    }
+
+    Ok(out)
+}
+
+/// Lofts an open NURBS surface shell through ordered 3D section curves and optional guide rails.
+pub fn kernel_loft_surface(
+    spec: &LoftSurfaceSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if spec.sections.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "loft_surface requires at least 2 sections, got {}",
+            spec.sections.len()
+        )));
+    }
+    let mut sections = Vec::with_capacity(spec.sections.len());
+    for sec in &spec.sections {
+        sections.push(build_spine_nurbs_curve(sec, false)?);
+    }
+    let surf = if spec.guides.is_empty() {
+        let compat = NurbsCurve::make_compatible(&sections).map_err(BrepError::from)?;
+        let n_u = compat[0].num_control_points();
+        let (s_d1, s_d2) = match to_cadr_end_condition(spec.start_condition) {
+            EndCondition::Free => (None, None),
+            EndCondition::Tangent(d1) => (Some(vec![d1; n_u]), None),
+            EndCondition::Curvature { d1, d2 } => (Some(vec![d1; n_u]), Some(vec![d2; n_u])),
+        };
+        let (e_d1, e_d2) = match to_cadr_end_condition(spec.end_condition) {
+            EndCondition::Free => (None, None),
+            EndCondition::Tangent(d1) => (Some(vec![d1; n_u]), None),
+            EndCondition::Curvature { d1, d2 } => (Some(vec![d1; n_u]), Some(vec![d2; n_u])),
+        };
+        NurbsSurface::interpolate_g2(
+            &compat,
+            s_d1.as_deref(),
+            s_d2.as_deref(),
+            e_d1.as_deref(),
+            e_d2.as_deref(),
+        )
+        .map_err(BrepError::from)?
+    } else {
+        let mut guides = Vec::with_capacity(spec.guides.len());
+        for guide_pts in &spec.guides {
+            guides.push(build_spine_nurbs_curve(guide_pts, false)?);
+        }
+        NurbsSurface::gordon_surface(&sections, &guides).map_err(BrepError::from)?
+    };
+    build_open_nurbs_face_solid(surf, origin)
+}
+
+/// Sweeps an open 1-rail or 2-rail NURBS surface shell from `spec`.
+pub fn kernel_sweep_surface(
+    spec: &SweepSurfaceSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let profile = build_spine_nurbs_curve(&spec.profile_points, false)?;
+    let rail1 = build_spine_nurbs_curve(&spec.rail_points, false)?;
+    let surf = if let Some(ref rail2_pts) = spec.rail2_points {
+        let rail2 = build_spine_nurbs_curve(rail2_pts, false)?;
+        sweep_nurbs_two_rail_surface(&profile, &rail1, &rail2, spec.tolerance_mm)?
+    } else {
+        sweep_nurbs_surface(&[(0.0, profile)], &rail1, spec.spine_samples)?
+    };
+    build_open_nurbs_face_solid(surf, origin)
+}
+
+/// Constructs an open G2 boundary-fill surface shell from `spec`.
+pub fn kernel_boundary_surface(
+    spec: &BoundarySurfaceSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if spec.boundary_curves.len() < 2 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "boundary_surface requires at least 2 boundary curves, got {}",
+            spec.boundary_curves.len()
+        )));
+    }
+    let mut curves = Vec::with_capacity(spec.boundary_curves.len());
+    for pts in &spec.boundary_curves {
+        curves.push(build_spine_nurbs_curve(pts, false)?);
+    }
+    let fill_spec = BoundaryFillSpec {
+        curves,
+        tolerance: spec.tolerance_mm,
+        adjacent_tangents: Vec::new(),
+    };
+    let mut model = BrepModel::new();
+    let faces = fill_surface_g2(&mut model, &[], &fill_spec)?;
+    pack_faces_into_open_shell_solid(&model, &faces, origin)
+}
+
+/// Mutually trims `target` against `tool` using `trim_mutual_surfaces`.
+pub fn kernel_surface_trim(
+    target: &KernelSolid,
+    tool: &KernelSolid,
+    spec: &SurfaceTrimSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut work = BrepModel::new();
+    let (_, tmp_shell) = work.create_solid_shell();
+    let target_faces = copy_body_faces_into_model(target, &mut work, tmp_shell)?;
+    let tool_faces = copy_body_faces_into_model(tool, &mut work, tmp_shell)?;
+    let face_a = *target_faces.first().ok_or_else(|| {
+        FeatureError::NonManifold("surface_trim target body has no faces".to_string())
+    })?;
+    let face_b = *tool_faces.first().ok_or_else(|| {
+        FeatureError::NonManifold("surface_trim tool body has no faces".to_string())
+    })?;
+    let (mut kept_a, kept_b) = trim_mutual_surfaces(
+        &mut work,
+        face_a,
+        face_b,
+        spec.keep_target_positive,
+        spec.keep_tool_positive,
+        spec.tolerance_mm,
+    )?;
+    if spec.keep_tool {
+        kept_a.extend(kept_b);
+    }
+    pack_faces_into_open_shell_solid(&work, &kept_a, origin)
+}
+
+/// Extends `face_id` on `target` along `spec.side` by `spec.distance_mm`.
+pub fn kernel_surface_extend(
+    target: &KernelSolid,
+    face_id: FaceId,
+    spec: &SurfaceExtendSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut work = target.model.clone();
+    let ext_fid = extend_surface(
+        &mut work,
+        face_id,
+        to_cadr_extend_side(spec.side),
+        spec.distance_mm,
+    )?;
+
+    // For a single-face NURBS open shell, re-interpolate the extended surface onto a clean
+    // uniform `[0, 1] x [0, 1]` parameterization so downstream thickening/trimming avoids
+    // multi-knot domain overshoot.
+    if target.face_ids().len() == 1
+        && let Some(ext_face) = work.faces.get(ext_fid)
+        && let Surface::Nurbs(ref ns) = ext_face.surface
+    {
+        let (u0, u1) = ns.domain_u();
+        let (v0, v1) = ns.domain_v();
+        let nu = ns.num_u().clamp(4, 17);
+        let nv = ns.num_v().clamp(4, 17);
+        let mut grid = Vec::with_capacity(nu);
+        for iu in 0..nu {
+            let u = u0 + (u1 - u0) * (iu as f64 / (nu - 1) as f64);
+            let mut row = Vec::with_capacity(nv);
+            for iv in 0..nv {
+                let v = v0 + (v1 - v0) * (iv as f64 / (nv - 1) as f64);
+                row.push(ns.eval(u, v).map_err(BrepError::from)?);
+            }
+            grid.push(row);
+        }
+        let deg_u = ns.degree_u().min(nu - 1);
+        let deg_v = ns.degree_v().min(nv - 1);
+        let smooth = NurbsSurface::interpolate(&grid, deg_u, deg_v).map_err(BrepError::from)?;
+        return build_open_nurbs_face_solid(smooth, origin);
+    }
+
+    let mut final_faces = Vec::new();
+    for fid in target.face_ids() {
+        if fid == face_id {
+            final_faces.push(ext_fid);
+        } else {
+            final_faces.push(fid);
+        }
+    }
+    pack_faces_into_open_shell_solid(&work, &final_faces, origin)
+}
+
+/// Knits faces from `sources` via `knit_faces`; returns `(body, is_closed_solid, history)`.
+///
+/// Upgrades to a validated watertight closed solid when `report.free_edges.is_empty()` and a
+/// single closed solid is produced.
+pub fn kernel_surface_knit(
+    sources: &[&KernelSolid],
+    spec: &SurfaceKnitSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, bool, EvolutionHistory), FeatureError> {
+    if sources.is_empty() {
+        return Err(FeatureError::InvalidParameter(
+            "surface_knit requires at least one source body".to_string(),
+        ));
+    }
+    let mut work = BrepModel::new();
+    let (_, tmp_shell) = work.create_solid_shell();
+    let mut all_faces = Vec::new();
+    for src in sources {
+        all_faces.extend(copy_body_faces_into_model(src, &mut work, tmp_shell)?);
+    }
+    let sew_cfg = SewConfig {
+        max_tolerance: spec.tolerance_mm,
+        ..SewConfig::default()
+    };
+    let report = knit_faces(&mut work, &all_faces, &sew_cfg, spec.fill_holes)?;
+    if report.free_edges.is_empty() && report.solids.len() == 1 {
+        let solid_id = report.solids[0];
+        let ks = KernelSolid::new(work, solid_id)?;
+        ks.validate()?;
+        let mut hist = EvolutionHistory::new();
+        enrich_step_history(None, None, &ks, origin, HistoryRoleKind::Surface, &mut hist)?;
+        return Ok((ks, true, hist));
+    }
+
+    let mut open_faces = Vec::new();
+    for sh_id in &report.open_shells {
+        if let Some(sh) = work.shells.get(*sh_id) {
+            open_faces.extend_from_slice(&sh.faces);
+        }
+    }
+    if open_faces.is_empty() {
+        open_faces = all_faces
+            .into_iter()
+            .filter(|fid| work.faces.contains(*fid))
+            .collect();
+    }
+    let (ks, hist) = pack_faces_into_open_shell_solid(&work, &open_faces, origin)?;
+    Ok((ks, false, hist))
+}
+
+/// Thickens an open surface shell into a validated watertight closed solid.
+pub fn kernel_thicken(
+    target: &KernelSolid,
+    spec: &ThickenSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let shell_faces = target.face_ids();
+    if shell_faces.is_empty() {
+        return Err(FeatureError::NonManifold(
+            "thicken target surface has no faces".to_string(),
+        ));
+    }
+    let mut work = target.model.clone();
+    let solid_id = thicken_open_shell(
+        &mut work,
+        &shell_faces,
+        spec.thickness_mm,
+        spec.symmetric,
+        spec.tolerance_mm,
+    )?;
+    let ks = KernelSolid::new(work, solid_id)?;
+    ks.validate()?;
+    let mut hist = EvolutionHistory::new();
+    enrich_step_history(None, None, &ks, origin, HistoryRoleKind::Shell, &mut hist)?;
+    Ok((ks, hist))
+}
+
+/// Offsets a curved face (`Sphere`, `Cone`, `Torus`, or `Nurbs`) on `body` by `distance_mm`
+/// via [`Surface::offset`], propagating foldback/spindle errors directly from `cadr-brep`.
+pub fn kernel_offset_curved_face(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    face_id: FaceId,
+    distance_mm: f64,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let face = body
+        .model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+    let signed_dist = if face.sense {
+        distance_mm
+    } else {
+        -distance_mm
+    };
+    let offset_surf = face.surface.offset(signed_dist)?;
+    let orig_kind = face.surface.kind();
+
+    let (out_solid, mut hist) = match offset_surf {
+        Surface::Sphere { center, radius, .. } if body.face_ids().len() == 1 => {
+            let spec = SphereSpec {
+                body: BodyId(0),
+                center,
+                radius,
+                role: crate::spec::BodyRole::Solid,
+            };
+            kernel_sphere(&spec, origin)?
+        }
+        Surface::Torus {
+            center,
+            axis,
+            major_radius,
+            minor_radius,
+            ..
+        } if body.face_ids().len() == 1 => {
+            let spec = TorusSpec {
+                body: BodyId(0),
+                center,
+                axis,
+                major_radius,
+                minor_radius,
+                role: crate::spec::BodyRole::Solid,
+            };
+            kernel_torus(&spec, origin)?
+        }
+        Surface::Cone {
+            apex,
+            axis,
+            half_angle,
+            ..
+        } if body.face_ids().len() <= 3 => {
+            let a_hat = normalize3(axis, "cone axis")?;
+            let mut s_min = f64::INFINITY;
+            let mut s_max = f64::NEG_INFINITY;
+            for vid in body.vertex_ids() {
+                let pt = vpt(&body.model, vid)?;
+                let s = dot3(sub3(pt, apex), a_hat);
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+            }
+            if !s_min.is_finite() || !s_max.is_finite() || s_max - s_min <= 1e-6 {
+                return Err(FeatureError::NonManifold(
+                    "conical face has degenerate axial span".to_string(),
+                ));
+            }
+            let tan_a = half_angle.tan();
+            let r_lo = (s_min * tan_a).max(0.0);
+            let r_hi = (s_max * tan_a).max(0.0);
+            let base_center = add3(apex, scale3(a_hat, s_min));
+            let spec = ConeSpec {
+                body: BodyId(0),
+                base_center,
+                axis: a_hat,
+                bottom_radius: r_lo,
+                top_radius: r_hi,
+                height: s_max - s_min,
+                role: crate::spec::BodyRole::Solid,
+            };
+            kernel_cone(&spec, origin)?
+        }
+        Surface::Nurbs(ns) => {
+            // Build a single-face open shell for `face_id`, thicken it by `distance_mm`,
+            // and combine with `body` if `body` is a closed solid, or return the offset open shell.
+            if body.validate().is_err() {
+                build_open_nurbs_face_solid(ns, origin)?
+            } else {
+                let mut work = body.model.clone();
+                let delta_sid =
+                    thicken_open_shell(&mut work, &[face_id], distance_mm, false, 1e-2)?;
+                let delta_ks = KernelSolid::new(work, delta_sid)?;
+                let bool_op = if distance_mm > 0.0 {
+                    BooleanOp::Union
+                } else {
+                    BooleanOp::Difference
+                };
+                kernel_boolean(body, &delta_ks, bool_op)?
+            }
+        }
+        _ => {
+            let mut work = body.model.clone();
+            let delta_sid = thicken_open_shell(&mut work, &[face_id], distance_mm, false, 1e-2)?;
+            let delta_ks = KernelSolid::new(work, delta_sid)?;
+            let bool_op = if distance_mm > 0.0 {
+                BooleanOp::Union
+            } else {
+                BooleanOp::Difference
+            };
+            kernel_boolean(body, &delta_ks, bool_op)?
+        }
+    };
+
+    // Map the original curved face to the surviving curved face(s) in `out_solid`.
+    let matching_faces: Vec<FaceId> = out_solid
+        .face_ids()
+        .into_iter()
+        .filter(|&fid| out_solid.face_surface_kind(fid).ok() == Some(orig_kind))
+        .collect();
+    if !matching_faces.is_empty() {
+        let src_tag = TopoTag::from_face(0, face_id);
+        let mut updated = false;
+        for fe in &mut hist.faces {
+            if fe.source == src_tag {
+                fe.kind = EvolutionKind::Modified;
+                fe.results = matching_faces.clone();
+                updated = true;
+            }
+        }
+        if !updated {
+            hist.push_face(FaceEvolution {
+                source: src_tag,
+                kind: EvolutionKind::Modified,
+                results: matching_faces,
+                signature: None,
+            });
+        }
+    }
+
+    enrich_step_history(
+        Some((body, history_chain)),
+        None,
+        &out_solid,
+        origin,
+        HistoryRoleKind::DirectEdit,
+        &mut hist,
+    )?;
+    if body.validate().is_ok() {
+        out_solid.validate()?;
+    }
+    Ok((out_solid, hist))
 }
 
 /// Constructs an extruded cylinder or annular ring along `(origin, axis)` spanning `[s_min, s_max]`.
@@ -4087,6 +4826,8 @@ pub enum HistoryRoleKind {
     SheetMetal,
     /// Analytic or extruded geometric primitive operation.
     Primitive,
+    /// Open surface creation, trimming, extension, or knitting operation.
+    Surface,
 }
 
 /// Rewrites `hist` after a signed direct-edit Boolean so `target_face_id` (`source = 0`)
@@ -4382,7 +5123,8 @@ const fn generated_role(role_kind: HistoryRoleKind, b_slot: u32, index: u32) -> 
         HistoryRoleKind::Sweep
         | HistoryRoleKind::Loft
         | HistoryRoleKind::Rib
-        | HistoryRoleKind::Helix => LocalRole::Side { index },
+        | HistoryRoleKind::Helix
+        | HistoryRoleKind::Surface => LocalRole::Side { index },
     }
 }
 

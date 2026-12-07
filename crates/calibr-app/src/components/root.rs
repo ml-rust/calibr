@@ -86,10 +86,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         (false, false) => "studio-body studio-body-1col",
     };
 
+    let font_override = crate::screenshots::font_override_css();
+
     rsx! {
         style { "{TOKENS_CSS}" }
         style { "{LAYOUT_CSS}" }
         style { "{THEME_CSS}" }
+        if let Some(ref css) = font_override {
+            style { "{css}" }
+        }
 
         if has_window {
             GlobalShortcutsHost {}

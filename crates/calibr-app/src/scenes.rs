@@ -93,6 +93,7 @@ pub fn all_shots() -> Result<Vec<ShotSpec>, AppError> {
         shot_a17_dark_class_a_zebra()?,
         shot_a18_dark_assistant_chat()?,
         shot_a19_dark_assistant_settings()?,
+        shot_a20_light_start_hub()?,
         shot_b01_startup(
             ThemeMode::Dark,
             "B01_startup_dark",
@@ -5628,10 +5629,10 @@ fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
         },
         CopilotMessage {
             is_user: false,
-            text: "Audited 18 faces via AXP. Staged a dry-run thickness update (+2.0 mm) with 3D ghost-diff preview."
+            text: "### Flange Reinforcement Ready\n\nAudited **18 faces** via `calibr.review.dfm` and staged a dry-run update:\n\n| Metric | Before | After |\n| --- | --- | --- |\n| Flange Height | `16.0 mm` | `18.0 mm` |\n| Min Wall | `4.0 mm` | `4.0 mm` |\n| Safety Factor | `2.4` | `3.1` |\n\n- Zero critical DFM warnings\n- Single atomic `Ctrl+Z` commit"
                 .to_owned(),
             tool_traces: vec![ToolTraceEntry {
-                tool: "run_tool:calibr.review.dfm".to_owned(),
+                tool: "calibr.review.dfm".to_owned(),
                 detail: r#"{"dry_run":true,"target":"@selection"}"#.to_owned(),
                 done: true,
                 ok: true,
@@ -5680,9 +5681,8 @@ fn shot_a19_dark_assistant_settings() -> Result<ShotSpec, AppError> {
     };
     state.copilot.settings.active_profile_id = "ollama_cloud".to_owned();
     if let Some(profile) = state.copilot.settings.profiles.get_mut("ollama_cloud") {
-        profile.api_key = "ol_cloud_demo_masked_key".to_owned();
+        profile.api_key = "ol_cloud_demo_masked_sM5P".to_owned();
     }
-    state.copilot.api_key_revealed = false;
     state.copilot.api_key_editing = false;
     state.copilot.connection_status = ConnectionStatus::Connected {
         status_code: 200,
@@ -5700,6 +5700,27 @@ fn shot_a19_dark_assistant_settings() -> Result<ShotSpec, AppError> {
     })
 }
 
+fn shot_a20_light_start_hub() -> Result<ShotSpec, AppError> {
+    let mut state = StudioState::with_start_hub();
+    state.theme = ThemeMode::Light;
+    state.scene.theme = ThemeMode::Light;
+    state.show_start_hub = true;
+    state.recent_files = vec![
+        "machined_bracket.calibr".to_owned(),
+        "bearing_housing_v2.step".to_owned(),
+        "sheet_metal_enclosure.calibr".to_owned(),
+    ];
+
+    Ok(ShotSpec {
+        id: "A20_light_start_hub",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A20_light_start_hub.png",
+        description: "Start Hub overlay with New Document templates, Curated Samples, Interactive Tutorials, and Recent Files",
+        state,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -5709,9 +5730,9 @@ mod tests {
     use crate::state::compute_layout;
 
     #[test]
-    fn all_40_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
+    fn all_41_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
         let shots = all_shots()?;
-        assert_eq!(shots.len(), 40);
+        assert_eq!(shots.len(), 41);
 
         let mut seen = BTreeSet::new();
         for s in &shots {

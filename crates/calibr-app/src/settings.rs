@@ -665,7 +665,7 @@ fn default_profiles() -> BTreeMap<String, LlmProfile> {
             "Ollama Cloud",
             LlmProviderPreset::OllamaCloud,
             "https://ollama.com/v1",
-            "gpt-oss:20b",
+            "deepseek-v4.1-flash:cloud",
         ),
         seed_profile(
             "ollama_local",

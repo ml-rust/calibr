@@ -1149,8 +1149,6 @@ pub struct CopilotState {
     pub unsent_draft: String,
     /// Persisted user settings, provider profiles, and popup geometry.
     pub settings: UserSettings,
-    /// Whether the stored API key is temporarily revealed in the Settings tab.
-    pub api_key_revealed: bool,
     /// Whether the user is actively entering a replacement API key in the Settings tab.
     pub api_key_editing: bool,
     /// Temporary draft text while replacing the API key.
@@ -1201,7 +1199,6 @@ impl Default for CopilotState {
             prompt_history_idx: None,
             unsent_draft: String::new(),
             settings,
-            api_key_revealed: false,
             api_key_editing: false,
             api_key_draft: String::new(),
             context_limit_draft: String::new(),
@@ -1226,6 +1223,16 @@ impl CopilotState {
             format_token_count(self.context_used_tokens),
             format_token_count(self.context_limit_tokens.max(MIN_CONTEXT_WINDOW_TOKENS)),
             self.context_percent,
+        )
+    }
+
+    /// Formats the ultra-compact composer token meter (for example `"1.2k / 32k"`).
+    #[must_use]
+    pub fn context_meter_compact(&self) -> String {
+        format!(
+            "{} / {}",
+            format_token_count(self.context_used_tokens),
+            format_token_count(self.context_limit_tokens.max(MIN_CONTEXT_WINDOW_TOKENS)),
         )
     }
 
@@ -8985,7 +8992,6 @@ impl StudioState {
     pub fn assistant_select_profile(&mut self, profile_id: &str) {
         if self.copilot.settings.profiles.contains_key(profile_id) {
             self.copilot.settings.active_profile_id = profile_id.to_owned();
-            self.copilot.api_key_revealed = false;
             self.copilot.api_key_editing = false;
             self.copilot.api_key_draft.clear();
             self.copilot.context_limit_draft.clear();
@@ -9008,7 +9014,6 @@ impl StudioState {
                 profile.api_key = replacement;
             }
             self.copilot.api_key_editing = false;
-            self.copilot.api_key_revealed = false;
             self.copilot.api_key_draft.clear();
         }
         if let Some(profile) = self.copilot.settings.profiles.get_mut(&active_id) {

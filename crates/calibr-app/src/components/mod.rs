@@ -3,6 +3,7 @@
 pub mod copilot;
 pub mod icons;
 pub mod inspector;
+pub mod markdown;
 pub mod root;
 pub mod sidebar;
 pub mod start_hub;

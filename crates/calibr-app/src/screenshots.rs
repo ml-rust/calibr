@@ -37,8 +37,8 @@ pub struct ShowcaseFeature {
     pub title: &'static str,
 }
 
-/// Canonical 17 non-redundant showcase features rendered in both `dark/` and `light/` (34 PNGs).
-pub const SHOWCASE_FEATURES: [ShowcaseFeature; 17] = [
+/// Canonical 18 non-redundant showcase features rendered in both `dark/` and `light/` (36 PNGs).
+pub const SHOWCASE_FEATURES: [ShowcaseFeature; 18] = [
     ShowcaseFeature {
         slug: "bracket-hero",
         source_shot_id: "A01_dark_bracket",
@@ -124,6 +124,11 @@ pub const SHOWCASE_FEATURES: [ShowcaseFeature; 17] = [
         source_shot_id: "A19_dark_assistant_settings",
         title: "BYOK AI Assistant Provider Settings",
     },
+    ShowcaseFeature {
+        slug: "start-hub",
+        source_shot_id: "A20_light_start_hub",
+        title: "Start Hub & Interactive Onboarding",
+    },
 ];
 
 /// One concrete Dark or Light showcase shot ready to render into `<out_dir>/<rel_path>`.
@@ -200,18 +205,64 @@ pub fn showcase_shots() -> Result<Vec<DualThemeShot>, AppError> {
     Ok(out)
 }
 
-const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
-const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const GEIST_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
+const GEIST_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
+const GEIST_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-SemiBold.ttf");
+const GEIST_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
 const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
-/// Builds a Parley [`blitz_dom::FontContext`] preloaded with bundled Inter and JetBrains Mono.
+/// Returns an optional CSS rule overriding `--font-sans` when `CALIBR_FONT_FAMILY` is set.
+#[must_use]
+pub fn font_override_css() -> Option<String> {
+    let raw = std::env::var("CALIBR_FONT_FAMILY").ok()?;
+    let family = raw.trim().replace('"', "");
+    if family.is_empty() {
+        return None;
+    }
+    Some(format!(
+        ":root, [data-theme=\"dark\"], [data-theme=\"light\"] {{ --font-sans: \"{family}\", \"Geist\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }}"
+    ))
+}
+
+/// Builds a Parley [`blitz_dom::FontContext`] preloaded with bundled Geist (400/500/600/700)
+/// and JetBrains Mono, or custom UI weights (`400.ttf`, `500.ttf`, `600.ttf`, `700.ttf`) when
+/// `CALIBR_FONT_DIR` is set.
 pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
     let mut font_ctx = blitz_dom::FontContext::new();
-    for bytes in [INTER_REGULAR_TTF, INTER_MEDIUM_TTF, JETBRAINS_MONO_TTF] {
-        font_ctx
-            .collection
-            .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
+    let mut loaded_custom = false;
+
+    if let Ok(dir) = std::env::var("CALIBR_FONT_DIR") {
+        let dir_path = std::path::Path::new(dir.trim());
+        if dir_path.is_dir() {
+            for weight in ["400.ttf", "500.ttf", "600.ttf", "700.ttf"] {
+                let path = dir_path.join(weight);
+                if let Ok(bytes) = std::fs::read(&path)
+                    && !bytes.is_empty()
+                {
+                    font_ctx
+                        .collection
+                        .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
+                    loaded_custom = true;
+                }
+            }
+        }
     }
+
+    if !loaded_custom {
+        for bytes in [
+            GEIST_REGULAR_TTF,
+            GEIST_MEDIUM_TTF,
+            GEIST_SEMIBOLD_TTF,
+            GEIST_BOLD_TTF,
+        ] {
+            font_ctx
+                .collection
+                .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
+        }
+    }
+    font_ctx
+        .collection
+        .register_fonts(peniko::Blob::new(Arc::new(JETBRAINS_MONO_TTF)), None);
     font_ctx
 }
 
@@ -400,10 +451,10 @@ mod tests {
     }
 
     #[test]
-    fn showcase_shots_builds_34_symmetric_dark_and_light_pairs() -> Result<(), AppError> {
+    fn showcase_shots_builds_36_symmetric_dark_and_light_pairs() -> Result<(), AppError> {
         let shots = showcase_shots()?;
         assert_eq!(shots.len(), SHOWCASE_FEATURES.len() * 2);
-        assert_eq!(shots.len(), 34);
+        assert_eq!(shots.len(), 36);
 
         let mut dark_slugs = BTreeSet::new();
         let mut light_slugs = BTreeSet::new();
@@ -425,7 +476,7 @@ mod tests {
             }
         }
         assert_eq!(dark_slugs, light_slugs);
-        assert_eq!(dark_slugs.len(), 17);
+        assert_eq!(dark_slugs.len(), 18);
         Ok(())
     }
 }

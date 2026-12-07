@@ -10,7 +10,7 @@ use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{Key as KbK
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 
-use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::markdown::render_markdown_blocks;
 use crate::state::{
     ConnectionStatus, CopilotMessage, CopilotPlaybookKind, CopilotTab, PopupDragMode,
     PopupDragState, StudioState, ToolTraceEntry, format_token_count,
@@ -104,10 +104,15 @@ pub fn DetachedAssistantRoot(props: DetachedAssistantProps) -> Element {
         ThemeMode::Light => "light",
     };
 
+    let font_override = crate::screenshots::font_override_css();
+
     rsx! {
         style { "{TOKENS_CSS}" }
         style { "{LAYOUT_CSS}" }
         style { "{THEME_CSS}" }
+        if let Some(ref css) = font_override {
+            style { "{css}" }
+        }
 
         div {
             class: "assistant-detached-shell",
@@ -129,26 +134,12 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     let mut popup_drag = try_consume_context::<Signal<Option<PopupDragState>>>();
     let active_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
 
-    let (
-        copilot,
-        selection_label,
-        active_body_label,
-        active_item_label,
-        has_active_sketch,
-        detached_endpoint,
-        dragging_item,
-    ) = {
+    let (copilot, selection_label, active_item_label, detached_endpoint, dragging_item) = {
         let app = state.read();
-        let body_label = app
-            .bodies
-            .first()
-            .map_or_else(|| "Body 1".to_owned(), |b| b.label.clone());
         (
             app.copilot.clone(),
             app.selection_label.clone(),
-            body_label,
             app.assistant_active_item_label(),
-            app.active_sketch.is_some(),
             app.copilot.detached_endpoint.clone(),
             app.sidebar_drag_item.clone(),
         )
@@ -183,14 +174,21 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
         dispatch_assistant_turn(state, bridge, active_cancel, prompt);
     };
 
-    let context_meter_text = copilot.context_meter_label();
+    let context_meter_text = copilot.context_meter_compact();
+    let context_meter_full = copilot.context_meter_label();
     let context_meter_class = if copilot.context_percent >= 80 {
-        "assistant-context-meter mono is-high"
+        "assistant-composer-meter mono is-high"
     } else if copilot.context_percent >= 65 {
-        "assistant-context-meter mono is-warn"
+        "assistant-composer-meter mono is-warn"
     } else {
-        "assistant-context-meter mono"
+        "assistant-composer-meter mono"
     };
+    let active_running_tool = copilot
+        .active_tool_traces
+        .iter()
+        .rev()
+        .find(|t| !t.done)
+        .map(|t| t.tool.clone());
 
     rsx! {
         aside {
@@ -207,7 +205,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 }
             },
 
-            // Title bar (drag handle in floating mode, Dock button in detached mode)
+            // Single compact header bar: Spark + Assistant + Segmented Tabs | + ↗ ×
             div {
                 class: "assistant-titlebar",
                 onmousedown: move |evt| {
@@ -234,31 +232,91 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     }
                 },
                 div { class: "assistant-title-left",
-                    CadIconSvg { icon: CadIcon::Search, size: 13 }
-                    span { class: "inspector-title", "Assistant" }
+                    svg {
+                        class: "assistant-spark-icon",
+                        width: "14",
+                        height: "14",
+                        view_box: "0 0 16 16",
+                        fill: "none",
+                        path {
+                            d: "M8 1.5L9.7 6.3L14.5 8L9.7 9.7L8 14.5L6.3 9.7L1.5 8L6.3 6.3L8 1.5Z",
+                            stroke: "currentColor",
+                            stroke_width: "1.4",
+                            stroke_linejoin: "round",
+                        }
+                    }
+                    span { class: "assistant-header-title", "Assistant" }
                     if props.detached && detached_endpoint.is_some() {
                         span { class: "assistant-status-pill is-ok", "Linked" }
                     }
+                    div {
+                        class: "assistant-seg-tabs",
+                        onmousedown: move |evt| evt.stop_propagation(),
+                        button {
+                            class: if copilot.active_tab == CopilotTab::Chat {
+                                "assistant-seg-tab active"
+                            } else {
+                                "assistant-seg-tab"
+                            },
+                            onclick: move |_| {
+                                state.write().copilot.active_tab = CopilotTab::Chat;
+                            },
+                            "Chat"
+                        }
+                        button {
+                            class: if copilot.active_tab == CopilotTab::Playbooks {
+                                "assistant-seg-tab active"
+                            } else {
+                                "assistant-seg-tab"
+                            },
+                            onclick: move |_| {
+                                state.write().copilot.active_tab = CopilotTab::Playbooks;
+                            },
+                            "Playbooks"
+                        }
+                        button {
+                            class: if copilot.active_tab == CopilotTab::Settings {
+                                "assistant-seg-tab active"
+                            } else {
+                                "assistant-seg-tab"
+                            },
+                            onclick: move |_| {
+                                state.write().copilot.active_tab = CopilotTab::Settings;
+                            },
+                            "Settings"
+                        }
+                    }
                 }
-                div { class: "assistant-title-actions",
+                div {
+                    class: "assistant-title-actions",
+                    onmousedown: move |evt| evt.stop_propagation(),
+                    button {
+                        class: "assistant-icon-btn",
+                        title: "New Thread",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            app.assistant_new_thread();
+                            app.copilot.active_tab = CopilotTab::Chat;
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "+"
+                    }
                     if props.detached {
                         button {
-                            class: "assistant-hdr-btn",
+                            class: "assistant-icon-btn",
                             title: "Dock Assistant back into main window",
-                            onmousedown: move |evt| evt.stop_propagation(),
                             onclick: move |_| -> () {
                                 if let Some(win) = try_consume_context::<Arc<dyn Window>>() {
                                     win.set_visible(false);
                                 }
                                 std::process::exit(0);
                             },
-                            "Dock"
+                            "↙"
                         }
                     } else {
                         button {
-                            class: "assistant-hdr-btn",
+                            class: "assistant-icon-btn",
                             title: "Detach Assistant to native OS window",
-                            onmousedown: move |evt| evt.stop_propagation(),
                             onclick: move |_| {
                                 #[cfg(not(target_arch = "wasm32"))]
                                 {
@@ -268,12 +326,11 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                     }
                                 }
                             },
-                            "Detach"
+                            "↗"
                         }
                         button {
-                            class: "icon-btn",
+                            class: "assistant-icon-btn",
                             title: "Close Assistant (Esc)",
-                            onmousedown: move |evt| evt.stop_propagation(),
                             onclick: move |_| {
                                 let mut app = state.write();
                                 app.copilot.open = false;
@@ -284,43 +341,6 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             "×"
                         }
                     }
-                }
-            }
-
-            // 3 compact tabs: Chat / Playbooks / Settings
-            div { class: "assistant-tabs",
-                button {
-                    class: if copilot.active_tab == CopilotTab::Chat {
-                        "mode-chip active"
-                    } else {
-                        "mode-chip"
-                    },
-                    onclick: move |_| {
-                        state.write().copilot.active_tab = CopilotTab::Chat;
-                    },
-                    "Chat"
-                }
-                button {
-                    class: if copilot.active_tab == CopilotTab::Playbooks {
-                        "mode-chip active"
-                    } else {
-                        "mode-chip"
-                    },
-                    onclick: move |_| {
-                        state.write().copilot.active_tab = CopilotTab::Playbooks;
-                    },
-                    "Playbooks"
-                }
-                button {
-                    class: if copilot.active_tab == CopilotTab::Settings {
-                        "mode-chip active"
-                    } else {
-                        "mode-chip"
-                    },
-                    onclick: move |_| {
-                        state.write().copilot.active_tab = CopilotTab::Settings;
-                    },
-                    "Settings"
                 }
             }
 
@@ -412,8 +432,8 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                 div { class: "assistant-key-edit-row",
                                     input {
                                         class: "field-input mono",
-                                        r#type: "text",
-                                        placeholder: "Paste API key...",
+                                        r#type: "password",
+                                        placeholder: "Paste new API key...",
                                         value: "{copilot.api_key_draft}",
                                         onfocus: move |_| {
                                             state.write().text_input_focused = true;
@@ -435,7 +455,6 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                                 p.api_key = replacement;
                                             }
                                             app.copilot.api_key_editing = false;
-                                            app.copilot.api_key_revealed = false;
                                             app.copilot.api_key_draft.clear();
                                             app.copilot.connection_status = ConnectionStatus::Idle;
                                         },
@@ -452,45 +471,27 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                     }
                                 }
                             } else {
-                                div { class: "assistant-key-box",
-                                    span { class: "assistant-key-value mono",
-                                        if !prof.api_key.trim().is_empty() {
-                                            if copilot.api_key_revealed {
-                                                "{prof.api_key}"
-                                            } else {
-                                                "••••••••••••"
+                                {
+                                    let masked = mask_api_key_write_only(&prof.api_key, key_from_env);
+                                    rsx! {
+                                        div { class: "assistant-key-box",
+                                            span { class: "assistant-key-value mono", "{masked}" }
+                                            div { class: "assistant-key-actions",
+                                                button {
+                                                    class: "secondary-btn",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        app.copilot.api_key_editing = true;
+                                                        app.copilot.api_key_draft.clear();
+                                                    },
+                                                    "Replace"
+                                                }
                                             }
-                                        } else if key_from_env {
-                                            "••••••••••••"
-                                        } else {
-                                            "Not set"
-                                        }
-                                    }
-                                    div { class: "assistant-key-actions",
-                                        if !prof.api_key.trim().is_empty() {
-                                            button {
-                                                class: "secondary-btn",
-                                                onclick: move |_| {
-                                                    let mut app = state.write();
-                                                    app.copilot.api_key_revealed = !app.copilot.api_key_revealed;
-                                                },
-                                                if copilot.api_key_revealed { "Hide" } else { "Reveal" }
-                                            }
-                                        }
-                                        button {
-                                            class: "secondary-btn",
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                app.copilot.api_key_editing = true;
-                                                app.copilot.api_key_revealed = false;
-                                                app.copilot.api_key_draft.clear();
-                                            },
-                                            "Replace"
                                         }
                                     }
                                 }
                             }
-                            div { class: "assistant-vault-badge", "Stored encrypted in vault.rkyv" }
+                            div { class: "assistant-vault-badge", "Write-only · encrypted in vault.rkyv" }
                         }
 
                         div { class: "assistant-field-group",
@@ -607,76 +608,232 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     }
                 }
             } else {
-                // Chat tab: live active item pill + quick context chips + New Thread
-                div { class: "assistant-context-bar",
-                    div { class: "assistant-context-chips",
-                        span {
-                            class: "assistant-active-pill",
-                            title: "Live active context synced to Assistant: {selection_label}",
-                            "Active: {active_item_label}"
-                        }
-                        button {
-                            class: "mention-chip",
-                            title: "Active selection: {selection_label}",
-                            onclick: move |_| {
-                                state.write().copilot_insert_mention("@selection");
-                            },
-                            "@selection"
-                        }
-                        button {
-                            class: "mention-chip",
-                            title: "Active body: {active_body_label}",
-                            onclick: move |_| {
-                                state.write().copilot_insert_mention("@body");
-                            },
-                            "@body"
-                        }
-                        button {
-                            class: if has_active_sketch {
-                                "mention-chip active"
-                            } else {
-                                "mention-chip"
-                            },
-                            title: "Active sketch context",
-                            onclick: move |_| {
-                                state.write().copilot_insert_mention("@sketch");
-                            },
-                            "@sketch"
-                        }
-                    }
-                    div { class: "assistant-header-actions",
-                        span {
-                            class: "{context_meter_class}",
-                            title: "Context window usage ({copilot.compacted_count} compactions)",
-                            "{context_meter_text}"
-                        }
-                        button {
-                            class: "assistant-hdr-btn",
-                            title: "Compact older turns into narrative memory",
-                            disabled: copilot.is_running || copilot.is_compacting,
-                            onclick: move |_| {
-                                dispatch_assistant_compact(state);
-                            },
-                            if copilot.is_compacting { "Compacting..." } else { "Compact" }
-                        }
-                        button {
-                            class: "assistant-hdr-btn",
-                            title: "Start a new conversation thread",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                app.assistant_new_thread();
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            "New Thread"
-                        }
-                    }
-                }
-
+                // Chat tab: airy auto-scrolled thread + modern multi-line composer
                 if let Some(ref note) = copilot.context_note {
                     div { class: "assistant-compact-note mono", "{note}" }
                 }
 
-                // Attached sidebar drag/click @mention chips
+                // Scrollable messages anchored to latest at bottom via flex-direction: column-reverse
+                div { class: "copilot-scroll-chat",
+                    div { class: "copilot-thread-inner",
+                        if copilot.messages.is_empty() && copilot.active_tool_traces.is_empty() && !copilot.is_running {
+                            div { class: "copilot-empty",
+                                "Ask Calibr to build, modify, analyze, or export your part. Type @ to attach live context."
+                            }
+                        } else {
+                            for (msg_idx, msg) in copilot.messages.iter().enumerate() {
+                                div {
+                                    key: "cmsg-{msg_idx}",
+                                    class: if msg.is_user {
+                                        "copilot-msg user"
+                                    } else {
+                                        "copilot-msg assistant"
+                                    },
+                                    if !msg.tool_traces.is_empty() {
+                                        div { class: "assistant-trace-row",
+                                            for (t_idx, trace) in msg.tool_traces.iter().enumerate() {
+                                                {
+                                                    let icon = if !trace.done {
+                                                        "⟳"
+                                                    } else if trace.ok {
+                                                        "✓"
+                                                    } else {
+                                                        "✗"
+                                                    };
+                                                    let pill_cls = if !trace.done {
+                                                        "assistant-tool-pill is-running"
+                                                    } else if trace.ok {
+                                                        "assistant-tool-pill is-ok"
+                                                    } else {
+                                                        "assistant-tool-pill is-err"
+                                                    };
+                                                    let tool_short = trace.tool.strip_prefix("run_tool:").unwrap_or(&trace.tool);
+                                                    rsx! {
+                                                        button {
+                                                            key: "mtrace-{msg_idx}-{t_idx}",
+                                                            class: "{pill_cls}",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                if let Some(m) = app.copilot.messages.get_mut(msg_idx)
+                                                                    && let Some(t) = m.tool_traces.get_mut(t_idx)
+                                                                {
+                                                                    t.expanded = !t.expanded;
+                                                                }
+                                                            },
+                                                            span { "{icon}" }
+                                                            span { class: "mono", "{tool_short}" }
+                                                            if trace.done {
+                                                                span { class: "assistant-tool-meta mono", "· {trace.elapsed_ms}ms" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for (t_idx, trace) in msg.tool_traces.iter().enumerate() {
+                                            if trace.expanded {
+                                                div {
+                                                    key: "mdet-{msg_idx}-{t_idx}",
+                                                    class: "assistant-tool-detail mono",
+                                                    if !trace.detail.is_empty() {
+                                                        div { "args: {trace.detail}" }
+                                                    }
+                                                    if !trace.summary.is_empty() {
+                                                        div { "out: {trace.summary}" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if msg.is_user {
+                                        div { class: "copilot-user-text", "{msg.text}" }
+                                    } else {
+                                        {render_markdown_blocks(&msg.text)}
+                                    }
+                                }
+                            }
+
+                            if !copilot.active_tool_traces.is_empty() {
+                                div { class: "copilot-msg assistant",
+                                    div { class: "assistant-trace-row",
+                                        for (t_idx, trace) in copilot.active_tool_traces.iter().enumerate() {
+                                            {
+                                                let icon = if !trace.done {
+                                                    "⟳"
+                                                } else if trace.ok {
+                                                    "✓"
+                                                } else {
+                                                    "✗"
+                                                };
+                                                let pill_cls = if !trace.done {
+                                                    "assistant-tool-pill is-running"
+                                                } else if trace.ok {
+                                                    "assistant-tool-pill is-ok"
+                                                } else {
+                                                    "assistant-tool-pill is-err"
+                                                };
+                                                let tool_short = trace.tool.strip_prefix("run_tool:").unwrap_or(&trace.tool);
+                                                rsx! {
+                                                    button {
+                                                        key: "atrace-{t_idx}",
+                                                        class: "{pill_cls}",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            if let Some(t) = app.copilot.active_tool_traces.get_mut(t_idx) {
+                                                                t.expanded = !t.expanded;
+                                                            }
+                                                        },
+                                                        span { "{icon}" }
+                                                        span { class: "mono", "{tool_short}" }
+                                                        if trace.done {
+                                                            span { class: "assistant-tool-meta mono", "· {trace.elapsed_ms}ms" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for (t_idx, trace) in copilot.active_tool_traces.iter().enumerate() {
+                                        if trace.expanded {
+                                            div {
+                                                key: "adet-{t_idx}",
+                                                class: "assistant-tool-detail mono",
+                                                if !trace.detail.is_empty() {
+                                                    div { "args: {trace.detail}" }
+                                                }
+                                                if !trace.summary.is_empty() {
+                                                    div { "out: {trace.summary}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if copilot.is_running {
+                                div { class: "assistant-thinking-row",
+                                    span { class: "assistant-thinking-dots",
+                                        span { class: "thinking-dot" }
+                                        span { class: "thinking-dot" }
+                                        span { class: "thinking-dot" }
+                                    }
+                                    span { class: "assistant-thinking-label",
+                                        if let Some(ref tool) = active_running_tool {
+                                            "Running {tool}..."
+                                        } else {
+                                            "Thinking..."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(pending) = copilot.pending_patch {
+                            div { class: "copilot-diff-card",
+                                div { class: "copilot-diff-title", "3D Ghost-Diff Preview: {pending.title}" }
+                                div { class: "copilot-diff-sub", "{pending.summary}" }
+                                if pending.revision_conflict {
+                                    div { class: "assistant-conn-badge is-err",
+                                        "Document changed since preview. Re-preview or Discard."
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Volume Δ" }
+                                    span { class: "field-value mono", "{pending.volume_delta_mm3:+.1} mm³" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Mass Δ" }
+                                    span { class: "field-value mono", "{pending.mass_delta_g:+.2} g" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "DFM" }
+                                    span { class: "field-value", "{pending.dfm_delta}" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Safety SF" }
+                                    span { class: "field-value", "{pending.sf_delta}" }
+                                }
+                                div { class: "assistant-diff-actions",
+                                    button {
+                                        class: "secondary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.copilot_discard_pending_patch();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Discard"
+                                    }
+                                    button {
+                                        class: "secondary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.copilot_repreview_pending_patch() {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Re-preview"
+                                    }
+                                    if !pending.revision_conflict {
+                                        button {
+                                            class: "primary-btn",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let Err(err) = app.copilot_approve_pending_patch() {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "Approve & Apply"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Attached sidebar drag/click @mention chips directly above composer
                 if !copilot.attached_mentions.is_empty() {
                     div { class: "assistant-attached-row",
                         for mention in &copilot.attached_mentions {
@@ -718,180 +875,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     }
                 }
 
-                // Scrollable messages + tool trace pills + 3D ghost-diff card
-                div { class: "copilot-scroll",
-                    if copilot.messages.is_empty() && copilot.active_tool_traces.is_empty() {
-                        div { class: "copilot-empty",
-                            "Ask Assistant about the active part, insert @mentions, or run a deterministic Playbook."
-                        }
-                    } else {
-                        for (msg_idx, msg) in copilot.messages.iter().enumerate() {
-                            div {
-                                key: "cmsg-{msg_idx}",
-                                class: if msg.is_user {
-                                    "copilot-msg user"
-                                } else {
-                                    "copilot-msg assistant"
-                                },
-                                if !msg.tool_traces.is_empty() {
-                                    div { class: "assistant-trace-list",
-                                        for (t_idx, trace) in msg.tool_traces.iter().enumerate() {
-                                            button {
-                                                key: "mtrace-{msg_idx}-{t_idx}",
-                                                class: if !trace.done {
-                                                    "assistant-tool-pill is-running"
-                                                } else if trace.ok {
-                                                    "assistant-tool-pill is-ok"
-                                                } else {
-                                                    "assistant-tool-pill is-err"
-                                                },
-                                                onclick: move |_| {
-                                                    let mut app = state.write();
-                                                    if let Some(m) = app.copilot.messages.get_mut(msg_idx)
-                                                        && let Some(t) = m.tool_traces.get_mut(t_idx)
-                                                    {
-                                                        t.expanded = !t.expanded;
-                                                    }
-                                                },
-                                                span { class: "mono", "{trace.tool}" }
-                                                span { class: "assistant-tool-meta mono",
-                                                    if !trace.done {
-                                                        "Running..."
-                                                    } else if trace.ok {
-                                                        "Done · {trace.elapsed_ms} ms"
-                                                    } else {
-                                                        "Error · {trace.elapsed_ms} ms"
-                                                    }
-                                                }
-                                            }
-                                            if trace.expanded {
-                                                div { class: "assistant-tool-detail mono",
-                                                    if !trace.detail.is_empty() {
-                                                        div { "args: {trace.detail}" }
-                                                    }
-                                                    if !trace.summary.is_empty() {
-                                                        div { "out: {trace.summary}" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                div { "{msg.text}" }
-                            }
-                        }
-
-                        if !copilot.active_tool_traces.is_empty() {
-                            div { class: "copilot-msg assistant",
-                                div { class: "assistant-trace-list",
-                                    for (t_idx, trace) in copilot.active_tool_traces.iter().enumerate() {
-                                        button {
-                                            key: "atrace-{t_idx}",
-                                            class: if !trace.done {
-                                                "assistant-tool-pill is-running"
-                                            } else if trace.ok {
-                                                "assistant-tool-pill is-ok"
-                                            } else {
-                                                "assistant-tool-pill is-err"
-                                            },
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                if let Some(t) = app.copilot.active_tool_traces.get_mut(t_idx) {
-                                                    t.expanded = !t.expanded;
-                                                }
-                                            },
-                                            span { class: "mono", "{trace.tool}" }
-                                            span { class: "assistant-tool-meta mono",
-                                                if !trace.done {
-                                                    "Running..."
-                                                } else if trace.ok {
-                                                    "Done · {trace.elapsed_ms} ms"
-                                                } else {
-                                                    "Error · {trace.elapsed_ms} ms"
-                                                }
-                                            }
-                                        }
-                                        if trace.expanded {
-                                            div { class: "assistant-tool-detail mono",
-                                                if !trace.detail.is_empty() {
-                                                    div { "args: {trace.detail}" }
-                                                }
-                                                if !trace.summary.is_empty() {
-                                                    div { "out: {trace.summary}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(pending) = copilot.pending_patch {
-                        div { class: "copilot-diff-card",
-                            div { class: "copilot-diff-title", "3D Ghost-Diff Preview: {pending.title}" }
-                            div { class: "copilot-diff-sub", "{pending.summary}" }
-                            if pending.revision_conflict {
-                                div { class: "assistant-conn-badge is-err",
-                                    "Document changed since preview. Re-preview or Discard."
-                                }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Volume Δ" }
-                                span { class: "field-value mono", "{pending.volume_delta_mm3:+.1} mm³" }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Mass Δ" }
-                                span { class: "field-value mono", "{pending.mass_delta_g:+.2} g" }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "DFM" }
-                                span { class: "field-value", "{pending.dfm_delta}" }
-                            }
-                            div { class: "field-row",
-                                span { class: "field-label", "Safety SF" }
-                                span { class: "field-value", "{pending.sf_delta}" }
-                            }
-                            div { class: "assistant-diff-actions",
-                                button {
-                                    class: "secondary-btn",
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        app.copilot_discard_pending_patch();
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    "Discard"
-                                }
-                                button {
-                                    class: "secondary-btn",
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if let Err(err) = app.copilot_repreview_pending_patch() {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    "Re-preview"
-                                }
-                                if !pending.revision_conflict {
-                                    button {
-                                        class: "primary-btn",
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.copilot_approve_pending_patch() {
-                                                app.toast = Some((true, format!("{err}")));
-                                            }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Approve & Apply"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Anchored `@` mention picker directly above input bar
+                // Anchored `@` mention picker directly above composer
                 if copilot.mention_picker_open {
                     div { class: "assistant-mention-picker",
                         for chip in MENTION_CHIPS {
@@ -912,77 +896,100 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     }
                 }
 
-                // Input bar
-                div { class: "assistant-input-bar",
-                    button {
-                        class: if copilot.mention_picker_open {
-                            "icon-btn active"
-                        } else {
-                            "icon-btn"
-                        },
-                        title: "Insert @context mention",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.copilot.mention_picker_open = !app.copilot.mention_picker_open;
-                        },
-                        "@"
-                    }
-                    input {
-                        class: "field-input",
-                        r#type: "text",
-                        placeholder: "Ask Assistant (@selection, @dfm, @fea)...",
-                        value: "{copilot.prompt_input}",
-                        onfocus: move |_| {
-                            state.write().text_input_focused = true;
-                        },
-                        onblur: move |_| {
-                            state.write().text_input_focused = false;
-                        },
-                        oninput: move |evt: FormEvent| {
-                            let val = evt.value();
-                            let mut app = state.write();
-                            app.copilot.mention_picker_open = val.ends_with('@');
-                            app.copilot.prompt_input = val;
-                            app.copilot.prompt_history_idx = None;
-                        },
-                        onkeydown: move |evt: KeyboardEvent| {
-                            match evt.key() {
-                                KbKey::Named(NamedKey::Enter) => {
-                                    evt.prevent_default();
-                                    submit_current_prompt();
-                                }
-                                KbKey::Named(NamedKey::ArrowUp) => {
-                                    evt.prevent_default();
-                                    state.write().assistant_recall_history(true);
-                                }
-                                KbKey::Named(NamedKey::ArrowDown) => {
-                                    evt.prevent_default();
-                                    state.write().assistant_recall_history(false);
-                                }
-                                KbKey::Named(NamedKey::Escape) => {
-                                    state.write().copilot.mention_picker_open = false;
-                                }
-                                _ => {}
-                            }
-                        },
-                    }
-                    if copilot.is_running {
-                        button {
-                            class: "secondary-btn",
-                            onclick: move |_| {
-                                if let Some(ref flag) = *active_cancel.read() {
-                                    flag.store(true, Ordering::Relaxed);
+                // Modern multi-line Composer Box
+                div { class: "assistant-composer-wrap",
+                    div { class: "assistant-composer",
+                        textarea {
+                            class: "assistant-composer-textarea",
+                            rows: "3",
+                            placeholder: "Ask Calibr to build, modify, analyze, or export...",
+                            value: "{copilot.prompt_input}",
+                            onfocus: move |_| {
+                                state.write().text_input_focused = true;
+                            },
+                            onblur: move |_| {
+                                state.write().text_input_focused = false;
+                            },
+                            oninput: move |evt: FormEvent| {
+                                let val = evt.value();
+                                let mut app = state.write();
+                                app.copilot.mention_picker_open = val.ends_with('@');
+                                app.copilot.prompt_input = val;
+                                app.copilot.prompt_history_idx = None;
+                            },
+                            onkeydown: move |evt: KeyboardEvent| {
+                                match evt.key() {
+                                    KbKey::Named(NamedKey::Enter) => {
+                                        if !evt.modifiers().shift() {
+                                            evt.prevent_default();
+                                            submit_current_prompt();
+                                        }
+                                    }
+                                    KbKey::Named(NamedKey::Escape) => {
+                                        state.write().copilot.mention_picker_open = false;
+                                    }
+                                    _ => {}
                                 }
                             },
-                            "Cancel"
                         }
-                    } else {
-                        button {
-                            class: "primary-btn",
-                            onclick: move |_| {
-                                submit_current_prompt();
-                            },
-                            "Send"
+                        div { class: "assistant-composer-toolbar",
+                            div { class: "assistant-composer-left",
+                                span {
+                                    class: "assistant-active-chip",
+                                    title: "Live active context synced to Assistant: {selection_label}",
+                                    "Active: {active_item_label}"
+                                }
+                                button {
+                                    class: if copilot.mention_picker_open {
+                                        "assistant-composer-icon active"
+                                    } else {
+                                        "assistant-composer-icon"
+                                    },
+                                    title: "Insert @context mention",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.copilot.mention_picker_open = !app.copilot.mention_picker_open;
+                                    },
+                                    "@"
+                                }
+                            }
+                            div { class: "assistant-composer-right",
+                                span {
+                                    class: "{context_meter_class}",
+                                    title: "Context window usage: {context_meter_full} ({copilot.compacted_count} compactions)",
+                                    "{context_meter_text}"
+                                }
+                                button {
+                                    class: "assistant-composer-ghost-btn",
+                                    title: "Compact older turns into narrative memory",
+                                    disabled: copilot.is_running || copilot.is_compacting,
+                                    onclick: move |_| {
+                                        dispatch_assistant_compact(state);
+                                    },
+                                    if copilot.is_compacting { "Compacting..." } else { "Compact" }
+                                }
+                                if copilot.is_running {
+                                    button {
+                                        class: "assistant-stop-btn",
+                                        title: "Stop current Assistant run",
+                                        onclick: move |_| {
+                                            if let Some(ref flag) = *active_cancel.read() {
+                                                flag.store(true, Ordering::Relaxed);
+                                            }
+                                        },
+                                        "Stop"
+                                    }
+                                } else {
+                                    button {
+                                        class: "assistant-send-btn",
+                                        title: "Send prompt (Enter)",
+                                        onclick: move |_| {
+                                            submit_current_prompt();
+                                        },
+                                        "Send"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1577,4 +1584,38 @@ fn trigger_test_connection(mut state: Signal<StudioState>) {
 fn trigger_test_connection(mut state: Signal<StudioState>) {
     state.write().copilot.connection_status =
         ConnectionStatus::Failed("Connection test unavailable in wasm32".to_owned());
+}
+
+/// Formats an API key as a write-only masked preview showing only bullets and the last 4 chars.
+pub(crate) fn mask_api_key_write_only(key: &str, key_from_env: bool) -> String {
+    let trimmed = key.trim();
+    if !trimmed.is_empty() {
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() > 4 {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            return format!("••••••••••••{tail}");
+        }
+        return "••••••••••••".to_owned();
+    }
+    if key_from_env {
+        "•••••••••••• (env)".to_owned()
+    } else {
+        "(not set)".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_api_key_write_only;
+
+    #[test]
+    fn mask_api_key_write_only_reveals_only_last_four_chars() {
+        assert_eq!(
+            mask_api_key_write_only("ol_cloud_demo_masked_sM5P", false),
+            "••••••••••••sM5P"
+        );
+        assert_eq!(mask_api_key_write_only("abcd", false), "••••••••••••");
+        assert_eq!(mask_api_key_write_only("", false), "(not set)");
+        assert_eq!(mask_api_key_write_only("   ", true), "•••••••••••• (env)");
+    }
 }

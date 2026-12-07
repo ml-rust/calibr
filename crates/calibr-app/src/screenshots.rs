@@ -1,18 +1,20 @@
 //! Pure-Rust headless screenshot capture for Calibr Studio via `DioxusDocument`,
 //! `blitz-paint`, `anyrender_vello_cpu`, and `png`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyrender::ImageRenderer as _;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::Document as _;
 use blitz_traits::shell::{ColorScheme, Viewport};
-use calibr::view::ThemeMode;
+use calibr::view::{ThemeMode, ThemePalette};
 use dioxus_native::prelude::VirtualDom;
 use dioxus_native::{DioxusDocument, DocumentConfig};
 
 use crate::components::{StudioRoot, StudioRootProps};
 use crate::error::AppError;
+use crate::scenes::all_shots;
 use crate::state::{InitialStudioState, LayoutMetrics, StudioState, compute_layout};
 
 /// Default logical width in pixels for studio documentation screenshots.
@@ -23,6 +25,165 @@ pub const DEFAULT_SHOT_HEIGHT: u32 = 900;
 
 /// Default HiDPI pixel scale factor for crisp Retina documentation screenshots.
 pub const DEFAULT_SHOT_SCALE: f32 = 2.0;
+
+/// Descriptor for one symmetric Dark + Light showcase screenshot pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowcaseFeature {
+    /// Output filename stem under `dark/<slug>.png` and `light/<slug>.png`.
+    pub slug: &'static str,
+    /// Source scene identifier in [`crate::scenes::all_shots`].
+    pub source_shot_id: &'static str,
+    /// Human-readable feature title for documentation and manifests.
+    pub title: &'static str,
+}
+
+/// Canonical 16 non-redundant showcase features rendered in both `dark/` and `light/` (32 PNGs).
+pub const SHOWCASE_FEATURES: [ShowcaseFeature; 16] = [
+    ShowcaseFeature {
+        slug: "bracket-hero",
+        source_shot_id: "A01_dark_bracket",
+        title: "Parametric 3D CAD Workspace",
+    },
+    ShowcaseFeature {
+        slug: "sketch-constraints",
+        source_shot_id: "A03_light_sketch",
+        title: "2D Parametric Sketch & Constraints",
+    },
+    ShowcaseFeature {
+        slug: "direct-edit",
+        source_shot_id: "A06_dark_direct_edit",
+        title: "Direct Face Push/Pull & 3D Gizmo Editing",
+    },
+    ShowcaseFeature {
+        slug: "section-measure",
+        source_shot_id: "A09_dark_section_measure",
+        title: "Live Section Plane & Exact Measurement",
+    },
+    ShowcaseFeature {
+        slug: "configurations",
+        source_shot_id: "A07_light_configs",
+        title: "Parameter Family Tables & Configurations",
+    },
+    ShowcaseFeature {
+        slug: "assembly-mates",
+        source_shot_id: "A10_dark_assembly",
+        title: "Multi-Part Assemblies & Mates",
+    },
+    ShowcaseFeature {
+        slug: "drawing-sheet",
+        source_shot_id: "A11_light_drawing",
+        title: "2D Multi-View Engineering Drawings",
+    },
+    ShowcaseFeature {
+        slug: "sheet-metal",
+        source_shot_id: "A12_dark_sheet_metal",
+        title: "Sheet Metal Bends & Flat Patterns",
+    },
+    ShowcaseFeature {
+        slug: "step-heal",
+        source_shot_id: "A05_dark_step_heal",
+        title: "STEP / CAD Import & Topology Healing",
+    },
+    ShowcaseFeature {
+        slug: "sim-fea",
+        source_shot_id: "A13_dark_sim_fea",
+        title: "Built-In Stress & Thermal FEA Simulation",
+    },
+    ShowcaseFeature {
+        slug: "mold-draft",
+        source_shot_id: "A16_dark_mold_draft",
+        title: "Mold Draft Angles & Parting-Line Check",
+    },
+    ShowcaseFeature {
+        slug: "class-a-zebra",
+        source_shot_id: "A17_dark_class_a_zebra",
+        title: "Class-A Surfacing with Zebra & Curvature Combs",
+    },
+    ShowcaseFeature {
+        slug: "maker-shapes",
+        source_shot_id: "A14_light_maker",
+        title: "Maker & 3D Print Shape Mode",
+    },
+    ShowcaseFeature {
+        slug: "realistic-pbr",
+        source_shot_id: "A15_dark_realistic_pbr",
+        title: "Realistic PBR Materials & Studio Lighting",
+    },
+    ShowcaseFeature {
+        slug: "assistant-chat",
+        source_shot_id: "A18_dark_assistant_chat",
+        title: "Built-In AI Assistant Chat & Patch Preview",
+    },
+    ShowcaseFeature {
+        slug: "assistant-settings",
+        source_shot_id: "A19_dark_assistant_settings",
+        title: "BYOK AI Assistant Provider Settings",
+    },
+];
+
+/// One concrete Dark or Light showcase shot ready to render into `<out_dir>/<rel_path>`.
+#[derive(Debug, Clone)]
+pub struct DualThemeShot {
+    /// Output filename stem (for example `"bracket-hero"`).
+    pub slug: &'static str,
+    /// Source scene identifier in [`crate::scenes::all_shots`].
+    pub source_shot_id: &'static str,
+    /// Human-readable showcase feature title.
+    pub title: &'static str,
+    /// Target UI and 3D viewport theme (`Dark` or `Light`).
+    pub theme: ThemeMode,
+    /// Relative output path (`"dark/<slug>.png"` or `"light/<slug>.png"`).
+    pub rel_path: String,
+    /// Cloned Studio state configured for `theme`.
+    pub state: StudioState,
+}
+
+/// Applies `theme` consistently to both UI chrome and 3D scene palette on `state`.
+pub fn apply_theme(state: &mut StudioState, theme: ThemeMode) {
+    state.theme = theme;
+    state.scene.theme = theme;
+    if state.active_sketch.is_some() {
+        let crease = ThemePalette::for_mode(theme).crease;
+        for line in &mut state.witness_lines {
+            line.2 = crease;
+        }
+    }
+    state.bump_scene_revision();
+}
+
+/// Builds all 32 symmetric Dark + Light showcase shots (`dark/<slug>.png` and `light/<slug>.png`).
+///
+/// # Errors
+///
+/// Returns [`AppError`] if any underlying scene fails to build or a configured source shot is missing.
+pub fn showcase_shots() -> Result<Vec<DualThemeShot>, AppError> {
+    let all = all_shots()?;
+    let by_id: BTreeMap<&'static str, StudioState> =
+        all.into_iter().map(|s| (s.id, s.state)).collect();
+
+    let mut out = Vec::with_capacity(SHOWCASE_FEATURES.len() * 2);
+    for feature in SHOWCASE_FEATURES {
+        let base_state = by_id.get(feature.source_shot_id).ok_or_else(|| {
+            AppError::Render(format!(
+                "missing source shot {} for showcase feature {}",
+                feature.source_shot_id, feature.slug
+            ))
+        })?;
+        for (theme, dir) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            let mut state = base_state.clone();
+            apply_theme(&mut state, theme);
+            out.push(DualThemeShot {
+                slug: feature.slug,
+                source_shot_id: feature.source_shot_id,
+                title: feature.title,
+                theme,
+                rel_path: format!("{dir}/{}.png", feature.slug),
+                state,
+            });
+        }
+    }
+    Ok(out)
+}
 
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
@@ -163,9 +324,10 @@ fn unpremultiply_rgba8(rgba: &mut [u8]) {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{render_state_png, render_state_rgba8};
+    use super::{SHOWCASE_FEATURES, render_state_png, render_state_rgba8, showcase_shots};
     use crate::error::AppError;
     use crate::scenes::all_shots;
+    use calibr::view::ThemeMode;
 
     #[test]
     fn renders_a01_and_b01_headlessly_into_non_blank_pngs() -> Result<(), AppError> {
@@ -219,6 +381,33 @@ mod tests {
         assert!(draft_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(draft_png.len() > 1024);
 
+        Ok(())
+    }
+
+    #[test]
+    fn showcase_shots_builds_32_symmetric_dark_and_light_pairs() -> Result<(), AppError> {
+        let shots = showcase_shots()?;
+        assert_eq!(shots.len(), SHOWCASE_FEATURES.len() * 2);
+        assert_eq!(shots.len(), 32);
+
+        let mut dark_slugs = BTreeSet::new();
+        let mut light_slugs = BTreeSet::new();
+        for shot in &shots {
+            assert_eq!(shot.state.theme, shot.theme);
+            assert_eq!(shot.state.scene.theme, shot.theme);
+            match shot.theme {
+                ThemeMode::Dark => {
+                    assert_eq!(shot.rel_path, format!("dark/{}.png", shot.slug));
+                    assert!(dark_slugs.insert(shot.slug));
+                }
+                ThemeMode::Light => {
+                    assert_eq!(shot.rel_path, format!("light/{}.png", shot.slug));
+                    assert!(light_slugs.insert(shot.slug));
+                }
+            }
+        }
+        assert_eq!(dark_slugs, light_slugs);
+        assert_eq!(dark_slugs.len(), 16);
         Ok(())
     }
 }

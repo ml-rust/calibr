@@ -41,7 +41,7 @@
 </p>
 
 <p>
-  <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A01_dark_bracket.png" alt="Calibr Studio — Parametric 3D CAD workspace" width="100%">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/bracket-hero.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/bracket-hero.png"><img alt="Calibr Studio — Parametric 3D CAD workspace" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/bracket-hero.png" width="100%"></picture>
 </p>
 
 </div>
@@ -61,52 +61,27 @@ Grab a pre-built release for **Windows**, **macOS**, or **Linux** from [GitHub R
 - **Prepare 3D prints & clean 3D scans**: Import noisy `.stl` scans, move/scale/smooth/cut them, check thin walls, export watertight `.stl`/`.3mf`, or convert scans into editable **STEP** and **IGES** files.
 - **Create Class-A surfaces & check molds**: Build smooth curved housings, inspect reflections with Zebra stripes and curvature combs, check mold draft angles and undercuts, and knit surfaces into watertight solids.
 - **Generate 2D drawings & CNC G-code**: Turn 3D parts into dimensioned ISO/ASME shop drawings (PDF & DXF), unfold sheet-metal flat patterns, and generate verified 2.5D/3+2/5-axis CNC toolpaths.
-- **Use the built-in AI Copilot safely**: Ask the Copilot to check drawings for missing callouts, explain why a sketch won't constrain, or preview a design edit in 3D before you approve it — every edit reverts with one `Ctrl+Z`.
+- **Use the built-in AI Assistant safely**: Ask the Assistant to check drawings for missing callouts, explain why a sketch won't constrain, or preview a design edit in 3D before you approve it — every edit reverts with one `Ctrl+Z`.
 
 ## Showcase
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A13_dark_sim_fea.png" alt="Stress and thermal simulation with Von Mises colorbar" width="100%"><br>
-      <strong>Built-In Stress &amp; Thermal Simulation</strong> — Check weak spots and safety factors on real metals and 3D-printed plastics
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A11_light_drawing.png" alt="2D multi-view engineering drawing sheet" width="100%"><br>
-      <strong>2D Shop Drawings</strong> — Multi-view projections, dimensions, GD&amp;T callouts, title blocks, and PDF/DXF export
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A10_dark_assembly.png" alt="Multi-part mechanical assembly with bolts" width="100%"><br>
-      <strong>Assemblies &amp; Hardware</strong> — Mate parts together, drop standard bolts, check clearances, and export a BOM
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A12_dark_sheet_metal.png" alt="Sheet metal U-bracket with bends and mounting holes" width="100%"><br>
-      <strong>Sheet Metal &amp; Flat Patterns</strong> — Design bent brackets and enclosures and unfold them for laser cutting
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A14_light_maker.png" alt="Maker mode for 3D printing in light theme" width="100%"><br>
-      <strong>Maker &amp; 3D Print Mode</strong> — Drop shapes and holes, group/align, check wall thickness, and send to your slicer
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A15_dark_realistic_pbr.png" alt="Realistic studio lighting preview" width="100%"><br>
-      <strong>Realistic Studio Preview</strong> — Inspect finishes and lighting live on your GPU
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A16_dark_mold_draft.png" alt="Mold draft angle map with parting line" width="100%"><br>
-      <strong>Mold Draft &amp; Undercut Check</strong> — See core, cavity, and marginal draft zones plus parting lines for injection molding
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A17_dark_class_a_zebra.png" alt="Smooth Class-A surface with Zebra reflection stripes and curvature comb" width="100%"><br>
-      <strong>Class-A Surfacing</strong> — Inspect reflection flow with Zebra stripes, curvature combs, and edge continuity checks
-    </td>
-  </tr>
-</table>
+| 2D Sketch & Constraints | Direct Face Push/Pull & 3D Gizmo |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sketch-constraints.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/sketch-constraints.png"><img alt="2D parametric sketch workbench with constraints and dimensions" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sketch-constraints.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/direct-edit.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/direct-edit.png"><img alt="Direct face push/pull and 3D gizmo editing" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/direct-edit.png" width="100%"></picture> |
+| **Section Plane & Exact Measurement** | **Parameter Family Tables & Configurations** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/section-measure.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/section-measure.png"><img alt="Live section plane and exact CAD measurement probes" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/section-measure.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/configurations.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/configurations.png"><img alt="Parameter family tables and part configurations" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/configurations.png" width="100%"></picture> |
+| **Assemblies & Hardware Mates** | **2D Shop Drawings** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assembly-mates.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/assembly-mates.png"><img alt="Multi-part mechanical assembly with mates and bolts" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assembly-mates.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/drawing-sheet.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/drawing-sheet.png"><img alt="2D multi-view engineering drawing sheet with GD&T callouts" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/drawing-sheet.png" width="100%"></picture> |
+| **Sheet Metal & Flat Patterns** | **STEP / CAD Import & Topology Healing** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sheet-metal.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/sheet-metal.png"><img alt="Sheet metal U-bracket with bends and flat pattern" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sheet-metal.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/step-heal.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/step-heal.png"><img alt="STEP import and B-Rep topology healing diagnostics" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/step-heal.png" width="100%"></picture> |
+| **Built-In Stress & Thermal FEA** | **Mold Draft & Undercut Check** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sim-fea.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/sim-fea.png"><img alt="Stress and thermal simulation with Von Mises colorbar" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/sim-fea.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/mold-draft.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/mold-draft.png"><img alt="Mold draft angle map with parting line" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/mold-draft.png" width="100%"></picture> |
+| **Class-A Surfacing (Zebra & Combs)** | **Maker & 3D Print Mode** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/class-a-zebra.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/class-a-zebra.png"><img alt="Smooth Class-A surface with Zebra reflection stripes and curvature comb" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/class-a-zebra.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/maker-shapes.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/maker-shapes.png"><img alt="Maker mode for 3D printing with shape library" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/maker-shapes.png" width="100%"></picture> |
+| **Realistic PBR Materials & Lighting** | **AI Assistant Chat & Patch Preview** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/realistic-pbr.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/realistic-pbr.png"><img alt="Realistic PBR studio lighting preview" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/realistic-pbr.png" width="100%"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-chat.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/assistant-chat.png"><img alt="Built-in AI Assistant chat with patch preview" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-chat.png" width="100%"></picture> |
+| **BYOK Assistant Settings** | |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-settings.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/assistant-settings.png"><img alt="BYOK AI Assistant provider settings" src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/dark/assistant-settings.png" width="100%"></picture> | |
 
 ## Quick Guides
 

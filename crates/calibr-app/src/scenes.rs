@@ -343,6 +343,7 @@ fn bracket_eval_to_state(
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "L-Flange Base".to_string(),
                 suppressed: false,
@@ -352,6 +353,7 @@ fn bracket_eval_to_state(
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Clamp Mount A (M6 CBore)".to_string(),
                 suppressed: false,
@@ -361,6 +363,7 @@ fn bracket_eval_to_state(
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Clamp Mount B (M6 CBore)".to_string(),
                 suppressed: false,
@@ -370,6 +373,7 @@ fn bracket_eval_to_state(
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Shaft Bore D14".to_string(),
                 suppressed: false,
@@ -379,6 +383,7 @@ fn bracket_eval_to_state(
             },
             FeatureTreeRow {
                 id: 5,
+                body_id: Some(1),
                 icon: CadIcon::Fillet,
                 label: format!("Corner Rounds R{fillet_r}"),
                 suppressed: false,
@@ -388,6 +393,7 @@ fn bracket_eval_to_state(
             },
             FeatureTreeRow {
                 id: 6,
+                body_id: Some(2),
                 icon: CadIcon::Extrude,
                 label: "Bearing Clamp Boss".to_string(),
                 suppressed: false,
@@ -566,6 +572,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Flange Base".to_string(),
                 suppressed: false,
@@ -575,6 +582,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Bearing Boss D34".to_string(),
                 suppressed: false,
@@ -584,6 +592,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Main Bore D18".to_string(),
                 suppressed: false,
@@ -593,6 +602,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 5,
+                body_id: Some(1),
                 icon: CadIcon::Chamfer,
                 label: "Flange Bevel 2x2".to_string(),
                 suppressed: false,
@@ -602,6 +612,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 9,
+                body_id: Some(2),
                 icon: CadIcon::Revolve,
                 label: "Brass Bearing Collar".to_string(),
                 suppressed: false,
@@ -611,6 +622,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 12,
+                body_id: Some(4),
                 icon: CadIcon::Extrude,
                 label: "Steel Retainer Dowel".to_string(),
                 suppressed: false,
@@ -732,6 +744,7 @@ fn shot_a03_light_sketch() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Base Mounting Plate".to_string(),
                 suppressed: false,
@@ -741,6 +754,7 @@ fn shot_a03_light_sketch() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Sketch,
                 label: "Profile Sketch (XY)".to_string(),
                 suppressed: false,
@@ -945,6 +959,7 @@ fn shot_a04_dark_cst_diff() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Base Plate [MOD]".to_string(),
                 suppressed: false,
@@ -954,6 +969,7 @@ fn shot_a04_dark_cst_diff() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Stiffener Rib [ADD]".to_string(),
                 suppressed: false,
@@ -1215,6 +1231,7 @@ fn shot_a05_dark_step_heal() -> Result<ShotSpec, AppError> {
         inspector: InspectorPanel::HealReport(imported.report.clone()),
         features: vec![FeatureTreeRow {
             id: 1,
+            body_id: Some(1),
             icon: CadIcon::Heal,
             label: "STEP AP242 Sew & Heal".to_string(),
             suppressed: false,
@@ -1327,6 +1344,7 @@ fn shot_a06_dark_direct_edit() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Base Plate".to_string(),
                 suppressed: false,
@@ -1336,6 +1354,7 @@ fn shot_a06_dark_direct_edit() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Center Boss".to_string(),
                 suppressed: false,
@@ -1345,6 +1364,7 @@ fn shot_a06_dark_direct_edit() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::OffsetFace,
                 label: "Offset Boss +6".to_string(),
                 suppressed: false,
@@ -1354,6 +1374,7 @@ fn shot_a06_dark_direct_edit() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Fillet,
                 label: "Base Edge Blends R3.5".to_string(),
                 suppressed: false,
@@ -1509,6 +1530,7 @@ fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Tapered Arm (62x32)".to_string(),
                 suppressed: false,
@@ -1518,6 +1540,7 @@ fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Pivot Bore D12".to_string(),
                 suppressed: false,
@@ -1527,6 +1550,7 @@ fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 6,
+                body_id: Some(1),
                 icon: CadIcon::CutExtrude,
                 label: "Lightening Pocket".to_string(),
                 suppressed: false,
@@ -1536,6 +1560,7 @@ fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 7,
+                body_id: Some(1),
                 icon: CadIcon::Fillet,
                 label: "Cosmetic Rounds R2.5".to_string(),
                 suppressed: true,
@@ -1651,6 +1676,7 @@ fn shot_a08_dark_zebra() -> Result<ShotSpec, AppError> {
         theme: ThemeMode::Dark,
         features: vec![FeatureTreeRow {
             id: 1,
+            body_id: Some(1),
             icon: CadIcon::Revolve,
             label: "Toroidal Bell Revolve".to_string(),
             suppressed: false,
@@ -1790,6 +1816,7 @@ fn shot_a09_dark_section_measure() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Manifold Block".to_string(),
                 suppressed: false,
@@ -1799,6 +1826,7 @@ fn shot_a09_dark_section_measure() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Primary Port D16 + Sleeve".to_string(),
                 suppressed: false,
@@ -1808,6 +1836,7 @@ fn shot_a09_dark_section_measure() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Secondary Port D8".to_string(),
                 suppressed: false,
@@ -2006,6 +2035,7 @@ fn shot_b05_sketch_ops() -> Result<ShotSpec, AppError> {
         theme: ThemeMode::Light,
         features: vec![FeatureTreeRow {
             id: 1,
+            body_id: Some(1),
             icon: CadIcon::Sketch,
             label: "Trim/Extend/Offset/Fillet/Mirror".to_string(),
             suppressed: false,
@@ -2137,6 +2167,7 @@ fn shot_b06_sketch_conflicts() -> Result<ShotSpec, AppError> {
         },
         features: vec![FeatureTreeRow {
             id: 1,
+            body_id: Some(1),
             icon: CadIcon::Sketch,
             label: "Profile [Over-Constrained]".to_string(),
             suppressed: false,
@@ -2217,6 +2248,7 @@ fn shot_b07_sketch_nurbs_holes() -> Result<ShotSpec, AppError> {
         theme: ThemeMode::Light,
         features: vec![FeatureTreeRow {
             id: 1,
+            body_id: Some(1),
             icon: CadIcon::Spline,
             label: "NURBS Profile + 2 Holes".to_string(),
             suppressed: false,
@@ -2316,6 +2348,7 @@ fn shot_b08_extrude_revolve_inspector() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Revolve,
                 label: "Collar Revolve 360".to_string(),
                 suppressed: false,
@@ -2325,6 +2358,7 @@ fn shot_b08_extrude_revolve_inspector() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::CutExtrude,
                 label: "Keyway Cut Preview".to_string(),
                 suppressed: false,
@@ -2444,6 +2478,7 @@ fn shot_b09_hole_chamfer() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Test Manifold 72x36x24".to_string(),
                 suppressed: false,
@@ -2453,6 +2488,7 @@ fn shot_b09_hole_chamfer() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Counterbore M8".to_string(),
                 suppressed: false,
@@ -2462,6 +2498,7 @@ fn shot_b09_hole_chamfer() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Countersink 90d".to_string(),
                 suppressed: false,
@@ -2471,6 +2508,7 @@ fn shot_b09_hole_chamfer() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Blind Drill 118 deg".to_string(),
                 suppressed: false,
@@ -2480,6 +2518,7 @@ fn shot_b09_hole_chamfer() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 5,
+                body_id: Some(1),
                 icon: CadIcon::Chamfer,
                 label: "Asymmetric Chamfer 5x2".to_string(),
                 suppressed: false,
@@ -2605,6 +2644,7 @@ fn shot_b10_multibody_patterns() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Rotary Hub".to_string(),
                 suppressed: false,
@@ -2614,6 +2654,7 @@ fn shot_b10_multibody_patterns() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Cube,
                 label: "Boolean Union Hub & Collar".to_string(),
                 suppressed: false,
@@ -2623,6 +2664,7 @@ fn shot_b10_multibody_patterns() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 5,
+                body_id: Some(1),
                 icon: CadIcon::PatternCircular,
                 label: "6-Lug Circular Pattern".to_string(),
                 suppressed: false,
@@ -2632,6 +2674,7 @@ fn shot_b10_multibody_patterns() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 7,
+                body_id: Some(1),
                 icon: CadIcon::PatternLinear,
                 label: "4-Fin Linear Pattern".to_string(),
                 suppressed: false,
@@ -2641,6 +2684,7 @@ fn shot_b10_multibody_patterns() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 8,
+                body_id: Some(1),
                 icon: CadIcon::Mirror,
                 label: "Symmetric Fin Mirror".to_string(),
                 suppressed: false,
@@ -2728,6 +2772,7 @@ fn shot_b11_rollback_cascade() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Base Stock".to_string(),
                 suppressed: false,
@@ -2737,6 +2782,7 @@ fn shot_b11_rollback_cascade() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Datum Bore".to_string(),
                 suppressed: false,
@@ -2746,6 +2792,7 @@ fn shot_b11_rollback_cascade() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Fillet,
                 label: "Edge Rounds R2.5".to_string(),
                 suppressed: false,
@@ -2755,6 +2802,7 @@ fn shot_b11_rollback_cascade() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Chamfer,
                 label: "Top Entry Chamfer".to_string(),
                 suppressed: false,
@@ -2829,6 +2877,7 @@ fn shot_b12_released_lock() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Revolve,
                 label: "Flange Blank".to_string(),
                 suppressed: false,
@@ -2838,6 +2887,7 @@ fn shot_b12_released_lock() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Center Bore".to_string(),
                 suppressed: false,
@@ -2982,6 +3032,7 @@ fn shot_b13_ptn_delete_error() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Stock Cube".to_string(),
                 suppressed: false,
@@ -2991,6 +3042,7 @@ fn shot_b13_ptn_delete_error() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::OffsetFace,
                 label: "Offset Face [Anchor Lost]".to_string(),
                 suppressed: false,
@@ -3000,6 +3052,7 @@ fn shot_b13_ptn_delete_error() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::DeleteFace,
                 label: "Delete Face [Unhealable]".to_string(),
                 suppressed: false,
@@ -3121,6 +3174,7 @@ fn shot_b14_param_cycle_error() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Base Block".to_string(),
                 suppressed: false,
@@ -3130,6 +3184,7 @@ fn shot_b14_param_cycle_error() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Error,
                 label: "DAG Feature Cycle [F1 <-> F2]".to_string(),
                 suppressed: false,
@@ -3337,6 +3392,7 @@ fn shot_b15_open_surface_step() -> Result<ShotSpec, AppError> {
         inspector: InspectorPanel::HealReport(imported.report.clone()),
         features: vec![FeatureTreeRow {
             id: 1,
+            body_id: Some(1),
             icon: CadIcon::Heal,
             label: "Open Shell [4 Free Edges]".to_string(),
             suppressed: false,
@@ -4340,6 +4396,7 @@ fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Drawing,
                 label: "Front View (1:1)".to_string(),
                 suppressed: false,
@@ -4349,6 +4406,7 @@ fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Drawing,
                 label: "Top View (3rd Angle)".to_string(),
                 suppressed: false,
@@ -4358,6 +4416,7 @@ fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Drawing,
                 label: "Right View (Ø16.0)".to_string(),
                 suppressed: false,
@@ -4367,6 +4426,7 @@ fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Cube,
                 label: "Isometric Reference".to_string(),
                 suppressed: false,
@@ -4561,6 +4621,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::SheetMetal,
                 label: "Base Flange 2.0 mm".to_string(),
                 suppressed: false,
@@ -4570,6 +4631,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::SheetMetal,
                 label: "Edge Flange L (90° R3.0)".to_string(),
                 suppressed: false,
@@ -4579,6 +4641,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::SheetMetal,
                 label: "Edge Flange R (90° R3.0)".to_string(),
                 suppressed: false,
@@ -4588,6 +4651,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Base Mount Holes (2x D8)".to_string(),
                 suppressed: false,
@@ -4597,6 +4661,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 5,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Flange Mount Holes (2x D6)".to_string(),
                 suppressed: false,
@@ -5048,6 +5113,7 @@ fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Cube,
                 label: "Base Block".to_string(),
                 suppressed: false,
@@ -5057,6 +5123,7 @@ fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Extrude,
                 label: "Turret Cyl".to_string(),
                 suppressed: false,
@@ -5066,6 +5133,7 @@ fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::CutExtrude,
                 label: "Center Bore".to_string(),
                 suppressed: false,
@@ -5075,6 +5143,7 @@ fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 4,
+                body_id: Some(1),
                 icon: CadIcon::Cube,
                 label: "Side Rib".to_string(),
                 suppressed: false,
@@ -5231,6 +5300,7 @@ fn shot_a16_dark_mold_draft() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Revolve,
                 label: "Two-Tier Drafted Housing".to_string(),
                 suppressed: false,
@@ -5240,6 +5310,7 @@ fn shot_a16_dark_mold_draft() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Inspect,
                 label: "Split Mold Draft (+Z / -Z)".to_string(),
                 suppressed: false,
@@ -5249,6 +5320,7 @@ fn shot_a16_dark_mold_draft() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 3,
+                body_id: Some(1),
                 icon: CadIcon::Hole,
                 label: "Actuator Harness Bore D20".to_string(),
                 suppressed: false,
@@ -5466,6 +5538,7 @@ fn shot_a17_dark_class_a_zebra() -> Result<ShotSpec, AppError> {
         features: vec![
             FeatureTreeRow {
                 id: 1,
+                body_id: Some(1),
                 icon: CadIcon::Spline,
                 label: "C2 NURBS Meridian Profile".to_string(),
                 suppressed: false,
@@ -5475,6 +5548,7 @@ fn shot_a17_dark_class_a_zebra() -> Result<ShotSpec, AppError> {
             },
             FeatureTreeRow {
                 id: 2,
+                body_id: Some(1),
                 icon: CadIcon::Revolve,
                 label: "Class-A G2 Aero Revolve".to_string(),
                 suppressed: false,

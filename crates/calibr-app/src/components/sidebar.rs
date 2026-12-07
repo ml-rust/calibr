@@ -18,6 +18,7 @@ pub fn Sidebar() -> Element {
         features,
         rollback_index,
         bodies,
+        collapsed_bodies,
         params,
         configs,
         active_config,
@@ -30,6 +31,7 @@ pub fn Sidebar() -> Element {
             app.features.clone(),
             app.rollback_index,
             app.bodies.clone(),
+            app.collapsed_bodies.clone(),
             app.params.clone(),
             app.configs.clone(),
             app.active_config.clone(),
@@ -268,94 +270,224 @@ pub fn Sidebar() -> Element {
                         }
                     } else {
                         for body in &bodies {
-                            div {
-                                key: "body-{body.id}",
-                                class: "tree-row",
-                                onclick: {
-                                    let body_id = body.id;
-                                    let body_label = body.label.clone();
-                                    move |evt| {
-                                        let mut app = state.write();
-                                        if evt.modifiers().shift() {
-                                            app.assistant_attach_dragged_item(
-                                                SidebarDragItem::Body {
-                                                    name: body_label.clone(),
-                                                    id: body_id,
-                                                },
-                                            );
-                                            return;
+                            {
+                                let body_id = body.id;
+                                let is_expanded = !collapsed_bodies.contains(&body_id);
+                                let child_features: Vec<(usize, &_)> = features
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, feat)| feat.body_id == Some(body_id))
+                                    .collect();
+                                let child_count = child_features.len();
+                                rsx! {
+                                    div {
+                                        key: "body-{body_id}",
+                                        class: "tree-row",
+                                        onclick: {
+                                            let body_label = body.label.clone();
+                                            move |evt| {
+                                                let mut app = state.write();
+                                                if evt.modifiers().shift() {
+                                                    app.assistant_attach_dragged_item(
+                                                        SidebarDragItem::Body {
+                                                            name: body_label.clone(),
+                                                            id: body_id,
+                                                        },
+                                                    );
+                                                    return;
+                                                }
+                                                if let Some(b) =
+                                                    app.bodies.iter_mut().find(|row| row.id == body_id)
+                                                {
+                                                    b.visible = !b.visible;
+                                                    let vis = b.visible;
+                                                    if let Some(sb) = app
+                                                        .scene
+                                                        .bodies
+                                                        .get_mut(&calibr::model::BodyId(body_id))
+                                                    {
+                                                        sb.visible = vis;
+                                                    }
+                                                }
+                                                app.bump_scene_revision();
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                        button {
+                                            class: "tree-chevron",
+                                            title: if is_expanded {
+                                                "Collapse body features"
+                                            } else {
+                                                "Expand body features"
+                                            },
+                                            onmousedown: move |evt| evt.stop_propagation(),
+                                            onclick: move |evt| {
+                                                evt.stop_propagation();
+                                                state.write().toggle_body_expanded(body_id);
+                                            },
+                                            if is_expanded { "▾" } else { "▸" }
                                         }
-                                        if let Some(b) =
-                                            app.bodies.iter_mut().find(|row| row.id == body_id)
-                                        {
-                                            b.visible = !b.visible;
-                                            let vis = b.visible;
-                                            if let Some(sb) = app
-                                                .scene
-                                                .bodies
-                                                .get_mut(&calibr::model::BodyId(body_id))
-                                            {
-                                                sb.visible = vis;
+                                        span {
+                                            class: "sidebar-drag-handle",
+                                            title: "Drag to Assistant chat",
+                                            onmousedown: {
+                                                let drag_name = body.label.clone();
+                                                move |evt| {
+                                                    evt.stop_propagation();
+                                                    state.write().sidebar_drag_item =
+                                                        Some(SidebarDragItem::Body {
+                                                            name: drag_name.clone(),
+                                                            id: body_id,
+                                                        });
+                                                }
+                                            },
+                                            "⋮⋮"
+                                        }
+                                        span {
+                                            class: "body-swatch",
+                                            style: format!(
+                                                "background-color: rgb({}, {}, {});",
+                                                body.color_hex[0], body.color_hex[1], body.color_hex[2]
+                                            ),
+                                        }
+                                        span { class: "tree-row-label", "{body.label}" }
+                                        if body.is_open_surface {
+                                            span { class: "body-kind-chip", "Surface" }
+                                        }
+                                        if hole_bodies.contains(&body_id) {
+                                            span { class: "body-hole-chip", "Hole" }
+                                        }
+                                        if child_count > 0 {
+                                            span { class: "tree-count-badge", "{child_count}" }
+                                        }
+                                        button {
+                                            class: "sidebar-mention-btn",
+                                            title: "Reference body in Assistant",
+                                            onmousedown: move |evt| evt.stop_propagation(),
+                                            onclick: {
+                                                let ref_name = body.label.clone();
+                                                move |evt| {
+                                                    evt.stop_propagation();
+                                                    state.write().assistant_attach_dragged_item(
+                                                        SidebarDragItem::Body {
+                                                            name: ref_name.clone(),
+                                                            id: body_id,
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                            "@"
+                                        }
+                                        if body.visible {
+                                            CadIconSvg { icon: CadIcon::Eye, size: 13 }
+                                        } else {
+                                            CadIconSvg { icon: CadIcon::EyeOff, size: 13 }
+                                        }
+                                    }
+                                    if is_expanded {
+                                        for (feat_idx, feat) in child_features {
+                                            div {
+                                                key: "body-{body_id}-feat-{feat.id}",
+                                                class: {
+                                                    let mut cls = String::from("tree-row tree-child");
+                                                    if feat.is_selected {
+                                                        cls.push_str(" selected");
+                                                    }
+                                                    if feat.suppressed {
+                                                        cls.push_str(" suppressed");
+                                                    }
+                                                    if feat.rolled_back {
+                                                        cls.push_str(" rolled-back");
+                                                    }
+                                                    cls
+                                                },
+                                                onclick: {
+                                                    let target_id = feat.id;
+                                                    let target_label = feat.label.clone();
+                                                    move |evt| {
+                                                        let mut app = state.write();
+                                                        if evt.modifiers().shift() {
+                                                            app.assistant_attach_dragged_item(
+                                                                SidebarDragItem::Feature {
+                                                                    name: target_label.clone(),
+                                                                    id: target_id,
+                                                                },
+                                                            );
+                                                            return;
+                                                        }
+                                                        for row in &mut app.features {
+                                                            row.is_selected = row.id == target_id;
+                                                        }
+                                                        app.selection_label =
+                                                            format!("Feature: {target_label}");
+                                                    }
+                                                },
+                                                span {
+                                                    class: "sidebar-drag-handle",
+                                                    title: "Drag to Assistant chat",
+                                                    onmousedown: {
+                                                        let drag_name = feat.label.clone();
+                                                        let drag_id = feat.id;
+                                                        move |evt| {
+                                                            evt.stop_propagation();
+                                                            state.write().sidebar_drag_item =
+                                                                Some(SidebarDragItem::Feature {
+                                                                    name: drag_name.clone(),
+                                                                    id: drag_id,
+                                                                });
+                                                        }
+                                                    },
+                                                    "⋮⋮"
+                                                }
+                                                CadIconSvg { icon: feat.icon, size: 13 }
+                                                span { class: "tree-row-label", "{feat.label}" }
+                                                if feat.has_error {
+                                                    span { class: "tree-badge-err", "ERR" }
+                                                }
+                                                button {
+                                                    class: "sidebar-mention-btn",
+                                                    title: "Reference feature in Assistant",
+                                                    onmousedown: move |evt| evt.stop_propagation(),
+                                                    onclick: {
+                                                        let ref_name = feat.label.clone();
+                                                        let ref_id = feat.id;
+                                                        move |evt| {
+                                                            evt.stop_propagation();
+                                                            state.write().assistant_attach_dragged_item(
+                                                                SidebarDragItem::Feature {
+                                                                    name: ref_name.clone(),
+                                                                    id: ref_id,
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                    "@"
+                                                }
+                                                button {
+                                                    class: "icon-btn",
+                                                    title: "Set Rollback Here",
+                                                    onclick: {
+                                                        let fid = calibr::model::FeatureId(feat.id);
+                                                        let is_here = rollback_index == Some(feat_idx);
+                                                        move |evt| {
+                                                            evt.stop_propagation();
+                                                            let mut app = state.write();
+                                                            let target =
+                                                                if is_here { None } else { Some(fid) };
+                                                            if let Err(err) =
+                                                                app.set_rollback_cursor(target)
+                                                            {
+                                                                app.toast =
+                                                                    Some((true, format!("{err}")));
+                                                            }
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        }
+                                                    },
+                                                    "⤓"
+                                                }
                                             }
                                         }
-                                        app.bump_scene_revision();
-                                        sync_bridge(&bridge.read(), &app);
                                     }
-                                },
-                                span {
-                                    class: "sidebar-drag-handle",
-                                    title: "Drag to Assistant chat",
-                                    onmousedown: {
-                                        let drag_name = body.label.clone();
-                                        let drag_id = body.id;
-                                        move |evt| {
-                                            evt.stop_propagation();
-                                            state.write().sidebar_drag_item =
-                                                Some(SidebarDragItem::Body {
-                                                    name: drag_name.clone(),
-                                                    id: drag_id,
-                                                });
-                                        }
-                                    },
-                                    "⋮⋮"
-                                }
-                                span {
-                                    class: "body-swatch",
-                                    style: format!(
-                                        "background-color: rgb({}, {}, {});",
-                                        body.color_hex[0], body.color_hex[1], body.color_hex[2]
-                                    ),
-                                }
-                                span { class: "tree-row-label", "{body.label}" }
-                                if body.is_open_surface {
-                                    span { class: "body-kind-chip", "Surface" }
-                                }
-                                if hole_bodies.contains(&body.id) {
-                                    span { class: "body-hole-chip", "Hole" }
-                                }
-                                button {
-                                    class: "sidebar-mention-btn",
-                                    title: "Reference body in Assistant",
-                                    onmousedown: move |evt| evt.stop_propagation(),
-                                    onclick: {
-                                        let ref_name = body.label.clone();
-                                        let ref_id = body.id;
-                                        move |evt| {
-                                            evt.stop_propagation();
-                                            state.write().assistant_attach_dragged_item(
-                                                SidebarDragItem::Body {
-                                                    name: ref_name.clone(),
-                                                    id: ref_id,
-                                                },
-                                            );
-                                        }
-                                    },
-                                    "@"
-                                }
-                                if body.visible {
-                                    CadIconSvg { icon: CadIcon::Eye, size: 13 }
-                                } else {
-                                    CadIconSvg { icon: CadIcon::EyeOff, size: 13 }
                                 }
                             }
                         }

@@ -634,6 +634,8 @@ impl InspectorPanel {
 pub struct FeatureTreeRow {
     /// Stable numeric feature identifier.
     pub id: u64,
+    /// Owning solid or open-surface body identifier, if this feature belongs to a body.
+    pub body_id: Option<u64>,
     /// Monochrome/accent vector icon for the feature kind.
     pub icon: CadIcon,
     /// Display name of the feature in the DAG tree.
@@ -1820,6 +1822,8 @@ pub struct StudioState {
     pub features: Vec<FeatureTreeRow>,
     /// Solid and open-surface bodies listed in the Left Dock.
     pub bodies: Vec<BodyTreeRow>,
+    /// Body IDs currently collapsed in the Left Dock per-body feature tree (empty = all expanded).
+    pub collapsed_bodies: BTreeSet<u64>,
     /// Parametric variables listed in the Left Dock.
     pub params: Vec<ParamRow>,
     /// Compact sketch DOF or conflict status string rendered in the status strip.
@@ -1988,6 +1992,7 @@ impl Default for StudioState {
             rollback_index: None,
             features: Vec::new(),
             bodies: Vec::new(),
+            collapsed_bodies: BTreeSet::new(),
             params: Vec::new(),
             sketch_dof_label: "Manifold Ready".to_string(),
             nav_preset: NavPreset::Calibr,
@@ -2369,6 +2374,13 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
+    /// Toggles the expanded/collapsed state of a body node in the Left Dock feature tree.
+    pub fn toggle_body_expanded(&mut self, body_id: u64) {
+        if !self.collapsed_bodies.remove(&body_id) {
+            self.collapsed_bodies.insert(body_id);
+        }
+    }
+
     /// Toggles Zen mode (`>= 94%` viewport area).
     pub fn toggle_zen_mode(&mut self) {
         self.zen_mode = !self.zen_mode;
@@ -2725,6 +2737,7 @@ impl StudioState {
         } else {
             self.features.push(FeatureTreeRow {
                 id: fid.0,
+                body_id: Some(bid.0),
                 icon: shape.icon(),
                 label: label.clone(),
                 suppressed: false,
@@ -3463,6 +3476,7 @@ impl StudioState {
                     }
                     FeatureTreeRow {
                         id: f.id.0,
+                        body_id: f.body.map(|b| b.0),
                         icon: icon_for_feature_kind(&f.kind),
                         label: f.name.clone(),
                         suppressed: f.suppressed,
@@ -10583,6 +10597,31 @@ mod tests {
         assert!(state.sync_document_from_assistant_cst(&edited_cst)?);
         assert!(state.history.doc.to_canonical_text().contains("110 mm"));
         assert!(state.history.dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn toggle_body_expanded_and_feature_body_id_mapping() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        assert!(state.collapsed_bodies.is_empty());
+
+        let _ = state.evaluate_and_sync_scene()?;
+        assert!(!state.features.is_empty());
+        assert!(
+            state.features.iter().all(|f| f.body_id.is_some()),
+            "evaluated CST features should map to their owning body_id"
+        );
+        let first_body_id = state
+            .features
+            .first()
+            .and_then(|f| f.body_id)
+            .ok_or_else(|| AppError::Render("missing owning body_id".to_string()))?;
+
+        state.toggle_body_expanded(first_body_id);
+        assert!(state.collapsed_bodies.contains(&first_body_id));
+
+        state.toggle_body_expanded(first_body_id);
+        assert!(!state.collapsed_bodies.contains(&first_body_id));
         Ok(())
     }
 }

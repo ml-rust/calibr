@@ -1,4 +1,4 @@
-//! Headless two-part Dark/Light screenshot generator and layout verifier for Calibr Studio.
+//! Headless dual-theme (`dark/` + `light/`) screenshot generator for Calibr Studio.
 
 use std::fs;
 use std::path::PathBuf;
@@ -6,8 +6,7 @@ use std::process::ExitCode;
 
 use calibr::view::ThemeMode;
 use calibr_app::error::AppError;
-use calibr_app::scenes::all_shots;
-use calibr_app::screenshots::render_state_png;
+use calibr_app::screenshots::{render_state_png, showcase_shots};
 use clap::Parser;
 use serde::Serialize;
 
@@ -15,10 +14,10 @@ use serde::Serialize;
 #[command(
     name = "calibr-screenshots",
     version,
-    about = "Generate two-part Dark/Light Calibr Studio screenshots via Dioxus Native + Vello CPU"
+    about = "Generate symmetric dark/<feature>.png and light/<feature>.png Calibr Studio screenshots via Dioxus Native + Vello CPU"
 )]
 struct Cli {
-    /// Output directory where showcase/*.png, verify/*.png, and manifest.json are written.
+    /// Output directory where dark/*.png, light/*.png, and manifest.json are written.
     #[arg(long, alias = "out", default_value = "calibr-screenshots-out")]
     out_dir: PathBuf,
 
@@ -30,15 +29,17 @@ struct Cli {
     #[arg(long, default_value_t = 900)]
     height: u32,
 
-    /// Optional comma-separated shot ID prefix filter (for example `A01,B01,A10`).
+    /// Optional comma-separated filter matching feature slug, relative path, source shot ID, or theme
+    /// (for example `bracket-hero,dark/sketch-constraints`).
     #[arg(long, alias = "only")]
     filter: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct ManifestEntry {
-    id: &'static str,
-    part: &'static str,
+    slug: &'static str,
+    source_shot_id: &'static str,
+    title: &'static str,
     theme: &'static str,
     path: String,
     viewport_area_ratio: f64,
@@ -55,16 +56,25 @@ struct ScreenshotManifest {
 }
 
 fn run(cli: Cli) -> Result<(), AppError> {
-    let all = all_shots()?;
+    let all = showcase_shots()?;
     let mut entries = Vec::new();
 
     for shot in all {
+        let theme_str = match shot.theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
         if let Some(filter_str) = &cli.filter {
             let matches = filter_str
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .any(|prefix| shot.id.starts_with(prefix));
+                .any(|token| {
+                    shot.slug.starts_with(token)
+                        || shot.rel_path.starts_with(token)
+                        || shot.source_shot_id.starts_with(token)
+                        || theme_str == token
+                });
             if !matches {
                 continue;
             }
@@ -74,37 +84,28 @@ fn run(cli: Cli) -> Result<(), AppError> {
         if metrics.top_bar_px > 76 {
             return Err(AppError::Render(format!(
                 "shot {} exceeded 76 px top bar budget: {} px",
-                shot.id, metrics.top_bar_px
+                shot.rel_path, metrics.top_bar_px
             )));
         }
-        if shot.id == "A01_dark_bracket" && metrics.viewport_area_ratio < 0.72 {
+        if shot.slug == "bracket-hero" && metrics.viewport_area_ratio < 0.72 {
             return Err(AppError::Render(format!(
                 "shot {} viewport_area_ratio {:.4} fell below 0.72",
-                shot.id, metrics.viewport_area_ratio
-            )));
-        }
-        if shot.id == "B02_zen_mode" && metrics.viewport_area_ratio < 0.94 {
-            return Err(AppError::Render(format!(
-                "shot {} zen viewport_area_ratio {:.4} fell below 0.94",
-                shot.id, metrics.viewport_area_ratio
+                shot.rel_path, metrics.viewport_area_ratio
             )));
         }
 
-        let out_path = cli.out_dir.join(shot.filename);
+        let out_path = cli.out_dir.join(&shot.rel_path);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(&out_path, &png_bytes)?;
 
-        let theme_str = match shot.theme {
-            ThemeMode::Dark => "dark",
-            ThemeMode::Light => "light",
-        };
         entries.push(ManifestEntry {
-            id: shot.id,
-            part: shot.part,
+            slug: shot.slug,
+            source_shot_id: shot.source_shot_id,
+            title: shot.title,
             theme: theme_str,
-            path: shot.filename.to_string(),
+            path: shot.rel_path,
             viewport_area_ratio: metrics.viewport_area_ratio,
             top_bar_px: metrics.top_bar_px,
             bytes: png_bytes.len(),

@@ -7,6 +7,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-07
+
+### Added
+
+- `calibr-sim`: expose `SparsePreconditioner::{Jacobi, Chebyshev, Amg}` in `solve_tet_static_with_config`, and add `nonlinear` J2 elastoplastic radial-return and frictionless penalty contact solvers.
+- `calibr-cam`: add 3+2 indexed 4/5-axis CNC positioning (`IndexedWorkPlane`, `IndexedOperation`, `G68.2` post-processing) and runtime-generic dexel gouge verification.
+- `calibr-draw`, `calibr-io`: add disk XREF loading with BLAKE3 hot-reload and cycle detection, ISO/ASME 2D GD&T Feature Control Frames, and STEP AP242 GD&T PMI export (`export_step_with_pmi`).
+- `calibr-view`: port studio HDRI IBL, GGX PBR, ACES tone mapping, 16-tap depth SSAO, ground contact shadows, analytical section caps, FEA Von Mises colormap, and 3D/2D overlays into `wgpu` shaders (`pbr.wgsl`, `ssao.wgsl`, `shadow.wgsl`, `section_cap.wgsl`, `overlay.wgsl`).
+- `calibr-app`: wire live `evaluate_document_with_store` + `ModelStore` caching into parameter edits, Undo/Redo, and feature tools, wire `shared_numr_wgpu_client()` into live FEA, wire native `rfd` file dialogs and real STEP/STL/DXF/GLB export + SVG import, and bundle `Inter` and `JetBrainsMono` fonts.
+- `calibr`, `calibr-cli`: re-export `calibr-frame`, `calibr-accel`, `calibr-mbd`, and `calibr-cam` from the facade crate and wire `calibr cam` and `calibr accel` CLI subcommands.
+
+### Changed
+
+- `calibr-cli`: remove silent `CpuRuntime` fallbacks in `cmd_dfm` and `cmd_fea` so requested GPU backends dispatch directly or report the missing feature flag.
+- `workspace`: require `cadr 0.5.1` and `femr 0.2.1`.
+
+### Fixed
+
+- `calibr-view`, `calibr-app`: add missing 3D overlay glyphs (`E`, `J`, `K`, `Q`, `W`, `°`, `±`, `Ø`, `×`), dark backdrop pills behind floating 3D callouts, `#FFFFFF` dimension text knockouts, ISO A3 2D drawing occlusion classification, and word-boundary status-bar pill compaction.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
@@ -73,7 +93,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust parametric CAD studio release (`calibr-model`, `calibr-sketch`, `calibr-features`, `calibr-step`, `calibr-io`, `calibr-draw`, `calibr-assembly`, `calibr-sim`, `calibr-ai`, `calibr-view`, `calibr`).
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/ml-rust/calibr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ml-rust/calibr/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/calibr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ml-rust/calibr/compare/v0.1.1...v0.2.0

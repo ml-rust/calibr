@@ -826,6 +826,82 @@ pub struct PopupDragState {
     pub start_geom: PopupGeometry,
 }
 
+/// Sidebar entity currently being dragged or sent as a reference into Assistant chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarDragItem {
+    /// Parametric feature row from the Left Dock feature tree.
+    Feature {
+        /// Display name of the feature.
+        name: String,
+        /// Stable numeric feature identifier.
+        id: u64,
+    },
+    /// Solid or open-surface body row from the Left Dock bodies list.
+    Body {
+        /// Display name of the body.
+        name: String,
+        /// Stable numeric body identifier.
+        id: u64,
+    },
+    /// Parametric variable row from the Left Dock parameter table.
+    Parameter {
+        /// Parameter identifier.
+        name: String,
+        /// Formatted parameter value string.
+        value: String,
+    },
+    /// Assembly component or sub-assembly reference.
+    Component {
+        /// Component display name.
+        name: String,
+    },
+}
+
+fn sanitize_mention_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_sep && !out.is_empty() {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    if out.is_empty() {
+        "item".to_owned()
+    } else {
+        out
+    }
+}
+
+impl SidebarDragItem {
+    /// Formats this dragged sidebar item as a canonical `@mention` token for Assistant chat.
+    #[must_use]
+    pub fn mention_token(&self) -> String {
+        match self {
+            Self::Feature { name, .. } => format!("@feature:{}", sanitize_mention_name(name)),
+            Self::Body { name, .. } => format!("@body:{}", sanitize_mention_name(name)),
+            Self::Parameter { name, .. } => format!("@param:{}", sanitize_mention_name(name)),
+            Self::Component { name } => format!("@component:{}", sanitize_mention_name(name)),
+        }
+    }
+
+    /// Returns a concise human-readable label for drag feedback banners.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Feature { name, .. } => format!("Feature: {name}"),
+            Self::Body { name, .. } => format!("Body: {name}"),
+            Self::Parameter { name, value } => format!("{name} = {value}"),
+            Self::Component { name } => format!("Component: {name}"),
+        }
+    }
+}
+
 /// Live status of the asynchronous `Test Connection` probe on the Settings tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ConnectionStatus {
@@ -960,6 +1036,8 @@ pub struct CopilotState {
     pub connection_status: ConnectionStatus,
     /// Inline feedback banner `(is_error, message)` in the Settings tab.
     pub settings_feedback: Option<(bool, String)>,
+    /// Clickable `@mention` chips attached to the active chat context via sidebar drag or `@` click.
+    pub attached_mentions: Vec<String>,
 }
 
 impl Default for CopilotState {
@@ -985,6 +1063,7 @@ impl Default for CopilotState {
             api_key_draft: String::new(),
             connection_status: ConnectionStatus::Idle,
             settings_feedback: None,
+            attached_mentions: Vec::new(),
         }
     }
 }
@@ -1726,6 +1805,8 @@ pub struct StudioState {
     pub converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
     /// Toggleable floating AI-native Assistant state (`Chat`, `Playbooks`, `Settings`, `@mentions`, `dry_run` preview).
     pub copilot: CopilotState,
+    /// Active sidebar entity being dragged toward the Assistant chat drop zone, if any.
+    pub sidebar_drag_item: Option<SidebarDragItem>,
     /// `true` while any text/URL/key `<input>` has keyboard focus (suppresses single-key CAD shortcuts).
     pub text_input_focused: bool,
     /// Full-overlay Start / Home Hub visibility (`false` by default for headless shot parity).
@@ -1840,6 +1921,7 @@ impl Default for StudioState {
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),
             copilot: CopilotState::default(),
+            sidebar_drag_item: None,
             text_input_focused: false,
             show_start_hub: false,
             recent_files: Vec::new(),
@@ -2897,7 +2979,8 @@ impl StudioState {
             || self.dirty_close_prompt
             || self.show_start_hub
             || matches!(self.inspector, InspectorPanel::ExportModal { .. })
-            || self.copilot.mention_picker_open;
+            || self.copilot.mention_picker_open
+            || self.sidebar_drag_item.is_some();
 
         let _ = self.cancel_gizmo_drag();
         self.sketch_draw_anchor = None;
@@ -2914,6 +2997,7 @@ impl StudioState {
         self.dirty_close_prompt = false;
         self.show_start_hub = false;
         self.copilot.mention_picker_open = false;
+        self.sidebar_drag_item = None;
         if matches!(self.inspector, InspectorPanel::ExportModal { .. }) {
             self.inspector = InspectorPanel::Hidden;
         }
@@ -7525,10 +7609,272 @@ impl StudioState {
     pub fn assistant_new_thread(&mut self) {
         self.copilot.messages.clear();
         self.copilot.active_tool_traces.clear();
+        self.copilot.attached_mentions.clear();
         self.copilot.mention_picker_open = false;
         self.copilot.prompt_history_idx = None;
         self.copilot.unsent_draft.clear();
         self.copilot_discard_pending_patch();
+    }
+
+    /// Returns a concise label for the currently active Studio item shown in the Assistant context bar.
+    #[must_use]
+    pub fn assistant_active_item_label(&self) -> String {
+        if let Some(feat) = self.features.iter().find(|f| f.is_selected) {
+            return feat.label.clone();
+        }
+        if !self.selection_label.is_empty() && self.selection_label != "0 selected" {
+            let trimmed = self
+                .selection_label
+                .strip_prefix("Feature: ")
+                .or_else(|| self.selection_label.strip_prefix("Body: "))
+                .unwrap_or(&self.selection_label);
+            return trimmed.to_owned();
+        }
+        if let Some(&bid) = self.scene.selection.selected_bodies.iter().next() {
+            if let Some(body) = self.bodies.iter().find(|b| b.id == bid.0) {
+                return body.label.clone();
+            }
+            return format!("Body {}", bid.0);
+        }
+        if let Some(body) = self.bodies.first() {
+            return body.label.clone();
+        }
+        self.doc_title.clone()
+    }
+
+    /// Builds a structured live context summary injected before every BYOK Assistant turn.
+    #[must_use]
+    pub fn assistant_active_context_summary(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::new();
+        let _ = writeln!(out, "[Active Studio Context]");
+        let file_path_str = self
+            .history
+            .file_path
+            .as_ref()
+            .map_or_else(|| "(unsaved)".to_owned(), |p| p.display().to_string());
+        let _ = writeln!(out, "Document: {} | Path: {file_path_str}", self.doc_title);
+        let _ = writeln!(
+            out,
+            "Workbench: {} | Units: {} | Active Config: {}",
+            self.workspace.label(),
+            self.unit_label,
+            self.active_config
+        );
+
+        // Active selection details (features, bodies, faces, edges)
+        let selected_features: Vec<String> = self
+            .features
+            .iter()
+            .filter(|f| f.is_selected)
+            .map(|f| format!("{} (#{})", f.label, f.id))
+            .collect();
+        let mut selected_bodies: Vec<String> = self
+            .scene
+            .selection
+            .selected_bodies
+            .iter()
+            .map(|bid| {
+                let name = self
+                    .bodies
+                    .iter()
+                    .find(|b| b.id == bid.0)
+                    .map_or("Body", |b| b.label.as_str());
+                format!("{name} (#{})", bid.0)
+            })
+            .collect();
+        if selected_bodies.is_empty() {
+            let active_bid = self.active_body_id();
+            if let Some(body) = self.bodies.iter().find(|b| b.id == active_bid.0) {
+                selected_bodies.push(format!("{} (#{})", body.label, body.id));
+            }
+        }
+        let selected_faces: Vec<String> = self
+            .scene
+            .selection
+            .selected_faces
+            .iter()
+            .map(|(bid, fid)| format!("Face {} (Body {})", fid.index(), bid.0))
+            .collect();
+        let selected_edges: Vec<String> = self
+            .scene
+            .selection
+            .selected_edges
+            .iter()
+            .map(|(bid, eid)| format!("Edge {} (Body {})", eid.index(), bid.0))
+            .collect();
+
+        let _ = writeln!(
+            out,
+            "Active Item: {} | Selection: {}",
+            self.assistant_active_item_label(),
+            self.selection_label
+        );
+        if !selected_features.is_empty() {
+            let _ = writeln!(out, "Selected Features: {}", selected_features.join(", "));
+        }
+        if !selected_bodies.is_empty() {
+            let _ = writeln!(out, "Active Bodies: {}", selected_bodies.join(", "));
+        }
+        if !selected_faces.is_empty() {
+            let _ = writeln!(out, "Selected Faces: {}", selected_faces.join(", "));
+        }
+        if !selected_edges.is_empty() {
+            let _ = writeln!(out, "Selected Edges: {}", selected_edges.join(", "));
+        }
+
+        // Full ordered feature tree history
+        let doc_features = self.history.doc.features();
+        let kind_by_id: BTreeMap<u64, &str> = doc_features
+            .iter()
+            .map(|f| (f.id.0, f.kind.as_str()))
+            .collect();
+        if !self.features.is_empty() {
+            let _ = writeln!(out, "Feature History ({}):", self.features.len());
+            for (idx, row) in self.features.iter().enumerate() {
+                let kind = kind_by_id.get(&row.id).copied().unwrap_or("feature");
+                let mut flags = Vec::new();
+                if row.suppressed {
+                    flags.push("suppressed");
+                }
+                if row.rolled_back {
+                    flags.push("rolled-back");
+                }
+                if row.has_error {
+                    flags.push("error");
+                }
+                if flags.is_empty() {
+                    let _ = writeln!(out, "  {}. #{} [{}] {}", idx + 1, row.id, kind, row.label);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {}. #{} [{}] {} ({})",
+                        idx + 1,
+                        row.id,
+                        kind,
+                        row.label,
+                        flags.join(", ")
+                    );
+                }
+            }
+        } else if !doc_features.is_empty() {
+            let _ = writeln!(out, "Feature History ({}):", doc_features.len());
+            for (idx, feat) in doc_features.iter().enumerate() {
+                if feat.suppressed {
+                    let _ = writeln!(
+                        out,
+                        "  {}. #{} [{}] {} (suppressed)",
+                        idx + 1,
+                        feat.id.0,
+                        feat.kind,
+                        feat.name
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {}. #{} [{}] {}",
+                        idx + 1,
+                        feat.id.0,
+                        feat.kind,
+                        feat.name
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(out, "Feature History (0): none");
+        }
+
+        // Full parameter table
+        if !self.params.is_empty() {
+            let _ = writeln!(out, "Parameters ({}):", self.params.len());
+            for param in &self.params {
+                let expr = param.expr.trim();
+                let val = param.value.trim();
+                let display = if !expr.is_empty() { expr } else { val };
+                let _ = writeln!(out, "  {} = {}", param.name, display);
+            }
+        } else {
+            let doc_params = self.history.doc.params();
+            if !doc_params.is_empty() {
+                let _ = writeln!(out, "Parameters ({}):", doc_params.len());
+                for param in doc_params {
+                    let _ = writeln!(out, "  {} = {}", param.name, param.expr);
+                }
+            } else {
+                let _ = writeln!(out, "Parameters (0): none");
+            }
+        }
+
+        // Workspace sibling CAD files (up to 30 entries)
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(parent_dir) = self.history.file_path.as_deref().and_then(Path::parent)
+            && let Ok(entries) = std::fs::read_dir(parent_dir)
+        {
+            let mut siblings: Vec<String> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                if matches!(
+                    ext.as_deref(),
+                    Some("calibr" | "step" | "fcstd" | "3dm" | "f3d" | "stl")
+                ) && let Some(fname) = path.file_name().and_then(|n| n.to_str())
+                {
+                    siblings.push(fname.to_owned());
+                }
+            }
+            siblings.sort();
+            siblings.truncate(30);
+            if !siblings.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "Workspace CAD Files ({}): {}",
+                    siblings.len(),
+                    siblings.join(", ")
+                );
+            }
+        }
+
+        out.trim_end().to_owned()
+    }
+
+    /// Attaches a dragged or clicked sidebar entity as a `@mention` chip in Assistant chat,
+    /// opening the Assistant on the `Chat` tab without duplicating existing mentions.
+    pub fn assistant_attach_dragged_item(&mut self, item: SidebarDragItem) -> String {
+        let mention = item.mention_token();
+        self.sidebar_drag_item = None;
+        self.copilot.open = true;
+        self.copilot.detached = false;
+        self.copilot.active_tab = CopilotTab::Chat;
+        self.copilot
+            .popup
+            .clamp_to_viewport(self.viewport_size.0 as f32, self.viewport_size.1 as f32);
+        self.copilot.popup.open = true;
+        self.copilot.settings.copilot_popup = self.copilot.popup;
+
+        if !self.copilot.attached_mentions.iter().any(|m| m == &mention) {
+            self.copilot.attached_mentions.push(mention.clone());
+        }
+        let already_in_input = self
+            .copilot
+            .prompt_input
+            .split_whitespace()
+            .any(|tok| tok == mention);
+        if !already_in_input {
+            self.copilot_insert_mention(&mention);
+        }
+        mention
+    }
+
+    /// Removes a previously attached `@mention` chip from the Assistant chat context bar.
+    pub fn assistant_remove_attached_mention(&mut self, mention: &str) {
+        self.copilot.attached_mentions.retain(|m| m != mention);
     }
 
     /// Navigates submitted `prompt_history` on `Up` (`up = true`) or `Down` (`up = false`),
@@ -9858,6 +10204,123 @@ mod tests {
             state.copilot.detached_endpoint.as_deref(),
             Some(endpoint.as_str())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_attach_dragged_item_deduplicates_mentions_and_opens_chat_tab() {
+        let mut state = StudioState::default();
+        state.copilot.open = false;
+        state.copilot.active_tab = CopilotTab::Settings;
+
+        let feat = SidebarDragItem::Feature {
+            name: "Shaft Bore".to_owned(),
+            id: 4,
+        };
+        state.sidebar_drag_item = Some(feat.clone());
+        let tok_feat = state.assistant_attach_dragged_item(feat.clone());
+        assert_eq!(tok_feat, "@feature:Shaft_Bore");
+        assert!(state.copilot.open);
+        assert_eq!(state.copilot.active_tab, CopilotTab::Chat);
+        assert!(state.sidebar_drag_item.is_none());
+        assert_eq!(state.copilot.attached_mentions, vec!["@feature:Shaft_Bore"]);
+        assert_eq!(state.copilot.prompt_input.trim(), "@feature:Shaft_Bore");
+
+        // Attaching the same feature again must not duplicate the chip or prompt token.
+        let _ = state.assistant_attach_dragged_item(feat);
+        assert_eq!(state.copilot.attached_mentions.len(), 1);
+        assert_eq!(
+            state
+                .copilot
+                .prompt_input
+                .split_whitespace()
+                .filter(|t| *t == "@feature:Shaft_Bore")
+                .count(),
+            1
+        );
+
+        let body_tok = state.assistant_attach_dragged_item(SidebarDragItem::Body {
+            name: "Bearing Clamp".to_owned(),
+            id: 2,
+        });
+        assert_eq!(body_tok, "@body:Bearing_Clamp");
+
+        let param_tok = state.assistant_attach_dragged_item(SidebarDragItem::Parameter {
+            name: "wall".to_owned(),
+            value: "12 mm".to_owned(),
+        });
+        assert_eq!(param_tok, "@param:wall");
+
+        let comp_tok = state.assistant_attach_dragged_item(SidebarDragItem::Component {
+            name: "Sub Assembly A".to_owned(),
+        });
+        assert_eq!(comp_tok, "@component:Sub_Assembly_A");
+
+        assert_eq!(
+            state.copilot.attached_mentions,
+            vec![
+                "@feature:Shaft_Bore",
+                "@body:Bearing_Clamp",
+                "@param:wall",
+                "@component:Sub_Assembly_A",
+            ]
+        );
+        assert!(state.copilot.prompt_input.contains("@feature:Shaft_Bore"));
+        assert!(state.copilot.prompt_input.contains("@body:Bearing_Clamp"));
+        assert!(state.copilot.prompt_input.contains("@param:wall"));
+        assert!(
+            state
+                .copilot
+                .prompt_input
+                .contains("@component:Sub_Assembly_A")
+        );
+    }
+
+    #[test]
+    fn assistant_active_context_summary_includes_workbench_selection_history_and_params()
+    -> Result<(), AppError> {
+        let mut state = StudioState::with_start_hub();
+        state.open_sample("mounting-bracket")?;
+        state.set_workspace(WorkspaceMode::Sim);
+        for row in &mut state.features {
+            row.is_selected = row.label == "Shaft Bore";
+        }
+        state.selection_label = "Feature: Shaft Bore".to_owned();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let temp_dir =
+            std::env::temp_dir().join(format!("calibr-app-ctx-summary-{}", std::process::id()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::fs::create_dir_all(&temp_dir)?;
+            let doc_path = temp_dir.join("bracket.calibr");
+            std::fs::write(&doc_path, "calibr 1\n")?;
+            std::fs::write(temp_dir.join("housing.step"), "ISO-10303-21;\n")?;
+            std::fs::write(temp_dir.join("scan.stl"), "solid\n")?;
+            std::fs::write(temp_dir.join("notes.txt"), "ignored\n")?;
+            state.history.file_path = Some(doc_path);
+        }
+
+        let summary = state.assistant_active_context_summary();
+        assert!(summary.contains("Workbench: Sim"));
+        assert!(summary.contains("Shaft Bore"));
+        assert!(summary.contains("Machined Bracket"));
+        assert!(summary.contains("Feature History"));
+        assert!(summary.contains("L-Flange Base"));
+        assert!(summary.contains("Parameters"));
+        assert!(summary.contains("flange_w = 64"));
+        assert!(summary.contains("wall = 12"));
+        assert_eq!(state.assistant_active_item_label(), "Shaft Bore");
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(summary.contains("Workspace CAD Files"));
+            assert!(summary.contains("bracket.calibr"));
+            assert!(summary.contains("housing.step"));
+            assert!(summary.contains("scan.stl"));
+            assert!(!summary.contains("notes.txt"));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+        }
         Ok(())
     }
 }

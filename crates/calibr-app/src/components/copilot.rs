@@ -44,8 +44,29 @@ const PROFILE_ORDER: [&str; 5] = [
 /// Floating, draggable, resizable, and detachable Assistant overlay rendered inside `.viewport-stage-shell`.
 #[component]
 pub fn CopilotDrawer() -> Element {
-    let state = use_context::<Signal<StudioState>>();
-    if !state.read().copilot.open {
+    let mut state = use_context::<Signal<StudioState>>();
+    let (is_open, dragging_item) = {
+        let app = state.read();
+        (app.copilot.open, app.sidebar_drag_item.clone())
+    };
+    if !is_open {
+        if let Some(item) = dragging_item {
+            let label = item.display_label();
+            return rsx! {
+                div {
+                    class: "assistant-drop-target dragging assistant-closed-drop-zone",
+                    onmouseup: move |evt| {
+                        evt.stop_propagation();
+                        let dragged = state.read().sidebar_drag_item.clone();
+                        if let Some(dragged) = dragged {
+                            state.write().assistant_attach_dragged_item(dragged);
+                        }
+                    },
+                    div { class: "assistant-drop-banner-title", "Drop to reference in Assistant" }
+                    div { class: "assistant-drop-banner-sub mono", "{label}" }
+                }
+            };
+        }
         return rsx! {};
     }
     rsx! {
@@ -108,7 +129,15 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     let mut popup_drag = try_consume_context::<Signal<Option<PopupDragState>>>();
     let active_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
 
-    let (copilot, selection_label, active_body_label, has_active_sketch, detached_endpoint) = {
+    let (
+        copilot,
+        selection_label,
+        active_body_label,
+        active_item_label,
+        has_active_sketch,
+        detached_endpoint,
+        dragging_item,
+    ) = {
         let app = state.read();
         let body_label = app
             .bodies
@@ -118,16 +147,20 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
             app.copilot.clone(),
             app.selection_label.clone(),
             body_label,
+            app.assistant_active_item_label(),
             app.active_sketch.is_some(),
             app.copilot.detached_endpoint.clone(),
+            app.sidebar_drag_item.clone(),
         )
     };
 
     let popup = copilot.popup;
-    let container_class = if props.detached {
-        "assistant-popup is-detached"
-    } else {
-        "assistant-popup"
+    let is_dragging_sidebar = dragging_item.is_some();
+    let container_class = match (props.detached, is_dragging_sidebar) {
+        (true, true) => "assistant-popup is-detached assistant-drop-target dragging",
+        (true, false) => "assistant-popup is-detached assistant-drop-target",
+        (false, true) => "assistant-popup assistant-drop-target dragging",
+        (false, false) => "assistant-popup assistant-drop-target",
     };
     let container_style = if props.detached {
         String::new()
@@ -156,6 +189,13 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
             style: "{container_style}",
             onmousedown: move |evt| {
                 evt.stop_propagation();
+            },
+            onmouseup: move |evt| {
+                let dragged = state.read().sidebar_drag_item.clone();
+                if let Some(dragged) = dragged {
+                    evt.stop_propagation();
+                    state.write().assistant_attach_dragged_item(dragged);
+                }
             },
 
             // Title bar (drag handle in floating mode, Dock button in detached mode)
@@ -272,6 +312,14 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         state.write().copilot.active_tab = CopilotTab::Settings;
                     },
                     "Settings"
+                }
+            }
+
+            // Drag-to-Chat drop zone banner while dragging a sidebar item
+            if let Some(ref dragged) = dragging_item {
+                div { class: "assistant-drop-banner",
+                    span { class: "assistant-drop-banner-title", "Drop to reference in Assistant" }
+                    span { class: "assistant-drop-banner-sub mono", "{dragged.display_label()}" }
                 }
             }
 
@@ -517,9 +565,14 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     }
                 }
             } else {
-                // Chat tab: active context chips + New Thread
+                // Chat tab: live active item pill + quick context chips + New Thread
                 div { class: "assistant-context-bar",
                     div { class: "assistant-context-chips",
+                        span {
+                            class: "assistant-active-pill",
+                            title: "Live active context synced to Assistant: {selection_label}",
+                            "Active: {active_item_label}"
+                        }
                         button {
                             class: "mention-chip",
                             title: "Active selection: {selection_label}",
@@ -558,6 +611,48 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             sync_bridge(&bridge.read(), &app);
                         },
                         "New Thread"
+                    }
+                }
+
+                // Attached sidebar drag/click @mention chips
+                if !copilot.attached_mentions.is_empty() {
+                    div { class: "assistant-attached-row",
+                        for mention in &copilot.attached_mentions {
+                            span {
+                                key: "att-{mention}",
+                                class: "attached-mention-chip",
+                                button {
+                                    class: "attached-mention-label",
+                                    title: "Insert {mention} into prompt",
+                                    onclick: {
+                                        let m = mention.clone();
+                                        move |_| {
+                                            let mut app = state.write();
+                                            let exists = app
+                                                .copilot
+                                                .prompt_input
+                                                .split_whitespace()
+                                                .any(|tok| tok == m);
+                                            if !exists {
+                                                app.copilot_insert_mention(&m);
+                                            }
+                                        }
+                                    },
+                                    "{mention}"
+                                }
+                                button {
+                                    class: "attached-mention-remove",
+                                    title: "Remove {mention}",
+                                    onclick: {
+                                        let m = mention.clone();
+                                        move |_| {
+                                            state.write().assistant_remove_attached_mention(&m);
+                                        }
+                                    },
+                                    "×"
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -897,9 +992,10 @@ fn dispatch_assistant_turn(
     use axp_proto::EnforcementTier;
     use calibr_axp::{CalibrAxpHost, CopilotStreamEvent};
 
-    let (doc, config, history, selection, active_sketch, drawing_sheet) = {
+    let (doc, config, history, selection, active_sketch, drawing_sheet, context_header) = {
         let mut app = state.write();
         let history = app.build_axp_chat_history();
+        let context_header = app.assistant_active_context_summary();
         app.copilot.messages.push(CopilotMessage {
             is_user: true,
             text: prompt.clone(),
@@ -922,8 +1018,17 @@ fn dispatch_assistant_turn(
         let sheet = app.last_eval.as_deref().and_then(|ev| {
             crate::document::build_hlr_drawing_sheet_from_eval(ev, &app.doc_title).ok()
         });
-        (app.history.doc.clone(), cfg, history, sel, sk, sheet)
+        (
+            app.history.doc.clone(),
+            cfg,
+            history,
+            sel,
+            sk,
+            sheet,
+            context_header,
+        )
     };
+    let contextualized_prompt = format!("{context_header}\n\n[User Request]\n{prompt}");
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     active_cancel.set(Some(Arc::clone(&cancel_flag)));
@@ -975,7 +1080,14 @@ fn dispatch_assistant_turn(
         };
 
         let _ = host
-            .chat_with_byok_llm_stream(&sid, &config, &history, &prompt, &worker_cancel, Some(&tx))
+            .chat_with_byok_llm_stream(
+                &sid,
+                &config,
+                &history,
+                &contextualized_prompt,
+                &worker_cancel,
+                Some(&tx),
+            )
             .await;
         let _ = host.close_session(&sid);
     });

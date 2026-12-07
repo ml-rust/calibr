@@ -98,6 +98,11 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         div {
             class: "{shell_cls}",
             "data-theme": "{theme_attr}",
+            onmouseup: move |_| {
+                if state.read().sidebar_drag_item.is_some() {
+                    state.write().sidebar_drag_item = None;
+                }
+            },
             TopBar {}
             if !zen_mode {
                 ToolStrip {}

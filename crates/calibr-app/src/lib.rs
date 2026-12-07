@@ -25,9 +25,9 @@ pub use state::{
     ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
     CopilotTab, DimHudState, DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState,
     InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind, OnboardingTutorial,
-    ParamRow, PopupDragMode, PopupDragState, SimSetupState, SimStudyKind, StartHubSample,
-    StudioState, ToolTraceEntry, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
-    palette_items_for_profile, start_hub_samples, start_hub_tutorials,
+    ParamRow, PopupDragMode, PopupDragState, SidebarDragItem, SimSetupState, SimStudyKind,
+    StartHubSample, StudioState, ToolTraceEntry, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    compute_layout, palette_items_for_profile, start_hub_samples, start_hub_tutorials,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

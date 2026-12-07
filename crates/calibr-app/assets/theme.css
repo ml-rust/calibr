@@ -379,13 +379,62 @@
 
 .param-row {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: auto 1fr auto auto;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 3px 6px;
   border-radius: var(--radius-xs);
   background-color: var(--bg-input);
   border: 1px solid var(--border-subtle);
+}
+
+.sidebar-drag-handle {
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: -1px;
+  cursor: grab;
+  user-select: none;
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+.tree-row:hover .sidebar-drag-handle,
+.param-row:hover .sidebar-drag-handle {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.sidebar-mention-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.65;
+}
+
+.tree-row:hover .sidebar-mention-btn,
+.param-row:hover .sidebar-mention-btn {
+  opacity: 1;
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sidebar-mention-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .param-row.has-error {
@@ -1556,6 +1605,125 @@
 .mention-chip:hover,
 .mention-chip.active {
   border-color: var(--accent);
+}
+
+.assistant-active-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 168px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.assistant-attached-row {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.attached-mention-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.attached-mention-label {
+  padding: 0;
+  border: none;
+  background-color: transparent;
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.attached-mention-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background-color: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.attached-mention-remove:hover {
+  background-color: var(--bg-hover);
+}
+
+.assistant-drop-target.dragging {
+  border: 2px dashed var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-modal);
+}
+
+.assistant-drop-banner {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background-color: var(--accent-soft);
+  border-bottom: 1px dashed var(--accent);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.assistant-drop-banner-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.assistant-drop-banner-sub {
+  font-size: 10.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.assistant-closed-drop-zone {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 220px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background-color: var(--bg-surface);
+  cursor: copy;
 }
 
 .copilot-scroll {

@@ -5,7 +5,7 @@ use calibr::model::LifecycleState;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{MakerShapeKind, StudioState, WorkspaceProfile};
+use crate::state::{MakerShapeKind, SidebarDragItem, StudioState, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Left Studio browser panel (`244 px`).
@@ -160,18 +160,63 @@ pub fn Sidebar() -> Element {
                                 onclick: {
                                     let target_id = feat.id;
                                     let target_label = feat.label.clone();
-                                    move |_| {
+                                    move |evt| {
                                         let mut app = state.write();
+                                        if evt.modifiers().shift() {
+                                            app.assistant_attach_dragged_item(
+                                                SidebarDragItem::Feature {
+                                                    name: target_label.clone(),
+                                                    id: target_id,
+                                                },
+                                            );
+                                            return;
+                                        }
                                         for row in &mut app.features {
                                             row.is_selected = row.id == target_id;
                                         }
                                         app.selection_label = format!("Feature: {target_label}");
                                     }
                                 },
+                                span {
+                                    class: "sidebar-drag-handle",
+                                    title: "Drag to Assistant chat",
+                                    onmousedown: {
+                                        let drag_name = feat.label.clone();
+                                        let drag_id = feat.id;
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            state.write().sidebar_drag_item =
+                                                Some(SidebarDragItem::Feature {
+                                                    name: drag_name.clone(),
+                                                    id: drag_id,
+                                                });
+                                        }
+                                    },
+                                    "⋮⋮"
+                                }
                                 CadIconSvg { icon: feat.icon, size: 14 }
                                 span { class: "tree-row-label", "{feat.label}" }
                                 if feat.has_error {
                                     span { class: "tree-badge-err", "ERR" }
+                                }
+                                button {
+                                    class: "sidebar-mention-btn",
+                                    title: "Reference feature in Assistant",
+                                    onmousedown: move |evt| evt.stop_propagation(),
+                                    onclick: {
+                                        let ref_name = feat.label.clone();
+                                        let ref_id = feat.id;
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            state.write().assistant_attach_dragged_item(
+                                                SidebarDragItem::Feature {
+                                                    name: ref_name.clone(),
+                                                    id: ref_id,
+                                                },
+                                            );
+                                        }
+                                    },
+                                    "@"
                                 }
                                 button {
                                     class: "icon-btn",
@@ -228,8 +273,18 @@ pub fn Sidebar() -> Element {
                                 class: "tree-row",
                                 onclick: {
                                     let body_id = body.id;
-                                    move |_| {
+                                    let body_label = body.label.clone();
+                                    move |evt| {
                                         let mut app = state.write();
+                                        if evt.modifiers().shift() {
+                                            app.assistant_attach_dragged_item(
+                                                SidebarDragItem::Body {
+                                                    name: body_label.clone(),
+                                                    id: body_id,
+                                                },
+                                            );
+                                            return;
+                                        }
                                         if let Some(b) =
                                             app.bodies.iter_mut().find(|row| row.id == body_id)
                                         {
@@ -248,6 +303,23 @@ pub fn Sidebar() -> Element {
                                     }
                                 },
                                 span {
+                                    class: "sidebar-drag-handle",
+                                    title: "Drag to Assistant chat",
+                                    onmousedown: {
+                                        let drag_name = body.label.clone();
+                                        let drag_id = body.id;
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            state.write().sidebar_drag_item =
+                                                Some(SidebarDragItem::Body {
+                                                    name: drag_name.clone(),
+                                                    id: drag_id,
+                                                });
+                                        }
+                                    },
+                                    "⋮⋮"
+                                }
+                                span {
                                     class: "body-swatch",
                                     style: format!(
                                         "background-color: rgb({}, {}, {});",
@@ -260,6 +332,25 @@ pub fn Sidebar() -> Element {
                                 }
                                 if hole_bodies.contains(&body.id) {
                                     span { class: "body-hole-chip", "Hole" }
+                                }
+                                button {
+                                    class: "sidebar-mention-btn",
+                                    title: "Reference body in Assistant",
+                                    onmousedown: move |evt| evt.stop_propagation(),
+                                    onclick: {
+                                        let ref_name = body.label.clone();
+                                        let ref_id = body.id;
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            state.write().assistant_attach_dragged_item(
+                                                SidebarDragItem::Body {
+                                                    name: ref_name.clone(),
+                                                    id: ref_id,
+                                                },
+                                            );
+                                        }
+                                    },
+                                    "@"
                                 }
                                 if body.visible {
                                     CadIconSvg { icon: CadIcon::Eye, size: 13 }
@@ -311,8 +402,58 @@ pub fn Sidebar() -> Element {
                                 } else {
                                     "param-row"
                                 },
+                                onclick: {
+                                    let p_name = param.name.clone();
+                                    let p_val = param.value.clone();
+                                    move |evt| {
+                                        if evt.modifiers().shift() {
+                                            state.write().assistant_attach_dragged_item(
+                                                SidebarDragItem::Parameter {
+                                                    name: p_name.clone(),
+                                                    value: p_val.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                },
+                                span {
+                                    class: "sidebar-drag-handle",
+                                    title: "Drag to Assistant chat",
+                                    onmousedown: {
+                                        let p_name = param.name.clone();
+                                        let p_val = param.value.clone();
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            state.write().sidebar_drag_item =
+                                                Some(SidebarDragItem::Parameter {
+                                                    name: p_name.clone(),
+                                                    value: p_val.clone(),
+                                                });
+                                        }
+                                    },
+                                    "⋮⋮"
+                                }
                                 span { class: "param-name", "{param.name}" }
                                 span { class: "param-val", "{param.value}" }
+                                button {
+                                    class: "sidebar-mention-btn",
+                                    title: "Reference parameter in Assistant",
+                                    onmousedown: move |evt| evt.stop_propagation(),
+                                    onclick: {
+                                        let p_name = param.name.clone();
+                                        let p_val = param.value.clone();
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            state.write().assistant_attach_dragged_item(
+                                                SidebarDragItem::Parameter {
+                                                    name: p_name.clone(),
+                                                    value: p_val.clone(),
+                                                },
+                                            );
+                                        }
+                                    },
+                                    "@"
+                                }
                                 if let Some(err) = &param.error {
                                     span { class: "param-err-text", "{err}" }
                                 }

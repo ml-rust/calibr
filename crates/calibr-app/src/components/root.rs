@@ -49,7 +49,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_state = props.initial_state.0.clone();
 
     let mut state = use_context_provider(|| Signal::new((*initial_state).clone()));
-    let _bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
+    let bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
     });
@@ -99,8 +99,22 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             class: "{shell_cls}",
             "data-theme": "{theme_attr}",
             onmouseup: move |_| {
-                if state.read().sidebar_drag_item.is_some() {
-                    state.write().sidebar_drag_item = None;
+                let (has_sidebar, has_gizmo) = {
+                    let app = state.read();
+                    (
+                        app.sidebar_drag_item.is_some(),
+                        app.active_gizmo_drag.is_some(),
+                    )
+                };
+                if has_sidebar || has_gizmo {
+                    let mut app = state.write();
+                    app.sidebar_drag_item = None;
+                    if app.active_gizmo_drag.is_some() {
+                        if let Err(err) = app.commit_gizmo_drag() {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    }
                 }
             },
             TopBar {}
@@ -281,7 +295,9 @@ fn GlobalShortcutsHost() -> Element {
                     sync_bridge(&bridge.read(), &app);
                 }
                 Key::Character(ch) if ctrl && ch == "1" => {
-                    state.write().toggle_feature_inspector();
+                    let mut app = state.write();
+                    app.toggle_feature_inspector();
+                    sync_bridge(&bridge.read(), &app);
                 }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("o") => {
                     let mut app = state.write();
@@ -389,7 +405,9 @@ fn GlobalShortcutsHost() -> Element {
                         && (b'1'..=b'8').contains(&byte)
                         && let Some(mode) = WorkspaceMode::from_digit(byte - b'0')
                     {
-                        state.write().set_workspace(mode);
+                        let mut app = state.write();
+                        app.set_workspace(mode);
+                        sync_bridge(&bridge.read(), &app);
                     }
                 }
                 _ => {}

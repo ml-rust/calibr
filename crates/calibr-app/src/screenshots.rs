@@ -147,7 +147,12 @@ pub struct DualThemeShot {
 pub fn apply_theme(state: &mut StudioState, theme: ThemeMode) {
     state.theme = theme;
     state.scene.theme = theme;
-    if state.active_sketch.is_some() {
+    if state.exploded_view {
+        let trail = state.explode_trail_color();
+        for line in &mut state.witness_lines {
+            line.2 = trail;
+        }
+    } else if state.active_sketch.is_some() {
         let crease = ThemePalette::for_mode(theme).crease;
         for line in &mut state.witness_lines {
             line.2 = crease;
@@ -176,8 +181,9 @@ pub fn showcase_shots() -> Result<Vec<DualThemeShot>, AppError> {
         })?;
         for (theme, dir) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
             let mut state = base_state.clone();
-            if feature.slug == "assembly-exploded" && !state.exploded_view {
-                let _ = state.toggle_exploded_view();
+            if feature.slug == "assembly-exploded" {
+                state.open_explode_panel();
+                state.auto_explode_assembly();
                 let _ = state.fit_all();
             }
             apply_theme(&mut state, theme);

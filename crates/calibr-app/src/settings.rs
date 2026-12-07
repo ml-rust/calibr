@@ -150,9 +150,9 @@ pub struct PopupGeometry {
 impl Default for PopupGeometry {
     fn default() -> Self {
         Self {
-            x: 876.0,
-            y: 260.0,
-            width: 360.0,
+            x: 840.0,
+            y: 240.0,
+            width: 400.0,
             height: 520.0,
             open: false,
         }

@@ -68,7 +68,11 @@ fn mode_pill_label(
     } else if shading == ShadingMode::RealisticPbr {
         "Studio PBR · ACES".to_string()
     } else if workspace == WorkspaceMode::Assembly {
-        "Assembly · Mates".to_string()
+        if tool == CadIcon::MoveFace {
+            "Assembly · Explode".to_string()
+        } else {
+            "Assembly · Mates".to_string()
+        }
     } else if workspace == WorkspaceMode::SheetMetal {
         "Sheet Metal · Bend".to_string()
     } else if workspace == WorkspaceMode::Sim {

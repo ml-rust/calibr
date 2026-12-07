@@ -5,7 +5,10 @@ use calibr::sim::ElementOrder;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{InspectorPanel, SimSetupState, SimStudyKind, StudioState};
+use crate::state::{
+    InspectorPanel, SimSetupState, SimStudyKind, StudioState, explode_axis_from_label,
+    explode_axis_label,
+};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Right contextual inspector panel (`260 px`).
@@ -13,13 +16,39 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-    let (panel, sim_setup, pull_direction, min_draft_deg) = {
+    let mut slider_dragging = use_signal(|| false);
+    let (
+        panel,
+        sim_setup,
+        pull_direction,
+        min_draft_deg,
+        explode_steps,
+        explode_factor,
+        explode_selected_step,
+        explode_draft_body_id,
+        explode_draft_axis,
+        explode_draft_distance_text,
+        scene_bodies,
+    ) = {
         let app = state.read();
+        let body_list: Vec<(u64, String)> = app
+            .scene
+            .bodies
+            .iter()
+            .map(|(bid, b)| (bid.0, b.name.clone()))
+            .collect();
         (
             app.inspector.clone(),
             app.sim_setup.clone(),
             app.scene.pull_direction,
             app.scene.min_draft_deg,
+            app.explode_steps.clone(),
+            app.explode_factor,
+            app.explode_selected_step,
+            app.explode_draft_body_id,
+            app.explode_draft_axis.clone(),
+            app.explode_draft_distance_text.clone(),
+            body_list,
         )
     };
 
@@ -38,6 +67,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::SimSetup => "FEA Simulation Setup".to_string(),
         InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
         InspectorPanel::MoldTooling(_) => "Mold Tooling & Draft".to_string(),
+        InspectorPanel::ExplodedView => "Exploded View".to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -49,7 +79,14 @@ pub fn Inspector() -> Element {
                     class: "icon-btn",
                     title: "Close Inspector",
                     onclick: move |_| {
-                        state.write().inspector = InspectorPanel::Hidden;
+                        let mut app = state.write();
+                        if app.inspector == InspectorPanel::ExplodedView {
+                            app.close_explode_panel();
+                        } else {
+                            app.inspector = InspectorPanel::Hidden;
+                            app.text_input_focused = false;
+                        }
+                        sync_bridge(&bridge.read(), &app);
                     },
                     "×"
                 }
@@ -669,6 +706,302 @@ pub fn Inspector() -> Element {
                                         sync_bridge(&bridge.read(), &app);
                                     },
                                     "Thicken"
+                                }
+                            }
+                        }
+                    },
+                    InspectorPanel::ExplodedView => {
+                        let explode_pct = (explode_factor * 100.0).round() as i32;
+                        let active_body_idx = explode_draft_body_id
+                            .and_then(|id| scene_bodies.iter().position(|(bid, _)| *bid == id))
+                            .unwrap_or(0);
+                        let active_body_label = scene_bodies
+                            .get(active_body_idx)
+                            .map(|(_, name)| name.clone())
+                            .unwrap_or_else(|| "None".to_string());
+                        let active_body_id = scene_bodies.get(active_body_idx).map(|(id, _)| *id);
+                        let body_count = scene_bodies.len();
+                        let prev_body_id = if body_count > 0 {
+                            Some(scene_bodies[(active_body_idx + body_count - 1) % body_count].0)
+                        } else {
+                            None
+                        };
+                        let next_body_id = if body_count > 0 {
+                            Some(scene_bodies[(active_body_idx + 1) % body_count].0)
+                        } else {
+                            None
+                        };
+                        let axis_pills = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
+                        rsx! {
+                            div { class: "explode-actions",
+                                button {
+                                    class: "primary-btn explode-action-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.auto_explode_assembly();
+                                        let _ = app.fit_all();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Auto Explode"
+                                }
+                                button {
+                                    class: "secondary-btn explode-action-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.collapse_exploded_view();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Collapse"
+                                }
+                            }
+
+                            div { class: "inspector-card",
+                                div { class: "explode-slider-header",
+                                    span { class: "field-label", "Explode" }
+                                    span { class: "field-value mono", "{explode_pct}%" }
+                                }
+                                div {
+                                    class: "explode-slider-hit",
+                                    onmousedown: move |evt| {
+                                        slider_dragging.set(true);
+                                        let frac = (evt.element_coordinates().x / 174.0).clamp(0.0, 1.0);
+                                        let mut app = state.write();
+                                        app.set_explode_factor(frac);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    onmousemove: move |evt| {
+                                        if *slider_dragging.read() {
+                                            let frac =
+                                                (evt.element_coordinates().x / 174.0).clamp(0.0, 1.0);
+                                            let mut app = state.write();
+                                            app.set_explode_factor(frac);
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                    onmouseup: move |_| {
+                                        slider_dragging.set(false);
+                                    },
+                                    onmouseleave: move |_| {
+                                        slider_dragging.set(false);
+                                    },
+                                    div { class: "explode-slider-track",
+                                        div {
+                                            class: "explode-slider-fill",
+                                            style: format!("width: {explode_pct}%;"),
+                                        }
+                                        div {
+                                            class: "explode-slider-thumb",
+                                            style: format!("left: {explode_pct}%;"),
+                                        }
+                                    }
+                                }
+                                div { class: "explode-slider-ticks",
+                                    for tick_pct in [0_i32, 25, 50, 75, 100] {
+                                        button {
+                                            key: "explode-tick-{tick_pct}",
+                                            class: if (explode_pct - tick_pct).abs() <= 2 {
+                                                "explode-slider-tick active mono"
+                                            } else {
+                                                "explode-slider-tick mono"
+                                            },
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.set_explode_factor(f64::from(tick_pct) / 100.0);
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "{tick_pct}%"
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: "inspector-card",
+                                div { class: "explode-slider-header",
+                                    span { class: "field-label", "Explode Steps" }
+                                    span { class: "field-value mono", "{explode_steps.len()}" }
+                                }
+                                if explode_steps.is_empty() {
+                                    div { class: "explode-hint",
+                                        "Click Auto Explode or add a manual step below."
+                                    }
+                                } else {
+                                    div { class: "explode-step-list",
+                                        for (idx, step) in explode_steps.iter().enumerate() {
+                                            {
+                                                let step_id = step.id;
+                                                let step_num = idx + 1;
+                                                let step_label = step.label.clone();
+                                                let axis_lbl = explode_axis_label(step.axis);
+                                                let dist_mm = step.distance_mm;
+                                                let is_sel = explode_selected_step == Some(step_id);
+                                                rsx! {
+                                                    div {
+                                                        key: "explode-step-{step_id}",
+                                                        class: if is_sel {
+                                                            "explode-step-row selected"
+                                                        } else {
+                                                            "explode-step-row"
+                                                        },
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            app.select_explode_step(step_id);
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        div { class: "explode-step-top",
+                                                            span {
+                                                                class: "explode-step-name",
+                                                                "Step {step_num} · {step_label}"
+                                                            }
+                                                            button {
+                                                                class: "explode-step-del",
+                                                                title: "Delete Step",
+                                                                onclick: move |evt| {
+                                                                    evt.stop_propagation();
+                                                                    let mut app = state.write();
+                                                                    app.delete_explode_step(step_id);
+                                                                    sync_bridge(&bridge.read(), &app);
+                                                                },
+                                                                "×"
+                                                            }
+                                                        }
+                                                        div { class: "explode-step-bottom",
+                                                            span {
+                                                                class: "explode-step-badge mono",
+                                                                "{axis_lbl} · {dist_mm:.0} mm"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: "inspector-card",
+                                div { class: "explode-slider-header",
+                                    span { class: "field-label", "Manual Step" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Part" }
+                                    div { class: "explode-body-picker",
+                                        button {
+                                            class: "explode-cycle-btn",
+                                            title: "Previous Part",
+                                            onclick: move |_| {
+                                                if let Some(pid) = prev_body_id {
+                                                    let mut app = state.write();
+                                                    app.select_explode_body(pid);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                }
+                                            },
+                                            "‹"
+                                        }
+                                        span {
+                                            class: "field-value",
+                                            "{active_body_label}"
+                                        }
+                                        button {
+                                            class: "explode-cycle-btn",
+                                            title: "Next Part",
+                                            onclick: move |_| {
+                                                if let Some(nid) = next_body_id {
+                                                    let mut app = state.write();
+                                                    app.select_explode_body(nid);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                }
+                                            },
+                                            "›"
+                                        }
+                                    }
+                                }
+                                div { class: "explode-axis-row",
+                                    for axis_opt in axis_pills {
+                                        button {
+                                            key: "explode-axis-{axis_opt}",
+                                            class: if explode_draft_axis == axis_opt {
+                                                "mode-chip active explode-axis-pill"
+                                            } else {
+                                                "mode-chip explode-axis-pill"
+                                            },
+                                            onclick: move |_| {
+                                                state.write().explode_draft_axis = axis_opt.to_string();
+                                            },
+                                            "{axis_opt}"
+                                        }
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Dist (mm)" }
+                                    input {
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{explode_draft_distance_text}",
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
+                                        oninput: move |evt: FormEvent| {
+                                            let raw = evt.value();
+                                            let mut app = state.write();
+                                            if let Ok(v) = raw.trim().parse::<f64>()
+                                                && v.is_finite()
+                                                && v >= 0.0
+                                            {
+                                                app.explode_draft_distance_mm = v;
+                                            }
+                                            app.explode_draft_distance_text = raw;
+                                        },
+                                        onchange: move |evt: FormEvent| {
+                                            let raw = evt.value();
+                                            if let Some(bid) = active_body_id {
+                                                let mut app = state.write();
+                                                if let Ok(v) = raw.trim().parse::<f64>()
+                                                    && v.is_finite()
+                                                    && v >= 0.0
+                                                {
+                                                    let axis =
+                                                        explode_axis_from_label(&app.explode_draft_axis);
+                                                    app.add_or_update_explode_step(bid, axis, v);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                                div { class: "explode-actions",
+                                    button {
+                                        class: "primary-btn explode-action-btn",
+                                        onclick: move |_| {
+                                            if let Some(bid) = active_body_id {
+                                                let mut app = state.write();
+                                                let parsed = app
+                                                    .explode_draft_distance_text
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .filter(|v| v.is_finite() && *v >= 0.0);
+                                                if let Some(dist) = parsed {
+                                                    let axis =
+                                                        explode_axis_from_label(&app.explode_draft_axis);
+                                                    app.add_or_update_explode_step(bid, axis, dist);
+                                                    sync_bridge(&bridge.read(), &app);
+                                                } else {
+                                                    app.toast = Some((
+                                                        true,
+                                                        "Enter a non-negative distance in mm"
+                                                            .to_string(),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                        "Apply Step"
+                                    }
+                                }
+                                div { class: "explode-hint",
+                                    "Or drag the 3D gizmo on any selected part"
                                 }
                             }
                         }

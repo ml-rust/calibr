@@ -111,7 +111,9 @@ pub fn TopBar() -> Element {
                             key: "{mode.label()}",
                             class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
                             onclick: move |_| {
-                                state.write().set_workspace(mode);
+                                let mut app = state.write();
+                                app.set_workspace(mode);
+                                sync_bridge(&bridge.read(), &app);
                             },
                             CadIconSvg { icon: mode.icon(), size: 12 }
                             span { "{mode.label()}" }

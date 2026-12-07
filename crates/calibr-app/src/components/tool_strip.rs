@@ -867,7 +867,7 @@ pub fn execute_toolbar_action(
             let _ = app.assembly_check_interference()?;
         }
         "Explode" => {
-            let _ = app.toggle_exploded_view();
+            app.open_explode_panel();
         }
 
         // --- Drawing ---

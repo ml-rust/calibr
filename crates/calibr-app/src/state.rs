@@ -619,6 +619,8 @@ pub enum InspectorPanel {
     },
     /// Two-half mold tooling visibility, signed draft zones, and parting-line inspector.
     MoldTooling(MoldToolingReport),
+    /// Interactive Assembly exploded-view controller (auto-explode, 0–100% slider, ordered steps, manual/gizmo editing).
+    ExplodedView,
 }
 
 impl InspectorPanel {
@@ -713,6 +715,62 @@ pub struct ContextMenuState {
     pub edge_id: Option<EdgeId>,
 }
 
+/// One ordered translation step in an Assembly exploded view sequence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplodeStepEntry {
+    /// Stable monotonically increasing step identifier.
+    pub id: usize,
+    /// Human-readable step label (for example `"Bearing Clamp"`).
+    pub label: String,
+    /// Target scene body identifier (`BodyId.0`).
+    pub body_id: u64,
+    /// Unit extraction axis `[ax, ay, az]`.
+    pub axis: [f64; 3],
+    /// Full extraction distance in millimetres at `explode_factor == 1.0`.
+    pub distance_mm: f64,
+}
+
+/// Parses a cardinal axis pill label (`"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`) into a unit vector.
+#[must_use]
+pub fn explode_axis_from_label(label: &str) -> [f64; 3] {
+    match label {
+        "-X" => [-1.0, 0.0, 0.0],
+        "+Y" => [0.0, 1.0, 0.0],
+        "-Y" => [0.0, -1.0, 0.0],
+        "+Z" => [0.0, 0.0, 1.0],
+        "-Z" => [0.0, 0.0, -1.0],
+        _ => [1.0, 0.0, 0.0],
+    }
+}
+
+/// Formats a unit extraction axis into a short cardinal label (`"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`).
+#[must_use]
+pub fn explode_axis_label(axis: [f64; 3]) -> &'static str {
+    let (ax, ay, az) = (axis[0].abs(), axis[1].abs(), axis[2].abs());
+    if ax >= ay && ax >= az {
+        if axis[0] >= 0.0 { "+X" } else { "-X" }
+    } else if ay >= ax && ay >= az {
+        if axis[1] >= 0.0 { "+Y" } else { "-Y" }
+    } else if axis[2] >= 0.0 {
+        "+Z"
+    } else {
+        "-Z"
+    }
+}
+
+/// Canonical cardinal axis index (`0` = X, `1` = Y, `2` = Z) for an extraction direction.
+#[must_use]
+fn explode_axis_index(axis: [f64; 3]) -> usize {
+    let (ax, ay, az) = (axis[0].abs(), axis[1].abs(), axis[2].abs());
+    if ax >= ay && ax >= az {
+        0
+    } else if ay >= ax && ay >= az {
+        1
+    } else {
+        2
+    }
+}
+
 /// Active interactive 3D gizmo drag session with zero-mutation rollback on `Esc`
 /// and atomic single-`Ctrl+Z` commit on pointer-up.
 #[derive(Debug, Clone)]
@@ -733,6 +791,22 @@ pub struct ActiveGizmoDrag {
     pub target_face: Option<FaceId>,
     /// Optional picked edge anchor.
     pub target_edge: Option<EdgeId>,
+    /// Pre-drag exploded-view step snapshot captured when dragging inside `ExplodedView`.
+    pub explode_base_steps: Option<Vec<ExplodeStepEntry>>,
+    /// Pre-drag `explode_factor` captured when dragging inside `ExplodedView`.
+    pub explode_base_factor: f64,
+    /// Pre-drag world translation offset of `target_body` when dragging inside `ExplodedView`.
+    pub explode_base_offset: [f64; 3],
+    /// Pre-drag selected explode step id for exact `Esc` revert.
+    pub explode_base_selected_step: Option<usize>,
+    /// Pre-drag draft body id for exact `Esc` revert.
+    pub explode_base_draft_body_id: Option<u64>,
+    /// Pre-drag draft axis pill for exact `Esc` revert.
+    pub explode_base_draft_axis: String,
+    /// Pre-drag draft distance in millimetres for exact `Esc` revert.
+    pub explode_base_draft_distance_mm: f64,
+    /// Pre-drag draft distance text for exact `Esc` revert.
+    pub explode_base_draft_distance_text: String,
 }
 
 /// Active tab inside the built-in AI-native Assistant popup.
@@ -1941,6 +2015,22 @@ pub struct StudioState {
     pub exploded_view: bool,
     /// Applied per-body world translation offsets `[dx, dy, dz]` when `exploded_view` is active.
     pub exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
+    /// Captured assembled vertex positions per body before applying exploded-view offsets (zero float drift).
+    pub exploded_base_positions: BTreeMap<BodyId, Vec<[f64; 3]>>,
+    /// Ordered Assembly exploded-view extraction steps.
+    pub explode_steps: Vec<ExplodeStepEntry>,
+    /// Normalized exploded-view factor (`0.0..=1.0`, driving the `0–100%` slider).
+    pub explode_factor: f64,
+    /// Currently selected exploded-view step identifier in the Inspector list, if any.
+    pub explode_selected_step: Option<usize>,
+    /// Draft body identifier (`BodyId.0`) in the manual Exploded View step editor.
+    pub explode_draft_body_id: Option<u64>,
+    /// Draft cardinal axis pill (`"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`).
+    pub explode_draft_axis: String,
+    /// Draft extraction distance in millimetres for the manual Exploded View step editor.
+    pub explode_draft_distance_mm: f64,
+    /// Raw text buffer for the `Dist (mm)` input in the Exploded View panel.
+    pub explode_draft_distance_text: String,
     /// Defined 2D drafting layers for the Drafting2D workspace.
     pub drafting_layers: Vec<String>,
     /// Currently active 2D drafting layer name.
@@ -2052,6 +2142,14 @@ impl Default for StudioState {
             active_tutorial: None,
             exploded_view: false,
             exploded_offsets: BTreeMap::new(),
+            exploded_base_positions: BTreeMap::new(),
+            explode_steps: Vec::new(),
+            explode_factor: 0.0,
+            explode_selected_step: None,
+            explode_draft_body_id: None,
+            explode_draft_axis: "+X".to_string(),
+            explode_draft_distance_mm: 40.0,
+            explode_draft_distance_text: "40.0".to_string(),
             drafting_layers: vec![
                 "0".to_string(),
                 "VISIBLE".to_string(),
@@ -2105,6 +2203,8 @@ impl StudioState {
 
     /// Creates a clean starter document configured for `mode` and dismisses the Start Hub.
     pub fn create_new_document_for_mode(&mut self, mode: WorkspaceMode) {
+        self.close_explode_panel();
+        self.explode_steps.clear();
         self.workspace = mode;
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
@@ -2179,6 +2279,8 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if `sample_id` is unknown or CST parsing/evaluation fails.
     pub fn open_sample(&mut self, sample_id: &str) -> Result<(), AppError> {
+        self.close_explode_panel();
+        self.explode_steps.clear();
         let sample = start_hub_samples()
             .into_iter()
             .find(|s| s.id == sample_id)
@@ -2371,6 +2473,12 @@ impl StudioState {
             ThemeMode::Light => ThemeMode::Dark,
         };
         self.scene.theme = self.theme;
+        if self.exploded_view {
+            let trail_color = self.explode_trail_color();
+            for line in &mut self.witness_lines {
+                line.2 = trail_color;
+            }
+        }
         self.bump_scene_revision();
     }
 
@@ -2389,6 +2497,11 @@ impl StudioState {
 
     /// Switches active workspace mode (`Part`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`).
     pub fn set_workspace(&mut self, mode: WorkspaceMode) {
+        if mode != WorkspaceMode::Assembly
+            && (self.exploded_view || self.inspector == InspectorPanel::ExplodedView)
+        {
+            self.close_explode_panel();
+        }
         self.workspace = mode;
         self.active_tool = None;
     }
@@ -3130,10 +3243,13 @@ impl StudioState {
         self.show_start_hub = false;
         self.copilot.mention_picker_open = false;
         self.sidebar_drag_item = None;
+        self.text_input_focused = false;
         if matches!(self.inspector, InspectorPanel::ExportModal { .. }) {
             self.inspector = InspectorPanel::Hidden;
         }
-        if !had_modal_or_transient && self.copilot.open {
+        if !had_modal_or_transient && self.inspector == InspectorPanel::ExplodedView {
+            self.close_explode_panel();
+        } else if !had_modal_or_transient && self.copilot.open {
             self.copilot.open = false;
             self.copilot.popup.open = false;
             self.copilot.settings.copilot_popup = self.copilot.popup;
@@ -3224,6 +3340,9 @@ impl StudioState {
         if let Some(&hit) = self.last_pick_hits.first() {
             let total = self.last_pick_hits.len();
             self.apply_pick_hit(hit, Some((0, total)));
+            if self.inspector == InspectorPanel::ExplodedView {
+                self.select_explode_body(hit.body_id.0);
+            }
         } else {
             self.scene.selection.selected_bodies.clear();
             self.scene.selection.selected_faces.clear();
@@ -3410,6 +3529,8 @@ impl StudioState {
         let prev_selected_feature = self.features.iter().find(|f| f.is_selected).map(|f| f.id);
 
         self.scene.bodies.clear();
+        self.exploded_offsets.clear();
+        self.exploded_base_positions.clear();
         self.bodies.clear();
         self.hole_bodies.clear();
 
@@ -3497,7 +3618,11 @@ impl StudioState {
         } else {
             format!("Regen {elapsed_ms:.1} ms · Manifold OK")
         };
-        self.bump_geometry_revision();
+        if self.exploded_view && self.explode_factor > 1e-6 {
+            self.apply_explode_state();
+        } else {
+            self.bump_geometry_revision();
+        }
         Ok(stats)
     }
 
@@ -4003,6 +4128,11 @@ impl StudioState {
 
     /// Toggles or opens `InspectorPanel::FeatureEdit` (`Ctrl+1` and RMB `Edit Feature`).
     pub fn toggle_feature_inspector(&mut self) {
+        self.text_input_focused = false;
+        if self.inspector == InspectorPanel::ExplodedView {
+            self.close_explode_panel();
+            return;
+        }
         if self.inspector.is_docked() {
             self.inspector = InspectorPanel::Hidden;
             return;
@@ -4078,6 +4208,37 @@ impl StudioState {
         let Some(hud) = self.dim_hud.take() else {
             return;
         };
+        if self.inspector == InspectorPanel::ExplodedView {
+            for (name, expr) in hud.fields {
+                if name.eq_ignore_ascii_case("distance") {
+                    let trimmed = expr.trim();
+                    let num_token = trimmed
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(trimmed)
+                        .trim_end_matches("mm");
+                    if let Ok(dist) = num_token.parse::<f64>()
+                        && dist.is_finite()
+                        && dist >= 0.0
+                    {
+                        let axis_str = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
+                            .into_iter()
+                            .find(|lbl| trimmed.contains(lbl))
+                            .unwrap_or(self.explode_draft_axis.as_str());
+                        let axis = explode_axis_from_label(axis_str);
+                        let bid = self
+                            .explode_draft_body_id
+                            .unwrap_or_else(|| self.active_body_id().0);
+                        self.add_or_update_explode_step(bid, axis, dist);
+                        self.toast = Some((
+                            false,
+                            format!("Explode step updated: Body {bid} ({dist:.1} mm)"),
+                        ));
+                    }
+                }
+            }
+            return;
+        }
         let mut applied = 0_usize;
         for (name, expr) in hud.fields {
             if self.apply_param_edit(&name, &expr).is_ok() {
@@ -4170,6 +4331,8 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if reading or parsing fails.
     pub fn open_file(&mut self, path: &Path) -> Result<(), AppError> {
+        self.close_explode_panel();
+        self.explode_steps.clear();
         let res = import_file_from_disk(path)?;
         let file_name = path
             .file_name()
@@ -4360,6 +4523,8 @@ impl StudioState {
 
     /// Replaces the active `CstDocument` in `self.history` and evaluates it live when features exist.
     pub fn set_cst_document(&mut self, doc: CstDocument) {
+        self.close_explode_panel();
+        self.explode_steps.clear();
         self.baseline_doc = doc.clone();
         self.history = CommandHistory::new(doc, 128);
         self.active_config_id = None;
@@ -5141,114 +5306,622 @@ impl StudioState {
         Ok(report)
     }
 
-    /// Toggles auto-exploded view along per-part extraction axes with dashed trail lines.
-    pub fn toggle_exploded_view(&mut self) -> bool {
-        if self.exploded_view {
-            let offsets = std::mem::take(&mut self.exploded_offsets);
-            for (bid, delta) in offsets {
-                self.translate_scene_body(bid, [-delta[0], -delta[1], -delta[2]]);
-            }
-            self.exploded_view = false;
-            self.active_tool = Some(CadIcon::Assembly);
-            self.sketch_dof_label = "Assembly: Collapsed".to_string();
-            self.toast = Some((false, "Exploded view collapsed".to_string()));
+    fn scene_body_centroid(&self, bid: BodyId) -> [f64; 3] {
+        let Some(body) = self.scene.bodies.get(&bid) else {
+            return [0.0, 0.0, 0.0];
+        };
+        if body.mesh.welded_positions.is_empty() {
+            return [0.0, 0.0, 0.0];
+        }
+        let n = body.mesh.welded_positions.len() as f64;
+        let mut sum = [0.0_f64; 3];
+        for p in &body.mesh.welded_positions {
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+        }
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    }
+
+    fn assembled_body_aabb(&self, bid: BodyId) -> ([f64; 3], [f64; 3]) {
+        let cur_offset = self
+            .exploded_offsets
+            .get(&bid)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let (mn, mx) = self
+            .scene
+            .bodies
+            .get(&bid)
+            .and_then(|b| mesh_aabb(&b.mesh.welded_positions))
+            .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+        (
+            [
+                mn[0] - cur_offset[0],
+                mn[1] - cur_offset[1],
+                mn[2] - cur_offset[2],
+            ],
+            [
+                mx[0] - cur_offset[0],
+                mx[1] - cur_offset[1],
+                mx[2] - cur_offset[2],
+            ],
+        )
+    }
+
+    fn assembled_body_centroid(&self, bid: BodyId) -> [f64; 3] {
+        let cur_offset = self
+            .exploded_offsets
+            .get(&bid)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let cur = self.scene_body_centroid(bid);
+        [
+            cur[0] - cur_offset[0],
+            cur[1] - cur_offset[1],
+            cur[2] - cur_offset[2],
+        ]
+    }
+
+    /// Opens the right-hand Exploded View Inspector panel and highlights the `Explode` tool
+    /// without auto-exploding the assembly.
+    pub fn open_explode_panel(&mut self) {
+        self.inspector = InspectorPanel::ExplodedView;
+        self.active_tool = Some(CadIcon::MoveFace);
+
+        let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
+        let default_bid = bids.get(1).or_else(|| bids.first()).copied();
+        let current_valid = self
+            .explode_draft_body_id
+            .is_some_and(|id| self.scene.bodies.contains_key(&BodyId(id)));
+        if !current_valid && let Some(bid) = default_bid {
+            self.explode_draft_body_id = Some(bid.0);
+        }
+        if let Some(id) = self.explode_draft_body_id {
+            self.select_explode_body(id);
+        }
+        if !self.exploded_view {
+            self.sketch_dof_label = "Exploded View: Ready (0%)".to_string();
+        }
+        self.bump_sketch_revision();
+    }
+
+    pub(crate) fn explode_trail_color(&self) -> [f32; 4] {
+        match self.theme {
+            ThemeMode::Light => [0.06_f32, 0.44, 0.62, 0.92],
+            ThemeMode::Dark => [0.22_f32, 0.72, 0.95, 0.88],
+        }
+    }
+
+    /// Closes the Exploded View Inspector panel, collapses any active exploded offsets,
+    /// and clears all explode gizmo handles, trail lines, and focus guards.
+    pub fn close_explode_panel(&mut self) {
+        self.collapse_exploded_view();
+        self.world_triad_anchor = None;
+        self.active_gizmo_handles.clear();
+        self.active_gizmo_drag = None;
+        self.witness_lines.clear();
+        self.dim_hud = None;
+        self.inspector = InspectorPanel::Hidden;
+        if self.active_tool == Some(CadIcon::MoveFace) {
+            self.active_tool = None;
+        }
+        self.text_input_focused = false;
+        self.bump_sketch_revision();
+    }
+
+    /// Selects `body_id` in the Exploded View editor and anchors the 3D translate gizmo on it.
+    pub fn select_explode_body(&mut self, body_id: u64) {
+        let bid = BodyId(body_id);
+        if !self.scene.bodies.contains_key(&bid) {
+            return;
+        }
+        self.explode_draft_body_id = Some(body_id);
+        self.scene.selection.selected_bodies.clear();
+        self.scene.selection.selected_bodies.insert(bid);
+        self.scene.selection.selected_faces.clear();
+        self.scene.selection.selected_edges.clear();
+        let draft_axis_idx = explode_axis_index(explode_axis_from_label(&self.explode_draft_axis));
+        if let Some(step) = self
+            .explode_steps
+            .iter()
+            .find(|s| s.body_id == body_id && explode_axis_index(s.axis) == draft_axis_idx)
+            .or_else(|| self.explode_steps.iter().find(|s| s.body_id == body_id))
+        {
+            self.explode_selected_step = Some(step.id);
+            self.explode_draft_axis = explode_axis_label(step.axis).to_string();
+            self.explode_draft_distance_mm = step.distance_mm;
+            self.explode_draft_distance_text = format!("{:.1}", step.distance_mm);
         } else {
-            let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
-            let count = bids.len();
-            self.exploded_offsets.clear();
+            self.explode_selected_step = None;
+        }
+        self.world_triad_anchor = None;
+        self.refresh_gizmo_handles();
+        self.bump_sketch_revision();
+    }
 
-            let body_centroid = |bodies: &BTreeMap<BodyId, calibr::view::SceneBody>,
-                                 bid: BodyId|
-             -> [f64; 3] {
-                let Some(body) = bodies.get(&bid) else {
-                    return [0.0, 0.0, 0.0];
-                };
-                if body.mesh.welded_positions.is_empty() {
-                    return [0.0, 0.0, 0.0];
-                }
-                let n = body.mesh.welded_positions.len() as f64;
-                let mut sum = [0.0_f64; 3];
-                for p in &body.mesh.welded_positions {
-                    sum[0] += p[0];
-                    sum[1] += p[1];
-                    sum[2] += p[2];
-                }
-                [sum[0] / n, sum[1] / n, sum[2] / n]
-            };
+    /// Selects an existing explode step by `step_id` and populates the manual step editor.
+    pub fn select_explode_step(&mut self, step_id: usize) {
+        let Some(step) = self.explode_steps.iter().find(|s| s.id == step_id).cloned() else {
+            return;
+        };
+        self.explode_selected_step = Some(step.id);
+        self.explode_draft_body_id = Some(step.body_id);
+        self.explode_draft_axis = explode_axis_label(step.axis).to_string();
+        self.explode_draft_distance_mm = step.distance_mm;
+        self.explode_draft_distance_text = format!("{:.1}", step.distance_mm);
+        let bid = BodyId(step.body_id);
+        if self.scene.bodies.contains_key(&bid) {
+            self.scene.selection.selected_bodies.clear();
+            self.scene.selection.selected_bodies.insert(bid);
+            self.scene.selection.selected_faces.clear();
+            self.scene.selection.selected_edges.clear();
+            self.world_triad_anchor = None;
+            self.refresh_gizmo_handles();
+        }
+        self.bump_sketch_revision();
+    }
 
-            let anchor_center = bids
-                .first()
-                .map(|&bid| body_centroid(&self.scene.bodies, bid))
-                .unwrap_or([0.0, 0.0, 0.0]);
-            let trail_color = [0.39_f32, 0.82, 1.0, 0.85];
+    /// Computes zero-overlap, bounding-box-aware extraction steps from the assembled scene
+    /// and applies them at `explode_factor = 1.0`.
+    pub fn auto_explode_assembly(&mut self) {
+        const DAYLIGHT_GAP_MM: f64 = 24.0;
+        const MIN_FASTENER_LIFT_MM: f64 = 56.0;
 
-            let mut non_fastener_step = 0usize;
-            for (idx, bid) in bids.into_iter().enumerate() {
-                if idx == 0 && count > 1 {
-                    // Keep the primary anchor body fixed at its assembled datum.
-                    continue;
-                }
-                let is_fastener = self
-                    .scene
+        let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
+        let count = bids.len();
+        if count == 0 {
+            return;
+        }
+
+        let mut max_assembly_z = f64::NEG_INFINITY;
+        for &bid in &bids {
+            let (_, mx) = self.assembled_body_aabb(bid);
+            if mx[2] > max_assembly_z {
+                max_assembly_z = mx[2];
+            }
+        }
+        if !max_assembly_z.is_finite() {
+            max_assembly_z = 30.0;
+        }
+
+        let anchor_bid = bids[0];
+        let anchor_aabb = self.assembled_body_aabb(anchor_bid);
+        let anchor_center = self.assembled_body_centroid(anchor_bid);
+        let anchor_pts: Vec<[f64; 3]> = self
+            .exploded_base_positions
+            .get(&anchor_bid)
+            .cloned()
+            .or_else(|| {
+                self.scene
                     .bodies
-                    .get(&bid)
-                    .is_some_and(|b| b.is_fastener);
-                let origin = body_centroid(&self.scene.bodies, bid);
-                let shift = if count <= 1 {
-                    [0.0, 0.0, 20.0]
-                } else if is_fastener {
-                    // Auto-extract fasteners straight up along +Z out of their mounting holes.
-                    [0.0, 0.0, 32.0]
+                    .get(&anchor_bid)
+                    .map(|b| b.mesh.welded_positions.clone())
+            })
+            .unwrap_or_default();
+
+        let mut frontiers: BTreeMap<[i8; 3], f64> = BTreeMap::new();
+        frontiers.insert([1, 0, 0], anchor_aabb.1[0]);
+        frontiers.insert([-1, 0, 0], anchor_aabb.0[0]);
+        frontiers.insert([0, 1, 0], anchor_aabb.1[1]);
+        frontiers.insert([0, -1, 0], anchor_aabb.0[1]);
+        frontiers.insert([0, 0, 1], anchor_aabb.1[2]);
+        frontiers.insert([0, 0, -1], anchor_aabb.0[2]);
+
+        self.explode_steps.clear();
+        let mut next_step_id = 1usize;
+
+        for (idx, bid) in bids.into_iter().enumerate() {
+            if idx == 0 && count > 1 {
+                continue;
+            }
+            let (body_name, is_fastener) = self.scene.bodies.get(&bid).map_or_else(
+                || (format!("Body {}", bid.0), false),
+                |b| (b.name.clone(), b.is_fastener),
+            );
+            let (bmin, bmax) = self.assembled_body_aabb(bid);
+            let origin = self.assembled_body_centroid(bid);
+
+            let (axis, distance_mm) = if count <= 1 {
+                ([0.0, 0.0, 1.0], DAYLIGHT_GAP_MM)
+            } else if is_fastener {
+                let dist = (max_assembly_z - bmin[2] + DAYLIGHT_GAP_MM).max(MIN_FASTENER_LIFT_MM);
+                ([0.0, 0.0, 1.0], dist)
+            } else {
+                // Determine true unobstructed extraction direction via swept transverse-corridor
+                // clearance against the anchor mesh: an axis where one half-space is seated against
+                // the anchor (blocked > 0) and the opposite half-space is open air (blocked == 0)
+                // is the physical disassembly direction (e.g. +X out of a vertical bore wall).
+                let count_blocked = |axis_i: usize, sign_pos: bool| -> usize {
+                    let o1 = (axis_i + 1) % 3;
+                    let o2 = (axis_i + 2) % 3;
+                    let eps = 0.5_f64;
+                    anchor_pts
+                        .iter()
+                        .filter(|p| {
+                            p[o1] >= bmin[o1] - eps
+                                && p[o1] <= bmax[o1] + eps
+                                && p[o2] >= bmin[o2] - eps
+                                && p[o2] <= bmax[o2] + eps
+                                && if sign_pos {
+                                    p[axis_i] > bmax[axis_i] - eps
+                                } else {
+                                    p[axis_i] < bmin[axis_i] + eps
+                                }
+                        })
+                        .count()
+                };
+
+                let mut best_seated: Option<([i8; 3], usize)> = None;
+                for axis_i in [0usize, 1, 2] {
+                    let pos_blk = count_blocked(axis_i, true);
+                    let neg_blk = count_blocked(axis_i, false);
+                    let candidate = if pos_blk == 0 && neg_blk > 0 {
+                        let mut k = [0_i8; 3];
+                        k[axis_i] = 1;
+                        Some((k, neg_blk))
+                    } else if neg_blk == 0 && pos_blk > 0 {
+                        let mut k = [0_i8; 3];
+                        k[axis_i] = -1;
+                        Some((k, pos_blk))
+                    } else {
+                        None
+                    };
+                    if let Some((k, support)) = candidate
+                        && best_seated.is_none_or(|(_, best_sup)| support > best_sup)
+                    {
+                        best_seated = Some((k, support));
+                    }
+                }
+
+                let dir_key: [i8; 3] = if let Some((k, _)) = best_seated {
+                    k
                 } else {
-                    non_fastener_step += 1;
                     let dx = origin[0] - anchor_center[0];
                     let dy = origin[1] - anchor_center[1];
                     let dz = origin[2] - anchor_center[2];
-                    let dist = (non_fastener_step as f64) * 28.0;
                     let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
-                    if ax >= ay && ax >= az && ax > 1.0 {
-                        [dx.signum() * dist, 0.0, 0.0]
-                    } else if ay >= ax && ay >= az && ay > 1.0 {
-                        [0.0, dy.signum() * dist, 0.0]
+                    if ax >= ay && ax > 1.0 {
+                        if dx >= 0.0 { [1, 0, 0] } else { [-1, 0, 0] }
+                    } else if ay > 1.0 {
+                        if dy >= 0.0 { [0, 1, 0] } else { [0, -1, 0] }
+                    } else if az > 1.0 {
+                        if dz >= 0.0 { [0, 0, 1] } else { [0, 0, -1] }
                     } else {
-                        [dist, 0.0, 0.0]
+                        [1, 0, 0]
                     }
                 };
-                self.translate_scene_body(bid, shift);
-                self.exploded_offsets.insert(bid, shift);
-                let target = [
-                    origin[0] + shift[0],
-                    origin[1] + shift[1],
-                    origin[2] + shift[2],
+                let axis_idx = if dir_key[0] != 0 {
+                    0
+                } else if dir_key[1] != 0 {
+                    1
+                } else {
+                    2
+                };
+                let sign = f64::from(dir_key[axis_idx]);
+                let frontier = frontiers.get(&dir_key).copied().unwrap_or(if sign > 0.0 {
+                    anchor_aabb.1[axis_idx]
+                } else {
+                    anchor_aabb.0[axis_idx]
+                });
+                let dist = if sign > 0.0 {
+                    let d = (frontier + DAYLIGHT_GAP_MM - bmin[axis_idx]).max(DAYLIGHT_GAP_MM);
+                    frontiers.insert(dir_key, bmax[axis_idx] + d);
+                    d
+                } else {
+                    let d = (bmax[axis_idx] - (frontier - DAYLIGHT_GAP_MM)).max(DAYLIGHT_GAP_MM);
+                    frontiers.insert(dir_key, bmin[axis_idx] - d);
+                    d
+                };
+                (
+                    [
+                        f64::from(dir_key[0]),
+                        f64::from(dir_key[1]),
+                        f64::from(dir_key[2]),
+                    ],
+                    dist,
+                )
+            };
+
+            self.explode_steps.push(ExplodeStepEntry {
+                id: next_step_id,
+                label: body_name,
+                body_id: bid.0,
+                axis,
+                distance_mm,
+            });
+            next_step_id += 1;
+        }
+
+        self.explode_factor = 1.0;
+        if let Some(first) = self.explode_steps.first().cloned() {
+            self.explode_selected_step = Some(first.id);
+            self.explode_draft_body_id = Some(first.body_id);
+            self.explode_draft_axis = explode_axis_label(first.axis).to_string();
+            self.explode_draft_distance_mm = first.distance_mm;
+            self.explode_draft_distance_text = format!("{:.1}", first.distance_mm);
+        }
+        self.apply_explode_state();
+        self.active_tool = Some(CadIcon::MoveFace);
+        self.sketch_dof_label = format!(
+            "Assembly: Exploded ({} steps · 100%)",
+            self.explode_steps.len()
+        );
+        self.toast = Some((
+            false,
+            format!(
+                "Auto-exploded assembly ({} steps)",
+                self.explode_steps.len()
+            ),
+        ));
+    }
+
+    /// Sets the normalized explode factor (`0.0..=1.0`) and updates all body transforms and trail lines.
+    pub fn set_explode_factor(&mut self, factor: f64) {
+        let clamped = if factor.is_finite() {
+            factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if clamped > 1e-6 && self.explode_steps.is_empty() {
+            self.auto_explode_assembly();
+            self.explode_factor = clamped;
+            self.apply_explode_state();
+        } else {
+            self.explode_factor = clamped;
+            self.apply_explode_state();
+        }
+        let pct = (self.explode_factor * 100.0).round() as u32;
+        if self.exploded_view {
+            self.sketch_dof_label = format!(
+                "Assembly: Exploded ({} steps · {pct}%)",
+                self.explode_steps.len()
+            );
+        } else {
+            self.sketch_dof_label = "Assembly: Collapsed (0%)".to_string();
+        }
+    }
+
+    /// Collapses the exploded view back to exact assembled positions (`explode_factor = 0.0`)
+    /// while preserving `explode_steps` for re-sliding or editing.
+    pub fn collapse_exploded_view(&mut self) {
+        self.explode_factor = 0.0;
+        self.apply_explode_state();
+        self.sketch_dof_label = "Assembly: Collapsed (0%)".to_string();
+        self.toast = Some((false, "Exploded view collapsed".to_string()));
+    }
+
+    /// Appends or updates the explode step for `body_id` along `axis` by `distance_mm`,
+    /// refreshing live body transforms and trail lines.
+    pub fn add_or_update_explode_step(&mut self, body_id: u64, axis: [f64; 3], distance_mm: f64) {
+        let norm = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let unit_axis = if norm > 1e-9 {
+            [axis[0] / norm, axis[1] / norm, axis[2] / norm]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let clean_dist = if distance_mm.is_finite() {
+            distance_mm.max(0.0)
+        } else {
+            0.0
+        };
+        let label = self
+            .scene
+            .bodies
+            .get(&BodyId(body_id))
+            .map_or_else(|| format!("Body {body_id}"), |b| b.name.clone());
+
+        let axis_idx = explode_axis_index(unit_axis);
+        if let Some(existing) = self
+            .explode_steps
+            .iter_mut()
+            .find(|s| s.body_id == body_id && explode_axis_index(s.axis) == axis_idx)
+        {
+            existing.label = label;
+            existing.axis = unit_axis;
+            existing.distance_mm = clean_dist;
+            self.explode_selected_step = Some(existing.id);
+        } else {
+            let next_id = self.explode_steps.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            self.explode_steps.push(ExplodeStepEntry {
+                id: next_id,
+                label,
+                body_id,
+                axis: unit_axis,
+                distance_mm: clean_dist,
+            });
+            self.explode_selected_step = Some(next_id);
+        }
+        self.explode_draft_body_id = Some(body_id);
+        self.explode_draft_axis = explode_axis_label(unit_axis).to_string();
+        self.explode_draft_distance_mm = clean_dist;
+        self.explode_draft_distance_text = format!("{clean_dist:.1}");
+        if self.explode_factor <= 1e-6 && clean_dist > 1e-6 {
+            self.explode_factor = 1.0;
+        }
+        self.apply_explode_state();
+        if self.exploded_view {
+            let pct = (self.explode_factor * 100.0).round() as u32;
+            self.sketch_dof_label = format!(
+                "Assembly: Exploded ({} steps · {pct}%)",
+                self.explode_steps.len()
+            );
+        } else {
+            self.sketch_dof_label = "Assembly: Collapsed (0%)".to_string();
+        }
+    }
+
+    /// Removes the explode step with identifier `step_id` and restores that body's position.
+    pub fn delete_explode_step(&mut self, step_id: usize) {
+        self.explode_steps.retain(|s| s.id != step_id);
+        if self.explode_selected_step == Some(step_id) {
+            if let Some(next) = self.explode_steps.first().cloned() {
+                self.explode_selected_step = Some(next.id);
+                self.explode_draft_body_id = Some(next.body_id);
+                self.explode_draft_axis = explode_axis_label(next.axis).to_string();
+                self.explode_draft_distance_mm = next.distance_mm;
+                self.explode_draft_distance_text = format!("{:.1}", next.distance_mm);
+                let bid = BodyId(next.body_id);
+                if self.scene.bodies.contains_key(&bid) {
+                    self.scene.selection.selected_bodies.clear();
+                    self.scene.selection.selected_bodies.insert(bid);
+                    self.scene.selection.selected_faces.clear();
+                    self.scene.selection.selected_edges.clear();
+                }
+            } else {
+                self.explode_selected_step = None;
+            }
+        }
+        self.apply_explode_state();
+        self.refresh_gizmo_handles();
+        if self.exploded_view {
+            let pct = (self.explode_factor * 100.0).round() as u32;
+            self.sketch_dof_label = format!(
+                "Assembly: Exploded ({} steps · {pct}%)",
+                self.explode_steps.len()
+            );
+        } else {
+            self.sketch_dof_label = "Assembly: Collapsed (0%)".to_string();
+        }
+    }
+
+    fn apply_explode_state(&mut self) {
+        let factor = self.explode_factor.clamp(0.0, 1.0);
+        let mut target_offsets: BTreeMap<BodyId, [f64; 3]> = BTreeMap::new();
+        if factor > 1e-6 {
+            for step in &self.explode_steps {
+                let bid = BodyId(step.body_id);
+                if !self.scene.bodies.contains_key(&bid) {
+                    continue;
+                }
+                let entry = target_offsets.entry(bid).or_insert([0.0, 0.0, 0.0]);
+                entry[0] += step.axis[0] * step.distance_mm * factor;
+                entry[1] += step.axis[1] * step.distance_mm * factor;
+                entry[2] += step.axis[2] * step.distance_mm * factor;
+            }
+        }
+
+        let mut all_bids: BTreeSet<BodyId> = self.scene.bodies.keys().copied().collect();
+        for &bid in self.exploded_offsets.keys() {
+            all_bids.insert(bid);
+        }
+
+        let eye = self.scene.camera.eye;
+        let mut next_offsets: BTreeMap<BodyId, [f64; 3]> = BTreeMap::new();
+        for bid in all_bids {
+            let cur = self
+                .exploded_offsets
+                .get(&bid)
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let raw_tgt = target_offsets.get(&bid).copied().unwrap_or([0.0, 0.0, 0.0]);
+            let is_nonzero =
+                raw_tgt[0].abs() > 1e-6 || raw_tgt[1].abs() > 1e-6 || raw_tgt[2].abs() > 1e-6;
+            let tgt = if is_nonzero { raw_tgt } else { [0.0, 0.0, 0.0] };
+            let delta = [tgt[0] - cur[0], tgt[1] - cur[1], tgt[2] - cur[2]];
+            if delta[0].abs() > 1e-6 || delta[1].abs() > 1e-6 || delta[2].abs() > 1e-6 {
+                self.set_scene_body_explode_offset(bid, cur, tgt, eye);
+            }
+            if is_nonzero {
+                next_offsets.insert(bid, tgt);
+            }
+        }
+
+        self.exploded_offsets = next_offsets;
+        self.exploded_view = factor > 1e-6 && !self.exploded_offsets.is_empty();
+
+        self.witness_lines.clear();
+        if self.exploded_view {
+            self.world_callouts.clear();
+            self.colored_callouts.clear();
+            let trail_color = self.explode_trail_color();
+            let offsets_snapshot: Vec<(BodyId, [f64; 3])> = self
+                .exploded_offsets
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            for (bid, offset) in offsets_snapshot {
+                let target = self.scene_body_centroid(bid);
+                let origin = [
+                    target[0] - offset[0],
+                    target[1] - offset[1],
+                    target[2] - offset[2],
                 ];
                 self.witness_lines.push((origin, target, trail_color));
             }
-            self.exploded_view = true;
-            self.active_tool = Some(CadIcon::MoveFace);
-            self.sketch_dof_label = format!("Assembly: Exploded ({count} bodies)");
-            self.toast = Some((false, format!("Auto-exploded view active ({count} bodies)")));
+        }
+
+        if self.inspector == InspectorPanel::ExplodedView
+            && let Some(id) = self.explode_draft_body_id
+            && self.scene.bodies.contains_key(&BodyId(id))
+        {
+            self.world_triad_anchor = None;
+            self.refresh_gizmo_handles();
         }
         self.bump_geometry_revision();
+    }
+
+    /// Toggles auto-exploded view along per-part extraction axes with dashed trail lines.
+    pub fn toggle_exploded_view(&mut self) -> bool {
+        if self.exploded_view {
+            self.collapse_exploded_view();
+            self.active_tool = Some(CadIcon::Assembly);
+        } else {
+            self.auto_explode_assembly();
+        }
         self.exploded_view
     }
 
-    fn translate_scene_body(&mut self, bid: BodyId, delta: [f64; 3]) {
-        if let Some(body) = self.scene.bodies.get_mut(&bid) {
-            for p in &mut body.mesh.welded_positions {
-                p[0] += delta[0];
-                p[1] += delta[1];
-                p[2] += delta[2];
-            }
-            let mesh = body.mesh.clone();
-            let name = body.name.clone();
-            let mat = body.material;
-            let is_fastener = body.is_fastener;
-            let visible = body.visible;
-            let _ = self.scene.add_mesh(bid, name, mesh, mat, is_fastener);
-            if let Some(updated) = self.scene.bodies.get_mut(&bid) {
-                updated.visible = visible;
+    fn set_scene_body_explode_offset(
+        &mut self,
+        bid: BodyId,
+        cur_offset: [f64; 3],
+        target_offset: [f64; 3],
+        eye: [f64; 3],
+    ) {
+        let Some(body) = self.scene.bodies.get_mut(&bid) else {
+            return;
+        };
+        let needs_capture = self
+            .exploded_base_positions
+            .get(&bid)
+            .is_none_or(|base| base.len() != body.mesh.welded_positions.len());
+        if needs_capture {
+            let base: Vec<[f64; 3]> = body
+                .mesh
+                .welded_positions
+                .iter()
+                .map(|p| {
+                    [
+                        p[0] - cur_offset[0],
+                        p[1] - cur_offset[1],
+                        p[2] - cur_offset[2],
+                    ]
+                })
+                .collect();
+            self.exploded_base_positions.insert(bid, base);
+        }
+        if let Some(base) = self.exploded_base_positions.get(&bid) {
+            for (pos, b) in body.mesh.welded_positions.iter_mut().zip(base.iter()) {
+                pos[0] = b[0] + target_offset[0];
+                pos[1] = b[1] + target_offset[1];
+                pos[2] = b[2] + target_offset[2];
             }
         }
+        let delta = [
+            target_offset[0] - cur_offset[0],
+            target_offset[1] - cur_offset[1],
+            target_offset[2] - cur_offset[2],
+        ];
+        for (a, b) in &mut body.open_boundary_edges {
+            a[0] += delta[0];
+            a[1] += delta[1];
+            a[2] += delta[2];
+            b[0] += delta[0];
+            b[1] += delta[1];
+            b[2] += delta[2];
+        }
+        body.render_mesh = body.mesh.to_render_buffers(eye);
     }
 
     // -------------------------------------------------------------------------
@@ -6089,6 +6762,8 @@ impl StudioState {
                 self.active_config = first.name.clone();
                 self.active_config_id = Some(first.id);
             }
+        } else {
+            self.active_config_id = None;
         }
     }
 
@@ -6238,6 +6913,48 @@ impl StudioState {
         .max(20.0);
         let arrow_len = (diag * 0.25).clamp(10.0, 40.0);
 
+        if self.inspector == InspectorPanel::ExplodedView {
+            self.world_triad_anchor = None;
+            let target_bid = self
+                .explode_draft_body_id
+                .map(BodyId)
+                .filter(|bid| self.scene.bodies.contains_key(bid))
+                .or_else(|| self.scene.selection.selected_bodies.iter().next().copied())
+                .or_else(|| self.scene.bodies.keys().nth(1).copied())
+                .or_else(|| self.scene.bodies.keys().next().copied());
+            if let Some(bid) = target_bid {
+                let anchor = self.scene_body_centroid(bid);
+                self.active_gizmo_handles.push(GizmoHandle {
+                    id: 10,
+                    kind: GizmoKind::TranslateAxisX,
+                    origin: anchor,
+                    axis: [1.0, 0.0, 0.0],
+                    length_mm: arrow_len,
+                    hit_radius_px: 14.0,
+                    active: false,
+                });
+                self.active_gizmo_handles.push(GizmoHandle {
+                    id: 11,
+                    kind: GizmoKind::TranslateAxisY,
+                    origin: anchor,
+                    axis: [0.0, 1.0, 0.0],
+                    length_mm: arrow_len,
+                    hit_radius_px: 14.0,
+                    active: false,
+                });
+                self.active_gizmo_handles.push(GizmoHandle {
+                    id: 12,
+                    kind: GizmoKind::TranslateAxisZ,
+                    origin: anchor,
+                    axis: [0.0, 0.0, 1.0],
+                    length_mm: arrow_len,
+                    hit_radius_px: 14.0,
+                    active: false,
+                });
+            }
+            return;
+        }
+
         if let Some(&(bid, fid)) = self.scene.selection.selected_faces.iter().next() {
             let (origin, normal) = self
                 .last_eval
@@ -6364,7 +7081,15 @@ impl StudioState {
         for h in &mut self.active_gizmo_handles {
             h.active = h.id == handle_id;
         }
-        let target_body = self.active_body_id();
+        let is_explode = self.inspector == InspectorPanel::ExplodedView;
+        let target_body = if is_explode {
+            self.explode_draft_body_id
+                .map(BodyId)
+                .filter(|bid| self.scene.bodies.contains_key(bid))
+                .unwrap_or_else(|| self.active_body_id())
+        } else {
+            self.active_body_id()
+        };
         let target_face = self
             .scene
             .selection
@@ -6379,6 +7104,18 @@ impl StudioState {
             .iter()
             .next()
             .map(|&(_, e)| e);
+        let explode_base_steps = is_explode.then(|| self.explode_steps.clone());
+        let explode_base_factor = self.explode_factor;
+        let explode_base_offset = self
+            .exploded_offsets
+            .get(&target_body)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let explode_base_selected_step = self.explode_selected_step;
+        let explode_base_draft_body_id = self.explode_draft_body_id;
+        let explode_base_draft_axis = self.explode_draft_axis.clone();
+        let explode_base_draft_distance_mm = self.explode_draft_distance_mm;
+        let explode_base_draft_distance_text = self.explode_draft_distance_text.clone();
         self.active_gizmo_drag = Some(ActiveGizmoDrag {
             handle_id,
             kind,
@@ -6388,13 +7125,25 @@ impl StudioState {
             target_body,
             target_face,
             target_edge,
+            explode_base_steps,
+            explode_base_factor,
+            explode_base_offset,
+            explode_base_selected_step,
+            explode_base_draft_body_id,
+            explode_base_draft_axis,
+            explode_base_draft_distance_mm,
+            explode_base_draft_distance_text,
         });
-        let (title, field_name) = match kind {
-            GizmoKind::PushPullArrow => ("Push / Pull Face", "delta"),
-            GizmoKind::FilletRadiusHandle => ("Fillet Radius", "radius"),
-            GizmoKind::DraftAngleRing => ("Draft Angle", "angle"),
-            GizmoKind::TranslateAxisX | GizmoKind::TranslateAxisY | GizmoKind::TranslateAxisZ => {
-                ("Move / Extrude", "distance")
+        let (title, field_name) = if is_explode {
+            ("Explode Step", "distance")
+        } else {
+            match kind {
+                GizmoKind::PushPullArrow => ("Push / Pull Face", "delta"),
+                GizmoKind::FilletRadiusHandle => ("Fillet Radius", "radius"),
+                GizmoKind::DraftAngleRing => ("Draft Angle", "angle"),
+                GizmoKind::TranslateAxisX
+                | GizmoKind::TranslateAxisY
+                | GizmoKind::TranslateAxisZ => ("Move / Extrude", "distance"),
             }
         };
         self.dim_hud = Some(DimHudState {
@@ -6629,6 +7378,34 @@ impl StudioState {
             slot.1 = format!("{delta:+.2} {unit}");
         }
         let drag_snapshot = drag.clone();
+        if drag_snapshot.explode_base_steps.is_some() {
+            let (axis_idx, pos_axis, neg_axis) = match drag_snapshot.kind {
+                GizmoKind::TranslateAxisX => (0usize, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+                GizmoKind::TranslateAxisY => (1usize, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]),
+                _ => (2usize, [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+            };
+            let base_along = drag_snapshot.explode_base_offset[axis_idx];
+            let signed_dist = base_along + delta;
+            let (unit_axis, abs_dist) = if signed_dist >= 0.0 {
+                (pos_axis, signed_dist)
+            } else {
+                (neg_axis, -signed_dist)
+            };
+            if drag_snapshot.explode_base_factor <= 1e-6 {
+                self.explode_steps.clear();
+                self.explode_factor = 1.0;
+            } else if self.explode_factor <= 1e-6 {
+                self.explode_factor = 1.0;
+            }
+            let full_dist = abs_dist / self.explode_factor.max(1e-6);
+            self.add_or_update_explode_step(drag_snapshot.target_body.0, unit_axis, full_dist);
+            if let Some(ref mut hud) = self.dim_hud
+                && let Some(slot) = hud.fields.first_mut()
+            {
+                slot.1 = format!("{:.1} mm ({})", full_dist, explode_axis_label(unit_axis));
+            }
+            return;
+        }
         if let Some((patch, _)) = self.build_gizmo_patch(&drag_snapshot) {
             let mut preview_doc = drag_snapshot.base_cst.clone();
             if preview_doc.apply_patch(&patch).is_ok() {
@@ -6669,8 +7446,22 @@ impl StudioState {
         for h in &mut self.active_gizmo_handles {
             h.active = false;
         }
-        self.history.doc = drag.base_cst;
         self.dim_hud = None;
+        if let Some(base_steps) = drag.explode_base_steps {
+            self.explode_steps = base_steps;
+            self.explode_factor = drag.explode_base_factor;
+            self.explode_selected_step = drag.explode_base_selected_step;
+            self.explode_draft_body_id = drag.explode_base_draft_body_id;
+            self.explode_draft_axis = drag.explode_base_draft_axis;
+            self.explode_draft_distance_mm = drag.explode_base_draft_distance_mm;
+            self.explode_draft_distance_text = drag.explode_base_draft_distance_text;
+            self.apply_explode_state();
+            self.refresh_gizmo_handles();
+            self.toast = Some((false, "Explode gizmo drag canceled".to_string()));
+            self.bump_sketch_revision();
+            return true;
+        }
+        self.history.doc = drag.base_cst;
         self.last_eval_digest = None;
         if !self.history.doc.features().is_empty() {
             let _ = self.evaluate_and_sync_scene();
@@ -6693,6 +7484,17 @@ impl StudioState {
             h.active = false;
         }
         self.dim_hud = None;
+        if drag.explode_base_steps.is_some() {
+            self.refresh_gizmo_handles();
+            self.toast = Some((
+                false,
+                format!(
+                    "Explode step updated: Body {} ({:.1} mm)",
+                    drag.target_body.0, self.explode_draft_distance_mm
+                ),
+            ));
+            return Ok(true);
+        }
         self.history.doc = drag.base_cst.clone();
         let Some((patch, label)) = self.build_gizmo_patch(&drag) else {
             self.last_eval_digest = None;
@@ -9806,13 +10608,17 @@ mod tests {
             .bounding_box()
             .ok_or_else(|| AppError::Render("missing bbox before explode".to_string()))?;
         execute_toolbar_action(&mut state, "Explode", CadIcon::MoveFace)?;
+        assert_eq!(state.inspector, InspectorPanel::ExplodedView);
+        assert_eq!(state.active_tool, Some(CadIcon::MoveFace));
+        assert!(!state.exploded_view);
+        assert!(state.toggle_exploded_view());
         assert!(state.exploded_view);
         let (_, bmax_after_explode) = state
             .scene
             .bounding_box()
             .ok_or_else(|| AppError::Render("missing bbox after explode".to_string()))?;
         assert!(bmax_after_explode[0] > bmax_before_explode[0] + 1.0);
-        execute_toolbar_action(&mut state, "Explode", CadIcon::MoveFace)?;
+        assert!(!state.toggle_exploded_view());
         assert!(!state.exploded_view);
 
         // Drawing toolbar actions rebuild live DrawingSheetRender via project_view
@@ -10681,6 +11487,294 @@ mod tests {
 
         state.toggle_body_expanded(first_body_id);
         assert!(!state.collapsed_bodies.contains(&first_body_id));
+        Ok(())
+    }
+
+    #[test]
+    fn exploded_view_panel_auto_explode_slider_manual_and_gizmo() -> Result<(), AppError> {
+        let shots = crate::scenes::all_shots()?;
+        let asm = shots
+            .into_iter()
+            .find(|s| s.id == "A10_dark_assembly")
+            .ok_or_else(|| AppError::Render("missing A10_dark_assembly".to_string()))?;
+        let mut state = asm.state;
+        assert_eq!(state.scene.bodies.len(), 5);
+
+        let initial_centroids: BTreeMap<BodyId, [f64; 3]> = state
+            .scene
+            .bodies
+            .keys()
+            .map(|&bid| (bid, state.scene_body_centroid(bid)))
+            .collect();
+
+        // 1. Clicking Explode opens the Inspector panel without auto-exploding or showing a 2D triad.
+        state.open_explode_panel();
+        assert_eq!(state.inspector, InspectorPanel::ExplodedView);
+        assert_eq!(state.active_tool, Some(CadIcon::MoveFace));
+        assert!(!state.exploded_view);
+        assert!((state.explode_factor - 0.0).abs() < 1e-9);
+        assert!(state.exploded_offsets.is_empty());
+        assert!(state.world_triad_anchor.is_none());
+        assert_eq!(state.active_gizmo_handles.len(), 3);
+
+        // 2. Auto Explode computes zero-overlap bounding-box-aware spacing.
+        state.auto_explode_assembly();
+        assert!(state.exploded_view);
+        assert!((state.explode_factor - 1.0).abs() < 1e-9);
+        assert_eq!(state.explode_steps.len(), 4);
+        assert!(state.world_callouts.is_empty());
+        assert!(state.colored_callouts.is_empty());
+        assert!(state.world_triad_anchor.is_none());
+        assert_eq!(state.witness_lines.len(), 4);
+
+        // Anchor body stays fixed; fasteners lift along +Z >= 56 mm; all 5 AABBs are strictly disjoint.
+        let aabbs: Vec<(BodyId, [f64; 3], [f64; 3])> = state
+            .scene
+            .bodies
+            .iter()
+            .map(|(&bid, b)| {
+                let (mn, mx) = mesh_aabb(&b.mesh.welded_positions).unwrap_or(([0.0; 3], [0.0; 3]));
+                (bid, mn, mx)
+            })
+            .collect();
+        for i in 0..aabbs.len() {
+            for j in (i + 1)..aabbs.len() {
+                let (_, mn_a, mx_a) = aabbs[i];
+                let (_, mn_b, mx_b) = aabbs[j];
+                let sep_x = mx_a[0] <= mn_b[0] - 1.0 || mx_b[0] <= mn_a[0] - 1.0;
+                let sep_y = mx_a[1] <= mn_b[1] - 1.0 || mx_b[1] <= mn_a[1] - 1.0;
+                let sep_z = mx_a[2] <= mn_b[2] - 1.0 || mx_b[2] <= mn_a[2] - 1.0;
+                assert!(
+                    sep_x || sep_y || sep_z,
+                    "bodies {:?} and {:?} AABBs must not overlap after auto_explode_assembly",
+                    aabbs[i].0,
+                    aabbs[j].0
+                );
+            }
+        }
+        for step in &state.explode_steps {
+            let is_fastener = state
+                .scene
+                .bodies
+                .get(&BodyId(step.body_id))
+                .is_some_and(|b| b.is_fastener);
+            if is_fastener {
+                assert!((step.axis[2] - 1.0).abs() < 1e-6);
+                assert!(step.distance_mm >= 56.0);
+            }
+        }
+
+        // 3. Slider at 50% scales all offsets smoothly to half.
+        let full_offset_b2 = state
+            .exploded_offsets
+            .get(&BodyId(2))
+            .copied()
+            .ok_or_else(|| AppError::Render("missing offset for body 2".to_string()))?;
+        state.set_explode_factor(0.5);
+        assert!(state.exploded_view);
+        assert!((state.explode_factor - 0.5).abs() < 1e-9);
+        let half_offset_b2 = state
+            .exploded_offsets
+            .get(&BodyId(2))
+            .copied()
+            .ok_or_else(|| AppError::Render("missing half offset for body 2".to_string()))?;
+        for axis_i in 0..3 {
+            assert!((half_offset_b2[axis_i] - full_offset_b2[axis_i] * 0.5).abs() < 1e-6);
+        }
+
+        // 4. Collapse returns bodies to exact assembled centroids and clears trail lines while keeping steps.
+        state.collapse_exploded_view();
+        assert!(!state.exploded_view);
+        assert!((state.explode_factor - 0.0).abs() < 1e-9);
+        assert!(state.witness_lines.is_empty());
+        assert_eq!(state.explode_steps.len(), 4);
+        for (&bid, &orig) in &initial_centroids {
+            let cur = state.scene_body_centroid(bid);
+            assert!((cur[0] - orig[0]).abs() < 1e-6);
+            assert!((cur[1] - orig[1]).abs() < 1e-6);
+            assert!((cur[2] - orig[2]).abs() < 1e-6);
+        }
+
+        // 5. Multi-axis manual step adds a second step on +Y without overwriting body 2's auto-exploded axis,
+        //    and delete refreshes draft + gizmos.
+        let orig_b2_step = state
+            .explode_steps
+            .iter()
+            .find(|s| s.body_id == 2)
+            .cloned()
+            .ok_or_else(|| AppError::Render("missing auto step for body 2".to_string()))?;
+        let extra_axis = if orig_b2_step.axis[1].abs() < 0.5 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let extra_axis_idx = explode_axis_index(extra_axis);
+        let before_add = state.explode_steps.len();
+        state.add_or_update_explode_step(2, extra_axis, 35.0);
+        assert!(state.exploded_view);
+        assert_eq!(state.explode_steps.len(), before_add + 1);
+        let step_b2_extra = state
+            .explode_steps
+            .iter()
+            .find(|s| s.body_id == 2 && explode_axis_index(s.axis) == extra_axis_idx)
+            .cloned()
+            .ok_or_else(|| AppError::Render("missing added axis step for body 2".to_string()))?;
+        assert!((step_b2_extra.distance_mm - 35.0).abs() < 1e-6);
+        let step_b2_orig = state
+            .explode_steps
+            .iter()
+            .find(|s| s.id == orig_b2_step.id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::Render("missing preserved original step for body 2".to_string())
+            })?;
+        state.delete_explode_step(step_b2_extra.id);
+        state.delete_explode_step(step_b2_orig.id);
+        assert!(!state.exploded_offsets.contains_key(&BodyId(2)));
+        assert_eq!(state.active_gizmo_handles.len(), 3);
+        if let Some(sel_id) = state.explode_selected_step {
+            let sel_step = state
+                .explode_steps
+                .iter()
+                .find(|s| s.id == sel_id)
+                .ok_or_else(|| {
+                    AppError::Render("missing selected step after delete".to_string())
+                })?;
+            assert_eq!(state.explode_draft_body_id, Some(sel_step.body_id));
+            assert_eq!(
+                state.explode_draft_distance_text,
+                format!("{:.1}", sel_step.distance_mm)
+            );
+        }
+
+        // 6. 3D Gizmo drag while ExplodedView panel is open updates step live and commits cleanly.
+        state.select_explode_body(2);
+        state.start_gizmo_drag_for_handle(10, GizmoKind::TranslateAxisX, [200.0, 200.0]);
+        state.update_gizmo_drag(260.0, 200.0);
+        assert!(state.explode_steps.iter().any(|s| s.body_id == 2));
+        assert!(state.commit_gizmo_drag()?);
+        assert!(state.exploded_offsets.contains_key(&BodyId(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn exploded_view_close_workspace_rebuild_drift_and_cancel() -> Result<(), AppError> {
+        let shots = crate::scenes::all_shots()?;
+        let asm = shots
+            .into_iter()
+            .find(|s| s.id == "A10_dark_assembly")
+            .ok_or_else(|| AppError::Render("missing A10_dark_assembly".to_string()))?;
+        let mut state = asm.state;
+
+        // Capture exact initial vertex positions and attach synthetic scalar/diff metadata on body 2.
+        let orig_b2_positions = state
+            .scene
+            .bodies
+            .get(&BodyId(2))
+            .ok_or_else(|| AppError::Render("missing body 2".to_string()))?
+            .mesh
+            .welded_positions
+            .clone();
+        if let Some(b2) = state.scene.bodies.get_mut(&BodyId(2)) {
+            b2.vertex_scalars = Some(vec![42.0_f32; b2.mesh.welded_positions.len()]);
+            b2.diff_tag = calibr::view::DiffTag::Modified;
+        }
+
+        // 1. Repeated 0.0 <-> 1.0 cycling has zero float drift and preserves body metadata.
+        state.open_explode_panel();
+        state.auto_explode_assembly();
+        for _ in 0..8 {
+            state.set_explode_factor(0.37);
+            state.set_explode_factor(1.0);
+            state.set_explode_factor(0.0);
+        }
+        let b2_after = state
+            .scene
+            .bodies
+            .get(&BodyId(2))
+            .ok_or_else(|| AppError::Render("missing body 2 after cycling".to_string()))?;
+        assert_eq!(b2_after.mesh.welded_positions, orig_b2_positions);
+        assert!(b2_after.vertex_scalars.is_some());
+        assert_eq!(b2_after.diff_tag, calibr::view::DiffTag::Modified);
+
+        // 2. Dragging gizmo from collapsed state (factor == 0) does NOT snap other collapsed steps open,
+        //    and Esc restores pre-drag steps and draft fields cleanly.
+        assert!(!state.exploded_view);
+        assert_eq!(state.explode_steps.len(), 4);
+        state.select_explode_body(2);
+        let pre_draft_axis = state.explode_draft_axis.clone();
+        let pre_draft_text = state.explode_draft_distance_text.clone();
+        state.start_gizmo_drag_for_handle(11, GizmoKind::TranslateAxisY, [200.0, 200.0]);
+        state.update_gizmo_drag(200.0, 140.0);
+        assert_eq!(state.exploded_offsets.len(), 1);
+        assert!(state.exploded_offsets.contains_key(&BodyId(2)));
+        assert!(state.cancel_gizmo_drag());
+        assert!(!state.exploded_view);
+        assert_eq!(state.explode_steps.len(), 4);
+        assert_eq!(state.explode_draft_axis, pre_draft_axis);
+        assert_eq!(state.explode_draft_distance_text, pre_draft_text);
+
+        // 3. commit_dim_hud in ExplodedView routes "distance" to add_or_update_explode_step.
+        state.dim_hud = Some(DimHudState {
+            title: "Explode Step".to_string(),
+            fields: vec![("distance".to_string(), "55.0 mm (+Z)".to_string())],
+            active_idx: 0,
+        });
+        state.commit_dim_hud();
+        assert!(
+            state
+                .explode_steps
+                .iter()
+                .any(|s| s.body_id == 2 && s.axis[2] > 0.5 && (s.distance_mm - 55.0).abs() < 1e-6)
+        );
+
+        // 4. close_explode_panel cleans up all exploded state, gizmos, trail lines, and focus guard.
+        state.text_input_focused = true;
+        state.close_explode_panel();
+        assert!(!state.exploded_view);
+        assert!(state.exploded_offsets.is_empty());
+        assert!(state.world_triad_anchor.is_none());
+        assert!(state.active_gizmo_handles.is_empty());
+        assert!(state.active_gizmo_drag.is_none());
+        assert!(state.witness_lines.is_empty());
+        assert_eq!(state.inspector, InspectorPanel::Hidden);
+        assert!(state.active_tool.is_none());
+        assert!(!state.text_input_focused);
+
+        // 5. Leaving Assembly workspace cleans up ExplodedView automatically.
+        state.workspace = WorkspaceMode::Assembly;
+        state.open_explode_panel();
+        state.auto_explode_assembly();
+        assert!(state.exploded_view);
+        state.set_workspace(WorkspaceMode::Part);
+        assert!(!state.exploded_view);
+        assert_eq!(state.inspector, InspectorPanel::Hidden);
+        assert!(state.active_gizmo_handles.is_empty());
+        assert!(state.witness_lines.is_empty());
+
+        // 6. CST rebuild via evaluate_and_sync_scene while exploded has zero negative double-unexplosion drift.
+        let mut cst_state = StudioState::default();
+        let _ = cst_state.evaluate_and_sync_scene()?;
+        let bid = *cst_state
+            .scene
+            .bodies
+            .keys()
+            .next()
+            .ok_or_else(|| AppError::Render("missing CST body".to_string()))?;
+        let base_centroid = cst_state.scene_body_centroid(bid);
+        cst_state.open_explode_panel();
+        cst_state.add_or_update_explode_step(bid.0, [1.0, 0.0, 0.0], 40.0);
+        let exploded_centroid = cst_state.scene_body_centroid(bid);
+        assert!((exploded_centroid[0] - (base_centroid[0] + 40.0)).abs() < 1e-6);
+        cst_state.last_eval_digest = None;
+        let _ = cst_state.evaluate_and_sync_scene()?;
+        let rebuilt_centroid = cst_state.scene_body_centroid(bid);
+        assert!((rebuilt_centroid[0] - (base_centroid[0] + 40.0)).abs() < 1e-6);
+        cst_state.collapse_exploded_view();
+        let collapsed_centroid = cst_state.scene_body_centroid(bid);
+        assert!((collapsed_centroid[0] - base_centroid[0]).abs() < 1e-6);
+        assert!((collapsed_centroid[1] - base_centroid[1]).abs() < 1e-6);
+        assert!((collapsed_centroid[2] - base_centroid[2]).abs() < 1e-6);
         Ok(())
     }
 }

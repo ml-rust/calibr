@@ -1524,3 +1524,114 @@ async fn a_to_z_autonomous_workflow() -> TestResult {
 
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires live API key in ~/.config/calibr/settings.json"]
+async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
+    let home = std::env::var("HOME")?;
+    let path = std::path::PathBuf::from(home).join(".config/calibr/settings.json");
+    let raw = std::fs::read_to_string(&path)?;
+    let v: Value = serde_json::from_str(&raw)?;
+    let prof = &v["profiles"]["ollama_cloud"];
+    let api_key = prof["api_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing ollama_cloud api_key in settings.json")?;
+    let model = prof["model"].as_str().unwrap_or("gpt-oss:20b").to_owned();
+    let base_url = prof["base_url"]
+        .as_str()
+        .unwrap_or("https://ollama.com/v1")
+        .to_owned();
+
+    let mut cfg = LlmConfig::from_preset(LlmProviderPreset::OllamaCloud);
+    cfg.base_url = base_url;
+    cfg.model = model;
+    cfg.api_key = Some(RedactedSecret::new(api_key));
+    cfg.max_tool_rounds = 10;
+
+    let demo_dir = std::path::PathBuf::from("/mnt/tmp/calibr-live-demo");
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(demo_dir.join("out"))?;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let (sid, _token) = host
+        .open_ai_session(&demo_dir, EnforcementTier::DevNone, None)
+        .await?;
+
+    let turns = [
+        "What is in this CAD document right now? Check the history and parameters.",
+        "Update the part to a 60mm x 40mm x 20mm block with an 8mm center through-hole.",
+        "Assign 6061-T6 aluminum (al_6061_t6) and run a linear static FEA check at 500 N.",
+        "Generate a 2D engineering drawing SVG at out/mounting_block.svg and CNC G-code at out/mounting_block.nc.",
+        "Export STEP to out/mounting_block.step and STL to out/mounting_block.stl, then list the created files and summarize everything.",
+    ];
+
+    let mut history: Vec<crate::ChatTurn> = Vec::new();
+    let cancel = AtomicBool::new(false);
+    for (idx, user_msg) in turns.iter().enumerate() {
+        eprintln!("\n================ USER TURN {} ================", idx + 1);
+        eprintln!("USER: {user_msg}");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let printer = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    CopilotStreamEvent::ToolStarted { tool, detail } => {
+                        let short: String = detail.chars().take(180).collect();
+                        eprintln!("  [TOOL START] {tool} {short}");
+                    }
+                    CopilotStreamEvent::ToolFinished {
+                        tool,
+                        ok,
+                        elapsed_ms,
+                        summary,
+                    } => {
+                        let short: String = summary.chars().take(220).collect();
+                        eprintln!("  [TOOL DONE ] {tool} ok={ok} ({elapsed_ms}ms) -> {short}");
+                    }
+                    CopilotStreamEvent::AssistantReply { rounds, .. } => {
+                        eprintln!("  [ROUNDS    ] {rounds}");
+                    }
+                    other => eprintln!("  [EVENT     ] {other:?}"),
+                }
+            }
+        });
+        let resp = host
+            .chat_with_byok_llm_stream(&sid, &cfg, &history, user_msg, &cancel, Some(&tx))
+            .await;
+        drop(tx);
+        let _ = printer.await;
+        let resp = resp?;
+        eprintln!("ASSISTANT: {}", resp.reply);
+        assert!(!resp.reply.trim().is_empty());
+        history.push(crate::ChatTurn {
+            role: "user".to_owned(),
+            content: (*user_msg).to_owned(),
+        });
+        history.push(crate::ChatTurn {
+            role: "assistant".to_owned(),
+            content: resp.reply,
+        });
+    }
+
+    // Capture the final 3D part PNG via calibr.view.screenshot.
+    let shot = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 960, "height": 640 }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    if let Some(res) = shot.result {
+        if let Some(id) = res["artifact_id"].as_str() {
+            let slice = host.read_artifact(id, None, None)?;
+            std::fs::write(demo_dir.join("out/final_part.png"), &slice.bytes)?;
+            eprintln!("\nSaved final 3D render PNG: {} bytes", slice.bytes.len());
+        }
+    }
+
+    Ok(())
+}

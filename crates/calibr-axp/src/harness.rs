@@ -59,7 +59,25 @@ or `analyst_and_mfg` (FEA/CFD/MBD/assembly/drawing/CAM/export).
 Rules:
 1. Always include units on length parameters (e.g. \"20 mm\", never bare numbers).
 2. Commit requested edits with `dry_run: false` unless the user asks for a preview.
-3. Reply concisely in the user's language (English or Bahasa Malaysia).";
+3. Prefer `calibr_doc_apply_cst` whenever resizing box dimensions or adding/replacing features (`calibr_param_set` only modifies existing declared params). Exact `.calibr` CST syntax:
+calibr 1
+units mm
+lifecycle in_work
+param w = 60 mm
+param d = 40 mm
+param h = 20 mm
+body 1 \"Block\"
+feature 1 box \"Base\" body=1 {
+    width = w
+    depth = d
+    height = h
+}
+feature 2 hole \"CenterHole\" body=1 deps=1 {
+    diameter = 8 mm
+    entry_point = (30 mm, 20 mm, 20 mm)
+    direction = (0, 0, -1)
+}
+4. Reply concisely in the user's language (English or Bahasa Malaysia).";
 
 /// System prompt for a fresh-context delegated specialist worker.
 const WORKER_SYSTEM_PROMPT: &str = "\

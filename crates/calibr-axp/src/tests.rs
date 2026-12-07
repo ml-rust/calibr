@@ -1193,10 +1193,16 @@ async fn live_ollama_cloud_connection_and_tool_call() -> TestResult {
     let raw = std::fs::read_to_string(&path)?;
     let v: Value = serde_json::from_str(&raw)?;
     let prof = &v["profiles"]["ollama_cloud"];
-    let api_key = prof["api_key"]
-        .as_str()
+    let api_key = std::env::var("OLLAMA_API_KEY")
+        .ok()
         .filter(|s| !s.is_empty())
-        .ok_or("missing ollama_cloud api_key in settings.json")?;
+        .or_else(|| {
+            prof["api_key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or("missing OLLAMA_API_KEY env var or ollama_cloud api_key in settings.json")?;
     let model = prof["model"].as_str().unwrap_or("gpt-oss:20b").to_owned();
     let base_url = prof["base_url"]
         .as_str()
@@ -1540,10 +1546,16 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
     let raw = std::fs::read_to_string(&path)?;
     let v: Value = serde_json::from_str(&raw)?;
     let prof = &v["profiles"]["ollama_cloud"];
-    let api_key = prof["api_key"]
-        .as_str()
+    let api_key = std::env::var("OLLAMA_API_KEY")
+        .ok()
         .filter(|s| !s.is_empty())
-        .ok_or("missing ollama_cloud api_key in settings.json")?;
+        .or_else(|| {
+            prof["api_key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .ok_or("missing OLLAMA_API_KEY env var or ollama_cloud api_key in settings.json")?;
     let model = prof["model"].as_str().unwrap_or("gpt-oss:20b").to_owned();
     let base_url = prof["base_url"]
         .as_str()
@@ -1574,7 +1586,8 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
         "Export STEP to out/mounting_block.step and STL to out/mounting_block.stl, then list the created files and summarize everything.",
     ];
 
-    let mut history: Vec<crate::ChatTurn> = Vec::new();
+    let mut harness = AssistantHarness::new();
+    let session_rkyv_path = demo_dir.join("session.rkyv");
     let cancel = AtomicBool::new(false);
     for (idx, user_msg) in turns.iter().enumerate() {
         eprintln!("\n================ USER TURN {} ================", idx + 1);
@@ -1596,6 +1609,26 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
                         let short: String = summary.chars().take(220).collect();
                         eprintln!("  [TOOL DONE ] {tool} ok={ok} ({elapsed_ms}ms) -> {short}");
                     }
+                    CopilotStreamEvent::WorkerStarted { worker, task } => {
+                        eprintln!("  [WORKER -> ] {worker}: {task}");
+                    }
+                    CopilotStreamEvent::WorkerFinished {
+                        worker,
+                        ok,
+                        summary,
+                    } => {
+                        let short: String = summary.chars().take(200).collect();
+                        eprintln!("  [WORKER OK ] {worker} ok={ok} -> {short}");
+                    }
+                    CopilotStreamEvent::ContextCompacted {
+                        before_tokens,
+                        after_tokens,
+                        turns_folded,
+                    } => {
+                        eprintln!(
+                            "  [COMPACTED ] {before_tokens} -> {after_tokens} tokens ({turns_folded} turns folded)"
+                        );
+                    }
                     CopilotStreamEvent::AssistantReply { rounds, .. } => {
                         eprintln!("  [ROUNDS    ] {rounds}");
                     }
@@ -1603,23 +1636,37 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
                 }
             }
         });
-        let resp = host
-            .chat_with_byok_llm_stream(&sid, &cfg, &history, user_msg, &cancel, Some(&tx))
+        let resp = harness
+            .chat_turn(&host, &sid, &cfg, user_msg, &cancel, Some(&tx))
             .await;
         drop(tx);
         let _ = printer.await;
         let resp = resp?;
+        let budget = harness.context_usage(&cfg);
+        eprintln!(
+            "  [CONTEXT   ] {}/{} tokens ({}%) | pinned_rev={} | exported={:?}",
+            budget.used_tokens,
+            budget.limit_tokens,
+            budget.percent,
+            harness.memory.pinned.revision_tag,
+            harness.memory.pinned.exported_paths
+        );
         eprintln!("ASSISTANT: {}", resp.reply);
         assert!(!resp.reply.trim().is_empty());
-        history.push(crate::ChatTurn {
-            role: "user".to_owned(),
-            content: (*user_msg).to_owned(),
-        });
-        history.push(crate::ChatTurn {
-            role: "assistant".to_owned(),
-            content: resp.reply,
-        });
+        harness.save_session_rkyv(&session_rkyv_path)?;
     }
+
+    // Verify zero-copy rkyv session reload preserves all turns and pinned facts.
+    let reloaded = AssistantHarness::load_session_rkyv(&session_rkyv_path)?;
+    eprintln!(
+        "\n[RKYV SESSION] Reloaded {} turns, rev={}, material={:?}, exported={:?}, file_bytes={}",
+        reloaded.turns.len(),
+        reloaded.memory.pinned.revision_tag,
+        reloaded.memory.pinned.material,
+        reloaded.memory.pinned.exported_paths,
+        std::fs::metadata(&session_rkyv_path)?.len()
+    );
+    assert_eq!(reloaded.turns.len(), 10);
 
     // Capture the final 3D part PNG via calibr.view.screenshot.
     let shot = host

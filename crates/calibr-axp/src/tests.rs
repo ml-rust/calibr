@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `calibr-axp`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -23,16 +23,16 @@ use tower::ServiceExt;
 
 use crate::llm::{IncomingToolCall, axp_meta_tools_schema, resolve_tool_call_id};
 use crate::{
-    AssistantHarness, CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, ChatTurn,
-    CopilotStreamEvent, DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset,
-    LlmUsage, NarrativeMemory, PersistedSession, PersistedTurn, PinnedFacts, RedactedSecret,
-    STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
-    STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW,
-    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, ToolingReviewReport,
-    TutorDiagnosisReport, WorkerKind, build_loopback_router, capability_to_openai_name,
-    estimate_tokens, load_persisted_session_rkyv, openai_to_capability_name,
-    project_capabilities_to_openai_tools, save_persisted_session_rkyv,
+    ActiveViewSnapshot, AssistantHarness, CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost,
+    CameraCommand, ChatTurn, CopilotStreamEvent, DrawingFindingCategory, DrawingReviewReport,
+    LlmConfig, LlmProviderPreset, LlmUsage, NarrativeMemory, PersistedSession, PersistedTurn,
+    PinnedFacts, RedactedSecret, STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
+    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
+    ToolingReviewReport, TutorDiagnosisReport, WorkerKind, build_blackboard_context,
+    build_loopback_router, capability_to_openai_name, estimate_tokens, load_persisted_session_rkyv,
+    openai_to_capability_name, project_capabilities_to_openai_tools, save_persisted_session_rkyv,
     select_direct_tools_for_prompt, test_connection, validate_base_url,
 };
 
@@ -1262,8 +1262,8 @@ async fn a_to_z_autonomous_workflow() -> TestResult {
         .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
         .await?;
 
-    // Check all 25 capabilities are registered (14 original + 11 A-to-Z).
-    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 25);
+    // Check all 26 capabilities are registered (14 original + 11 A-to-Z + calibr.view.camera).
+    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 26);
 
     // 1. Dry-run full CST creation from blank canvas.
     let dry = host
@@ -1762,13 +1762,13 @@ async fn direct_typed_tool_projection_and_no_approve_job_in_llm_schemas() -> Tes
         assert!(!selected.contains(&"calibr.doc.reset"));
     }
 
-    // 5. Two aligned workers cover all 24 non-destructive capabilities without overlap.
+    // 5. Two aligned workers cover all 25 non-destructive capabilities (sharing calibr.view.camera).
     let modeler = WorkerKind::Modeler.capabilities();
     let analyst = WorkerKind::AnalystAndMfg.capabilities();
-    assert_eq!(
-        modeler.len() + analyst.len(),
-        CALIBR_CAPABILITY_NAMES.len() - 1
-    );
+    assert!(modeler.contains(&"calibr.view.camera"));
+    assert!(analyst.contains(&"calibr.view.camera"));
+    let union: BTreeSet<&str> = modeler.iter().chain(analyst.iter()).copied().collect();
+    assert_eq!(union.len(), CALIBR_CAPABILITY_NAMES.len() - 1);
     assert!(!modeler.contains(&"calibr.doc.reset"));
     assert!(!analyst.contains(&"calibr.doc.reset"));
 
@@ -2423,5 +2423,540 @@ async fn harness_one_retry_guard_nudges_prose_cst_into_live_apply_cst() -> TestR
         vec!["calibr.doc.apply_cst".to_owned()]
     );
     assert!(resp.reply.contains("rev-1"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_body_default_export_merges_all_bodies_into_stl_and_3mf() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let multi_body_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Base\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    origin = (0 mm, 0 mm, 0 mm)\n",
+        "    width = 60 mm\n",
+        "    depth = 40 mm\n",
+        "    height = 6 mm\n",
+        "}\n",
+        "body 2 \"Wall\"\n",
+        "feature 2 box \"Wall\" body=2 {\n",
+        "    origin = (0 mm, 34 mm, 6 mm)\n",
+        "    width = 60 mm\n",
+        "    depth = 6 mm\n",
+        "    height = 30 mm\n",
+        "}\n",
+        "body 3 \"Lip\"\n",
+        "feature 3 box \"Lip\" body=3 {\n",
+        "    origin = (0 mm, 0 mm, 6 mm)\n",
+        "    width = 60 mm\n",
+        "    depth = 4 mm\n",
+        "    height = 8 mm\n",
+        "}\n",
+    );
+
+    let applied = host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": multi_body_cst, "dry_run": false }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(applied.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    // Export STL with `body_id` omitted -> merges all 3 bodies (>= 36 triangles).
+    let stl_resp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "stl", "path": "assembly.stl" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(stl_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let stl_path = dir.path().join("assembly.stl");
+    assert!(stl_path.is_file(), "expected assembly.stl to exist");
+    let stl_bytes = std::fs::read(&stl_path)?;
+    assert!(
+        stl_bytes.len() >= 84,
+        "binary STL must have at least an 84-byte header"
+    );
+    let tri_count =
+        u32::from_le_bytes([stl_bytes[80], stl_bytes[81], stl_bytes[82], stl_bytes[83]]);
+    assert!(
+        tri_count >= 36,
+        "expected >= 36 triangles for 3 box bodies, got {tri_count}"
+    );
+    assert_eq!(stl_bytes.len(), 84 + 50 * (tri_count as usize));
+
+    // Export 3MF with `body_id` omitted -> valid non-empty 3MF ZIP archive.
+    let threemf_resp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "3mf", "path": "assembly.3mf" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(
+        threemf_resp.status,
+        Some(JobStatusProto::Exited { code: 0 })
+    );
+    let threemf_path = dir.path().join("assembly.3mf");
+    assert!(threemf_path.is_file(), "expected assembly.3mf to exist");
+    let threemf_bytes = std::fs::read(&threemf_path)?;
+    assert!(
+        threemf_bytes.len() > 100,
+        "expected non-empty 3MF archive, got {} bytes",
+        threemf_bytes.len()
+    );
+    assert_eq!(
+        &threemf_bytes[0..4],
+        b"PK\x03\x04",
+        "3MF file must be a valid ZIP archive"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_piece_phone_stand_extrude_polygon_and_cut_exports_stl_and_3mf() -> TestResult {
+    let blank = CstDocument::parse("calibr 1\nunits mm\nlifecycle in_work\n")?;
+    let host = CalibrAxpHost::new(blank, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let stand_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param stand_w = 76 mm\n",
+        "body 1 \"PhoneStand\"\n",
+        "feature 1 extrude \"StandProfile\" body=1 {\n",
+        "    plane = \"yz\"\n",
+        "    points = \"[(0 mm, 0 mm), (90 mm, 0 mm), (90 mm, 12 mm), (24 mm, 12 mm), (48 mm, 96 mm), (38 mm, 96 mm), (12 mm, 12 mm), (0 mm, 12 mm)]\"\n",
+        "    distance = stand_w\n",
+        "}\n",
+        "feature 2 cut \"CableSlot\" body=1 deps=1 {\n",
+        "    plane = \"xz\"\n",
+        "    plane_offset = 20 mm\n",
+        "    points = \"[(30 mm, 0 mm), (46 mm, 0 mm), (46 mm, 24 mm), (30 mm, 24 mm)]\"\n",
+        "    distance = 25 mm\n",
+        "}\n",
+    );
+
+    let apply_resp = host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": stand_cst, "dry_run": false }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(
+        apply_resp.status,
+        Some(JobStatusProto::Exited { code: 0 }),
+        "apply_cst failed: {apply_resp:?}"
+    );
+
+    let state = host.read_state(&sid, &[STATE_URI_PROJECT_SUMMARY.to_owned()])?;
+    let summary = state
+        .entries
+        .get(STATE_URI_PROJECT_SUMMARY)
+        .ok_or("missing project summary")?;
+    let volume_mm3 = summary.value["total_volume_mm3"]
+        .as_f64()
+        .ok_or("missing total_volume_mm3")?;
+    let mass_kg = summary.value["total_mass_kg"]
+        .as_f64()
+        .ok_or("missing total_mass_kg")?;
+    assert!(
+        volume_mm3 > 30_000.0,
+        "expected phone stand volume > 30 cm^3 (30000 mm^3), got {volume_mm3}"
+    );
+    assert!(mass_kg > 0.0, "expected positive mass, got {mass_kg}");
+
+    let audit_resp = host
+        .run_tool(
+            &sid,
+            "calibr.hygiene.audit",
+            json!({}),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(audit_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let audit_val = audit_resp.result.ok_or("missing hygiene audit result")?;
+    assert_eq!(audit_val["non_manifold_edges"], json!(0));
+    assert_eq!(audit_val["open_boundary_edges"], json!(0));
+
+    let stl_resp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "stl", "path": "phone_stand.stl" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(stl_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let stl_bytes = std::fs::read(dir.path().join("phone_stand.stl"))?;
+    assert!(
+        stl_bytes.len() > 1000,
+        "expected STL > 1000 bytes, got {}",
+        stl_bytes.len()
+    );
+
+    let threemf_resp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "3mf", "path": "phone_stand.3mf" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(
+        threemf_resp.status,
+        Some(JobStatusProto::Exited { code: 0 })
+    );
+    let threemf_bytes = std::fs::read(dir.path().join("phone_stand.3mf"))?;
+    assert!(
+        threemf_bytes.len() > 1000,
+        "expected 3MF > 1000 bytes, got {}",
+        threemf_bytes.len()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_view_snapshot_syncs_to_blackboard_and_state_store() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let snapshot = ActiveViewSnapshot {
+        profile: "MCAD".to_owned(),
+        workspace: "Assembly".to_owned(),
+        active_viewer: "3D Viewport".to_owned(),
+        shading: "Wireframe".to_owned(),
+        view_label: "Front".to_owned(),
+        projection: "Orthographic".to_owned(),
+        section_plane: Some("YZ @ 0.0 mm".to_owned()),
+        exploded_pct: 45.0,
+        open_panel: Some("ExplodedView".to_owned()),
+        active_sketch_dof: Some(2),
+        active_sim_study: Some("Static FEA".to_owned()),
+        active_drawing_sheet: Some("Sheet 1".to_owned()),
+        eye_mm: [0.0, -150.0, 0.0],
+        target_mm: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, 1.0],
+    };
+    host.set_active_view(snapshot.clone()).await;
+
+    let batch = host.read_state(&sid, &[STATE_URI_VIEWPORT_CAMERA.to_owned()])?;
+    let entry = batch
+        .entries
+        .get(STATE_URI_VIEWPORT_CAMERA)
+        .ok_or("missing viewport camera state")?;
+    let roundtrip: ActiveViewSnapshot = serde_json::from_value(entry.value.clone())?;
+    assert_eq!(roundtrip, snapshot);
+
+    let blackboard = build_blackboard_context(&host, &sid);
+    assert!(blackboard.contains(STATE_URI_VIEWPORT_CAMERA));
+    assert!(blackboard.contains("\"Assembly\""));
+    assert!(blackboard.contains("\"Wireframe\""));
+    assert!(blackboard.contains("\"YZ @ 0.0 mm\""));
+    assert!(blackboard.contains("\"ExplodedView\""));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn calibr_view_camera_queues_clamps_updates_view_label_and_drains() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let resp = host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({
+                "preset": "back",
+                "orbit_yaw_deg": 35.0,
+                "orbit_pitch_deg": -10.0,
+                "zoom_factor": 9.5,
+                "focus_body_id": 1,
+                "reason": "Inspect rear cable slot"
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let res = resp.result.ok_or("missing camera tool result")?;
+    assert_eq!(res["applied"], json!(true));
+    assert_eq!(res["preset"], json!("back"));
+    assert_eq!(res["zoom_factor"], json!(5.0));
+
+    let batch = host.read_state(&sid, &[STATE_URI_VIEWPORT_CAMERA.to_owned()])?;
+    let cam_val = &batch
+        .entries
+        .get(STATE_URI_VIEWPORT_CAMERA)
+        .ok_or("missing viewport camera state")?
+        .value;
+    assert_eq!(cam_val["view_label"], json!("Back"));
+
+    let queued = host.drain_camera_commands();
+    assert_eq!(
+        queued,
+        vec![CameraCommand {
+            preset: Some("back".to_owned()),
+            orbit_yaw_deg: Some(35.0),
+            orbit_pitch_deg: Some(-10.0),
+            zoom_factor: Some(5.0),
+            focus_body_id: Some(1),
+            reason: Some("Inspect rear cable slot".to_owned()),
+        }]
+    );
+    assert!(host.drain_camera_commands().is_empty());
+
+    // Invalid preset is rejected cleanly.
+    let bad = host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({ "preset": "upside_down" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    assert!(bad.is_err());
+    assert!(host.drain_camera_commands().is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn system_one_intent_gate_classifies_consult_analyze_and_write() {
+    use crate::{TurnIntent, classify_turn_intent};
+
+    assert_eq!(
+        classify_turn_intent(
+            "[Active Context]\nDoc: untitled\n\n[User Request]\nI want to 3D print a simple desk phone stand. Can you build one for me?"
+        ),
+        TurnIntent::ConsultOnly
+    );
+    assert_eq!(
+        classify_turn_intent("What plastic should I use for a phone stand?"),
+        TurnIntent::ConsultOnly
+    );
+    assert_eq!(
+        classify_turn_intent(
+            "What plastic should I print this with, and is it strong enough to hold a phone?"
+        ),
+        TurnIntent::AnalyzeReadOnly
+    );
+    assert_eq!(
+        classify_turn_intent(
+            "Around 70 degrees, fits an iPhone with a case, and add a charging cable cutout in the back."
+        ),
+        TurnIntent::ExecuteWrite
+    );
+    assert_eq!(
+        classify_turn_intent("Great, switch it to PETG and export STL and 3MF for my slicer."),
+        TurnIntent::ExecuteWrite
+    );
+    assert_eq!(
+        classify_turn_intent("Sounds good, go ahead!"),
+        TurnIntent::ExecuteWrite
+    );
+}
+
+#[tokio::test]
+async fn sse_streaming_emits_status_updates_and_accumulates_tool_calls_and_content() -> TestResult {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    #[derive(Clone)]
+    struct SseMockState {
+        turn: Arc<AtomicUsize>,
+    }
+
+    async fn mock_sse_endpoint(
+        State(state): State<SseMockState>,
+        Json(payload): Json<Value>,
+    ) -> Result<impl IntoResponse, (StatusCode, String)> {
+        if payload.get("stream").and_then(Value::as_bool) != Some(true) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "expected stream: true in request payload".to_owned(),
+            ));
+        }
+        let turn = state.turn.fetch_add(1, Ordering::SeqCst);
+        let sse_body = if turn == 0 {
+            let chunk1 = json!({
+                "choices": [{ "delta": { "reasoning_content": "Analyzing width parameter..." } }]
+            });
+            let chunk2 = json!({
+                "choices": [{ "delta": { "reasoning": "Will update width to 90 mm." } }]
+            });
+            let chunk3 = json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_sse_1",
+                            "type": "function",
+                            "function": { "name": "calibr_param_set", "arguments": "{\"name\":\"w\"," }
+                        }]
+                    }
+                }]
+            });
+            let chunk4 = json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": { "arguments": "\"value\":\"90 mm\"}" }
+                        }]
+                    }
+                }]
+            });
+            format!(
+                "data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: {chunk4}\n\ndata: [DONE]\n\n"
+            )
+        } else {
+            let chunk1 = json!({
+                "choices": [{ "delta": { "content": "Updated width " } }]
+            });
+            let chunk2 = json!({
+                "choices": [{ "delta": { "content": "to 90 mm." } }]
+            });
+            let chunk3 = json!({
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 310,
+                    "completion_tokens": 12,
+                    "total_tokens": 322
+                }
+            });
+            format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: [DONE]\n\n")
+        };
+
+        Ok((
+            [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+            sse_body,
+        ))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock_state = SseMockState {
+        turn: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_sse_endpoint))
+        .with_state(mock_state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let cfg = LlmConfig {
+        preset: LlmProviderPreset::OllamaLocal,
+        base_url: format!("http://{addr}/v1"),
+        api_key: None,
+        model: "qwen2.5-coder:14b".to_owned(),
+        max_tool_rounds: 4,
+        temperature: 0.2,
+        context_window_tokens: 8_192,
+        api_key_from_env: false,
+    };
+
+    let mut harness = AssistantHarness::new();
+    let cancel = AtomicBool::new(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let resp = harness
+        .chat_turn(
+            &host,
+            &sid,
+            &cfg,
+            "Set width w to 90 mm",
+            &cancel,
+            Some(&tx),
+        )
+        .await?;
+
+    assert_eq!(resp.reply, "Updated width to 90 mm.");
+    assert_eq!(resp.tool_calls_made, vec!["calibr.param.set".to_owned()]);
+    assert_eq!(
+        resp.usage,
+        Some(LlmUsage {
+            prompt_tokens: 310,
+            completion_tokens: 12,
+            total_tokens: 322,
+        })
+    );
+
+    let mut statuses = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let CopilotStreamEvent::StatusUpdate { label } = ev {
+            statuses.push(label);
+        }
+    }
+
+    assert!(statuses.iter().any(|s| s == "Thinking..."));
+    assert!(statuses.iter().any(|s| s == "Thinking through design..."));
+    assert!(statuses.iter().any(|s| s == "Building 3D geometry..."));
+    assert!(statuses.iter().any(|s| s == "Updating 3D model..."));
+    assert!(statuses.iter().any(|s| s == "Reviewing results..."));
+    assert!(statuses.iter().any(|s| s == "Writing reply..."));
+    // Reasoning delta arrived twice consecutively, but StatusUpdate must be throttled (no adjacent dupes).
+    for pair in statuses.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "adjacent duplicate StatusUpdate emitted: {statuses:?}"
+        );
+    }
+
+    server.abort();
     Ok(())
 }

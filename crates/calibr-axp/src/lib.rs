@@ -24,11 +24,12 @@ mod workflows;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::{
-    CadSessionEngine, CommandHistory, CommitOutcome, DryRunPreview, FeaSummary, HistoryEntry,
-    STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
-    STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW,
-    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, SelectionSummary, SolverStatus,
+    ActiveViewSnapshot, CadSessionEngine, CameraCommand, CommandHistory, CommitOutcome,
+    DryRunPreview, FeaSummary, HistoryEntry, STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
+    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
+    SelectionSummary, SolverStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use error::CalibrAxpError;
@@ -37,10 +38,10 @@ pub use harness::{
     ANALYST_AND_MFG_CAPABILITIES, AssistantHarness, COMPACTION_TARGET_PERCENT,
     COMPACTION_TRIGGER_PERCENT, CompactionReport, ContextBudgetStatus, MODELER_CAPABILITIES,
     NarrativeMemory, PERSISTED_SESSION_VERSION, PersistedSession, PersistedTurn, PinnedFacts,
-    SESSION_MAGIC, SHARED_TURN_TOOL_BUDGET, SessionMemory, WORKER_MAX_ROUNDS, WorkerKind,
-    build_blackboard_context, capability_to_openai_name, delegate_worker_tool_schema,
-    estimate_tokens, load_persisted_session_rkyv, openai_to_capability_name,
-    project_capabilities_to_openai_tools, save_persisted_session_rkyv,
+    SESSION_MAGIC, SHARED_TURN_TOOL_BUDGET, SessionMemory, TurnIntent, WORKER_MAX_ROUNDS,
+    WorkerKind, build_blackboard_context, capability_to_openai_name, classify_turn_intent,
+    delegate_worker_tool_schema, estimate_tokens, load_persisted_session_rkyv,
+    openai_to_capability_name, project_capabilities_to_openai_tools, save_persisted_session_rkyv,
     select_direct_tools_for_prompt,
 };
 #[cfg(not(target_arch = "wasm32"))]

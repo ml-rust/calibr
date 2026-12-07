@@ -16,7 +16,7 @@ use calibr::model::CstDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::CadSessionEngine;
+use crate::engine::{ActiveViewSnapshot, CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
 use crate::provider::{all_calibr_capabilities, build_calibr_provider};
 
@@ -77,6 +77,16 @@ impl CalibrAxpHost {
     /// Sets the active workspace root on the underlying engine and refreshes host state snapshots.
     pub async fn set_workspace_root(&self, root: PathBuf) {
         self.engine.set_workspace_root(root).await;
+    }
+
+    /// Updates the live active viewport/UI view snapshot and republishes `state://viewport/camera`.
+    pub async fn set_active_view(&self, view: ActiveViewSnapshot) {
+        self.engine.set_active_view(view).await;
+    }
+
+    /// Drains and returns all queued [`CameraCommand`] items emitted by `calibr.view.camera`.
+    pub fn drain_camera_commands(&self) -> Vec<CameraCommand> {
+        self.engine.drain_camera_commands()
     }
 
     /// Opens a scoped AI session with `allow_in_process_providers: true`.

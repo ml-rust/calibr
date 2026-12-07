@@ -47,9 +47,9 @@ use calibr::view::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
-    AssistantHarness, CalibrAxpHost, ChatTurn, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW, SelectionSummary,
-    build_loopback_router, validate_base_url,
+    ActiveViewSnapshot, AssistantHarness, CalibrAxpHost, CameraCommand, ChatTurn,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
+    STATE_URI_TOOLING_REVIEW, SelectionSummary, build_loopback_router, validate_base_url,
 };
 use matlr::{ElasticLaw, FailureCriterion, MaterialRegistry, SolidMaterial};
 use numr::dtype::DType;
@@ -851,6 +851,12 @@ pub struct CopilotMessage {
     /// Collapsible tool-call traces executed during this turn.
     #[serde(default)]
     pub tool_traces: Vec<ToolTraceEntry>,
+    /// Whether the collapsible activity step list is expanded in the UI.
+    #[serde(default)]
+    pub traces_expanded: bool,
+    /// Total wall-clock duration of this turn in milliseconds (LLM + tools), when known.
+    #[serde(default)]
+    pub turn_elapsed_ms: Option<u64>,
 }
 
 /// Staged `dry_run` CST patch previewed as a 3D ghost diff awaiting Approve or Discard.
@@ -1103,6 +1109,10 @@ impl std::fmt::Debug for PersistentAssistantRuntime {
 /// Formats a token count into a compact human-readable label (for example `4.2k`, `32k`, `512`).
 #[must_use]
 pub fn format_token_count(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        let m = (tokens as f64) / 1_000_000.0;
+        return format!("{m:.1}M");
+    }
     if tokens < 1_000 {
         return tokens.to_string();
     }
@@ -1171,6 +1181,10 @@ pub struct CopilotState {
     pub compacted_count: u32,
     /// Subtle status note displayed after automatic or manual context compaction.
     pub context_note: Option<String>,
+    /// Current plain-language live status label while an Assistant turn is running.
+    pub live_status_label: Option<String>,
+    /// Wall-clock start timestamp of the active Assistant turn (runtime-only).
+    pub turn_started_at: Option<std::time::Instant>,
 }
 
 impl Default for CopilotState {
@@ -1210,6 +1224,8 @@ impl Default for CopilotState {
             context_percent: 0,
             compacted_count: 0,
             context_note: None,
+            live_status_label: None,
+            turn_started_at: None,
         }
     }
 }
@@ -2188,7 +2204,9 @@ impl StudioState {
             state.scene.theme = ThemeMode::Light;
         }
         let mut popup = settings.copilot_popup;
-        popup.clamp_to_viewport(state.viewport_size.0 as f32, state.viewport_size.1 as f32);
+        if !popup.docked_right {
+            popup.clamp_to_viewport(state.viewport_size.0 as f32, state.viewport_size.1 as f32);
+        }
         state.copilot.popup = popup;
         state.copilot.prompt_history = settings.studio.prompt_history.clone();
         state.copilot.settings = settings;
@@ -8637,6 +8655,17 @@ impl StudioState {
         if cst_source == self.history.doc.to_canonical_text() {
             return Ok(false);
         }
+        let bbox_diag = |bbox: Option<([f64; 3], [f64; 3])>| -> Option<f64> {
+            bbox.map(|(min, max)| {
+                let dx = max[0] - min[0];
+                let dy = max[1] - min[1];
+                let dz = max[2] - min[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            })
+        };
+        let prev_diag = bbox_diag(self.scene.bounding_box());
+        let prev_body_names: Vec<String> = self.bodies.iter().map(|b| b.label.clone()).collect();
+
         let parsed = CstDocument::parse(cst_source)?;
         self.history.doc = parsed;
         self.history.dirty = true;
@@ -8646,6 +8675,21 @@ impl StudioState {
         self.sync_params_from_history();
         if !self.history.doc.features().is_empty() {
             let _ = self.evaluate_and_sync_scene()?;
+            let new_diag = bbox_diag(self.scene.bounding_box());
+            let new_body_names: Vec<String> = self.bodies.iter().map(|b| b.label.clone()).collect();
+            let diag_shifted = match (prev_diag, new_diag) {
+                (None, Some(_)) => true,
+                (Some(prev), Some(next)) if prev <= 1e-6 => next > 1e-6,
+                (Some(prev), Some(next)) => {
+                    let ratio = next / prev;
+                    !(0.7..=1.35).contains(&ratio)
+                }
+                _ => false,
+            };
+            if !self.scene.bodies.is_empty() && (diag_shifted || prev_body_names != new_body_names)
+            {
+                let _ = self.fit_all();
+            }
         } else {
             self.features.clear();
             self.bodies.clear();
@@ -8665,6 +8709,8 @@ impl StudioState {
         self.copilot.prompt_history_idx = None;
         self.copilot.unsent_draft.clear();
         self.copilot.context_note = None;
+        self.copilot.live_status_label = None;
+        self.copilot.turn_started_at = None;
         self.copilot
             .update_context_budget(0, self.copilot.context_limit_tokens, 0);
         self.copilot.sync_context_limit_from_settings();
@@ -9087,6 +9133,252 @@ impl StudioState {
         }
     }
 
+    /// Builds an [`ActiveViewSnapshot`] from the live Studio workspace, viewport camera,
+    /// shading mode, section planes, exploded view, open inspector panel, sketch DOF,
+    /// simulation study, and drawing sheet.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn build_axp_active_view_snapshot(&self) -> ActiveViewSnapshot {
+        let workspace = match self.workspace {
+            WorkspaceMode::Part => "Modeling",
+            WorkspaceMode::Surface => "Surface",
+            WorkspaceMode::Sketch => "Sketch",
+            WorkspaceMode::Assembly => "Assembly",
+            WorkspaceMode::Drawing => "Drawing",
+            WorkspaceMode::SheetMetal => "SheetMetal",
+            WorkspaceMode::Sim => "Simulation",
+            WorkspaceMode::Inspect => "Inspect",
+        }
+        .to_owned();
+
+        let shading = match self.scene.shading {
+            ShadingMode::ShadedWithEdges => "ShadedWithEdges",
+            ShadingMode::Wireframe => "Wireframe",
+            ShadingMode::HiddenLine => "HiddenLine",
+            ShadingMode::Zebra => "Zebra",
+            ShadingMode::Curvature => "Curvature",
+            ShadingMode::DraftAngle => "DraftAngle",
+            ShadingMode::RealisticPbr => "RealisticPbr",
+        }
+        .to_owned();
+
+        let projection = match self.scene.camera.projection {
+            ProjectionMode::Perspective => "Perspective",
+            ProjectionMode::Orthographic => "Orthographic",
+        }
+        .to_owned();
+
+        let eye = self.scene.camera.eye;
+        let target = self.scene.camera.target;
+        let dx = eye[0] - target[0];
+        let dy = eye[1] - target[1];
+        let dz = eye[2] - target[2];
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        let view_label = if len > 1e-6 {
+            let dir = [dx / len, dy / len, dz / len];
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+            let iso = [inv_sqrt3, -inv_sqrt3, inv_sqrt3];
+            if dot(dir, [0.0, -1.0, 0.0]) > 0.985 {
+                "Front"
+            } else if dot(dir, [0.0, 1.0, 0.0]) > 0.985 {
+                "Back"
+            } else if dot(dir, [-1.0, 0.0, 0.0]) > 0.985 {
+                "Left"
+            } else if dot(dir, [1.0, 0.0, 0.0]) > 0.985 {
+                "Right"
+            } else if dot(dir, [0.0, 0.0, 1.0]) > 0.985 {
+                "Top"
+            } else if dot(dir, [0.0, 0.0, -1.0]) > 0.985 {
+                "Bottom"
+            } else if dot(dir, iso) > 0.985 {
+                "Isometric"
+            } else {
+                "Custom"
+            }
+        } else {
+            "Isometric"
+        }
+        .to_owned();
+
+        let section_plane = self
+            .scene
+            .section
+            .planes
+            .iter()
+            .find(|p| p.enabled)
+            .map(|p| {
+                let (ax, ay, az) = (p.normal[0].abs(), p.normal[1].abs(), p.normal[2].abs());
+                if ax > 0.9 {
+                    format!("YZ @ {:.1} mm", p.origin[0])
+                } else if ay > 0.9 {
+                    format!("XZ @ {:.1} mm", p.origin[1])
+                } else if az > 0.9 {
+                    format!("XY @ {:.1} mm", p.origin[2])
+                } else {
+                    format!(
+                        "Plane @ ({:.1}, {:.1}, {:.1}) mm",
+                        p.origin[0], p.origin[1], p.origin[2]
+                    )
+                }
+            });
+
+        let exploded_pct = if self.exploded_view {
+            (self.explode_factor.clamp(0.0, 1.0) * 100.0) as f32
+        } else {
+            0.0
+        };
+
+        let open_panel = match &self.inspector {
+            InspectorPanel::Hidden => None,
+            InspectorPanel::FeatureEdit { title, .. } => Some(format!("FeatureEdit:{title}")),
+            InspectorPanel::DirectEdit { op_name, .. } => Some(format!("DirectEdit:{op_name}")),
+            InspectorPanel::HealReport(_) => Some("HealReport".to_owned()),
+            InspectorPanel::Measure(_) => Some("Measure".to_owned()),
+            InspectorPanel::CstDiff { .. } => Some("CstDiff".to_owned()),
+            InspectorPanel::ErrorDetail { .. } => Some("ErrorDetail".to_owned()),
+            InspectorPanel::ModelStoreDrawer { .. } => Some("ModelStore".to_owned()),
+            InspectorPanel::ExportModal { .. } => Some("ExportModal".to_owned()),
+            InspectorPanel::SimSetup => Some("Simulation".to_owned()),
+            InspectorPanel::SurfaceKnit { .. } => Some("SurfaceKnit".to_owned()),
+            InspectorPanel::MoldTooling(_) => Some("MoldTooling".to_owned()),
+            InspectorPanel::ExplodedView => Some("ExplodedView".to_owned()),
+        };
+
+        let active_sketch_dof = self
+            .active_sketch
+            .as_ref()
+            .and_then(|(sk, _)| analyze_sketch(sk, 1e-6).ok().map(|diag| diag.dof.remaining));
+
+        let active_sim_study = if self.workspace == WorkspaceMode::Sim
+            || matches!(self.inspector, InspectorPanel::SimSetup)
+        {
+            Some(format!(
+                "{:?} ({})",
+                self.sim_setup.study_kind, self.sim_setup.material_name
+            ))
+        } else {
+            None
+        };
+
+        let active_drawing_sheet =
+            if self.scene.drawing_sheet.is_some() || self.workspace == WorkspaceMode::Drawing {
+                self.paper_sheets
+                    .get(self.active_sheet_index)
+                    .cloned()
+                    .or_else(|| Some("Sheet 1".to_owned()))
+            } else {
+                None
+            };
+
+        let profile = self.active_profile.label().to_owned();
+        let active_viewer =
+            if self.workspace == WorkspaceMode::Drawing || self.scene.drawing_sheet.is_some() {
+                "2D Drawing Sheet"
+            } else if self.workspace == WorkspaceMode::Sketch || self.active_sketch.is_some() {
+                "2D Sketch"
+            } else if self.workspace == WorkspaceMode::SheetMetal
+                && self
+                    .last_eval
+                    .as_ref()
+                    .is_some_and(|ev| !ev.flat_patterns.is_empty())
+            {
+                "Sheet Metal Flat Pattern"
+            } else if self.workspace == WorkspaceMode::Sim {
+                "Simulation Contours"
+            } else if self.workspace == WorkspaceMode::Inspect {
+                "Inspection View"
+            } else {
+                "3D Viewport"
+            }
+            .to_owned();
+
+        ActiveViewSnapshot {
+            profile,
+            workspace,
+            active_viewer,
+            shading,
+            view_label,
+            projection,
+            section_plane,
+            exploded_pct,
+            open_panel,
+            active_sketch_dof,
+            active_sim_study,
+            active_drawing_sheet,
+            eye_mm: eye,
+            target_mm: target,
+            up: self.scene.camera.up,
+        }
+    }
+
+    /// Applies a queued [`CameraCommand`] emitted by `calibr.view.camera` to the live 3D camera.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apply_assistant_camera_command(&mut self, cmd: &CameraCommand) {
+        let aspect =
+            f64::from(self.viewport_size.0.max(1)) / f64::from(self.viewport_size.1.max(1));
+
+        let focused_bbox = cmd.focus_body_id.and_then(|bid| {
+            let body = self.scene.bodies.get(&BodyId(bid))?;
+            let mut bmin = [f64::INFINITY; 3];
+            let mut bmax = [f64::NEG_INFINITY; 3];
+            let mut any = false;
+            for &p in &body.mesh.welded_positions {
+                any = true;
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
+                }
+            }
+            if any && bmin[0].is_finite() && bmax[0].is_finite() {
+                Some((bmin, bmax))
+            } else {
+                None
+            }
+        });
+
+        if let Some((bmin, bmax)) = focused_bbox {
+            self.scene.camera.fit_bounds(bmin, bmax, aspect);
+        }
+
+        if let Some(ref preset) = cmd.preset {
+            let bbox = focused_bbox.or_else(|| self.scene.bounding_box());
+            match preset.trim().to_ascii_lowercase().as_str() {
+                "iso" => self.scene.camera.snap_view(StandardView::Isometric, bbox),
+                "front" => self.scene.camera.snap_view(StandardView::Front, bbox),
+                "back" => self.scene.camera.snap_view(StandardView::Back, bbox),
+                "left" => self.scene.camera.snap_view(StandardView::Left, bbox),
+                "right" => self.scene.camera.snap_view(StandardView::Right, bbox),
+                "top" => self.scene.camera.snap_view(StandardView::Top, bbox),
+                "bottom" => self.scene.camera.snap_view(StandardView::Bottom, bbox),
+                "fit" => {
+                    if let Some((bmin, bmax)) = bbox {
+                        self.scene.camera.fit_bounds(bmin, bmax, aspect);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if cmd.orbit_yaw_deg.is_some() || cmd.orbit_pitch_deg.is_some() {
+            let yaw_rad = cmd.orbit_yaw_deg.unwrap_or(0.0).to_radians();
+            let pitch_rad = cmd.orbit_pitch_deg.unwrap_or(0.0).to_radians();
+            self.scene.camera.orbit(yaw_rad, pitch_rad);
+        }
+
+        if let Some(zf) = cmd.zoom_factor
+            && zf.is_finite()
+            && zf > 0.0
+        {
+            let clamped = zf.clamp(0.2, 5.0);
+            self.scene
+                .camera
+                .zoom_toward_cursor(0.0, 0.0, 1.0 / clamped);
+        }
+
+        self.bump_scene_revision();
+    }
+
     /// Converts the current Assistant transcript into OpenAI-compatible [`ChatTurn`] history.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
@@ -9292,6 +9584,8 @@ impl StudioState {
             is_user: false,
             text: format!("Approved & committed: {} (1 Ctrl+Z step)", pending.title),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         });
         self.toast = Some((false, format!("Assistant committed: {}", pending.title)));
         Ok(true)
@@ -9307,6 +9601,8 @@ impl StudioState {
                 is_user: false,
                 text: format!("Discarded preview: {}", pending.title),
                 tool_traces: Vec::new(),
+                traces_expanded: false,
+                turn_elapsed_ms: None,
             });
             self.bump_scene_revision();
         }
@@ -9326,6 +9622,8 @@ impl StudioState {
             is_user: true,
             text: prompt.to_string(),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         });
         self.copilot.prompt_history.push(prompt.to_string());
         if self.copilot.prompt_history.len() > 64 {
@@ -9392,6 +9690,8 @@ impl StudioState {
             is_user: false,
             text: reply.clone(),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         });
         Ok(reply)
     }
@@ -9718,6 +10018,8 @@ impl StudioState {
             is_user: false,
             text: report.clone(),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         });
         Ok(report)
     }
@@ -11231,6 +11533,8 @@ mod tests {
             is_user: true,
             text: "check wall thickness".to_owned(),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         });
         state.copilot.is_running = true;
         state.copilot.prompt_history = vec!["first".to_owned(), "second".to_owned()];

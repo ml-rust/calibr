@@ -12,7 +12,7 @@ use bytes::Bytes;
 use calibr::model::{CstPatch, PatchOp};
 use serde_json::{Value, json};
 
-use crate::engine::CadSessionEngine;
+use crate::engine::{CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
 
 /// Canonical list of all capability names exposed by the in-process `"calibr"` provider.
@@ -22,6 +22,7 @@ pub const CALIBR_CAPABILITY_NAMES: &[&str] = &[
     "calibr.tutor.diagnose",
     "calibr.hygiene.audit",
     "calibr.view.screenshot",
+    "calibr.view.camera",
     "calibr.param.set",
     "calibr.doc.undo",
     "calibr.doc.redo",
@@ -443,6 +444,64 @@ pub fn build_calibr_provider(
         );
     }
 
+    // 4b. calibr.view.camera
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.view.camera",
+            "Adjust the 3D viewport camera via standard view preset, relative orbit, zoom factor, or body focus",
+            "calibr.view.camera(preset?: string, orbit_yaw_deg?: number, orbit_pitch_deg?: number, zoom_factor?: number, focus_body_id?: integer, reason?: string): CameraCommandResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "preset": {
+                        "type": "string",
+                        "enum": ["iso", "front", "back", "left", "right", "top", "bottom", "fit"]
+                    },
+                    "orbit_yaw_deg": { "type": "number" },
+                    "orbit_pitch_deg": { "type": "number" },
+                    "zoom_factor": { "type": "number", "exclusiveMinimum": 0 },
+                    "focus_body_id": { "type": "integer", "minimum": 1 },
+                    "reason": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "applied": { "type": "boolean" },
+                    "preset": { "type": ["string", "null"] },
+                    "orbit_yaw_deg": { "type": ["number", "null"] },
+                    "orbit_pitch_deg": { "type": ["number", "null"] },
+                    "zoom_factor": { "type": ["number", "null"] },
+                    "focus_body_id": { "type": ["integer", "null"] },
+                    "reason": { "type": ["string", "null"] }
+                },
+                "required": ["applied"]
+            })),
+            mutating_annotations(true),
+            move |params, _ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let cmd = CameraCommand {
+                        preset: optional_str(&params_owned, "preset").map(str::to_owned),
+                        orbit_yaw_deg: optional_f64(&params_owned, "orbit_yaw_deg"),
+                        orbit_pitch_deg: optional_f64(&params_owned, "orbit_pitch_deg"),
+                        zoom_factor: optional_f64(&params_owned, "zoom_factor"),
+                        focus_body_id: optional_u64(&params_owned, "focus_body_id"),
+                        reason: optional_str(&params_owned, "reason").map(str::to_owned),
+                    };
+                    let res = eng
+                        .apply_camera_command(cmd)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
     // 5. calibr.param.set
     {
         let eng = engine.clone();
@@ -738,7 +797,7 @@ pub fn build_calibr_provider(
         let eng = engine.clone();
         builder = builder.capability_with_meta(
             "calibr.io.export",
-            "Export the active evaluated solid body to STL, OBJ, 3MF, or STEP inside workspace",
+            "Export all evaluated solid bodies (or a specific body_id) to STL, OBJ, 3MF, or STEP inside workspace",
             "calibr.io.export(format: string, path: string, body_id?: integer): ExportResult",
             json!({
                 "type": "object",

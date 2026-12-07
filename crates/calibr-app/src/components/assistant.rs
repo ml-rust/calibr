@@ -41,6 +41,35 @@ const PROFILE_ORDER: [&str; 5] = [
     "custom",
 ];
 
+/// Maps an internal AXP tool or worker identifier to a short, plain-language activity label.
+pub(crate) fn friendly_tool_label(tool: &str) -> &'static str {
+    let trimmed = tool.trim();
+    let normalized = trimmed.strip_prefix("run_tool:").unwrap_or(trimmed);
+    if normalized.starts_with("Worker:") || normalized == "Worker" {
+        return "Working on task";
+    }
+    match normalized {
+        "calibr.doc.apply_cst"
+        | "calibr.feature.extrude"
+        | "calibr.feature.hole"
+        | "calibr.feature.fillet"
+        | "calibr.param.set" => "Updating 3D model",
+        "calibr.material.assign" => "Assigning material",
+        "calibr.sim.fea" | "calibr.sim.cfd" | "calibr.sim.mbd" => "Running strength check",
+        "calibr.drawing.generate" => "Generating 2D drawing",
+        "calibr.cam.generate" => "Generating CNC toolpath",
+        "calibr.io.export" => "Exporting 3D files",
+        "calibr.io.import" => "Importing CAD file",
+        "calibr.view.camera" => "Adjusted camera view",
+        "calibr.doc.history" | "calibr.fs.list_files" | "read_state" => "Checking project",
+        "calibr.hygiene.audit"
+        | "calibr.review.tooling"
+        | "calibr.review.drawing"
+        | "calibr.review.dfm" => "Checking printability",
+        _ => "Working on task",
+    }
+}
+
 /// Floating, draggable, resizable, and detachable Assistant overlay rendered inside `.viewport-stage-shell`.
 #[component]
 pub fn CopilotDrawer() -> Element {
@@ -133,6 +162,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut popup_drag = try_consume_context::<Signal<Option<PopupDragState>>>();
     let active_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
+    let elapsed_secs: Signal<u64> = use_signal(|| 0);
 
     let (copilot, selection_label, active_item_label, detached_endpoint, dragging_item) = {
         let app = state.read();
@@ -155,6 +185,11 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     };
     let container_style = if props.detached {
         String::new()
+    } else if popup.docked_right {
+        format!(
+            "right: 12px; top: {:.0}px; width: {:.0}px; height: {:.0}px;",
+            popup.y, popup.width, popup.height
+        )
     } else {
         format!(
             "left: {:.0}px; top: {:.0}px; width: {:.0}px; height: {:.0}px;",
@@ -171,7 +206,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
         if prompt.is_empty() || state.read().copilot.is_running {
             return;
         }
-        dispatch_assistant_turn(state, bridge, active_cancel, prompt);
+        dispatch_assistant_turn(state, bridge, active_cancel, elapsed_secs, prompt);
     };
 
     let context_meter_text = copilot.context_meter_compact();
@@ -183,12 +218,6 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     } else {
         "assistant-composer-meter mono"
     };
-    let active_running_tool = copilot
-        .active_tool_traces
-        .iter()
-        .rev()
-        .find(|t| !t.done)
-        .map(|t| t.tool.clone());
 
     rsx! {
         aside {
@@ -551,6 +580,25 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             }
                         }
 
+                        div { class: "assistant-field-group",
+                            label {
+                                style: "display: flex; align-items: center; gap: 8px; cursor: pointer;",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: copilot.settings.allow_assistant_camera_control,
+                                    onchange: move |_| {
+                                        let mut app = state.write();
+                                        app.copilot.settings.allow_assistant_camera_control =
+                                            !app.copilot.settings.allow_assistant_camera_control;
+                                        if let Err(err) = app.copilot.settings.save_default() {
+                                            app.copilot.settings_feedback = Some((true, err));
+                                        }
+                                    },
+                                }
+                                span { class: "field-label", "Allow Assistant to move camera" }
+                            }
+                        }
+
                         div { class: "assistant-settings-actions",
                             button {
                                 class: "primary-btn",
@@ -630,56 +678,71 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                         "copilot-msg assistant"
                                     },
                                     if !msg.tool_traces.is_empty() {
-                                        div { class: "assistant-trace-row",
-                                            for (t_idx, trace) in msg.tool_traces.iter().enumerate() {
-                                                {
-                                                    let icon = if !trace.done {
-                                                        "⟳"
-                                                    } else if trace.ok {
-                                                        "✓"
-                                                    } else {
-                                                        "✗"
-                                                    };
-                                                    let pill_cls = if !trace.done {
-                                                        "assistant-tool-pill is-running"
-                                                    } else if trace.ok {
-                                                        "assistant-tool-pill is-ok"
-                                                    } else {
-                                                        "assistant-tool-pill is-err"
-                                                    };
-                                                    let tool_short = trace.tool.strip_prefix("run_tool:").unwrap_or(&trace.tool);
-                                                    rsx! {
-                                                        button {
-                                                            key: "mtrace-{msg_idx}-{t_idx}",
-                                                            class: "{pill_cls}",
-                                                            onclick: move |_| {
-                                                                let mut app = state.write();
-                                                                if let Some(m) = app.copilot.messages.get_mut(msg_idx)
-                                                                    && let Some(t) = m.tool_traces.get_mut(t_idx)
-                                                                {
-                                                                    t.expanded = !t.expanded;
-                                                                }
-                                                            },
-                                                            span { "{icon}" }
-                                                            span { class: "mono", "{tool_short}" }
-                                                            if trace.done {
-                                                                span { class: "assistant-tool-meta mono", "· {trace.elapsed_ms}ms" }
-                                                            }
+                                        {
+                                            let step_count = msg.tool_traces.len();
+                                            let total_ms = msg.turn_elapsed_ms.unwrap_or_else(|| {
+                                                msg.tool_traces.iter().map(|t| t.elapsed_ms).sum()
+                                            });
+                                            let chevron = if msg.traces_expanded { "▾" } else { "▸" };
+                                            let noun = if step_count == 1 { "action" } else { "actions" };
+                                            let summary_label = if total_ms >= 60_000 {
+                                                let mins = total_ms / 60_000;
+                                                let secs = (total_ms % 60_000) / 1000;
+                                                format!("Ran {step_count} {noun} · {mins}m {secs}s")
+                                            } else if total_ms >= 1000 {
+                                                format!(
+                                                    "Ran {step_count} {noun} · {:.1}s",
+                                                    total_ms as f64 / 1000.0
+                                                )
+                                            } else if total_ms > 0 {
+                                                format!("Ran {step_count} {noun} · {total_ms} ms")
+                                            } else {
+                                                format!("Ran {step_count} {noun}")
+                                            };
+                                            rsx! {
+                                                button {
+                                                    class: "assistant-activity-toggle",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Some(m) = app.copilot.messages.get_mut(msg_idx) {
+                                                            m.traces_expanded = !m.traces_expanded;
                                                         }
-                                                    }
+                                                    },
+                                                    span { class: "assistant-activity-chevron", "{chevron}" }
+                                                    span { "{summary_label}" }
                                                 }
                                             }
                                         }
-                                        for (t_idx, trace) in msg.tool_traces.iter().enumerate() {
-                                            if trace.expanded {
-                                                div {
-                                                    key: "mdet-{msg_idx}-{t_idx}",
-                                                    class: "assistant-tool-detail mono",
-                                                    if !trace.detail.is_empty() {
-                                                        div { "args: {trace.detail}" }
-                                                    }
-                                                    if !trace.summary.is_empty() {
-                                                        div { "out: {trace.summary}" }
+                                        if msg.traces_expanded {
+                                            div { class: "assistant-activity-list",
+                                                for (t_idx, trace) in msg.tool_traces.iter().enumerate() {
+                                                    {
+                                                        let icon = if !trace.done {
+                                                            "●"
+                                                        } else if trace.ok {
+                                                            "✓"
+                                                        } else {
+                                                            "✗"
+                                                        };
+                                                        let icon_cls = if !trace.done {
+                                                            "assistant-activity-icon is-running"
+                                                        } else if trace.ok {
+                                                            "assistant-activity-icon is-ok"
+                                                        } else {
+                                                            "assistant-activity-icon is-err"
+                                                        };
+                                                        let label = friendly_tool_label(&trace.tool);
+                                                        rsx! {
+                                                            div {
+                                                                key: "mtrace-{msg_idx}-{t_idx}",
+                                                                class: "assistant-activity-step",
+                                                                span { class: "{icon_cls}", "{icon}" }
+                                                                span { class: "assistant-activity-label", "{label}" }
+                                                                if trace.done && trace.elapsed_ms > 0 {
+                                                                    span { class: "assistant-activity-time mono", "{trace.elapsed_ms} ms" }
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -693,75 +756,22 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                 }
                             }
 
-                            if !copilot.active_tool_traces.is_empty() {
-                                div { class: "copilot-msg assistant",
-                                    div { class: "assistant-trace-row",
-                                        for (t_idx, trace) in copilot.active_tool_traces.iter().enumerate() {
-                                            {
-                                                let icon = if !trace.done {
-                                                    "⟳"
-                                                } else if trace.ok {
-                                                    "✓"
-                                                } else {
-                                                    "✗"
-                                                };
-                                                let pill_cls = if !trace.done {
-                                                    "assistant-tool-pill is-running"
-                                                } else if trace.ok {
-                                                    "assistant-tool-pill is-ok"
-                                                } else {
-                                                    "assistant-tool-pill is-err"
-                                                };
-                                                let tool_short = trace.tool.strip_prefix("run_tool:").unwrap_or(&trace.tool);
-                                                rsx! {
-                                                    button {
-                                                        key: "atrace-{t_idx}",
-                                                        class: "{pill_cls}",
-                                                        onclick: move |_| {
-                                                            let mut app = state.write();
-                                                            if let Some(t) = app.copilot.active_tool_traces.get_mut(t_idx) {
-                                                                t.expanded = !t.expanded;
-                                                            }
-                                                        },
-                                                        span { "{icon}" }
-                                                        span { class: "mono", "{tool_short}" }
-                                                        if trace.done {
-                                                            span { class: "assistant-tool-meta mono", "· {trace.elapsed_ms}ms" }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    for (t_idx, trace) in copilot.active_tool_traces.iter().enumerate() {
-                                        if trace.expanded {
-                                            div {
-                                                key: "adet-{t_idx}",
-                                                class: "assistant-tool-detail mono",
-                                                if !trace.detail.is_empty() {
-                                                    div { "args: {trace.detail}" }
-                                                }
-                                                if !trace.summary.is_empty() {
-                                                    div { "out: {trace.summary}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
                             if copilot.is_running {
-                                div { class: "assistant-thinking-row",
-                                    span { class: "assistant-thinking-dots",
-                                        span { class: "thinking-dot" }
-                                        span { class: "thinking-dot" }
-                                        span { class: "thinking-dot" }
-                                    }
-                                    span { class: "assistant-thinking-label",
-                                        if let Some(ref tool) = active_running_tool {
-                                            "Running {tool}..."
-                                        } else {
-                                            "Thinking..."
+                                {
+                                    let status_text = copilot
+                                        .live_status_label
+                                        .as_deref()
+                                        .unwrap_or("Thinking...");
+                                    let secs = *elapsed_secs.read();
+                                    let live_line = if secs > 0 {
+                                        format!("{status_text} · {secs}s")
+                                    } else {
+                                        status_text.to_owned()
+                                    };
+                                    rsx! {
+                                        div { class: "assistant-thinking-row",
+                                            span { class: "assistant-activity-dot", "●" }
+                                            span { class: "assistant-thinking-label", "{live_line}" }
                                         }
                                     }
                                 }
@@ -1077,6 +1087,7 @@ fn truncate_worker_task(task: &str, max_chars: usize) -> String {
 struct TurnCompletionSync {
     budget: calibr_axp::ContextBudgetStatus,
     updated_cst: String,
+    camera_commands: Vec<calibr_axp::CameraCommand>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1085,6 +1096,7 @@ async fn ensure_persistent_runtime(
     doc: calibr::model::CstDocument,
     doc_cst: String,
     workspace_root: std::path::PathBuf,
+    active_view: calibr_axp::ActiveViewSnapshot,
 ) -> Result<&mut crate::state::PersistentAssistantRuntime, String> {
     use axp_proto::EnforcementTier;
     use calibr_axp::{AssistantHarness, CalibrAxpHost};
@@ -1138,9 +1150,11 @@ async fn ensure_persistent_runtime(
         }
     }
 
-    guard
+    let rt_state = guard
         .as_mut()
-        .ok_or_else(|| "Assistant runtime initialization failed".to_owned())
+        .ok_or_else(|| "Assistant runtime initialization failed".to_owned())?;
+    rt_state.host.set_active_view(active_view).await;
+    Ok(rt_state)
 }
 
 /// Spawns a non-blocking BYOK LLM turn onto `shared_axp_tokio_rt()` using the persistent
@@ -1151,10 +1165,13 @@ fn dispatch_assistant_turn(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
     mut active_cancel: Signal<Option<Arc<AtomicBool>>>,
+    mut elapsed_secs: Signal<u64>,
     prompt: String,
 ) {
     use calibr_axp::CopilotStreamEvent;
 
+    let turn_started = std::time::Instant::now();
+    elapsed_secs.set(0);
     let (
         assistant_runtime,
         doc,
@@ -1162,6 +1179,7 @@ fn dispatch_assistant_turn(
         workspace_root,
         config,
         selection,
+        active_view,
         active_sketch,
         drawing_sheet,
         context_header,
@@ -1173,6 +1191,8 @@ fn dispatch_assistant_turn(
             is_user: true,
             text: prompt.clone(),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         });
         app.copilot.prompt_history.push(prompt.clone());
         if app.copilot.prompt_history.len() > 64 {
@@ -1184,9 +1204,12 @@ fn dispatch_assistant_turn(
         app.copilot.prompt_input.clear();
         app.copilot.mention_picker_open = false;
         app.copilot.is_running = true;
+        app.copilot.turn_started_at = Some(turn_started);
+        app.copilot.live_status_label = Some("Thinking...".to_owned());
         app.copilot.active_tool_traces.clear();
         let (cfg, _) = app.copilot.settings.effective_llm_config();
         let sel = app.build_axp_selection_summary();
+        let view = app.build_axp_active_view_snapshot();
         let sk = app.active_sketch.as_ref().map(|(s, _)| s.clone());
         let sheet = app.last_eval.as_deref().and_then(|ev| {
             crate::document::build_hlr_drawing_sheet_from_eval(ev, &app.doc_title).ok()
@@ -1199,6 +1222,7 @@ fn dispatch_assistant_turn(
             workspace_root,
             cfg,
             sel,
+            view,
             sk,
             sheet,
             context_header,
@@ -1216,21 +1240,39 @@ fn dispatch_assistant_turn(
         Err(err) => {
             let mut app = state.write();
             app.copilot.is_running = false;
+            app.copilot.live_status_label = None;
+            app.copilot.turn_started_at = None;
             app.copilot.messages.push(CopilotMessage {
                 is_user: false,
                 text: format!("Runtime error: {err}"),
                 tool_traces: Vec::new(),
+                traces_expanded: false,
+                turn_elapsed_ms: Some(turn_started.elapsed().as_millis() as u64),
             });
             active_cancel.set(None);
             return;
         }
     };
 
+    let (tick_tx, mut tick_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let tick_handle = rt.spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if tick_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+
     let worker_cancel = Arc::clone(&cancel_flag);
     rt.spawn(async move {
         let mut guard = assistant_runtime.lock().await;
         let rt_state =
-            match ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root).await {
+            match ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root, active_view)
+                .await
+            {
                 Ok(rt_state) => rt_state,
                 Err(err) => {
                     let _ = tx.send(CopilotStreamEvent::Error(err));
@@ -1263,17 +1305,34 @@ fn dispatch_assistant_turn(
         let _ = rt_state.harness.save_session_rkyv(&rt_state.session_path);
         let budget = rt_state.harness.context_usage(&config);
         let updated_cst = rt_state.host.current_cst_source().await;
+        let camera_commands = rt_state.host.drain_camera_commands();
         rt_state.last_synced_cst = updated_cst.clone();
         let _ = done_tx.send(TurnCompletionSync {
             budget,
             updated_cst,
+            camera_commands,
         });
     });
 
     dioxus_native::prelude::spawn(async move {
-        while let Some(event) = rx.recv().await {
+        loop {
+            let maybe_event = tokio::select! {
+                ev = rx.recv() => ev,
+                tick = tick_rx.recv() => {
+                    if tick.is_some() {
+                        elapsed_secs.set(turn_started.elapsed().as_secs());
+                    }
+                    continue;
+                }
+            };
+            let Some(event) = maybe_event else {
+                break;
+            };
             let mut app = state.write();
             match event {
+                CopilotStreamEvent::StatusUpdate { label } => {
+                    app.copilot.live_status_label = Some(label);
+                }
                 CopilotStreamEvent::ToolStarted { tool, detail } => {
                     app.copilot.active_tool_traces.push(ToolTraceEntry {
                         tool,
@@ -1391,8 +1450,12 @@ fn dispatch_assistant_turn(
                         is_user: false,
                         text: reply,
                         tool_traces: traces,
+                        traces_expanded: false,
+                        turn_elapsed_ms: Some(turn_started.elapsed().as_millis() as u64),
                     });
                     app.copilot.is_running = false;
+                    app.copilot.live_status_label = None;
+                    app.copilot.turn_started_at = None;
                 }
                 CopilotStreamEvent::Error(msg) => {
                     let traces = std::mem::take(&mut app.copilot.active_tool_traces);
@@ -1400,8 +1463,12 @@ fn dispatch_assistant_turn(
                         is_user: false,
                         text: format!("Error: {msg}"),
                         tool_traces: traces,
+                        traces_expanded: false,
+                        turn_elapsed_ms: Some(turn_started.elapsed().as_millis() as u64),
                     });
                     app.copilot.is_running = false;
+                    app.copilot.live_status_label = None;
+                    app.copilot.turn_started_at = None;
                 }
                 CopilotStreamEvent::Cancelled => {
                     let traces = std::mem::take(&mut app.copilot.active_tool_traces);
@@ -1409,11 +1476,16 @@ fn dispatch_assistant_turn(
                         is_user: false,
                         text: "Turn cancelled.".to_owned(),
                         tool_traces: traces,
+                        traces_expanded: false,
+                        turn_elapsed_ms: Some(turn_started.elapsed().as_millis() as u64),
                     });
                     app.copilot.is_running = false;
+                    app.copilot.live_status_label = None;
+                    app.copilot.turn_started_at = None;
                 }
             }
         }
+        tick_handle.abort();
 
         let sync = done_rx.await.ok();
         let mut app = state.write();
@@ -1423,17 +1495,31 @@ fn dispatch_assistant_turn(
                 sync.budget.limit_tokens,
                 sync.budget.compacted_count,
             );
+            let mut needs_redraw = false;
             match app.sync_document_from_assistant_cst(&sync.updated_cst) {
                 Ok(true) => {
-                    sync_bridge(&bridge.read(), &app);
+                    needs_redraw = true;
                 }
                 Ok(false) => {}
                 Err(err) => {
                     app.toast = Some((true, format!("CAD sync failed: {err}")));
                 }
             }
+            if app.copilot.settings.allow_assistant_camera_control
+                && !sync.camera_commands.is_empty()
+            {
+                for cmd in &sync.camera_commands {
+                    app.apply_assistant_camera_command(cmd);
+                }
+                needs_redraw = true;
+            }
+            if needs_redraw {
+                sync_bridge(&bridge.read(), &app);
+            }
         }
         app.copilot.is_running = false;
+        app.copilot.live_status_label = None;
+        app.copilot.turn_started_at = None;
         active_cancel.set(None);
     });
 }
@@ -1443,6 +1529,7 @@ fn dispatch_assistant_turn(
     mut state: Signal<StudioState>,
     _bridge: CopyValue<SharedViewportBridge>,
     _active_cancel: Signal<Option<Arc<AtomicBool>>>,
+    _elapsed_secs: Signal<u64>,
     prompt: String,
 ) {
     let mut app = state.write();
@@ -1455,7 +1542,7 @@ fn dispatch_assistant_turn(
 /// without blocking the Dioxus UI thread and persists `default.rkyv`.
 #[cfg(not(target_arch = "wasm32"))]
 fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
-    let (assistant_runtime, doc, doc_cst, workspace_root, config) = {
+    let (assistant_runtime, doc, doc_cst, workspace_root, active_view, config) = {
         let mut app = state.write();
         if app.copilot.is_running || app.copilot.is_compacting {
             return;
@@ -1463,12 +1550,14 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
         app.copilot.is_compacting = true;
         let (cfg, _) = app.copilot.settings.effective_llm_config();
         let workspace_root = app.assistant_workspace_root();
+        let active_view = app.build_axp_active_view_snapshot();
         let doc_cst = app.history.doc.to_canonical_text();
         (
             Arc::clone(&app.assistant_runtime),
             app.history.doc.clone(),
             doc_cst,
             workspace_root,
+            active_view,
             cfg,
         )
     };
@@ -1496,7 +1585,8 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
         let mut guard = assistant_runtime.lock().await;
         let outcome = async {
             let rt_state =
-                ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root).await?;
+                ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root, active_view)
+                    .await?;
             let report = rt_state
                 .harness
                 .compact_now(&config)
@@ -1611,7 +1701,7 @@ pub(crate) fn mask_api_key_write_only(key: &str, key_from_env: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::mask_api_key_write_only;
+    use super::{friendly_tool_label, mask_api_key_write_only};
 
     #[test]
     fn mask_api_key_write_only_reveals_only_last_four_chars() {
@@ -1622,5 +1712,54 @@ mod tests {
         assert_eq!(mask_api_key_write_only("abcd", false), "••••••••••••");
         assert_eq!(mask_api_key_write_only("", false), "(not set)");
         assert_eq!(mask_api_key_write_only("   ", true), "•••••••••••• (env)");
+    }
+
+    #[test]
+    fn friendly_tool_label_maps_capabilities_and_workers_cleanly() {
+        assert_eq!(
+            friendly_tool_label("calibr.doc.apply_cst"),
+            "Updating 3D model"
+        );
+        assert_eq!(
+            friendly_tool_label("run_tool:calibr.param.set"),
+            "Updating 3D model"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.material.assign"),
+            "Assigning material"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.sim.fea"),
+            "Running strength check"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.drawing.generate"),
+            "Generating 2D drawing"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.cam.generate"),
+            "Generating CNC toolpath"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.io.export"),
+            "Exporting 3D files"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.io.import"),
+            "Importing CAD file"
+        );
+        assert_eq!(
+            friendly_tool_label("calibr.view.camera"),
+            "Adjusted camera view"
+        );
+        assert_eq!(friendly_tool_label("read_state"), "Checking project");
+        assert_eq!(
+            friendly_tool_label("calibr.hygiene.audit"),
+            "Checking printability"
+        );
+        assert_eq!(
+            friendly_tool_label("Worker: Analyst & Mfg · Single objective only..."),
+            "Working on task"
+        );
     }
 }

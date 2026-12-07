@@ -5619,6 +5619,7 @@ fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
         width: 380.0,
         height: 596.0,
         open: true,
+        docked_right: true,
     };
     state.copilot.messages = vec![
         CopilotMessage {
@@ -5626,6 +5627,8 @@ fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
             text: "@selection Check DFM wall thickness and reinforce mounting flange to 18 mm."
                 .to_owned(),
             tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
         },
         CopilotMessage {
             is_user: false,
@@ -5640,6 +5643,8 @@ fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
                 summary: "18 faces checked · 0 critical warnings".to_owned(),
                 expanded: false,
             }],
+            traces_expanded: false,
+            turn_elapsed_ms: Some(1800),
         },
     ];
     for body in state.scene.bodies.values_mut() {
@@ -5678,6 +5683,7 @@ fn shot_a19_dark_assistant_settings() -> Result<ShotSpec, AppError> {
         width: 380.0,
         height: 596.0,
         open: true,
+        docked_right: true,
     };
     state.copilot.settings.active_profile_id = "ollama_cloud".to_owned();
     if let Some(profile) = state.copilot.settings.profiles.get_mut("ollama_cloud") {

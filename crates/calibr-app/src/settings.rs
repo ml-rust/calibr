@@ -21,8 +21,8 @@ pub const MIN_CONTEXT_WINDOW_TOKENS: usize = 4_096;
 /// Default context window size in tokens for local Ollama and Blazr profiles.
 const DEFAULT_LOCAL_CONTEXT_WINDOW_TOKENS: usize = 8_192;
 
-/// Default context window size in tokens for Ollama Cloud and Custom profiles.
-const DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS: usize = 32_768;
+/// Default compaction context budget in tokens for Ollama Cloud and Custom profiles (128k).
+const DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS: usize = 128_000;
 
 /// Default context window size in tokens for OpenAI profiles.
 const DEFAULT_OPENAI_CONTEXT_WINDOW_TOKENS: usize = 128_000;
@@ -135,7 +135,7 @@ fn non_empty_trimmed(value: Option<String>) -> Option<String> {
 /// Persisted geometry and open state of the floating copilot popup.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PopupGeometry {
-    /// Horizontal offset from the viewport left edge in logical pixels.
+    /// Horizontal offset from the viewport left edge in logical pixels (used when undocked).
     pub x: f32,
     /// Vertical offset from the viewport top edge in logical pixels.
     pub y: f32,
@@ -145,16 +145,20 @@ pub struct PopupGeometry {
     pub height: f32,
     /// Whether the floating popup is open.
     pub open: bool,
+    /// Whether the popup stays anchored flush to the right viewport edge (`right: 12px`).
+    #[serde(default = "default_true")]
+    pub docked_right: bool,
 }
 
 impl Default for PopupGeometry {
     fn default() -> Self {
         Self {
             x: 840.0,
-            y: 240.0,
-            width: 400.0,
-            height: 520.0,
+            y: 48.0,
+            width: 410.0,
+            height: 680.0,
             open: false,
+            docked_right: true,
         }
     }
 }
@@ -289,6 +293,9 @@ pub struct UserSettings {
     /// General Studio UI preferences and history.
     #[serde(default)]
     pub studio: StudioPreferences,
+    /// Whether the Assistant is permitted to adjust the 3D viewport camera via `calibr.view.camera`.
+    #[serde(default = "default_true")]
+    pub allow_assistant_camera_control: bool,
 }
 
 impl Default for UserSettings {
@@ -299,6 +306,7 @@ impl Default for UserSettings {
             profiles: default_profiles(),
             copilot_popup: PopupGeometry::default(),
             studio: StudioPreferences::default(),
+            allow_assistant_camera_control: default_true(),
         }
     }
 }
@@ -728,6 +736,10 @@ const fn default_dark_theme() -> bool {
     true
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 fn default_nav_preset() -> String {
     "calibr".to_owned()
 }
@@ -771,6 +783,7 @@ mod tests {
             width: 420.0,
             height: 580.0,
             open: true,
+            docked_right: false,
         };
         settings.studio.dark_theme = false;
         settings.studio.recent_files = vec!["/tmp/bracket.calibr".to_owned()];
@@ -813,6 +826,7 @@ mod tests {
             width: 120.0,
             height: 999.0,
             open: true,
+            docked_right: false,
         };
         geom.clamp_to_viewport(1280.0, 900.0);
         assert_eq!(geom.width, 300.0);
@@ -826,6 +840,7 @@ mod tests {
             width: 900.0,
             height: 100.0,
             open: false,
+            docked_right: false,
         };
         oversize.clamp_to_viewport(1280.0, 900.0);
         assert_eq!(oversize.width, 640.0);
@@ -839,6 +854,7 @@ mod tests {
             width: 400.0,
             height: 400.0,
             open: true,
+            docked_right: false,
         };
         tiny_viewport.clamp_to_viewport(200.0, 200.0);
         assert_eq!(tiny_viewport.x, 8.0);

@@ -1,6 +1,7 @@
 //! BYOK OpenAI-compatible LLM configuration, provider presets, and 6-meta-tool
 //! agent loop over [`CalibrAxpHost`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -473,6 +474,11 @@ impl LlmConfig {
 /// Real-time progress events emitted during a BYOK LLM copilot turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CopilotStreamEvent {
+    /// Concise plain-language current-step status update for the live UI ticker.
+    StatusUpdate {
+        /// Human-readable status label (e.g. `"Planning..."`, `"Building 3D geometry..."`).
+        label: String,
+    },
     /// A meta-tool invocation has started.
     ToolStarted {
         /// Tool label being invoked (e.g. `read_state` or `run_tool:calibr.review.drawing`).
@@ -796,6 +802,365 @@ pub(crate) fn emit_stream_event(
     }
 }
 
+/// Maps a streaming OpenAI function name to a concise plain-language status label.
+pub(crate) fn streaming_tool_status_label(tool_name: &str) -> &'static str {
+    let trimmed = tool_name.trim();
+    match trimmed {
+        "calibr_doc_apply_cst"
+        | "calibr.doc.apply_cst"
+        | "calibr_feature_extrude"
+        | "calibr_feature_hole"
+        | "calibr_feature_fillet"
+        | "calibr_param_set" => "Building 3D geometry...",
+        "calibr_sim_fea" | "calibr_sim_cfd" | "calibr_sim_mbd" => "Preparing strength check...",
+        "calibr_io_export" => "Preparing 3D export...",
+        "calibr_material_assign" => "Selecting material...",
+        "calibr_hygiene_audit"
+        | "calibr_review_tooling"
+        | "calibr_review_drawing"
+        | "calibr_tutor_diagnose" => "Checking printability...",
+        "calibr_drawing_generate" => "Preparing 2D drawing...",
+        "calibr_cam_generate" => "Preparing CNC toolpath...",
+        "delegate_worker" => "Delegating engineering task...",
+        _ => "Preparing action...",
+    }
+}
+
+fn emit_status_if_changed(
+    tx: Option<&UnboundedSender<CopilotStreamEvent>>,
+    last_status: &mut Option<&'static str>,
+    label: &'static str,
+) {
+    if *last_status != Some(label) {
+        *last_status = Some(label);
+        emit_stream_event(
+            tx,
+            CopilotStreamEvent::StatusUpdate {
+                label: label.to_owned(),
+            },
+        );
+    }
+}
+
+#[derive(Debug, Default)]
+struct SseToolCallAcc {
+    id: Option<String>,
+    kind: String,
+    name: String,
+    arguments: String,
+}
+
+fn process_sse_line(
+    line: &str,
+    content_acc: &mut String,
+    has_content: &mut bool,
+    tool_calls: &mut BTreeMap<usize, SseToolCallAcc>,
+    usage: &mut Option<LlmUsage>,
+    last_status: &mut Option<&'static str>,
+    tx: Option<&UnboundedSender<CopilotStreamEvent>>,
+) -> bool {
+    let trimmed = line.trim_end_matches('\r').trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return false;
+    }
+    let Some(raw_data) = trimmed.strip_prefix("data:") else {
+        return false;
+    };
+    let data = raw_data.trim();
+    if data.is_empty() {
+        return false;
+    }
+    if data == "[DONE]" {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    if let Some(usage_val) = val.get("usage").filter(|v| v.is_object())
+        && let Ok(parsed_usage) = serde_json::from_value::<LlmUsage>(usage_val.clone())
+    {
+        *usage = Some(parsed_usage);
+    }
+    let Some(delta) = val
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("delta"))
+    else {
+        return false;
+    };
+
+    let has_reasoning = delta
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        || delta
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    if has_reasoning {
+        emit_status_if_changed(tx, last_status, "Thinking through design...");
+    }
+
+    if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
+        for item in tc_arr {
+            let idx = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let entry = tool_calls.entry(idx).or_insert_with(|| SseToolCallAcc {
+                id: None,
+                kind: default_function_type(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+            if let Some(id) = item.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                entry.id = Some(id.to_owned());
+            }
+            if let Some(kind) = item.get("type").and_then(Value::as_str)
+                && !kind.is_empty()
+            {
+                entry.kind = kind.to_owned();
+            }
+            if let Some(func) = item.get("function") {
+                if let Some(name_part) = func.get("name").and_then(Value::as_str)
+                    && !name_part.is_empty()
+                {
+                    entry.name.push_str(name_part);
+                    let status_label = streaming_tool_status_label(&entry.name);
+                    emit_status_if_changed(tx, last_status, status_label);
+                }
+                if let Some(args_part) = func.get("arguments").and_then(Value::as_str) {
+                    entry.arguments.push_str(args_part);
+                }
+            }
+        }
+    }
+
+    if let Some(content_part) = delta.get("content").and_then(Value::as_str)
+        && !content_part.is_empty()
+    {
+        *has_content = true;
+        content_acc.push_str(content_part);
+        if tool_calls.is_empty() {
+            emit_status_if_changed(tx, last_status, "Writing reply...");
+        }
+    }
+
+    false
+}
+
+/// Reads an OpenAI-compatible `text/event-stream` SSE response incrementally,
+/// enforcing `max_bytes` and checking `cancel` between chunks.
+async fn read_sse_chat_completion(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    tx: Option<&UnboundedSender<CopilotStreamEvent>>,
+) -> Result<ChatCompletionsResponse, CalibrAxpError> {
+    let mut total_bytes: usize = 0;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut content_acc = String::new();
+    let mut has_content = false;
+    let mut tool_calls: BTreeMap<usize, SseToolCallAcc> = BTreeMap::new();
+    let mut usage: Option<LlmUsage> = None;
+    let mut last_status: Option<&'static str> = None;
+    let mut done = false;
+
+    while !done {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CalibrAxpError::Cancelled);
+        }
+        let next_chunk = resp
+            .chunk()
+            .await
+            .map_err(|err| CalibrAxpError::Llm(format!("failed to read SSE stream: {err}")))?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CalibrAxpError::Cancelled);
+        }
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > max_bytes {
+            return Err(CalibrAxpError::Llm(format!(
+                "HTTP response body exceeds {max_bytes} byte limit"
+            )));
+        }
+
+        let mut start = 0;
+        for (idx, &byte) in chunk.iter().enumerate() {
+            if byte == b'\n' {
+                line_buf.extend_from_slice(&chunk[start..idx]);
+                start = idx + 1;
+                let line = String::from_utf8_lossy(&line_buf);
+                let finished = process_sse_line(
+                    &line,
+                    &mut content_acc,
+                    &mut has_content,
+                    &mut tool_calls,
+                    &mut usage,
+                    &mut last_status,
+                    tx,
+                );
+                line_buf.clear();
+                if finished {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if !done && start < chunk.len() {
+            line_buf.extend_from_slice(&chunk[start..]);
+        }
+    }
+
+    if !done && !line_buf.is_empty() {
+        let line = String::from_utf8_lossy(&line_buf);
+        let _ = process_sse_line(
+            &line,
+            &mut content_acc,
+            &mut has_content,
+            &mut tool_calls,
+            &mut usage,
+            &mut last_status,
+            tx,
+        );
+    }
+
+    let assembled_calls = if tool_calls.is_empty() {
+        None
+    } else {
+        Some(
+            tool_calls
+                .into_values()
+                .map(|acc| IncomingToolCall {
+                    id: acc.id,
+                    kind: if acc.kind.is_empty() {
+                        default_function_type()
+                    } else {
+                        acc.kind
+                    },
+                    function: IncomingFunctionCall {
+                        name: acc.name,
+                        arguments: Value::String(acc.arguments),
+                    },
+                })
+                .collect(),
+        )
+    };
+
+    Ok(ChatCompletionsResponse {
+        choices: vec![ChatChoice {
+            message: AssistantMessage {
+                content: if has_content { Some(content_acc) } else { None },
+                tool_calls: assembled_calls,
+            },
+        }],
+        usage,
+    })
+}
+
+/// Sends a `/chat/completions` request with `"stream": true` when `tx.is_some()`,
+/// parsing SSE (`text/event-stream`) incrementally or falling back to standard JSON
+/// when the server returns `application/json`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_chat_completion_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    auth_key: Option<&str>,
+    config: &LlmConfig,
+    messages: &[Value],
+    tools: &[Value],
+    cancel: &AtomicBool,
+    tx: Option<&UnboundedSender<CopilotStreamEvent>>,
+) -> Result<ChatCompletionsResponse, CalibrAxpError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CalibrAxpError::Cancelled);
+    }
+
+    let mut body = json!({
+        "model": config.model,
+        "temperature": config.temperature,
+        "messages": messages,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if !tools.is_empty() {
+            obj.insert("tools".to_owned(), Value::Array(tools.to_vec()));
+        }
+        if tx.is_some() {
+            obj.insert("stream".to_owned(), Value::Bool(true));
+        }
+    }
+
+    let mut req = client.post(endpoint).json(&body);
+    if let Some(key) = auth_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            let axp_err = CalibrAxpError::Llm(format!("HTTP request failed: {err}"));
+            emit_stream_event(tx, CopilotStreamEvent::Error(axp_err.to_string()));
+            return Err(axp_err);
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let raw_text = match read_bounded_body(resp, MAX_HTTP_BODY_BYTES).await {
+            Ok(text) => text,
+            Err(err) => {
+                emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
+                return Err(err);
+            }
+        };
+        let err = CalibrAxpError::Llm(format!(
+            "LLM endpoint `{endpoint}` returned HTTP {status}: {}",
+            truncate_preview(&raw_text, 512)
+        ));
+        emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
+        return Err(err);
+    }
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        match read_sse_chat_completion(resp, MAX_HTTP_BODY_BYTES, cancel, tx).await {
+            Ok(parsed) => Ok(parsed),
+            Err(CalibrAxpError::Cancelled) => Err(CalibrAxpError::Cancelled),
+            Err(err) => {
+                emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
+                Err(err)
+            }
+        }
+    } else {
+        let raw_text = match read_bounded_body(resp, MAX_HTTP_BODY_BYTES).await {
+            Ok(text) => text,
+            Err(err) => {
+                emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
+                return Err(err);
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CalibrAxpError::Cancelled);
+        }
+        serde_json::from_str::<ChatCompletionsResponse>(&raw_text).map_err(|err| {
+            let axp_err = CalibrAxpError::Llm(format!("invalid chat completion JSON: {err}"));
+            emit_stream_event(tx, CopilotStreamEvent::Error(axp_err.to_string()));
+            axp_err
+        })
+    }
+}
+
 pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let preview: String = chars.by_ref().take(max_chars).collect();
@@ -1031,53 +1396,17 @@ impl CalibrAxpHost {
                 return Err(CalibrAxpError::Cancelled);
             }
 
-            let body = json!({
-                "model": config.model,
-                "temperature": config.temperature,
-                "messages": messages,
-                "tools": tools,
-            });
-
-            let mut req = client.post(&endpoint).json(&body);
-            if let Some(key) = auth_key {
-                req = req.bearer_auth(key);
-            }
-
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(err) => {
-                    let axp_err = CalibrAxpError::Llm(format!("HTTP request failed: {err}"));
-                    emit_stream_event(tx, CopilotStreamEvent::Error(axp_err.to_string()));
-                    return Err(axp_err);
-                }
-            };
-
-            let status = resp.status();
-            let raw_text = match read_bounded_body(resp, MAX_HTTP_BODY_BYTES).await {
-                Ok(text) => text,
-                Err(err) => {
-                    emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
-                    return Err(err);
-                }
-            };
-
-            if !status.is_success() {
-                let err = CalibrAxpError::Llm(format!(
-                    "LLM endpoint `{endpoint}` returned HTTP {status}: {}",
-                    truncate_preview(&raw_text, 512)
-                ));
-                emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
-                return Err(err);
-            }
-
-            let parsed: ChatCompletionsResponse = match serde_json::from_str(&raw_text) {
+            let parsed = match send_chat_completion_request(
+                &client, &endpoint, auth_key, config, &messages, &tools, cancel, tx,
+            )
+            .await
+            {
                 Ok(p) => p,
-                Err(err) => {
-                    let axp_err =
-                        CalibrAxpError::Llm(format!("invalid chat completion JSON: {err}"));
-                    emit_stream_event(tx, CopilotStreamEvent::Error(axp_err.to_string()));
-                    return Err(axp_err);
+                Err(CalibrAxpError::Cancelled) => {
+                    emit_stream_event(tx, CopilotStreamEvent::Cancelled);
+                    return Err(CalibrAxpError::Cancelled);
                 }
+                Err(err) => return Err(err),
             };
 
             if parsed.usage.is_some() {

@@ -80,6 +80,172 @@ pub struct SelectionSummary {
     pub entity_labels: Vec<String>,
 }
 
+fn default_profile_name() -> String {
+    "MCAD".to_owned()
+}
+
+fn default_viewer_name() -> String {
+    "3D Viewport".to_owned()
+}
+
+fn default_workspace_name() -> String {
+    "Modeling".to_owned()
+}
+
+fn default_shading_name() -> String {
+    "ShadedWithEdges".to_owned()
+}
+
+fn default_view_label() -> String {
+    "Isometric".to_owned()
+}
+
+fn default_projection_name() -> String {
+    "Perspective".to_owned()
+}
+
+const fn default_eye_mm() -> [f64; 3] {
+    [120.0, -120.0, 100.0]
+}
+
+const fn default_up_vec() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+fn parse_vec3_json(val: &Value, keys: &[&str]) -> Option<[f64; 3]> {
+    for key in keys {
+        if let Some(arr) = val.get(*key).and_then(Value::as_array)
+            && arr.len() == 3
+        {
+            let x = arr[0].as_f64()?;
+            let y = arr[1].as_f64()?;
+            let z = arr[2].as_f64()?;
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                return Some([x, y, z]);
+            }
+        }
+    }
+    None
+}
+
+/// Live Studio viewport, workspace profile, viewer mode, and active UI state published to `state://viewport/camera`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveViewSnapshot {
+    /// Active workspace profile (`"MCAD"`, `"Maker"`, `"Drafting 2D"`, `"Sim / CAM"`, `"Viz"`).
+    #[serde(default = "default_profile_name")]
+    pub profile: String,
+    /// Active workbench tab (`"Modeling"`, `"Surface"`, `"Sketch"`, `"Assembly"`,
+    /// `"Drawing"`, `"SheetMetal"`, `"Simulation"`, `"Inspect"`).
+    #[serde(default = "default_workspace_name")]
+    pub workspace: String,
+    /// Active canvas/viewer type (`"3D Viewport"`, `"2D Sketch"`, `"2D Drawing Sheet"`,
+    /// `"Sheet Metal Flat Pattern"`, `"Simulation Contours"`, `"Inspection View"`).
+    #[serde(default = "default_viewer_name")]
+    pub active_viewer: String,
+    /// Active viewport shading mode (e.g. `"ShadedWithEdges"`, `"Shaded"`, `"Wireframe"`,
+    /// `"XRay"`, `"Technical"`).
+    #[serde(default = "default_shading_name")]
+    pub shading: String,
+    /// Canonical or inferred camera orientation label (`"Isometric"`, `"Front"`, `"Back"`,
+    /// `"Left"`, `"Right"`, `"Top"`, `"Bottom"`, `"Custom"`).
+    #[serde(default = "default_view_label")]
+    pub view_label: String,
+    /// Active camera projection mode (`"Perspective"` or `"Orthographic"`).
+    #[serde(default = "default_projection_name")]
+    pub projection: String,
+    /// Active section cut plane description (e.g. `"YZ @ 0.0 mm"`), if enabled.
+    #[serde(default)]
+    pub section_plane: Option<String>,
+    /// Assembly exploded view percentage (`0.0..=100.0`).
+    #[serde(default)]
+    pub exploded_pct: f32,
+    /// Currently open contextual inspector panel name (e.g. `"ExplodedView"`), if any.
+    #[serde(default)]
+    pub open_panel: Option<String>,
+    /// Remaining degrees of freedom of the active 2D sketch, if editing a sketch.
+    #[serde(default)]
+    pub active_sketch_dof: Option<usize>,
+    /// Active simulation study name, if configured or open.
+    #[serde(default)]
+    pub active_sim_study: Option<String>,
+    /// Active 2D drawing sheet name, if a drawing sheet is active.
+    #[serde(default)]
+    pub active_drawing_sheet: Option<String>,
+    /// Camera eye position in world millimeters `[x, y, z]`.
+    #[serde(default = "default_eye_mm")]
+    pub eye_mm: [f64; 3],
+    /// Camera look-at target position in world millimeters `[x, y, z]`.
+    #[serde(default)]
+    pub target_mm: [f64; 3],
+    /// Camera up unit vector `[x, y, z]`.
+    #[serde(default = "default_up_vec")]
+    pub up: [f64; 3],
+}
+
+impl Default for ActiveViewSnapshot {
+    fn default() -> Self {
+        Self {
+            profile: default_profile_name(),
+            workspace: default_workspace_name(),
+            active_viewer: default_viewer_name(),
+            shading: default_shading_name(),
+            view_label: default_view_label(),
+            projection: default_projection_name(),
+            section_plane: None,
+            exploded_pct: 0.0,
+            open_panel: None,
+            active_sketch_dof: None,
+            active_sim_study: None,
+            active_drawing_sheet: None,
+            eye_mm: default_eye_mm(),
+            target_mm: [0.0, 0.0, 0.0],
+            up: default_up_vec(),
+        }
+    }
+}
+
+impl ActiveViewSnapshot {
+    /// Builds an [`ActiveViewSnapshot`] initialized from a [`ViewportHost::camera_snapshot`] JSON object.
+    #[must_use]
+    pub fn from_viewport_json(val: &Value) -> Self {
+        let mut snap = Self::default();
+        if let Some(eye) = parse_vec3_json(val, &["eye_mm", "eye"]) {
+            snap.eye_mm = eye;
+        }
+        if let Some(target) = parse_vec3_json(val, &["target_mm", "target"]) {
+            snap.target_mm = target;
+        }
+        if let Some(up) = parse_vec3_json(val, &["up"]) {
+            snap.up = up;
+        }
+        snap
+    }
+}
+
+/// Queued camera adjustment emitted by `calibr.view.camera` for the UI host to execute.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraCommand {
+    /// Optional standard view preset (`"iso"`, `"front"`, `"back"`, `"left"`, `"right"`,
+    /// `"top"`, `"bottom"`, `"fit"`).
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Optional relative horizontal orbit angle in degrees.
+    #[serde(default)]
+    pub orbit_yaw_deg: Option<f64>,
+    /// Optional relative vertical orbit angle in degrees.
+    #[serde(default)]
+    pub orbit_pitch_deg: Option<f64>,
+    /// Optional zoom multiplier (`> 1.0` zooms in, `< 1.0` zooms out, clamped to `0.2..=5.0`).
+    #[serde(default)]
+    pub zoom_factor: Option<f64>,
+    /// Optional target body identifier to frame/focus in the viewport.
+    #[serde(default)]
+    pub focus_body_id: Option<u64>,
+    /// Optional short explanation of why the camera was adjusted.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Live status summary of the parametric and simulation solvers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SolverStatus {
@@ -210,6 +376,7 @@ pub(crate) struct SessionInner {
     pub(crate) revision: u64,
     pub(crate) drawing_sheet: Option<DrawingSheet>,
     pub(crate) selection_summary: SelectionSummary,
+    pub(crate) active_view: ActiveViewSnapshot,
     pub(crate) solver_status: SolverStatus,
     pub(crate) viewport: Arc<dyn ViewportHost>,
     pub(crate) config: EvaluatorConfig,
@@ -241,6 +408,7 @@ pub(crate) struct StateSnapshots {
 #[derive(Clone)]
 pub struct CadSessionEngine {
     pub(crate) inner: Arc<Mutex<SessionInner>>,
+    pub(crate) camera_commands: Arc<std::sync::Mutex<Vec<CameraCommand>>>,
     pub(crate) state_store: HostStateStore,
 }
 
@@ -275,6 +443,10 @@ impl CadSessionEngine {
             }
         };
 
+        let viewport_host: Arc<dyn ViewportHost> =
+            viewport.unwrap_or_else(|| Arc::new(HeadlessViewportHost));
+        let active_view = ActiveViewSnapshot::from_viewport_json(&viewport_host.camera_snapshot());
+
         let inner = SessionInner {
             doc,
             sketches,
@@ -283,8 +455,9 @@ impl CadSessionEngine {
             revision: 0,
             drawing_sheet: None,
             selection_summary: SelectionSummary::default(),
+            active_view,
             solver_status,
-            viewport: viewport.unwrap_or_else(|| Arc::new(HeadlessViewportHost)),
+            viewport: viewport_host,
             config,
             active_config: None,
             next_undo_seq: 1,
@@ -299,6 +472,7 @@ impl CadSessionEngine {
 
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            camera_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
             state_store,
         })
     }
@@ -369,6 +543,128 @@ impl CadSessionEngine {
             build_snapshots(&guard)
         };
         publish_snapshots(&self.state_store, snapshots);
+    }
+
+    /// Updates the active viewport/UI view snapshot and republishes `state://viewport/camera`.
+    pub async fn set_active_view(&self, view: ActiveViewSnapshot) {
+        let snapshots = {
+            let mut guard = self.inner.lock().await;
+            guard.active_view = view;
+            build_snapshots(&guard)
+        };
+        publish_snapshots(&self.state_store, snapshots);
+    }
+
+    /// Drains and returns all queued [`CameraCommand`] items emitted by `calibr.view.camera`.
+    pub fn drain_camera_commands(&self) -> Vec<CameraCommand> {
+        let mut guard = self
+            .camera_commands
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    /// Validates and queues a [`CameraCommand`], updates `active_view.view_label` if applicable,
+    /// and republishes `state://viewport/camera`.
+    pub async fn apply_camera_command(
+        &self,
+        mut cmd: CameraCommand,
+    ) -> Result<Value, CalibrAxpError> {
+        let mut new_label: Option<&'static str> = None;
+        if let Some(ref raw_preset) = cmd.preset {
+            let norm = raw_preset.trim().to_ascii_lowercase();
+            let label = match norm.as_str() {
+                "iso" => Some("Isometric"),
+                "front" => Some("Front"),
+                "back" => Some("Back"),
+                "left" => Some("Left"),
+                "right" => Some("Right"),
+                "top" => Some("Top"),
+                "bottom" => Some("Bottom"),
+                "fit" => None,
+                other => {
+                    return Err(CalibrAxpError::InvalidInput(format!(
+                        "unsupported camera preset `{other}`; expected iso, front, back, left, right, top, bottom, or fit"
+                    )));
+                }
+            };
+            cmd.preset = Some(norm);
+            new_label = label;
+        }
+
+        if let Some(yaw) = cmd.orbit_yaw_deg
+            && !yaw.is_finite()
+        {
+            return Err(CalibrAxpError::InvalidInput(
+                "orbit_yaw_deg must be finite".to_owned(),
+            ));
+        }
+        if let Some(pitch) = cmd.orbit_pitch_deg
+            && !pitch.is_finite()
+        {
+            return Err(CalibrAxpError::InvalidInput(
+                "orbit_pitch_deg must be finite".to_owned(),
+            ));
+        }
+        if let Some(zoom) = cmd.zoom_factor {
+            if !zoom.is_finite() || zoom <= 0.0 {
+                return Err(CalibrAxpError::InvalidInput(
+                    "zoom_factor must be finite and positive".to_owned(),
+                ));
+            }
+            cmd.zoom_factor = Some(zoom.clamp(0.2, 5.0));
+        }
+        if let Some(bid) = cmd.focus_body_id
+            && bid == 0
+        {
+            return Err(CalibrAxpError::InvalidInput(
+                "focus_body_id must be >= 1".to_owned(),
+            ));
+        }
+
+        if cmd.preset.is_none()
+            && cmd.orbit_yaw_deg.is_none()
+            && cmd.orbit_pitch_deg.is_none()
+            && cmd.zoom_factor.is_none()
+            && cmd.focus_body_id.is_none()
+        {
+            return Err(CalibrAxpError::InvalidInput(
+                "calibr.view.camera requires at least one of preset, orbit_yaw_deg, orbit_pitch_deg, zoom_factor, or focus_body_id".to_owned(),
+            ));
+        }
+
+        {
+            let mut q = self
+                .camera_commands
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            q.push(cmd.clone());
+        }
+
+        let viewport_snapshot = {
+            let mut guard = self.inner.lock().await;
+            if let Some(label) = new_label {
+                guard.active_view.view_label = label.to_owned();
+            } else if cmd.orbit_yaw_deg.is_some() || cmd.orbit_pitch_deg.is_some() {
+                guard.active_view.view_label = "Custom".to_owned();
+            }
+            serde_json::to_value(&guard.active_view).unwrap_or_else(|_| json!({}))
+        };
+        self.state_store.set(
+            STATE_URI_VIEWPORT_CAMERA,
+            "application/json",
+            viewport_snapshot,
+        );
+
+        Ok(json!({
+            "applied": true,
+            "preset": cmd.preset,
+            "orbit_yaw_deg": cmd.orbit_yaw_deg,
+            "orbit_pitch_deg": cmd.orbit_pitch_deg,
+            "zoom_factor": cmd.zoom_factor,
+            "focus_body_id": cmd.focus_body_id,
+            "reason": cmd.reason,
+        }))
     }
 
     /// Sets the active workspace root used to populate `state://workspace/files` and
@@ -1208,61 +1504,93 @@ impl CadSessionEngine {
         output_path: &Path,
         body_id: Option<u64>,
     ) -> Result<usize, CalibrAxpError> {
-        let body_state = {
+        let body_states: Vec<_> = {
             let guard = self.inner.lock().await;
             let eval = guard.evaluation.as_ref().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available to export".to_string(),
                 )
             })?;
-            let target = match body_id {
-                Some(id) => eval.bodies.get(&BodyId(id)).cloned(),
-                None => eval.bodies.values().next().cloned(),
-            };
-            target.ok_or_else(|| {
-                CalibrAxpError::InvalidInput("requested body_id not found for export".to_string())
-            })?
+            match body_id {
+                Some(id) => {
+                    let found = eval.bodies.get(&BodyId(id)).cloned().ok_or_else(|| {
+                        CalibrAxpError::InvalidInput(
+                            "requested body_id not found for export".to_string(),
+                        )
+                    })?;
+                    vec![found]
+                }
+                None => {
+                    let all: Vec<_> = eval.bodies.values().cloned().collect();
+                    if all.is_empty() {
+                        return Err(CalibrAxpError::InvalidInput(
+                            "no evaluated 3D bodies available to export".to_string(),
+                        ));
+                    }
+                    all
+                }
+            }
         };
 
         let fmt = format.trim().to_ascii_lowercase();
         let path_owned = output_path.to_path_buf();
 
         let byte_len = tokio::task::spawn_blocking(move || -> Result<usize, CalibrAxpError> {
+            let tessellate_all = || -> Result<Vec<IoMesh>, CalibrAxpError> {
+                let mut meshes = Vec::with_capacity(body_states.len());
+                for bs in &body_states {
+                    meshes.push(IoMesh::from_solid(
+                        bs.name.clone(),
+                        &bs.solid.model,
+                        bs.solid.solid,
+                        TessellationLod::Fine,
+                        None,
+                    )?);
+                }
+                Ok(meshes)
+            };
+
             let bytes = match fmt.as_str() {
                 "stl" => {
-                    let mesh = IoMesh::from_solid(
-                        body_state.name.clone(),
-                        &body_state.solid.model,
-                        body_state.solid.solid,
-                        TessellationLod::Fine,
-                        None,
-                    )?;
-                    export_stl_binary(&mesh)?
+                    let meshes = tessellate_all()?;
+                    if meshes.len() == 1 {
+                        export_stl_binary(&meshes[0])?
+                    } else {
+                        let mut positions = Vec::new();
+                        let mut triangles = Vec::new();
+                        for mesh in meshes {
+                            let base = positions.len();
+                            positions.extend_from_slice(&mesh.positions);
+                            for tri in mesh.triangles {
+                                triangles.push([tri[0] + base, tri[1] + base, tri[2] + base]);
+                            }
+                        }
+                        let combined = IoMesh {
+                            name: "CalibrAssembly".to_string(),
+                            positions,
+                            normals: None,
+                            triangles,
+                            triangle_faces: Vec::new(),
+                            color: None,
+                            uvs: Vec::new(),
+                            material: None,
+                        };
+                        export_stl_binary(&combined)?
+                    }
                 }
                 "obj" => {
-                    let mesh = IoMesh::from_solid(
-                        body_state.name.clone(),
-                        &body_state.solid.model,
-                        body_state.solid.solid,
-                        TessellationLod::Fine,
-                        None,
-                    )?;
-                    export_obj(&[mesh])?.into_bytes()
+                    let meshes = tessellate_all()?;
+                    export_obj(&meshes)?.into_bytes()
                 }
                 "3mf" => {
-                    let mesh = IoMesh::from_solid(
-                        body_state.name.clone(),
-                        &body_state.solid.model,
-                        body_state.solid.solid,
-                        TessellationLod::Fine,
-                        None,
-                    )?;
-                    export_3mf(&[mesh], &ThreeMfConfig::default())?
+                    let meshes = tessellate_all()?;
+                    export_3mf(&meshes, &ThreeMfConfig::default())?
                 }
                 "step" | "stp" => {
+                    let primary = &body_states[0];
                     let text = export_solid_step(
-                        &body_state.solid.model,
-                        body_state.solid.solid,
+                        &primary.solid.model,
+                        primary.solid.solid,
                         &StepExportConfig::default(),
                     )?;
                     text.into_bytes()
@@ -1655,7 +1983,7 @@ pub(crate) fn build_snapshots(inner: &SessionInner) -> StateSnapshots {
     let drawing_review = serde_json::to_value(&drawing_report).unwrap_or_else(|_| json!({}));
 
     let solver_status = serde_json::to_value(&inner.solver_status).unwrap_or_else(|_| json!({}));
-    let viewport_camera = inner.viewport.camera_snapshot();
+    let viewport_camera = serde_json::to_value(&inner.active_view).unwrap_or_else(|_| json!({}));
     let document_history = build_document_history_value(inner);
     let workspace_files = match &inner.workspace_root {
         Some(root) => scan_workspace_cad_files(root, root),

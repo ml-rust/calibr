@@ -13,7 +13,7 @@ use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 
-use crate::components::copilot::CopilotDrawer;
+use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
@@ -210,17 +210,26 @@ pub fn Viewport() -> Element {
                 let mut next = active_drag.start_geom;
                 match active_drag.mode {
                     PopupDragMode::Move => {
-                        next.x += dx;
+                        let base_x = if active_drag.start_geom.docked_right {
+                            (vp_w - active_drag.start_geom.width - 12.0).max(12.0)
+                        } else {
+                            active_drag.start_geom.x
+                        };
+                        next.x = base_x + dx;
                         next.y += dy;
+                        next.docked_right = (next.x + next.width + 24.0) >= vp_w;
                     }
                     PopupDragMode::ResizeBottomRight => {
                         next.width += dx;
                         next.height += dy;
+                        next.docked_right = false;
                     }
                     PopupDragMode::ResizeLeft => {
                         let clamped_w = (active_drag.start_geom.width - dx).clamp(300.0, 640.0);
                         let applied_dx = active_drag.start_geom.width - clamped_w;
-                        next.x = active_drag.start_geom.x + applied_dx;
+                        if !active_drag.start_geom.docked_right {
+                            next.x = active_drag.start_geom.x + applied_dx;
+                        }
                         next.width = clamped_w;
                     }
                     PopupDragMode::ResizeBottom => {
@@ -714,10 +723,13 @@ pub fn Viewport() -> Element {
             }
 
             // Top-right HUD pills (Shading dropdown, Persp/Ortho, Fit, Iso)
-            div { class: "vp-hud-top-right",
+            div {
+                class: "vp-hud-top-right",
+                onmousedown: move |evt| evt.stop_propagation(),
                 div { style: "display: flex; flex-direction: row; gap: 6px; align-items: center;",
                     button {
                         class: "hud-pill",
+                        onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
                             app.active_mode_pill_open = !app.active_mode_pill_open;
@@ -728,6 +740,7 @@ pub fn Viewport() -> Element {
                     }
                     button {
                         class: "hud-pill mono",
+                        onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
                             app.toggle_projection();
@@ -737,6 +750,7 @@ pub fn Viewport() -> Element {
                     }
                     button {
                         class: "hud-pill",
+                        onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
                             let _ = app.fit_all();
@@ -746,6 +760,7 @@ pub fn Viewport() -> Element {
                     }
                     button {
                         class: "hud-pill",
+                        onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
                             app.snap_view(StandardView::Isometric);
@@ -756,7 +771,9 @@ pub fn Viewport() -> Element {
                 }
 
                 if mode_open {
-                    div { class: "hud-dropdown",
+                    div {
+                        class: "hud-dropdown",
+                        onmousedown: move |evt| evt.stop_propagation(),
                         for mode in ALL_SHADING_MODES {
                             button {
                                 key: "{shading_label(mode)}",
@@ -765,6 +782,7 @@ pub fn Viewport() -> Element {
                                 } else {
                                     "hud-dropdown-item"
                                 },
+                                onmousedown: move |evt| evt.stop_propagation(),
                                 onclick: move |_| {
                                     let mut app = state.write();
                                     app.set_shading_mode(mode);

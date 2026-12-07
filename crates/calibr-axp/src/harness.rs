@@ -14,14 +14,15 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::engine::{
     STATE_URI_DOCUMENT_HISTORY, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
-    STATE_URI_SOLVER_STATUS,
+    STATE_URI_SOLVER_STATUS, STATE_URI_VIEWPORT_CAMERA,
 };
 use crate::error::CalibrAxpError;
 use crate::llm::{
     ChatCompletionsResponse, CopilotStreamEvent, DEFAULT_RUN_TOOL_WAIT_MS, HTTP_CHAT_TIMEOUT,
     LlmChatResponse, LlmConfig, LlmUsage, MAX_HTTP_BODY_BYTES, MAX_STREAM_PREVIEW_CHARS,
     build_http_client, emit_stream_event, format_arguments_string, parse_tool_arguments,
-    read_bounded_body, resolve_tool_call_id, truncate_preview, validate_base_url,
+    read_bounded_body, resolve_tool_call_id, send_chat_completion_request, truncate_preview,
+    validate_base_url,
 };
 use crate::meta_tools::CalibrAxpHost;
 use crate::provider::CALIBR_CAPABILITY_NAMES;
@@ -33,7 +34,7 @@ const AUTONOMOUS_EXCLUDED_CAPABILITY: &str = "calibr.doc.reset";
 pub const WORKER_MAX_ROUNDS: usize = 4;
 
 /// Shared maximum number of tool calls permitted across a single user turn (including workers).
-pub const SHARED_TURN_TOOL_BUDGET: usize = 12;
+pub const SHARED_TURN_TOOL_BUDGET: usize = 20;
 
 /// Context utilization percentage at which automatic compaction triggers.
 pub const COMPACTION_TRIGGER_PERCENT: usize = 80;
@@ -53,27 +54,36 @@ const FIXED_SCHEMA_OVERHEAD_TOKENS: usize = 420;
 /// Built-in Calibr CAD engineering skill prompt teaching exact `.calibr` CST primitives,
 /// A-to-Z tool order, and mandatory live tool execution.
 pub const CALIBR_CAD_SKILL: &str = "\
-Calibr CAD/FEA/CFD/MBD/Drawing/CAM assistant. Use typed tools directly (1-2 rounds), or `delegate_worker` (`modeler`|`analyst_and_mfg`).
-Rules:
-1. NEVER print raw `.calibr` CST blocks in chat; ALWAYS call `calibr_doc_apply_cst` (`dry_run: false` unless preview requested).
-2. Always include units (`20 mm`). Order: `calibr_doc_apply_cst`->`param_set`->`material_assign`->`hygiene_audit`->`sim_fea`/`cfd`/`mbd`->`drawing_generate`->`cam_generate`->`io_export`.
-CST syntax:
+Calibr CAD assistant. Use tools or delegate_worker (modeler|analyst_and_mfg).
+1. Consult first on open-ended requests or pure questions; do NOT mutate until specs are given/confirmed.
+2. Never print CST; call calibr_doc_apply_cst (dry_run:false, skip dry runs). Put mm on EVERY number/point, 1 key=value/line.
+3. Never put 2 boxes on 1 body. Use distinct body IDs or ONE extrude polygon (plane=\"yz\"/\"xz\"/\"xy\"). On plane=\"xz\" (-Y normal), cut needs symmetric=true and origin_uv=(x,z).
+CST:
 calibr 1
 units mm
 lifecycle in_work
-param w = 60 mm
-body 1 \"Block\"
-feature 1 box \"Base\" body=1 { origin = (0 mm, 0 mm, 0 mm) width = w depth = 40 mm height = 20 mm }
-feature 2 cylinder \"Boss\" body=1 deps=1 { plane = xy@20 mm center = [30 mm, 20 mm] radius = 10 mm height = 8 mm }
-feature 3 hole \"Hole\" body=1 deps=2 { diameter = 8 mm entry_point = (30 mm, 20 mm, 28 mm) direction = (0, 0, -1) }
-feature 4 fillet \"Rounds\" body=1 deps=3 { radius = 2 mm }
-Reply concisely (English or Bahasa Malaysia).";
+body 1 \"Stand\"
+feature 1 extrude \"Profile\" body=1 {
+  plane = \"yz\"
+  points = \"[(0 mm,0 mm),(90 mm,0 mm),(90 mm,22 mm),(82 mm,22 mm),(82 mm,10 mm),(66 mm,10 mm),(38 mm,92 mm),(28 mm,92 mm),(56 mm,10 mm),(0 mm,10 mm)]\"
+  distance = 76 mm
+}
+feature 2 cut \"Slot\" body=1 deps=1 {
+  plane = \"xz\"
+  origin_uv = (30 mm,16 mm)
+  width = 16 mm
+  height = 26 mm
+  distance = 120 mm
+  symmetric = true
+}
+Reply concisely (<120 words, EN/BM).";
 
 /// System prompt for a fresh-context delegated specialist worker.
 const WORKER_SYSTEM_PROMPT: &str = "\
 You are a focused Calibr engineering specialist worker.
 Execute ONLY the assigned task using your scoped typed tools, then return a concise summary \
-with exact revision tags, numeric results, and output paths.";
+with exact revision tags, numeric results, and output paths.
+Inside `.calibr` CST `{ ... }` blocks, put ONE `key = value` per line and always include units (e.g. `origin = (0 mm, 58 mm, 10 mm)`, `width = 80 mm`).";
 
 /// Modeler specialist worker capability scope.
 pub const MODELER_CAPABILITIES: &[&str] = &[
@@ -88,6 +98,7 @@ pub const MODELER_CAPABILITIES: &[&str] = &[
     "calibr.tutor.diagnose",
     "calibr.io.import",
     "calibr.material.assign",
+    "calibr.view.camera",
 ];
 
 /// Analyst and manufacturing specialist worker capability scope.
@@ -105,6 +116,7 @@ pub const ANALYST_AND_MFG_CAPABILITIES: &[&str] = &[
     "calibr.io.export",
     "calibr.fs.list_files",
     "calibr.view.screenshot",
+    "calibr.view.camera",
 ];
 
 /// Specialist worker scope aligned to Calibr's modeling vs. analysis/manufacturing domains.
@@ -253,6 +265,160 @@ pub fn delegate_worker_tool_schema() -> Value {
     })
 }
 
+/// System 1 deterministic turn-intent classification gating which AXP tools the LLM may see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnIntent {
+    /// Open-ended design request or pure advice question: strip all tools so the model consults first.
+    ConsultOnly,
+    /// Read-only inspection / strength / DFM question: expose only non-mutating analysis tools.
+    AnalyzeReadOnly,
+    /// Explicit specs, edit/export command, or user confirmation: unlock full modeling & export tools.
+    ExecuteWrite,
+}
+
+/// Non-mutating read and analysis capabilities allowed under [`TurnIntent::AnalyzeReadOnly`].
+const READ_ONLY_ANALYSIS_CAPABILITIES: &[&str] = &[
+    "calibr.doc.history",
+    "calibr.sim.fea",
+    "calibr.sim.cfd",
+    "calibr.sim.mbd",
+    "calibr.hygiene.audit",
+    "calibr.tutor.diagnose",
+    "calibr.review.drawing",
+    "calibr.review.tooling",
+    "calibr.assembly.interference",
+    "calibr.fs.list_files",
+];
+
+/// Extracts the raw user request text when `calibr-app` prepends `[Active Context]...\n\n[User Request]\n`.
+fn extract_raw_user_request(prompt: &str) -> &str {
+    prompt
+        .rsplit_once("[User Request]")
+        .map(|(_, tail)| tail.trim())
+        .unwrap_or_else(|| prompt.trim())
+}
+
+/// Deterministic System 1 intent gate classifying a user prompt before tool schemas are exposed.
+#[must_use]
+pub fn classify_turn_intent(prompt: &str) -> TurnIntent {
+    let raw = extract_raw_user_request(prompt);
+    let lower = raw.to_ascii_lowercase();
+    let has_any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+
+    let has_numeric_spec = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '°'))
+        .any(|tok| {
+            if tok.is_empty() || matches!(tok, "2d" | "3d" | "3mf") {
+                return false;
+            }
+            tok.chars().next().is_some_and(|c| c.is_ascii_digit())
+        });
+    let has_explicit_write_verb = has_any(&[
+        "export",
+        "stl",
+        "3mf",
+        "step",
+        "stp",
+        "svg",
+        "dxf",
+        "drawing",
+        "cam",
+        "gcode",
+        "g-code",
+        "toolpath",
+        "add ",
+        "cut ",
+        "cutout",
+        "hole",
+        "slot",
+        "fillet",
+        "chamfer",
+        "extrude",
+        "revolve",
+        "box",
+        "cylinder",
+        "switch ",
+        "change ",
+        "set ",
+        "assign ",
+        "apply ",
+        "update ",
+        "modify ",
+        "resize",
+        "widen",
+        "deepen",
+        "move ",
+        "delete",
+        "remove",
+        "undo",
+        "redo",
+        "import",
+        "mate",
+        "rename",
+        "param",
+        "re-export",
+    ]);
+    let has_confirmation = has_any(&[
+        "go ahead",
+        "proceed",
+        "sounds good",
+        "looks good",
+        "build it",
+        "do it",
+        "make it",
+        "confirm",
+        "approve",
+        "yes,",
+        "yes ",
+        "ok,",
+        "okay",
+        "sure,",
+        "sure ",
+    ]) || matches!(
+        lower.trim().trim_end_matches(['!', '.']),
+        "yes" | "yep" | "ok" | "okay" | "sure" | "go" | "build" | "proceed"
+    );
+
+    if has_numeric_spec || has_explicit_write_verb || has_confirmation {
+        return TurnIntent::ExecuteWrite;
+    }
+
+    let has_analysis_intent = has_any(&[
+        "strong",
+        "strength",
+        "hold a ",
+        "hold my ",
+        "break",
+        "stress",
+        "fea",
+        "von mises",
+        "deflect",
+        "safety factor",
+        "cfd",
+        "flow",
+        "fluid",
+        "mbd",
+        "dynamics",
+        "dfm",
+        "audit",
+        "hygiene",
+        "diagnose",
+        "wall thickness",
+        "interference",
+        "collision",
+        "inspect",
+        "check ",
+        "review",
+        "history",
+        "list files",
+    ]);
+    if has_analysis_intent {
+        return TurnIntent::AnalyzeReadOnly;
+    }
+
+    TurnIntent::ConsultOnly
+}
+
 /// Intent-selects 5–7 direct typed capabilities for `prompt` (never `calibr.doc.reset`).
 pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
     let lower = prompt.to_ascii_lowercase();
@@ -324,6 +490,7 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
             "calibr.material.assign",
             "calibr.doc.history",
             "calibr.hygiene.audit",
+            "calibr.view.camera",
         ] {
             push_unique(cap);
         }
@@ -335,6 +502,7 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
             "calibr.review.drawing",
             "calibr.fs.list_files",
             "calibr.view.screenshot",
+            "calibr.view.camera",
         ] {
             push_unique(cap);
         }
@@ -346,6 +514,7 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
             "calibr.hygiene.audit",
             "calibr.tutor.diagnose",
             "calibr.doc.history",
+            "calibr.view.camera",
         ] {
             push_unique(cap);
         }
@@ -357,7 +526,7 @@ pub fn select_direct_tools_for_prompt(prompt: &str) -> Vec<&'static str> {
             "calibr.feature.hole",
             "calibr.feature.fillet",
             "calibr.material.assign",
-            "calibr.doc.history",
+            "calibr.view.camera",
         ] {
             push_unique(cap);
         }
@@ -1026,6 +1195,13 @@ impl AssistantHarness {
             return Err(CalibrAxpError::Cancelled);
         }
 
+        emit_stream_event(
+            tx,
+            CopilotStreamEvent::StatusUpdate {
+                label: "Thinking...".to_owned(),
+            },
+        );
+
         let base_url = match validate_base_url(&config.base_url) {
             Ok(url) => url,
             Err(err) => {
@@ -1063,12 +1239,30 @@ impl AssistantHarness {
         }
 
         let blackboard_snippet = build_blackboard_context(host, session_id);
-        let direct_caps = select_direct_tools_for_prompt(user_prompt);
-        let mut tools = project_capabilities_to_openai_tools(host, session_id, &direct_caps)?;
-        tools.push(delegate_worker_tool_schema());
+        let turn_intent = classify_turn_intent(user_prompt);
+        let (tools, gate_directive) = match turn_intent {
+            TurnIntent::ConsultOnly => (
+                Vec::new(),
+                "\n\n[System 1 Gate: CONSULT_ONLY — No write tools are enabled. Answer the question or ask 2-3 brief clarifying questions with sensible defaults before building.]",
+            ),
+            TurnIntent::AnalyzeReadOnly => (
+                project_capabilities_to_openai_tools(
+                    host,
+                    session_id,
+                    READ_ONLY_ANALYSIS_CAPABILITIES,
+                )?,
+                "\n\n[System 1 Gate: ANALYZE_READ_ONLY — Read-only analysis tools are enabled. Do NOT mutate the model or assign materials; discuss options and ask before changing anything.]",
+            ),
+            TurnIntent::ExecuteWrite => {
+                let direct_caps = select_direct_tools_for_prompt(user_prompt);
+                let mut t = project_capabilities_to_openai_tools(host, session_id, &direct_caps)?;
+                t.push(delegate_worker_tool_schema());
+                (t, "")
+            }
+        };
 
         let system_content = format!(
-            "{CALIBR_CAD_SKILL}\n\n[SessionMemory]\n{}\n\n[Blackboard]\n{blackboard_snippet}",
+            "{CALIBR_CAD_SKILL}{gate_directive}\n\n[SessionMemory]\n{}\n\n[Blackboard]\n{blackboard_snippet}",
             self.memory.render_compact()
         );
 
@@ -1100,10 +1294,27 @@ impl AssistantHarness {
                 emit_stream_event(tx, CopilotStreamEvent::Cancelled);
                 return Err(CalibrAxpError::Cancelled);
             }
+            if round > 0 {
+                emit_stream_event(
+                    tx,
+                    CopilotStreamEvent::StatusUpdate {
+                        label: "Reviewing results...".to_owned(),
+                    },
+                );
+            }
 
-            let parsed =
-                post_chat_completion(&client, &endpoint, auth_key, config, &messages, &tools, tx)
-                    .await?;
+            let parsed = match post_chat_completion(
+                &client, &endpoint, auth_key, config, &messages, &tools, cancel, tx,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(CalibrAxpError::Cancelled) => {
+                    emit_stream_event(tx, CopilotStreamEvent::Cancelled);
+                    return Err(CalibrAxpError::Cancelled);
+                }
+                Err(err) => return Err(err),
+            };
 
             if let Some(usage) = parsed.usage {
                 last_usage = Some(usage);
@@ -1385,6 +1596,12 @@ impl AssistantHarness {
     ) -> Result<(bool, String), CalibrAxpError> {
         emit_stream_event(
             tx,
+            CopilotStreamEvent::StatusUpdate {
+                label: "Delegating engineering task...".to_owned(),
+            },
+        );
+        emit_stream_event(
+            tx,
             CopilotStreamEvent::WorkerStarted {
                 worker: worker_kind.as_str().to_owned(),
                 task: truncate_preview(task, MAX_STREAM_PREVIEW_CHARS),
@@ -1484,10 +1701,19 @@ impl AssistantHarness {
             if cancel.load(Ordering::Relaxed) {
                 return Err(CalibrAxpError::Cancelled);
             }
+            if round > 0 {
+                emit_stream_event(
+                    tx,
+                    CopilotStreamEvent::StatusUpdate {
+                        label: "Reviewing results...".to_owned(),
+                    },
+                );
+            }
 
-            let parsed =
-                post_chat_completion(client, endpoint, auth_key, config, &messages, &tools, tx)
-                    .await?;
+            let parsed = post_chat_completion(
+                client, endpoint, auth_key, config, &messages, &tools, cancel, tx,
+            )
+            .await?;
 
             let Some(choice) = parsed.choices.into_iter().next() else {
                 return Ok((false, "worker received no LLM choices".to_owned()));
@@ -1593,13 +1819,15 @@ impl AssistantHarness {
     }
 }
 
-/// Builds the compact (~250-token) pre-injected blackboard context from
-/// `state://project/summary`, `state://selection/active`, and `state://solver/status`.
+/// Builds the compact pre-injected blackboard context from
+/// `state://project/summary`, `state://selection/active`, `state://solver/status`,
+/// and `state://viewport/camera`.
 pub fn build_blackboard_context(host: &CalibrAxpHost, session_id: &SessionId) -> String {
     let uris = vec![
         STATE_URI_PROJECT_SUMMARY.to_owned(),
         STATE_URI_SELECTION_ACTIVE.to_owned(),
         STATE_URI_SOLVER_STATUS.to_owned(),
+        STATE_URI_VIEWPORT_CAMERA.to_owned(),
     ];
     let Ok(batch) = host.read_state(session_id, &uris) else {
         return "{}".to_owned();
@@ -1613,6 +1841,7 @@ pub fn build_blackboard_context(host: &CalibrAxpHost, session_id: &SessionId) ->
     serde_json::to_string(&compact).unwrap_or_else(|_| "{}".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn post_chat_completion(
     client: &reqwest::Client,
     endpoint: &str,
@@ -1620,56 +1849,36 @@ async fn post_chat_completion(
     config: &LlmConfig,
     messages: &[Value],
     tools: &[Value],
+    cancel: &AtomicBool,
     tx: Option<&UnboundedSender<CopilotStreamEvent>>,
 ) -> Result<ChatCompletionsResponse, CalibrAxpError> {
-    let mut body = json!({
-        "model": config.model,
-        "temperature": config.temperature,
-        "messages": messages,
-    });
-    if !tools.is_empty()
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("tools".to_owned(), Value::Array(tools.to_vec()));
+    send_chat_completion_request(
+        client, endpoint, auth_key, config, messages, tools, cancel, tx,
+    )
+    .await
+}
+
+fn executing_tool_status_label(cap_name: &str) -> &'static str {
+    match cap_name {
+        "calibr.doc.apply_cst"
+        | "calibr.feature.extrude"
+        | "calibr.feature.hole"
+        | "calibr.feature.fillet"
+        | "calibr.param.set" => "Updating 3D model...",
+        "calibr.sim.fea" | "calibr.sim.cfd" | "calibr.sim.mbd" => "Running strength check...",
+        "calibr.io.export" => "Exporting 3D files...",
+        "calibr.io.import" => "Importing CAD file...",
+        "calibr.material.assign" => "Assigning material...",
+        "calibr.hygiene.audit"
+        | "calibr.review.tooling"
+        | "calibr.review.drawing"
+        | "calibr.tutor.diagnose" => "Checking printability...",
+        "calibr.drawing.generate" => "Generating 2D drawing...",
+        "calibr.cam.generate" => "Generating CNC toolpath...",
+        "calibr.view.camera" => "Adjusting camera view...",
+        "calibr.doc.history" | "calibr.fs.list_files" => "Checking project...",
+        _ => "Running action...",
     }
-
-    let mut req = client.post(endpoint).json(&body);
-    if let Some(key) = auth_key {
-        req = req.bearer_auth(key);
-    }
-
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(err) => {
-            let axp_err = CalibrAxpError::Llm(format!("HTTP request failed: {err}"));
-            emit_stream_event(tx, CopilotStreamEvent::Error(axp_err.to_string()));
-            return Err(axp_err);
-        }
-    };
-
-    let status = resp.status();
-    let raw_text = match read_bounded_body(resp, MAX_HTTP_BODY_BYTES).await {
-        Ok(text) => text,
-        Err(err) => {
-            emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
-            return Err(err);
-        }
-    };
-
-    if !status.is_success() {
-        let err = CalibrAxpError::Llm(format!(
-            "LLM endpoint `{endpoint}` returned HTTP {status}: {}",
-            truncate_preview(&raw_text, 512)
-        ));
-        emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
-        return Err(err);
-    }
-
-    serde_json::from_str::<ChatCompletionsResponse>(&raw_text).map_err(|err| {
-        let axp_err = CalibrAxpError::Llm(format!("invalid chat completion JSON: {err}"));
-        emit_stream_event(tx, CopilotStreamEvent::Error(axp_err.to_string()));
-        axp_err
-    })
 }
 
 async fn dispatch_direct_tool(
@@ -1688,6 +1897,12 @@ async fn dispatch_direct_tool(
         return (openai_name.to_owned(), false, false, err_json);
     };
 
+    emit_stream_event(
+        tx,
+        CopilotStreamEvent::StatusUpdate {
+            label: executing_tool_status_label(cap_name).to_owned(),
+        },
+    );
     let detail = truncate_preview(&format_arguments_string(raw_args), MAX_STREAM_PREVIEW_CHARS);
     emit_stream_event(
         tx,

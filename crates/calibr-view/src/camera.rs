@@ -620,11 +620,11 @@ impl OrbitCamera {
         let tan_y = half_fov_y.tan();
         let half_fov_x = (aspect * tan_y).atan();
         let sin_min = half_fov_y.sin().min(half_fov_x.sin()).max(1e-3);
-        let dist = (radius / sin_min) * 1.18;
+        let dist = (radius / sin_min) * 1.35;
 
         self.target = center;
         self.eye = sub3(center, scale3(f, dist));
-        self.ortho_half_height = radius * 1.15 / aspect.min(1.0);
+        self.ortho_half_height = radius * 1.30 / aspect.min(1.0);
         self.near = (dist - radius * 3.0).max(radius * 1e-3);
         self.far = (dist + radius * 4.0).max(self.near + 100.0);
     }
@@ -1069,5 +1069,44 @@ mod tests {
         );
         assert!(NavPreset::Trackpad.bindings().two_finger_pan);
         assert!(!NavPreset::Calibr.bindings().two_finger_pan);
+    }
+
+    #[test]
+    fn fit_bounds_frames_full_part_with_comfortable_margin() -> Result<(), ViewError> {
+        let min = [0.0, 0.0, 0.0];
+        let max = [76.0, 90.0, 92.0];
+        let aspect = 16.0 / 9.0;
+
+        let mut cam = OrbitCamera::default();
+        cam.snap_view(StandardView::Isometric, None);
+        cam.fit_bounds(min, max, aspect);
+
+        let extent = sub3(max, min);
+        let radius = 0.5 * norm3(extent);
+        let half_fov_y = 0.5 * cam.fov_y;
+        let half_fov_x = (aspect * half_fov_y.tan()).atan();
+        let sin_min = half_fov_y.sin().min(half_fov_x.sin());
+        let expected_dist = (radius / sin_min) * 1.35;
+        let actual_dist = norm3(sub3(cam.eye, cam.target));
+        assert!((actual_dist - expected_dist).abs() < 1e-6);
+
+        let expected_ortho_hh = radius * 1.30 / aspect.min(1.0);
+        assert!((cam.ortho_half_height - expected_ortho_hh).abs() < 1e-6);
+
+        // Every corner of the bounding box must project comfortably inside NDC with breathing room.
+        for &x in &[min[0], max[0]] {
+            for &y in &[min[1], max[1]] {
+                for &z in &[min[2], max[2]] {
+                    let ndc = cam.project_ndc_f64([x, y, z], aspect).ok_or_else(|| {
+                        ViewError::InvalidCamera("corner behind camera".to_owned())
+                    })?;
+                    assert!(
+                        ndc[0].abs() < 0.85 && ndc[1].abs() < 0.85,
+                        "corner [{x}, {y}, {z}] too close to viewport edge: ndc={ndc:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

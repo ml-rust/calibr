@@ -223,7 +223,7 @@ fn build_3dmodel_xml(meshes: &[IoMesh], cfg: &ThreeMfConfig) -> Result<String, I
     Ok(out)
 }
 
-fn write_zip_entries(
+pub(crate) fn write_zip_entries(
     entries: &BTreeMap<String, Vec<u8>>,
     use_deflate: bool,
 ) -> Result<Vec<u8>, IoError> {
@@ -333,7 +333,7 @@ fn write_zip_entries(
     Ok(out)
 }
 
-fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, IoError> {
+pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, IoError> {
     if bytes.len() < 22 {
         return Err(IoError::Parse {
             format: "3MF".to_string(),
@@ -591,13 +591,13 @@ fn resolve_model_path_from_rels(entries: &BTreeMap<String, Vec<u8>>) -> String {
 }
 
 #[derive(Debug, Clone)]
-struct XmlNode {
-    name: String,
-    attrs: BTreeMap<String, String>,
-    children: Vec<XmlNode>,
+pub(crate) struct XmlNode {
+    pub(crate) name: String,
+    pub(crate) attrs: BTreeMap<String, String>,
+    pub(crate) children: Vec<XmlNode>,
 }
 
-fn parse_xml_root(input: &str) -> Result<XmlNode, IoError> {
+pub(crate) fn parse_xml_root(input: &str) -> Result<XmlNode, IoError> {
     let mut rest = input.trim_start_matches('\u{FEFF}');
     let mut stack: Vec<XmlNode> = Vec::new();
     let mut root: Option<XmlNode> = None;

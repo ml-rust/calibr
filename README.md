@@ -86,6 +86,16 @@
       <strong>Studio PBR Viewport</strong> — Cook-Torrance GGX, 4-preset HDRI IBL, ACES tone mapping, 16-tap depth SSAO, and 4x MSAA
     </td>
   </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A16_dark_mold_draft.png" alt="3-zone signed Mold Draft Map with parting line and tooling inspector" width="100%"><br>
+      <strong>Mold Tooling &amp; Draft Map</strong> — Pull-direction 3-zone draft shading (core/marginal/cavity), ray-cast undercut detection, and parting-line extraction
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A17_dark_class_a_zebra.png" alt="Class-A C2 NURBS surface with Zebra stripes and 3D curvature comb" width="100%"><br>
+      <strong>Class-A Surfacing</strong> — Smooth C2/G2 NURBS lofts/sweeps/fills, Zebra reflections, 3D curvature combs, and per-edge G0/G1/G2 continuity reports
+    </td>
+  </tr>
 </table>
 
 *All screenshots are captured automatically in CI at `2.0x` HiDPI on the [`screenshots`](https://github.com/ml-rust/calibr/tree/screenshots) branch.*

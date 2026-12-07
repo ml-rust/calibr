@@ -26,15 +26,15 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact_suffix: linux-x86_64
-            ext: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact_suffix: macos-arm64
-            ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_suffix: macos-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_suffix: windows-x86_64
-            ext: zip
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,39 +45,185 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: release-${{ matrix.target }}
 
+      - name: Resolve release version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+
       - name: Build release binaries
-        run: cargo build --release -p calibr-cli --bin calibr -p calibr-app --bin calibr-app
+        run: cargo build --release --target ${{ matrix.target }} -p calibr-cli --bin calibr -p calibr-app --bin calibr-app --features calibr-cli/wgpu
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
         shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           ARCHIVE_NAME: calibr-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.tar.gz
         run: |
           mkdir -p staging dist
-          cp target/release/calibr target/release/calibr-app LICENSE README.md staging/
+          cp "target/${TARGET}/release/calibr" "target/${TARGET}/release/calibr-app" LICENSE README.md staging/
           tar -czf "dist/${ARCHIVE_NAME}" -C staging calibr calibr-app LICENSE README.md
+
+      - name: Package Linux .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist \
+            deb_root/DEBIAN \
+            deb_root/usr/bin \
+            deb_root/usr/share/applications \
+            deb_root/usr/share/mime/packages \
+            deb_root/usr/share/icons/hicolor/scalable/apps \
+            deb_root/usr/share/doc/calibr
+
+          install -m 0755 "target/${TARGET}/release/calibr-app" deb_root/usr/bin/calibr-app
+          install -m 0755 "target/${TARGET}/release/calibr" deb_root/usr/bin/calibr
+          install -m 0644 packaging/linux/calibr.desktop deb_root/usr/share/applications/calibr.desktop
+          install -m 0644 packaging/linux/calibr-mime.xml deb_root/usr/share/mime/packages/calibr-mime.xml
+          install -m 0644 packaging/icons/calibr.svg deb_root/usr/share/icons/hicolor/scalable/apps/calibr.svg
+          install -m 0644 LICENSE deb_root/usr/share/doc/calibr/LICENSE
+
+          cat > deb_root/DEBIAN/control <<EOF
+          Package: calibr
+          Version: ${VERSION}
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Maintainer: ml-rust <https://github.com/ml-rust/calibr>
+          Homepage: https://github.com/ml-rust/calibr
+          Depends: libc6, libfontconfig1, libxkbcommon0
+          Description: Pure-Rust parametric 3D CAD, assembly, drawing, and FEA studio
+           Calibr Studio (calibr-app) and headless CLI (calibr) built on cadr, femr,
+           solvr, and numr with WGPU hardware acceleration.
+          EOF
+
+          cat > deb_root/DEBIAN/postinst <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+          fi
+          if command -v update-mime-database >/dev/null 2>&1; then
+            update-mime-database /usr/share/mime || true
+          fi
+          EOF
+
+          cat > deb_root/DEBIAN/postrm <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+          fi
+          if command -v update-mime-database >/dev/null 2>&1; then
+            update-mime-database /usr/share/mime || true
+          fi
+          EOF
+
+          chmod 0755 deb_root/DEBIAN/postinst deb_root/DEBIAN/postrm
+          dpkg-deb --root-owner-group --build deb_root "dist/calibr-${VERSION}-linux-x86_64.deb"
+
+      - name: Package macOS .dmg
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist dmg_root/Calibr.app/Contents/MacOS dmg_root/Calibr.app/Contents/Resources
+          install -m 0755 "target/${TARGET}/release/calibr-app" dmg_root/Calibr.app/Contents/MacOS/calibr-app
+          install -m 0755 "target/${TARGET}/release/calibr" dmg_root/Calibr.app/Contents/MacOS/calibr
+          install -m 0644 packaging/icons/calibr.svg dmg_root/Calibr.app/Contents/Resources/calibr.svg
+
+          cat > dmg_root/Calibr.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Calibr</string>
+            <key>CFBundleDisplayName</key>
+            <string>Calibr Studio</string>
+            <key>CFBundleIdentifier</key>
+            <string>org.ml-rust.calibr</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>calibr-app</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>Calibr 3D CAD Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>CFBundleTypeExtensions</key>
+                <array>
+                  <string>calibr</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          ln -s /Applications dmg_root/Applications
+          hdiutil create -volname Calibr -srcfolder dmg_root -ov -format UDZO "dist/calibr-${VERSION}-${TARGET}.dmg"
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          TARGET: ${{ matrix.target }}
           ARCHIVE_NAME: calibr-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.zip
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
-          Copy-Item target/release/calibr.exe, target/release/calibr-app.exe, LICENSE, README.md -Destination staging/
+          Copy-Item "target/$env:TARGET/release/calibr.exe", "target/$env:TARGET/release/calibr-app.exe", LICENSE, README.md -Destination staging/
           Compress-Archive -Path staging/* -DestinationPath "dist/$env:ARCHIVE_NAME" -Force
 
-      - name: Upload release artifact
+      - name: Package Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $makensis = if (Get-Command makensis -ErrorAction SilentlyContinue) {
+            "makensis"
+          } else {
+            "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          $repoRoot = (Get-Location).Path
+          $binDir = (Resolve-Path "target/$env:TARGET/release").Path
+          $outFile = Join-Path $repoRoot "dist\calibr-$env:VERSION-x86_64-setup.exe"
+          & $makensis "/DVERSION=$env:VERSION" "/DBIN_DIR=$binDir" "/DREPO_ROOT=$repoRoot" "/DOUT_FILE=$outFile" packaging/windows/calibr.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.artifact_suffix }}
-          path: dist/calibr-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.${{ matrix.ext }}
+          path: dist/*
           retention-days: 30
           if-no-files-found: error
 
@@ -103,7 +249,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum calibr-* > SHA256SUMS.txt
+          LC_ALL=C sha256sum calibr-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload checksums artifact

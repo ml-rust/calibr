@@ -4,6 +4,7 @@
 pub mod dxf;
 pub mod dxf_import;
 pub mod error;
+pub mod fcstd;
 pub mod gltf;
 pub mod iges;
 pub mod kicad;
@@ -13,6 +14,7 @@ pub mod obj;
 pub mod step;
 pub mod stl;
 pub mod svg;
+pub mod three_dm;
 pub mod threemf;
 pub mod urdf;
 
@@ -26,6 +28,9 @@ pub use dxf_import::{
     import_svg_sketch,
 };
 pub use error::IoError;
+pub use fcstd::{
+    FcstdDocument, FcstdObject, FcstdObjectKind, FcstdPlacement, fcstd_to_brep, import_fcstd_bytes,
+};
 pub use gltf::{GltfSceneNode, export_glb, export_glb_scene, import_glb};
 pub use iges::{
     IgesConfig, IgesImportReport, export_iges, export_solid_iges, import_iges,
@@ -46,5 +51,9 @@ pub use stl::{
     import_stl_with_report,
 };
 pub use svg::{SvgExportConfig, export_svg_profiles, import_svg_profiles};
+pub use three_dm::{
+    ThreeDmDocument, ThreeDmLayer, export_minimal_3dm, import_3dm_bytes,
+    write_minimal_3dm_v7_test_bytes,
+};
 pub use threemf::{ThreeMfConfig, export_3mf, import_3mf};
 pub use urdf::{UrdfBundle, UrdfJointKind, UrdfJointSpec, UrdfLinkSpec, export_urdf_robot};

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-calibr">
+    <comment>Calibr 3D CAD Document</comment>
+    <sub-class-of type="application/octet-stream"/>
+    <glob pattern="*.calibr"/>
+    <icon name="calibr"/>
+  </mime-type>
+</mime-info>

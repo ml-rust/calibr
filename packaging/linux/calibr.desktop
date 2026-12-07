@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Calibr Studio
+GenericName=Parametric 3D CAD Studio
+Comment=Pure-Rust parametric 3D CAD, assembly, drawing, and FEA studio
+Exec=calibr-app %F
+Icon=calibr
+Terminal=false
+MimeType=application/x-calibr;model/step;model/iges;model/stl;
+Categories=Graphics;3DGraphics;Engineering;
+Keywords=CAD;3D;STEP;STL;IGES;FEA;B-Rep;Parametric;
+StartupWMClass=calibr-app

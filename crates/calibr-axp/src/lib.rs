@@ -6,6 +6,8 @@ mod engine;
 #[cfg(not(target_arch = "wasm32"))]
 mod error;
 #[cfg(not(target_arch = "wasm32"))]
+mod llm;
+#[cfg(not(target_arch = "wasm32"))]
 mod meta_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod provider;
@@ -25,6 +27,11 @@ pub use engine::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use error::CalibrAxpError;
+#[cfg(not(target_arch = "wasm32"))]
+pub use llm::{
+    ChatTurn, ConnectionTestResult, CopilotStreamEvent, LlmChatResponse, LlmConfig,
+    LlmProviderPreset, RedactedSecret, test_connection, validate_base_url,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use meta_tools::{ArtifactSlice, CalibrAxpHost};
 #[cfg(not(target_arch = "wasm32"))]

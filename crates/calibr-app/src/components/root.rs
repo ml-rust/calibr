@@ -8,7 +8,6 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::{Key, ModifiersState, NamedKey};
 use dioxus_native::winit::window::Window;
 
-use crate::components::copilot::CopilotDrawer;
 use crate::components::inspector::Inspector;
 use crate::components::sidebar::Sidebar;
 use crate::components::start_hub::StartHub;
@@ -57,14 +56,13 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
 
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
-    let (theme, zen_mode, left_open, right_open, copilot_open, show_start_hub, active_tutorial) = {
+    let (theme, zen_mode, left_open, right_open, show_start_hub, active_tutorial) = {
         let app = state.read();
         (
             app.theme,
             app.zen_mode,
             !app.zen_mode && app.left_dock_open,
-            !app.zen_mode && (app.inspector.is_docked() || app.copilot.open),
-            !app.zen_mode && app.copilot.open,
+            !app.zen_mode && app.inspector.is_docked(),
             app.show_start_hub,
             app.active_tutorial.clone(),
         )
@@ -109,9 +107,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     Sidebar {}
                 }
                 Viewport {}
-                if copilot_open {
-                    CopilotDrawer {}
-                } else if right_open {
+                if right_open {
                     Inspector {}
                 }
             }
@@ -171,7 +167,7 @@ fn GlobalShortcutsHost() -> Element {
         WindowEvent::DragEntered { .. } => {
             if state.read().hovered_file.is_none() {
                 state.write().hovered_file = Some(std::path::PathBuf::from(
-                    "Drop CAD file (.calibr / .step / .igs / .stl / .3mf / .glb / .dxf / .svg / .kicad_pcb)",
+                    "Drop CAD file (.calibr / .step / .igs / .fcstd / .3dm / .f3d / .f3z / .stl / .3mf / .glb / .dxf / .svg / .kicad_pcb)",
                 ));
             }
         }
@@ -219,6 +215,7 @@ fn GlobalShortcutsHost() -> Element {
             let mods = *modifiers.read();
             let ctrl = mods.control_key() || mods.meta_key();
             let shift = mods.shift_key();
+            let input_focused = state.read().text_input_focused;
 
             match &key_event.logical_key {
                 Key::Named(NamedKey::Escape) => {
@@ -226,7 +223,7 @@ fn GlobalShortcutsHost() -> Element {
                     app.dismiss_overlays();
                     sync_bridge(&bridge.read(), &app);
                 }
-                Key::Named(NamedKey::Tab) => {
+                Key::Named(NamedKey::Tab) if !input_focused => {
                     let mut app = state.write();
                     if let Some(ref mut hud) = app.dim_hud
                         && !hud.fields.is_empty()
@@ -234,7 +231,7 @@ fn GlobalShortcutsHost() -> Element {
                         hud.active_idx = (hud.active_idx + 1) % hud.fields.len();
                     }
                 }
-                Key::Named(NamedKey::Enter) => {
+                Key::Named(NamedKey::Enter) if !input_focused => {
                     let top_palette_cmd = state
                         .read()
                         .command_palette
@@ -346,10 +343,15 @@ fn GlobalShortcutsHost() -> Element {
                     }
                     sync_bridge(&bridge.read(), &app);
                 }
+                Key::Character(ch) if ctrl && shift && ch.eq_ignore_ascii_case("a") => {
+                    let mut app = state.write();
+                    app.toggle_copilot();
+                    app.assistant_save_popup_geometry();
+                }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
                     state.write().toggle_command_palette();
                 }
-                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("h") => {
+                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("h") => {
                     let mut app = state.write();
                     if app.active_profile == WorkspaceProfile::Maker {
                         if let Err(err) = app.toggle_active_body_hole_role() {
@@ -358,7 +360,7 @@ fn GlobalShortcutsHost() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     }
                 }
-                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("d") => {
+                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("d") => {
                     let mut app = state.write();
                     if app.active_profile == WorkspaceProfile::Maker {
                         if let Err(err) = app.drop_to_workplane() {
@@ -369,15 +371,15 @@ fn GlobalShortcutsHost() -> Element {
                         app.open_dim_hud();
                     }
                 }
-                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("n") => {
+                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("n") => {
                     state.write().open_dim_hud();
                 }
-                Key::Character(ch) if !ctrl && ch.eq_ignore_ascii_case("z") => {
+                Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("z") => {
                     let mut app = state.write();
                     app.toggle_zen_mode();
                     sync_bridge(&bridge.read(), &app);
                 }
-                Key::Character(ch) if !ctrl && ch.len() == 1 => {
+                Key::Character(ch) if !ctrl && !input_focused && ch.len() == 1 => {
                     if let Some(byte) = ch.bytes().next()
                         && (b'1'..=b'8').contains(&byte)
                         && let Some(mode) = WorkspaceMode::from_digit(byte - b'0')

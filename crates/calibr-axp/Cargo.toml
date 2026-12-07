@@ -22,10 +22,12 @@ bytes = "1"
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon"] }
 numr = { workspace = true, default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["net"] }
 tower = "0.5"
 
 [lints]

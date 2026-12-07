@@ -74,6 +74,10 @@ pub enum CalibrAxpError {
     /// Operation was cooperatively cancelled before completion.
     #[error("operation cancelled")]
     Cancelled,
+
+    /// BYOK LLM transport, protocol, or agent-loop error.
+    #[error("LLM error: {0}")]
+    Llm(String),
 }
 
 impl CalibrAxpError {

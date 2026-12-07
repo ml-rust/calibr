@@ -5,11 +5,13 @@ pub mod document;
 pub mod error;
 pub mod scenes;
 pub mod screenshots;
+pub mod settings;
 pub mod state;
 pub mod viewport_bridge;
 
 pub use components::{
-    BrandMark, CadIcon, CadIconSvg, CopilotDrawer, RootApp, StartHub, StudioRoot, StudioRootProps,
+    BrandMark, CadIcon, CadIconSvg, CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot,
+    RootApp, StartHub, StudioRoot, StudioRootProps,
 };
 pub use document::{
     CommandHistory, export_file_dialog, export_scene_with_eval_and_meshes, has_native_file_dialog,
@@ -19,13 +21,13 @@ pub use error::AppError;
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{render_state_png, render_state_rgba8};
 pub use state::{
-    ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState,
-    CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState, CopilotTab,
-    DimHudState, DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState,
+    ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,
+    ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
+    CopilotTab, DimHudState, DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState,
     InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind, OnboardingTutorial,
-    ParamRow, SimSetupState, SimStudyKind, StartHubSample, StudioState, WorkspaceMode,
-    WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile, start_hub_samples,
-    start_hub_tutorials,
+    ParamRow, PopupDragMode, PopupDragState, SimSetupState, SimStudyKind, StartHubSample,
+    StudioState, ToolTraceEntry, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
+    palette_items_for_profile, start_hub_samples, start_hub_tutorials,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

@@ -1,11 +1,17 @@
 //! End-to-end integration tests for `calibr-axp`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axp_proto::{ApprovalDecision, Capability, EnforcementTier, JobStatusProto};
+use axum::Json;
+use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use axum::routing::{get, post};
 use calibr::ai::ViewportHost;
 use calibr::draw::{
     DrawingSheet, HoleTable, HoleTableEntry, PartMetadata, ProjectionStandard, SheetSize,
@@ -15,12 +21,14 @@ use calibr::sketch::{PointHandle, Sketch2d, SketchConstraint, SketchPlane};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::llm::{IncomingToolCall, resolve_tool_call_id};
 use crate::{
-    CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, DrawingFindingCategory,
-    DrawingReviewReport, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
-    STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
-    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
-    ToolingReviewReport, TutorDiagnosisReport, build_loopback_router,
+    CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, ChatTurn, CopilotStreamEvent,
+    DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset, RedactedSecret,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
+    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, ToolingReviewReport, TutorDiagnosisReport,
+    build_loopback_router, test_connection, validate_base_url,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -571,5 +579,659 @@ async fn tooling_review_capability_reports_continuity_draft_undercut_and_step_ar
     let published_report: ToolingReviewReport = serde_json::from_value(published.value.clone())?;
     assert_eq!(published_report, report);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn byok_llm_loop_executes_axp_meta_tools_and_returns_final_reply() -> TestResult {
+    #[derive(Clone)]
+    struct MockLlmState {
+        turn: Arc<AtomicUsize>,
+    }
+
+    async fn mock_chat_completions(
+        State(state): State<MockLlmState>,
+        headers: HeaderMap,
+        Json(payload): Json<Value>,
+    ) -> Result<Json<Value>, (StatusCode, String)> {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if auth != Some("Bearer test-ollama-key") {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                format!("unexpected authorization header: {auth:?}"),
+            ));
+        }
+
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing tools array".to_owned()))?;
+        if tools.len() != 6 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("expected exactly 6 meta-tools, got {}", tools.len()),
+            ));
+        }
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        let expected_names = [
+            "find_tools",
+            "inspect_tools",
+            "read_state",
+            "run_tool",
+            "approve_job",
+            "read_artifact",
+        ];
+        if tool_names != expected_names {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unexpected meta-tool names: {tool_names:?}"),
+            ));
+        }
+
+        let turn = state.turn.fetch_add(1, Ordering::SeqCst);
+        if turn == 0 {
+            Ok(Json(json!({
+                "id": "chatcmpl-turn-1",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {
+                                "id": "call_read_state_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_state",
+                                    "arguments": json!({
+                                        "uris": [STATE_URI_PROJECT_SUMMARY]
+                                    }).to_string()
+                                }
+                            },
+                            {
+                                "id": "call_review_drawing_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "run_tool",
+                                    "arguments": json!({
+                                        "name": "calibr.review.drawing",
+                                        "params": {},
+                                        "dry_run": false,
+                                        "wait_ms": 5000
+                                    }).to_string()
+                                }
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })))
+        } else {
+            let messages = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing messages array".to_owned()))?;
+            let tool_msgs: Vec<&Value> = messages
+                .iter()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                .collect();
+            if tool_msgs.len() != 2 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "expected 2 tool messages on turn 2, got {}",
+                        tool_msgs.len()
+                    ),
+                ));
+            }
+            let first_content = tool_msgs[0]
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let second_content = tool_msgs[1]
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !first_content.contains(STATE_URI_PROJECT_SUMMARY) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("missing project summary in tool result: {first_content}"),
+                ));
+            }
+            if !second_content.contains("\"findings\"") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("missing drawing review findings in tool result: {second_content}"),
+                ));
+            }
+
+            Ok(Json(json!({
+                "id": "chatcmpl-turn-2",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "Drawing review complete at rev-0: findings inspected."
+                    },
+                    "finish_reason": "stop"
+                }]
+            })))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock_state = MockLlmState {
+        turn: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_chat_completions))
+        .with_state(mock_state.clone());
+
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let doc = CstDocument::parse(SAMPLE_HOLE_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let config = LlmConfig {
+        preset: LlmProviderPreset::OllamaCloud,
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some(RedactedSecret::new("test-ollama-key")),
+        model: "gpt-oss:20b".to_owned(),
+        max_tool_rounds: 8,
+        temperature: 0.2,
+        api_key_from_env: false,
+    };
+
+    let history = vec![ChatTurn {
+        role: "user".to_owned(),
+        content: "Hello copilot".to_owned(),
+    }];
+
+    let reply = host
+        .chat_with_byok_llm(&sid, &config, &history, "Review my drawing sheet.")
+        .await?;
+
+    server_handle.abort();
+
+    assert_eq!(mock_state.turn.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        reply.reply,
+        "Drawing review complete at rev-0: findings inspected."
+    );
+    assert_eq!(
+        reply.tool_calls_made,
+        vec![
+            "read_state".to_owned(),
+            "run_tool:calibr.review.drawing".to_owned()
+        ]
+    );
+    assert_eq!(reply.revision, 0);
+
+    Ok(())
+}
+
+#[test]
+fn llm_config_env_and_disk_roundtrip_selects_ollama_cloud_preset() -> TestResult {
+    let mut env_map = BTreeMap::new();
+    env_map.insert(
+        "OLLAMA_API_KEY".to_owned(),
+        "test-ollama-cloud-key".to_owned(),
+    );
+    let cfg = LlmConfig::from_env_lookup(|k| env_map.get(k).cloned());
+
+    assert_eq!(cfg.preset, LlmProviderPreset::OllamaCloud);
+    assert_eq!(cfg.base_url, "https://ollama.com/v1");
+    assert_eq!(cfg.model, "gpt-oss:20b");
+    assert_eq!(
+        cfg.api_key.as_ref().map(RedactedSecret::expose),
+        Some("test-ollama-cloud-key")
+    );
+    assert!(cfg.api_key_from_env);
+    assert_eq!(cfg.max_tool_rounds, 8);
+
+    // Override model and check OpenAI / Local fallbacks.
+    env_map.insert("CALIBR_LLM_MODEL".to_owned(), "qwen3-coder:30b".to_owned());
+    let overridden = LlmConfig::from_env_lookup(|k| env_map.get(k).cloned());
+    assert_eq!(overridden.preset, LlmProviderPreset::OllamaCloud);
+    assert_eq!(overridden.model, "qwen3-coder:30b");
+
+    let mut openai_env = BTreeMap::new();
+    openai_env.insert("OPENAI_API_KEY".to_owned(), "sk-test-key".to_owned());
+    let openai_cfg = LlmConfig::from_env_lookup(|k| openai_env.get(k).cloned());
+    assert_eq!(openai_cfg.preset, LlmProviderPreset::OpenAi);
+    assert_eq!(openai_cfg.base_url, "https://api.openai.com/v1");
+    assert_eq!(openai_cfg.model, "gpt-4o");
+    assert_eq!(
+        openai_cfg.api_key.as_ref().map(RedactedSecret::expose),
+        Some("sk-test-key")
+    );
+    assert!(openai_cfg.api_key_from_env);
+
+    // Strict env scoping: provider-specific keys must not leak to unrelated presets.
+    let mut scoped_env = BTreeMap::new();
+    scoped_env.insert(
+        "CALIBR_LLM_BASE_URL".to_owned(),
+        "http://127.0.0.1:8080/v1".to_owned(),
+    );
+    scoped_env.insert("OLLAMA_API_KEY".to_owned(), "ollama-only".to_owned());
+    scoped_env.insert("OPENAI_API_KEY".to_owned(), "openai-only".to_owned());
+    let blazr_cfg = LlmConfig::from_env_lookup(|k| scoped_env.get(k).cloned());
+    assert_eq!(blazr_cfg.preset, LlmProviderPreset::BlazrLocal);
+    assert!(blazr_cfg.api_key.is_none());
+    assert!(!blazr_cfg.api_key_from_env);
+
+    // Explicit CALIBR_LLM_API_KEY applies to any active preset.
+    scoped_env.insert("CALIBR_LLM_API_KEY".to_owned(), "explicit-key".to_owned());
+    let blazr_override = LlmConfig::from_env_lookup(|k| scoped_env.get(k).cloned());
+    assert_eq!(
+        blazr_override.api_key.as_ref().map(RedactedSecret::expose),
+        Some("explicit-key")
+    );
+    assert!(blazr_override.api_key_from_env);
+
+    let empty_cfg = LlmConfig::from_env_lookup(|_| None);
+    assert_eq!(empty_cfg.preset, LlmProviderPreset::OllamaLocal);
+    assert_eq!(empty_cfg.base_url, "http://localhost:11434/v1");
+    assert_eq!(empty_cfg.model, "qwen2.5-coder:14b");
+    assert!(empty_cfg.api_key.is_none());
+    assert!(!empty_cfg.api_key_from_env);
+
+    // Env-sourced keys must NEVER be persisted to disk.
+    let dir = tempfile::tempdir()?;
+    let env_config_path = dir
+        .path()
+        .join("nested")
+        .join("calibr")
+        .join("copilot-env.json");
+    cfg.save_to_disk(&env_config_path)?;
+    assert!(env_config_path.exists());
+    let raw_saved = std::fs::read_to_string(&env_config_path)?;
+    assert!(!raw_saved.contains("test-ollama-cloud-key"));
+    let loaded_env = LlmConfig::load_from_disk(&env_config_path)?;
+    assert!(loaded_env.api_key.is_none());
+    assert!(!loaded_env.api_key_from_env);
+
+    // User-configured keys (api_key_from_env = false) round-trip cleanly on disk.
+    let mut user_cfg = LlmConfig::from_preset(LlmProviderPreset::OllamaCloud);
+    user_cfg.api_key = Some(RedactedSecret::new("user-saved-key"));
+    let user_config_path = dir.path().join("copilot-user.json");
+    user_cfg.save_to_disk(&user_config_path)?;
+    let loaded_user = LlmConfig::load_from_disk(&user_config_path)?;
+    assert_eq!(loaded_user, user_cfg);
+
+    Ok(())
+}
+
+#[test]
+fn redacted_secret_hides_value_in_debug_and_display() {
+    let secret = RedactedSecret::new("sk-super-secret-value-12345");
+    assert_eq!(format!("{secret}"), "[REDACTED]");
+    assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    assert_eq!(secret.expose(), "sk-super-secret-value-12345");
+
+    let mut cfg = LlmConfig::from_preset(LlmProviderPreset::OpenAi);
+    cfg.api_key = Some(secret);
+    let debug_dump = format!("{cfg:?}");
+    assert!(!debug_dump.contains("sk-super-secret-value-12345"));
+    assert!(debug_dump.contains("[REDACTED]"));
+}
+
+#[test]
+fn validate_base_url_enforces_https_for_remote_and_allows_loopback_http() -> TestResult {
+    assert_eq!(
+        validate_base_url("https://ollama.com/v1/")?,
+        "https://ollama.com/v1"
+    );
+    assert_eq!(
+        validate_base_url("http://127.0.0.1:11434/v1")?,
+        "http://127.0.0.1:11434/v1"
+    );
+    assert_eq!(
+        validate_base_url("http://localhost:11434/v1")?,
+        "http://localhost:11434/v1"
+    );
+    assert_eq!(
+        validate_base_url("http://[::1]:11434/v1")?,
+        "http://[::1]:11434/v1"
+    );
+
+    assert!(validate_base_url("http://example.com/v1").is_err());
+    assert!(validate_base_url("").is_err());
+    assert!(validate_base_url("not-a-url").is_err());
+    assert!(validate_base_url("ftp://ollama.com/v1").is_err());
+    assert!(validate_base_url("https://user:pass@ollama.com/v1").is_err());
+
+    Ok(())
+}
+
+#[test]
+fn incoming_tool_call_with_omitted_id_generates_deterministic_synthetic_id() -> TestResult {
+    let omitted: IncomingToolCall = serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "read_state",
+            "arguments": { "uris": [STATE_URI_PROJECT_SUMMARY] }
+        }
+    }))?;
+    assert!(omitted.id.is_none());
+    assert_eq!(
+        resolve_tool_call_id(omitted.id.as_deref(), 2, 1),
+        "call_2_1"
+    );
+
+    let blank: IncomingToolCall = serde_json::from_value(json!({
+        "id": "   ",
+        "function": {
+            "name": "find_tools",
+            "arguments": "{}"
+        }
+    }))?;
+    assert_eq!(resolve_tool_call_id(blank.id.as_deref(), 0, 0), "call_0_0");
+
+    let explicit: IncomingToolCall = serde_json::from_value(json!({
+        "id": "call_abc123",
+        "function": {
+            "name": "find_tools",
+            "arguments": "{}"
+        }
+    }))?;
+    assert_eq!(
+        resolve_tool_call_id(explicit.id.as_deref(), 0, 0),
+        "call_abc123"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_connection_handles_ok_unauthorized_and_ollama_tags_fallback() -> TestResult {
+    async fn ok_models(headers: HeaderMap) -> Result<Json<Value>, (StatusCode, String)> {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if auth != Some("Bearer valid-token") {
+            return Err((StatusCode::UNAUTHORIZED, "bad key".to_owned()));
+        }
+        Ok(Json(json!({
+            "object": "list",
+            "data": [
+                { "id": "qwen2.5-coder:14b" },
+                { "id": "llama3.1:8b" }
+            ]
+        })))
+    }
+
+    async fn missing_models() -> StatusCode {
+        StatusCode::NOT_FOUND
+    }
+
+    async fn ollama_tags() -> Json<Value> {
+        Json(json!({
+            "models": [
+                { "name": "qwen2.5-coder:14b" },
+                { "name": "deepseek-r1:14b" },
+                { "name": "nomic-embed-text" }
+            ]
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = Router::new()
+        .route("/v1/models", get(ok_models))
+        .route("/fallback/v1/models", get(missing_models))
+        .route("/api/tags", get(ollama_tags));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. 200 OK with valid bearer key
+    let ok_cfg = LlmConfig {
+        preset: LlmProviderPreset::BlazrLocal,
+        base_url: format!("http://{addr}/v1"),
+        api_key: Some(RedactedSecret::new("valid-token")),
+        model: "qwen2.5-coder:14b".to_owned(),
+        max_tool_rounds: 4,
+        temperature: 0.2,
+        api_key_from_env: false,
+    };
+    let ok_res = test_connection(&ok_cfg).await?;
+    assert!(ok_res.ok);
+    assert_eq!(ok_res.status_code, 200);
+    assert_eq!(ok_res.models_found, 2);
+
+    // 2. 401 Unauthorized
+    let bad_cfg = LlmConfig {
+        api_key: Some(RedactedSecret::new("wrong-token")),
+        ..ok_cfg.clone()
+    };
+    let bad_res = test_connection(&bad_cfg).await?;
+    assert!(!bad_res.ok);
+    assert_eq!(bad_res.status_code, 401);
+    assert_eq!(bad_res.message, "401 Unauthorized — check API key");
+    assert!(!bad_res.message.contains("wrong-token"));
+
+    // 3. 404 on /models falls back to /api/tags
+    let fallback_cfg = LlmConfig {
+        preset: LlmProviderPreset::OllamaLocal,
+        base_url: format!("http://{addr}/fallback/v1"),
+        api_key: None,
+        model: "qwen2.5-coder:14b".to_owned(),
+        max_tool_rounds: 4,
+        temperature: 0.2,
+        api_key_from_env: false,
+    };
+    let fallback_res = test_connection(&fallback_cfg).await?;
+    assert!(fallback_res.ok);
+    assert_eq!(fallback_res.status_code, 200);
+    assert_eq!(fallback_res.models_found, 3);
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_with_byok_llm_stream_emits_events_and_respects_cancel() -> TestResult {
+    #[derive(Clone)]
+    struct StreamMockState {
+        turn: Arc<AtomicUsize>,
+    }
+
+    async fn mock_stream_chat(
+        State(state): State<StreamMockState>,
+        Json(payload): Json<Value>,
+    ) -> Result<Json<Value>, (StatusCode, String)> {
+        let turn = state.turn.fetch_add(1, Ordering::SeqCst);
+        if turn == 0 {
+            // Omit `id` to exercise synthetic ID generation end-to-end.
+            Ok(Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "type": "function",
+                            "function": {
+                                "name": "read_state",
+                                "arguments": json!({ "uris": [STATE_URI_PROJECT_SUMMARY] }).to_string()
+                            }
+                        }]
+                    }
+                }]
+            })))
+        } else {
+            let messages = payload
+                .get("messages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing messages".to_owned()))?;
+            let tool_msg = messages
+                .iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing tool message".to_owned()))?;
+            if tool_msg.get("tool_call_id").and_then(Value::as_str) != Some("call_0_0") {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("expected synthetic tool_call_id call_0_0, got {tool_msg}"),
+                ));
+            }
+            Ok(Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Streamed reply complete."
+                    }
+                }]
+            })))
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock_state = StreamMockState {
+        turn: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_stream_chat))
+        .with_state(mock_state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let config = LlmConfig {
+        preset: LlmProviderPreset::OllamaLocal,
+        base_url: format!("http://{addr}/v1"),
+        api_key: None,
+        model: "qwen2.5-coder:14b".to_owned(),
+        max_tool_rounds: 4,
+        temperature: 0.2,
+        api_key_from_env: false,
+    };
+
+    // 1. Streaming happy path emits ToolStarted -> ToolFinished -> AssistantReply
+    let cancel = AtomicBool::new(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let resp = host
+        .chat_with_byok_llm_stream(&sid, &config, &[], "Inspect state", &cancel, Some(&tx))
+        .await?;
+    assert_eq!(resp.reply, "Streamed reply complete.");
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        &events[0],
+        CopilotStreamEvent::ToolStarted { tool, .. } if tool == "read_state"
+    ));
+    assert!(matches!(
+        &events[1],
+        CopilotStreamEvent::ToolFinished { tool, ok: true, .. } if tool == "read_state"
+    ));
+    assert!(matches!(
+        &events[2],
+        CopilotStreamEvent::AssistantReply { reply, rounds: 2 } if reply == "Streamed reply complete."
+    ));
+
+    // 2. Cooperative cancellation aborts cleanly and emits Cancelled
+    let pre_cancel = AtomicBool::new(true);
+    let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancelled_res = host
+        .chat_with_byok_llm_stream(
+            &sid,
+            &config,
+            &[],
+            "Should cancel immediately",
+            &pre_cancel,
+            Some(&cancel_tx),
+        )
+        .await;
+    assert!(matches!(cancelled_res, Err(CalibrAxpError::Cancelled)));
+    assert_eq!(
+        cancel_rx.try_recv().ok(),
+        Some(CopilotStreamEvent::Cancelled)
+    );
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires live API key in ~/.config/calibr/settings.json"]
+async fn live_ollama_cloud_connection_and_tool_call() -> TestResult {
+    let home = std::env::var("HOME")?;
+    let path = std::path::PathBuf::from(home).join(".config/calibr/settings.json");
+    let raw = std::fs::read_to_string(&path)?;
+    let v: Value = serde_json::from_str(&raw)?;
+    let prof = &v["profiles"]["ollama_cloud"];
+    let api_key = prof["api_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing ollama_cloud api_key in settings.json")?;
+    let model = prof["model"].as_str().unwrap_or("gpt-oss:20b").to_owned();
+    let base_url = prof["base_url"]
+        .as_str()
+        .unwrap_or("https://ollama.com/v1")
+        .to_owned();
+
+    let mut cfg = LlmConfig::from_preset(LlmProviderPreset::OllamaCloud);
+    cfg.base_url = base_url;
+    cfg.model = model;
+    cfg.api_key = Some(RedactedSecret::new(api_key));
+
+    let conn = test_connection(&cfg).await?;
+    println!("LIVE test_connection: {conn:?}");
+    assert!(conn.ok, "expected 200 OK from live endpoint: {conn:?}");
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+    let cancel = AtomicBool::new(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let resp = host
+        .chat_with_byok_llm_stream(
+            &sid,
+            &cfg,
+            &[],
+            "Call read_state on state://project/summary and tell me the project summary in one short sentence.",
+            &cancel,
+            Some(&tx),
+        )
+        .await?;
+    println!(
+        "LIVE chat reply (tools={:?}): {}",
+        resp.tool_calls_made, resp.reply
+    );
+    let mut event_count = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        println!("  event: {ev:?}");
+        event_count += 1;
+    }
+    assert!(!resp.reply.trim().is_empty());
+    assert!(event_count >= 1);
     Ok(())
 }

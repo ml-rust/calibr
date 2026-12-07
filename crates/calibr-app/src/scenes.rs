@@ -37,20 +37,21 @@ use calibr::step::{
     export_step, import_step,
 };
 use calibr::view::{
-    CadScene, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
-    DrawingViewRender, GpuOverlayLine3d, HdriEnvironment, MeasurePrecision, MeasureTarget,
-    NavPreset, ProjectionMode, ScalarColorbar, SectionPlane, ShadingMode, StandardView, ThemeMode,
-    ThemePalette, measure_targets,
+    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
+    DrawingTitleBlock, DrawingViewRender, GpuOverlayLine3d, HdriEnvironment, MeasurePrecision,
+    MeasureTarget, NavPreset, ProjectionMode, ScalarColorbar, SectionPlane, ShadingMode,
+    StandardView, ThemeMode, ThemePalette, measure_targets,
 };
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
 use crate::components::icons::CadIcon;
-use crate::document::CommandHistory;
+use crate::document::{CommandHistory, upsert_param_patch};
 use crate::error::AppError;
+use crate::settings::PopupGeometry;
 use crate::state::{
-    BodyTreeRow, FeatureTreeRow, InspectorPanel, ParamRow, StudioState, WorkspaceMode,
-    WorkspaceProfile,
+    BodyTreeRow, ConnectionStatus, CopilotMessage, CopilotPendingPatch, CopilotTab, FeatureTreeRow,
+    InspectorPanel, ParamRow, StudioState, ToolTraceEntry, WorkspaceMode, WorkspaceProfile,
 };
 
 /// Declarative specification for one headless Studio showcase or verification screenshot.
@@ -90,6 +91,8 @@ pub fn all_shots() -> Result<Vec<ShotSpec>, AppError> {
         shot_a15_dark_realistic_pbr()?,
         shot_a16_dark_mold_draft()?,
         shot_a17_dark_class_a_zebra()?,
+        shot_a18_dark_assistant_chat()?,
+        shot_a19_dark_assistant_settings()?,
         shot_b01_startup(
             ThemeMode::Dark,
             "B01_startup_dark",
@@ -5530,6 +5533,99 @@ fn shot_a17_dark_class_a_zebra() -> Result<ShotSpec, AppError> {
     })
 }
 
+fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
+    let mut state = shot_a01_dark_bracket()?.state;
+    state.selection_label = "Face #4 · Mounting Flange".to_owned();
+    state.copilot.open = true;
+    state.copilot.active_tab = CopilotTab::Chat;
+    state.copilot.popup = PopupGeometry {
+        x: 848.0,
+        y: 186.0,
+        width: 380.0,
+        height: 596.0,
+        open: true,
+    };
+    state.copilot.messages = vec![
+        CopilotMessage {
+            is_user: true,
+            text: "@selection Check DFM wall thickness and reinforce mounting flange to 18 mm."
+                .to_owned(),
+            tool_traces: Vec::new(),
+        },
+        CopilotMessage {
+            is_user: false,
+            text: "Audited 18 faces via AXP. Staged a dry-run thickness update (+2.0 mm) with 3D ghost-diff preview."
+                .to_owned(),
+            tool_traces: vec![ToolTraceEntry {
+                tool: "run_tool:calibr.review.dfm".to_owned(),
+                detail: r#"{"dry_run":true,"target":"@selection"}"#.to_owned(),
+                done: true,
+                ok: true,
+                elapsed_ms: 14,
+                summary: "18 faces checked · 0 critical warnings".to_owned(),
+                expanded: false,
+            }],
+        },
+    ];
+    for body in state.scene.bodies.values_mut() {
+        body.diff_highlight = DiffHighlight::Added;
+    }
+    state.copilot.pending_patch = Some(CopilotPendingPatch {
+        title: "Reinforce Mounting Flange".to_owned(),
+        summary: "Update flange_h from 16.0 mm -> 18.0 mm (1 Ctrl+Z step)".to_owned(),
+        patch: upsert_param_patch("height", "18 mm"),
+        volume_delta_mm3: 6420.5,
+        mass_delta_g: 17.34,
+        dfm_delta: "0 warnings · min wall 4.0 mm".to_owned(),
+        sf_delta: "SF 2.4 -> 3.1 (+29%)".to_owned(),
+        doc_revision: state.scene_revision,
+        expected_doc_hash: state.history.doc.content_hash().to_hex(),
+        revision_conflict: false,
+    });
+
+    Ok(ShotSpec {
+        id: "A18_dark_assistant_chat",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A18_dark_assistant_chat.png",
+        description: "Floating Assistant popup on Chat tab over intact 3D viewport with @selection chip, completed tool pill, and 3D ghost-diff approval card",
+        state,
+    })
+}
+
+fn shot_a19_dark_assistant_settings() -> Result<ShotSpec, AppError> {
+    let mut state = shot_a01_dark_bracket()?.state;
+    state.copilot.open = true;
+    state.copilot.active_tab = CopilotTab::Settings;
+    state.copilot.popup = PopupGeometry {
+        x: 848.0,
+        y: 186.0,
+        width: 380.0,
+        height: 596.0,
+        open: true,
+    };
+    state.copilot.settings.active_profile_id = "ollama_cloud".to_owned();
+    if let Some(profile) = state.copilot.settings.profiles.get_mut("ollama_cloud") {
+        profile.api_key = "ol_cloud_demo_masked_key".to_owned();
+    }
+    state.copilot.api_key_revealed = false;
+    state.copilot.api_key_editing = false;
+    state.copilot.connection_status = ConnectionStatus::Connected {
+        status_code: 200,
+        latency_ms: 142,
+        message: "Connected (200 OK · 142 ms)".to_owned(),
+    };
+
+    Ok(ShotSpec {
+        id: "A19_dark_assistant_settings",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A19_dark_assistant_settings.png",
+        description: "Floating Assistant popup on Settings tab with Ollama Cloud preset, masked API key, and green Connected (200 OK · 142 ms) badge",
+        state,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -5539,9 +5635,9 @@ mod tests {
     use crate::state::compute_layout;
 
     #[test]
-    fn all_38_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
+    fn all_40_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
         let shots = all_shots()?;
-        assert_eq!(shots.len(), 38);
+        assert_eq!(shots.len(), 40);
 
         let mut seen = BTreeSet::new();
         for s in &shots {
@@ -5550,14 +5646,20 @@ mod tests {
             assert!(seen.insert(s.id));
         }
 
-        let a01 = shots
-            .iter()
-            .find(|s| s.id == "A01_dark_bracket")
-            .ok_or_else(|| AppError::Render("missing A01_dark_bracket".to_string()))?;
-        let m_a01 = compute_layout(&a01.state, 1440, 900);
-        assert!(m_a01.viewport_area_ratio >= 0.72);
-        assert_eq!(m_a01.right_inspector_px, 0);
-        assert!(m_a01.top_bar_px <= 76);
+        for id in [
+            "A01_dark_bracket",
+            "A18_dark_assistant_chat",
+            "A19_dark_assistant_settings",
+        ] {
+            let shot = shots
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| AppError::Render(format!("missing {id}")))?;
+            let m = compute_layout(&shot.state, 1440, 900);
+            assert!(m.viewport_area_ratio >= 0.72);
+            assert_eq!(m.right_inspector_px, 0);
+            assert!(m.top_bar_px <= 76);
+        }
 
         let b02 = shots
             .iter()

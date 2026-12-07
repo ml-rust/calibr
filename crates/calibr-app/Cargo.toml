@@ -38,11 +38,12 @@ rfd = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "sync"] }
 wgpu_context = "0.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axp-proto = { version = "0.1", features = ["rkyv"] }
+axum = "0.8"
 calibr-axp = { path = "../calibr-axp" }
 
 [lints]

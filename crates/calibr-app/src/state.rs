@@ -47,8 +47,9 @@ use calibr::view::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
-    CalibrAxpHost, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW,
+    CalibrAxpHost, ChatTurn, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW, SelectionSummary,
+    build_loopback_router, validate_base_url,
 };
 use matlr::{ElasticLaw, FailureCriterion, MaterialRegistry, SolidMaterial};
 use numr::dtype::DType;
@@ -64,6 +65,7 @@ use crate::document::{
     open_session_model_store, tessellated_to_half_edge, upsert_param_patch,
 };
 use crate::error::AppError;
+use crate::settings::{PopupGeometry, UserSettings};
 use crate::viewport_bridge::shared_numr_wgpu_client;
 
 /// Top-bar Row 1 height in logical pixels.
@@ -729,23 +731,48 @@ pub struct ActiveGizmoDrag {
     pub target_edge: Option<EdgeId>,
 }
 
-/// Active tab inside the built-in AI-native Copilot drawer.
+/// Active tab inside the built-in AI-native Assistant popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CopilotTab {
-    /// Interactive prompt with `@mention` context chips and command bus execution.
+    /// Interactive prompt with `@mention` context chips and BYOK/AXP execution.
     #[default]
     Chat,
     /// One-click deterministic engineering workflow playbooks.
     Playbooks,
+    /// Multi-profile BYOK provider setup, masked API key storage, and connection test.
+    Settings,
 }
 
-/// One message entry in the Copilot drawer conversation transcript.
+/// One collapsible tool-call execution pill attached to an Assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTraceEntry {
+    /// Tool label (for example `read_state` or `run_tool:calibr.review.dfm`).
+    pub tool: String,
+    /// Compact argument preview string.
+    pub detail: String,
+    /// Whether tool execution has finished.
+    pub done: bool,
+    /// Whether tool execution succeeded without error.
+    pub ok: bool,
+    /// Wall-clock duration in milliseconds when finished.
+    pub elapsed_ms: u64,
+    /// Compact result summary string.
+    pub summary: String,
+    /// Whether the collapsible detail drawer is expanded in the UI.
+    #[serde(default)]
+    pub expanded: bool,
+}
+
+/// One message entry in the Assistant conversation transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopilotMessage {
-    /// `true` for user prompts, `false` for Copilot responses and diagnostics.
+    /// `true` for user prompts, `false` for Assistant responses and diagnostics.
     pub is_user: bool,
     /// Message text content.
     pub text: String,
+    /// Collapsible tool-call traces executed during this turn.
+    #[serde(default)]
+    pub tool_traces: Vec<ToolTraceEntry>,
 }
 
 /// Staged `dry_run` CST patch previewed as a 3D ghost diff awaiting Approve or Discard.
@@ -765,6 +792,59 @@ pub struct CopilotPendingPatch {
     pub dfm_delta: String,
     /// Structural safety factor impact summary string.
     pub sf_delta: String,
+    /// Document revision when this preview was staged.
+    pub doc_revision: u64,
+    /// Content hash hex of `CstDocument` when this preview was staged.
+    pub expected_doc_hash: String,
+    /// `true` when the document mutated after preview staging, requiring Re-preview or Discard.
+    pub revision_conflict: bool,
+}
+
+/// Drag interaction mode for the floating Assistant popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupDragMode {
+    /// Moving the popup via its title bar.
+    Move,
+    /// Resizing width and height via the bottom-right corner grip.
+    ResizeBottomRight,
+    /// Resizing width and horizontal anchor via the left edge grip.
+    ResizeLeft,
+    /// Resizing height via the bottom edge grip.
+    ResizeBottom,
+}
+
+/// Active pointer drag state for moving or resizing the floating Assistant popup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupDragState {
+    /// Active drag or resize edge/corner mode.
+    pub mode: PopupDragMode,
+    /// Initial pointer X in viewport coordinates.
+    pub start_pointer_x: f32,
+    /// Initial pointer Y in viewport coordinates.
+    pub start_pointer_y: f32,
+    /// Popup geometry snapshot at drag start.
+    pub start_geom: PopupGeometry,
+}
+
+/// Live status of the asynchronous `Test Connection` probe on the Settings tab.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectionStatus {
+    /// No probe has run for the current profile edits.
+    #[default]
+    Idle,
+    /// Probe is currently running on the background Tokio runtime.
+    Testing,
+    /// Probe succeeded with HTTP status code, latency, and summary message.
+    Connected {
+        /// HTTP status code returned by the endpoint (for example `200`).
+        status_code: u16,
+        /// Round-trip latency in milliseconds.
+        latency_ms: u64,
+        /// Human-readable status summary.
+        message: String,
+    },
+    /// Probe failed with an exact diagnostic error message.
+    Failed(String),
 }
 
 /// Deterministic built-in engineering playbooks exposed in the Copilot Library tab.
@@ -837,19 +917,76 @@ impl CopilotPlaybookKind {
     }
 }
 
-/// Complete state of the toggleable AI-native Copilot drawer.
-#[derive(Debug, Clone, Default)]
+/// Complete state of the floating / detachable AI-native Assistant panel.
+#[derive(Debug, Clone)]
 pub struct CopilotState {
-    /// Whether the Copilot drawer is currently visible.
+    /// Whether the floating Assistant popup is currently visible in-app.
     pub open: bool,
-    /// Active Copilot tab (`Chat` or `Playbooks`).
+    /// Active Assistant tab (`Chat`, `Playbooks`, or `Settings`).
     pub active_tab: CopilotTab,
-    /// Current draft prompt text inside the Copilot input box.
+    /// Current draft prompt text inside the Assistant input box.
     pub prompt_input: String,
     /// Ordered conversation and diagnostic messages.
     pub messages: Vec<CopilotMessage>,
     /// Optional staged `dry_run` patch preview awaiting user Approve or Discard.
     pub pending_patch: Option<CopilotPendingPatch>,
+    /// Floating popup position and dimensions (`x, y, width, height, open`).
+    pub popup: PopupGeometry,
+    /// Whether the Assistant is currently detached into a separate native OS window.
+    pub detached: bool,
+    /// Loopback AXP endpoint URL when detached (`http://127.0.0.1:<port>`).
+    pub detached_endpoint: Option<String>,
+    /// Whether an asynchronous BYOK LLM turn is currently running.
+    pub is_running: bool,
+    /// Live tool-call trace pills emitted during an in-flight turn.
+    pub active_tool_traces: Vec<ToolTraceEntry>,
+    /// Whether the `@mention` picker popover above the input bar is open.
+    pub mention_picker_open: bool,
+    /// Submitted prompt history for `Up`/`Down` recall.
+    pub prompt_history: Vec<String>,
+    /// Current index into `prompt_history` while recalling (`None` = live draft).
+    pub prompt_history_idx: Option<usize>,
+    /// Preserved unsent draft saved when starting `Up` history recall.
+    pub unsent_draft: String,
+    /// Persisted user settings, provider profiles, and popup geometry.
+    pub settings: UserSettings,
+    /// Whether the stored API key is temporarily revealed in the Settings tab.
+    pub api_key_revealed: bool,
+    /// Whether the user is actively entering a replacement API key in the Settings tab.
+    pub api_key_editing: bool,
+    /// Temporary draft text while replacing the API key.
+    pub api_key_draft: String,
+    /// Asynchronous `Test Connection` status displayed in the Settings tab.
+    pub connection_status: ConnectionStatus,
+    /// Inline feedback banner `(is_error, message)` in the Settings tab.
+    pub settings_feedback: Option<(bool, String)>,
+}
+
+impl Default for CopilotState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            active_tab: CopilotTab::Chat,
+            prompt_input: String::new(),
+            messages: Vec::new(),
+            pending_patch: None,
+            popup: PopupGeometry::default(),
+            detached: false,
+            detached_endpoint: None,
+            is_running: false,
+            active_tool_traces: Vec::new(),
+            mention_picker_open: false,
+            prompt_history: Vec::new(),
+            prompt_history_idx: None,
+            unsent_draft: String::new(),
+            settings: UserSettings::default(),
+            api_key_revealed: false,
+            api_key_editing: false,
+            api_key_draft: String::new(),
+            connection_status: ConnectionStatus::Idle,
+            settings_feedback: None,
+        }
+    }
 }
 
 /// Curated parametric sample document offered on the Start Hub.
@@ -1587,8 +1724,10 @@ pub struct StudioState {
     pub mesh_bodies: BTreeMap<BodyId, HalfEdgeMesh>,
     /// Analytic/NURBS B-Rep models converted from imported mesh bodies for STEP/IGES export.
     pub converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
-    /// Toggleable AI-native Copilot drawer state (`Chat`, `Playbooks`, `@mentions`, `dry_run` preview).
+    /// Toggleable floating AI-native Assistant state (`Chat`, `Playbooks`, `Settings`, `@mentions`, `dry_run` preview).
     pub copilot: CopilotState,
+    /// `true` while any text/URL/key `<input>` has keyboard focus (suppresses single-key CAD shortcuts).
+    pub text_input_focused: bool,
     /// Full-overlay Start / Home Hub visibility (`false` by default for headless shot parity).
     pub show_start_hub: bool,
     /// Most-recently-used file paths or sample titles displayed in the Start Hub.
@@ -1701,6 +1840,7 @@ impl Default for StudioState {
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),
             copilot: CopilotState::default(),
+            text_input_focused: false,
             show_start_hub: false,
             recent_files: Vec::new(),
             wal_recovery_available: false,
@@ -1732,6 +1872,12 @@ impl StudioState {
     pub fn with_start_hub() -> Self {
         let mut state = crate::scenes::default_launch_state();
         state.show_start_hub = true;
+        let settings = UserSettings::load_default();
+        let mut popup = settings.copilot_popup;
+        popup.clamp_to_viewport(state.viewport_size.0 as f32, state.viewport_size.1 as f32);
+        state.copilot.popup = popup;
+        state.copilot.prompt_history = settings.studio.prompt_history.clone();
+        state.copilot.settings = settings;
         state
     }
 
@@ -2736,6 +2882,23 @@ impl StudioState {
     /// Dismisses transient overlays (command palette, dropdowns, modals, context menu, HUD)
     /// and aborts any active gizmo drag with zero CST mutation.
     pub fn dismiss_overlays(&mut self) {
+        let had_modal_or_transient = self.active_gizmo_drag.is_some()
+            || self.sketch_draw_anchor.is_some()
+            || !self.sketch_scribble_points.is_empty()
+            || self.command_palette.is_some()
+            || self.active_mode_pill_open
+            || self.nav_menu_open
+            || self.tooltip.is_some()
+            || self.cascade_dialog.is_some()
+            || self.toast.is_some()
+            || self.context_menu.is_some()
+            || self.dim_hud.is_some()
+            || self.file_prompt.is_some()
+            || self.dirty_close_prompt
+            || self.show_start_hub
+            || matches!(self.inspector, InspectorPanel::ExportModal { .. })
+            || self.copilot.mention_picker_open;
+
         let _ = self.cancel_gizmo_drag();
         self.sketch_draw_anchor = None;
         self.sketch_scribble_points.clear();
@@ -2750,8 +2913,14 @@ impl StudioState {
         self.file_prompt = None;
         self.dirty_close_prompt = false;
         self.show_start_hub = false;
+        self.copilot.mention_picker_open = false;
         if matches!(self.inspector, InspectorPanel::ExportModal { .. }) {
             self.inspector = InspectorPanel::Hidden;
+        }
+        if !had_modal_or_transient && self.copilot.open {
+            self.copilot.open = false;
+            self.copilot.popup.open = false;
+            self.copilot.settings.copilot_popup = self.copilot.popup;
         }
     }
 
@@ -7320,9 +7489,266 @@ impl StudioState {
     // Phase 16.2–16.3 — Built-In AI-Native Copilot & Slicer/Maker Ergonomics
     // -------------------------------------------------------------------------
 
-    /// Toggles the AI-native Copilot drawer.
+    /// Toggles the floating AI-native Assistant popup without clearing chat history or active turns.
     pub fn toggle_copilot(&mut self) {
         self.copilot.open = !self.copilot.open;
+        if self.copilot.open {
+            self.copilot.detached = false;
+            self.copilot
+                .popup
+                .clamp_to_viewport(self.viewport_size.0 as f32, self.viewport_size.1 as f32);
+        }
+        self.copilot.popup.open = self.copilot.open;
+        self.copilot.settings.copilot_popup = self.copilot.popup;
+    }
+
+    /// Resets the floating Assistant popup geometry to its default bottom-right anchor.
+    pub fn assistant_reset_popup_geometry(&mut self) {
+        let mut geom = PopupGeometry {
+            open: self.copilot.open,
+            ..PopupGeometry::default()
+        };
+        geom.clamp_to_viewport(self.viewport_size.0 as f32, self.viewport_size.1 as f32);
+        self.copilot.popup = geom;
+        self.copilot.settings.copilot_popup = geom;
+    }
+
+    /// Persists the current Assistant popup geometry and prompt history to `settings.json`.
+    pub fn assistant_save_popup_geometry(&mut self) {
+        self.copilot.popup.open = self.copilot.open;
+        self.copilot.settings.copilot_popup = self.copilot.popup;
+        self.copilot.settings.studio.prompt_history = self.copilot.prompt_history.clone();
+        let _ = self.copilot.settings.save_default();
+    }
+
+    /// Starts a fresh Assistant conversation thread without closing the popup.
+    pub fn assistant_new_thread(&mut self) {
+        self.copilot.messages.clear();
+        self.copilot.active_tool_traces.clear();
+        self.copilot.mention_picker_open = false;
+        self.copilot.prompt_history_idx = None;
+        self.copilot.unsent_draft.clear();
+        self.copilot_discard_pending_patch();
+    }
+
+    /// Navigates submitted `prompt_history` on `Up` (`up = true`) or `Down` (`up = false`),
+    /// preserving any unsent draft when entering history recall.
+    pub fn assistant_recall_history(&mut self, up: bool) {
+        let len = self.copilot.prompt_history.len();
+        if len == 0 {
+            return;
+        }
+        if up {
+            match self.copilot.prompt_history_idx {
+                None => {
+                    self.copilot.unsent_draft = self.copilot.prompt_input.clone();
+                    let idx = len - 1;
+                    self.copilot.prompt_history_idx = Some(idx);
+                    if let Some(entry) = self.copilot.prompt_history.get(idx) {
+                        self.copilot.prompt_input = entry.clone();
+                    }
+                }
+                Some(idx) => {
+                    let next = idx.saturating_sub(1);
+                    self.copilot.prompt_history_idx = Some(next);
+                    if let Some(entry) = self.copilot.prompt_history.get(next) {
+                        self.copilot.prompt_input = entry.clone();
+                    }
+                }
+            }
+        } else if let Some(idx) = self.copilot.prompt_history_idx {
+            if idx + 1 < len {
+                let next = idx + 1;
+                self.copilot.prompt_history_idx = Some(next);
+                if let Some(entry) = self.copilot.prompt_history.get(next) {
+                    self.copilot.prompt_input = entry.clone();
+                }
+            } else {
+                self.copilot.prompt_history_idx = None;
+                self.copilot.prompt_input = self.copilot.unsent_draft.clone();
+            }
+        }
+    }
+
+    /// Switches the active BYOK provider profile in the Assistant Settings tab.
+    pub fn assistant_select_profile(&mut self, profile_id: &str) {
+        if self.copilot.settings.profiles.contains_key(profile_id) {
+            self.copilot.settings.active_profile_id = profile_id.to_owned();
+            self.copilot.api_key_revealed = false;
+            self.copilot.api_key_editing = false;
+            self.copilot.api_key_draft.clear();
+            self.copilot.connection_status = ConnectionStatus::Idle;
+            self.copilot.settings_feedback = None;
+        }
+    }
+
+    /// Validates and atomically persists Assistant provider settings (`0600` on Unix).
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic string if `base_url` is invalid or disk persistence fails.
+    pub fn assistant_save_settings(&mut self) -> Result<(), String> {
+        let active_id = self.copilot.settings.active_profile_id.clone();
+        if self.copilot.api_key_editing {
+            let replacement = self.copilot.api_key_draft.trim().to_owned();
+            if let Some(profile) = self.copilot.settings.profiles.get_mut(&active_id) {
+                profile.api_key = replacement;
+            }
+            self.copilot.api_key_editing = false;
+            self.copilot.api_key_revealed = false;
+            self.copilot.api_key_draft.clear();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(profile) = self.copilot.settings.profiles.get(&active_id) {
+            validate_base_url(&profile.base_url).map_err(|err| err.to_string())?;
+        }
+        self.copilot.popup.open = self.copilot.open;
+        self.copilot.settings.copilot_popup = self.copilot.popup;
+        self.copilot.settings.studio.prompt_history = self.copilot.prompt_history.clone();
+        self.copilot.settings.save_default()?;
+        self.copilot.settings_feedback = Some((false, "Settings saved securely.".to_owned()));
+        Ok(())
+    }
+
+    /// Builds a [`SelectionSummary`] snapshot from the active Studio selection for `CadSessionEngine`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn build_axp_selection_summary(&self) -> SelectionSummary {
+        let feature_ids: Vec<u64> = self
+            .features
+            .iter()
+            .filter(|f| f.is_selected)
+            .map(|f| f.id)
+            .collect();
+        let mut body_ids: Vec<u64> = self
+            .scene
+            .selection
+            .selected_bodies
+            .iter()
+            .map(|b| b.0)
+            .collect();
+        if body_ids.is_empty() {
+            for &(bid, _) in &self.scene.selection.selected_faces {
+                if !body_ids.contains(&bid.0) {
+                    body_ids.push(bid.0);
+                }
+            }
+            for &(bid, _) in &self.scene.selection.selected_edges {
+                if !body_ids.contains(&bid.0) {
+                    body_ids.push(bid.0);
+                }
+            }
+        }
+        let mut entity_labels = Vec::new();
+        if !self.selection_label.is_empty() && self.selection_label != "0 selected" {
+            entity_labels.push(self.selection_label.clone());
+        }
+        SelectionSummary {
+            feature_ids,
+            body_ids,
+            entity_labels,
+        }
+    }
+
+    /// Converts the current Assistant transcript into OpenAI-compatible [`ChatTurn`] history.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn build_axp_chat_history(&self) -> Vec<ChatTurn> {
+        self.copilot
+            .messages
+            .iter()
+            .map(|m| ChatTurn {
+                role: if m.is_user {
+                    "user".to_owned()
+                } else {
+                    "assistant".to_owned()
+                },
+                content: m.text.clone(),
+            })
+            .collect()
+    }
+
+    /// Starts an in-process `calibr-axp` loopback server on `127.0.0.1:0` with a random per-session
+    /// token, returning `(endpoint_url, token)` without blocking the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the loopback listener or AXP host fails to initialize.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn assistant_start_detach_server(&mut self) -> Result<(String, String), AppError> {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let h1 = RandomState::new().hash_one((std::process::id(), seq, nanos));
+        let h2 = RandomState::new().hash_one((nanos.wrapping_mul(31), seq.wrapping_add(7)));
+        let token = format!("{h1:016x}{h2:016x}");
+
+        let doc = self.history.doc.clone();
+        let selection = self.build_axp_selection_summary();
+        let active_sketch = self.active_sketch.as_ref().map(|(sk, _)| sk.clone());
+        let workspace_root = self
+            .history
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(std::env::temp_dir, Path::to_path_buf);
+
+        let host = CalibrAxpHost::new(doc, None)
+            .map_err(|err| AppError::Render(format!("Assistant AXP host init failed: {err}")))?;
+        let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
+            .map_err(|err| AppError::Render(format!("Assistant loopback router failed: {err}")))?;
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        std_listener.set_nonblocking(true)?;
+        let addr = std_listener.local_addr()?;
+        let endpoint = format!("http://{addr}");
+
+        let rt = shared_axp_tokio_rt()?;
+        rt.spawn(async move {
+            host.engine().set_selection(selection).await;
+            if let Some(sk) = active_sketch {
+                host.engine().set_sketch("active", sk).await;
+            }
+            if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
+                let _ = axum::serve(listener, router).await;
+            }
+        });
+
+        self.copilot.detached_endpoint = Some(endpoint.clone());
+        Ok((endpoint, token))
+    }
+
+    /// Detaches the Assistant into a separate native OS window (`--assistant-window`), passing
+    /// the loopback token via `CALIBR_ASSISTANT_TOKEN` environment variable (never CLI args).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the loopback server or child process fails to launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn assistant_detach_window(&mut self) -> Result<(), AppError> {
+        let (endpoint, token) = self.assistant_start_detach_server()?;
+        let exe = std::env::current_exe()?;
+        let _child = std::process::Command::new(exe)
+            .arg("--assistant-window")
+            .arg("--endpoint")
+            .arg(&endpoint)
+            .env("CALIBR_ASSISTANT_TOKEN", token)
+            .spawn()?;
+
+        self.copilot.open = false;
+        self.copilot.detached = true;
+        self.copilot.popup.open = false;
+        self.copilot.settings.copilot_popup = self.copilot.popup;
+        let _ = self.copilot.settings.save_default();
+        self.toast = Some((false, "Assistant detached to native window".to_owned()));
+        Ok(())
     }
 
     /// Inserts a contextual `@mention` token into the Copilot prompt input.
@@ -7365,33 +7791,76 @@ impl StudioState {
             mass_delta_g: diff.summary.mass_delta_kg * 1000.0,
             dfm_delta: dfm_delta.into(),
             sf_delta: sf_delta.into(),
+            doc_revision: self.scene_revision,
+            expected_doc_hash: self.history.doc.content_hash().to_hex(),
+            revision_conflict: false,
         });
         self.bump_scene_revision();
         Ok(())
     }
 
-    /// Approves the staged Copilot `dry_run` patch, committing it as one `Ctrl+Z`-undoable transaction.
+    /// Re-computes the staged `dry_run` patch preview against the current document revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `preview_patch_diff` fails on the current document.
+    pub fn copilot_repreview_pending_patch(&mut self) -> Result<(), AppError> {
+        let Some(mut pending) = self.copilot.pending_patch.take() else {
+            return Ok(());
+        };
+        let diff = preview_patch_diff(
+            &self.history.doc,
+            &pending.patch,
+            self.active_config_id,
+            &EvaluatorConfig::default(),
+        )?;
+        pending.volume_delta_mm3 = diff.summary.volume_delta_mm3;
+        pending.mass_delta_g = diff.summary.mass_delta_kg * 1000.0;
+        pending.doc_revision = self.scene_revision;
+        pending.expected_doc_hash = self.history.doc.content_hash().to_hex();
+        pending.revision_conflict = false;
+        for body in self.scene.bodies.values_mut() {
+            body.diff_highlight = DiffHighlight::Added;
+        }
+        self.copilot.pending_patch = Some(pending);
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Approves the staged Assistant `dry_run` patch, checking revision parity before committing
+    /// it as one `Ctrl+Z`-undoable transaction.
     ///
     /// # Errors
     ///
     /// Returns [`AppError`] if committing the patch or re-evaluation fails.
     pub fn copilot_approve_pending_patch(&mut self) -> Result<bool, AppError> {
-        let Some(pending) = self.copilot.pending_patch.take() else {
+        let Some(mut pending) = self.copilot.pending_patch.take() else {
             return Ok(false);
         };
+        let current_hash = self.history.doc.content_hash().to_hex();
+        if !pending.expected_doc_hash.is_empty() && current_hash != pending.expected_doc_hash {
+            pending.revision_conflict = true;
+            self.copilot.pending_patch = Some(pending);
+            self.toast = Some((
+                true,
+                "Document changed since preview. Click Re-preview or Discard.".to_string(),
+            ));
+            return Ok(false);
+        }
         for body in self.scene.bodies.values_mut() {
             body.diff_highlight = DiffHighlight::None;
         }
-        self.apply_cst_patch(pending.patch, format!("Copilot: {}", pending.title))?;
+        self.apply_cst_patch(pending.patch, format!("Assistant: {}", pending.title))?;
         self.copilot.messages.push(CopilotMessage {
             is_user: false,
             text: format!("Approved & committed: {} (1 Ctrl+Z step)", pending.title),
+            tool_traces: Vec::new(),
         });
-        self.toast = Some((false, format!("Copilot committed: {}", pending.title)));
+        self.toast = Some((false, format!("Assistant committed: {}", pending.title)));
         Ok(true)
     }
 
-    /// Discards the staged Copilot `dry_run` patch with zero CST mutation.
+    /// Discards the staged Assistant `dry_run` patch with zero CST mutation.
     pub fn copilot_discard_pending_patch(&mut self) {
         if let Some(pending) = self.copilot.pending_patch.take() {
             for body in self.scene.bodies.values_mut() {
@@ -7400,6 +7869,7 @@ impl StudioState {
             self.copilot.messages.push(CopilotMessage {
                 is_user: false,
                 text: format!("Discarded preview: {}", pending.title),
+                tool_traces: Vec::new(),
             });
             self.bump_scene_revision();
         }
@@ -7418,7 +7888,15 @@ impl StudioState {
         self.copilot.messages.push(CopilotMessage {
             is_user: true,
             text: prompt.to_string(),
+            tool_traces: Vec::new(),
         });
+        self.copilot.prompt_history.push(prompt.to_string());
+        if self.copilot.prompt_history.len() > 64 {
+            let excess = self.copilot.prompt_history.len() - 64;
+            self.copilot.prompt_history.drain(0..excess);
+        }
+        self.copilot.prompt_history_idx = None;
+        self.copilot.unsent_draft.clear();
         self.copilot.prompt_input.clear();
 
         let lower = prompt.to_ascii_lowercase();
@@ -7476,6 +7954,7 @@ impl StudioState {
         self.copilot.messages.push(CopilotMessage {
             is_user: false,
             text: reply.clone(),
+            tool_traces: Vec::new(),
         });
         Ok(reply)
     }
@@ -7801,6 +8280,7 @@ impl StudioState {
         self.copilot.messages.push(CopilotMessage {
             is_user: false,
             text: report.clone(),
+            tool_traces: Vec::new(),
         });
         Ok(report)
     }
@@ -7833,7 +8313,7 @@ impl StudioState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn shared_axp_tokio_rt() -> Result<&'static tokio::runtime::Runtime, AppError> {
+pub(crate) fn shared_axp_tokio_rt() -> Result<&'static tokio::runtime::Runtime, AppError> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     match RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -9298,6 +9778,86 @@ mod tests {
         assert!(report.cavity_area_mm2 > 0.0);
         assert!(!state.overlay_3d_lines.is_empty());
         assert_eq!(state.scene.shading, ShadingMode::DraftAngle);
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_esc_hides_without_clearing_history_and_recall_preserves_draft() {
+        let mut state = StudioState::default();
+        state.toggle_copilot();
+        assert!(state.copilot.open);
+        state.copilot.messages.push(CopilotMessage {
+            is_user: true,
+            text: "check wall thickness".to_owned(),
+            tool_traces: Vec::new(),
+        });
+        state.copilot.is_running = true;
+        state.copilot.prompt_history = vec!["first".to_owned(), "second".to_owned()];
+        state.copilot.prompt_input = "draft in progress".to_owned();
+
+        state.assistant_recall_history(true);
+        assert_eq!(state.copilot.prompt_input, "second");
+        state.assistant_recall_history(true);
+        assert_eq!(state.copilot.prompt_input, "first");
+        state.assistant_recall_history(false);
+        assert_eq!(state.copilot.prompt_input, "second");
+        state.assistant_recall_history(false);
+        assert_eq!(state.copilot.prompt_input, "draft in progress");
+
+        state.dismiss_overlays();
+        assert!(!state.copilot.open);
+        assert_eq!(state.copilot.messages.len(), 1);
+        assert!(state.copilot.is_running);
+    }
+
+    #[test]
+    fn assistant_pending_patch_detects_revision_conflict_and_repreviews() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let patch = upsert_param_patch("height", "20 mm");
+        state.copilot_stage_dry_run_patch(
+            "Update height",
+            "16 -> 20 mm",
+            patch,
+            "OK",
+            "SF +15%",
+        )?;
+        // Mutate document after preview staging.
+        state.apply_cst_patch(upsert_param_patch("width", "90 mm"), "Edit width")?;
+
+        let applied = state.copilot_approve_pending_patch()?;
+        assert!(!applied);
+        assert!(
+            state
+                .copilot
+                .pending_patch
+                .as_ref()
+                .is_some_and(|p| p.revision_conflict)
+        );
+
+        state.copilot_repreview_pending_patch()?;
+        assert!(
+            state
+                .copilot
+                .pending_patch
+                .as_ref()
+                .is_some_and(|p| !p.revision_conflict)
+        );
+        assert!(state.copilot_approve_pending_patch()?);
+        assert!(state.copilot.pending_patch.is_none());
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_detach_server_binds_loopback_with_random_token() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let (endpoint, token) = state.assistant_start_detach_server()?;
+        assert!(endpoint.starts_with("http://127.0.0.1:"));
+        assert_eq!(token.len(), 32);
+        assert_eq!(
+            state.copilot.detached_endpoint.as_deref(),
+            Some(endpoint.as_str())
+        );
         Ok(())
     }
 }

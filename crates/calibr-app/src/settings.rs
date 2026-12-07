@@ -1,0 +1,857 @@
+//! Persistent user settings, LLM provider profiles, popup geometry, and secure disk I/O.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use calibr_axp::{LlmConfig, LlmProviderPreset, RedactedSecret};
+use serde::{Deserialize, Serialize};
+
+/// Current persisted settings schema version.
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+
+/// Default maximum tool-calling rounds for seeded LLM profiles.
+const DEFAULT_MAX_TOOL_ROUNDS: usize = 8;
+
+/// Default sampling temperature for seeded LLM profiles.
+const DEFAULT_TEMPERATURE: f32 = 0.2;
+
+/// Minimum floating copilot popup width in logical pixels.
+const POPUP_MIN_WIDTH: f32 = 300.0;
+
+/// Maximum floating copilot popup width in logical pixels.
+const POPUP_MAX_WIDTH: f32 = 640.0;
+
+/// Minimum floating copilot popup height in logical pixels.
+const POPUP_MIN_HEIGHT: f32 = 360.0;
+
+/// Maximum floating copilot popup height in logical pixels.
+const POPUP_MAX_HEIGHT: f32 = 760.0;
+
+/// Viewport edge margin applied when clamping floating popup coordinates.
+const POPUP_VIEWPORT_MARGIN: f32 = 8.0;
+
+/// Returns the OS-native path to Calibr's persisted `settings.json` file.
+///
+/// - Linux: `$XDG_CONFIG_HOME/calibr/settings.json`, fallback `$HOME/.config/calibr/settings.json`.
+/// - macOS: `$HOME/Library/Application Support/calibr/settings.json`.
+/// - Windows: `%LOCALAPPDATA%\calibr\settings.json`, fallback `%APPDATA%\calibr\settings.json`.
+///
+/// Never resolves to a path inside the repository workspace.
+pub fn settings_file_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = non_empty_env_path("HOME") {
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("calibr")
+                .join("settings.json");
+        }
+        std::env::temp_dir().join("calibr").join("settings.json")
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = non_empty_env_path("LOCALAPPDATA") {
+            return local_app_data.join("calibr").join("settings.json");
+        }
+        if let Some(app_data) = non_empty_env_path("APPDATA") {
+            return app_data.join("calibr").join("settings.json");
+        }
+        if let Some(profile) = non_empty_env_path("USERPROFILE") {
+            return profile
+                .join("AppData")
+                .join("Local")
+                .join("calibr")
+                .join("settings.json");
+        }
+        std::env::temp_dir().join("calibr").join("settings.json")
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = non_empty_env_path("XDG_CONFIG_HOME") {
+            return xdg.join("calibr").join("settings.json");
+        }
+        if let Some(home) = non_empty_env_path("HOME") {
+            return home.join(".config").join("calibr").join("settings.json");
+        }
+        std::env::temp_dir().join("calibr").join("settings.json")
+    }
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).and_then(|val| {
+        if val.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(val))
+        }
+    })
+}
+
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// Persisted geometry and open state of the floating copilot popup.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PopupGeometry {
+    /// Horizontal offset from the viewport left edge in logical pixels.
+    pub x: f32,
+    /// Vertical offset from the viewport top edge in logical pixels.
+    pub y: f32,
+    /// Popup width in logical pixels.
+    pub width: f32,
+    /// Popup height in logical pixels.
+    pub height: f32,
+    /// Whether the floating popup is open.
+    pub open: bool,
+}
+
+impl Default for PopupGeometry {
+    fn default() -> Self {
+        Self {
+            x: 876.0,
+            y: 260.0,
+            width: 360.0,
+            height: 520.0,
+            open: false,
+        }
+    }
+}
+
+impl PopupGeometry {
+    /// Clamps popup dimensions to allowed bounds and keeps `(x, y)` inside the viewport margin.
+    pub fn clamp_to_viewport(&mut self, vp_w: f32, vp_h: f32) {
+        let defaults = Self::default();
+        let width = if self.width.is_finite() {
+            self.width
+        } else {
+            defaults.width
+        };
+        let height = if self.height.is_finite() {
+            self.height
+        } else {
+            defaults.height
+        };
+        self.width = width.clamp(POPUP_MIN_WIDTH, POPUP_MAX_WIDTH);
+        self.height = height.clamp(POPUP_MIN_HEIGHT, POPUP_MAX_HEIGHT);
+
+        let safe_vp_w = if vp_w.is_finite() { vp_w } else { 0.0 };
+        let safe_vp_h = if vp_h.is_finite() { vp_h } else { 0.0 };
+        let max_x = (safe_vp_w - self.width - POPUP_VIEWPORT_MARGIN).max(POPUP_VIEWPORT_MARGIN);
+        let max_y = (safe_vp_h - self.height - POPUP_VIEWPORT_MARGIN).max(POPUP_VIEWPORT_MARGIN);
+
+        let x = if self.x.is_finite() {
+            self.x
+        } else {
+            POPUP_VIEWPORT_MARGIN
+        };
+        let y = if self.y.is_finite() {
+            self.y
+        } else {
+            POPUP_VIEWPORT_MARGIN
+        };
+        self.x = x.clamp(POPUP_VIEWPORT_MARGIN, max_x);
+        self.y = y.clamp(POPUP_VIEWPORT_MARGIN, max_y);
+    }
+}
+
+/// Named BYOK OpenAI-compatible LLM provider profile stored in [`UserSettings`].
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct LlmProfile {
+    /// Stable profile identifier key (for example `"ollama_cloud"`).
+    pub id: String,
+    /// Human-readable display label shown in the UI.
+    pub label: String,
+    /// Provider preset governing default endpoints and env-var scoping.
+    pub preset: LlmProviderPreset,
+    /// OpenAI-compatible API base URL (without `/chat/completions`).
+    pub base_url: String,
+    /// Stored bearer API key (empty when unset or sourced from environment variables).
+    #[serde(default)]
+    pub api_key: String,
+    /// Model identifier sent in chat completion requests.
+    pub model: String,
+    /// Sampling temperature passed to `/chat/completions`.
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    /// Maximum number of AXP meta-tool rounds per turn.
+    #[serde(default = "default_max_tool_rounds")]
+    pub max_tool_rounds: usize,
+}
+
+impl fmt::Debug for LlmProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmProfile")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("preset", &self.preset)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("temperature", &self.temperature)
+            .field("max_tool_rounds", &self.max_tool_rounds)
+            .finish()
+    }
+}
+
+/// General Calibr Studio UI preferences and recent history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioPreferences {
+    /// Whether the dark workbench theme is active.
+    #[serde(default = "default_dark_theme")]
+    pub dark_theme: bool,
+    /// Preferred 3D viewport navigation preset identifier.
+    #[serde(default = "default_nav_preset")]
+    pub nav_preset: String,
+    /// Preferred default display unit label (for example `"mm"`).
+    #[serde(default = "default_unit")]
+    pub default_unit: String,
+    /// Recently opened document file paths.
+    #[serde(default)]
+    pub recent_files: Vec<String>,
+    /// Recent copilot prompt entries.
+    #[serde(default)]
+    pub prompt_history: Vec<String>,
+}
+
+impl Default for StudioPreferences {
+    fn default() -> Self {
+        Self {
+            dark_theme: default_dark_theme(),
+            nav_preset: default_nav_preset(),
+            default_unit: default_unit(),
+            recent_files: Vec::new(),
+            prompt_history: Vec::new(),
+        }
+    }
+}
+
+/// Top-level persisted Calibr user settings stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserSettings {
+    /// Settings schema version for forward-compatible migrations.
+    #[serde(default = "default_settings_version")]
+    pub version: u32,
+    /// Identifier of the active [`LlmProfile`] in [`Self::profiles`].
+    #[serde(default = "default_active_profile_id")]
+    pub active_profile_id: String,
+    /// Seeded and user-edited LLM provider profiles keyed by profile id.
+    #[serde(default = "default_profiles")]
+    pub profiles: BTreeMap<String, LlmProfile>,
+    /// Persisted floating copilot popup geometry and open state.
+    #[serde(default)]
+    pub copilot_popup: PopupGeometry,
+    /// General Studio UI preferences and history.
+    #[serde(default)]
+    pub studio: StudioPreferences,
+}
+
+impl Default for UserSettings {
+    fn default() -> Self {
+        Self {
+            version: default_settings_version(),
+            active_profile_id: default_active_profile_id(),
+            profiles: default_profiles(),
+            copilot_popup: PopupGeometry::default(),
+            studio: StudioPreferences::default(),
+        }
+    }
+}
+
+impl UserSettings {
+    /// Resolves the active [`LlmConfig`] using process environment variables as a non-mutating
+    /// fallback when the active profile has an empty `api_key`.
+    ///
+    /// Returns `(config, key_from_env)` where `key_from_env` is `true` only when the API key was
+    /// resolved from an environment variable.
+    pub fn effective_llm_config(&self) -> (LlmConfig, bool) {
+        self.effective_llm_config_with_env(|key| std::env::var(key).ok())
+    }
+
+    /// Resolves the active [`LlmConfig`] using `lookup` for environment variable queries.
+    ///
+    /// Resolution order when the active profile's stored `api_key` is empty:
+    /// 1. `CALIBR_LLM_API_KEY`
+    /// 2. `OLLAMA_API_KEY` only when `preset == LlmProviderPreset::OllamaCloud`
+    /// 3. `OPENAI_API_KEY` only when `preset == LlmProviderPreset::OpenAi`
+    pub fn effective_llm_config_with_env<F>(&self, mut lookup: F) -> (LlmConfig, bool)
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let fallback_profile;
+        let profile = match self
+            .profiles
+            .get(&self.active_profile_id)
+            .or_else(|| self.profiles.values().next())
+        {
+            Some(found) => found,
+            None => {
+                fallback_profile = seed_profile(
+                    "ollama_local",
+                    "Ollama Local",
+                    LlmProviderPreset::OllamaLocal,
+                    "http://localhost:11434/v1",
+                    "qwen2.5-coder:14b",
+                );
+                &fallback_profile
+            }
+        };
+
+        let stored_key = profile.api_key.trim();
+        let (api_key, key_from_env) = if !stored_key.is_empty() {
+            (Some(stored_key.to_owned()), false)
+        } else {
+            let env_key =
+                non_empty_trimmed(lookup("CALIBR_LLM_API_KEY")).or_else(|| match profile.preset {
+                    LlmProviderPreset::OllamaCloud => non_empty_trimmed(lookup("OLLAMA_API_KEY")),
+                    LlmProviderPreset::OpenAi => non_empty_trimmed(lookup("OPENAI_API_KEY")),
+                    LlmProviderPreset::OllamaLocal
+                    | LlmProviderPreset::BlazrLocal
+                    | LlmProviderPreset::Custom => None,
+                });
+            let from_env = env_key.is_some();
+            (env_key, from_env)
+        };
+
+        let config = LlmConfig {
+            preset: profile.preset,
+            base_url: profile.base_url.clone(),
+            api_key: api_key.map(RedactedSecret::new),
+            model: profile.model.clone(),
+            max_tool_rounds: profile.max_tool_rounds,
+            temperature: profile.temperature,
+            api_key_from_env: key_from_env,
+        };
+        (config, key_from_env)
+    }
+
+    /// Atomically writes settings JSON to `path` with restricted permissions on Unix (`0o700`
+    /// parent directory, `0o600` file).
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let encoded = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("failed to serialize user settings: {err}"))?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_private_dir_all(parent)?;
+        }
+
+        let (tmp_path, mut file) = create_unique_temp_sibling(path)?;
+        let write_result = (|| -> Result<(), String> {
+            file.write_all(encoded.as_bytes()).map_err(|err| {
+                format!(
+                    "failed to write temporary settings file `{}`: {err}",
+                    tmp_path.display()
+                )
+            })?;
+            file.sync_all().map_err(|err| {
+                format!(
+                    "failed to sync temporary settings file `{}`: {err}",
+                    tmp_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+
+        drop(file);
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to replace `{}` from `{}`: {err}",
+                path.display(),
+                tmp_path.display()
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Loads settings from `path`, merging missing default profiles and migrating a legacy
+    /// sibling `copilot.json` once when `path` does not exist.
+    ///
+    /// Falls back cleanly to [`UserSettings::default`] if the file is missing or corrupt.
+    pub fn load_from_path(path: &Path) -> Self {
+        if path.exists() {
+            let Ok(raw) = fs::read_to_string(path) else {
+                return Self::default();
+            };
+            let Ok(mut loaded) = serde_json::from_str::<Self>(&raw) else {
+                return Self::default();
+            };
+            loaded.merge_missing_defaults();
+            return loaded;
+        }
+
+        let legacy_path = path.with_file_name("copilot.json");
+        if legacy_path.exists()
+            && let Ok(raw) = fs::read_to_string(&legacy_path)
+            && let Ok(legacy) = serde_json::from_str::<LlmConfig>(&raw)
+        {
+            let mut settings = Self::default();
+            let target_id = profile_id_for_preset(legacy.preset);
+            if let Some(profile) = settings.profiles.get_mut(target_id) {
+                profile.preset = legacy.preset;
+                profile.base_url = legacy.base_url;
+                profile.api_key = legacy
+                    .api_key
+                    .map(|secret| secret.expose().to_owned())
+                    .unwrap_or_default();
+                profile.model = legacy.model;
+                profile.temperature = legacy.temperature;
+                profile.max_tool_rounds = legacy.max_tool_rounds;
+            }
+            settings.active_profile_id = target_id.to_owned();
+            return settings;
+        }
+
+        Self::default()
+    }
+
+    /// Loads settings from [`settings_file_path`].
+    pub fn load_default() -> Self {
+        Self::load_from_path(&settings_file_path())
+    }
+
+    /// Saves settings to [`settings_file_path`].
+    pub fn save_default(&self) -> Result<(), String> {
+        self.save_to_path(&settings_file_path())
+    }
+
+    fn merge_missing_defaults(&mut self) {
+        if self.version == 0 {
+            self.version = SETTINGS_SCHEMA_VERSION;
+        }
+        for (id, profile) in default_profiles() {
+            self.profiles.entry(id).or_insert(profile);
+        }
+        if !self.profiles.contains_key(&self.active_profile_id) {
+            self.active_profile_id = default_active_profile_id();
+        }
+    }
+}
+
+fn create_private_dir_all(parent: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|err| {
+                format!(
+                    "failed to create settings directory `{}`: {err}",
+                    parent.display()
+                )
+            })
+    }
+
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create settings directory `{}`: {err}",
+                parent.display()
+            )
+        })
+    }
+}
+
+fn create_unique_temp_sibling(path: &Path) -> Result<(PathBuf, fs::File), String> {
+    let pid = std::process::id();
+    let base_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+
+    for attempt in 0_u128..64 {
+        let nanos = base_nanos.saturating_add(attempt);
+        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{nanos}"));
+        let open_result = open_private_new_file(&tmp_path);
+        match open_result {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temporary settings file `{}`: {err}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+
+    Err(format!(
+        "failed to allocate unique temporary sibling for `{}` after 64 attempts",
+        path.display()
+    ))
+}
+
+fn open_private_new_file(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
+}
+
+fn profile_id_for_preset(preset: LlmProviderPreset) -> &'static str {
+    match preset {
+        LlmProviderPreset::OllamaCloud => "ollama_cloud",
+        LlmProviderPreset::OllamaLocal => "ollama_local",
+        LlmProviderPreset::OpenAi => "openai",
+        LlmProviderPreset::BlazrLocal => "blazr_local",
+        LlmProviderPreset::Custom => "custom",
+    }
+}
+
+fn seed_profile(
+    id: &str,
+    label: &str,
+    preset: LlmProviderPreset,
+    base_url: &str,
+    model: &str,
+) -> LlmProfile {
+    LlmProfile {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        preset,
+        base_url: base_url.to_owned(),
+        api_key: String::new(),
+        model: model.to_owned(),
+        temperature: DEFAULT_TEMPERATURE,
+        max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+    }
+}
+
+fn default_profiles() -> BTreeMap<String, LlmProfile> {
+    let entries = [
+        seed_profile(
+            "ollama_cloud",
+            "Ollama Cloud",
+            LlmProviderPreset::OllamaCloud,
+            "https://ollama.com/v1",
+            "gpt-oss:20b",
+        ),
+        seed_profile(
+            "ollama_local",
+            "Ollama Local",
+            LlmProviderPreset::OllamaLocal,
+            "http://localhost:11434/v1",
+            "qwen2.5-coder:14b",
+        ),
+        seed_profile(
+            "openai",
+            "OpenAI",
+            LlmProviderPreset::OpenAi,
+            "https://api.openai.com/v1",
+            "gpt-4o",
+        ),
+        seed_profile(
+            "blazr_local",
+            "Blazr Local",
+            LlmProviderPreset::BlazrLocal,
+            "http://127.0.0.1:8080/v1",
+            "default",
+        ),
+        seed_profile(
+            "custom",
+            "Custom",
+            LlmProviderPreset::Custom,
+            "https://api.openai.com/v1",
+            "gpt-4o",
+        ),
+    ];
+
+    let mut map = BTreeMap::new();
+    for profile in entries {
+        map.insert(profile.id.clone(), profile);
+    }
+    map
+}
+
+const fn default_settings_version() -> u32 {
+    SETTINGS_SCHEMA_VERSION
+}
+
+fn default_active_profile_id() -> String {
+    "ollama_local".to_owned()
+}
+
+const fn default_temperature() -> f32 {
+    DEFAULT_TEMPERATURE
+}
+
+const fn default_max_tool_rounds() -> usize {
+    DEFAULT_MAX_TOOL_ROUNDS
+}
+
+const fn default_dark_theme() -> bool {
+    true
+}
+
+fn default_nav_preset() -> String {
+    "calibr".to_owned()
+}
+
+fn default_unit() -> String {
+    "mm".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(tag: &str) -> Result<PathBuf, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "calibr-settings-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("failed to create test dir `{}`: {err}", dir.display()))?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn round_trip_save_load_and_unix_permissions() -> Result<(), String> {
+        let dir = unique_test_dir("roundtrip")?;
+        let path = dir.join("nested").join("settings.json");
+
+        let mut settings = UserSettings {
+            active_profile_id: "ollama_cloud".to_owned(),
+            ..UserSettings::default()
+        };
+        if let Some(profile) = settings.profiles.get_mut("ollama_cloud") {
+            profile.api_key = "test-ollama-cloud-secret".to_owned();
+        }
+        settings.copilot_popup = PopupGeometry {
+            x: 120.0,
+            y: 90.0,
+            width: 420.0,
+            height: 580.0,
+            open: true,
+        };
+        settings.studio.dark_theme = false;
+        settings.studio.recent_files = vec!["/tmp/bracket.calibr".to_owned()];
+
+        settings.save_to_path(&path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let metadata = fs::metadata(&path)
+                .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        }
+
+        let loaded = UserSettings::load_from_path(&path);
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.profiles.len(), 5);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn llm_profile_debug_redacts_api_key() {
+        let mut settings = UserSettings::default();
+        if let Some(profile) = settings.profiles.get_mut("openai") {
+            profile.api_key = "sk-super-secret-value-12345".to_owned();
+            let debug_text = format!("{profile:?}");
+            assert!(debug_text.contains("[REDACTED]"));
+            assert!(!debug_text.contains("sk-super-secret-value-12345"));
+        }
+    }
+
+    #[test]
+    fn popup_geometry_clamp_enforces_size_and_margins() {
+        let mut geom = PopupGeometry {
+            x: -50.0,
+            y: 9999.0,
+            width: 120.0,
+            height: 999.0,
+            open: true,
+        };
+        geom.clamp_to_viewport(1280.0, 900.0);
+        assert_eq!(geom.width, 300.0);
+        assert_eq!(geom.height, 760.0);
+        assert_eq!(geom.x, 8.0);
+        assert_eq!(geom.y, 900.0 - 760.0 - 8.0);
+
+        let mut oversize = PopupGeometry {
+            x: 2000.0,
+            y: -10.0,
+            width: 900.0,
+            height: 100.0,
+            open: false,
+        };
+        oversize.clamp_to_viewport(1280.0, 900.0);
+        assert_eq!(oversize.width, 640.0);
+        assert_eq!(oversize.height, 360.0);
+        assert_eq!(oversize.x, 1280.0 - 640.0 - 8.0);
+        assert_eq!(oversize.y, 8.0);
+
+        let mut tiny_viewport = PopupGeometry {
+            x: 500.0,
+            y: 500.0,
+            width: 400.0,
+            height: 400.0,
+            open: true,
+        };
+        tiny_viewport.clamp_to_viewport(200.0, 200.0);
+        assert_eq!(tiny_viewport.x, 8.0);
+        assert_eq!(tiny_viewport.y, 8.0);
+    }
+
+    #[test]
+    fn env_var_resolution_is_strictly_scoped_by_preset() {
+        let mut settings = UserSettings {
+            active_profile_id: "openai".to_owned(),
+            ..UserSettings::default()
+        };
+
+        // OLLAMA_API_KEY must NOT leak to OpenAi profile.
+        let (cfg, from_env) = settings.effective_llm_config_with_env(|key| match key {
+            "OLLAMA_API_KEY" => Some("ollama-secret".to_owned()),
+            _ => None,
+        });
+        assert_eq!(cfg.preset, LlmProviderPreset::OpenAi);
+        assert_eq!(cfg.api_key, None);
+        assert!(!from_env);
+
+        // OPENAI_API_KEY applies to OpenAi profile without mutating stored profile.
+        let (cfg, from_env) = settings.effective_llm_config_with_env(|key| match key {
+            "OPENAI_API_KEY" => Some("openai-secret".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.api_key.as_ref().map(RedactedSecret::expose),
+            Some("openai-secret")
+        );
+        assert!(from_env);
+        assert_eq!(
+            settings
+                .profiles
+                .get("openai")
+                .map(|profile| profile.api_key.as_str()),
+            Some("")
+        );
+
+        // OPENAI_API_KEY must NOT leak to OllamaCloud profile.
+        settings.active_profile_id = "ollama_cloud".to_owned();
+        let (cfg, from_env) = settings.effective_llm_config_with_env(|key| match key {
+            "OPENAI_API_KEY" => Some("openai-secret".to_owned()),
+            _ => None,
+        });
+        assert_eq!(cfg.preset, LlmProviderPreset::OllamaCloud);
+        assert_eq!(cfg.api_key, None);
+        assert!(!from_env);
+
+        // CALIBR_LLM_API_KEY takes precedence over provider-specific env vars.
+        let (cfg, from_env) = settings.effective_llm_config_with_env(|key| match key {
+            "CALIBR_LLM_API_KEY" => Some("universal-secret".to_owned()),
+            "OLLAMA_API_KEY" => Some("ollama-secret".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.api_key.as_ref().map(RedactedSecret::expose),
+            Some("universal-secret")
+        );
+        assert!(from_env);
+
+        // Stored profile key takes precedence over all env vars.
+        if let Some(profile) = settings.profiles.get_mut("ollama_cloud") {
+            profile.api_key = "stored-secret".to_owned();
+        }
+        let (cfg, from_env) = settings.effective_llm_config_with_env(|key| match key {
+            "CALIBR_LLM_API_KEY" => Some("universal-secret".to_owned()),
+            "OLLAMA_API_KEY" => Some("ollama-secret".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.api_key.as_ref().map(RedactedSecret::expose),
+            Some("stored-secret")
+        );
+        assert!(!from_env);
+    }
+
+    #[test]
+    fn load_migrates_legacy_copilot_json_and_handles_corrupt_settings() -> Result<(), String> {
+        let dir = unique_test_dir("legacy")?;
+        let settings_path = dir.join("settings.json");
+        let legacy_path = dir.join("copilot.json");
+
+        let legacy = LlmConfig {
+            preset: LlmProviderPreset::OpenAi,
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: Some(RedactedSecret::new("legacy-openai-key")),
+            model: "gpt-4.1".to_owned(),
+            max_tool_rounds: 6,
+            temperature: 0.1,
+            api_key_from_env: false,
+        };
+        let encoded = serde_json::to_string_pretty(&legacy)
+            .map_err(|err| format!("failed to serialize legacy config: {err}"))?;
+        fs::write(&legacy_path, encoded)
+            .map_err(|err| format!("failed to write legacy config: {err}"))?;
+
+        let migrated = UserSettings::load_from_path(&settings_path);
+        assert_eq!(migrated.active_profile_id, "openai");
+        assert_eq!(migrated.profiles.len(), 5);
+        let openai = migrated
+            .profiles
+            .get("openai")
+            .ok_or_else(|| "missing openai profile".to_owned())?;
+        assert_eq!(openai.api_key, "legacy-openai-key");
+        assert_eq!(openai.model, "gpt-4.1");
+        assert_eq!(openai.max_tool_rounds, 6);
+
+        fs::write(&settings_path, "{ not valid json")
+            .map_err(|err| format!("failed to write corrupt settings: {err}"))?;
+        let recovered = UserSettings::load_from_path(&settings_path);
+        assert_eq!(recovered, UserSettings::default());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

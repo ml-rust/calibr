@@ -11,7 +11,7 @@ pub mod tool_strip;
 pub mod top_bar;
 pub mod viewport;
 
-pub use copilot::CopilotDrawer;
+pub use copilot::{CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot};
 pub use icons::{BrandMark, CadIcon, CadIconSvg};
 pub use root::{RootApp, StudioRoot, StudioRootProps};
 pub use start_hub::StartHub;

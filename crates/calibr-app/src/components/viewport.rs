@@ -13,11 +13,12 @@ use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 
+use crate::components::copilot::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
-    StudioState, WorkspaceMode, WorkspaceProfile,
+    PopupDragMode, PopupDragState, StudioState, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
@@ -105,6 +106,7 @@ pub fn Viewport() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut drag = use_signal(PointerDragState::default);
+    let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
     let widget_attr = use_hook(|| {
@@ -187,7 +189,49 @@ pub fn Viewport() -> Element {
     };
 
     rsx! {
-        section { class: "viewport-stage-shell",
+        section {
+            class: "viewport-stage-shell",
+            onmousemove: move |evt| {
+                let Some(active_drag) = *popup_drag.read() else {
+                    return;
+                };
+                let coords = evt.client_coordinates();
+                let dx = coords.x as f32 - active_drag.start_pointer_x;
+                let dy = coords.y as f32 - active_drag.start_pointer_y;
+                let mut app = state.write();
+                if let Some((w, h)) = bridge_size(&bridge.read()) {
+                    app.set_viewport_size(w, h);
+                }
+                let (vp_w, vp_h) = (app.viewport_size.0 as f32, app.viewport_size.1 as f32);
+                let mut next = active_drag.start_geom;
+                match active_drag.mode {
+                    PopupDragMode::Move => {
+                        next.x += dx;
+                        next.y += dy;
+                    }
+                    PopupDragMode::ResizeBottomRight => {
+                        next.width += dx;
+                        next.height += dy;
+                    }
+                    PopupDragMode::ResizeLeft => {
+                        let clamped_w = (active_drag.start_geom.width - dx).clamp(300.0, 640.0);
+                        let applied_dx = active_drag.start_geom.width - clamped_w;
+                        next.x = active_drag.start_geom.x + applied_dx;
+                        next.width = clamped_w;
+                    }
+                    PopupDragMode::ResizeBottom => {
+                        next.height += dy;
+                    }
+                }
+                next.clamp_to_viewport(vp_w, vp_h);
+                app.copilot.popup = next;
+            },
+            onmouseup: move |_| {
+                if popup_drag.read().is_some() {
+                    popup_drag.set(None);
+                    state.write().assistant_save_popup_geometry();
+                }
+            },
             div {
                 class: "viewport-canvas-stage",
                 onmousedown: move |evt| {
@@ -1263,6 +1307,9 @@ pub fn Viewport() -> Element {
                     }
                 }
             }
+
+            // Floating draggable, resizable, detachable Assistant popup overlay
+            CopilotDrawer {}
 
             // Toast notification pill
             if let Some((is_err, msg)) = toast {

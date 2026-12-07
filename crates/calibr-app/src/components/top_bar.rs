@@ -145,11 +145,11 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     class: if copilot_open { "cmd-pill active" } else { "cmd-pill" },
-                    title: "Toggle AI Copilot Drawer",
+                    title: "Toggle Assistant (Ctrl+Shift+A)",
                     onclick: move |_| {
                         state.write().toggle_copilot();
                     },
-                    span { "Copilot" }
+                    span { "Assistant" }
                 }
                 button {
                     class: "icon-btn",

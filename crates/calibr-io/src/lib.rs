@@ -4,6 +4,7 @@
 pub mod dxf;
 pub mod dxf_import;
 pub mod error;
+pub mod f3d;
 pub mod fcstd;
 pub mod gltf;
 pub mod iges;
@@ -28,6 +29,7 @@ pub use dxf_import::{
     import_svg_sketch,
 };
 pub use error::IoError;
+pub use f3d::{F3dDocument, F3dFeatureEntry, F3dFeatureKind, f3d_to_brep, import_f3d_bytes};
 pub use fcstd::{
     FcstdDocument, FcstdObject, FcstdObjectKind, FcstdPlacement, fcstd_to_brep, import_fcstd_bytes,
 };

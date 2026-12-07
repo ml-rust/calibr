@@ -21,7 +21,8 @@ use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::io::{
     DxfExportConfig, IgesConfig, IoColorRgba, IoMesh, IoUnit, SvgExportConfig, ThreeMfConfig,
     export_3mf, export_dxf_profiles, export_glb, export_iges, export_obj, export_stl_binary,
-    export_svg_profiles, import_3mf, import_dxf_profiles, import_dxf_sketch, import_glb,
+    export_svg_profiles, f3d_to_brep, fcstd_to_brep, import_3dm_bytes, import_3mf,
+    import_dxf_profiles, import_dxf_sketch, import_f3d_bytes, import_fcstd_bytes, import_glb,
     import_iges, import_kicad_pcb, import_obj, import_stl, import_svg_profiles,
     kicad_board_to_brep,
 };
@@ -928,7 +929,7 @@ pub enum ImportedFileResult {
     Meshes(Vec<(BodyId, String, TessellatedMesh)>),
 }
 
-/// Imports a `.calibr`, `.step`/`.stp`, `.stl`, `.3mf`, `.obj`, `.glb`, `.dxf`, or `.svg` file from disk.
+/// Imports a `.calibr`, `.step`/`.stp`, `.igs`/`.iges`, `.fcstd`, `.3dm`, `.f3d`/`.f3z`, `.stl`, `.3mf`, `.obj`, `.glb`, `.dxf`, `.svg`, or `.kicad_pcb` file from disk.
 ///
 /// # Errors
 ///
@@ -1184,8 +1185,53 @@ pub fn import_file_from_disk(path: &Path) -> Result<ImportedFileResult, AppError
             }
             Ok(ImportedFileResult::Svg { profiles, bodies })
         }
+        "fcstd" => {
+            let bytes = std::fs::read(path)?;
+            let doc = import_fcstd_bytes(&bytes)?;
+            let (model, solids) = fcstd_to_brep(&doc)?;
+            let mut bodies = Vec::new();
+            for (idx, &solid_id) in solids.iter().enumerate() {
+                if let Ok(mesh) = model.tessellate_solid(solid_id, TessellationLod::Fine) {
+                    bodies.push((
+                        BodyId((idx + 1) as u64),
+                        format!("FCStd Solid {}", idx + 1),
+                        mesh,
+                    ));
+                }
+            }
+            Ok(ImportedFileResult::Meshes(bodies))
+        }
+        "3dm" => {
+            let bytes = std::fs::read(path)?;
+            let doc = import_3dm_bytes(&bytes)?;
+            let mut bodies = Vec::new();
+            for (idx, mesh) in doc.meshes.into_iter().enumerate() {
+                bodies.push((
+                    BodyId((idx + 1) as u64),
+                    format!("3DM Mesh {}", idx + 1),
+                    mesh,
+                ));
+            }
+            Ok(ImportedFileResult::Meshes(bodies))
+        }
+        "f3d" | "f3z" => {
+            let bytes = std::fs::read(path)?;
+            let doc = import_f3d_bytes(&bytes)?;
+            let (model, solids) = f3d_to_brep(&doc, Some(&bytes))?;
+            let mut bodies = Vec::new();
+            for (idx, &solid_id) in solids.iter().enumerate() {
+                if let Ok(mesh) = model.tessellate_solid(solid_id, TessellationLod::Fine) {
+                    bodies.push((
+                        BodyId((idx + 1) as u64),
+                        format!("F3D Solid {}", idx + 1),
+                        mesh,
+                    ));
+                }
+            }
+            Ok(ImportedFileResult::Meshes(bodies))
+        }
         _ => Err(AppError::Cli(format!(
-            "unsupported file extension '.{ext}' (expected .calibr, .step, .igs, .iges, .stl, .3mf, .obj, .glb, .dxf, .svg, .kicad_pcb)"
+            "unsupported file extension '.{ext}' (expected .calibr, .step, .igs, .iges, .fcstd, .3dm, .f3d, .f3z, .stl, .3mf, .obj, .glb, .dxf, .svg, .kicad_pcb)"
         ))),
     }
 }
@@ -1259,6 +1305,10 @@ pub fn open_file_dialog(default_dir: Option<&Path>) -> Option<PathBuf> {
                 "stp",
                 "igs",
                 "iges",
+                "fcstd",
+                "3dm",
+                "f3d",
+                "f3z",
                 "stl",
                 "3mf",
                 "obj",
@@ -1271,6 +1321,9 @@ pub fn open_file_dialog(default_dir: Option<&Path>) -> Option<PathBuf> {
         .add_filter("Calibr Document", &["calibr"])
         .add_filter("STEP AP214 / AP242", &["step", "stp"])
         .add_filter("IGES 5.3", &["igs", "iges"])
+        .add_filter("FreeCAD", &["fcstd"])
+        .add_filter("Rhino 3DM", &["3dm"])
+        .add_filter("Fusion 360", &["f3d", "f3z"])
         .add_filter("3D Mesh", &["stl", "3mf", "obj", "glb"])
         .add_filter("2D Vector", &["dxf", "svg"])
         .add_filter("ECAD PCB", &["kicad_pcb"]);

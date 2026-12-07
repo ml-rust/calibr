@@ -9,8 +9,10 @@ use cadr::mesh::{FitConfig, HalfEdgeMesh, MeshError, mesh_to_brep_analytic, qem_
 use calibr::features::rayon::ThreadPoolBuilder;
 use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::io::{
-    IgesConfig, IoColorRgba, IoMesh, IoUnit, ThreeMfConfig, export_3mf, export_glb, export_iges,
-    export_obj, export_stl_binary, import_3mf, import_glb, import_iges, import_obj, import_stl,
+    IgesConfig, IoColorRgba, IoMesh, IoUnit, ThreeDmDocument, ThreeMfConfig, export_3mf,
+    export_glb, export_iges, export_obj, export_stl_binary, f3d_to_brep, fcstd_to_brep,
+    import_3dm_bytes, import_3mf, import_f3d_bytes, import_fcstd_bytes, import_glb, import_iges,
+    import_obj, import_stl,
 };
 use calibr::model::{ConfigId, CstDocument, FamilyTable, FeatureId, Unit};
 use calibr::step::{
@@ -104,12 +106,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Convert between `.calibr`, STEP (`.step`/`.stp`), IGES (`.igs`/`.iges`), and mesh formats
-    /// (`.stl`/`.obj`/`.glb`/`.3mf`).
+    /// Convert between `.calibr`, STEP (`.step`/`.stp`), IGES (`.igs`/`.iges`), `.FCStd`, `.3dm`,
+    /// `.f3d`/`.f3z`, and mesh formats (`.stl`/`.obj`/`.glb`/`.3mf`).
     Convert {
-        /// Source file path (`.calibr`, `.step`, `.stp`, `.igs`, `.iges`, `.stl`, `.obj`, `.glb`, or `.3mf`).
+        /// Source file path (`.calibr`, `.step`, `.stp`, `.igs`, `.iges`, `.fcstd`, `.3dm`, `.f3d`, `.f3z`, `.stl`, `.obj`, `.glb`, or `.3mf`).
         input: PathBuf,
-        /// Destination file path (`.step`, `.stp`, `.igs`, `.iges`, `.stl`, `.obj`, `.glb`, or `.3mf`).
+        /// Destination file path (`.calibr`, `.step`, `.stp`, `.igs`, `.iges`, `.stl`, `.obj`, `.glb`, or `.3mf`).
         output: PathBuf,
         /// Optional configuration ID overriding `active_config` for `.calibr` inputs.
         #[arg(long)]
@@ -583,7 +585,7 @@ pub struct ConvertReport {
     pub input: String,
     /// Destination file path.
     pub output: String,
-    /// Target format identifier (`step`, `stl`, `obj`, `glb`, or `3mf`).
+    /// Target format identifier (`calibr`, `step`, `iges`, `stl`, `obj`, `glb`, or `3mf`).
     pub format: String,
     /// Number of exported bodies or mesh objects.
     pub bodies: usize,
@@ -1108,6 +1110,9 @@ enum ConvertFormat {
     Calibr,
     Step,
     Iges,
+    Fcstd,
+    ThreeDm,
+    F3d,
     Stl,
     Obj,
     Glb,
@@ -1130,6 +1135,9 @@ impl ConvertFormat {
             "calibr" => Ok(Self::Calibr),
             "step" | "stp" => Ok(Self::Step),
             "igs" | "iges" => Ok(Self::Iges),
+            "fcstd" => Ok(Self::Fcstd),
+            "3dm" => Ok(Self::ThreeDm),
+            "f3d" | "f3z" => Ok(Self::F3d),
             "stl" => Ok(Self::Stl),
             "obj" => Ok(Self::Obj),
             "glb" => Ok(Self::Glb),
@@ -1146,6 +1154,9 @@ impl ConvertFormat {
             Self::Calibr => "calibr",
             Self::Step => "step",
             Self::Iges => "iges",
+            Self::Fcstd => "fcstd",
+            Self::ThreeDm => "3dm",
+            Self::F3d => "f3d",
             Self::Stl => "stl",
             Self::Obj => "obj",
             Self::Glb => "glb",
@@ -1162,8 +1173,9 @@ impl ConvertFormat {
     }
 }
 
-/// Converts between `.calibr`, STEP (`.step`/`.stp`), IGES (`.igs`/`.iges`), and mesh formats
-/// (`.stl`/`.obj`/`.glb`/`.3mf`), including scan-to-CAD reconstruction.
+/// Converts between `.calibr`, STEP (`.step`/`.stp`), IGES (`.igs`/`.iges`), `.FCStd`, `.3dm`,
+/// `.f3d`/`.f3z`, and mesh formats (`.stl`/`.obj`/`.glb`/`.3mf`), including scan-to-CAD
+/// reconstruction.
 pub fn cmd_convert(
     input: &Path,
     output: &Path,
@@ -1194,6 +1206,9 @@ pub fn cmd_convert(
     let allowed = match in_fmt {
         ConvertFormat::Calibr | ConvertFormat::Step | ConvertFormat::Iges => {
             out_fmt.is_cad() || out_fmt.is_mesh()
+        }
+        ConvertFormat::Fcstd | ConvertFormat::ThreeDm | ConvertFormat::F3d => {
+            out_fmt == ConvertFormat::Calibr || out_fmt.is_cad() || out_fmt.is_mesh()
         }
         ConvertFormat::Stl | ConvertFormat::Obj | ConvertFormat::Glb | ConvertFormat::ThreeMf => {
             out_fmt.is_mesh() || out_fmt.is_cad()
@@ -1353,6 +1368,67 @@ pub fn cmd_convert(
                     )?);
                 }
                 export_meshes(&meshes, output, out_fmt)?
+            }
+        }
+        ConvertFormat::Fcstd => {
+            let bytes = read_bytes(input)?;
+            let fcstd_doc = import_fcstd_bytes(&bytes)?;
+            if out_fmt == ConvertFormat::Calibr {
+                let cst = fcstd_doc.to_calibr_cst();
+                let written = write_output_bytes(output, cst.as_bytes())?;
+                (1, 0, written)
+            } else {
+                let (model, solids) = fcstd_to_brep(&fcstd_doc)?;
+                if solids.is_empty() {
+                    return Err(CliError::CheckFailed(
+                        ".FCStd input produced zero B-Rep solids".to_string(),
+                    ));
+                }
+                export_brep_solids(&model, &solids, output, out_fmt, lod)?
+            }
+        }
+        ConvertFormat::ThreeDm => {
+            let bytes = read_bytes(input)?;
+            let three_dm_doc = import_3dm_bytes(&bytes)?;
+            if out_fmt == ConvertFormat::Calibr {
+                let cst = three_dm_to_calibr_cst(&three_dm_doc, &stem_or_default(output))?;
+                let written = write_output_bytes(output, cst.as_bytes())?;
+                (1, 0, written)
+            } else {
+                let mut meshes = three_dm_to_meshes(&three_dm_doc)?;
+                if out_fmt.is_cad() {
+                    convert_meshes_to_cad(&meshes, output, out_fmt, decimate_ratio, scale)?
+                } else {
+                    if let Some(s) = scale
+                        && (s - 1.0).abs() > 1e-12
+                    {
+                        for mesh in &mut meshes {
+                            for p in &mut mesh.positions {
+                                p[0] *= s;
+                                p[1] *= s;
+                                p[2] *= s;
+                            }
+                        }
+                    }
+                    export_meshes(&meshes, output, out_fmt)?
+                }
+            }
+        }
+        ConvertFormat::F3d => {
+            let bytes = read_bytes(input)?;
+            let f3d_doc = import_f3d_bytes(&bytes)?;
+            if out_fmt == ConvertFormat::Calibr {
+                let cst = f3d_doc.to_calibr_cst();
+                let written = write_output_bytes(output, cst.as_bytes())?;
+                (1, 0, written)
+            } else {
+                let (model, solids) = f3d_to_brep(&f3d_doc, Some(&bytes))?;
+                if solids.is_empty() {
+                    return Err(CliError::CheckFailed(
+                        ".f3d/.f3z input produced zero B-Rep solids".to_string(),
+                    ));
+                }
+                export_brep_solids(&model, &solids, output, out_fmt, lod)?
             }
         }
         ConvertFormat::Stl | ConvertFormat::Obj | ConvertFormat::Glb | ConvertFormat::ThreeMf => {
@@ -1785,10 +1861,226 @@ fn import_meshes(input: &Path, fmt: ConvertFormat) -> Result<Vec<IoMesh>, CliErr
             }
             Ok(meshes)
         }
-        ConvertFormat::Calibr | ConvertFormat::Step | ConvertFormat::Iges => Err(
-            CliError::InvalidArgs(format!("{} is not a mesh format", fmt.as_str())),
-        ),
+        ConvertFormat::Calibr
+        | ConvertFormat::Step
+        | ConvertFormat::Iges
+        | ConvertFormat::Fcstd
+        | ConvertFormat::ThreeDm
+        | ConvertFormat::F3d => Err(CliError::InvalidArgs(format!(
+            "{} is not a mesh format",
+            fmt.as_str()
+        ))),
     }
+}
+
+fn export_brep_solids(
+    model: &BrepModel,
+    solids: &[SolidId],
+    output: &Path,
+    out_fmt: ConvertFormat,
+    lod: CliLod,
+) -> Result<(usize, usize, usize), CliError> {
+    if out_fmt == ConvertFormat::Step {
+        let mut step_bodies = Vec::with_capacity(solids.len());
+        for (idx, &sid) in solids.iter().enumerate() {
+            step_bodies.push(StepBody {
+                name: format!("Solid_{}", idx + 1),
+                kind: StepBodyKind::ClosedSolid(sid),
+                color: None,
+                face_colors: BTreeMap::new(),
+                placement: StepPlacement::identity(),
+            });
+        }
+        let export_cfg = StepExportConfig {
+            protocol: StepProtocol::Ap242,
+            unit: StepLengthUnit::Millimetre,
+            name: stem_or_default(output),
+            ..StepExportConfig::default()
+        };
+        let step_text = export_step(model, &step_bodies, &export_cfg)?;
+        let written = write_output_bytes(output, step_text.as_bytes())?;
+        Ok((solids.len(), 0, written))
+    } else if out_fmt == ConvertFormat::Iges {
+        let iges_cfg = IgesConfig {
+            product_name: stem_or_default(output),
+            ..IgesConfig::default()
+        };
+        let iges_text = export_iges(model, &iges_cfg)?;
+        let written = write_output_bytes(output, iges_text.as_bytes())?;
+        Ok((solids.len(), 0, written))
+    } else {
+        let tess_lod = lod.to_tessellation_lod();
+        let mut meshes = Vec::with_capacity(solids.len());
+        for (idx, &sid) in solids.iter().enumerate() {
+            meshes.push(IoMesh::from_solid(
+                format!("Solid_{}", idx + 1),
+                model,
+                sid,
+                tess_lod,
+                None,
+            )?);
+        }
+        export_meshes(&meshes, output, out_fmt)
+    }
+}
+
+fn three_dm_to_meshes(doc: &ThreeDmDocument) -> Result<Vec<IoMesh>, CliError> {
+    let mut meshes = Vec::with_capacity(doc.meshes.len());
+    for (idx, mesh) in doc.meshes.iter().enumerate() {
+        if mesh.welded_positions.is_empty() || mesh.welded_triangles.is_empty() {
+            continue;
+        }
+        meshes.push(IoMesh {
+            name: format!("Mesh_{}", idx + 1),
+            positions: mesh.welded_positions.clone(),
+            normals: None,
+            uvs: Vec::new(),
+            triangles: mesh.welded_triangles.clone(),
+            triangle_faces: Vec::new(),
+            color: None,
+            material: None,
+        });
+    }
+
+    if meshes.is_empty() {
+        const GRID_STEPS: usize = 16;
+        for (idx, surf) in doc.surfaces.iter().enumerate() {
+            let (u0, u1) = surf.domain_u();
+            let (v0, v1) = surf.domain_v();
+            let nu = GRID_STEPS + 1;
+            let nv = GRID_STEPS + 1;
+            let mut positions = Vec::with_capacity(nu * nv);
+            for iu in 0..nu {
+                let u = u0 + (u1 - u0) * (iu as f64) / (GRID_STEPS as f64);
+                for iv in 0..nv {
+                    let v = v0 + (v1 - v0) * (iv as f64) / (GRID_STEPS as f64);
+                    let pt = surf.eval(u, v).map_err(|err| {
+                        CliError::CheckFailed(format!(".3dm surface eval: {err}"))
+                    })?;
+                    positions.push(pt);
+                }
+            }
+            let mut triangles = Vec::with_capacity(GRID_STEPS * GRID_STEPS * 2);
+            for iu in 0..GRID_STEPS {
+                for iv in 0..GRID_STEPS {
+                    let a = iu * nv + iv;
+                    let b = (iu + 1) * nv + iv;
+                    let c = (iu + 1) * nv + (iv + 1);
+                    let d = iu * nv + (iv + 1);
+                    triangles.push([a, b, c]);
+                    triangles.push([a, c, d]);
+                }
+            }
+            meshes.push(IoMesh {
+                name: format!("Surface_{}", idx + 1),
+                positions,
+                normals: None,
+                uvs: Vec::new(),
+                triangles,
+                triangle_faces: Vec::new(),
+                color: None,
+                material: None,
+            });
+        }
+    }
+
+    if meshes.is_empty() {
+        return Err(CliError::CheckFailed(
+            ".3dm input produced zero meshes or surfaces".to_string(),
+        ));
+    }
+    Ok(meshes)
+}
+
+fn three_dm_to_calibr_cst(doc: &ThreeDmDocument, body_name: &str) -> Result<String, CliError> {
+    let mut bboxes: Vec<(String, [f64; 3], [f64; 3])> = Vec::new();
+    for (idx, mesh) in doc.meshes.iter().enumerate() {
+        if let Some((min, max)) = points_bbox(&mesh.welded_positions) {
+            bboxes.push((format!("Mesh_{}", idx + 1), min, max));
+        }
+    }
+    if bboxes.is_empty() {
+        for (idx, surf) in doc.surfaces.iter().enumerate() {
+            let (u0, u1) = surf.domain_u();
+            let (v0, v1) = surf.domain_v();
+            let mut pts = Vec::with_capacity(25);
+            for iu in 0..=4 {
+                let u = u0 + (u1 - u0) * (iu as f64) / 4.0;
+                for iv in 0..=4 {
+                    let v = v0 + (v1 - v0) * (iv as f64) / 4.0;
+                    if let Ok(p) = surf.eval(u, v) {
+                        pts.push(p);
+                    }
+                }
+            }
+            if let Some((min, max)) = points_bbox(&pts) {
+                bboxes.push((format!("Surface_{}", idx + 1), min, max));
+            }
+        }
+    }
+    if bboxes.is_empty() {
+        for (idx, curve) in doc.curves.iter().enumerate() {
+            let (t0, t1) = curve.domain();
+            let mut pts = Vec::with_capacity(9);
+            for it in 0..=8 {
+                let t = t0 + (t1 - t0) * (it as f64) / 8.0;
+                if let Ok(p) = curve.eval(t) {
+                    pts.push(p);
+                }
+            }
+            if let Some((min, max)) = points_bbox(&pts) {
+                bboxes.push((format!("Curve_{}", idx + 1), min, max));
+            }
+        }
+    }
+
+    if bboxes.is_empty() {
+        return Err(CliError::CheckFailed(
+            ".3dm input produced zero geometry objects".to_string(),
+        ));
+    }
+
+    let clean_body = body_name.trim().replace('"', "'");
+    let clean_body = if clean_body.is_empty() {
+        "Imported".to_string()
+    } else {
+        clean_body
+    };
+    let mut out = String::with_capacity(256 + bboxes.len() * 128);
+    out.push_str("calibr 1\nunits mm\nlifecycle in_work\n\n");
+    out.push_str(&format!("body 1 \"{clean_body}\"\n\n"));
+
+    for (idx, (label, min, max)) in bboxes.iter().enumerate() {
+        let dx = (max[0] - min[0]).max(1e-3);
+        let dy = (max[1] - min[1]).max(1e-3);
+        let dz = (max[2] - min[2]).max(1e-3);
+        out.push_str(&format!(
+            "feature {} box \"{}\" body=1 {{\n    width = {:.6} mm\n    depth = {:.6} mm\n    height = {:.6} mm\n}}\n",
+            idx + 1,
+            label,
+            dx,
+            dy,
+            dz
+        ));
+    }
+    Ok(out)
+}
+
+fn points_bbox(pts: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            continue;
+        }
+        any = true;
+        for axis in 0..3 {
+            min[axis] = min[axis].min(p[axis]);
+            max[axis] = max[axis].max(p[axis]);
+        }
+    }
+    if any { Some((min, max)) } else { None }
 }
 
 fn export_meshes(
@@ -1816,7 +2108,12 @@ fn export_meshes(
             };
             export_3mf(meshes, &cfg)?
         }
-        ConvertFormat::Calibr | ConvertFormat::Step | ConvertFormat::Iges => {
+        ConvertFormat::Calibr
+        | ConvertFormat::Step
+        | ConvertFormat::Iges
+        | ConvertFormat::Fcstd
+        | ConvertFormat::ThreeDm
+        | ConvertFormat::F3d => {
             return Err(CliError::InvalidArgs(format!(
                 "{} is not a mesh format",
                 fmt.as_str()
@@ -2408,6 +2705,358 @@ mod tests {
         assert_eq!(topo.edges, 12);
         assert_eq!(topo.faces, 6);
         assert!((topo.volume - 1000.0).abs() < 1e-4);
+        Ok(())
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            // Local file header (method 0 = stored).
+            out.extend_from_slice(&0x0403_4B50_u32.to_le_bytes());
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header.
+            central.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+
+        // End of central directory record.
+        out.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn convert_format_detects_fcstd_3dm_f3d_and_f3z() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            ConvertFormat::from_path(Path::new("part.FCStd"))?,
+            ConvertFormat::Fcstd
+        );
+        assert_eq!(
+            ConvertFormat::from_path(Path::new("part.fcstd"))?,
+            ConvertFormat::Fcstd
+        );
+        assert_eq!(
+            ConvertFormat::from_path(Path::new("surface.3dm"))?,
+            ConvertFormat::ThreeDm
+        );
+        assert_eq!(
+            ConvertFormat::from_path(Path::new("design.f3d"))?,
+            ConvertFormat::F3d
+        );
+        assert_eq!(
+            ConvertFormat::from_path(Path::new("assembly.f3z"))?,
+            ConvertFormat::F3d
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_convert_fcstd_to_calibr_step_and_stl() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("fcstd_convert")?;
+        let fcstd_path = guard.0.join("plate.FCStd");
+        let calibr_path = guard.0.join("plate.calibr");
+        let step_path = guard.0.join("plate.step");
+        let stl_path = guard.0.join("plate.stl");
+
+        let document_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Document SchemaVersion="4" ProgramVersion="1.0.0" FileVersion="1">
+  <Objects Count="2">
+    <Object type="App::VarSet" name="VarSet" id="1"/>
+    <Object type="Part::Box" name="Box" id="2"/>
+  </Objects>
+  <ObjectData Count="2">
+    <Object name="VarSet">
+      <Properties Count="1">
+        <Property name="PlateLength" type="App::PropertyLength">
+          <Float value="40.0"/>
+        </Property>
+      </Properties>
+    </Object>
+    <Object name="Box">
+      <Properties Count="5">
+        <Property name="Label" type="App::PropertyString">
+          <String value="BasePlate"/>
+        </Property>
+        <Property name="Length" type="App::PropertyLength">
+          <Float value="40.0"/>
+        </Property>
+        <Property name="Width" type="App::PropertyLength">
+          <Float value="30.0"/>
+        </Property>
+        <Property name="Height" type="App::PropertyLength">
+          <Float value="10.0"/>
+        </Property>
+        <Property name="Placement" type="App::PropertyPlacement">
+          <PropertyPlacement Px="0" Py="0" Pz="0" Q0="0" Q1="0" Q2="0" Q3="1"/>
+        </Property>
+      </Properties>
+    </Object>
+  </ObjectData>
+</Document>
+"#;
+        let zip_bytes = build_stored_zip(&[("Document.xml", document_xml.as_bytes())]);
+        fs::write(&fcstd_path, zip_bytes)?;
+
+        // .FCStd -> .calibr
+        let cst_json = cmd_convert(
+            &fcstd_path,
+            &calibr_path,
+            None,
+            CliLod::Fine,
+            None,
+            None,
+            true,
+        )?;
+        let parsed_cst_report: serde_json::Value = serde_json::from_str(&cst_json)?;
+        assert_eq!(parsed_cst_report["format"], serde_json::json!("calibr"));
+        assert_eq!(parsed_cst_report["bodies"], serde_json::json!(1));
+        let cst_text = fs::read_to_string(&calibr_path)?;
+        let parsed_cst = CstDocument::parse(&cst_text)?;
+        assert_eq!(parsed_cst.params().len(), 1);
+        assert_eq!(parsed_cst.features().len(), 1);
+
+        // .FCStd -> .step
+        let step_json = cmd_convert(
+            &fcstd_path,
+            &step_path,
+            None,
+            CliLod::Fine,
+            None,
+            None,
+            true,
+        )?;
+        let parsed_step: serde_json::Value = serde_json::from_str(&step_json)?;
+        assert_eq!(parsed_step["format"], serde_json::json!("step"));
+        assert_eq!(parsed_step["bodies"], serde_json::json!(1));
+        let step_text = fs::read_to_string(&step_path)?;
+        assert!(step_text.contains("ISO-10303-21;"));
+        let reimported = import_step(&step_text, &StepImportConfig::default())?;
+        assert_eq!(reimported.report.closed_solids, 1);
+
+        // .FCStd -> .stl
+        let stl_json = cmd_convert(&fcstd_path, &stl_path, None, CliLod::Fine, None, None, true)?;
+        let parsed_stl: serde_json::Value = serde_json::from_str(&stl_json)?;
+        assert_eq!(parsed_stl["format"], serde_json::json!("stl"));
+        assert_eq!(parsed_stl["bodies"], serde_json::json!(1));
+        let tris = parsed_stl["triangles"]
+            .as_u64()
+            .ok_or("missing stl triangles")?;
+        assert!(tris > 0);
+        let stl_mesh = import_stl(&fs::read(&stl_path)?)?;
+        assert_eq!(stl_mesh.triangles.len() as u64, tris);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_convert_3dm_to_calibr_step_and_stl() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("three_dm_convert")?;
+        let dm_path = guard.0.join("box.3dm");
+        let calibr_path = guard.0.join("box.calibr");
+        let step_path = guard.0.join("box.step");
+        let stl_path = guard.0.join("box.stl");
+
+        let positions = vec![
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 10.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 10.0, 10.0],
+        ];
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let box_mesh = cadr::brep::TessellatedMesh {
+            welded_positions: positions,
+            welded_triangles: triangles,
+            face_normals: vec![[[0.0, 0.0, 1.0]; 3]; 12],
+            triangle_faces: Vec::new(),
+            edges: Vec::new(),
+            vertices: BTreeMap::new(),
+        };
+        let layer = calibr::io::ThreeDmLayer {
+            index: 0,
+            name: "Primary".to_string(),
+            color_rgba: [200, 200, 200, 255],
+            visible: true,
+            locked: false,
+        };
+        let dm_bytes =
+            calibr::io::write_minimal_3dm_v7_test_bytes(&[layer], &[], &[], &[box_mesh])?;
+        fs::write(&dm_path, dm_bytes)?;
+
+        // .3dm -> .calibr
+        let cst_json = cmd_convert(&dm_path, &calibr_path, None, CliLod::Fine, None, None, true)?;
+        let parsed_cst_report: serde_json::Value = serde_json::from_str(&cst_json)?;
+        assert_eq!(parsed_cst_report["format"], serde_json::json!("calibr"));
+        assert_eq!(parsed_cst_report["bodies"], serde_json::json!(1));
+        let cst_text = fs::read_to_string(&calibr_path)?;
+        let parsed_cst = CstDocument::parse(&cst_text)?;
+        assert_eq!(parsed_cst.features().len(), 1);
+
+        // .3dm -> .step
+        let step_json = cmd_convert(&dm_path, &step_path, None, CliLod::Fine, None, None, true)?;
+        let parsed_step: serde_json::Value = serde_json::from_str(&step_json)?;
+        assert_eq!(parsed_step["format"], serde_json::json!("step"));
+        assert_eq!(parsed_step["bodies"], serde_json::json!(1));
+        let step_text = fs::read_to_string(&step_path)?;
+        assert!(step_text.contains("ISO-10303-21;"));
+
+        // .3dm -> .stl
+        let stl_json = cmd_convert(&dm_path, &stl_path, None, CliLod::Fine, None, None, true)?;
+        let parsed_stl: serde_json::Value = serde_json::from_str(&stl_json)?;
+        assert_eq!(parsed_stl["format"], serde_json::json!("stl"));
+        assert_eq!(parsed_stl["bodies"], serde_json::json!(1));
+        assert_eq!(parsed_stl["triangles"], serde_json::json!(12));
+        let stl_mesh = import_stl(&fs::read(&stl_path)?)?;
+        assert_eq!(stl_mesh.triangles.len(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_convert_f3d_and_f3z_to_calibr_step_and_stl() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("f3d_convert")?;
+        let f3d_path = guard.0.join("block.f3d");
+        let f3z_path = guard.0.join("assembly.f3z");
+        let calibr_path = guard.0.join("block.calibr");
+        let step_path = guard.0.join("block.step");
+        let stl_path = guard.0.join("assembly.stl");
+
+        let manifest_dat = "DesignName=MountingPlate\nUnits=mm\nVersion=1.0\n";
+        let design_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Design name="MountingPlate" units="mm">
+  <Parameters>
+    <Parameter name="width" value="60" unit="mm"/>
+    <Parameter name="depth" value="40" unit="mm"/>
+    <Parameter name="height" value="15" unit="mm"/>
+  </Parameters>
+  <Timeline>
+    <Feature name="BaseBlock" kind="Box" width="width" depth="depth" height="height"/>
+  </Timeline>
+</Design>
+"#;
+        let f3d_bytes = build_stored_zip(&[
+            ("Manifest.dat", manifest_dat.as_bytes()),
+            ("Design.xml", design_xml.as_bytes()),
+        ]);
+        fs::write(&f3d_path, &f3d_bytes)?;
+
+        let f3z_bytes = build_stored_zip(&[
+            ("Manifest.dat", b"DesignName=PlateAssembly\nUnits=mm\n"),
+            ("SubParts/MountingPlate.f3d", &f3d_bytes),
+        ]);
+        fs::write(&f3z_path, &f3z_bytes)?;
+
+        // .f3d -> .calibr
+        let cst_json = cmd_convert(
+            &f3d_path,
+            &calibr_path,
+            None,
+            CliLod::Fine,
+            None,
+            None,
+            true,
+        )?;
+        let parsed_cst_report: serde_json::Value = serde_json::from_str(&cst_json)?;
+        assert_eq!(parsed_cst_report["format"], serde_json::json!("calibr"));
+        assert_eq!(parsed_cst_report["bodies"], serde_json::json!(1));
+        let cst_text = fs::read_to_string(&calibr_path)?;
+        let parsed_cst = CstDocument::parse(&cst_text)?;
+        assert_eq!(parsed_cst.params().len(), 3);
+        assert_eq!(parsed_cst.features().len(), 1);
+
+        // .f3d -> .step
+        let step_json = cmd_convert(&f3d_path, &step_path, None, CliLod::Fine, None, None, true)?;
+        let parsed_step: serde_json::Value = serde_json::from_str(&step_json)?;
+        assert_eq!(parsed_step["format"], serde_json::json!("step"));
+        assert_eq!(parsed_step["bodies"], serde_json::json!(1));
+        let step_text = fs::read_to_string(&step_path)?;
+        assert!(step_text.contains("ISO-10303-21;"));
+        let reimported = import_step(&step_text, &StepImportConfig::default())?;
+        assert_eq!(reimported.report.closed_solids, 1);
+
+        // .f3z -> .stl
+        let stl_json = cmd_convert(&f3z_path, &stl_path, None, CliLod::Fine, None, None, true)?;
+        let parsed_stl: serde_json::Value = serde_json::from_str(&stl_json)?;
+        assert_eq!(parsed_stl["format"], serde_json::json!("stl"));
+        assert_eq!(parsed_stl["bodies"], serde_json::json!(1));
+        let tris = parsed_stl["triangles"]
+            .as_u64()
+            .ok_or("missing stl triangles")?;
+        assert!(tris > 0);
+        let stl_mesh = import_stl(&fs::read(&stl_path)?)?;
+        assert_eq!(stl_mesh.triangles.len() as u64, tris);
         Ok(())
     }
 }

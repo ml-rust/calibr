@@ -32,8 +32,8 @@ const MM_TO_M: f64 = 1e-3;
 const M_TO_MM: f64 = 1e3;
 const MPA_TO_PA: f64 = 1e6;
 const KG_M3_TO_TONNE_MM3: f64 = 1e-12;
-const W_MK_TO_W_MMK: f64 = 1e-3;
-const W_M2_TO_W_MM2: f64 = 1e-6;
+pub(crate) const W_MK_TO_W_MMK: f64 = 1e-3;
+pub(crate) const W_M2_TO_W_MM2: f64 = 1e-6;
 
 /// Linear elastic isotropic material properties in engineering CAD units (`MPa`, `kg/m^3`, `W/(m*K)`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -363,7 +363,10 @@ pub fn check_boundary_conditions(num_nodes: usize, bcs: &[DirichletBc]) -> Resul
 }
 
 /// Checks full geometric rank-6 rigid-body restraint of Dirichlet supports using nodal coordinates.
-fn check_geometric_rigid_body_modes(mesh: &TetMesh, bcs: &[DirichletBc]) -> Result<(), SimError> {
+pub(crate) fn check_geometric_rigid_body_modes(
+    mesh: &TetMesh,
+    bcs: &[DirichletBc],
+) -> Result<(), SimError> {
     check_boundary_conditions(mesh.nodes.len(), bcs)?;
     let (fixed, _) = collect_dirichlet_maps(mesh.nodes.len(), bcs)?;
 
@@ -1504,7 +1507,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_partitioned_static_with_config<R>(
+pub(crate) fn solve_partitioned_static_with_config<R>(
     client: &R::Client,
     k_global: &CsrMatrix,
     f_global: &[f64],
@@ -1588,7 +1591,10 @@ pub(crate) fn gather_elem_u(elem: &[usize], full_u: &[f64], u_e: &mut [f64]) {
     }
 }
 
-fn finalize_nodal_stress_average(nodal_sum: Vec<[f64; 6]>, nodal_cnt: Vec<usize>) -> Vec<[f64; 6]> {
+pub(crate) fn finalize_nodal_stress_average(
+    nodal_sum: Vec<[f64; 6]>,
+    nodal_cnt: Vec<usize>,
+) -> Vec<[f64; 6]> {
     let mut nodal_stress_mpa = Vec::with_capacity(nodal_sum.len());
     for (sum, cnt) in nodal_sum.into_iter().zip(nodal_cnt) {
         if cnt > 0 {
@@ -1742,7 +1748,7 @@ fn tet_element_stiffness(
     }
 }
 
-fn assemble_tet_stiffness(
+pub(crate) fn assemble_tet_stiffness(
     mesh: &TetMesh,
     d_mat: &[[f64; 6]; 6],
     scales: Option<&[f64]>,
@@ -1897,7 +1903,10 @@ fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<Cs
     Ok(builder.build())
 }
 
-fn assemble_tet_thermal_conductivity(mesh: &TetMesh, k_w_mmk: f64) -> Result<CsrMatrix, SimError> {
+pub(crate) fn assemble_tet_thermal_conductivity(
+    mesh: &TetMesh,
+    k_w_mmk: f64,
+) -> Result<CsrMatrix, SimError> {
     let n_nodes = mesh.nodes.len();
     let mut builder = CsrBuilder::new(n_nodes, n_nodes);
 
@@ -2084,7 +2093,7 @@ pub(crate) fn assemble_structural_loads(
     Ok(f_global)
 }
 
-fn assemble_thermal_fluxes(
+pub(crate) fn assemble_thermal_fluxes(
     mesh: &TetMesh,
     heat_fluxes: &[SurfaceHeatFlux],
 ) -> Result<Vec<f64>, SimError> {
@@ -2212,7 +2221,12 @@ fn integrate_surface_triangle_load(
     Ok(())
 }
 
-fn stress_from_b(b: &[f64], d_mat: &[[f64; 6]; 6], u_e: &[f64], edof: usize) -> [f64; 6] {
+pub(crate) fn stress_from_b(
+    b: &[f64],
+    d_mat: &[[f64; 6]; 6],
+    u_e: &[f64],
+    edof: usize,
+) -> [f64; 6] {
     let mut eps = [0.0_f64; 6];
     for (r, eps_slot) in eps.iter_mut().enumerate() {
         let off = r * edof;
@@ -2349,7 +2363,7 @@ fn quadratic_form_slice(mat: &[f64], vec: &[f64], n: usize) -> f64 {
     sum
 }
 
-fn min_max_slice(vals: &[f64]) -> (f64, f64) {
+pub(crate) fn min_max_slice(vals: &[f64]) -> (f64, f64) {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     for &v in vals {

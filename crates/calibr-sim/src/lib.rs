@@ -2,6 +2,7 @@
 //! body-fitted `Tet4`/`Tet10` static, modal, thermal, buckling, and SIMP topology solvers on `numr`,
 //! `femr` Hex8 bridge, Gmsh/Inp analyst handoff, live GPU DFM linter, and Monte Carlo tolerance stack-up.
 
+pub mod constitutive;
 pub mod dfm;
 pub mod error;
 pub mod fcm;
@@ -10,7 +11,11 @@ pub mod handoff;
 pub mod mesher;
 pub mod multiphysics;
 pub mod nonlinear;
+pub mod orthotropic;
+pub mod thermomech;
 pub mod tolerance;
+
+pub use constitutive::{HyperelasticModel, HyperelasticResponse, evaluate_hyperelastic};
 
 pub use dfm::{DfmConfig, DfmFinding, DfmFindingKind, DfmReport, run_dfm_check};
 pub use error::{CsrMatrix, SimError};
@@ -38,6 +43,13 @@ pub use nonlinear::{
     ContactPlane, ContactResult, ElastoPlasticResult, NonlinearSolverConfig,
     PlasticMaterial as NonlinearPlasticMaterial, solve_tet_contact,
     solve_tet_elastoplastic as solve_tet_elastoplastic_nonlinear,
+};
+pub use orthotropic::{
+    FatigueSpec, OrthotropicFeaResult, OrthotropicMaterial, compute_goodman_safety_factor,
+    solve_tet_orthotropic_static,
+};
+pub use thermomech::{
+    ConvectionBc, ThermalMechanicalSpec, ThermoMechanicalResult, solve_tet_thermomechanical,
 };
 pub use tolerance::{
     DistributionKind, MonteCarloResult, RssResult, StackDimension, StackSpec, compute_rss,

@@ -175,8 +175,18 @@ fn GlobalShortcutsHost() -> Element {
                     }
                 }
                 Key::Named(NamedKey::Enter) => {
-                    let has_hud = state.read().dim_hud.is_some();
-                    if has_hud {
+                    let top_palette_cmd = state
+                        .read()
+                        .command_palette
+                        .as_ref()
+                        .and_then(|(_, items)| items.first().map(|(label, _, _)| label.clone()));
+                    if let Some(cmd_label) = top_palette_cmd {
+                        let mut app = state.write();
+                        if let Err(err) = app.execute_palette_command(&cmd_label) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    } else if state.read().dim_hud.is_some() {
                         let mut app = state.write();
                         app.commit_dim_hud();
                         sync_bridge(&bridge.read(), &app);

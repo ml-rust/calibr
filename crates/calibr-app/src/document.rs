@@ -1,6 +1,7 @@
 //! Parametric `CstDocument` command history, WAL crash recovery, and real disk I/O / export helpers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cadr::brep::{
     BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
     TessellatedMesh, TessellationLod, extrude_profile,
+};
+use cadr::hlr::{HlrConfig, SectionPlane as HlrSectionPlane};
+use calibr::draw::{
+    DrawingLayer, DrawingSheet, HlrFilter, OrthoDirection, PartMetadata as DrawPartMetadata,
+    ProjectedView, ProjectionStandard, SheetSize, ViewCurve2d, ViewSpec, export_sheet_dxf,
+    export_sheet_svg, project_view, recommended_ortho_origin_mm,
 };
 use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::io::{
@@ -20,7 +27,10 @@ use calibr::model::{
     UndoStack, Unit,
 };
 use calibr::step::{StepImportConfig, StepImportReport, import_step};
-use calibr::view::{CadScene, DisplayMaterial};
+use calibr::view::{
+    CadScene, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
+    DrawingViewRender,
+};
 
 use crate::error::AppError;
 use crate::state::ParamRow;
@@ -374,19 +384,33 @@ pub fn export_scene_with_eval(
         "OBJ" => export_obj(&meshes)?.into_bytes(),
         "GLB" | "GLTF" | "glTF" => export_glb(&meshes)?,
         "DXF" => {
-            let profiles = scene_bounding_profiles(scene)?;
-            export_dxf_profiles(
-                &profiles,
-                &DxfExportConfig {
-                    unit,
-                    ..DxfExportConfig::default()
-                },
-            )?
-            .into_bytes()
+            if let Some(ev) = eval
+                && let Ok(sheet) = build_hlr_drawing_sheet_from_eval(ev, "Calibr Part")
+                && let Ok(dxf) = export_sheet_dxf(&sheet)
+            {
+                dxf.into_bytes()
+            } else {
+                let profiles = scene_bounding_profiles(scene)?;
+                export_dxf_profiles(
+                    &profiles,
+                    &DxfExportConfig {
+                        unit,
+                        ..DxfExportConfig::default()
+                    },
+                )?
+                .into_bytes()
+            }
         }
         "SVG" => {
-            let profiles = scene_bounding_profiles(scene)?;
-            export_svg_profiles(&profiles, &SvgExportConfig::default())?.into_bytes()
+            if let Some(ev) = eval
+                && let Ok(sheet) = build_hlr_drawing_sheet_from_eval(ev, "Calibr Part")
+                && let Ok(svg) = export_sheet_svg(&sheet)
+            {
+                svg.into_bytes()
+            } else {
+                let profiles = scene_bounding_profiles(scene)?;
+                export_svg_profiles(&profiles, &SvgExportConfig::default())?.into_bytes()
+            }
         }
         _ => {
             // STEP AP242: export the live evaluated B-Rep solid directly when available,
@@ -850,4 +874,438 @@ pub fn export_file_dialog(
         dialog = dialog.set_directory(dir);
     }
     dialog.save_file()
+}
+
+/// Builds a multi-view HLR [`DrawingSheet`] (`Front`, `Top`, `Right`) from the active evaluated
+/// B-Rep solid in `eval` for true-arc DXF and SVG export.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if `eval` contains no solids or HLR projection fails.
+pub fn build_hlr_drawing_sheet_from_eval(
+    eval: &PartEvaluation,
+    doc_title: &str,
+) -> Result<DrawingSheet, AppError> {
+    let body =
+        eval.bodies.values().next().ok_or_else(|| {
+            AppError::Render("no evaluated solid body for HLR drawing".to_string())
+        })?;
+    let solids = [body.solid.solid];
+    let hlr_cfg = HlrConfig::default();
+    let filter = HlrFilter::default();
+    let standard = ProjectionStandard::AsmeThirdAngle;
+
+    let front_origin = [120.0, 110.0];
+    let pv_front = project_view(
+        1,
+        "FRONT",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Front,
+            standard,
+        },
+        &filter,
+        front_origin,
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("front HLR projection failed: {e}")))?;
+
+    let top_origin = recommended_ortho_origin_mm(
+        &pv_front,
+        pv_front.bounds_2d,
+        OrthoDirection::Top,
+        standard,
+        30.0,
+    );
+    let pv_top = project_view(
+        2,
+        "TOP",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Top,
+            standard,
+        },
+        &filter,
+        top_origin,
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("top HLR projection failed: {e}")))?;
+
+    let right_origin = recommended_ortho_origin_mm(
+        &pv_front,
+        pv_front.bounds_2d,
+        OrthoDirection::Right,
+        standard,
+        30.0,
+    );
+    let pv_right = project_view(
+        3,
+        "RIGHT",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Right,
+            standard,
+        },
+        &filter,
+        right_origin,
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("right HLR projection failed: {e}")))?;
+
+    let meta = DrawPartMetadata {
+        title: doc_title.to_string(),
+        ..DrawPartMetadata::default()
+    };
+    let mut sheet = DrawingSheet::new(SheetSize::A3, standard, meta);
+    sheet.add_view(pv_front);
+    sheet.add_view(pv_top);
+    sheet.add_view(pv_right);
+    Ok(sheet)
+}
+
+fn tessellate_projected_view(
+    pv: &ProjectedView,
+    label: &str,
+    rect_norm: [f32; 4],
+    dimensions: Vec<DrawingDim2d>,
+    use_shared_scale: bool,
+) -> DrawingViewRender {
+    let mut visible_segments = Vec::new();
+    let mut hidden_segments = Vec::new();
+    let mut center_segments = Vec::new();
+
+    let mut push_seg = |layer: DrawingLayer, a: [f64; 2], b: [f64; 2]| match layer {
+        DrawingLayer::Hidden => hidden_segments.push((a, b)),
+        DrawingLayer::Center => center_segments.push((a, b)),
+        DrawingLayer::Visible | DrawingLayer::Hatch | DrawingLayer::Border => {
+            visible_segments.push((a, b));
+        }
+        _ => {}
+    };
+
+    for dc in &pv.curves {
+        match &dc.curve {
+            ViewCurve2d::Line { a, b } => push_seg(dc.layer, *a, *b),
+            ViewCurve2d::Circle { center, radius } => {
+                let n = 48_usize;
+                for i in 0..n {
+                    let t0 = (i as f64) * TAU / (n as f64);
+                    let t1 = ((i + 1) as f64) * TAU / (n as f64);
+                    let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+                    let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+                    push_seg(dc.layer, p0, p1);
+                }
+            }
+            ViewCurve2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let n = ((sweep.abs() / TAU) * 48.0).ceil().clamp(6.0, 48.0) as usize;
+                for i in 0..n {
+                    let t0 = start_angle + (*sweep) * (i as f64) / (n as f64);
+                    let t1 = start_angle + (*sweep) * ((i + 1) as f64) / (n as f64);
+                    let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+                    let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+                    push_seg(dc.layer, p0, p1);
+                }
+            }
+            ViewCurve2d::Nurbs(curve) => {
+                let (u0, u1) = curve.domain();
+                let n = 24_usize;
+                for i in 0..n {
+                    let a = u0 + (u1 - u0) * (i as f64) / (n as f64);
+                    let b = u0 + (u1 - u0) * ((i + 1) as f64) / (n as f64);
+                    if let (Ok(p0), Ok(p1)) = (curve.eval(a), curve.eval(b)) {
+                        push_seg(dc.layer, p0, p1);
+                    }
+                }
+            }
+        }
+    }
+
+    DrawingViewRender {
+        label: label.to_string(),
+        rect_norm,
+        bounds_mm: pv.bounds_2d,
+        visible_segments,
+        hidden_segments,
+        center_segments,
+        dimensions,
+        use_shared_scale,
+    }
+}
+
+/// Builds a live interactive [`DrawingSheetRender`] projected from `eval` via `calibr::draw::project_view`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if `eval` contains no evaluated solids or HLR projection fails.
+pub fn build_drawing_sheet_render_from_eval(
+    eval: &PartEvaluation,
+    doc_title: &str,
+    active_config: &str,
+    unit_label: &str,
+    include_section: bool,
+    include_dims: bool,
+    show_title_block: bool,
+) -> Result<DrawingSheetRender, AppError> {
+    let body =
+        eval.bodies.values().next().ok_or_else(|| {
+            AppError::Render("no evaluated solid body for drawing view".to_string())
+        })?;
+    let solids = [body.solid.solid];
+    let hlr_cfg = HlrConfig::default();
+    let filter = HlrFilter::default();
+    let standard = ProjectionStandard::AsmeThirdAngle;
+
+    let pv_front = project_view(
+        1,
+        "FRONT",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Front,
+            standard,
+        },
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("front view projection failed: {e}")))?;
+
+    let pv_top = project_view(
+        2,
+        "TOP",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Top,
+            standard,
+        },
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("top view projection failed: {e}")))?;
+
+    let pv_right = if include_section {
+        let (bmin, bmax) = body
+            .solid
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let mid = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        if let Ok(plane) = HlrSectionPlane::vertical(mid, [0.0, 1.0, 0.0])
+            && let Ok(sec_view) = project_view(
+                3,
+                "SECTION A-A",
+                &body.solid.model,
+                &solids,
+                ViewSpec::FullSection { plane },
+                &filter,
+                [0.0, 0.0],
+                1.0,
+                &hlr_cfg,
+            )
+        {
+            sec_view
+        } else {
+            project_view(
+                3,
+                "RIGHT",
+                &body.solid.model,
+                &solids,
+                ViewSpec::Orthographic {
+                    dir: OrthoDirection::Right,
+                    standard,
+                },
+                &filter,
+                [0.0, 0.0],
+                1.0,
+                &hlr_cfg,
+            )
+            .map_err(|e| AppError::Render(format!("right view projection failed: {e}")))?
+        }
+    } else {
+        project_view(
+            3,
+            "RIGHT",
+            &body.solid.model,
+            &solids,
+            ViewSpec::Orthographic {
+                dir: OrthoDirection::Right,
+                standard,
+            },
+            &filter,
+            [0.0, 0.0],
+            1.0,
+            &hlr_cfg,
+        )
+        .map_err(|e| AppError::Render(format!("right view projection failed: {e}")))?
+    };
+
+    let pv_iso = project_view(
+        4,
+        "ISOMETRIC",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Isometric,
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("isometric view projection failed: {e}")))?;
+
+    let (f_min, f_max) = pv_front.bounds_2d;
+    let (t_min, t_max) = pv_top.bounds_2d;
+    let front_dims = if include_dims {
+        let w = (f_max[0] - f_min[0]).abs();
+        let h = (f_max[1] - f_min[1]).abs();
+        vec![
+            DrawingDim2d {
+                a_mm: [f_min[0], f_min[1]],
+                b_mm: [f_max[0], f_min[1]],
+                dim_pt_mm: [0.5 * (f_min[0] + f_max[0]), f_min[1] - 10.0],
+                label: format!("{w:.1}"),
+                is_leader: false,
+            },
+            DrawingDim2d {
+                a_mm: [f_min[0], f_min[1]],
+                b_mm: [f_min[0], f_max[1]],
+                dim_pt_mm: [f_min[0] - 12.0, 0.5 * (f_min[1] + f_max[1])],
+                label: format!("{h:.1}"),
+                is_leader: false,
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+    let top_dims = if include_dims {
+        let d = (t_max[1] - t_min[1]).abs();
+        vec![DrawingDim2d {
+            a_mm: [t_min[0], t_min[1]],
+            b_mm: [t_min[0], t_max[1]],
+            dim_pt_mm: [t_min[0] - 12.0, 0.5 * (t_min[1] + t_max[1])],
+            label: format!("{d:.1}"),
+            is_leader: false,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let right_label = if include_section {
+        "SECTION A-A"
+    } else {
+        "RIGHT"
+    };
+
+    let title_block = if show_title_block {
+        DrawingTitleBlock {
+            title: format!("{doc_title} ({active_config})"),
+            material: "AL 6061-T6".to_string(),
+            scale: "1:1".to_string(),
+            units: unit_label.to_ascii_uppercase(),
+            rev: "A".to_string(),
+            sheet: "1/1".to_string(),
+            third_angle: true,
+        }
+    } else {
+        DrawingTitleBlock {
+            title: String::new(),
+            material: String::new(),
+            scale: "1:1".to_string(),
+            units: unit_label.to_ascii_uppercase(),
+            rev: String::new(),
+            sheet: String::new(),
+            third_angle: true,
+        }
+    };
+
+    Ok(DrawingSheetRender {
+        views: vec![
+            tessellate_projected_view(&pv_top, "TOP", [0.04, 0.05, 0.48, 0.47], top_dims, true),
+            tessellate_projected_view(
+                &pv_front,
+                "FRONT",
+                [0.04, 0.51, 0.48, 0.93],
+                front_dims,
+                true,
+            ),
+            tessellate_projected_view(
+                &pv_right,
+                right_label,
+                [0.48, 0.51, 0.72, 0.93],
+                Vec::new(),
+                true,
+            ),
+            tessellate_projected_view(
+                &pv_iso,
+                "ISOMETRIC",
+                [0.52, 0.05, 0.96, 0.47],
+                Vec::new(),
+                false,
+            ),
+        ],
+        title_block,
+        bottom_inset_px: 0.0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::StudioState;
+
+    #[test]
+    fn export_scene_with_eval_dxf_and_svg_emit_multi_view_hlr_geometry() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        let eval = state
+            .last_eval
+            .as_deref()
+            .ok_or_else(|| AppError::Render("missing evaluation".to_string()))?;
+
+        let dir =
+            std::env::temp_dir().join(format!("calibr-app-hlr-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+
+        let dxf_path = dir.join("hlr_part.dxf");
+        let dxf_bytes = export_scene_with_eval(&state.scene, Some(eval), "DXF", "mm", &dxf_path)?;
+        assert!(dxf_bytes > 500);
+        let dxf_text = std::fs::read_to_string(&dxf_path)?;
+        assert!(dxf_text.contains("AC1015"));
+        let line_count = dxf_text.matches("\nLINE\n").count();
+        assert!(
+            line_count >= 12,
+            "expected multi-view HLR DXF lines (>= 12), got {line_count}"
+        );
+
+        let svg_path = dir.join("hlr_part.svg");
+        let svg_bytes = export_scene_with_eval(&state.scene, Some(eval), "SVG", "mm", &svg_path)?;
+        assert!(svg_bytes > 500);
+        let svg_text = std::fs::read_to_string(&svg_path)?;
+        assert!(svg_text.contains("<svg"));
+        let svg_lines = svg_text.matches("<line ").count();
+        assert!(
+            svg_lines >= 12,
+            "expected multi-view HLR SVG lines (>= 12), got {svg_lines}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

@@ -21,8 +21,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::engineering::{
-    CliBackend, CliBoundaryAxis, CliDrawingStandard, CliLoadDir, CliMaterial, cmd_dfm, cmd_draw,
-    cmd_fea, cmd_mcp,
+    CliBackend, CliBoundaryAxis, CliDrawingStandard, CliFeaStudy, CliLoadDir, CliMaterial,
+    CliPreconditioner, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp,
 };
 use crate::manufacturing::{CliAccelKind, CliPostDialect, cmd_accel, cmd_cam};
 
@@ -171,10 +171,16 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Mesh the primary solid and run linear static Tet10 FEA on a `.calibr` document.
+    /// Mesh the primary solid and run Tet10 FEA on a `.calibr` document.
     Fea {
         /// Source `.calibr` document path.
         input: PathBuf,
+        /// FEA study kind (`static`, `modal`, `thermal`, `elastoplastic`, or `contact`).
+        #[arg(long, value_enum, default_value_t = CliFeaStudy::Static)]
+        study: CliFeaStudy,
+        /// Sparse CG preconditioner (`jacobi`, `chebyshev`, or `amg`).
+        #[arg(long, value_enum, default_value_t = CliPreconditioner::Jacobi)]
+        preconditioner: CliPreconditioner,
         /// Isotropic material preset (`steel`, `aluminum`, or `titanium`).
         #[arg(long, value_enum, default_value_t = CliMaterial::Steel)]
         material: CliMaterial,
@@ -218,19 +224,34 @@ pub enum Command {
         #[arg(long)]
         call: Option<String>,
     },
-    /// Generate 2.5D contour/pocket CAM toolpaths, run dexel gouge verification, and emit G-code.
+    /// Generate 2.5D or 3+2 indexed CAM toolpaths, run dexel gouge verification, and emit G-code.
     Cam {
         /// Source `.calibr` document path.
         input: PathBuf,
         /// Destination G-code output file path (`.nc`).
         #[arg(short, long)]
         output: PathBuf,
-        /// Post-processor controller dialect (`fanuc`, `haas`, `siemens`, or `grbl`).
+        /// Post-processor controller dialect (`fanuc`, `haas`, `siemens`, `grbl`, or `linuxcnc`).
         #[arg(long, value_enum, default_value_t = CliPostDialect::Fanuc)]
         dialect: CliPostDialect,
         /// Flat endmill cutting diameter in millimeters (defaults to `6.0`).
         #[arg(long, default_value_t = 6.0)]
         tool_dia: f64,
+        /// Enable 3+2 indexed workplane post-processing (`G68.2`/`CYCLE800`).
+        #[arg(long)]
+        indexed: bool,
+        /// Indexed workplane rotary A-axis tilt in degrees.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        tilt_a: f64,
+        /// Indexed workplane rotary B-axis tilt in degrees.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        tilt_b: f64,
+        /// Indexed workplane rotary C-axis index in degrees.
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        tilt_c: f64,
+        /// Compute runtime backend (`cpu`, `wgpu`, or `cuda`).
+        #[arg(long, value_enum, default_value_t = CliBackend::Cpu)]
+        backend: CliBackend,
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
@@ -581,6 +602,8 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
         } => cmd_dfm(&input, min_wall, min_draft_deg, max_aspect, backend, json),
         Command::Fea {
             input,
+            study,
+            preconditioner,
             material,
             load_n,
             max_edge_mm,
@@ -593,6 +616,8 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             json,
         } => cmd_fea(
             &input,
+            study,
+            preconditioner,
             material,
             load_n,
             max_edge_mm,
@@ -610,8 +635,15 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             output,
             dialect,
             tool_dia,
+            indexed,
+            tilt_a,
+            tilt_b,
+            tilt_c,
+            backend,
             json,
-        } => cmd_cam(&input, &output, dialect, tool_dia, json),
+        } => cmd_cam(
+            &input, &output, dialect, tool_dia, indexed, tilt_a, tilt_b, tilt_c, backend, json,
+        ),
         Command::Accel { kind, json } => cmd_accel(kind, json),
     }
 }

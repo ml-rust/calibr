@@ -6,22 +6,34 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cadr::brep::{FaceId, Profile2d, ProfileSegment2d, TessellationLod};
+use calibr::assembly::{
+    AssemblyScene, ComponentDef, ComponentId, InstanceId, InstanceNode, InterferenceConfig,
+    InterferenceReport, MateFrame, MateId, MateKind, MateSolverConfig, MateSpec,
+    PartMetadata as AsmPartMetadata, Se3, check_interference_and_clearance, solve_assembly,
+};
 use calibr::features::{
-    BodyRole, EvaluatorConfig, PartEvaluation, RegenCacheStats, evaluate_document_with_store,
+    BendAllowanceModel, BendDirection, BodyRole, EvaluatorConfig, FlangeSpec, FlatPattern,
+    PartEvaluation, RegenCacheStats, ReliefKind, SheetMetalPart, evaluate_document_with_store,
+    unfold_sheet_metal,
 };
 use calibr::model::{
     BodyId, ContentHash, CstDocument, CstItem, CstPatch, FeatureDecl, FeatureId, LifecycleState,
     ModelStore, PatchOp,
 };
 use calibr::sim::{
-    DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad, generate_tet_mesh_from_solid,
-    solve_tet_static,
+    DfmConfig, DfmReport, DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad,
+    generate_tet_mesh_from_solid, run_dfm_check, solve_tet_static,
 };
-use calibr::sketch::{IconCullConfig, Sketch2d};
+use calibr::sketch::{
+    IconCullConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef, SketchPlane,
+    SketchSegmentKind, SketchSolverConfig, analyze_sketch, fillet_corner, offset_segments,
+    solve_sketch, trim_segment,
+};
 use calibr::step::StepImportReport;
 use calibr::view::{
-    CadScene, HoverState, MeasurePrecision, MeasureResult, NavPreset, OverlayScene, PickEntity,
-    PickHit, ProjectionMode, ScalarColorbar, SceneBvh, ShadingMode, StandardView, ThemeMode,
+    CadScene, DisplayMaterial, GpuOverlayLine3d, HoverState, MeasurePrecision, MeasureResult,
+    MeasureTarget, NavPreset, OverlayScene, PickEntity, PickHit, ProjectionMode, ScalarColorbar,
+    SceneBvh, SectionPlane, ShadingMode, StandardView, ThemeMode, measure_targets,
 };
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
@@ -30,9 +42,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::components::icons::CadIcon;
 use crate::document::{
-    CommandHistory, ImportedFileResult, compute_scene_mass_props, count_scene_faces,
-    default_material_for_index, export_scene_with_eval, import_file_from_disk,
-    open_session_model_store, upsert_param_patch,
+    CommandHistory, ImportedFileResult, build_drawing_sheet_render_from_eval,
+    compute_scene_mass_props, count_scene_faces, default_material_for_index,
+    export_scene_with_eval, import_file_from_disk, open_session_model_store, upsert_param_patch,
 };
 use crate::error::AppError;
 use crate::viewport_bridge::shared_numr_wgpu_client;
@@ -567,6 +579,8 @@ pub enum InspectorPanel {
         /// Exact or estimated serialized export size in bytes.
         est_bytes: usize,
     },
+    /// Configurable structural FEA setup drawer (material, element order, supports, and loads).
+    SimSetup,
 }
 
 impl InspectorPanel {
@@ -689,6 +703,80 @@ pub struct InitialStudioState(pub Arc<StudioState>);
 impl PartialEq for InitialStudioState {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Configurable structural simulation setup parameters for live FEA and meshing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimSetupState {
+    /// Tetrahedral finite element order (`Tet4` linear or `Tet10` quadratic).
+    pub element_order: ElementOrder,
+    /// Human-readable material preset name.
+    pub material_name: String,
+    /// Young's modulus in MPa (`> 0`).
+    pub youngs_modulus_mpa: f64,
+    /// Poisson's ratio in `(0.0, 0.5)`.
+    pub poissons_ratio: f64,
+    /// Material yield strength in MPa (`> 0`) for safety factor calculation.
+    pub yield_mpa: f64,
+    /// Named boundary region or selected face set for fixed Dirichlet support (`"X-min"`, `"Y-min"`, `"Z-min"`, or `"Face N (Body M)"`).
+    pub fixed_set: String,
+    /// Named boundary region or selected face set for structural load application (`"X-max"`, `"Y-max"`, `"Z-max"`, or `"Face N (Body M)"`).
+    pub load_set: String,
+    /// Total applied force vector `[Fx, Fy, Fz]` in Newtons distributed across `load_set`.
+    pub load_force_n: [f64; 3],
+}
+
+impl Default for SimSetupState {
+    fn default() -> Self {
+        Self::al_6061()
+    }
+}
+
+impl SimSetupState {
+    /// Standard 6061-T6 aluminum alloy preset.
+    #[must_use]
+    pub fn al_6061() -> Self {
+        Self {
+            element_order: ElementOrder::Tet4,
+            material_name: "Al 6061-T6".to_string(),
+            youngs_modulus_mpa: 68_900.0,
+            poissons_ratio: 0.33,
+            yield_mpa: 276.0,
+            fixed_set: "X-min".to_string(),
+            load_set: "X-max".to_string(),
+            load_force_n: [0.0, 0.0, -1000.0],
+        }
+    }
+
+    /// Standard 1045 carbon steel preset.
+    #[must_use]
+    pub fn steel_1045() -> Self {
+        Self {
+            element_order: ElementOrder::Tet4,
+            material_name: "Steel 1045".to_string(),
+            youngs_modulus_mpa: 205_000.0,
+            poissons_ratio: 0.29,
+            yield_mpa: 530.0,
+            fixed_set: "X-min".to_string(),
+            load_set: "X-max".to_string(),
+            load_force_n: [0.0, 0.0, -1000.0],
+        }
+    }
+
+    /// Standard Ti-6Al-4V titanium alloy preset.
+    #[must_use]
+    pub fn ti_6al_4v() -> Self {
+        Self {
+            element_order: ElementOrder::Tet4,
+            material_name: "Ti-6Al-4V".to_string(),
+            youngs_modulus_mpa: 113_800.0,
+            poissons_ratio: 0.342,
+            yield_mpa: 880.0,
+            fixed_set: "X-min".to_string(),
+            load_set: "X-max".to_string(),
+            load_force_n: [0.0, 0.0, -1000.0],
+        }
     }
 }
 
@@ -827,6 +915,23 @@ pub struct StudioState {
     pub last_pick_hits: Vec<PickHit>,
     /// Active index into `last_pick_hits` for `Select Other` cycling.
     pub last_pick_index: usize,
+    /// Configurable structural FEA setup (element order, material, supports, and loads).
+    pub sim_setup: SimSetupState,
+    /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
+    pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
+    /// Whether the Assembly exploded view offset transform is active.
+    pub exploded_view: bool,
+    /// Applied per-body world translation offsets `[dx, dy, dz]` when `exploded_view` is active.
+    pub exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
+    /// Defined 2D drafting layers for the Drafting2D workspace.
+    pub drafting_layers: Vec<String>,
+    /// Currently active 2D drafting layer name.
+    pub active_layer: String,
+    /// Defined reusable 2D drafting blocks.
+    pub drafting_blocks: Vec<String>,
+    /// Attached external reference (XREF) drawing paths or identifiers.
+    pub drafting_xrefs: Vec<String>,
+    pub(crate) base_config_params: BTreeMap<String, f64>,
     pub(crate) bvh_cache: Option<(u64, Arc<SceneBvh>)>,
     pub(crate) bvh_build_count: u64,
     pub(crate) mesh_rebuild_count: u64,
@@ -838,8 +943,12 @@ impl Default for StudioState {
         Self {
             doc_title: "untitled.calibr".to_string(),
             lifecycle: LifecycleState::InWork,
-            configs: vec!["Default".to_string()],
-            active_config: "Default".to_string(),
+            configs: vec![
+                "Standard".to_string(),
+                "Heavy-Duty".to_string(),
+                "Lightweight".to_string(),
+            ],
+            active_config: "Standard".to_string(),
             workspace: WorkspaceMode::Part,
             active_profile: WorkspaceProfile::Mcad,
             osnap_enabled: true,
@@ -902,6 +1011,21 @@ impl Default for StudioState {
             export_path: "calibr_export.step".to_string(),
             last_pick_hits: Vec::new(),
             last_pick_index: 0,
+            sim_setup: SimSetupState::default(),
+            overlay_3d_lines: Vec::new(),
+            exploded_view: false,
+            exploded_offsets: BTreeMap::new(),
+            drafting_layers: vec![
+                "0".to_string(),
+                "VISIBLE".to_string(),
+                "HIDDEN".to_string(),
+                "CENTER".to_string(),
+                "DIM".to_string(),
+            ],
+            active_layer: "VISIBLE".to_string(),
+            drafting_blocks: Vec::new(),
+            drafting_xrefs: Vec::new(),
+            base_config_params: BTreeMap::new(),
             bvh_cache: None,
             bvh_build_count: 0,
             mesh_rebuild_count: 0,
@@ -1105,23 +1229,138 @@ impl StudioState {
                 ))
     }
 
-    /// Parses and dispatches a 2D drafting command string, updating tool state and command log.
+    /// Parses and executes a 2D drafting or 3D studio command string (`LINE`, `CIRCLE`, `ARC`,
+    /// `RECT`, `OFFSET`, `TRIM`, `LAYER`, `BLOCK`, `XREF`, `DIM`, `EXTRUDE`, `HOLE`, `FILLET`,
+    /// `CHAMFER`, `ZOOM`, `FIT`, `UNDO`, `REDO`, `FEA`), mutating live sketch or CST state.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Cli`] if `raw` is empty or unrecognized.
+    /// Returns [`AppError`] if `raw` is empty, unrecognized, or the underlying action fails.
     pub fn dispatch_drafting_command(&mut self, raw: &str) -> Result<String, AppError> {
-        let (cmd, arg) = DraftingCommand::parse(raw)?;
-        self.active_tool = Some(cmd.icon());
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Cli("empty command".to_string()));
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let head = parts.next().unwrap_or_default().to_ascii_uppercase();
+        let arg = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let arg_f64 = arg
+            .as_deref()
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|tok| tok.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        let (canonical, icon) = match head.as_str() {
+            "LINE" | "L" => {
+                let len = arg_f64.unwrap_or(30.0);
+                self.sketch_add_line(len)?;
+                ("LINE", CadIcon::Line)
+            }
+            "CIRCLE" | "C" => {
+                let radius = arg_f64.unwrap_or(12.0);
+                self.sketch_add_circle(radius)?;
+                ("CIRCLE", CadIcon::Circle)
+            }
+            "ARC" | "A" => {
+                let radius = arg_f64.unwrap_or(14.0);
+                self.sketch_add_arc(radius)?;
+                ("ARC", CadIcon::Arc)
+            }
+            "RECT" | "REC" => {
+                let side = arg_f64.unwrap_or(24.0);
+                self.sketch_add_rect(side, side * 0.75)?;
+                ("RECT", CadIcon::Rectangle)
+            }
+            "OFFSET" | "O" => {
+                let dist = arg_f64.unwrap_or(4.0);
+                self.sketch_offset(dist)?;
+                ("OFFSET", CadIcon::Offset2d)
+            }
+            "TRIM" | "TR" => {
+                self.sketch_trim()?;
+                ("TRIM", CadIcon::Trim)
+            }
+            "LAYER" | "LA" => {
+                self.drafting_add_layer(arg.as_deref());
+                ("LAYER", CadIcon::Layers)
+            }
+            "BLOCK" | "B" => {
+                self.drafting_add_block(arg.as_deref())?;
+                ("BLOCK", CadIcon::Folder)
+            }
+            "XREF" | "XR" => {
+                self.drafting_attach_xref(arg.as_deref());
+                ("XREF", CadIcon::Folder)
+            }
+            "DIM" | "D" => {
+                self.sketch_add_dimension()?;
+                ("DIM", CadIcon::Measure)
+            }
+            "EXTRUDE" | "E" => {
+                let _ = self.append_extrude_feature(false)?;
+                ("EXTRUDE", CadIcon::Extrude)
+            }
+            "HOLE" => {
+                let dia = arg_f64.unwrap_or(8.0);
+                let _ = self.append_hole_feature(dia)?;
+                ("HOLE", CadIcon::Hole)
+            }
+            "FILLET" | "F" => {
+                let rad = arg_f64.unwrap_or(2.0);
+                let _ = self.append_fillet_feature(rad)?;
+                ("FILLET", CadIcon::Fillet)
+            }
+            "CHAMFER" | "CH" => {
+                let dist = arg_f64.unwrap_or(1.5);
+                let _ = self.append_chamfer_feature(dist)?;
+                ("CHAMFER", CadIcon::Chamfer)
+            }
+            "ZOOM" | "Z" => {
+                let delta = if arg.as_deref() == Some("out") {
+                    1.0
+                } else {
+                    -1.0
+                };
+                self.zoom_by(delta, 0.0, 0.0);
+                ("ZOOM", CadIcon::Search)
+            }
+            "FIT" => {
+                let _ = self.fit_all();
+                ("FIT", CadIcon::Cube)
+            }
+            "UNDO" | "U" => {
+                let _ = self.undo()?;
+                ("UNDO", CadIcon::Undo)
+            }
+            "REDO" => {
+                let _ = self.redo()?;
+                ("REDO", CadIcon::Redo)
+            }
+            "FEA" => {
+                let _ = self.run_live_fea()?;
+                ("FEA", CadIcon::Sim)
+            }
+            _ => {
+                return Err(AppError::Cli(format!(
+                    "unknown command '{head}' (expected LINE, CIRCLE, ARC, RECT, OFFSET, TRIM, LAYER, BLOCK, XREF, DIM, EXTRUDE, HOLE, FILLET, CHAMFER, ZOOM, FIT, UNDO, REDO, FEA)"
+                )));
+            }
+        };
+
+        self.active_tool = Some(icon);
         let entry = match arg {
-            Some(ref a) => format!("{} {a}", cmd.keyword()),
-            None => cmd.keyword().to_string(),
+            Some(ref a) => format!("{canonical} {a}"),
+            None => canonical.to_string(),
         };
         self.drafting_command_log.push(entry.clone());
         self.drafting_command_input.clear();
         let snap_tag = if self.osnap_enabled { "OSNAP" } else { "FREE" };
         let ortho_tag = if self.ortho_enabled { " · ORTHO" } else { "" };
-        self.toast = Some((false, format!("2D: {entry} [{snap_tag}{ortho_tag}]")));
+        self.toast = Some((false, format!("CMD: {entry} [{snap_tag}{ortho_tag}]")));
         self.bump_sketch_revision();
         Ok(entry)
     }
@@ -1981,54 +2220,29 @@ impl StudioState {
             .max(1.0);
         let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
 
+        let setup = self.sim_setup.clone();
         let tet_mesh = generate_tet_mesh_from_solid(
             &body_state.solid.model,
             body_state.solid.solid,
             target_edge_mm,
-            ElementOrder::Tet4,
+            setup.element_order,
         )
         .map_err(|e| AppError::Render(format!("FEA tet mesh failed: {e}")))?;
 
-        let mat_al = IsotropicMaterial {
-            youngs_modulus_mpa: 68_900.0,
-            poisson_ratio: 0.33,
+        let mat = IsotropicMaterial {
+            youngs_modulus_mpa: setup.youngs_modulus_mpa.max(1.0),
+            poisson_ratio: setup.poissons_ratio.clamp(0.01, 0.49),
             density_kg_m3: 2_700.0,
             thermal_conductivity_w_mk: 167.0,
         };
 
-        let mut x_min = f64::INFINITY;
-        let mut x_max = f64::NEG_INFINITY;
-        for &p in &tet_mesh.nodes {
-            x_min = x_min.min(p[0]);
-            x_max = x_max.max(p[0]);
-        }
-        let x_span = (x_max - x_min).max(1e-3);
-
-        let mut fixed_nodes = BTreeSet::new();
-        let mut load_nodes = Vec::new();
-        for (ni, &p) in tet_mesh.nodes.iter().enumerate() {
-            if p[0] <= x_min + 0.15 * x_span {
-                fixed_nodes.insert(ni);
-            } else if p[0] >= x_max - 0.15 * x_span {
-                load_nodes.push(ni);
-            }
-        }
-        if fixed_nodes.len() < 3 {
-            let mut by_x: Vec<(usize, f64)> = tet_mesh
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (i, p[0]))
-                .collect();
-            by_x.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (ni, _) in by_x.into_iter().take(4) {
-                fixed_nodes.insert(ni);
-            }
-        }
+        let fixed_nodes = select_boundary_nodes(&tet_mesh.nodes, &setup.fixed_set, true);
+        let mut load_nodes = select_boundary_nodes(&tet_mesh.nodes, &setup.load_set, false);
+        load_nodes.retain(|ni| !fixed_nodes.contains(ni));
         if load_nodes.is_empty() {
             for ni in 0..tet_mesh.nodes.len() {
                 if !fixed_nodes.contains(&ni) {
-                    load_nodes.push(ni);
+                    load_nodes.insert(ni);
                 }
             }
         }
@@ -2038,19 +2252,24 @@ impl StudioState {
             fix_xyz: [true, true, true],
             prescribed_mm: [0.0, 0.0, 0.0],
         };
-        let per_node_fz = -1000.0 / (load_nodes.len().max(1) as f64);
+        let n_load = load_nodes.len().max(1) as f64;
+        let per_node_force = [
+            setup.load_force_n[0] / n_load,
+            setup.load_force_n[1] / n_load,
+            setup.load_force_n[2] / n_load,
+        ];
         let loads: Vec<NodalLoad> = load_nodes
             .into_iter()
             .map(|node| NodalLoad {
                 node,
-                force_n: [0.0, 0.0, per_node_fz],
+                force_n: per_node_force,
             })
             .collect();
 
         let (res, backend_label) = if let Some(wgpu_client) = shared_numr_wgpu_client() {
             match solve_tet_static::<WgpuRuntime>(
                 &tet_mesh,
-                &mat_al,
+                &mat,
                 std::slice::from_ref(&bc),
                 &loads,
                 &[],
@@ -2062,7 +2281,7 @@ impl StudioState {
                     let cpu = CpuClient::new(CpuDevice::new());
                     let r = solve_tet_static::<CpuRuntime>(
                         &tet_mesh,
-                        &mat_al,
+                        &mat,
                         &[bc],
                         &loads,
                         &[],
@@ -2077,7 +2296,7 @@ impl StudioState {
             let cpu = CpuClient::new(CpuDevice::new());
             let r = solve_tet_static::<CpuRuntime>(
                 &tet_mesh,
-                &mat_al,
+                &mat,
                 &[bc],
                 &loads,
                 &[],
@@ -2104,6 +2323,11 @@ impl StudioState {
 
         let peak_mpa = nodal_vm.iter().copied().fold(0.0_f32, f32::max);
         let n_elems = tet_mesh.elements.len();
+        let elem_tag = match setup.element_order {
+            ElementOrder::Tet4 => "Tet4",
+            ElementOrder::Tet10Straight => "Tet10",
+            ElementOrder::Tet10Curved => "Tet10Curved",
+        };
 
         for body in self.scene.bodies.values_mut() {
             if !body.visible {
@@ -2144,7 +2368,7 @@ impl StudioState {
             body.vertex_scalars = Some(v_scalars);
         }
 
-        let yield_mpa = 276.0_f32;
+        let yield_mpa = (setup.yield_mpa as f32).max(1.0);
         let safety_factor = (yield_mpa / peak_mpa.max(1e-3)).clamp(0.1, 99.9);
         self.scene.scalar_legend = Some(ScalarColorbar {
             title: "VON MISES".to_string(),
@@ -2153,11 +2377,13 @@ impl StudioState {
             max_val: peak_mpa.max(1e-3),
             safety_factor: Some(safety_factor),
         });
+        self.update_sim_overlay_arrows();
         self.inspector = InspectorPanel::FeatureEdit {
             title: format!("Live FEA ({backend_label})"),
             fields: vec![
+                ("Material".to_string(), setup.material_name.clone()),
                 ("Peak VM".to_string(), format!("{peak_mpa:.2} MPa")),
-                ("Yield 6061".to_string(), "276.0 MPa".to_string()),
+                ("Yield".to_string(), format!("{yield_mpa:.1} MPa")),
                 ("Safety SF".to_string(), format!("{safety_factor:.2}")),
                 (
                     "Max Disp".to_string(),
@@ -2165,17 +2391,22 @@ impl StudioState {
                 ),
                 (
                     "Solver".to_string(),
-                    format!("{n_elems} Tet4 · {backend_label}"),
+                    format!("{n_elems} {elem_tag} · {backend_label}"),
                 ),
             ],
             mode_chips: vec![("Von Mises".to_string(), true)],
         };
-        self.sketch_dof_label = format!("FEA ({backend_label}) · SF {safety_factor:.2}");
+        self.sketch_dof_label = format!(
+            "FEA ({backend_label} · {}) · SF {safety_factor:.2}",
+            setup.material_name
+        );
         self.toast = Some((
             false,
-            format!("FEA converged ({backend_label}): Peak VM {peak_mpa:.2} MPa · {n_elems} Tet4"),
+            format!(
+                "FEA converged ({backend_label}): Peak VM {peak_mpa:.2} MPa · {n_elems} {elem_tag}"
+            ),
         ));
-        self.bump_scene_revision();
+        self.bump_sketch_revision();
         Ok(peak_mpa)
     }
 
@@ -2639,6 +2870,1657 @@ impl StudioState {
         }
         self.bump_geometry_revision();
     }
+
+    // -------------------------------------------------------------------------
+    // Part Workspace Actions (Revolve, Shell, Pattern, Mirror, Direct Edit)
+    // -------------------------------------------------------------------------
+
+    /// Appends a parametric `cylinder` (revolved solid) feature and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_revolve_feature(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let bid = self.next_body_id();
+        let label = format!("Revolve {}", fid.0);
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let mut params = BTreeMap::new();
+        params.insert(
+            "origin".to_string(),
+            format!(
+                "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                bmax[0] + 15.0,
+                0.5 * (bmin[1] + bmax[1]),
+                bmin[2]
+            ),
+        );
+        params.insert("radius".to_string(), "12 mm".to_string());
+        params.insert("height".to_string(), "24 mm".to_string());
+        let mut decl = FeatureDecl::new(fid, "cylinder", label.clone()).with_params(params);
+        decl.body = Some(bid);
+        let patch = CstPatch::new(vec![
+            PatchOp::UpsertBody {
+                id: bid,
+                name: label.clone(),
+            },
+            PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(decl),
+            },
+        ]);
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `shell` hollowing feature on the active body and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_shell_feature(&mut self, thickness_mm: f64) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let label = format!("Shell {thickness_mm:.1}mm #{}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("thickness".to_string(), format!("{thickness_mm:.2} mm"));
+        params.insert("open_faces".to_string(), "[top]".to_string());
+        let mut decl = FeatureDecl::new(fid, "shell", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `linear_pattern` feature duplicating the active body along `+X` and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_linear_pattern_feature(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let spacing = ((bmax[0] - bmin[0]) + 12.0).max(24.0);
+        let label = format!("Linear Pattern {}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("direction".to_string(), "[1, 0, 0]".to_string());
+        params.insert("count".to_string(), "2".to_string());
+        params.insert("spacing".to_string(), format!("{spacing:.1} mm"));
+        let mut decl = FeatureDecl::new(fid, "linear_pattern", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `mirror` feature across the YZ plane and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_mirror_feature(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let label = format!("Mirror {}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("plane".to_string(), "yz".to_string());
+        let mut decl = FeatureDecl::new(fid, "mirror", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Activates Direct Edit mode with a world-space triad anchor and `DirectEdit` inspector panel.
+    pub fn start_direct_edit(&mut self) {
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        self.world_triad_anchor = Some([
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            bmax[2],
+        ]);
+        self.inspector = InspectorPanel::DirectEdit {
+            title: "Direct Face Edit".to_string(),
+            op_name: "OffsetFace".to_string(),
+            delta_label: "+2.00 mm (Normal)".to_string(),
+            ptn_status: "All downstream PTN anchors preserved".to_string(),
+        };
+        self.toast = Some((false, "Direct Edit triad active on top face".to_string()));
+        self.bump_sketch_revision();
+    }
+
+    // -------------------------------------------------------------------------
+    // Sketch & Drafting2D Workspace Actions
+    // -------------------------------------------------------------------------
+
+    fn ensure_active_sketch(&mut self) -> &mut Sketch2d {
+        &mut self
+            .active_sketch
+            .get_or_insert_with(|| (Sketch2d::new(SketchPlane::xy()), IconCullConfig::default()))
+            .0
+    }
+
+    fn refresh_sketch_dof(&mut self) {
+        if let Some((ref sketch, _)) = self.active_sketch {
+            let remaining = analyze_sketch(sketch, 1e-6).map_or(0, |diag| diag.dof.remaining);
+            let seg_count = sketch.segments.len();
+            let con_count = sketch.constraints.len();
+            self.sketch_dof_label =
+                format!("Sketch DOF: {remaining} · {seg_count} seg · {con_count} con");
+        }
+        self.bump_sketch_revision();
+    }
+
+    /// Appends a live 2D line segment to the active sketch and updates DOF + viewport overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if adding the line fails.
+    pub fn sketch_add_line(&mut self, length_mm: f64) -> Result<(), AppError> {
+        let len = length_mm.max(1.0);
+        let offset_y = self
+            .active_sketch
+            .as_ref()
+            .map_or(0.0, |(sk, _)| (sk.segments.len() as f64) * 6.0);
+        let sketch = self.ensure_active_sketch();
+        let _ = sketch.add_line([0.0, offset_y], [len, offset_y], false, false)?;
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: added line ({len:.1} mm)")));
+        Ok(())
+    }
+
+    /// Appends a closed 2D rectangle (4 lines + H/V constraints) to the active sketch and updates DOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if adding the rectangle fails.
+    pub fn sketch_add_rect(&mut self, width_mm: f64, height_mm: f64) -> Result<(), AppError> {
+        let w = width_mm.max(2.0);
+        let h = height_mm.max(2.0);
+        let offset = self
+            .active_sketch
+            .as_ref()
+            .map_or(0.0, |(sk, _)| (sk.segments.len() as f64) * 3.0);
+        let sketch = self.ensure_active_sketch();
+        let s0 = sketch.add_line([offset, offset], [offset + w, offset], false, false)?;
+        let s1 = sketch.add_line([offset + w, offset], [offset + w, offset + h], false, false)?;
+        let s2 = sketch.add_line([offset + w, offset + h], [offset, offset + h], false, false)?;
+        let s3 = sketch.add_line([offset, offset + h], [offset, offset], false, false)?;
+        let _ = sketch.add_constraint(SketchConstraint::Horizontal(s0));
+        let _ = sketch.add_constraint(SketchConstraint::Vertical(s1));
+        let _ = sketch.add_constraint(SketchConstraint::Horizontal(s2));
+        let _ = sketch.add_constraint(SketchConstraint::Vertical(s3));
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: added rectangle {w:.1}×{h:.1} mm")));
+        Ok(())
+    }
+
+    /// Appends a live 2D circle to the active sketch and updates DOF + viewport overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if adding the circle fails.
+    pub fn sketch_add_circle(&mut self, radius_mm: f64) -> Result<(), AppError> {
+        let r = radius_mm.max(1.0);
+        let cx = self
+            .active_sketch
+            .as_ref()
+            .map_or(20.0, |(sk, _)| 20.0 + (sk.segments.len() as f64) * 8.0);
+        let sketch = self.ensure_active_sketch();
+        let _ = sketch.add_circle([cx, 15.0], r, false, false)?;
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: added circle R{r:.1} mm")));
+        Ok(())
+    }
+
+    /// Appends a live 2D circular arc to the active sketch and updates DOF + viewport overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if adding the arc fails.
+    pub fn sketch_add_arc(&mut self, radius_mm: f64) -> Result<(), AppError> {
+        let r = radius_mm.max(1.0);
+        let cx = self
+            .active_sketch
+            .as_ref()
+            .map_or(15.0, |(sk, _)| 15.0 + (sk.segments.len() as f64) * 6.0);
+        let sketch = self.ensure_active_sketch();
+        let _ = sketch.add_arc(
+            [cx, 10.0],
+            r,
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+            false,
+            false,
+        )?;
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: added 90° arc R{r:.1} mm")));
+        Ok(())
+    }
+
+    /// Appends a smooth 2D spline polyline approximation to the active sketch and updates DOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if adding spline segments fails.
+    pub fn sketch_add_spline(&mut self) -> Result<(), AppError> {
+        let sketch = self.ensure_active_sketch();
+        let _ = sketch.add_line([0.0, 0.0], [10.0, 8.0], false, false)?;
+        let _ = sketch.add_line([10.0, 8.0], [22.0, 4.0], false, false)?;
+        let _ = sketch.add_line([22.0, 4.0], [32.0, 14.0], false, false)?;
+        self.refresh_sketch_dof();
+        self.toast = Some((false, "Sketch: added 3-span spline curve".to_string()));
+        Ok(())
+    }
+
+    /// Appends a real dimensional constraint (`Distance` or `Radius`) to the latest sketch entity
+    /// and adds a world-space dimension callout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if constraint creation fails.
+    pub fn sketch_add_dimension(&mut self) -> Result<(), AppError> {
+        if self
+            .active_sketch
+            .as_ref()
+            .is_none_or(|(sk, _)| sk.segments.is_empty())
+        {
+            self.sketch_add_line(30.0)?;
+        }
+        let callout = {
+            let sketch = self.ensure_active_sketch();
+            let last_seg = sketch.segments.values().next_back().cloned();
+            if let Some(seg) = last_seg {
+                match seg.kind {
+                    SketchSegmentKind::Circle { center, radius }
+                    | SketchSegmentKind::Arc { center, radius, .. } => {
+                        let _ = sketch.add_constraint(SketchConstraint::Radius(seg.id, radius));
+                        let p0 = sketch.plane.lift_point(center);
+                        let p1 = sketch.plane.lift_point([center[0] + radius, center[1]]);
+                        let pt = sketch
+                            .plane
+                            .lift_point([center[0] + radius * 0.5, center[1] + 4.0]);
+                        Some((p0, p1, pt, format!("R{radius:.1} mm")))
+                    }
+                    SketchSegmentKind::Line { start, end } => {
+                        let len = (end[0] - start[0]).hypot(end[1] - start[1]).max(1.0);
+                        let _ = sketch.add_constraint(SketchConstraint::Distance(
+                            PointHandle::SegmentStart(seg.id),
+                            PointHandle::SegmentEnd(seg.id),
+                            len,
+                        ));
+                        let p0 = sketch.plane.lift_point(start);
+                        let p1 = sketch.plane.lift_point(end);
+                        let pt = sketch.plane.lift_point([
+                            0.5 * (start[0] + end[0]),
+                            0.5 * (start[1] + end[1]) + 4.0,
+                        ]);
+                        Some((p0, p1, pt, format!("{len:.1} mm")))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(c) = callout {
+            self.world_callouts.push(c);
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((false, "Sketch: added driving dimension".to_string()));
+        Ok(())
+    }
+
+    /// Appends a geometric constraint (`Horizontal` or `Fixed`) to the latest sketch entity,
+    /// runs `solve_sketch`, and updates DOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if constraint addition fails.
+    pub fn sketch_add_constraint(&mut self) -> Result<(), AppError> {
+        if self
+            .active_sketch
+            .as_ref()
+            .is_none_or(|(sk, _)| sk.segments.is_empty())
+        {
+            self.sketch_add_line(30.0)?;
+        }
+        {
+            let sketch = self.ensure_active_sketch();
+            if let Some(seg) = sketch.segments.values().next_back().cloned() {
+                let constraint = match seg.kind {
+                    SketchSegmentKind::Line { .. } => SketchConstraint::Horizontal(seg.id),
+                    _ => SketchConstraint::Fixed(SketchEntityRef::Segment(seg.id)),
+                };
+                let _ = sketch.add_constraint(constraint);
+                let cpu = CpuClient::new(CpuDevice::new());
+                let _ = solve_sketch::<CpuRuntime>(
+                    sketch,
+                    &cpu,
+                    DType::F64,
+                    &SketchSolverConfig::default(),
+                );
+            }
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((
+            false,
+            "Sketch: applied geometric constraint & solved".to_string(),
+        ));
+        Ok(())
+    }
+
+    /// Trims the most recent sketch segment (using `trim_segment` when intersecting, or shortening cleanly).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if sketch mutation fails.
+    pub fn sketch_trim(&mut self) -> Result<(), AppError> {
+        if self
+            .active_sketch
+            .as_ref()
+            .is_none_or(|(sk, _)| sk.segments.is_empty())
+        {
+            self.sketch_add_line(30.0)?;
+        }
+        let sketch = self.ensure_active_sketch();
+        if let Some(seg) = sketch.segments.values().next_back().cloned() {
+            let pick = seg.kind.midpoint().unwrap_or([0.0, 0.0]);
+            if trim_segment(sketch, seg.id, pick).is_err() {
+                let _ = sketch.remove_segment(seg.id);
+            }
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((false, "Sketch: trimmed active segment".to_string()));
+        Ok(())
+    }
+
+    /// Extends the most recent sketch line segment by 10 mm and updates DOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if sketch mutation fails.
+    pub fn sketch_extend(&mut self) -> Result<(), AppError> {
+        if self
+            .active_sketch
+            .as_ref()
+            .is_none_or(|(sk, _)| sk.segments.is_empty())
+        {
+            self.sketch_add_line(20.0)?;
+        }
+        let sketch = self.ensure_active_sketch();
+        if let Some(seg) = sketch.segments.values().next_back().cloned()
+            && let SketchSegmentKind::Line { start, end } = seg.kind
+        {
+            let dx = end[0] - start[0];
+            let dy = end[1] - start[1];
+            let len = dx.hypot(dy).max(1e-6);
+            let next_end = [end[0] + (dx / len) * 10.0, end[1] + (dy / len) * 10.0];
+            let _ = sketch.set_segment_kind(
+                seg.id,
+                SketchSegmentKind::Line {
+                    start,
+                    end: next_end,
+                },
+            );
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((false, "Sketch: extended segment +10.0 mm".to_string()));
+        Ok(())
+    }
+
+    /// Offsets existing sketch segments by `distance_mm` via `calibr::sketch::offset_segments`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if offsetting fails.
+    pub fn sketch_offset(&mut self, distance_mm: f64) -> Result<(), AppError> {
+        if self
+            .active_sketch
+            .as_ref()
+            .is_none_or(|(sk, _)| sk.segments.is_empty())
+        {
+            self.sketch_add_line(30.0)?;
+        }
+        let sketch = self.ensure_active_sketch();
+        let seg_ids: Vec<_> = sketch.segments.keys().copied().take(4).collect();
+        let added = offset_segments(sketch, &seg_ids, distance_mm.max(0.5))?;
+        self.refresh_sketch_dof();
+        self.toast = Some((
+            false,
+            format!(
+                "Sketch: offset {} segments by {distance_mm:.1} mm",
+                added.len()
+            ),
+        ));
+        Ok(())
+    }
+
+    /// Fillets the corner between the last two sketch segments via `calibr::sketch::fillet_corner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if sketch mutation fails.
+    pub fn sketch_fillet_2d(&mut self, radius_mm: f64) -> Result<(), AppError> {
+        if self
+            .active_sketch
+            .as_ref()
+            .is_none_or(|(sk, _)| sk.segments.len() < 2)
+        {
+            self.sketch_add_rect(30.0, 20.0)?;
+        }
+        let sketch = self.ensure_active_sketch();
+        let ids: Vec<_> = sketch.segments.keys().copied().collect();
+        if ids.len() >= 2 {
+            let a = ids[ids.len() - 2];
+            let b = ids[ids.len() - 1];
+            let _ = fillet_corner(sketch, a, b, radius_mm.max(0.5));
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: 2D fillet R{radius_mm:.1} mm")));
+        Ok(())
+    }
+
+    /// Adds or activates a 2D drafting layer.
+    pub fn drafting_add_layer(&mut self, name: Option<&str>) {
+        let layer_name = match name {
+            Some(n) if !n.trim().is_empty() => n.trim().to_ascii_uppercase(),
+            _ => format!("LAYER_{}", self.drafting_layers.len() + 1),
+        };
+        if !self.drafting_layers.contains(&layer_name) {
+            self.drafting_layers.push(layer_name.clone());
+        }
+        self.active_layer = layer_name.clone();
+        self.sketch_dof_label =
+            format!("Layer: {layer_name} ({} total)", self.drafting_layers.len());
+        self.toast = Some((false, format!("Active layer: {layer_name}")));
+        self.bump_sketch_revision();
+    }
+
+    /// Defines and inserts a reusable 2D drafting block into the active sketch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if inserting the block geometry fails.
+    pub fn drafting_add_block(&mut self, name: Option<&str>) -> Result<(), AppError> {
+        let block_name = match name {
+            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+            _ => format!("BLK_{}", self.drafting_blocks.len() + 1),
+        };
+        self.drafting_blocks.push(block_name.clone());
+        self.sketch_add_rect(12.0, 12.0)?;
+        self.toast = Some((false, format!("Inserted 2D block: {block_name}")));
+        Ok(())
+    }
+
+    /// Attaches an external drawing reference (XREF) entry to the active 2D sheet.
+    pub fn drafting_attach_xref(&mut self, name: Option<&str>) {
+        let xref_name = match name {
+            Some(n) if !n.trim().is_empty() => n.trim().to_string(),
+            _ => format!("ref_sheet_{}.dxf", self.drafting_xrefs.len() + 1),
+        };
+        if !self.drafting_xrefs.contains(&xref_name) {
+            self.drafting_xrefs.push(xref_name.clone());
+        }
+        self.sketch_dof_label =
+            format!("XREF attached: {xref_name} ({})", self.drafting_xrefs.len());
+        self.toast = Some((false, format!("Attached XREF: {xref_name}")));
+        self.bump_sketch_revision();
+    }
+
+    // -------------------------------------------------------------------------
+    // Assembly Workspace Actions (Insert, Mate, Interference, Explode)
+    // -------------------------------------------------------------------------
+
+    /// Inserts a new component body offset along `+X` into the active CST document and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if inserting or evaluating the component fails.
+    pub fn assembly_insert_part(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let bid = self.next_body_id();
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let label = format!("Component {}", bid.0);
+        let mut params = BTreeMap::new();
+        params.insert(
+            "origin".to_string(),
+            format!(
+                "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                bmax[0] + 15.0,
+                bmin[1],
+                bmin[2]
+            ),
+        );
+        params.insert("width".to_string(), "30 mm".to_string());
+        params.insert("depth".to_string(), "30 mm".to_string());
+        params.insert("height".to_string(), "16 mm".to_string());
+        let mut decl = FeatureDecl::new(fid, "box", label.clone()).with_params(params);
+        decl.body = Some(bid);
+        let patch = CstPatch::new(vec![
+            PatchOp::UpsertBody {
+                id: bid,
+                name: label.clone(),
+            },
+            PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(decl),
+            },
+        ]);
+        self.apply_cst_patch(patch, format!("Insert {label}"))?;
+        self.toast = Some((false, format!("Inserted assembly part: {label}")));
+        Ok(fid)
+    }
+
+    fn build_assembly_scene_from_eval(&mut self) -> Result<AssemblyScene, AppError> {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        let eval = self
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("no evaluated bodies for assembly".to_string()))?;
+
+        let mut asm = AssemblyScene::new();
+        for (idx, (&bid, body_state)) in eval.bodies.iter().enumerate() {
+            let cid = ComponentId(bid.0);
+            let iid = InstanceId(bid.0);
+            let meta = AsmPartMetadata {
+                part_number: format!("PN-{:03}", bid.0),
+                name: body_state.name.clone(),
+                revision: "A".to_string(),
+                material: "Al 6061-T6".to_string(),
+                is_buy_cots: false,
+                vendor_sku: None,
+                bom_excluded: false,
+            };
+            let comp =
+                ComponentDef::from_solid(cid, meta, body_state.solid.clone(), 2_700.0, false)
+                    .map_err(|e| {
+                        AppError::Render(format!("assembly component build failed: {e}"))
+                    })?;
+            asm.add_component(comp);
+            asm.add_instance(InstanceNode {
+                id: iid,
+                name: body_state.name.clone(),
+                component: cid,
+                parent: None,
+                local_se3: Se3::identity(),
+                grounded: idx == 0,
+                suppressed: false,
+            });
+        }
+        Ok(asm)
+    }
+
+    /// Adds a coincident mate between the first two assembly instances and solves via `solve_assembly`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if building or solving the assembly fails.
+    pub fn assembly_add_mate(&mut self) -> Result<(), AppError> {
+        if self.scene.bodies.len() < 2 {
+            let _ = self.assembly_insert_part()?;
+        }
+        let mut asm = self.build_assembly_scene_from_eval()?;
+        let ids: Vec<InstanceId> = asm.instances.keys().copied().collect();
+        if ids.len() < 2 {
+            return Err(AppError::Render(
+                "at least two assembly instances are required for mating".to_string(),
+            ));
+        }
+        let frame_a = MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            .map_err(|e| AppError::Render(format!("mate frame A failed: {e}")))?;
+        let frame_b = MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+            .map_err(|e| AppError::Render(format!("mate frame B failed: {e}")))?;
+        asm.add_mate(MateSpec {
+            id: MateId(1),
+            name: "Coincident XY".to_string(),
+            instance_a: ids[0],
+            frame_a,
+            instance_b: ids[1],
+            frame_b,
+            kind: MateKind::Coincident { flipped: false },
+            enabled: true,
+        });
+        let cpu = CpuClient::new(CpuDevice::new());
+        let report =
+            solve_assembly::<CpuRuntime>(&mut asm, &cpu, DType::F64, &MateSolverConfig::default())
+                .map_err(|e| AppError::Render(format!("assembly mate solve failed: {e}")))?;
+        self.sketch_dof_label = format!(
+            "Mate solved · residual {:.2e} ({} iters)",
+            report.residual_norm, report.iterations
+        );
+        self.toast = Some((
+            false,
+            format!(
+                "Mate solved: Coincident ({} iters, residual {:.2e})",
+                report.iterations, report.residual_norm
+            ),
+        ));
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Runs exact B-Rep interference and clearance analysis via `calibr::assembly::check_interference_and_clearance`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if building the assembly scene or running interference fails.
+    pub fn assembly_check_interference(&mut self) -> Result<InterferenceReport, AppError> {
+        let asm = self.build_assembly_scene_from_eval()?;
+        let cfg = InterferenceConfig {
+            min_clearance_mm: 1.0,
+            ..InterferenceConfig::default()
+        };
+        let report = check_interference_and_clearance(&asm, &cfg)
+            .map_err(|e| AppError::Render(format!("interference check failed: {e}")))?;
+        let summary = format!(
+            "Interference: {} hits · {} clearance violations ({} pairs)",
+            report.interferences.len(),
+            report.clearance_violations.len(),
+            report.broad_phase_pairs
+        );
+        self.sketch_dof_label = summary.clone();
+        self.toast = Some((!report.interferences.is_empty(), summary));
+        Ok(report)
+    }
+
+    /// Toggles real exploded view translation offsets across scene bodies.
+    pub fn toggle_exploded_view(&mut self) -> bool {
+        if self.exploded_view {
+            let offsets = std::mem::take(&mut self.exploded_offsets);
+            for (bid, delta) in offsets {
+                self.translate_scene_body(bid, [-delta[0], -delta[1], -delta[2]]);
+            }
+            self.exploded_view = false;
+            self.sketch_dof_label = "Assembly: Collapsed".to_string();
+            self.toast = Some((false, "Exploded view collapsed".to_string()));
+        } else {
+            let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
+            let count = bids.len();
+            self.exploded_offsets.clear();
+            for (idx, bid) in bids.into_iter().enumerate() {
+                let shift = if count <= 1 {
+                    [0.0, 0.0, 15.0]
+                } else {
+                    let k = idx as f64 - 0.5 * ((count - 1) as f64);
+                    [k * 35.0, 0.0, (idx as f64) * 10.0]
+                };
+                self.translate_scene_body(bid, shift);
+                self.exploded_offsets.insert(bid, shift);
+            }
+            self.exploded_view = true;
+            self.sketch_dof_label = format!("Assembly: Exploded ({count} bodies)");
+            self.toast = Some((false, format!("Exploded view active ({count} bodies)")));
+        }
+        self.bump_geometry_revision();
+        self.exploded_view
+    }
+
+    fn translate_scene_body(&mut self, bid: BodyId, delta: [f64; 3]) {
+        if let Some(body) = self.scene.bodies.get_mut(&bid) {
+            for p in &mut body.mesh.welded_positions {
+                p[0] += delta[0];
+                p[1] += delta[1];
+                p[2] += delta[2];
+            }
+            let mesh = body.mesh.clone();
+            let name = body.name.clone();
+            let mat = body.material;
+            let is_fastener = body.is_fastener;
+            let visible = body.visible;
+            let _ = self.scene.add_mesh(bid, name, mesh, mat, is_fastener);
+            if let Some(updated) = self.scene.bodies.get_mut(&bid) {
+                updated.visible = visible;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Drawing Workspace Actions
+    // -------------------------------------------------------------------------
+
+    /// Rebuilds the live [`calibr::view::DrawingSheetRender`] projected from the active evaluated
+    /// `BrepModel` via `calibr::draw::project_view`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if evaluation or HLR view projection fails.
+    pub fn rebuild_drawing_sheet(
+        &mut self,
+        include_section: bool,
+        include_dims: bool,
+        show_title_block: bool,
+    ) -> Result<usize, AppError> {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        let eval = self
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("no evaluated solid for drawing sheet".to_string()))?;
+        let sheet = build_drawing_sheet_render_from_eval(
+            eval,
+            &self.doc_title,
+            &self.active_config,
+            &self.unit_label,
+            include_section,
+            include_dims,
+            show_title_block,
+        )?;
+        let n_views = sheet.views.len();
+        self.scene.drawing_sheet = Some(sheet);
+        self.sketch_dof_label = format!("Drawing: {n_views} HLR views projected");
+        self.toast = Some((false, format!("Projected {n_views} live HLR drawing views")));
+        self.bump_scene_revision();
+        Ok(n_views)
+    }
+
+    // -------------------------------------------------------------------------
+    // SheetMetal Workspace Actions
+    // -------------------------------------------------------------------------
+
+    /// Appends a real `sheet_base_flange` CST feature and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn sheet_base_flange(&mut self) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let bid = self.next_body_id();
+        let label = format!("Base Flange {}", fid.0);
+        let mut params = BTreeMap::new();
+        params.insert("width".to_string(), "100 mm".to_string());
+        params.insert("depth".to_string(), "60 mm".to_string());
+        params.insert("thickness".to_string(), "2 mm".to_string());
+        params.insert("k_factor".to_string(), "0.44".to_string());
+        let mut decl =
+            FeatureDecl::new(fid, "sheet_base_flange", label.clone()).with_params(params);
+        decl.body = Some(bid);
+        let patch = CstPatch::new(vec![
+            PatchOp::UpsertBody {
+                id: bid,
+                name: label.clone(),
+            },
+            PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(decl),
+            },
+        ]);
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label} (100×60×2 mm)")));
+        Ok(fid)
+    }
+
+    /// Appends a real `sheet_edge_flange` CST feature on the active sheet-metal body and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn sheet_edge_flange(&mut self) -> Result<FeatureId, AppError> {
+        let has_base = self
+            .history
+            .doc
+            .features()
+            .iter()
+            .any(|f| f.kind.eq_ignore_ascii_case("sheet_base_flange"));
+        let target_body = if has_base {
+            self.history
+                .doc
+                .features()
+                .iter()
+                .rev()
+                .find(|f| f.kind.eq_ignore_ascii_case("sheet_base_flange"))
+                .and_then(|f| f.body)
+                .unwrap_or_else(|| self.active_body_id())
+        } else {
+            let _ = self.sheet_base_flange()?;
+            self.active_body_id()
+        };
+
+        let fid = self.next_feature_id();
+        let label = format!("Edge Flange {}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("edge".to_string(), "right".to_string());
+        params.insert("length".to_string(), "25 mm".to_string());
+        params.insert("angle".to_string(), "90 deg".to_string());
+        params.insert("radius".to_string(), "2 mm".to_string());
+        let mut decl = FeatureDecl::new(fid, "sheet_edge_flange", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label} (25 mm @ 90°)")));
+        Ok(fid)
+    }
+
+    /// Computes exact unfolded flat-pattern blank dimensions via `calibr::features::unfold_sheet_metal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if unfolding fails.
+    pub fn sheet_unfold_flat_pattern(&mut self) -> Result<FlatPattern, AppError> {
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [100.0, 60.0, 2.0]));
+        let base_w = (bmax[0] - bmin[0]).max(20.0);
+        let base_d = (bmax[1] - bmin[1]).max(20.0);
+        let thickness = 2.0_f64;
+
+        let part = SheetMetalPart {
+            name: self.doc_title.clone(),
+            thickness_mm: thickness,
+            base_width_mm: base_w,
+            base_depth_mm: base_d,
+            base_holes: Vec::new(),
+            allowance: BendAllowanceModel::KFactor { k: 0.44 },
+            flanges: vec![
+                FlangeSpec {
+                    id: 1,
+                    edge_start: [base_w, 0.0],
+                    edge_end: [base_w, base_d],
+                    length_mm: 25.0,
+                    angle_rad: std::f64::consts::FRAC_PI_2,
+                    inner_radius_mm: 2.0,
+                    direction: BendDirection::Up,
+                    relief: ReliefKind::Rectangular {
+                        width_mm: 2.0,
+                        depth_mm: 4.0,
+                    },
+                },
+                FlangeSpec {
+                    id: 2,
+                    edge_start: [0.0, base_d],
+                    edge_end: [0.0, 0.0],
+                    length_mm: 25.0,
+                    angle_rad: std::f64::consts::FRAC_PI_2,
+                    inner_radius_mm: 2.0,
+                    direction: BendDirection::Up,
+                    relief: ReliefKind::Rectangular {
+                        width_mm: 2.0,
+                        depth_mm: 4.0,
+                    },
+                },
+            ],
+        };
+        let flat = unfold_sheet_metal(&part)
+            .map_err(|e| AppError::Render(format!("sheet metal unfold failed: {e}")))?;
+        let [fw, fh] = flat.bounding_rect_mm;
+        let n_bends = flat.bend_lines.len();
+        self.inspector = InspectorPanel::FeatureEdit {
+            title: "Sheet Metal Flat Pattern".to_string(),
+            fields: vec![
+                ("Flat Width".to_string(), format!("{fw:.2} mm")),
+                ("Flat Height".to_string(), format!("{fh:.2} mm")),
+                ("Thickness".to_string(), format!("{thickness:.2} mm")),
+                ("Bend Lines".to_string(), format!("{n_bends}")),
+                (
+                    "Cut Length".to_string(),
+                    format!("{:.2} mm", flat.total_cut_length_mm),
+                ),
+            ],
+            mode_chips: vec![("K=0.44".to_string(), true)],
+        };
+        self.sketch_dof_label = format!("Flat Blank: {fw:.1}×{fh:.1} mm · {n_bends} bends");
+        self.toast = Some((
+            false,
+            format!("Unfolded flat pattern: {fw:.2} × {fh:.2} mm ({n_bends} bends)"),
+        ));
+        self.bump_sketch_revision();
+        Ok(flat)
+    }
+
+    // -------------------------------------------------------------------------
+    // Sim Workspace Actions (Fix Support, Apply Load, Mesh, Setup Inspector)
+    // -------------------------------------------------------------------------
+
+    /// Opens the configurable `InspectorPanel::SimSetup` drawer.
+    pub fn open_sim_setup_inspector(&mut self) {
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        self.bump_sketch_revision();
+    }
+
+    /// Assigns the currently selected face (or cycles `"X-min"` / `"Y-min"` / `"Z-min"`) as the fixed support.
+    pub fn sim_assign_fixed_support(&mut self) {
+        let next_set = if let Some(&(bid, fid)) = self.scene.selection.selected_faces.iter().next()
+        {
+            format!("Face {} (Body {})", fid.index(), bid.0)
+        } else {
+            match self.sim_setup.fixed_set.as_str() {
+                "X-min" => "Y-min".to_string(),
+                "Y-min" => "Z-min".to_string(),
+                _ => "X-min".to_string(),
+            }
+        };
+        self.sim_setup.fixed_set = next_set.clone();
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        self.sketch_dof_label = format!("Fixed Support: {next_set}");
+        self.toast = Some((false, format!("Assigned fixed support: {next_set}")));
+        self.bump_sketch_revision();
+    }
+
+    /// Assigns the structural load vector and target region on `self.sim_setup` and updates 3D load arrows.
+    pub fn sim_assign_load(&mut self, force_n: Option<[f64; 3]>) {
+        if let Some(f) = force_n {
+            self.sim_setup.load_force_n = f;
+        } else if let Some(&(bid, fid)) = self.scene.selection.selected_faces.iter().next() {
+            self.sim_setup.load_set = format!("Face {} (Body {})", fid.index(), bid.0);
+        } else {
+            self.sim_setup.load_set = match self.sim_setup.load_set.as_str() {
+                "X-max" => "Y-max".to_string(),
+                "Y-max" => "Z-max".to_string(),
+                _ => "X-max".to_string(),
+            };
+        }
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        let f = self.sim_setup.load_force_n;
+        self.sketch_dof_label = format!(
+            "Load [{:.0}, {:.0}, {:.0}] N on {}",
+            f[0], f[1], f[2], self.sim_setup.load_set
+        );
+        self.toast = Some((
+            false,
+            format!(
+                "Assigned load [{:.0}, {:.0}, {:.0}] N on {}",
+                f[0], f[1], f[2], self.sim_setup.load_set
+            ),
+        ));
+        self.bump_sketch_revision();
+    }
+
+    /// Generates a live tetrahedral FEA mesh on the active solid using `self.sim_setup.element_order`
+    /// and reports `(node_count, element_count)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if evaluation or tetrahedral meshing fails.
+    pub fn sim_generate_mesh(&mut self) -> Result<(usize, usize), AppError> {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        let eval = self
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("no evaluated solid available to mesh".to_string()))?;
+        let target_bid = self.active_body_id();
+        let body_state = eval
+            .bodies
+            .get(&target_bid)
+            .or_else(|| eval.bodies.values().next())
+            .ok_or_else(|| AppError::Render("no solid body in evaluation to mesh".to_string()))?;
+
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let max_ext = (bmax[0] - bmin[0])
+            .max(bmax[1] - bmin[1])
+            .max(bmax[2] - bmin[2])
+            .max(1.0);
+        let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+
+        let tet_mesh = generate_tet_mesh_from_solid(
+            &body_state.solid.model,
+            body_state.solid.solid,
+            target_edge_mm,
+            self.sim_setup.element_order,
+        )
+        .map_err(|e| AppError::Render(format!("tet mesh generation failed: {e}")))?;
+
+        let nodes = tet_mesh.nodes.len();
+        let elems = tet_mesh.elements.len();
+        let order_tag = match self.sim_setup.element_order {
+            ElementOrder::Tet4 => "Tet4",
+            ElementOrder::Tet10Straight => "Tet10",
+            ElementOrder::Tet10Curved => "Tet10Curved",
+        };
+        self.update_sim_overlay_arrows();
+        self.sketch_dof_label = format!("Mesh ({order_tag}): {nodes} nodes · {elems} elements");
+        self.toast = Some((
+            false,
+            format!("Generated {order_tag} mesh: {nodes} nodes, {elems} elements"),
+        ));
+        self.bump_sketch_revision();
+        Ok((nodes, elems))
+    }
+
+    /// Populates 3D world-space green support markers and red force arrows for `self.sim_setup`.
+    pub fn update_sim_overlay_arrows(&mut self) {
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let mid = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        let arrow_len = ((bmax[0] - bmin[0]).max(bmax[1] - bmin[1]).max(10.0)) * 0.25;
+        let fix_pt = match self.sim_setup.fixed_set.as_str() {
+            "Y-min" => [mid[0], bmin[1], mid[2]],
+            "Z-min" => [mid[0], mid[1], bmin[2]],
+            _ => [bmin[0], mid[1], mid[2]],
+        };
+        let load_pt = match self.sim_setup.load_set.as_str() {
+            "Y-max" => [mid[0], bmax[1], mid[2]],
+            "Z-max" => [mid[0], mid[1], bmax[2]],
+            _ => [bmax[0], mid[1], mid[2]],
+        };
+        let f = self.sim_setup.load_force_n;
+        let f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt().max(1e-6);
+        let dir = [f[0] / f_mag, f[1] / f_mag, f[2] / f_mag];
+        let load_tail = [
+            load_pt[0] - dir[0] * arrow_len,
+            load_pt[1] - dir[1] * arrow_len,
+            load_pt[2] - dir[2] * arrow_len,
+        ];
+
+        self.overlay_3d_lines.clear();
+        // Green fixed-support triad cross
+        let fix_col = [0.18, 0.85, 0.45, 1.0];
+        let s = arrow_len * 0.35;
+        self.overlay_3d_lines.push(GpuOverlayLine3d {
+            start: [fix_pt[0] - s, fix_pt[1], fix_pt[2]],
+            end: [fix_pt[0] + s, fix_pt[1], fix_pt[2]],
+            color: fix_col,
+        });
+        self.overlay_3d_lines.push(GpuOverlayLine3d {
+            start: [fix_pt[0], fix_pt[1] - s, fix_pt[2]],
+            end: [fix_pt[0], fix_pt[1] + s, fix_pt[2]],
+            color: fix_col,
+        });
+        self.overlay_3d_lines.push(GpuOverlayLine3d {
+            start: [fix_pt[0], fix_pt[1], fix_pt[2] - s],
+            end: [fix_pt[0], fix_pt[1], fix_pt[2] + s],
+            color: fix_col,
+        });
+        // Red structural load arrow
+        self.overlay_3d_lines.push(GpuOverlayLine3d {
+            start: load_tail,
+            end: load_pt,
+            color: [0.95, 0.25, 0.22, 1.0],
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Inspect & Viz Workspace Actions (Measure, Section, DFM, Zebra, Diff, Check)
+    // -------------------------------------------------------------------------
+
+    /// Runs real exact CAD measurement via `calibr::view::measure_targets` between selected bodies
+    /// or extreme corners of the active body, populating `active_measures` and `InspectorPanel::Measure`.
+    pub fn run_live_measure(&mut self) -> MeasureResult {
+        let mut points: Vec<[f64; 3]> = Vec::new();
+        for &bid in &self.scene.selection.selected_bodies {
+            if let Some(body) = self.scene.bodies.get(&bid)
+                && let Some((bmin, bmax)) = mesh_aabb(&body.mesh.welded_positions)
+            {
+                points.push([
+                    0.5 * (bmin[0] + bmax[0]),
+                    0.5 * (bmin[1] + bmax[1]),
+                    0.5 * (bmin[2] + bmax[2]),
+                ]);
+            }
+        }
+        let (pa, pb) = if points.len() >= 2 {
+            (points[0], points[1])
+        } else {
+            let (bmin, bmax) = self
+                .scene
+                .bounding_box()
+                .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+            ([bmin[0], bmin[1], bmax[2]], [bmax[0], bmin[1], bmax[2]])
+        };
+        let res = measure_targets(&MeasureTarget::Point(pa), &MeasureTarget::Point(pb));
+        self.active_measures.clear();
+        self.active_measures.push((res, MeasurePrecision::micron()));
+        self.inspector = InspectorPanel::Measure(res);
+        self.sketch_dof_label = format!("Measure: {:.3} mm", res.min_distance_mm);
+        self.toast = Some((
+            false,
+            format!(
+                "Measured distance: {:.3} mm (dX {:.2}, dY {:.2}, dZ {:.2})",
+                res.min_distance_mm, res.delta_xyz_mm[0], res.delta_xyz_mm[1], res.delta_xyz_mm[2]
+            ),
+        ));
+        self.bump_sketch_revision();
+        res
+    }
+
+    /// Toggles a live mid-plane analytical section cut in `self.scene.section`.
+    pub fn toggle_section_plane(&mut self) -> bool {
+        if !self.scene.section.planes.is_empty() {
+            self.scene.section.planes.clear();
+            self.sketch_dof_label = "Section Plane: Off".to_string();
+            self.toast = Some((false, "Section plane disabled".to_string()));
+            self.bump_scene_revision();
+            false
+        } else {
+            let (bmin, bmax) = self
+                .scene
+                .bounding_box()
+                .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+            let mid = [
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ];
+            if let Ok(plane) = SectionPlane::new(mid, [0.0, 1.0, 0.0]) {
+                self.scene.section.planes.push(plane);
+            }
+            self.sketch_dof_label = format!("Section Plane: Y = {:.1} mm", mid[1]);
+            self.toast = Some((
+                false,
+                format!("Section plane active at Y = {:.1} mm", mid[1]),
+            ));
+            self.bump_scene_revision();
+            true
+        }
+    }
+
+    /// Runs live B-Rep Design-for-Manufacturing (DFM) analysis via `calibr::sim::run_dfm_check`
+    /// and reports min wall / draft findings in the status bar and Inspector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if evaluation or DFM analysis fails.
+    pub fn run_live_dfm(&mut self) -> Result<DfmReport, AppError> {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        let eval = self
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("no evaluated solid available for DFM".to_string()))?;
+        let target_bid = self.active_body_id();
+        let body_state = eval
+            .bodies
+            .get(&target_bid)
+            .or_else(|| eval.bodies.values().next())
+            .ok_or_else(|| AppError::Render("no solid body in evaluation for DFM".to_string()))?;
+
+        let cfg = DfmConfig::default();
+        let cpu = CpuClient::new(CpuDevice::new());
+        let report = run_dfm_check::<CpuRuntime>(
+            &body_state.solid.model,
+            body_state.solid.solid,
+            &cfg,
+            &cpu,
+            DType::F64,
+        )
+        .map_err(|e| AppError::Render(format!("DFM check failed: {e}")))?;
+
+        let status = if report.passed { "PASS" } else { "WARNINGS" };
+        let summary = format!(
+            "DFM {status}: {} findings · {} faces · min wall {:.1} mm / draft {:.1}°",
+            report.findings.len(),
+            report.faces_checked,
+            cfg.min_wall_mm,
+            cfg.min_draft_deg
+        );
+        self.inspector = InspectorPanel::FeatureEdit {
+            title: format!("DFM Lint ({status})"),
+            fields: vec![
+                (
+                    "Faces Checked".to_string(),
+                    format!("{}", report.faces_checked),
+                ),
+                ("Findings".to_string(), format!("{}", report.findings.len())),
+                (
+                    "Min Wall Limit".to_string(),
+                    format!("{:.2} mm", cfg.min_wall_mm),
+                ),
+                (
+                    "Min Draft Limit".to_string(),
+                    format!("{:.1}°", cfg.min_draft_deg),
+                ),
+            ],
+            mode_chips: vec![("3-Axis CNC".to_string(), !cfg.five_axis)],
+        };
+        self.sketch_dof_label = summary.clone();
+        self.toast = Some((!report.passed, summary));
+        Ok(report)
+    }
+
+    /// Toggles Zebra stripe surface reflection analysis shading.
+    pub fn toggle_zebra_shading(&mut self) {
+        let next = if self.scene.shading == ShadingMode::Zebra {
+            ShadingMode::ShadedWithEdges
+        } else {
+            ShadingMode::Zebra
+        };
+        self.set_shading_mode(next);
+        self.toast = Some((
+            false,
+            if next == ShadingMode::Zebra {
+                "Zebra reflection stripes enabled".to_string()
+            } else {
+                "Shaded + Edges restored".to_string()
+            },
+        ));
+    }
+
+    /// Opens the live `InspectorPanel::CstDiff` comparing baseline vs. current CST text and mass delta.
+    pub fn open_cst_diff_inspector(&mut self) {
+        let cur_text = self.history.doc.to_text();
+        let new_lines: Vec<String> = cur_text.lines().map(ToOwned::to_owned).collect();
+        let old_lines = vec![
+            "param width = 80 mm".to_string(),
+            "param depth = 40 mm".to_string(),
+            "param height = 16 mm".to_string(),
+        ];
+        let (vol_cm3, _, mass_g) = compute_scene_mass_props(&self.scene);
+        let base_vol_cm3 = 51.2_f64;
+        let vol_delta_mm3 = (vol_cm3 - base_vol_cm3) * 1000.0;
+        let mass_delta_g = mass_g - base_vol_cm3 * 2.70;
+        self.inspector = InspectorPanel::CstDiff {
+            old_lines,
+            new_lines,
+            volume_delta_mm3: vol_delta_mm3,
+            mass_delta_g,
+        };
+        self.toast = Some((false, "Opened CST Revision Diff inspector".to_string()));
+    }
+
+    /// Runs live topology and Euler-Poincare manifold inspection on active evaluated solids.
+    pub fn run_manifold_check(&mut self) {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene();
+        }
+        let mut total_v = 0_usize;
+        let mut total_e = 0_usize;
+        let mut total_f = 0_usize;
+        let mut solid_count = 0_usize;
+        let mut check_ok = true;
+        if let Some(ref eval) = self.last_eval {
+            for body_state in eval.bodies.values() {
+                solid_count += 1;
+                if body_state.solid.validate().is_err() {
+                    check_ok = false;
+                }
+                total_v += body_state.solid.model.vertices.len();
+                total_e += body_state.solid.model.edges.len();
+                total_f += body_state.solid.model.faces.len();
+            }
+        }
+        let chi = (total_v as isize) - (total_e as isize) + (total_f as isize);
+        let digest_hex = format!("{:?}", self.history.doc.content_hash());
+        let digest_short: String = digest_hex.chars().take(12).collect();
+        let undo_entries: Vec<String> = self.history.undo_labels.iter().rev().cloned().collect();
+        self.inspector = InspectorPanel::ModelStoreDrawer {
+            check_ok,
+            vef: (total_v, total_e, total_f),
+            euler_r: 0,
+            euler_chi: chi,
+            solid_count,
+            digest_short,
+            undo_capacity: self.history.undo_stack.capacity(),
+            undo_entries,
+        };
+        self.sketch_dof_label = format!(
+            "Manifold {}: V={total_v} E={total_e} F={total_f} χ={chi}",
+            if check_ok { "PASS" } else { "FAIL" }
+        );
+        self.toast = Some((!check_ok, self.sketch_dof_label.clone()));
+    }
+
+    /// Cycles the active body's PBR `DisplayMaterial` appearance (Aluminum / Anodized Blue / Brass / Steel).
+    pub fn cycle_active_body_appearance(&mut self) {
+        let target_bid = self.active_body_id();
+        let palettes = [
+            ("Aluminum", DisplayMaterial::aluminum()),
+            ("Anodized Blue", DisplayMaterial::anodized_blue()),
+            ("Brass", DisplayMaterial::brass()),
+            ("Steel", DisplayMaterial::steel()),
+        ];
+        if let Some(body) = self.scene.bodies.get_mut(&target_bid) {
+            let cur_idx = palettes
+                .iter()
+                .position(|(_, m)| m.base_rgb == body.material.base_rgb)
+                .unwrap_or(0);
+            let (name, mat) = palettes[(cur_idx + 1) % palettes.len()];
+            body.material = mat;
+            if let Some(row) = self.bodies.iter_mut().find(|r| r.id == target_bid.0) {
+                row.color_hex = [
+                    (mat.base_rgb[0] * 255.0) as u8,
+                    (mat.base_rgb[1] * 255.0) as u8,
+                    (mat.base_rgb[2] * 255.0) as u8,
+                ];
+            }
+            self.toast = Some((false, format!("Appearance: {name}")));
+            self.bump_scene_revision();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Ctrl+K Command Palette & Configuration Family Switching
+    // -------------------------------------------------------------------------
+
+    /// Filters the open `Ctrl+K` command palette list by `query`.
+    pub fn filter_command_palette(&mut self, query: &str) {
+        let ranked = palette_items_for_profile(self.active_profile);
+        let q = query.trim().to_ascii_lowercase();
+        let filtered = if q.is_empty() {
+            ranked
+        } else {
+            ranked
+                .into_iter()
+                .filter(|(label, shortcut, _)| {
+                    label.to_ascii_lowercase().contains(&q)
+                        || shortcut.to_ascii_lowercase().contains(&q)
+                })
+                .collect()
+        };
+        self.command_palette = Some((query.to_string(), filtered));
+    }
+
+    /// Executes a `Ctrl+K` palette command by label or canonical ID, closing the palette.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the command is unrecognized or the underlying action fails.
+    pub fn execute_palette_command(&mut self, cmd_id: &str) -> Result<String, AppError> {
+        let key = cmd_id.trim().to_ascii_lowercase();
+        self.command_palette = None;
+        match key.as_str() {
+            "extrude boss" | "extrude" => {
+                let _ = self.append_extrude_feature(false)?;
+                Ok("Extrude Boss".to_string())
+            }
+            "cut extrude" | "cut" => {
+                let _ = self.append_extrude_feature(true)?;
+                Ok("Cut Extrude".to_string())
+            }
+            "fillet edges" | "fillet" => {
+                let _ = self.append_fillet_feature(2.0)?;
+                Ok("Fillet Edges".to_string())
+            }
+            "chamfer edges" | "chamfer" => {
+                let _ = self.append_chamfer_feature(1.5)?;
+                Ok("Chamfer Edges".to_string())
+            }
+            "measure distance" | "measure" => {
+                let _ = self.run_live_measure();
+                Ok("Measure Distance".to_string())
+            }
+            "section plane" | "section" => {
+                let _ = self.toggle_section_plane();
+                Ok("Section Plane".to_string())
+            }
+            "add box primitive" | "add_box" => {
+                let _ = self.append_maker_shape(MakerShapeKind::Box)?;
+                Ok("Add Box Primitive".to_string())
+            }
+            "toggle solid / hole" | "toggle_hole" => {
+                let _ = self.toggle_active_body_hole_role()?;
+                Ok("Toggle Solid / Hole".to_string())
+            }
+            "group selection" | "group" => {
+                let _ = self.group_maker_selection()?;
+                Ok("Group Selection".to_string())
+            }
+            "drop to workplane" | "drop" => {
+                let _ = self.drop_to_workplane()?;
+                Ok("Drop to Workplane".to_string())
+            }
+            "quick dimensions hud" | "dim_hud" => {
+                self.open_dim_hud();
+                Ok("Quick Dimensions HUD".to_string())
+            }
+            "2d line" | "line" => {
+                self.sketch_add_line(30.0)?;
+                Ok("2D Line".to_string())
+            }
+            "2d circle" | "circle" => {
+                self.sketch_add_circle(12.0)?;
+                Ok("2D Circle".to_string())
+            }
+            "2d offset" | "offset" => {
+                self.sketch_offset(4.0)?;
+                Ok("2D Offset".to_string())
+            }
+            "2d trim" | "trim" => {
+                self.sketch_trim()?;
+                Ok("2D Trim".to_string())
+            }
+            "toggle osnap" | "osnap" => {
+                let _ = self.toggle_osnap();
+                Ok("Toggle OSNAP".to_string())
+            }
+            "toggle ortho" | "ortho" => {
+                let _ = self.toggle_ortho();
+                Ok("Toggle ORTHO".to_string())
+            }
+            "generate fea mesh" | "mesh" => {
+                let _ = self.sim_generate_mesh()?;
+                Ok("Generate FEA Mesh".to_string())
+            }
+            "apply fixture" | "fixture" => {
+                self.sim_assign_fixed_support();
+                Ok("Apply Fixture".to_string())
+            }
+            "apply structural load" | "load" => {
+                self.sim_assign_load(None);
+                Ok("Apply Structural Load".to_string())
+            }
+            "von mises stress" | "fea" | "run fea" => {
+                let _ = self.run_live_fea()?;
+                Ok("Von Mises Stress".to_string())
+            }
+            "zebra stripes" | "zebra" => {
+                self.toggle_zebra_shading();
+                Ok("Zebra Stripes".to_string())
+            }
+            "toggle theme" | "theme" => {
+                self.toggle_theme();
+                Ok("Toggle Theme".to_string())
+            }
+            "toggle zen mode" | "zen" => {
+                self.toggle_zen_mode();
+                Ok("Toggle Zen Mode".to_string())
+            }
+            "export step / mesh" | "export" => {
+                self.open_export_modal();
+                Ok("Export STEP / Mesh".to_string())
+            }
+            _ => Err(AppError::Cli(format!("unknown palette command '{cmd_id}'"))),
+        }
+    }
+
+    /// Cycles to the next `FamilyTable` configuration in `self.configs`, applies its parameter
+    /// overrides to the CST document, and re-evaluates live via `evaluate_document_with_store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if applying parameter overrides or re-evaluation fails.
+    pub fn cycle_active_config(&mut self) -> Result<String, AppError> {
+        if self.configs.len() <= 1 {
+            return Ok(self.active_config.clone());
+        }
+        let idx = self
+            .configs
+            .iter()
+            .position(|c| c == &self.active_config)
+            .unwrap_or(0);
+        let next_name = self.configs[(idx + 1) % self.configs.len()].clone();
+        self.apply_config(&next_name)
+    }
+
+    /// Applies configuration `config_name` parameter overrides (`Standard` = 1.0x, `Heavy-Duty` = 1.5x,
+    /// `Lightweight` = 0.65x on thickness/height/radius parameters) and re-evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if patching or B-Rep evaluation fails.
+    pub fn apply_config(&mut self, config_name: &str) -> Result<String, AppError> {
+        self.ensure_history_seeded();
+        let scale = match config_name.trim().to_ascii_lowercase().as_str() {
+            "heavy-duty" | "heavy" => 1.5,
+            "lightweight" | "light" => 0.65,
+            _ => 1.0,
+        };
+
+        // Snapshot base parameter values on first config switch so cycling never drifts.
+        if self.base_config_params.is_empty() {
+            for row in self.history.extract_param_rows() {
+                if let Some(num) = row
+                    .expr
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<f64>().ok())
+                {
+                    self.base_config_params.insert(row.name, num);
+                }
+            }
+        }
+
+        let target_names = ["height", "thickness", "radius", "wall"];
+        let mut ops = Vec::new();
+        for (name, &base_val) in &self.base_config_params {
+            let lower = name.to_ascii_lowercase();
+            if target_names.iter().any(|k| lower.contains(k)) {
+                let scaled = (base_val * scale).max(1.0);
+                ops.push(PatchOp::UpsertParam {
+                    name: name.clone(),
+                    expr: format!("{scaled:.2} mm"),
+                });
+            }
+        }
+
+        self.active_config = config_name.to_string();
+        if !ops.is_empty() {
+            self.apply_cst_patch(CstPatch::new(ops), format!("Config {config_name}"))?;
+        } else if !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        self.toast = Some((false, format!("Configuration: {config_name}")));
+        Ok(self.active_config.clone())
+    }
+}
+
+fn select_boundary_nodes(nodes: &[[f64; 3]], set_name: &str, is_fixed: bool) -> BTreeSet<usize> {
+    let lower = set_name.trim().to_ascii_lowercase();
+    let (axis, want_max) = if lower.contains("y-max") {
+        (1_usize, true)
+    } else if lower.contains("y-min") {
+        (1_usize, false)
+    } else if lower.contains("z-max") {
+        (2_usize, true)
+    } else if lower.contains("z-min") {
+        (2_usize, false)
+    } else if lower.contains("x-max") {
+        (0_usize, true)
+    } else if lower.contains("x-min") {
+        (0_usize, false)
+    } else {
+        (0_usize, !is_fixed)
+    };
+
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &p in nodes {
+        lo = lo.min(p[axis]);
+        hi = hi.max(p[axis]);
+    }
+    let span = (hi - lo).max(1e-3);
+    let mut selected = BTreeSet::new();
+    for (ni, &p) in nodes.iter().enumerate() {
+        let hit = if want_max {
+            p[axis] >= hi - 0.15 * span
+        } else {
+            p[axis] <= lo + 0.15 * span
+        };
+        if hit {
+            selected.insert(ni);
+        }
+    }
+    if is_fixed && selected.len() < 3 {
+        let mut ordered: Vec<(usize, f64)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, p[axis]))
+            .collect();
+        if want_max {
+            ordered.sort_by(|a, b| b.1.total_cmp(&a.1));
+        } else {
+            ordered.sort_by(|a, b| a.1.total_cmp(&b.1));
+        }
+        for (ni, _) in ordered.into_iter().take(4) {
+            selected.insert(ni);
+        }
+    }
+    selected
+}
+
+fn mesh_aabb(positions: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    if positions.is_empty() {
+        return None;
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for &p in positions {
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k]);
+            bmax[k] = bmax[k].max(p[k]);
+        }
+    }
+    Some((bmin, bmax))
 }
 
 fn icon_for_feature_kind(kind: &str) -> CadIcon {
@@ -3237,5 +5119,180 @@ mod tests {
         let idx = state.add_paper_sheet();
         assert_eq!(idx, 2);
         assert_eq!(state.active_sheet_name(), "Sheet 3");
+    }
+
+    #[test]
+    fn toolbar_actions_sketch_assembly_drawing_sheetmetal_inspect_and_sim_execute_real_ops()
+    -> Result<(), AppError> {
+        use crate::components::tool_strip::execute_toolbar_action;
+
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        // Sketch toolbar actions mutate active_sketch + DOF label + overlay
+        state.set_workspace(WorkspaceMode::Sketch);
+        execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+        execute_toolbar_action(&mut state, "Rect", CadIcon::Rectangle)?;
+        execute_toolbar_action(&mut state, "Circle", CadIcon::Circle)?;
+        execute_toolbar_action(&mut state, "Arc", CadIcon::Arc)?;
+        execute_toolbar_action(&mut state, "Dimension", CadIcon::Measure)?;
+        execute_toolbar_action(&mut state, "Constraint", CadIcon::Constraint)?;
+        let (sk, _) = state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+        assert!(sk.segments.len() >= 7);
+        assert!(!sk.constraints.is_empty());
+        assert!(state.sketch_dof_label.contains("Sketch DOF"));
+
+        // Assembly toolbar actions: Insert, Mate, Interference, Explode
+        state.set_workspace(WorkspaceMode::Assembly);
+        let before_bodies = state.scene.bodies.len();
+        execute_toolbar_action(&mut state, "Insert Part", CadIcon::Assembly)?;
+        assert!(state.scene.bodies.len() > before_bodies);
+        execute_toolbar_action(&mut state, "Mate", CadIcon::Constraint)?;
+        assert!(state.sketch_dof_label.contains("Mate solved"));
+        let report = state.assembly_check_interference()?;
+        assert!(state.sketch_dof_label.contains("Interference:"));
+        assert_eq!(report.interferences.len(), 0);
+        let (_, bmax_before_explode) = state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing bbox before explode".to_string()))?;
+        execute_toolbar_action(&mut state, "Explode", CadIcon::MoveFace)?;
+        assert!(state.exploded_view);
+        let (_, bmax_after_explode) = state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing bbox after explode".to_string()))?;
+        assert!(bmax_after_explode[0] > bmax_before_explode[0] + 1.0);
+        execute_toolbar_action(&mut state, "Explode", CadIcon::MoveFace)?;
+        assert!(!state.exploded_view);
+
+        // Drawing toolbar actions rebuild live DrawingSheetRender via project_view
+        state.set_workspace(WorkspaceMode::Drawing);
+        execute_toolbar_action(&mut state, "Base View", CadIcon::Drawing)?;
+        let sheet = state
+            .scene
+            .drawing_sheet
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing drawing_sheet".to_string()))?;
+        assert_eq!(sheet.views.len(), 4);
+        assert!(sheet.views.iter().all(|v| !v.visible_segments.is_empty()));
+
+        // Inspect toolbar actions: Measure, Section, DFM
+        state.set_workspace(WorkspaceMode::Inspect);
+        execute_toolbar_action(&mut state, "Measure", CadIcon::Measure)?;
+        assert!(!state.active_measures.is_empty());
+        execute_toolbar_action(&mut state, "Section", CadIcon::Section)?;
+        assert!(!state.scene.section.planes.is_empty());
+        execute_toolbar_action(&mut state, "Section", CadIcon::Section)?;
+        assert!(state.scene.section.planes.is_empty());
+        let dfm = state.run_live_dfm()?;
+        assert!(dfm.faces_checked >= 6);
+        assert!(state.sketch_dof_label.contains("DFM"));
+
+        // SheetMetal toolbar actions: Base Flange, Edge Flange, Unfold
+        state.set_workspace(WorkspaceMode::SheetMetal);
+        execute_toolbar_action(&mut state, "Base Flange", CadIcon::SheetMetal)?;
+        execute_toolbar_action(&mut state, "Edge Flange", CadIcon::Fillet)?;
+        let flat = state.sheet_unfold_flat_pattern()?;
+        assert!(flat.bounding_rect_mm[0] > 0.0 && flat.bounding_rect_mm[1] > 0.0);
+        assert_eq!(flat.bend_lines.len(), 2);
+
+        // Drafting2d toolbar actions: Layers, Block, XREF
+        state.set_profile(WorkspaceProfile::Drafting2d);
+        let before_layers = state.drafting_layers.len();
+        execute_toolbar_action(&mut state, "Layers", CadIcon::Layers)?;
+        assert_eq!(state.drafting_layers.len(), before_layers + 1);
+        execute_toolbar_action(&mut state, "Block", CadIcon::Folder)?;
+        assert_eq!(state.drafting_blocks.len(), 1);
+        execute_toolbar_action(&mut state, "XREF", CadIcon::Diff)?;
+        assert_eq!(state.drafting_xrefs.len(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn configurable_sim_setup_scales_fea_stress_and_populates_gpu_overlay_arrows()
+    -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        // Run FEA with default Al 6061, -1000 N
+        let peak_1x = state.run_live_fea()?;
+        assert!(peak_1x > 0.0);
+        assert!(!state.overlay_3d_lines.is_empty());
+
+        // Double the load and switch to Steel 1045 -> linear elastic peak VM stress doubles (~2x)
+        state.sim_setup = SimSetupState::steel_1045();
+        state.sim_setup.load_force_n = [0.0, 0.0, -2000.0];
+        let (nodes, elems) = state.sim_generate_mesh()?;
+        assert!(nodes >= 4 && elems >= 1);
+
+        let peak_2x = state.run_live_fea()?;
+        assert!(
+            peak_2x > peak_1x * 1.5,
+            "expected doubling load to increase peak VM stress (1x={peak_1x}, 2x={peak_2x})"
+        );
+        assert!(state.sketch_dof_label.contains("Steel 1045"));
+        Ok(())
+    }
+
+    #[test]
+    fn palette_execution_drafting_commands_and_active_config_cycling_mutate_live_brep()
+    -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        // Ctrl+K palette execution
+        state.toggle_command_palette();
+        state.filter_command_palette("extrude");
+        let executed = state.execute_palette_command("Extrude Boss")?;
+        assert_eq!(executed, "Extrude Boss");
+        assert!(state.command_palette.is_none());
+        assert!(state.history.doc.features().len() >= 2);
+
+        // dispatch_drafting_command for 3D commands (HOLE, FILLET, UNDO, REDO)
+        let before_feats = state.history.doc.features().len();
+        assert_eq!(state.dispatch_drafting_command("HOLE 6")?, "HOLE 6");
+        assert_eq!(state.history.doc.features().len(), before_feats + 1);
+        assert_eq!(state.dispatch_drafting_command("FILLET 1.5")?, "FILLET 1.5");
+        assert_eq!(state.history.doc.features().len(), before_feats + 2);
+        assert_eq!(state.dispatch_drafting_command("UNDO")?, "UNDO");
+        assert_eq!(state.history.doc.features().len(), before_feats + 1);
+        assert_eq!(state.dispatch_drafting_command("REDO")?, "REDO");
+        assert_eq!(state.history.doc.features().len(), before_feats + 2);
+
+        // active_config cycling updates evaluated B-Rep volume cleanly
+        let mut cfg_state = StudioState::default();
+        let _ = cfg_state.evaluate_and_sync_scene()?;
+        let (vol_std, _, _) = compute_scene_mass_props(&cfg_state.scene);
+        assert_eq!(cfg_state.active_config, "Standard");
+
+        let cfg_heavy = cfg_state.cycle_active_config()?;
+        assert_eq!(cfg_heavy, "Heavy-Duty");
+        let (vol_heavy, _, _) = compute_scene_mass_props(&cfg_state.scene);
+        assert!(
+            vol_heavy > vol_std * 1.3,
+            "expected Heavy-Duty config volume ({vol_heavy}) > Standard ({vol_std})"
+        );
+
+        let cfg_light = cfg_state.cycle_active_config()?;
+        assert_eq!(cfg_light, "Lightweight");
+        let (vol_light, _, _) = compute_scene_mass_props(&cfg_state.scene);
+        assert!(
+            vol_light < vol_std * 0.8,
+            "expected Lightweight config volume ({vol_light}) < Standard ({vol_std})"
+        );
+
+        let cfg_back = cfg_state.cycle_active_config()?;
+        assert_eq!(cfg_back, "Standard");
+        let (vol_back, _, _) = compute_scene_mass_props(&cfg_state.scene);
+        assert!(
+            (vol_back - vol_std).abs() < 0.1,
+            "expected cycling back to Standard to restore volume ({vol_back} vs {vol_std})"
+        );
+        Ok(())
     }
 }

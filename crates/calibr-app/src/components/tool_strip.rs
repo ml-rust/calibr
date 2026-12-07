@@ -81,11 +81,6 @@ const DRAFTING_2D_TOOLS: &[&[ToolSpec]] = &[
             label: "Rect",
             flyout: false,
         },
-        ToolSpec {
-            icon: CadIcon::Spline,
-            label: "Spline",
-            flyout: false,
-        },
     ],
     &[
         ToolSpec {
@@ -96,11 +91,6 @@ const DRAFTING_2D_TOOLS: &[&[ToolSpec]] = &[
         ToolSpec {
             icon: CadIcon::Trim,
             label: "Trim",
-            flyout: false,
-        },
-        ToolSpec {
-            icon: CadIcon::Extend,
-            label: "Extend",
             flyout: false,
         },
         ToolSpec {
@@ -118,6 +108,16 @@ const DRAFTING_2D_TOOLS: &[&[ToolSpec]] = &[
         ToolSpec {
             icon: CadIcon::Layers,
             label: "Layers",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Folder,
+            label: "Block",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Diff,
+            label: "XREF",
             flyout: false,
         },
         ToolSpec {
@@ -393,6 +393,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: false,
                 },
                 ToolSpec {
+                    icon: CadIcon::MoveFace,
+                    label: "Explode",
+                    flyout: false,
+                },
+                ToolSpec {
                     icon: CadIcon::Section,
                     label: "Section",
                     flyout: false,
@@ -415,6 +420,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     icon: CadIcon::Measure,
                     label: "Dimension",
                     flyout: true,
+                },
+                ToolSpec {
+                    icon: CadIcon::Layers,
+                    label: "Title Block",
+                    flyout: false,
                 },
             ],
             &[ToolSpec {
@@ -442,6 +452,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 },
             ],
             &[
+                ToolSpec {
+                    icon: CadIcon::MoveFace,
+                    label: "Unfold",
+                    flyout: false,
+                },
                 ToolSpec {
                     icon: CadIcon::Layers,
                     label: "Flat Pattern",
@@ -519,9 +534,232 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     label: "Manifold Check",
                     flyout: false,
                 },
+                ToolSpec {
+                    icon: CadIcon::Sim,
+                    label: "DFM",
+                    flyout: false,
+                },
             ],
         ],
     }
+}
+
+/// Dispatches any Row 2 toolbar button across all 5 profiles and 7 workspace modes into a real
+/// [`StudioState`] mutation or evaluation action.
+///
+/// # Errors
+///
+/// Returns [`crate::error::AppError`] if the underlying parametric, FEA, assembly, drawing,
+/// sheet-metal, or sketch operation fails.
+pub fn execute_toolbar_action(
+    app: &mut StudioState,
+    label: &str,
+    icon: CadIcon,
+) -> Result<(), crate::error::AppError> {
+    app.active_tool = Some(icon);
+    let is_2d = app.workspace == WorkspaceMode::Sketch
+        || app.active_profile == WorkspaceProfile::Drafting2d;
+
+    match label {
+        // --- Sim & Sim/CAM ---
+        "Run FEA" | "Von Mises"
+            if app.workspace == WorkspaceMode::Sim
+                || app.active_profile == WorkspaceProfile::SimCam =>
+        {
+            let _ = app.run_live_fea()?;
+        }
+        "Mesh" => {
+            let _ = app.sim_generate_mesh()?;
+        }
+        "Fixture" | "Fix Support" => {
+            app.sim_assign_fixed_support();
+        }
+        "Load" | "Apply Load" => {
+            app.sim_assign_load(None);
+        }
+        "Probe" => {
+            let _ = app.run_live_measure();
+        }
+
+        // --- Part & Maker ---
+        "Extrude" | "Add" => {
+            let _ = app.append_extrude_feature(false)?;
+        }
+        "Cut" | "Cutout" => {
+            let _ = app.append_extrude_feature(true)?;
+        }
+        "Revolve" => {
+            let _ = app.append_revolve_feature()?;
+        }
+        "Hole" => {
+            if app.active_profile == WorkspaceProfile::Maker {
+                let _ = app.toggle_active_body_hole_role()?;
+            } else {
+                let _ = app.append_hole_feature(8.0)?;
+            }
+        }
+        "Fillet" | "Round" => {
+            if is_2d {
+                app.sketch_fillet_2d(3.0)?;
+            } else {
+                let _ = app.append_fillet_feature(2.0)?;
+            }
+        }
+        "Chamfer" => {
+            let _ = app.append_chamfer_feature(1.5)?;
+        }
+        "Shell" | "Hollow" => {
+            let _ = app.append_shell_feature(2.0)?;
+        }
+        "Pattern" | "Array" => {
+            let _ = app.append_linear_pattern_feature()?;
+        }
+        "Mirror" => {
+            let _ = app.append_mirror_feature()?;
+        }
+        "Direct Edit" => {
+            app.start_direct_edit();
+        }
+        "STEP" | "STEP Heal" => {
+            app.file_prompt = Some(crate::state::FilePromptState {
+                mode: crate::state::FilePromptMode::Open,
+                path_input: "part.step".to_string(),
+            });
+            app.toast = Some((false, "Select a .step file to import and heal".to_string()));
+        }
+
+        // --- Sketch & Drafting 2D ---
+        "Line" => {
+            app.sketch_add_line(30.0)?;
+        }
+        "Rect" => {
+            app.sketch_add_rect(30.0, 20.0)?;
+        }
+        "Circle" => {
+            app.sketch_add_circle(12.0)?;
+        }
+        "Arc" => {
+            app.sketch_add_arc(14.0)?;
+        }
+        "Spline" => {
+            app.sketch_add_spline()?;
+        }
+        "Trim" => {
+            app.sketch_trim()?;
+        }
+        "Extend" => {
+            app.sketch_extend()?;
+        }
+        "Offset" => {
+            app.sketch_offset(4.0)?;
+        }
+        "Constraint" => {
+            app.sketch_add_constraint()?;
+        }
+        "Dimension" | "Dim" => {
+            if app.workspace == WorkspaceMode::Drawing {
+                let _ = app.rebuild_drawing_sheet(false, true, true)?;
+            } else {
+                app.sketch_add_dimension()?;
+            }
+        }
+        "Layers" | "Layer" => {
+            app.drafting_add_layer(None);
+        }
+        "Block" => {
+            app.drafting_add_block(None)?;
+        }
+        "XREF" => {
+            app.drafting_attach_xref(None);
+        }
+
+        // --- Assembly ---
+        "Insert Part" | "Insert" => {
+            let _ = app.assembly_insert_part()?;
+        }
+        "Mate" => {
+            app.assembly_add_mate()?;
+        }
+        "Interference" => {
+            let _ = app.assembly_check_interference()?;
+        }
+        "Explode" => {
+            let _ = app.toggle_exploded_view();
+        }
+
+        // --- Drawing ---
+        "Base View" | "Ortho View" => {
+            let _ = app.rebuild_drawing_sheet(false, true, true)?;
+        }
+        "Section View" => {
+            let _ = app.rebuild_drawing_sheet(true, true, true)?;
+        }
+        "Title Block" => {
+            let show = app
+                .scene
+                .drawing_sheet
+                .as_ref()
+                .is_none_or(|s| s.title_block.title.is_empty());
+            let _ = app.rebuild_drawing_sheet(false, true, show)?;
+        }
+
+        // --- SheetMetal ---
+        "Base Flange" => {
+            let _ = app.sheet_base_flange()?;
+        }
+        "Edge Flange" => {
+            let _ = app.sheet_edge_flange()?;
+        }
+        "Unfold" | "Flat Pattern" => {
+            let _ = app.sheet_unfold_flat_pattern()?;
+        }
+
+        // --- Inspect & Viz ---
+        "Measure" => {
+            let _ = app.run_live_measure();
+        }
+        "Section" => {
+            let _ = app.toggle_section_plane();
+        }
+        "Zebra" => {
+            app.toggle_zebra_shading();
+        }
+        "DFM" => {
+            let _ = app.run_live_dfm()?;
+        }
+        "CST Diff" => {
+            app.open_cst_diff_inspector();
+        }
+        "Manifold Check" => {
+            app.run_manifold_check();
+        }
+        "Appearances" => {
+            app.cycle_active_body_appearance();
+        }
+
+        // --- Export variants ---
+        _ if icon == CadIcon::Export => {
+            app.open_export_modal();
+            if let crate::state::InspectorPanel::ExportModal {
+                ref mut active_format,
+                ..
+            } = app.inspector
+            {
+                if label.contains("3MF") {
+                    *active_format = "3MF".to_string();
+                    app.export_path = "calibr_export.3mf".to_string();
+                } else if label.contains("DXF") {
+                    *active_format = "DXF".to_string();
+                    app.export_path = "calibr_export.dxf".to_string();
+                } else if label.contains("GLB") {
+                    *active_format = "GLB".to_string();
+                    app.export_path = "calibr_export.glb".to_string();
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Context-sensitive Row 2 tool strip (`36 px`).
@@ -553,57 +791,9 @@ pub fn ToolStrip() -> Element {
                             },
                             onclick: move |_| {
                                 let mut app = state.write();
-                                let res: Option<Result<(), crate::error::AppError>> = match tool.label
+                                if let Err(err) =
+                                    execute_toolbar_action(&mut app, tool.label, tool.icon)
                                 {
-                                    "Run FEA" | "Von Mises"
-                                        if app.workspace == WorkspaceMode::Sim
-                                            || app.active_profile == WorkspaceProfile::SimCam =>
-                                    {
-                                        app.active_tool = Some(tool.icon);
-                                        Some(app.run_live_fea().map(|_| ()))
-                                    }
-                                    "Extrude" | "Add" => {
-                                        app.active_tool = Some(tool.icon);
-                                        Some(app.append_extrude_feature(false).map(|_| ()))
-                                    }
-                                    "Cut" => {
-                                        app.active_tool = Some(tool.icon);
-                                        Some(app.append_extrude_feature(true).map(|_| ()))
-                                    }
-                                    "Hole" => {
-                                        app.active_tool = Some(tool.icon);
-                                        if app.active_profile == WorkspaceProfile::Maker {
-                                            Some(app.toggle_active_body_hole_role().map(|_| ()))
-                                        } else {
-                                            Some(app.append_hole_feature(8.0).map(|_| ()))
-                                        }
-                                    }
-                                    "Fillet" | "Round"
-                                        if app.workspace == WorkspaceMode::Part
-                                            && app.active_profile != WorkspaceProfile::Drafting2d =>
-                                    {
-                                        app.active_tool = Some(tool.icon);
-                                        Some(app.append_fillet_feature(2.0).map(|_| ()))
-                                    }
-                                    "Chamfer" => {
-                                        app.active_tool = Some(tool.icon);
-                                        Some(app.append_chamfer_feature(1.5).map(|_| ()))
-                                    }
-                                    _ if tool.icon == CadIcon::Export => {
-                                        app.open_export_modal();
-                                        app.active_tool = Some(tool.icon);
-                                        None
-                                    }
-                                    _ => {
-                                        if app.active_tool == Some(tool.icon) {
-                                            app.active_tool = None;
-                                        } else {
-                                            app.active_tool = Some(tool.icon);
-                                        }
-                                        None
-                                    }
-                                };
-                                if let Some(Err(err)) = res {
                                     app.toast = Some((true, format!("{err}")));
                                 }
                                 sync_bridge(&bridge.read(), &app);

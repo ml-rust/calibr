@@ -14,6 +14,7 @@ use crate::iso286::{FitClass, lookup_iso286_fit};
 use crate::sheet::{CtbPlotStyle, XrefSheet};
 use crate::util::{canon_f64, canon_pt2};
 use crate::view::{DrawingCurve, DrawingLayer, ProjectedView, ProjectionStandard, ViewCurve2d};
+use crate::xref::DraftingEntity;
 
 /// Dimension measurement mode evaluated from persistent drawing anchors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2273,7 +2274,8 @@ fn append_xref_sheet(
     if !xref.loaded {
         return Ok(());
     }
-    if xref.clip_polygon.len() >= 3 {
+    let has_clip = xref.clip_polygon.len() >= 3;
+    if has_clip {
         let n = xref.clip_polygon.len();
         for i in 0..n {
             let a = xref.clip_polygon[i];
@@ -2290,7 +2292,372 @@ fn append_xref_sheet(
             text: format!("XREF: {}", xref.name),
         });
     }
+
+    for raw_ent in &xref.entities {
+        let mut ent = raw_ent.clone();
+        ent.apply_transform(xref.offset_mm, 0.0, xref.scale, "");
+        let layer = xref_layer_to_drawing_layer(ent.layer());
+
+        match ent {
+            DraftingEntity::Line { start, end, .. } => {
+                if has_clip {
+                    for (a, b) in clip_segment_to_polygon(start, end, &xref.clip_polygon) {
+                        push_sheet_line(curves, layer, a, b);
+                    }
+                } else {
+                    push_sheet_line(curves, layer, start, end);
+                }
+            }
+            DraftingEntity::Circle { center, radius, .. } => {
+                if !radius.is_finite() || radius <= 0.0 {
+                    continue;
+                }
+                if has_clip {
+                    for c in clip_circle_to_polygon(center, radius, &xref.clip_polygon) {
+                        curves.push(DrawingCurve {
+                            layer,
+                            curve: c,
+                            source_edge: None,
+                        });
+                    }
+                } else {
+                    curves.push(DrawingCurve {
+                        layer,
+                        curve: ViewCurve2d::Circle {
+                            center: canon_pt2(center),
+                            radius: canon_f64(radius),
+                        },
+                        source_edge: None,
+                    });
+                }
+            }
+            DraftingEntity::Arc {
+                center,
+                radius,
+                start_angle_rad,
+                sweep_rad,
+                ..
+            } => {
+                if !radius.is_finite() || radius <= 0.0 || !sweep_rad.is_finite() {
+                    continue;
+                }
+                if has_clip {
+                    for c in clip_arc_to_polygon(
+                        center,
+                        radius,
+                        start_angle_rad,
+                        sweep_rad,
+                        &xref.clip_polygon,
+                    ) {
+                        curves.push(DrawingCurve {
+                            layer,
+                            curve: c,
+                            source_edge: None,
+                        });
+                    }
+                } else {
+                    curves.push(DrawingCurve {
+                        layer,
+                        curve: ViewCurve2d::Arc {
+                            center: canon_pt2(center),
+                            radius: canon_f64(radius),
+                            start_angle: canon_f64(start_angle_rad),
+                            sweep: canon_f64(sweep_rad),
+                        },
+                        source_edge: None,
+                    });
+                }
+            }
+            DraftingEntity::Polyline { points, closed, .. } => {
+                for pair in points.windows(2) {
+                    if has_clip {
+                        for (a, b) in clip_segment_to_polygon(pair[0], pair[1], &xref.clip_polygon)
+                        {
+                            push_sheet_line(curves, layer, a, b);
+                        }
+                    } else {
+                        push_sheet_line(curves, layer, pair[0], pair[1]);
+                    }
+                }
+                if closed
+                    && points.len() >= 3
+                    && let (Some(&first), Some(&last)) = (points.first(), points.last())
+                {
+                    if has_clip {
+                        for (a, b) in clip_segment_to_polygon(last, first, &xref.clip_polygon) {
+                            push_sheet_line(curves, layer, a, b);
+                        }
+                    } else {
+                        push_sheet_line(curves, layer, last, first);
+                    }
+                }
+            }
+            DraftingEntity::Text {
+                position,
+                height_mm,
+                rotation_deg,
+                content,
+                ..
+            } => {
+                if content.is_empty() || !height_mm.is_finite() || height_mm <= 0.0 {
+                    continue;
+                }
+                if !has_clip || point_in_or_on_polygon(position, &xref.clip_polygon) {
+                    styled_texts.push(StyledSheetText {
+                        layer: DrawingLayer::Text,
+                        pos: canon_pt2(position),
+                        height_mm: canon_f64(height_mm),
+                        rotation_deg: canon_f64(rotation_deg),
+                        alignment: TextAlignment::Left,
+                        text: content,
+                    });
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn xref_layer_to_drawing_layer(layer: &str) -> DrawingLayer {
+    let upper = layer.to_ascii_uppercase();
+    if upper.contains("HIDDEN") {
+        DrawingLayer::Hidden
+    } else if upper.contains("CENTER") {
+        DrawingLayer::Center
+    } else if upper.contains("DIM") {
+        DrawingLayer::Dim
+    } else if upper.contains("GDT") {
+        DrawingLayer::Gdt
+    } else if upper.contains("HATCH") {
+        DrawingLayer::Hatch
+    } else if upper.contains("BORDER") {
+        DrawingLayer::Border
+    } else {
+        DrawingLayer::Visible
+    }
+}
+
+fn point_on_segment(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-18 {
+        return (pt[0] - a[0]).hypot(pt[1] - a[1]) <= 1e-7;
+    }
+    let t = (((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a[0] + t * dx;
+    let proj_y = a[1] + t * dy;
+    (pt[0] - proj_x).hypot(pt[1] - proj_y) <= 1e-7
+}
+
+fn point_in_or_on_polygon(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return true;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if point_on_segment(pt, a, b) {
+            return true;
+        }
+        let crosses = (a[1] > pt[1]) != (b[1] > pt[1]);
+        if crosses {
+            let x_int = a[0] + (pt[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn clip_segment_to_polygon(
+    a: [f64; 2],
+    b: [f64; 2],
+    poly: &[[f64; 2]],
+) -> Vec<([f64; 2], [f64; 2])> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    if dx.hypot(dy) <= 1e-9 {
+        return Vec::new();
+    }
+    let mut ts = vec![0.0_f64, 1.0_f64];
+    let n = poly.len();
+    for i in 0..n {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % n];
+        let ex = p1[0] - p0[0];
+        let ey = p1[1] - p0[1];
+        let denom = dx * ey - dy * ex;
+        if denom.abs() > 1e-12 {
+            let rx = p0[0] - a[0];
+            let ry = p0[1] - a[1];
+            let t = (rx * ey - ry * ex) / denom;
+            let u = (rx * dy - ry * dx) / denom;
+            if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u) {
+                ts.push(t);
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
+
+    let mut out = Vec::new();
+    for pair in ts.windows(2) {
+        let t0 = pair[0];
+        let t1 = pair[1];
+        let tm = 0.5 * (t0 + t1);
+        let mid = [a[0] + tm * dx, a[1] + tm * dy];
+        if point_in_or_on_polygon(mid, poly) {
+            let p0 = [a[0] + t0 * dx, a[1] + t0 * dy];
+            let p1 = [a[0] + t1 * dx, a[1] + t1 * dy];
+            if (p1[0] - p0[0]).hypot(p1[1] - p0[1]) > 1e-7 {
+                out.push((canon_pt2(p0), canon_pt2(p1)));
+            }
+        }
+    }
+    out
+}
+
+fn circle_segment_intersection_angles(
+    center: [f64; 2],
+    radius: f64,
+    p0: [f64; 2],
+    p1: [f64; 2],
+) -> Vec<f64> {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let fx = p0[0] - center[0];
+    let fy = p0[1] - center[1];
+    let qa = dx * dx + dy * dy;
+    if qa <= 1e-18 {
+        return Vec::new();
+    }
+    let qb = 2.0 * (fx * dx + fy * dy);
+    let qc = fx * fx + fy * fy - radius * radius;
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc < -1e-12 {
+        return Vec::new();
+    }
+    let sqrt_d = disc.max(0.0).sqrt();
+    let tau = std::f64::consts::TAU;
+    let mut angles = Vec::with_capacity(2);
+    for u in [(-qb - sqrt_d) / (2.0 * qa), (-qb + sqrt_d) / (2.0 * qa)] {
+        if (-1e-9..=1.0 + 1e-9).contains(&u) {
+            let uc = u.clamp(0.0, 1.0);
+            let ix = p0[0] + uc * dx - center[0];
+            let iy = p0[1] + uc * dy - center[1];
+            angles.push(iy.atan2(ix).rem_euclid(tau));
+        }
+    }
+    angles
+}
+
+fn clip_circle_to_polygon(center: [f64; 2], radius: f64, poly: &[[f64; 2]]) -> Vec<ViewCurve2d> {
+    let tau = std::f64::consts::TAU;
+    let mut angles = Vec::new();
+    let n = poly.len();
+    for i in 0..n {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % n];
+        angles.extend(circle_segment_intersection_angles(center, radius, p0, p1));
+    }
+    angles.sort_by(f64::total_cmp);
+    angles.dedup_by(|x, y| (*x - *y).abs() <= 1e-7);
+    if angles.len() >= 2 && (angles[0] + tau - angles[angles.len() - 1]).abs() <= 1e-7 {
+        angles.pop();
+    }
+
+    if angles.is_empty() {
+        let sample = [center[0] + radius, center[1]];
+        if point_in_or_on_polygon(sample, poly) {
+            return vec![ViewCurve2d::Circle {
+                center: canon_pt2(center),
+                radius: canon_f64(radius),
+            }];
+        }
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for i in 0..angles.len() {
+        let a0 = angles[i];
+        let a1 = if i + 1 < angles.len() {
+            angles[i + 1]
+        } else {
+            angles[0] + tau
+        };
+        let sweep = a1 - a0;
+        if sweep <= 1e-7 {
+            continue;
+        }
+        let am = a0 + 0.5 * sweep;
+        let pm = [center[0] + radius * am.cos(), center[1] + radius * am.sin()];
+        if point_in_or_on_polygon(pm, poly) {
+            out.push(ViewCurve2d::Arc {
+                center: canon_pt2(center),
+                radius: canon_f64(radius),
+                start_angle: canon_f64(a0),
+                sweep: canon_f64(sweep),
+            });
+        }
+    }
+    out
+}
+
+fn clip_arc_to_polygon(
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+    poly: &[[f64; 2]],
+) -> Vec<ViewCurve2d> {
+    let tau = std::f64::consts::TAU;
+    if sweep.abs() <= 1e-9 {
+        return Vec::new();
+    }
+    if (sweep.abs() - tau).abs() <= 1e-6 {
+        return clip_circle_to_polygon(center, radius, poly);
+    }
+
+    let mut params = vec![0.0_f64, 1.0_f64];
+    let n = poly.len();
+    for i in 0..n {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % n];
+        for ang in circle_segment_intersection_angles(center, radius, p0, p1) {
+            let s = if sweep > 0.0 {
+                (ang - start_angle).rem_euclid(tau) / sweep
+            } else {
+                (start_angle - ang).rem_euclid(tau) / (-sweep)
+            };
+            if s > 1e-7 && s < 1.0 - 1e-7 {
+                params.push(s);
+            }
+        }
+    }
+    params.sort_by(f64::total_cmp);
+    params.dedup_by(|x, y| (*x - *y).abs() <= 1e-7);
+
+    let mut out = Vec::new();
+    for pair in params.windows(2) {
+        let s0 = pair[0];
+        let s1 = pair[1];
+        let sm = 0.5 * (s0 + s1);
+        let am = start_angle + sm * sweep;
+        let pm = [center[0] + radius * am.cos(), center[1] + radius * am.sin()];
+        if point_in_or_on_polygon(pm, poly) {
+            out.push(ViewCurve2d::Arc {
+                center: canon_pt2(center),
+                radius: canon_f64(radius),
+                start_angle: canon_f64(start_angle + s0 * sweep),
+                sweep: canon_f64((s1 - s0) * sweep),
+            });
+        }
+    }
+    out
 }
 
 fn find_view(views: &[ProjectedView], view_id: u32) -> Result<&ProjectedView, DrawError> {

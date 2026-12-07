@@ -816,17 +816,60 @@ where
     let device = client.device();
     let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
     let b_t = tensor_from_f64::<R>(&b_hat, &[n], dtype, device)?;
+    let cg_rtol = if dtype == DType::F64 {
+        tolerance
+    } else {
+        tolerance.max(1e-4)
+    };
     let opts = CgOptions {
         max_iter: max_iterations,
-        rtol: tolerance,
-        atol: tolerance * 1e-4,
+        rtol: cg_rtol,
+        atol: cg_rtol * 1e-4,
         preconditioner,
     };
-    let res = client.cg(&a_hat_csr, &b_t, None, opts)?;
+    let res = client.cg(&a_hat_csr, &b_t, None, opts.clone())?;
     let mut y = tensor_to_f64(&res.solution)?;
     check_finite_slice(&y, "preconditioned CG solution")?;
 
     let mut ay = vec![0.0_f64; n];
+    if dtype != DType::F64 {
+        let mut r_hat = vec![0.0_f64; n];
+        let mut r_scaled = vec![0.0_f64; n];
+        let mut prev_r_norm = f64::INFINITY;
+        for _ in 0..16 {
+            a_hat.matvec(&y, &mut ay)?;
+            let mut r_sq = 0.0_f64;
+            for i in 0..n {
+                let diff = b_hat[i] - ay[i];
+                r_hat[i] = diff;
+                r_sq += diff * diff;
+            }
+            let r_norm = r_sq.sqrt();
+            if !r_norm.is_finite() || r_norm <= tolerance.max(1e-6) * b_norm {
+                break;
+            }
+            if r_norm >= prev_r_norm * 0.99 {
+                break;
+            }
+            prev_r_norm = r_norm;
+            let inv_r = r_norm.recip();
+            for (dst, &src) in r_scaled.iter_mut().zip(r_hat.iter()) {
+                *dst = src * inv_r;
+            }
+            let r_t = tensor_from_f64::<R>(&r_scaled, &[n], dtype, device)?;
+            let Ok(dy_res) = client.cg(&a_hat_csr, &r_t, None, opts.clone()) else {
+                break;
+            };
+            let dy_scaled = tensor_to_f64(&dy_res.solution)?;
+            if dy_scaled.iter().any(|v| !v.is_finite()) {
+                break;
+            }
+            for (yi, &dyi) in y.iter_mut().zip(dy_scaled.iter()) {
+                *yi += r_norm * dyi;
+            }
+        }
+    }
+
     a_hat.matvec(&y, &mut ay)?;
     let rel_res = b_hat
         .iter()
@@ -835,7 +878,12 @@ where
         .sum::<f64>()
         .sqrt()
         / b_norm;
-    if !res.converged && (!rel_res.is_finite() || rel_res > tolerance * 10.0) {
+    let check_tol = if dtype == DType::F64 {
+        tolerance * 10.0
+    } else {
+        tolerance.max(1e-4) * 10.0
+    };
+    if !res.converged && (!rel_res.is_finite() || rel_res > check_tol) {
         return Err(SimError::Solver(format!(
             "preconditioned CG ({preconditioner:?}) failed to converge in {max_iterations} iterations (rel_res={rel_res:.3e}, tol={tolerance:.3e})"
         )));

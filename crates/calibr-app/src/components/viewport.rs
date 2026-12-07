@@ -625,20 +625,32 @@ pub fn Viewport() -> Element {
                 div { class: "palette-overlay",
                     div { class: "palette-input-row",
                         CadIconSvg { icon: CadIcon::Search, size: 15 }
-                        span { class: "palette-query",
-                            if query.is_empty() {
-                                "Type a CAD command..."
-                            } else {
-                                "{query}"
-                            }
+                        input {
+                            class: "palette-query",
+                            r#type: "text",
+                            placeholder: "Type a CAD command...",
+                            value: "{query}",
+                            oninput: move |evt: FormEvent| {
+                                state.write().filter_command_palette(&evt.value());
+                            },
                         }
                         span { class: "kbd-chip", "Esc" }
                     }
                     div { class: "palette-list",
                         for (idx, (label, shortcut, icon)) in items.iter().enumerate() {
-                            div {
+                            button {
                                 key: "pal-{idx}-{label}",
                                 class: if idx == 0 { "palette-item first" } else { "palette-item" },
+                                onclick: {
+                                    let cmd_label = label.clone();
+                                    move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.execute_palette_command(&cmd_label) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                },
                                 div { class: "palette-item-left",
                                     CadIconSvg { icon: *icon, size: 14 }
                                     span { "{label}" }

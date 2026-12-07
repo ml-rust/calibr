@@ -6,9 +6,11 @@ use std::mem::offset_of;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::camera::{dot3, normalize_or, orthonormal_basis, sub3};
+use crate::camera::{
+    OrbitCamera, ProjectionMode, dot3, normalize_or, orthonormal_basis, scale3, sub3,
+};
 use crate::overlay::{OverlayPrimitive, OverlayScene};
-use crate::scene::CadScene;
+use crate::scene::{CadScene, OverlayLine3d, ScalarColorbar};
 use crate::section::compute_section_cap_segments;
 use crate::theme::{ThemeMode, ThemePalette};
 
@@ -89,15 +91,7 @@ pub struct GpuOverlayVertex2d {
 const _: () = assert!(std::mem::size_of::<GpuOverlayVertex2d>() == 28);
 
 /// 3D world-space colored line segment for GPU overlay rendering (sketch/measure/load arrows).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuOverlayLine3d {
-    /// World-space start point in mm.
-    pub start: [f64; 3],
-    /// World-space end point in mm.
-    pub end: [f64; 3],
-    /// Normalized sRGB RGBA color.
-    pub color: [f32; 4],
-}
+pub type GpuOverlayLine3d = OverlayLine3d;
 
 pub(crate) const SURFACE_VERTEX_ATTRS: [wgpu::VertexAttribute; 6] = [
     wgpu::VertexAttribute {
@@ -420,10 +414,14 @@ pub fn build_overlay_2d_geometry(
                 OverlayPrimitive::DimensionCallout {
                     anchor_a,
                     anchor_b,
+                    text_pos,
+                    label,
                     color,
-                    ..
                 } => {
                     push_2d_line(&mut lines, *anchor_a, *anchor_b, *color);
+                    if !label.is_empty() {
+                        push_2d_bitmap_text(&mut quads, label, *text_pos, *color, 1.0);
+                    }
                 }
                 OverlayPrimitive::TriadGizmo {
                     origin,
@@ -450,107 +448,485 @@ pub fn build_overlay_2d_geometry(
         }
     }
 
-    // 2. 2D HUD FEA Scalar Colorbar Legend card and smooth colormap gradient quad.
+    // 2. Corner triad, ViewCube wireframe badge, and FEA Scalar Colorbar Legend with 5x7 text.
+    if scene.show_triad {
+        append_corner_triad_2d(&mut quads, &scene.camera, width, height, theme);
+    }
+    if scene.show_viewcube {
+        append_viewcube_2d(&mut quads, &scene.camera, width, height, theme);
+    }
     if let Some(legend) = scene.scalar_legend.as_ref() {
-        let logical_w = width as f32;
-        let logical_h = height as f32;
-        if logical_w >= 200.0 && logical_h >= 240.0 {
-            let card_w = 154.0_f32;
-            let card_h = if legend.safety_factor.is_some() {
-                264.0_f32
-            } else {
-                238.0_f32
-            };
-            let x0 = (logical_w - card_w - 14.0).max(10.0);
-            let y0 = if scene.show_viewcube { 102.0 } else { 48.0 };
-            let x1 = x0 + card_w;
-            let y1 = (y0 + card_h).min(logical_h - 14.0);
-            if y1 - y0 >= 150.0 {
-                let (bg_col, border_col, muted_col) = match theme {
-                    ThemeMode::Dark => (
-                        [0.09_f32, 0.11, 0.14, 0.90],
-                        [0.24_f32, 0.28, 0.34, 0.95],
-                        [0.64_f32, 0.69, 0.76, 1.0],
-                    ),
-                    ThemeMode::Light => (
-                        [0.98_f32, 0.98, 0.99, 0.94],
-                        [0.72_f32, 0.76, 0.82, 0.95],
-                        [0.36_f32, 0.42, 0.50, 1.0],
-                    ),
-                };
-
-                // Card background & crisp border.
-                push_2d_rect_quad(&mut quads, x0, y0, x1, y1, bg_col);
-                push_2d_rect_outline(&mut lines, x0, y0, x1, y1, border_col);
-
-                // Smooth vertical FEA colormap gradient quad (t = 1.0 top -> 0.0 bottom).
-                let bar_x0 = x0 + 12.0;
-                let bar_x1 = bar_x0 + 22.0;
-                let bar_y0 = y0 + 28.0;
-                let bar_y1 = y1
-                    - if legend.safety_factor.is_some() {
-                        38.0
-                    } else {
-                        14.0
-                    };
-                let bar_h = (bar_y1 - bar_y0).max(40.0);
-                let white = [1.0_f32, 1.0, 1.0, 1.0];
-                let tl = GpuOverlayVertex2d {
-                    pos_px: [bar_x0, bar_y0],
-                    color: white,
-                    scalar_t: 1.0,
-                };
-                let tr = GpuOverlayVertex2d {
-                    pos_px: [bar_x1, bar_y0],
-                    color: white,
-                    scalar_t: 1.0,
-                };
-                let br = GpuOverlayVertex2d {
-                    pos_px: [bar_x1, bar_y1],
-                    color: white,
-                    scalar_t: 0.0,
-                };
-                let bl = GpuOverlayVertex2d {
-                    pos_px: [bar_x0, bar_y1],
-                    color: white,
-                    scalar_t: 0.0,
-                };
-                quads.extend_from_slice(&[tl, tr, br, tl, br, bl]);
-                push_2d_rect_outline(&mut lines, bar_x0, bar_y0, bar_x1, bar_y1, border_col);
-
-                // 5 tick marks along the right edge of the gradient bar.
-                for i in 0..=4 {
-                    let frac = (i as f32) / 4.0;
-                    let ty = bar_y0 + frac * bar_h;
-                    push_2d_line(&mut lines, [bar_x1, ty], [bar_x1 + 4.0, ty], muted_col);
-                }
-
-                // Optional SF badge card at bottom.
-                if legend.safety_factor.is_some() {
-                    let badge_y0 = bar_y1 + 10.0;
-                    let badge_y1 = badge_y0 + 20.0;
-                    push_2d_rect_quad(
-                        &mut quads,
-                        x0 + 8.0,
-                        badge_y0,
-                        x1 - 8.0,
-                        badge_y1,
-                        [0.10, 0.42, 0.26, 0.85],
-                    );
-                    push_2d_rect_outline(
-                        &mut lines,
-                        x0 + 8.0,
-                        badge_y0,
-                        x1 - 8.0,
-                        badge_y1,
-                        [0.24, 0.82, 0.52, 0.95],
-                    );
-                }
-            }
-        }
+        append_scalar_colorbar_2d(
+            &mut quads,
+            legend,
+            scene.show_viewcube,
+            width,
+            height,
+            theme,
+        );
     }
 
     (quads, lines)
+}
+
+/// Builds GPU 3D overlay line vertices (`scene.overlays`) and 2D HUD triangle vertices
+/// (corner RGB triad, ViewCube wireframe badge, and vertical `ScalarColorbar` gradient, ticks,
+/// and 5x7 bitmap-quad text labels) for `scene` and `camera` at `width x height`.
+#[must_use]
+pub fn build_scene_overlays_gpu(
+    scene: &CadScene,
+    camera: &OrbitCamera,
+    width: u32,
+    height: u32,
+) -> (Vec<GpuOverlayVertex3d>, Vec<GpuOverlayVertex2d>) {
+    build_scene_overlays_gpu_with_rte(scene, camera, [0.0, 0.0, 0.0], width, height)
+}
+
+/// Variant of [`build_scene_overlays_gpu`] shifting 3D overlay coordinates by `rte_origin`.
+#[must_use]
+pub fn build_scene_overlays_gpu_with_rte(
+    scene: &CadScene,
+    camera: &OrbitCamera,
+    rte_origin: [f64; 3],
+    width: u32,
+    height: u32,
+) -> (Vec<GpuOverlayVertex3d>, Vec<GpuOverlayVertex2d>) {
+    let mut verts_3d = Vec::with_capacity(scene.overlays.len() * 2);
+    for seg in &scene.overlays {
+        verts_3d.push(GpuOverlayVertex3d {
+            position: [
+                (seg.start[0] - rte_origin[0]) as f32,
+                (seg.start[1] - rte_origin[1]) as f32,
+                (seg.start[2] - rte_origin[2]) as f32,
+            ],
+            color: seg.color,
+        });
+        verts_3d.push(GpuOverlayVertex3d {
+            position: [
+                (seg.end[0] - rte_origin[0]) as f32,
+                (seg.end[1] - rte_origin[1]) as f32,
+                (seg.end[2] - rte_origin[2]) as f32,
+            ],
+            color: seg.color,
+        });
+    }
+
+    let mut verts_2d = Vec::new();
+    if width > 0 && height > 0 {
+        if scene.show_triad {
+            append_corner_triad_2d(&mut verts_2d, camera, width, height, scene.theme);
+        }
+        if scene.show_viewcube {
+            append_viewcube_2d(&mut verts_2d, camera, width, height, scene.theme);
+        }
+        if let Some(legend) = scene.scalar_legend.as_ref() {
+            append_scalar_colorbar_2d(
+                &mut verts_2d,
+                legend,
+                scene.show_viewcube,
+                width,
+                height,
+                scene.theme,
+            );
+        }
+    }
+
+    (verts_3d, verts_2d)
+}
+
+fn append_corner_triad_2d(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    camera: &OrbitCamera,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+) {
+    let logical_w = width as f32;
+    let logical_h = height as f32;
+    if logical_w < 96.0 || logical_h < 96.0 {
+        return;
+    }
+
+    let origin = [46.0_f32, logical_h - 46.0];
+    let axis_len_px = 28.0_f32;
+    let (s, u, f) = camera.basis();
+    let (col_x, col_y, col_z, center_col) = match theme {
+        ThemeMode::Dark => (
+            [0.95_f32, 0.28, 0.28, 1.0],
+            [0.24_f32, 0.85, 0.42, 1.0],
+            [0.28_f32, 0.60, 0.98, 1.0],
+            [0.85_f32, 0.88, 0.92, 0.95],
+        ),
+        ThemeMode::Light => (
+            [0.80_f32, 0.14, 0.14, 1.0],
+            [0.08_f32, 0.52, 0.22, 1.0],
+            [0.11_f32, 0.36, 0.82, 1.0],
+            [0.20_f32, 0.25, 0.33, 0.95],
+        ),
+    };
+
+    let raw_axes = [
+        ([1.0_f64, 0.0, 0.0], col_x, "X", false),
+        ([0.0_f64, 1.0, 0.0], col_y, "Y", false),
+        ([0.0_f64, 0.0, 1.0], col_z, "Z", true),
+    ];
+
+    type TriadAxis<'a> = (f64, f32, f32, f32, [f32; 4], &'a str);
+    let mut axes: Vec<TriadAxis<'_>> = Vec::with_capacity(3);
+    for (axis, col, lbl, is_z) in raw_axes {
+        let sx = dot3(axis, s) as f32;
+        let sy = dot3(axis, u) as f32;
+        let dx = sx * axis_len_px;
+        let dy = -sy * axis_len_px;
+        let proj_len = dx.hypot(dy);
+        if is_z && camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 {
+            continue;
+        }
+        let depth = dot3(axis, scale3(f, -1.0));
+        axes.push((depth, dx, dy, proj_len, col, lbl));
+    }
+    axes.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Center hub quad.
+    push_2d_rect_quad(
+        quads,
+        origin[0] - 2.2,
+        origin[1] - 2.2,
+        origin[0] + 2.2,
+        origin[1] + 2.2,
+        center_col,
+    );
+
+    for (_, dx, dy, proj_len, col, lbl) in axes {
+        let tip = [origin[0] + dx, origin[1] + dy];
+        push_2d_stroke_quad(quads, origin, tip, 2.0, col);
+        let (lx, ly) = if proj_len > 0.5 {
+            let ux = dx / proj_len;
+            let uy = dy / proj_len;
+            (tip[0] + ux * 6.5 - 2.5, tip[1] + uy * 6.5 - 3.5)
+        } else {
+            (origin[0] + 5.0, origin[1] - 11.0)
+        };
+        push_2d_bitmap_text(quads, lbl, [lx, ly], col, 1.0);
+    }
+}
+
+fn append_viewcube_2d(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    camera: &OrbitCamera,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+) {
+    let size = 76.0_f32;
+    let margin = 12.0_f32;
+    let logical_w = width as f32;
+    let logical_h = height as f32;
+    if logical_w < size + margin * 2.0 || logical_h < size + margin * 2.0 {
+        return;
+    }
+
+    let palette = ThemePalette::for_mode(theme);
+    let cx = logical_w - margin - size * 0.5;
+    let cy = margin + size * 0.5;
+    let cube_half = 0.28 * size;
+
+    let (s, u, f) = camera.basis();
+    let corners_3d = [
+        [-1.0_f64, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+    ];
+    let pts: [[f32; 2]; 8] = corners_3d.map(|c| {
+        let sx = dot3(c, s) as f32;
+        let sy = dot3(c, u) as f32;
+        [cx + sx * cube_half, cy - sy * cube_half]
+    });
+
+    let faces: [([usize; 4], [f64; 3], &str); 6] = [
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], "F"),
+        ([2, 3, 7, 6], [0.0, 1.0, 0.0], "B"),
+        ([3, 0, 4, 7], [-1.0, 0.0, 0.0], "L"),
+        ([1, 2, 6, 5], [1.0, 0.0, 0.0], "R"),
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0], "T"),
+        ([3, 2, 1, 0], [0.0, 0.0, -1.0], "D"),
+    ];
+
+    let mut visible_faces: Vec<(f64, [usize; 4], &str)> = faces
+        .into_iter()
+        .filter_map(|(idxs, normal, lbl)| {
+            let facing = dot3(normal, scale3(f, -1.0));
+            (facing > 0.02).then_some((facing, idxs, lbl))
+        })
+        .collect();
+    visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let base_fill = match theme {
+        ThemeMode::Dark => [0.22_f32, 0.25, 0.30],
+        ThemeMode::Light => [0.86_f32, 0.89, 0.93],
+    };
+    let border_col = palette.rim;
+
+    for (facing, idxs, lbl) in visible_faces {
+        let q = [pts[idxs[0]], pts[idxs[1]], pts[idxs[2]], pts[idxs[3]]];
+        let shade = 0.72 + 0.28 * (facing as f32);
+        let fill_col = [
+            base_fill[0] * shade,
+            base_fill[1] * shade,
+            base_fill[2] * shade,
+            0.92,
+        ];
+        let v = q.map(|pos_px| GpuOverlayVertex2d {
+            pos_px,
+            color: fill_col,
+            scalar_t: -1.0,
+        });
+        quads.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+
+        for k in 0..4 {
+            push_2d_stroke_quad(quads, q[k], q[(k + 1) % 4], 1.1, border_col);
+        }
+
+        if facing > 0.25 {
+            let q_cx = 0.25 * (q[0][0] + q[1][0] + q[2][0] + q[3][0]);
+            let q_cy = 0.25 * (q[0][1] + q[1][1] + q[2][1] + q[3][1]);
+            push_2d_bitmap_text(quads, lbl, [q_cx - 2.5, q_cy - 3.5], palette.text_fg, 1.0);
+        }
+    }
+}
+
+fn append_scalar_colorbar_2d(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    legend: &ScalarColorbar,
+    has_viewcube: bool,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+) {
+    let logical_w = width as f32;
+    let logical_h = height as f32;
+    if logical_w < 200.0 || logical_h < 240.0 {
+        return;
+    }
+
+    let card_w = 154.0_f32;
+    let card_h = if legend.safety_factor.is_some() {
+        264.0_f32
+    } else {
+        238.0_f32
+    };
+    let x0 = (logical_w - card_w - 14.0).max(10.0);
+    let y0 = if has_viewcube { 102.0 } else { 48.0 };
+    let x1 = x0 + card_w;
+    let y1 = (y0 + card_h).min(logical_h - 14.0);
+    if y1 - y0 < 150.0 {
+        return;
+    }
+
+    let (bg_col, border_col, fg_col, muted_col) = match theme {
+        ThemeMode::Dark => (
+            [0.09_f32, 0.11, 0.14, 0.90],
+            [0.24_f32, 0.28, 0.34, 0.95],
+            [0.92_f32, 0.94, 0.97, 1.0],
+            [0.64_f32, 0.69, 0.76, 1.0],
+        ),
+        ThemeMode::Light => (
+            [0.98_f32, 0.98, 0.99, 0.94],
+            [0.72_f32, 0.76, 0.82, 0.95],
+            [0.10_f32, 0.13, 0.18, 1.0],
+            [0.36_f32, 0.42, 0.50, 1.0],
+        ),
+    };
+
+    // Card background & crisp border.
+    push_2d_rect_quad(quads, x0, y0, x1, y1, bg_col);
+    push_2d_quad_outline(quads, x0, y0, x1, y1, 1.0, border_col);
+
+    // Header text (e.g. "VON MISES (MPa)").
+    let header = format!("{} ({})", legend.title, legend.unit);
+    push_2d_bitmap_text(quads, &header, [x0 + 8.0, y0 + 9.0], fg_col, 1.35);
+
+    // Smooth vertical FEA colormap gradient quad (t = 1.0 top -> 0.0 bottom).
+    let bar_x0 = x0 + 12.0;
+    let bar_x1 = bar_x0 + 22.0;
+    let bar_y0 = y0 + 28.0;
+    let bar_y1 = y1
+        - if legend.safety_factor.is_some() {
+            38.0
+        } else {
+            14.0
+        };
+    let bar_h = (bar_y1 - bar_y0).max(40.0);
+    let white = [1.0_f32, 1.0, 1.0, 1.0];
+    let tl = GpuOverlayVertex2d {
+        pos_px: [bar_x0, bar_y0],
+        color: white,
+        scalar_t: 1.0,
+    };
+    let tr = GpuOverlayVertex2d {
+        pos_px: [bar_x1, bar_y0],
+        color: white,
+        scalar_t: 1.0,
+    };
+    let br = GpuOverlayVertex2d {
+        pos_px: [bar_x1, bar_y1],
+        color: white,
+        scalar_t: 0.0,
+    };
+    let bl = GpuOverlayVertex2d {
+        pos_px: [bar_x0, bar_y1],
+        color: white,
+        scalar_t: 0.0,
+    };
+    quads.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+    push_2d_quad_outline(quads, bar_x0, bar_y0, bar_x1, bar_y1, 1.0, border_col);
+
+    // 5 tick marks + numeric values + MAX/MIN badges.
+    for i in 0..=4 {
+        let frac = (i as f32) / 4.0;
+        let ty = bar_y0 + frac * bar_h;
+        let val = legend.max_val - frac * (legend.max_val - legend.min_val);
+        push_2d_stroke_quad(quads, [bar_x1, ty], [bar_x1 + 4.0, ty], 1.0, muted_col);
+
+        let tick_lbl = if i == 0 {
+            format!("{val:.1} MAX")
+        } else if i == 4 {
+            format!("{val:.1} MIN")
+        } else {
+            format!("{val:.1}")
+        };
+        let tick_col = if i == 0 {
+            [0.98, 0.34, 0.30, 1.0]
+        } else if i == 4 {
+            [0.32, 0.66, 0.98, 1.0]
+        } else {
+            fg_col
+        };
+        push_2d_bitmap_text(quads, &tick_lbl, [bar_x1 + 8.0, ty - 5.0], tick_col, 1.25);
+    }
+
+    // Optional SF badge card + label at bottom.
+    if let Some(sf) = legend.safety_factor {
+        let badge_y0 = bar_y1 + 10.0;
+        let badge_y1 = badge_y0 + 20.0;
+        push_2d_rect_quad(
+            quads,
+            x0 + 8.0,
+            badge_y0,
+            x1 - 8.0,
+            badge_y1,
+            [0.10, 0.42, 0.26, 0.85],
+        );
+        push_2d_quad_outline(
+            quads,
+            x0 + 8.0,
+            badge_y0,
+            x1 - 8.0,
+            badge_y1,
+            1.0,
+            [0.24, 0.82, 0.52, 0.95],
+        );
+        let sf_lbl = format!("SF: {sf:.2} PASS");
+        push_2d_bitmap_text(
+            quads,
+            &sf_lbl,
+            [x0 + 16.0, badge_y0 + 5.0],
+            [0.92, 0.98, 0.95, 1.0],
+            1.25,
+        );
+    }
+}
+
+fn push_2d_bitmap_text(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    scale: f32,
+) {
+    let pitch = 6.0 * scale;
+    for (ci, ch) in text.chars().enumerate() {
+        let glyph = crate::raster::bitmap_glyph_5x7(ch);
+        let gx0 = pos_px[0] + (ci as f32) * pitch;
+        let gy0 = pos_px[1];
+        for (row, &bits) in glyph.iter().enumerate() {
+            let mut col = 0usize;
+            while col < 5 {
+                if ((bits >> (4 - col)) & 1) == 0 {
+                    col += 1;
+                    continue;
+                }
+                let start_col = col;
+                while col < 5 && ((bits >> (4 - col)) & 1) != 0 {
+                    col += 1;
+                }
+                let x0 = gx0 + (start_col as f32) * scale;
+                let x1 = gx0 + (col as f32) * scale;
+                let y0 = gy0 + (row as f32) * scale;
+                let y1 = gy0 + ((row + 1) as f32) * scale;
+                push_2d_rect_quad(quads, x0, y0, x1, y1, color);
+            }
+        }
+    }
+}
+
+fn push_2d_stroke_quad(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    a: [f32; 2],
+    b: [f32; 2],
+    width_px: f32,
+    color: [f32; 4],
+) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len < 1e-4 {
+        return;
+    }
+    let half_w = (width_px * 0.5).max(0.5);
+    let nx = -dy / len * half_w;
+    let ny = dx / len * half_w;
+    let v0 = GpuOverlayVertex2d {
+        pos_px: [a[0] + nx, a[1] + ny],
+        color,
+        scalar_t: -1.0,
+    };
+    let v1 = GpuOverlayVertex2d {
+        pos_px: [b[0] + nx, b[1] + ny],
+        color,
+        scalar_t: -1.0,
+    };
+    let v2 = GpuOverlayVertex2d {
+        pos_px: [b[0] - nx, b[1] - ny],
+        color,
+        scalar_t: -1.0,
+    };
+    let v3 = GpuOverlayVertex2d {
+        pos_px: [a[0] - nx, a[1] - ny],
+        color,
+        scalar_t: -1.0,
+    };
+    quads.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+}
+
+fn push_2d_quad_outline(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width_px: f32,
+    color: [f32; 4],
+) {
+    push_2d_stroke_quad(quads, [x0, y0], [x1, y0], width_px, color);
+    push_2d_stroke_quad(quads, [x1, y0], [x1, y1], width_px, color);
+    push_2d_stroke_quad(quads, [x1, y1], [x0, y1], width_px, color);
+    push_2d_stroke_quad(quads, [x0, y1], [x0, y0], width_px, color);
 }
 
 fn push_2d_line(lines: &mut Vec<GpuOverlayVertex2d>, a: [f32; 2], b: [f32; 2], color: [f32; 4]) {
@@ -595,20 +971,6 @@ fn push_2d_rect_quad(
         scalar_t: -1.0,
     };
     quads.extend_from_slice(&[tl, tr, br, tl, br, bl]);
-}
-
-fn push_2d_rect_outline(
-    lines: &mut Vec<GpuOverlayVertex2d>,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    color: [f32; 4],
-) {
-    push_2d_line(lines, [x0, y0], [x1, y0], color);
-    push_2d_line(lines, [x1, y0], [x1, y1], color);
-    push_2d_line(lines, [x1, y1], [x0, y1], color);
-    push_2d_line(lines, [x0, y1], [x0, y0], color);
 }
 
 fn quantize_pt3(p: [f64; 3]) -> [i64; 3] {

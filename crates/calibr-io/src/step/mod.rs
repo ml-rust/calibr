@@ -3,6 +3,6 @@
 pub mod pmi;
 
 pub use pmi::{
-    PmiAnnotationSet, PmiDatum, PmiDatumRef, PmiMaterialModifier, PmiTolerance, PmiToleranceKind,
-    export_step_with_pmi, import_step,
+    PmiAnnotationSet, PmiDatum, PmiDatumRef, PmiFaceTarget, PmiMaterialModifier, PmiTolerance,
+    PmiToleranceKind, export_step_with_pmi, export_step_with_pmi_anchors, import_step,
 };

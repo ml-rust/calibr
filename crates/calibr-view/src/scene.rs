@@ -163,6 +163,17 @@ impl Default for DisplayMaterial {
     }
 }
 
+/// 3D world-space colored line segment for sketch, measure, load-arrow, or support overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayLine3d {
+    /// World-space start point in mm.
+    pub start: [f64; 3],
+    /// World-space end point in mm.
+    pub end: [f64; 3],
+    /// Normalized sRGB RGBA color.
+    pub color: [f32; 4],
+}
+
 /// Scalar field legend metadata for FEA stress or displacement contour plots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScalarColorbar {
@@ -347,6 +358,8 @@ pub struct CadScene {
     pub scalar_legend: Option<ScalarColorbar>,
     /// Optional 2D orthographic multi-view engineering drawing sheet rendered in paper space.
     pub drawing_sheet: Option<DrawingSheetRender>,
+    /// Optional 3D world-space overlay line segments (sketch, measure, load arrows, supports).
+    pub overlays: Vec<OverlayLine3d>,
 }
 
 impl Default for CadScene {
@@ -378,6 +391,7 @@ impl CadScene {
             enable_ground_shadow: false,
             scalar_legend: None,
             drawing_sheet: None,
+            overlays: Vec::new(),
         }
     }
 

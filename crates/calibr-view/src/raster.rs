@@ -2358,7 +2358,7 @@ fn draw_bitmap_text(
     }
 }
 
-const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],

@@ -23,8 +23,8 @@ pub use gltf::{GltfSceneNode, export_glb, export_glb_scene, import_glb};
 pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
 pub use obj::{export_obj, import_obj};
 pub use step::{
-    PmiAnnotationSet, PmiDatum, PmiDatumRef, PmiMaterialModifier, PmiTolerance, PmiToleranceKind,
-    export_step_with_pmi, import_step,
+    PmiAnnotationSet, PmiDatum, PmiDatumRef, PmiFaceTarget, PmiMaterialModifier, PmiTolerance,
+    PmiToleranceKind, export_step_with_pmi, export_step_with_pmi_anchors, import_step,
 };
 pub use stl::{
     StlFormat, StlImportReport, export_stl_ascii, export_stl_binary, import_stl,

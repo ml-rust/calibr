@@ -15,9 +15,12 @@ use calibr::draw::{
 use calibr::features::{EvaluatorConfig, evaluate_document};
 use calibr::model::CstDocument;
 use calibr::sim::{
-    DfmConfig, DfmFindingKind, DfmReport, DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad,
-    StaticFeaResult, TetMesh, export_gmsh_msh41, export_inp, generate_tet_mesh_from_solid,
-    run_dfm_check, solve_tet_static,
+    ContactPlane, DfmConfig, DfmFindingKind, DfmReport, DirichletBc, ElementOrder,
+    FixedTemperatureBc, IsotropicMaterial, NodalLoad, NonlinearPlasticMaterial,
+    NonlinearSolverConfig, SparsePreconditioner, StaticSolverConfig, TetMesh, export_gmsh_msh41,
+    export_inp, generate_tet_mesh_from_solid, run_dfm_check, solve_tet_contact,
+    solve_tet_elastoplastic_nonlinear, solve_tet_modal, solve_tet_static_with_config,
+    solve_tet_thermal,
 };
 use clap::ValueEnum;
 use numr::dtype::DType;
@@ -138,7 +141,7 @@ pub enum CliBackend {
 }
 
 impl CliBackend {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
             Self::Wgpu => "wgpu",
@@ -146,7 +149,7 @@ impl CliBackend {
         }
     }
 
-    fn validate_available(self) -> Result<(), CliError> {
+    pub(crate) fn validate_available(self) -> Result<(), CliError> {
         match self {
             Self::Cpu => Ok(()),
             Self::Wgpu => {
@@ -175,6 +178,62 @@ impl CliBackend {
                     ))
                 }
             }
+        }
+    }
+}
+
+/// Supported FEA study types for `calibr fea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliFeaStudy {
+    /// Linear static structural elasticity.
+    Static,
+    /// Undamped natural vibration modal analysis.
+    Modal,
+    /// Steady-state isotropic thermal conduction.
+    Thermal,
+    /// Incremental J2 von Mises elastoplasticity.
+    Elastoplastic,
+    /// Frictionless penalty contact against a rigid support plane.
+    Contact,
+}
+
+impl CliFeaStudy {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Modal => "modal",
+            Self::Thermal => "thermal",
+            Self::Elastoplastic => "elastoplastic",
+            Self::Contact => "contact",
+        }
+    }
+}
+
+/// Supported sparse CG preconditioners for `calibr fea`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPreconditioner {
+    /// Diagonal Jacobi inverse scaling.
+    Jacobi,
+    /// Polynomial Chebyshev preconditioner.
+    Chebyshev,
+    /// Algebraic multigrid (AMG) preconditioner.
+    Amg,
+}
+
+impl CliPreconditioner {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jacobi => "jacobi",
+            Self::Chebyshev => "chebyshev",
+            Self::Amg => "amg",
+        }
+    }
+
+    const fn to_sparse_preconditioner(self) -> SparsePreconditioner {
+        match self {
+            Self::Jacobi => SparsePreconditioner::Jacobi,
+            Self::Chebyshev => SparsePreconditioner::Chebyshev,
+            Self::Amg => SparsePreconditioner::Amg,
         }
     }
 }
@@ -420,6 +479,10 @@ pub struct FeaReport {
     pub input: String,
     /// Active compute backend (`cpu`, `wgpu`, or `cuda`).
     pub backend: String,
+    /// FEA study kind (`static`, `modal`, `thermal`, `elastoplastic`, or `contact`).
+    pub study: String,
+    /// Sparse CG preconditioner (`jacobi`, `chebyshev`, or `amg`).
+    pub preconditioner: String,
     /// Evaluated primary body identifier.
     pub body_id: u64,
     /// Evaluated primary body name.
@@ -450,6 +513,27 @@ pub struct FeaReport {
     pub factor_of_safety: Option<f64>,
     /// Global free-DOF equilibrium residual norm `||K_ff u_f - rhs||_2`.
     pub equilibrium_residual: f64,
+    /// Natural frequencies in Hz when `--study modal` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modal_frequencies_hz: Option<Vec<f64>>,
+    /// Minimum steady-state temperature in degrees Celsius when `--study thermal` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_temp_c: Option<f64>,
+    /// Maximum steady-state temperature in degrees Celsius when `--study thermal` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_temp_c: Option<f64>,
+    /// Maximum equivalent plastic strain when `--study elastoplastic` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_equivalent_plastic_strain: Option<f64>,
+    /// Count of active contact nodes when `--study contact` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_contact_nodes: Option<usize>,
+    /// Total normal contact reaction force in Newtons when `--study contact` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_contact_reaction_n: Option<f64>,
+    /// Convergence flag for nonlinear studies (`elastoplastic` or `contact`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
     /// Optional exported MSH 4.1 file path.
     pub exported_msh: Option<String>,
     /// Optional exported `.inp` deck file path.
@@ -798,11 +882,13 @@ pub fn cmd_dfm(
     Ok(out)
 }
 
-/// Evaluates `input`, meshes the primary solid into `Tet10`, runs linear static FEA,
+/// Evaluates `input`, meshes the primary solid into `Tet10`, runs the requested FEA study,
 /// optionally exports `.msh` and/or `.inp` files, and returns a summary or JSON report.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_fea(
     input: &Path,
+    study: CliFeaStudy,
+    preconditioner: CliPreconditioner,
     material: CliMaterial,
     load_n: f64,
     max_edge_mm: Option<f64>,
@@ -856,8 +942,9 @@ pub fn cmd_fea(
         .insert(loaded_name.to_string(), load_nodes.clone());
 
     let mat = material.to_isotropic_material();
+    let yield_mpa = material.yield_strength_mpa();
     let bcs = vec![DirichletBc {
-        nodes: fixed_nodes,
+        nodes: fixed_nodes.clone(),
         fix_xyz: [true, true, true],
         prescribed_mm: [0.0, 0.0, 0.0],
     }];
@@ -892,11 +979,23 @@ pub fn cmd_fea(
         None
     };
 
-    let sol = solve_fea_on_backend(backend, &mesh, &mat, &bcs, &loads)?;
+    let outcome = solve_fea_study_on_backend(
+        backend,
+        study,
+        preconditioner.to_sparse_preconditioner(),
+        &mesh,
+        &mat,
+        yield_mpa,
+        &bcs,
+        &fixed_nodes,
+        &load_nodes,
+        fixed_name,
+        load_dir,
+        &loads,
+    )?;
 
-    let yield_mpa = material.yield_strength_mpa();
-    let factor_of_safety = if sol.max_von_mises_mpa > 1e-12 {
-        Some(yield_mpa / sol.max_von_mises_mpa)
+    let factor_of_safety = if outcome.max_von_mises_mpa > 1e-12 {
+        Some(yield_mpa / outcome.max_von_mises_mpa)
     } else {
         None
     };
@@ -904,6 +1003,8 @@ pub fn cmd_fea(
     let report = FeaReport {
         input: input.display().to_string(),
         backend: backend.as_str().to_string(),
+        study: study.as_str().to_string(),
+        preconditioner: preconditioner.as_str().to_string(),
         body_id: body.id.0,
         body_name: body.name.clone(),
         material: material.as_str().to_string(),
@@ -915,10 +1016,17 @@ pub fn cmd_fea(
         element_count: mesh.elements.len(),
         fixed_face: fixed_name.to_string(),
         loaded_face: loaded_name.to_string(),
-        max_displacement_mm: sol.max_displacement_mm,
-        max_von_mises_mpa: sol.max_von_mises_mpa,
+        max_displacement_mm: outcome.max_displacement_mm,
+        max_von_mises_mpa: outcome.max_von_mises_mpa,
         factor_of_safety,
-        equilibrium_residual: sol.equilibrium_residual,
+        equilibrium_residual: outcome.equilibrium_residual,
+        modal_frequencies_hz: outcome.modal_frequencies_hz,
+        min_temp_c: outcome.min_temp_c,
+        max_temp_c: outcome.max_temp_c,
+        max_equivalent_plastic_strain: outcome.max_equivalent_plastic_strain,
+        active_contact_nodes: outcome.active_contact_nodes,
+        total_contact_reaction_n: outcome.total_contact_reaction_n,
+        converged: outcome.converged,
         exported_msh,
         exported_inp,
     };
@@ -932,8 +1040,10 @@ pub fn cmd_fea(
         None => "inf".to_string(),
     };
     let mut out = format!(
-        "fea {} (body {} \"{}\", material={}, load={:.2} N, nodes={}, tets={}):\n",
+        "fea {} (study={}, preconditioner={}, body {} \"{}\", material={}, load={:.2} N, nodes={}, tets={}):\n",
         report.input,
+        report.study,
+        report.preconditioner,
         report.body_id,
         report.body_name,
         report.material,
@@ -945,13 +1055,44 @@ pub fn cmd_fea(
         "  bc: fixed={}, loaded={}\n",
         report.fixed_face, report.loaded_face
     ));
-    out.push_str(&format!(
-        "  max_displacement={:.6} mm, max_von_mises={:.4} MPa, factor_of_safety={}, equilibrium_residual={:.3e}\n",
-        report.max_displacement_mm,
-        report.max_von_mises_mpa,
-        fos_str,
-        report.equilibrium_residual,
-    ));
+    match study {
+        CliFeaStudy::Modal => {
+            if let Some(freqs) = &report.modal_frequencies_hz {
+                let labels: Vec<String> = freqs.iter().map(|f| format!("{f:.2} Hz")).collect();
+                out.push_str(&format!("  modal_frequencies=[{}]\n", labels.join(", ")));
+            }
+        }
+        CliFeaStudy::Thermal => {
+            if let (Some(tmin), Some(tmax)) = (report.min_temp_c, report.max_temp_c) {
+                out.push_str(&format!(
+                    "  temperature: min={tmin:.2} C, max={tmax:.2} C\n"
+                ));
+            }
+        }
+        CliFeaStudy::Static | CliFeaStudy::Elastoplastic | CliFeaStudy::Contact => {
+            out.push_str(&format!(
+                "  max_displacement={:.6} mm, max_von_mises={:.4} MPa, factor_of_safety={}, equilibrium_residual={:.3e}\n",
+                report.max_displacement_mm,
+                report.max_von_mises_mpa,
+                fos_str,
+                report.equilibrium_residual,
+            ));
+            if let Some(eps_p) = report.max_equivalent_plastic_strain {
+                out.push_str(&format!(
+                    "  max_equivalent_plastic_strain={eps_p:.6}, converged={}\n",
+                    report.converged.unwrap_or(false)
+                ));
+            }
+            if let (Some(active), Some(rxn)) =
+                (report.active_contact_nodes, report.total_contact_reaction_n)
+            {
+                out.push_str(&format!(
+                    "  contact: active_nodes={active}, total_reaction={rxn:.2} N, converged={}\n",
+                    report.converged.unwrap_or(false)
+                ));
+            }
+        }
+    }
     if let Some(msh) = &report.exported_msh {
         out.push_str(&format!("  exported_msh={msh}\n"));
     }
@@ -1081,26 +1222,243 @@ fn run_dfm_on_backend(
     }
 }
 
-fn solve_fea_on_backend(
-    backend: CliBackend,
+#[derive(Default)]
+struct FeaStudyOutcome {
+    max_displacement_mm: f64,
+    max_von_mises_mpa: f64,
+    equilibrium_residual: f64,
+    modal_frequencies_hz: Option<Vec<f64>>,
+    min_temp_c: Option<f64>,
+    max_temp_c: Option<f64>,
+    max_equivalent_plastic_strain: Option<f64>,
+    active_contact_nodes: Option<usize>,
+    total_contact_reaction_n: Option<f64>,
+    converged: Option<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_fea_study_with_runtime<R>(
+    study: CliFeaStudy,
+    preconditioner: SparsePreconditioner,
     mesh: &TetMesh,
     mat: &IsotropicMaterial,
+    yield_mpa: f64,
     bcs: &[DirichletBc],
+    fixed_nodes: &BTreeSet<usize>,
+    load_nodes: &BTreeSet<usize>,
+    fixed_face: &str,
+    load_dir: [f64; 3],
     loads: &[NodalLoad],
-) -> Result<StaticFeaResult, CliError> {
+    client: &R::Client,
+    dtype: DType,
+) -> Result<FeaStudyOutcome, CliError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: numr::ops::TensorOps<R>
+        + numr::ops::ScalarOps<R>
+        + numr::algorithm::linalg::LinearAlgebraAlgorithms<R>
+        + numr::algorithm::iterative::IterativeSolvers<R>,
+{
+    match study {
+        CliFeaStudy::Static => {
+            let cfg = StaticSolverConfig {
+                preconditioner,
+                ..StaticSolverConfig::default()
+            };
+            let sol =
+                solve_tet_static_with_config::<R>(mesh, mat, bcs, loads, &[], &cfg, client, dtype)?;
+            Ok(FeaStudyOutcome {
+                max_displacement_mm: sol.max_displacement_mm,
+                max_von_mises_mpa: sol.max_von_mises_mpa,
+                equilibrium_residual: sol.equilibrium_residual,
+                ..FeaStudyOutcome::default()
+            })
+        }
+        CliFeaStudy::Modal => {
+            let sol = solve_tet_modal::<R>(mesh, mat, bcs, 4, client, dtype)?;
+            Ok(FeaStudyOutcome {
+                modal_frequencies_hz: Some(sol.frequencies_hz),
+                ..FeaStudyOutcome::default()
+            })
+        }
+        CliFeaStudy::Thermal => {
+            let fixed_temps = vec![
+                FixedTemperatureBc {
+                    nodes: fixed_nodes.clone(),
+                    temperature_c: 20.0,
+                },
+                FixedTemperatureBc {
+                    nodes: load_nodes.clone(),
+                    temperature_c: 100.0,
+                },
+            ];
+            let sol = solve_tet_thermal::<R>(mesh, mat, &fixed_temps, &[], client, dtype)?;
+            Ok(FeaStudyOutcome {
+                min_temp_c: Some(sol.min_temp_c),
+                max_temp_c: Some(sol.max_temp_c),
+                ..FeaStudyOutcome::default()
+            })
+        }
+        CliFeaStudy::Elastoplastic => {
+            let plastic_mat = NonlinearPlasticMaterial {
+                elastic: *mat,
+                yield_stress_mpa: yield_mpa,
+                hardening_modulus_mpa: 0.1 * mat.youngs_modulus_mpa,
+            };
+            let cfg = NonlinearSolverConfig {
+                load_steps: 4,
+                max_newton_iterations: 15,
+                tolerance: 1e-8,
+                preconditioner,
+            };
+            let sol = solve_tet_elastoplastic_nonlinear::<R>(
+                mesh,
+                &plastic_mat,
+                bcs,
+                loads,
+                &[],
+                &cfg,
+                client,
+                dtype,
+            )?;
+            let last_res = sol.load_step_residuals.last().copied().unwrap_or(0.0);
+            Ok(FeaStudyOutcome {
+                max_displacement_mm: sol.max_displacement_mm,
+                max_von_mises_mpa: sol.max_von_mises_mpa,
+                equilibrium_residual: last_res,
+                max_equivalent_plastic_strain: Some(sol.max_equivalent_plastic_strain),
+                converged: Some(sol.converged),
+                ..FeaStudyOutcome::default()
+            })
+        }
+        CliFeaStudy::Contact => {
+            let (contact_bcs, contact_plane) =
+                build_contact_setup(mesh, fixed_nodes, fixed_face, load_dir);
+            let cfg = NonlinearSolverConfig {
+                load_steps: 1,
+                max_newton_iterations: 20,
+                tolerance: 1e-8,
+                preconditioner,
+            };
+            let sol = solve_tet_contact::<R>(
+                mesh,
+                mat,
+                &contact_bcs,
+                loads,
+                &[],
+                &[contact_plane],
+                &cfg,
+                client,
+                dtype,
+            )?;
+            Ok(FeaStudyOutcome {
+                max_displacement_mm: sol.max_displacement_mm,
+                max_von_mises_mpa: sol.max_von_mises_mpa,
+                equilibrium_residual: sol.equilibrium_residual,
+                active_contact_nodes: Some(sol.active_contact_nodes.len()),
+                total_contact_reaction_n: Some(sol.total_contact_reaction_n),
+                converged: Some(sol.converged),
+                ..FeaStudyOutcome::default()
+            })
+        }
+    }
+}
+
+fn build_contact_setup(
+    mesh: &TetMesh,
+    fixed_nodes: &BTreeSet<usize>,
+    fixed_face: &str,
+    load_dir: [f64; 3],
+) -> (Vec<DirichletBc>, ContactPlane) {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for &p in &mesh.nodes {
+        for d in 0..3 {
+            bmin[d] = bmin[d].min(p[d]);
+            bmax[d] = bmax[d].max(p[d]);
+        }
+    }
+    let (axis_idx, inward_normal, origin_mm) = match fixed_face {
+        "x_min" => (0usize, [1.0, 0.0, 0.0], [bmin[0], 0.0, 0.0]),
+        "x_max" => (0usize, [-1.0, 0.0, 0.0], [bmax[0], 0.0, 0.0]),
+        "y_min" => (1usize, [0.0, 1.0, 0.0], [0.0, bmin[1], 0.0]),
+        "y_max" => (1usize, [0.0, -1.0, 0.0], [0.0, bmax[1], 0.0]),
+        "z_max" => (2usize, [0.0, 0.0, -1.0], [0.0, 0.0, bmax[2]]),
+        _ => (2usize, [0.0, 0.0, 1.0], [0.0, 0.0, bmin[2]]),
+    };
+    let dot = load_dir[0] * inward_normal[0]
+        + load_dir[1] * inward_normal[1]
+        + load_dir[2] * inward_normal[2];
+    let penalty_stiffness_n_per_mm = 1.0e5;
+    if dot < -0.5 {
+        let mut fix_xyz = [true, true, true];
+        fix_xyz[axis_idx] = false;
+        let bcs = vec![DirichletBc {
+            nodes: fixed_nodes.clone(),
+            fix_xyz,
+            prescribed_mm: [0.0, 0.0, 0.0],
+        }];
+        let plane = ContactPlane {
+            origin_mm,
+            normal: inward_normal,
+            penalty_stiffness_n_per_mm,
+        };
+        (bcs, plane)
+    } else {
+        let bcs = vec![DirichletBc {
+            nodes: fixed_nodes.clone(),
+            fix_xyz: [true, true, true],
+            prescribed_mm: [0.0, 0.0, 0.0],
+        }];
+        let plane_normal = [-load_dir[0], -load_dir[1], -load_dir[2]];
+        let plane_origin = [
+            if load_dir[0] > 0.5 { bmax[0] } else { bmin[0] },
+            if load_dir[1] > 0.5 { bmax[1] } else { bmin[1] },
+            if load_dir[2] > 0.5 { bmax[2] } else { bmin[2] },
+        ];
+        let plane = ContactPlane {
+            origin_mm: plane_origin,
+            normal: plane_normal,
+            penalty_stiffness_n_per_mm,
+        };
+        (bcs, plane)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_fea_study_on_backend(
+    backend: CliBackend,
+    study: CliFeaStudy,
+    preconditioner: SparsePreconditioner,
+    mesh: &TetMesh,
+    mat: &IsotropicMaterial,
+    yield_mpa: f64,
+    bcs: &[DirichletBc],
+    fixed_nodes: &BTreeSet<usize>,
+    load_nodes: &BTreeSet<usize>,
+    fixed_face: &str,
+    load_dir: [f64; 3],
+    loads: &[NodalLoad],
+) -> Result<FeaStudyOutcome, CliError> {
     match backend {
         CliBackend::Cpu => {
             let device = CpuDevice::new();
             let client = CpuRuntime::default_client(&device);
-            Ok(solve_tet_static::<CpuRuntime>(
+            solve_fea_study_with_runtime::<CpuRuntime>(
+                study,
+                preconditioner,
                 mesh,
                 mat,
+                yield_mpa,
                 bcs,
+                fixed_nodes,
+                load_nodes,
+                fixed_face,
+                load_dir,
                 loads,
-                &[],
                 &client,
                 DType::F64,
-            )?)
+            )
         }
         CliBackend::Wgpu => {
             #[cfg(feature = "wgpu")]
@@ -1108,19 +1466,37 @@ fn solve_fea_on_backend(
                 use numr::runtime::wgpu::{WgpuDevice, WgpuRuntime};
                 let device = WgpuDevice::new(0);
                 let client = WgpuRuntime::default_client(&device);
-                Ok(solve_tet_static::<WgpuRuntime>(
+                solve_fea_study_with_runtime::<WgpuRuntime>(
+                    study,
+                    preconditioner,
                     mesh,
                     mat,
+                    yield_mpa,
                     bcs,
+                    fixed_nodes,
+                    load_nodes,
+                    fixed_face,
+                    load_dir,
                     loads,
-                    &[],
                     &client,
                     DType::F32,
-                )?)
+                )
             }
             #[cfg(not(feature = "wgpu"))]
             {
-                let _ = (mesh, mat, bcs, loads);
+                let _ = (
+                    study,
+                    preconditioner,
+                    mesh,
+                    mat,
+                    yield_mpa,
+                    bcs,
+                    fixed_nodes,
+                    load_nodes,
+                    fixed_face,
+                    load_dir,
+                    loads,
+                );
                 Err(CliError::InvalidArgs(
                     "backend `wgpu` is not enabled in this build; rebuild with `--features wgpu` or use `--backend cpu`"
                         .to_string(),
@@ -1133,19 +1509,37 @@ fn solve_fea_on_backend(
                 use numr::runtime::cuda::{CudaDevice, CudaRuntime};
                 let device = CudaDevice::new(0);
                 let client = CudaRuntime::default_client(&device);
-                Ok(solve_tet_static::<CudaRuntime>(
+                solve_fea_study_with_runtime::<CudaRuntime>(
+                    study,
+                    preconditioner,
                     mesh,
                     mat,
+                    yield_mpa,
                     bcs,
+                    fixed_nodes,
+                    load_nodes,
+                    fixed_face,
+                    load_dir,
                     loads,
-                    &[],
                     &client,
                     DType::F64,
-                )?)
+                )
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = (mesh, mat, bcs, loads);
+                let _ = (
+                    study,
+                    preconditioner,
+                    mesh,
+                    mat,
+                    yield_mpa,
+                    bcs,
+                    fixed_nodes,
+                    load_nodes,
+                    fixed_face,
+                    load_dir,
+                    loads,
+                );
                 Err(CliError::InvalidArgs(
                     "backend `cuda` is not enabled in this build; rebuild with `--features cuda` or use `--backend cpu`"
                         .to_string(),
@@ -1654,6 +2048,126 @@ mod tests {
             let err = dispatch(cuda_fea).err().ok_or("expected cuda fea error")?;
             assert!(err.to_string().contains("--features cuda"));
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_fea_supports_all_studies_and_preconditioners() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let guard = make_temp_dir("fea_studies")?;
+        let part_path = guard.0.join("study_block.calibr");
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "active_config 1\n",
+            "param width = 20 mm\n",
+            "param depth = 20 mm\n",
+            "param height = 10 mm\n",
+            "body 1 \"Study Block\"\n",
+            "feature 1 box \"Base\" body=1 {\n",
+            "    width = width\n",
+            "    depth = depth\n",
+            "    height = height\n",
+            "}\n",
+            "config 1 \"Default\" {\n",
+            "}\n",
+        );
+        fs::write(&part_path, src)?;
+
+        for precond in ["jacobi", "chebyshev", "amg"] {
+            let cli = Cli::try_parse_from([
+                "calibr",
+                "fea",
+                &part_path.display().to_string(),
+                "--study",
+                "static",
+                "--preconditioner",
+                precond,
+                "--max-edge-mm",
+                "15.0",
+                "--json",
+            ])?;
+            let out = dispatch(cli)?;
+            let val: serde_json::Value = serde_json::from_str(&out)?;
+            assert_eq!(val["study"], serde_json::json!("static"));
+            assert_eq!(val["preconditioner"], serde_json::json!(precond));
+            assert!(val["max_displacement_mm"].as_f64().unwrap_or(0.0) > 0.0);
+        }
+
+        let modal_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "modal",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let modal_val: serde_json::Value = serde_json::from_str(&dispatch(modal_cli)?)?;
+        assert_eq!(modal_val["study"], serde_json::json!("modal"));
+        let freqs = modal_val["modal_frequencies_hz"]
+            .as_array()
+            .ok_or("missing modal_frequencies_hz")?;
+        assert!(!freqs.is_empty());
+        assert!(freqs[0].as_f64().unwrap_or(0.0) > 0.0);
+
+        let thermal_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "thermal",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let thermal_val: serde_json::Value = serde_json::from_str(&dispatch(thermal_cli)?)?;
+        assert_eq!(thermal_val["study"], serde_json::json!("thermal"));
+        assert!((thermal_val["min_temp_c"].as_f64().unwrap_or(0.0) - 20.0).abs() < 1e-6);
+        assert!((thermal_val["max_temp_c"].as_f64().unwrap_or(0.0) - 100.0).abs() < 1e-6);
+
+        let ep_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "elastoplastic",
+            "--preconditioner",
+            "jacobi",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let ep_val: serde_json::Value = serde_json::from_str(&dispatch(ep_cli)?)?;
+        assert_eq!(ep_val["study"], serde_json::json!("elastoplastic"));
+        assert_eq!(ep_val["converged"], serde_json::json!(true));
+        assert!(ep_val["max_displacement_mm"].as_f64().unwrap_or(0.0) > 0.0);
+
+        let contact_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "contact",
+            "--preconditioner",
+            "jacobi",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let contact_val: serde_json::Value = serde_json::from_str(&dispatch(contact_cli)?)?;
+        assert_eq!(contact_val["study"], serde_json::json!("contact"));
+        assert_eq!(contact_val["converged"], serde_json::json!(true));
+        assert!(contact_val["active_contact_nodes"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            contact_val["total_contact_reaction_n"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0
+        );
 
         Ok(())
     }

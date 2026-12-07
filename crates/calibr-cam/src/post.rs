@@ -408,16 +408,64 @@ pub fn post_process_indexed_gcode(
         let tilted = wp.is_tilted();
         if tilted {
             match dialect {
-                PostDialect::Fanuc
-                | PostDialect::Haas
-                | PostDialect::LinuxCnc
-                | PostDialect::Siemens => {
+                PostDialect::Fanuc | PostDialect::Haas => {
                     writeln!(
                         out,
                         "G68.2 X{} Y{} Z{} I{} J{} K{}",
                         fmt_finite(wp.origin_mm[0], 3)?,
                         fmt_finite(wp.origin_mm[1], 3)?,
                         fmt_finite(wp.origin_mm[2], 3)?,
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                    writeln!(out, "G53.1").map_err(fmt_err)?;
+                    writeln!(
+                        out,
+                        "G00 A{} B{} C{}",
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                }
+                PostDialect::Siemens => {
+                    writeln!(
+                        out,
+                        "CYCLE800(1,\"TABLE\",100000,57,{},{},{},{},{},{},0,0,0,-1)",
+                        fmt_finite(wp.origin_mm[0], 3)?,
+                        fmt_finite(wp.origin_mm[1], 3)?,
+                        fmt_finite(wp.origin_mm[2], 3)?,
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                }
+                PostDialect::LinuxCnc => {
+                    writeln!(
+                        out,
+                        "(G68.2 X{} Y{} Z{} I{} J{} K{})",
+                        fmt_finite(wp.origin_mm[0], 3)?,
+                        fmt_finite(wp.origin_mm[1], 3)?,
+                        fmt_finite(wp.origin_mm[2], 3)?,
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                    writeln!(
+                        out,
+                        "G10 L2 P1 X{} Y{} Z{}",
+                        fmt_finite(wp.origin_mm[0], 3)?,
+                        fmt_finite(wp.origin_mm[1], 3)?,
+                        fmt_finite(wp.origin_mm[2], 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                    writeln!(
+                        out,
+                        "G00 A{} B{} C{}",
                         fmt_finite(wp.a_deg, 3)?,
                         fmt_finite(wp.b_deg, 3)?,
                         fmt_finite(wp.c_deg, 3)?,
@@ -436,16 +484,16 @@ pub fn post_process_indexed_gcode(
                         fmt_finite(wp.c_deg, 3)?,
                     )
                     .map_err(fmt_err)?;
+                    writeln!(
+                        out,
+                        "G00 A{} B{} C{}",
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
                 }
             }
-            writeln!(
-                out,
-                "G00 A{} B{} C{}",
-                fmt_finite(wp.a_deg, 3)?,
-                fmt_finite(wp.b_deg, 3)?,
-                fmt_finite(wp.c_deg, 3)?,
-            )
-            .map_err(fmt_err)?;
         }
 
         // Spindle and coolant start.
@@ -589,8 +637,20 @@ pub fn post_process_indexed_gcode(
         }
         writeln!(out, "M05").map_err(fmt_err)?;
 
-        if tilted && dialect != PostDialect::Grbl {
-            writeln!(out, "G69").map_err(fmt_err)?;
+        if tilted {
+            match dialect {
+                PostDialect::Fanuc | PostDialect::Haas => {
+                    writeln!(out, "G69").map_err(fmt_err)?;
+                }
+                PostDialect::Siemens => {
+                    writeln!(out, "CYCLE800()").map_err(fmt_err)?;
+                }
+                PostDialect::LinuxCnc => {
+                    writeln!(out, "(G69)").map_err(fmt_err)?;
+                    writeln!(out, "G10 L2 P1 X0.000 Y0.000 Z0.000").map_err(fmt_err)?;
+                }
+                PostDialect::Grbl => {}
+            }
         }
     }
 
@@ -646,6 +706,9 @@ pub fn validate_gcode(gcode: &str) -> Result<GcodeSummary, CamError> {
                 has_safe_retract = true;
                 continue;
             }
+            if token == "CYCLE800" {
+                continue;
+            }
             let Some(letter) = token.chars().next() else {
                 continue;
             };
@@ -679,7 +742,7 @@ pub fn validate_gcode(gcode: &str) -> Result<GcodeSummary, CamError> {
                     m_codes.insert(token.to_string());
                 }
                 'O' | 'T' | 'H' | 'D' | 'S' | 'F' | 'X' | 'Y' | 'Z' | 'I' | 'J' | 'K' | 'R'
-                | 'Q' | 'A' | 'B' | 'C' => {}
+                | 'Q' | 'A' | 'B' | 'C' | 'L' | 'P' => {}
                 other => {
                     return Err(CamError::PostProcess(format!(
                         "unexpected G-code address '{other}' in '{token}' on line {}",
@@ -904,4 +967,88 @@ fn strip_comments(line: &str) -> String {
 
 fn fmt_err(err: std::fmt::Error) -> CamError {
     CamError::PostProcess(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PostDialect, post_process_indexed_gcode, validate_gcode};
+    use crate::indexed::{IndexedOperation, IndexedWorkPlane};
+    use crate::toolpath::{Contour2dConfig, ContourSide, generate_contour_2d};
+    use crate::tools::{ToolSpec, WorkCoordinateSystem};
+
+    fn sample_indexed_op() -> Result<IndexedOperation, Box<dyn std::error::Error>> {
+        let endmill = ToolSpec::flat_endmill(1, 8.0, 24.0, 10_000.0, 1200.0, 300.0);
+        let contour = generate_contour_2d(
+            &endmill,
+            &Contour2dConfig {
+                name: "FACE_CONTOUR".to_string(),
+                profile_xy: vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+                side: ContourSide::Outer,
+                top_z_mm: 5.0,
+                bottom_z_mm: 0.0,
+                safe_z_mm: 15.0,
+                stepdown_mm: 5.0,
+                lead_radius_mm: 2.0,
+                stock_to_leave_mm: 0.0,
+            },
+        )?;
+        Ok(IndexedOperation {
+            workplane: IndexedWorkPlane {
+                name: "TILTED_30_45".to_string(),
+                origin_mm: [12.0, 8.0, 5.0],
+                a_deg: 30.0,
+                b_deg: 45.0,
+                c_deg: 15.0,
+            },
+            local_operation: contour,
+            clearance_sphere_radius_mm: 120.0,
+        })
+    }
+
+    #[test]
+    fn indexed_post_emits_native_dialect_workplane_blocks() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let op = sample_indexed_op()?;
+        let ops = std::slice::from_ref(&op);
+        let wcs = WorkCoordinateSystem::default();
+
+        for dialect in [PostDialect::Fanuc, PostDialect::Haas] {
+            let gcode = post_process_indexed_gcode(1001, "PART", &wcs, ops, dialect)?;
+            let summary = validate_gcode(&gcode)?;
+            assert!(summary.has_percent_framing);
+            assert!(summary.has_program_end);
+            assert!(summary.has_safe_retract);
+            assert!(gcode.contains("G68.2 X12.000 Y8.000 Z5.000 I30.000 J45.000 K15.000"));
+            assert!(gcode.contains("G53.1"));
+            assert!(summary.g_codes.contains("G68.2"));
+            assert!(summary.g_codes.contains("G53.1"));
+            assert!(summary.g_codes.contains("G69"));
+        }
+
+        let siemens = post_process_indexed_gcode(1001, "PART", &wcs, ops, PostDialect::Siemens)?;
+        let siemens_summary = validate_gcode(&siemens)?;
+        assert!(siemens_summary.has_percent_framing);
+        assert!(siemens_summary.has_program_end);
+        assert!(siemens_summary.has_safe_retract);
+        assert!(siemens.contains(
+            "CYCLE800(1,\"TABLE\",100000,57,12.000,8.000,5.000,30.000,45.000,15.000,0,0,0,-1)"
+        ));
+        assert!(siemens.contains("CYCLE800()"));
+        assert!(!siemens.contains("G68.2"));
+
+        let linuxcnc = post_process_indexed_gcode(1001, "PART", &wcs, ops, PostDialect::LinuxCnc)?;
+        let linux_summary = validate_gcode(&linuxcnc)?;
+        assert!(linux_summary.has_program_end);
+        assert!(linuxcnc.contains("(G68.2 X12.000 Y8.000 Z5.000 I30.000 J45.000 K15.000)"));
+        assert!(linuxcnc.contains("G10 L2 P1 X12.000 Y8.000 Z5.000"));
+        assert!(linuxcnc.contains("G00 A30.000 B45.000 C15.000"));
+        assert!(linux_summary.g_codes.contains("G10"));
+
+        let grbl = post_process_indexed_gcode(1001, "PART", &wcs, ops, PostDialect::Grbl)?;
+        let grbl_summary = validate_gcode(&grbl)?;
+        assert!(grbl_summary.has_program_end);
+        assert!(grbl.contains("G00 A30.000 B45.000 C15.000"));
+        assert!(!grbl.contains("G68.2"));
+        Ok(())
+    }
 }

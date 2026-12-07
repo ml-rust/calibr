@@ -438,7 +438,8 @@ fn check_geometric_rigid_body_modes(mesh: &TetMesh, bcs: &[DirichletBc]) -> Resu
     Ok(())
 }
 
-/// Solves 3D linear static elasticity on a `Tet4` or `Tet10` mesh using `numr::Runtime`.
+/// Solves 3D linear static elasticity on a `Tet4` or `Tet10` mesh using `numr::Runtime`
+/// with the default [`StaticSolverConfig`] (`SparsePreconditioner::Jacobi`).
 pub fn solve_tet_static<R>(
     mesh: &TetMesh,
     material: &IsotropicMaterial,
@@ -452,7 +453,10 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
-    solve_tet_static_impl::<R>(mesh, material, bcs, loads, tractions, None, client, dtype)
+    let config = StaticSolverConfig::default();
+    solve_tet_static_with_config::<R>(
+        mesh, material, bcs, loads, tractions, &config, client, dtype,
+    )
 }
 
 /// Solves 3D linear static elasticity on a `Tet4` or `Tet10` mesh using `numr` preconditioned
@@ -483,33 +487,6 @@ where
             "StaticSolverConfig max_iterations must be >= 1".to_string(),
         ));
     }
-    solve_tet_static_impl::<R>(
-        mesh,
-        material,
-        bcs,
-        loads,
-        tractions,
-        Some(*config),
-        client,
-        dtype,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn solve_tet_static_impl<R>(
-    mesh: &TetMesh,
-    material: &IsotropicMaterial,
-    bcs: &[DirichletBc],
-    loads: &[NodalLoad],
-    tractions: &[SurfaceTraction],
-    config: Option<StaticSolverConfig>,
-    client: &R::Client,
-    dtype: DType,
-) -> Result<StaticFeaResult, SimError>
-where
-    R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
-{
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
     check_geometric_rigid_body_modes(mesh, bcs)?;
@@ -523,14 +500,9 @@ where
     let (fixed_mask, prescribed_vals) = collect_dirichlet_maps(n_nodes, bcs)?;
     let (free_dofs, cons_dofs, u_c) = partition_structural_dofs(&fixed_mask, &prescribed_vals);
 
-    let (full_u, equilibrium_residual) = match config {
-        Some(cfg) => solve_partitioned_static_with_config::<R>(
-            client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, &cfg, dtype,
-        )?,
-        None => solve_partitioned_static::<R>(
-            client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, dtype,
-        )?,
-    };
+    let (full_u, equilibrium_residual) = solve_partitioned_static_with_config::<R>(
+        client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, config, dtype,
+    )?;
 
     let mut displacements_mm = Vec::with_capacity(n_nodes);
     let mut max_displacement_mm = 0.0_f64;

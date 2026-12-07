@@ -378,6 +378,56 @@ impl DexelGrid {
             return;
         }
 
+        // Exact 5-axis tilted envelope for FlatEndMill and BullNoseEndMill.
+        let is_tilted =
+            axis[0].abs() > 1.0e-9 || axis[1].abs() > 1.0e-9 || (axis[2] - 1.0).abs() > 1.0e-9;
+        if is_tilted && matches!(tool.kind, ToolKind::FlatEndMill | ToolKind::BullNoseEndMill) {
+            let flute_len = tool.flute_length_mm;
+            let top = add3(tip, scale3(axis, flute_len));
+            let xmin = tip[0].min(top[0]) - r;
+            let xmax = tip[0].max(top[0]) + r;
+            let ymin = tip[1].min(top[1]) - r;
+            let ymax = tip[1].max(top[1]) + r;
+            let (ix_min, ix_max, iy_min, iy_max) = self.cell_window_box(xmin, xmax, ymin, ymax);
+
+            let rc = tool.corner_radius_mm;
+            let r_flat = (r_guard - rc).max(0.0);
+            let torus_center = add3(tip, scale3(axis, rc));
+
+            for iy in iy_min..=iy_max {
+                let cy = self.origin_xy[1] + (iy as f64 + 0.5) * self.dy_mm;
+                for ix in ix_min..=ix_max {
+                    let cx = self.origin_xy[0] + (ix as f64 + 0.5) * self.dx_mm;
+                    let z_hit = match tool.kind {
+                        ToolKind::FlatEndMill => vertical_ray_tilted_cylinder_z(
+                            cx, cy, tip, axis, r_guard, 0.0, flute_len,
+                        ),
+                        ToolKind::BullNoseEndMill => {
+                            let z_upper = vertical_ray_tilted_cylinder_z(
+                                cx, cy, tip, axis, r_guard, rc, flute_len,
+                            );
+                            let z_core = if r_flat > 1.0e-12 {
+                                vertical_ray_tilted_cylinder_z(cx, cy, tip, axis, r_flat, 0.0, rc)
+                            } else {
+                                None
+                            };
+                            let z_torus =
+                                vertical_ray_tilted_torus_z(cx, cy, torus_center, axis, r_flat, rc);
+                            min_option_f64(min_option_f64(z_upper, z_core), z_torus)
+                        }
+                        _ => None,
+                    };
+                    if let Some(z_cut) = z_hit {
+                        let idx = iy * self.nx + ix;
+                        if z_cut < self.z_top[idx] {
+                            self.z_top[idx] = z_cut.max(self.z_bottom[idx]);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         // Standard 3-axis cutter envelope for Flat, BullNose, TwistDrill.
         let (ix_min, ix_max, iy_min, iy_max) = self.cell_window(tip[0], tip[1], r);
         for iy in iy_min..=iy_max {
@@ -401,10 +451,20 @@ impl DexelGrid {
     }
 
     fn cell_window(&self, cx: f64, cy: f64, radius: f64) -> (usize, usize, usize, usize) {
-        let fx_min = ((cx - radius - self.origin_xy[0]) / self.dx_mm).floor() as isize;
-        let fx_max = ((cx + radius - self.origin_xy[0]) / self.dx_mm).ceil() as isize;
-        let fy_min = ((cy - radius - self.origin_xy[1]) / self.dy_mm).floor() as isize;
-        let fy_max = ((cy + radius - self.origin_xy[1]) / self.dy_mm).ceil() as isize;
+        self.cell_window_box(cx - radius, cx + radius, cy - radius, cy + radius)
+    }
+
+    fn cell_window_box(
+        &self,
+        xmin: f64,
+        xmax: f64,
+        ymin: f64,
+        ymax: f64,
+    ) -> (usize, usize, usize, usize) {
+        let fx_min = ((xmin - self.origin_xy[0]) / self.dx_mm).floor() as isize;
+        let fx_max = ((xmax - self.origin_xy[0]) / self.dx_mm).ceil() as isize;
+        let fy_min = ((ymin - self.origin_xy[1]) / self.dy_mm).floor() as isize;
+        let fy_max = ((ymax - self.origin_xy[1]) / self.dy_mm).ceil() as isize;
 
         let ix_min = fx_min.clamp(0, (self.nx - 1) as isize) as usize;
         let ix_max = fx_max.clamp(0, (self.nx - 1) as isize) as usize;
@@ -653,4 +713,278 @@ fn vertical_ray_triangle_z(
         }
     }
     None
+}
+
+fn min_option_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Exact interval `[u_lo, u_hi]` of `u = z - origin[2]` where vertical line `(cx, cy, origin[2] + u)`
+/// intersects a finite cylinder of radius `radius` along unit `axis` over axial span `[h_min, h_max]`.
+fn vertical_ray_tilted_cylinder_u_interval(
+    cx: f64,
+    cy: f64,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    h_min: f64,
+    h_max: f64,
+) -> Option<(f64, f64)> {
+    let dx = cx - origin[0];
+    let dy = cy - origin[1];
+    let ax = axis[0];
+    let ay = axis[1];
+    let az = axis[2];
+    let h0 = dx * ax + dy * ay;
+
+    // Axial constraint: h_min <= h0 + u * az <= h_max.
+    let (u_h_min, u_h_max) = if az > 1.0e-12 {
+        ((h_min - h0) / az, (h_max - h0) / az)
+    } else if az < -1.0e-12 {
+        ((h_max - h0) / az, (h_min - h0) / az)
+    } else if h0 >= h_min - 1.0e-12 && h0 <= h_max + 1.0e-12 {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        return None;
+    };
+
+    // Radial constraint: A*u^2 + 2*B*u + (C - radius^2) <= 0.
+    let a_coeff = (1.0 - az * az).max(0.0);
+    let b_coeff = -h0 * az;
+    let c_coeff = dx * dx + dy * dy - h0 * h0;
+
+    let (u_c_min, u_c_max) = if a_coeff <= 1.0e-12 {
+        if c_coeff <= radius * radius {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            return None;
+        }
+    } else {
+        let disc = b_coeff * b_coeff - a_coeff * (c_coeff - radius * radius);
+        if disc < 0.0 {
+            return None;
+        }
+        let sqrt_d = disc.sqrt();
+        ((-b_coeff - sqrt_d) / a_coeff, (-b_coeff + sqrt_d) / a_coeff)
+    };
+
+    let u_lo = u_c_min.max(u_h_min);
+    let u_hi = u_c_max.min(u_h_max);
+    if u_lo <= u_hi + 1.0e-12 && u_lo.is_finite() {
+        Some((u_lo, u_hi.max(u_lo)))
+    } else {
+        None
+    }
+}
+
+/// Returns the lowest `z` where vertical line `(cx, cy, z)` intersects a tilted finite cylinder.
+fn vertical_ray_tilted_cylinder_z(
+    cx: f64,
+    cy: f64,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    h_min: f64,
+    h_max: f64,
+) -> Option<f64> {
+    vertical_ray_tilted_cylinder_u_interval(cx, cy, origin, axis, radius, h_min, h_max)
+        .map(|(u_lo, _)| origin[2] + u_lo)
+}
+
+/// Returns the lowest `z` where vertical line `(cx, cy, z)` intersects a tilted torus of major
+/// radius `r_major` and minor tube radius `r_minor` centered at `center` with symmetry axis `axis`.
+fn vertical_ray_tilted_torus_z(
+    cx: f64,
+    cy: f64,
+    center: [f64; 3],
+    axis: [f64; 3],
+    r_major: f64,
+    r_minor: f64,
+) -> Option<f64> {
+    let r_outer = r_major + r_minor;
+    let (u_lo, u_hi) =
+        vertical_ray_tilted_cylinder_u_interval(cx, cy, center, axis, r_outer, -r_minor, r_minor)?;
+
+    let dx = cx - center[0];
+    let dy = cy - center[1];
+    let ax = axis[0];
+    let ay = axis[1];
+    let az = axis[2];
+    let h0 = dx * ax + dy * ay;
+    let a_coeff = (1.0 - az * az).max(0.0);
+    let b_coeff = -h0 * az;
+    let c_coeff = dx * dx + dy * dy - h0 * h0;
+    let r_minor_sq = r_minor * r_minor;
+
+    let eval_f = |u: f64| -> f64 {
+        let s = h0 + u * az;
+        let rho_sq = (a_coeff * u * u + 2.0 * b_coeff * u + c_coeff).max(0.0);
+        let dr = rho_sq.sqrt() - r_major;
+        dr * dr + s * s - r_minor_sq
+    };
+
+    let eval_df = |u: f64| -> f64 {
+        let rho_sq = (a_coeff * u * u + 2.0 * b_coeff * u + c_coeff).max(0.0);
+        let rho = rho_sq.sqrt();
+        if rho > 1.0e-12 {
+            2.0 * u - 2.0 * r_major * (a_coeff * u + b_coeff) / rho
+        } else {
+            2.0 * u
+        }
+    };
+
+    let bisect_root = |mut lo: f64, mut hi: f64| -> f64 {
+        for _ in 0..42 {
+            let mid = 0.5 * (lo + hi);
+            if eval_f(mid) <= 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    if eval_f(u_lo) <= 0.0 {
+        return Some(center[2] + u_lo);
+    }
+
+    let steps = 12usize;
+    let du = (u_hi - u_lo) / steps as f64;
+    if du <= 1.0e-12 {
+        return (eval_f(u_hi) <= 0.0).then_some(center[2] + u_hi);
+    }
+
+    let mut t0 = u_lo;
+    let mut df0 = eval_df(t0);
+    for k in 1..=steps {
+        let t1 = if k == steps {
+            u_hi
+        } else {
+            u_lo + du * k as f64
+        };
+        let f1 = eval_f(t1);
+        if f1 <= 0.0 {
+            return Some(center[2] + bisect_root(t0, t1));
+        }
+        let df1 = eval_df(t1);
+        if df0 < 0.0 && df1 > 0.0 {
+            let mut m_lo = t0;
+            let mut m_hi = t1;
+            for _ in 0..32 {
+                let mid = 0.5 * (m_lo + m_hi);
+                if eval_df(mid) < 0.0 {
+                    m_lo = mid;
+                } else {
+                    m_hi = mid;
+                }
+            }
+            let u_min = 0.5 * (m_lo + m_hi);
+            if eval_f(u_min) <= 0.0 {
+                return Some(center[2] + bisect_root(t0, u_min));
+            }
+        }
+        t0 = t1;
+        df0 = df1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DexelGrid;
+    use crate::toolpath::{MachiningPlane, OperationKind, ToolMove, ToolpathOperation};
+    use crate::tools::{StockSpec, ToolSpec};
+
+    #[test]
+    fn tilted_flat_and_bullnose_endmills_remove_accurate_dexel_volume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stock = StockSpec::BoxStock {
+            min_mm: [-20.0, -20.0, 0.0],
+            max_mm: [20.0, 20.0, 20.0],
+        };
+        let tilt_rad = 30.0_f64.to_radians();
+        let axis = [tilt_rad.sin(), 0.0, tilt_rad.cos()];
+        let tip = [0.0, 0.0, 15.0];
+
+        // 1. Tilted FlatEndMill (R = 5 mm, tilt = 30 deg).
+        // Analytical lowest cut Z = tip_z - R * sin(30 deg) = 15.0 - 2.5 = 12.5 mm.
+        let flat = ToolSpec::flat_endmill(1, 10.0, 25.0, 8000.0, 600.0, 200.0);
+        let flat_op = ToolpathOperation {
+            name: "TILTED_FLAT".to_string(),
+            kind: OperationKind::ParallelSurfaceFinish,
+            plane: MachiningPlane::Xy,
+            tool: flat,
+            coolant: false,
+            safe_z_mm: 25.0,
+            moves: vec![
+                ToolMove::Rapid { target: tip, axis },
+                ToolMove::Linear {
+                    target: [0.0, 0.0, 15.0],
+                    feed_mm_min: 600.0,
+                    axis,
+                },
+            ],
+        };
+        let mut flat_grid = DexelGrid::from_stock(&stock, 0.25)?;
+        flat_grid.simulate_operation(&flat_op)?;
+        let flat_removed = flat_grid.removed_volume_mm3()?;
+        assert!(
+            flat_removed > 100.0,
+            "tilted flat endmill must remove stock"
+        );
+        let flat_min_z = flat_grid
+            .z_top
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let expected_flat_min_z = tip[2] - 5.0 * tilt_rad.sin();
+        assert!(
+            (flat_min_z - expected_flat_min_z).abs() < 0.2,
+            "tilted flat min_z {flat_min_z:.4} differed from analytical {expected_flat_min_z:.4}"
+        );
+
+        // 2. Tilted BullNoseEndMill (R = 5 mm, rc = 2 mm, r_flat = 3 mm, tilt = 30 deg).
+        // Analytical lowest cut Z = tip_z - r_flat * sin(tilt) - rc * (1 - cos(tilt)).
+        let bull = ToolSpec::bull_nose_endmill(2, 10.0, 25.0, 2.0, 8000.0, 600.0, 200.0);
+        let bull_op = ToolpathOperation {
+            name: "TILTED_BULLNOSE".to_string(),
+            kind: OperationKind::ParallelSurfaceFinish,
+            plane: MachiningPlane::Xy,
+            tool: bull,
+            coolant: false,
+            safe_z_mm: 25.0,
+            moves: vec![
+                ToolMove::Rapid { target: tip, axis },
+                ToolMove::Linear {
+                    target: [0.0, 0.0, 15.0],
+                    feed_mm_min: 600.0,
+                    axis,
+                },
+            ],
+        };
+        let mut bull_grid = DexelGrid::from_stock(&stock, 0.25)?;
+        bull_grid.simulate_operation(&bull_op)?;
+        let bull_removed = bull_grid.removed_volume_mm3()?;
+        assert!(
+            bull_removed > 100.0 && bull_removed < flat_removed,
+            "tilted bullnose volume ({bull_removed:.2}) should be positive and smaller than flat ({flat_removed:.2})"
+        );
+        let bull_min_z = bull_grid
+            .z_top
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let expected_bull_min_z = tip[2] - 3.0 * tilt_rad.sin() - 2.0 * (1.0 - tilt_rad.cos());
+        assert!(
+            (bull_min_z - expected_bull_min_z).abs() < 0.2,
+            "tilted bullnose min_z {bull_min_z:.4} differed from analytical {expected_bull_min_z:.4}"
+        );
+        Ok(())
+    }
 }

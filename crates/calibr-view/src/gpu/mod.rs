@@ -28,7 +28,8 @@ use crate::uniforms::{
 
 pub use types::{
     GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d, GpuSectionCapVertex,
-    GpuVertex, build_overlay_2d_geometry, build_section_cap_geometry,
+    GpuVertex, build_overlay_2d_geometry, build_scene_overlays_gpu,
+    build_scene_overlays_gpu_with_rte, build_section_cap_geometry,
 };
 
 use types::{
@@ -50,6 +51,66 @@ pub const SECTION_CAP_WGSL_SHADER: &str = include_str!("shaders/section_cap.wgsl
 
 /// 3D overlay line and 2D HUD scalar colorbar legend WGSL shader source.
 pub const OVERLAY_WGSL_SHADER: &str = include_str!("shaders/overlay.wgsl");
+
+/// Dashed occluded back-edge WGSL shader source for [`ShadingMode::HiddenLine`].
+pub const HIDDEN_EDGE_WGSL_SHADER: &str = include_str!("shaders/hidden_edge.wgsl");
+
+/// Normalizes a requested MSAA `sample_count` to a supported WebGPU value (`1` or `4`).
+#[inline]
+#[must_use]
+pub const fn normalize_sample_count(sample_count: u32) -> u32 {
+    if sample_count >= 4 { 4 } else { 1 }
+}
+
+/// Partitions visible bodies in `scene` into `(opaque_ids, translucent_ids)` for two-pass
+/// depth-writing opaque + alpha-blended translucent rendering (`alpha < 0.99` or X-ray selected).
+///
+/// Translucent bodies are sorted back-to-front by bounding-box center distance from the camera
+/// eye, tie-broken deterministically by [`BodyId`].
+#[must_use]
+pub fn partition_visible_bodies(scene: &CadScene) -> (Vec<BodyId>, Vec<BodyId>) {
+    let mut opaque = Vec::new();
+    let mut translucent: Vec<(f64, BodyId)> = Vec::new();
+
+    for (&body_id, body) in &scene.bodies {
+        if !body.visible {
+            continue;
+        }
+        let xray_sel =
+            scene.selection.xray_selected && scene.selection.selected_bodies.contains(&body_id);
+        if body.material.opacity < 0.99 || xray_sel {
+            let center = body_aabb_center(body);
+            let d = sub3(center, scene.camera.eye);
+            let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            translucent.push((dist_sq, body_id));
+        } else {
+            opaque.push(body_id);
+        }
+    }
+
+    translucent.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let translucent_ids = translucent.into_iter().map(|(_, id)| id).collect();
+    (opaque, translucent_ids)
+}
+
+fn body_aabb_center(body: &SceneBody) -> [f64; 3] {
+    if body.mesh.welded_positions.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for &p in &body.mesh.welded_positions {
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k]);
+            bmax[k] = bmax[k].max(p[k]);
+        }
+    }
+    [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ]
+}
 
 /// Alias for [`WgpuViewportPipeline`] matching interactive GPU viewport terminology.
 pub type GpuViewport = WgpuViewportPipeline;
@@ -82,14 +143,20 @@ pub struct WgpuViewportPipeline {
     pub section_cap_shader: wgpu::ShaderModule,
     /// Compiled 2D/3D overlay and colorbar WGSL shader module.
     pub overlay_shader: wgpu::ShaderModule,
+    /// Compiled dashed occluded back-edge WGSL shader module for [`ShadingMode::HiddenLine`].
+    pub hidden_edge_shader: wgpu::ShaderModule,
     /// Bind group layout binding [`FrameUniforms`], [`GpuBodyStyle`], [`GpuSelectedFace`], and [`GridUniforms`].
     pub bind_group_layout: wgpu::BindGroupLayout,
     /// Shared pipeline layout for main surface, edge, and grid passes.
     pub pipeline_layout: wgpu::PipelineLayout,
-    /// Surface triangle pipeline (`vs_main` / `fs_main`).
+    /// Opaque surface triangle pipeline (`vs_main` / `fs_main`, `depth_write_enabled: true`).
     pub surface_pipeline: wgpu::RenderPipeline,
+    /// Translucent surface triangle pipeline (`vs_main` / `fs_main`, `depth_write_enabled: false`, alpha blending).
+    pub translucent_surface_pipeline: wgpu::RenderPipeline,
     /// Depth-biased sharp edge line pipeline (`vs_edge` / `fs_edge`).
     pub edge_pipeline: wgpu::RenderPipeline,
+    /// Dashed occluded back-edge line pipeline (`vs_hidden_edge` / `fs_hidden_edge`, `CompareFunction::Greater`).
+    pub hidden_edge_pipeline: wgpu::RenderPipeline,
     /// Workplane-aligned infinite grid pipeline (`vs_grid` / `fs_grid`).
     pub grid_pipeline: wgpu::RenderPipeline,
     /// Soft ground-plane contact shadow pipeline (`vs_shadow` / `fs_shadow`).
@@ -127,8 +194,12 @@ pub struct WgpuViewportPipeline {
     ssao_bind_group_layout: wgpu::BindGroupLayout,
     ssao_bind_group: Option<wgpu::BindGroup>,
     overlay_bind_group: wgpu::BindGroup,
+    color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     sample_count: u32,
+    msaa_color_texture: Option<wgpu::Texture>,
+    msaa_color_view: Option<wgpu::TextureView>,
+    msaa_size: (u32, u32),
     depth_texture: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
     depth_size: (u32, u32),
@@ -167,6 +238,10 @@ impl WgpuViewportPipeline {
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("calibr_cad_overlay_shader"),
             source: wgpu::ShaderSource::Wgsl(OVERLAY_WGSL_SHADER.into()),
+        });
+        let hidden_edge_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("calibr_cad_hidden_edge_shader"),
+            source: wgpu::ShaderSource::Wgsl(HIDDEN_EDGE_WGSL_SHADER.into()),
         });
 
         let uniform_size = std::mem::size_of::<FrameUniforms>() as u64;
@@ -278,7 +353,7 @@ impl WgpuViewportPipeline {
                 immediate_size: 0,
             });
 
-        let samples = sample_count.max(1);
+        let samples = normalize_sample_count(sample_count);
         let alpha_target = [Some(wgpu::ColorTargetState {
             format: color_format,
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -294,7 +369,20 @@ impl WgpuViewportPipeline {
             "fs_main",
             &[Some(Self::vertex_layout())],
             wgpu::PrimitiveTopology::TriangleList,
-            Some((depth_format, true)),
+            Some((depth_format, true, wgpu::CompareFunction::LessEqual)),
+            samples,
+            &alpha_target,
+        );
+        let translucent_surface_pipeline = build_pipeline(
+            device,
+            "calibr_cad_translucent_surface_pipeline",
+            &pipeline_layout,
+            &shader,
+            "vs_main",
+            "fs_main",
+            &[Some(Self::vertex_layout())],
+            wgpu::PrimitiveTopology::TriangleList,
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
             samples,
             &alpha_target,
         );
@@ -307,7 +395,20 @@ impl WgpuViewportPipeline {
             "fs_edge",
             &[Some(Self::edge_vertex_layout())],
             wgpu::PrimitiveTopology::LineList,
-            Some((depth_format, false)),
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
+            samples,
+            &alpha_target,
+        );
+        let hidden_edge_pipeline = build_pipeline(
+            device,
+            "calibr_cad_hidden_edge_pipeline",
+            &pipeline_layout,
+            &hidden_edge_shader,
+            "vs_hidden_edge",
+            "fs_hidden_edge",
+            &[Some(Self::edge_vertex_layout())],
+            wgpu::PrimitiveTopology::LineList,
+            Some((depth_format, false, wgpu::CompareFunction::Greater)),
             samples,
             &alpha_target,
         );
@@ -320,7 +421,7 @@ impl WgpuViewportPipeline {
             "fs_grid",
             &[],
             wgpu::PrimitiveTopology::TriangleList,
-            Some((depth_format, false)),
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
             samples,
             &alpha_target,
         );
@@ -333,7 +434,7 @@ impl WgpuViewportPipeline {
             "fs_shadow",
             &[],
             wgpu::PrimitiveTopology::TriangleList,
-            Some((depth_format, false)),
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
             samples,
             &alpha_target,
         );
@@ -346,7 +447,7 @@ impl WgpuViewportPipeline {
             "fs_section_cap",
             &[Some(Self::section_cap_vertex_layout())],
             wgpu::PrimitiveTopology::TriangleList,
-            Some((depth_format, true)),
+            Some((depth_format, true, wgpu::CompareFunction::LessEqual)),
             samples,
             &alpha_target,
         );
@@ -359,7 +460,7 @@ impl WgpuViewportPipeline {
             "fs_section_outline",
             &[Some(Self::section_cap_vertex_layout())],
             wgpu::PrimitiveTopology::LineList,
-            Some((depth_format, false)),
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
             samples,
             &alpha_target,
         );
@@ -385,7 +486,7 @@ impl WgpuViewportPipeline {
             "fs_overlay",
             &[Some(Self::overlay_3d_vertex_layout())],
             wgpu::PrimitiveTopology::LineList,
-            Some((depth_format, false)),
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
             samples,
             &alpha_target,
         );
@@ -496,10 +597,13 @@ impl WgpuViewportPipeline {
             shadow_shader,
             section_cap_shader,
             overlay_shader,
+            hidden_edge_shader,
             bind_group_layout,
             pipeline_layout,
             surface_pipeline,
+            translucent_surface_pipeline,
             edge_pipeline,
+            hidden_edge_pipeline,
             grid_pipeline,
             shadow_pipeline,
             section_cap_pipeline,
@@ -521,8 +625,12 @@ impl WgpuViewportPipeline {
             ssao_bind_group_layout,
             ssao_bind_group: None,
             overlay_bind_group,
+            color_format,
             depth_format,
             sample_count: samples,
+            msaa_color_texture: None,
+            msaa_color_view: None,
+            msaa_size: (0, 0),
             depth_texture: None,
             depth_view: None,
             depth_size: (0, 0),
@@ -619,6 +727,44 @@ impl WgpuViewportPipeline {
     #[inline]
     pub fn write_uniforms(&self, queue: &wgpu::Queue, uniforms: &FrameUniforms) {
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(uniforms));
+    }
+
+    /// Returns the active MSAA sample count (`1` or `4`).
+    #[inline]
+    #[must_use]
+    pub const fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    /// Ensures the internal multisampled color attachment matches `width x height` when `sample_count == 4`.
+    pub fn ensure_msaa_color_texture(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if self.sample_count <= 1 {
+            self.msaa_color_texture = None;
+            self.msaa_color_view = None;
+            self.msaa_size = (0, 0);
+            return;
+        }
+        if self.msaa_size == (width, height) && self.msaa_color_view.is_some() {
+            return;
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("calibr_cad_msaa_color_texture"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: self.sample_count,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.msaa_color_texture = Some(tex);
+        self.msaa_color_view = Some(view);
+        self.msaa_size = (width, height);
     }
 
     /// Ensures the internal `Depth32Float` attachment matches `width x height` and updates the SSAO bind group.
@@ -868,6 +1014,7 @@ impl WgpuViewportPipeline {
             return Err(ViewError::InvalidViewport(width, height));
         }
 
+        self.ensure_msaa_color_texture(device, width, height);
         self.ensure_depth_texture(device, width, height);
         self.sync_scene_buffers(device, queue, scene);
 
@@ -942,12 +1089,13 @@ impl WgpuViewportPipeline {
             ))
         };
 
-        // Build 3D overlay line buffer (sketch/measure/load arrows).
-        let overlay_3d_buf = if overlay_3d_lines.is_empty() {
+        // Build 3D overlay line buffer (scene.overlays + caller-supplied sketch/measure/load arrows).
+        let total_3d_lines = scene.overlays.len() + overlay_3d_lines.len();
+        let overlay_3d_buf = if total_3d_lines == 0 {
             None
         } else {
-            let mut verts = Vec::with_capacity(overlay_3d_lines.len() * 2);
-            for seg in overlay_3d_lines {
+            let mut verts = Vec::with_capacity(total_3d_lines * 2);
+            for seg in scene.overlays.iter().chain(overlay_3d_lines.iter()) {
                 verts.push(GpuOverlayVertex3d {
                     position: [
                         (seg.start[0] - self.rte_origin[0]) as f32,
@@ -1017,19 +1165,33 @@ impl WgpuViewportPipeline {
         let Some(depth_view) = self.depth_view.as_ref() else {
             return Err(ViewError::InvalidViewport(width, height));
         };
+        let (opaque_bodies, translucent_bodies) = partition_visible_bodies(scene);
+        let run_ssao = scene.enable_ssao && self.ssao_bind_group.is_some();
+        let run_hud = hud_quad_buf.is_some() || hud_line_buf.is_some();
+        let run_post = run_ssao || run_hud;
+
+        let (pass1_color_view, pass1_resolve_target) = if self.sample_count > 1 {
+            let Some(msaa_view) = self.msaa_color_view.as_ref() else {
+                return Err(ViewError::InvalidViewport(width, height));
+            };
+            (msaa_view, if run_post { None } else { Some(target_view) })
+        } else {
+            (target_view, None)
+        };
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("calibr_cad_render_encoder"),
         });
 
-        // Pass 1: 3D Scene (surfaces, analytical section caps, sharp edges, ground shadow, grid, 3D overlays).
+        // Pass 1: 3D Scene (opaque surfaces, section caps, hidden/visible edges, translucent surfaces,
+        // ground shadow, infinite grid, and 3D overlay lines).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("calibr_cad_3d_render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
+                    view: pass1_color_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: pass1_resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_color),
                         store: wgpu::StoreOp::Store,
@@ -1050,12 +1212,9 @@ impl WgpuViewportPipeline {
 
             pass.set_bind_group(0, &self.bind_group, &[]);
 
-            // 1a. Shaded / PBR / FEA / wireframe / analysis surface pass per visible body.
+            // 1a. Pass 1 opaque shaded / PBR / FEA / wireframe / analysis surfaces (depth write ON).
             pass.set_pipeline(&self.surface_pipeline);
-            for (&body_id, body) in &scene.bodies {
-                if !body.visible {
-                    continue;
-                }
+            for &body_id in &opaque_bodies {
                 if let Some(gpu_buf) = self.body_buffers.get(&body_id)
                     && gpu_buf.index_count > 0
                 {
@@ -1088,7 +1247,22 @@ impl WgpuViewportPipeline {
                 pass.set_bind_group(0, &self.bind_group, &[]);
             }
 
-            // 1c. Depth-biased B-Rep crease edge line-list pass.
+            // 1c. Dashed occluded back-edges (HiddenLine only) + crisp visible B-Rep crease edges.
+            if scene.shading == ShadingMode::HiddenLine {
+                pass.set_pipeline(&self.hidden_edge_pipeline);
+                for (&body_id, body) in &scene.bodies {
+                    if !body.visible {
+                        continue;
+                    }
+                    if let Some(gpu_buf) = self.body_buffers.get(&body_id)
+                        && let Some(edge_buf) = gpu_buf.edge_buffer.as_ref()
+                        && gpu_buf.edge_vertex_count > 0
+                    {
+                        pass.set_vertex_buffer(0, edge_buf.slice(..));
+                        pass.draw(0..gpu_buf.edge_vertex_count, 0..1);
+                    }
+                }
+            }
             let draw_edges = matches!(
                 scene.shading,
                 ShadingMode::ShadedWithEdges | ShadingMode::HiddenLine | ShadingMode::Wireframe
@@ -1109,7 +1283,24 @@ impl WgpuViewportPipeline {
                 }
             }
 
-            // 1d. Soft ground-plane contact shadow pass under the scene AABB.
+            // 1d. Pass 2 translucent / X-ray bodies (depth write OFF, back-to-front alpha blending).
+            if !translucent_bodies.is_empty() {
+                pass.set_pipeline(&self.translucent_surface_pipeline);
+                for &body_id in &translucent_bodies {
+                    if let Some(gpu_buf) = self.body_buffers.get(&body_id)
+                        && gpu_buf.index_count > 0
+                    {
+                        pass.set_vertex_buffer(0, gpu_buf.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            gpu_buf.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        pass.draw_indexed(0..gpu_buf.index_count, 0, 0..1);
+                    }
+                }
+            }
+
+            // 1e. Soft ground-plane contact shadow pass under the scene AABB.
             if scene.enable_ground_shadow {
                 pass.set_bind_group(0, &self.shadow_bind_group, &[]);
                 pass.set_pipeline(&self.shadow_pipeline);
@@ -1117,13 +1308,13 @@ impl WgpuViewportPipeline {
                 pass.set_bind_group(0, &self.bind_group, &[]);
             }
 
-            // 1e. Workplane-aligned infinite metric grid pass (depth-tested against geometry).
+            // 1f. Workplane-aligned infinite metric grid pass (depth-tested against geometry).
             if scene.show_grid {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.draw(0..3, 0..1);
             }
 
-            // 1f. 3D overlay lines (sketch/measure/load arrows).
+            // 1g. 3D overlay lines (sketch/measure/load arrows).
             if let Some((ref buf, count)) = overlay_3d_buf
                 && count > 0
             {
@@ -1135,15 +1326,21 @@ impl WgpuViewportPipeline {
         }
 
         // Pass 2: Screen-Space Ambient Occlusion (SSAO) depth post-pass + 2D HUD overlays/colorbar.
-        let run_ssao = scene.enable_ssao && self.ssao_bind_group.is_some();
-        let run_hud = hud_quad_buf.is_some() || hud_line_buf.is_some();
-        if run_ssao || run_hud {
+        if run_post {
+            let (post_color_view, post_resolve_target) = if self.sample_count > 1 {
+                let Some(msaa_view) = self.msaa_color_view.as_ref() else {
+                    return Err(ViewError::InvalidViewport(width, height));
+                };
+                (msaa_view, Some(target_view))
+            } else {
+                (target_view, None)
+            };
             let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("calibr_cad_post_hud_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
+                    view: post_color_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: post_resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -1221,7 +1418,7 @@ fn build_pipeline(
     fs_entry: &str,
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     topology: wgpu::PrimitiveTopology,
-    depth: Option<(wgpu::TextureFormat, bool)>,
+    depth: Option<(wgpu::TextureFormat, bool, wgpu::CompareFunction)>,
     sample_count: u32,
     targets: &[Option<wgpu::ColorTargetState>],
 ) -> wgpu::RenderPipeline {
@@ -1243,10 +1440,10 @@ fn build_pipeline(
             polygon_mode: wgpu::PolygonMode::Fill,
             conservative: false,
         },
-        depth_stencil: depth.map(|(format, write_enabled)| wgpu::DepthStencilState {
+        depth_stencil: depth.map(|(format, write_enabled, compare)| wgpu::DepthStencilState {
             format,
             depth_write_enabled: Some(write_enabled),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: Some(compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1456,6 +1653,7 @@ mod tests {
             ("shadow.wgsl", SHADOW_WGSL_SHADER),
             ("section_cap.wgsl", SECTION_CAP_WGSL_SHADER),
             ("overlay.wgsl", OVERLAY_WGSL_SHADER),
+            ("hidden_edge.wgsl", HIDDEN_EDGE_WGSL_SHADER),
         ];
         for (name, src) in shaders {
             validate_wgsl_module(name, src)?;
@@ -1568,12 +1766,146 @@ mod tests {
 
         let (hud_quads, hud_lines) =
             build_overlay_2d_geometry(&scene, None, 1280, 720, ThemeMode::Dark);
-        // Card bg (6) + gradient bar (6) + SF badge (6) = 18 quad vertices.
-        assert_eq!(hud_quads.len(), 18);
+        // Includes corner triad, ViewCube, colorbar card + gradient + ticks + 5x7 bitmap-quad text.
+        assert!(hud_quads.len() > 200);
+        assert_eq!(hud_quads.len() % 3, 0);
         assert!(hud_quads.iter().any(|v| (v.scalar_t - 1.0).abs() < 1e-6));
         assert!(hud_quads.iter().any(|v| v.scalar_t.abs() < 1e-6));
-        // Card border (8) + bar border (8) + 5 tick marks (10) + SF border (8) = 34 line vertices.
-        assert_eq!(hud_lines.len(), 34);
+        assert_eq!(hud_lines.len() % 2, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn build_scene_overlays_gpu_emits_3d_lines_triad_viewcube_and_colorbar_text() {
+        let mut scene = CadScene::new();
+        scene.show_triad = true;
+        scene.show_viewcube = true;
+        scene.scalar_legend = Some(ScalarColorbar {
+            title: "VON MISES".to_string(),
+            unit: "MPa".to_string(),
+            min_val: 0.0,
+            max_val: 240.0,
+            safety_factor: Some(1.65),
+        });
+        scene.overlays.push(GpuOverlayLine3d {
+            start: [0.0, 0.0, 0.0],
+            end: [0.0, 0.0, 25.0],
+            color: [0.98, 0.32, 0.24, 1.0],
+        });
+        scene.overlays.push(GpuOverlayLine3d {
+            start: [10.0, 0.0, 0.0],
+            end: [10.0, 15.0, 0.0],
+            color: [0.18, 0.78, 0.45, 1.0],
+        });
+
+        let cam = scene.camera;
+        let (verts_3d, verts_2d) = build_scene_overlays_gpu(&scene, &cam, 1280, 720);
+
+        // 2 3D line segments -> 4 vertices.
+        assert_eq!(verts_3d.len(), 4);
+        assert_eq!(verts_3d[1].position, [0.0, 0.0, 25.0]);
+        assert_eq!(verts_3d[3].position, [10.0, 15.0, 0.0]);
+
+        // 2D vertices must be triangles (multiple of 3) and contain:
+        // - RGB triad vertices near bottom-left (x < 100, y > 620)
+        // - ViewCube vertices near top-right (x > 1180, y < 100)
+        // - Colorbar gradient (scalar_t == 1.0 and 0.0) + bitmap-quad text labels (MAX/MIN/SF)
+        assert_eq!(verts_2d.len() % 3, 0);
+        assert!(verts_2d.len() > 400);
+
+        let has_red_triad = verts_2d.iter().any(|v| {
+            v.pos_px[0] < 100.0 && v.pos_px[1] > 620.0 && v.color[0] > 0.8 && v.color[1] < 0.4
+        });
+        let has_green_triad = verts_2d.iter().any(|v| {
+            v.pos_px[0] < 100.0 && v.pos_px[1] > 620.0 && v.color[1] > 0.7 && v.color[0] < 0.4
+        });
+        let has_blue_triad = verts_2d.iter().any(|v| {
+            v.pos_px[0] < 100.0 && v.pos_px[1] > 620.0 && v.color[2] > 0.8 && v.color[0] < 0.4
+        });
+        assert!(has_red_triad, "expected red X triad vertices");
+        assert!(has_green_triad, "expected green Y triad vertices");
+        assert!(has_blue_triad, "expected blue Z triad vertices");
+
+        let has_viewcube = verts_2d
+            .iter()
+            .any(|v| v.pos_px[0] > 1180.0 && v.pos_px[1] < 100.0);
+        assert!(has_viewcube, "expected top-right ViewCube vertices");
+
+        assert!(verts_2d.iter().any(|v| (v.scalar_t - 1.0).abs() < 1e-6));
+        assert!(verts_2d.iter().any(|v| v.scalar_t.abs() < 1e-6));
+
+        // Compare colorbar vertex count with vs without legend to confirm text quads are emitted.
+        let mut scene_no_legend = scene.clone();
+        scene_no_legend.scalar_legend = None;
+        let (_, verts_2d_no_legend) = build_scene_overlays_gpu(&scene_no_legend, &cam, 1280, 720);
+        // Colorbar card + gradient + borders + ticks + 5x7 text ("VON MISES (MPa)", MAX, MIN, SF)
+        // must contribute well over 200 vertices beyond the 18 base card/bar/badge quad vertices.
+        assert!(verts_2d.len() > verts_2d_no_legend.len() + 200);
+    }
+
+    #[test]
+    fn msaa_sample_count_and_opaque_translucent_body_partitioning() -> Result<(), ViewError> {
+        // MSAA sample count normalization supports 1x and 4x.
+        assert_eq!(normalize_sample_count(0), 1);
+        assert_eq!(normalize_sample_count(1), 1);
+        assert_eq!(normalize_sample_count(2), 1);
+        assert_eq!(normalize_sample_count(4), 4);
+        assert_eq!(normalize_sample_count(8), 4);
+
+        let mut model = BrepModel::new();
+        let s1 = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let s2 = model.make_box([20.0, 0.0, 0.0], [30.0, 10.0, 10.0])?;
+        let s3 = model.make_box([50.0, 0.0, 0.0], [60.0, 10.0, 10.0])?;
+        let s4 = model.make_box([80.0, 0.0, 0.0], [90.0, 10.0, 10.0])?;
+
+        let mut scene = CadScene::new();
+        scene.camera.eye = [0.0, 0.0, 100.0];
+        scene.add_solid(
+            BodyId(1),
+            "OpaqueSteel",
+            &model,
+            s1,
+            TessellationLod::Fine,
+            DisplayMaterial::steel(),
+        )?;
+        scene.add_solid(
+            BodyId(2),
+            "NearGlass",
+            &model,
+            s2,
+            TessellationLod::Fine,
+            DisplayMaterial::translucent_xray(),
+        )?;
+        scene.add_solid(
+            BodyId(3),
+            "FarGlass",
+            &model,
+            s3,
+            TessellationLod::Fine,
+            DisplayMaterial::translucent_xray(),
+        )?;
+        scene.add_solid(
+            BodyId(4),
+            "XraySelected",
+            &model,
+            s4,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene.selection.selected_bodies.insert(BodyId(4));
+        scene.selection.xray_selected = true;
+
+        let (opaque, translucent) = partition_visible_bodies(&scene);
+        assert_eq!(opaque, vec![BodyId(1)]);
+        // Back-to-front order from eye at [0, 0, 100]: Body 4 (x~85), Body 3 (x~55), Body 2 (x~25).
+        assert_eq!(translucent, vec![BodyId(4), BodyId(3), BodyId(2)]);
+
+        // Hidden bodies are excluded from both passes.
+        if let Some(b) = scene.bodies.get_mut(&BodyId(1)) {
+            b.visible = false;
+        }
+        let (opaque_after, _) = partition_visible_bodies(&scene);
+        assert!(opaque_after.is_empty());
         Ok(())
     }
 }

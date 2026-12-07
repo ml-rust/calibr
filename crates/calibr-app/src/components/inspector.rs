@@ -1,10 +1,11 @@
 //! Context-sensitive Right Inspector (`260 px`, hidden when idle or `ExportModal`)
 //! for Feature Edit, Direct Edit, STEP Healing, Measurement, CST Diff, Error Detail, and Model Store.
 
+use calibr::sim::ElementOrder;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{InspectorPanel, StudioState};
+use crate::state::{InspectorPanel, SimSetupState, StudioState};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Right contextual inspector panel (`260 px`).
@@ -12,7 +13,10 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-    let panel = state.read().inspector.clone();
+    let (panel, sim_setup) = {
+        let app = state.read();
+        (app.inspector.clone(), app.sim_setup.clone())
+    };
 
     if !panel.is_docked() {
         return rsx! {};
@@ -26,6 +30,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::Measure(_) => "Measurement Probe".to_string(),
         InspectorPanel::CstDiff { .. } => "CST Revision Diff".to_string(),
         InspectorPanel::ModelStoreDrawer { .. } => "Topology & Store".to_string(),
+        InspectorPanel::SimSetup => "FEA Simulation Setup".to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -310,6 +315,223 @@ pub fn Inspector() -> Element {
                             div { class: "inspector-card",
                                 for entry in undo_entries.iter().take(8) {
                                     div { class: "field-label mono", "{entry}" }
+                                }
+                            }
+                        }
+                    },
+                    InspectorPanel::SimSetup => rsx! {
+                        div { class: "chip-row",
+                            button {
+                                class: if sim_setup.material_name.contains("6061") {
+                                    "mode-chip active"
+                                } else {
+                                    "mode-chip"
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let prev_order = app.sim_setup.element_order;
+                                    let prev_fix = app.sim_setup.fixed_set.clone();
+                                    let prev_load = app.sim_setup.load_set.clone();
+                                    let prev_f = app.sim_setup.load_force_n;
+                                    app.sim_setup = SimSetupState::al_6061();
+                                    app.sim_setup.element_order = prev_order;
+                                    app.sim_setup.fixed_set = prev_fix;
+                                    app.sim_setup.load_set = prev_load;
+                                    app.sim_setup.load_force_n = prev_f;
+                                },
+                                "Al 6061"
+                            }
+                            button {
+                                class: if sim_setup.material_name.contains("Steel") {
+                                    "mode-chip active"
+                                } else {
+                                    "mode-chip"
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let prev_order = app.sim_setup.element_order;
+                                    let prev_fix = app.sim_setup.fixed_set.clone();
+                                    let prev_load = app.sim_setup.load_set.clone();
+                                    let prev_f = app.sim_setup.load_force_n;
+                                    app.sim_setup = SimSetupState::steel_1045();
+                                    app.sim_setup.element_order = prev_order;
+                                    app.sim_setup.fixed_set = prev_fix;
+                                    app.sim_setup.load_set = prev_load;
+                                    app.sim_setup.load_force_n = prev_f;
+                                },
+                                "Steel 1045"
+                            }
+                            button {
+                                class: if sim_setup.material_name.contains("Ti-") {
+                                    "mode-chip active"
+                                } else {
+                                    "mode-chip"
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let prev_order = app.sim_setup.element_order;
+                                    let prev_fix = app.sim_setup.fixed_set.clone();
+                                    let prev_load = app.sim_setup.load_set.clone();
+                                    let prev_f = app.sim_setup.load_force_n;
+                                    app.sim_setup = SimSetupState::ti_6al_4v();
+                                    app.sim_setup.element_order = prev_order;
+                                    app.sim_setup.fixed_set = prev_fix;
+                                    app.sim_setup.load_set = prev_load;
+                                    app.sim_setup.load_force_n = prev_f;
+                                },
+                                "Ti-6Al-4V"
+                            }
+                        }
+                        div { class: "chip-row",
+                            button {
+                                class: if sim_setup.element_order == ElementOrder::Tet4 {
+                                    "mode-chip active"
+                                } else {
+                                    "mode-chip"
+                                },
+                                onclick: move |_| {
+                                    state.write().sim_setup.element_order = ElementOrder::Tet4;
+                                },
+                                "Tet4"
+                            }
+                            button {
+                                class: if sim_setup.element_order == ElementOrder::Tet10Straight {
+                                    "mode-chip active"
+                                } else {
+                                    "mode-chip"
+                                },
+                                onclick: move |_| {
+                                    state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
+                                },
+                                "Tet10"
+                            }
+                        }
+                        div { class: "inspector-card",
+                            div { class: "field-row",
+                                span { class: "field-label", "Material" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.material_name}",
+                                    oninput: move |evt: FormEvent| {
+                                        state.write().sim_setup.material_name = evt.value();
+                                    },
+                                }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "E (MPa)" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.youngs_modulus_mpa:.0}",
+                                    oninput: move |evt: FormEvent| {
+                                        if let Ok(v) = evt.value().trim().parse::<f64>()
+                                            && v > 0.0
+                                        {
+                                            state.write().sim_setup.youngs_modulus_mpa = v;
+                                        }
+                                    },
+                                }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Poisson ν" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.poissons_ratio:.3}",
+                                    oninput: move |evt: FormEvent| {
+                                        if let Ok(v) = evt.value().trim().parse::<f64>()
+                                            && (0.01..0.49).contains(&v)
+                                        {
+                                            state.write().sim_setup.poissons_ratio = v;
+                                        }
+                                    },
+                                }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Yield (MPa)" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.yield_mpa:.1}",
+                                    oninput: move |evt: FormEvent| {
+                                        if let Ok(v) = evt.value().trim().parse::<f64>()
+                                            && v > 0.0
+                                        {
+                                            state.write().sim_setup.yield_mpa = v;
+                                        }
+                                    },
+                                }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Fixed Set" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.fixed_set}",
+                                    oninput: move |evt: FormEvent| {
+                                        let mut app = state.write();
+                                        app.sim_setup.fixed_set = evt.value();
+                                        app.update_sim_overlay_arrows();
+                                        app.bump_sketch_revision();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Load Set" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.load_set}",
+                                    oninput: move |evt: FormEvent| {
+                                        let mut app = state.write();
+                                        app.sim_setup.load_set = evt.value();
+                                        app.update_sim_overlay_arrows();
+                                        app.bump_sketch_revision();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Force Fz (N)" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{sim_setup.load_force_n[2]:.1}",
+                                    oninput: move |evt: FormEvent| {
+                                        if let Ok(v) = evt.value().trim().parse::<f64>() {
+                                            let mut app = state.write();
+                                            app.sim_setup.load_force_n[2] = v;
+                                            app.update_sim_overlay_arrows();
+                                            app.bump_sketch_revision();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                }
+                            }
+                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                                button {
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.sim_generate_mesh() {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Mesh"
+                                }
+                                button {
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.run_live_fea() {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Run FEA"
                                 }
                             }
                         }

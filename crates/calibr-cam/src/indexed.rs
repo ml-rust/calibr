@@ -567,6 +567,7 @@ mod tests {
         for dialect in [
             PostDialect::Fanuc,
             PostDialect::Haas,
+            PostDialect::Siemens,
             PostDialect::LinuxCnc,
             PostDialect::Grbl,
         ] {
@@ -581,19 +582,33 @@ mod tests {
             assert!(summary.has_percent_framing);
             assert!(summary.has_program_end);
             assert!(summary.has_safe_retract);
-            assert!(
-                gcode.contains("A30.000 B45.000 C15.000"),
-                "dialect {dialect:?} missing rotary A/B/C positioning block"
-            );
-            if dialect != PostDialect::Grbl {
-                assert!(
-                    summary.g_codes.contains("G68.2"),
-                    "dialect {dialect:?} missing G68.2 tilted workplane activation"
-                );
-                assert!(
-                    summary.g_codes.contains("G69"),
-                    "dialect {dialect:?} missing G69 tilted workplane cancel"
-                );
+            match dialect {
+                PostDialect::Fanuc | PostDialect::Haas => {
+                    assert!(
+                        summary.g_codes.contains("G68.2"),
+                        "dialect {dialect:?} missing G68.2 tilted workplane activation"
+                    );
+                    assert!(
+                        summary.g_codes.contains("G53.1"),
+                        "dialect {dialect:?} missing G53.1 tilted workplane orientation"
+                    );
+                    assert!(
+                        summary.g_codes.contains("G69"),
+                        "dialect {dialect:?} missing G69 tilted workplane cancel"
+                    );
+                    assert!(gcode.contains("A30.000 B45.000 C15.000"));
+                }
+                PostDialect::Siemens => {
+                    assert!(gcode.contains("CYCLE800(1,\"TABLE\",100000,57,"));
+                    assert!(gcode.contains("CYCLE800()"));
+                }
+                PostDialect::LinuxCnc => {
+                    assert!(gcode.contains("G10 L2 P1"));
+                    assert!(gcode.contains("A30.000 B45.000 C15.000"));
+                }
+                PostDialect::Grbl => {
+                    assert!(gcode.contains("A30.000 B45.000 C15.000"));
+                }
             }
         }
         Ok(())

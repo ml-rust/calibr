@@ -35,7 +35,9 @@ pub use multiphysics::{
     solve_contact_static, solve_tet_elastoplastic,
 };
 pub use nonlinear::{
-    ContactPlane, ContactResult, ElastoPlasticResult, NonlinearSolverConfig, solve_tet_contact,
+    ContactPlane, ContactResult, ElastoPlasticResult, NonlinearSolverConfig,
+    PlasticMaterial as NonlinearPlasticMaterial, solve_tet_contact,
+    solve_tet_elastoplastic as solve_tet_elastoplastic_nonlinear,
 };
 pub use tolerance::{
     DistributionKind, MonteCarloResult, RssResult, StackDimension, StackSpec, compute_rss,

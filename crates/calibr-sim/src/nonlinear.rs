@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{
     CsrBuilder, SimError, check_finite_slice, check_float_dtype, dot3, norm3, scale3,
-    solve_spd_csr_numr, sub3,
+    solve_spd_csr_with_preconditioner, sub3,
 };
 use crate::fea::{
-    DirichletBc, IsotropicMaterial, NodalLoad, SurfaceTraction, add_bt_d_b,
+    DirichletBc, IsotropicMaterial, NodalLoad, SparsePreconditioner, SurfaceTraction, add_bt_d_b,
     assemble_structural_loads, assemble_tet_stiffness_csr, b_matrix_at_grads,
     check_boundary_conditions, collect_dirichlet_maps, gather_elem_u, partition_structural_dofs,
     recover_tet_stresses, tet4_linear_grads, validate_mesh_for_fea, von_mises_stress,
@@ -63,6 +63,9 @@ pub struct NonlinearSolverConfig {
     pub max_newton_iterations: usize,
     /// Relative free-DOF equilibrium residual tolerance (`> 0`).
     pub tolerance: f64,
+    /// Sparse preconditioner passed to `numr` conjugate gradient for tangent solves.
+    #[serde(default)]
+    pub preconditioner: SparsePreconditioner,
 }
 
 impl Default for NonlinearSolverConfig {
@@ -71,6 +74,7 @@ impl Default for NonlinearSolverConfig {
             load_steps: 10,
             max_newton_iterations: 25,
             tolerance: 1e-8,
+            preconditioner: SparsePreconditioner::Jacobi,
         }
     }
 }
@@ -482,7 +486,17 @@ where
 
             let k_t = k_builder.build();
             let k_ff = k_t.extract_principal_submatrix(&free, &global_to_free);
-            let du_f = solve_spd_csr_numr::<R>(client, &k_ff, &rhs_f, dtype)?;
+            let linear_tol = (config.tolerance * 1e-2).clamp(1e-12, 1e-6);
+            let linear_max_iter = (free.len() * 4).clamp(2_000, 12_000);
+            let du_f = solve_spd_csr_with_preconditioner::<R>(
+                client,
+                &k_ff,
+                &rhs_f,
+                config.preconditioner.to_numr(),
+                linear_tol,
+                linear_max_iter,
+                dtype,
+            )?;
             check_finite_slice(&du_f, "elastoplastic Newton-Raphson increment")?;
             for (&g, &du) in free.iter().zip(du_f.iter()) {
                 full_u[g] += du;
@@ -642,7 +656,17 @@ where
 
         let k_t = k_builder.build();
         let k_ff = k_t.extract_principal_submatrix(&free, &global_to_free);
-        let du_f = solve_spd_csr_numr::<R>(client, &k_ff, &rhs_f, dtype)?;
+        let linear_tol = (config.tolerance * 1e-2).clamp(1e-12, 1e-6);
+        let linear_max_iter = (free.len() * 4).clamp(2_000, 12_000);
+        let du_f = solve_spd_csr_with_preconditioner::<R>(
+            client,
+            &k_ff,
+            &rhs_f,
+            config.preconditioner.to_numr(),
+            linear_tol,
+            linear_max_iter,
+            dtype,
+        )?;
         check_finite_slice(&du_f, "contact Newton-Raphson increment")?;
         for (&g, &du) in free.iter().zip(du_f.iter()) {
             full_u[g] += du;
@@ -847,6 +871,7 @@ mod tests {
             load_steps: 8,
             max_newton_iterations: 20,
             tolerance: 1e-9,
+            ..NonlinearSolverConfig::default()
         };
 
         // 1. Below yield: exact linear-elastic response with eps_p == 0.0.
@@ -965,6 +990,7 @@ mod tests {
             load_steps: 1,
             max_newton_iterations: 20,
             tolerance: 1e-10,
+            ..NonlinearSolverConfig::default()
         };
 
         let res = solve_tet_contact::<CpuRuntime>(

@@ -8,10 +8,10 @@ use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scen
 use anyrender_vello_gpu::wgpu;
 use blitz_dom::node::ComputedStyles;
 use calibr::model::LifecycleState;
-use calibr::sketch::{IconCullConfig, Sketch2d};
+use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind};
 use calibr::view::{
-    CadScene, MeasurePrecision, MeasureResult, OverlayPrimitive, OverlayScene, RenderConfig,
-    ThemeMode, ThemePalette, WgpuViewportPipeline, render_scene,
+    CadScene, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive, OverlayScene,
+    RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline, render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -79,6 +79,8 @@ pub struct ViewportSnapshot {
     pub colored_callouts: Vec<(WorldCallout, [f32; 4])>,
     /// World-space dashed witness line segments.
     pub witness_lines: Vec<([f64; 3], [f64; 3], [f32; 4])>,
+    /// Active 3D world-space colored overlay lines (sketch, measure, and FEA load/support arrows).
+    pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
     /// Monotonic revision counter bumped on every visual change.
     pub scene_revision: u64,
     /// Monotonic revision counter bumped when 2D sketch/overlay geometry changes.
@@ -105,6 +107,7 @@ impl ViewportSnapshot {
             world_callouts: state.world_callouts.clone(),
             colored_callouts: state.colored_callouts.clone(),
             witness_lines: state.witness_lines.clone(),
+            overlay_3d_lines: state.overlay_3d_lines.clone(),
             scene_revision: state.scene_revision,
             sketch_revision: state.sketch_revision,
         }
@@ -252,6 +255,80 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
     combined
 }
 
+/// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
+/// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overlay`.
+fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
+    let mut lines = snap.overlay_3d_lines.clone();
+
+    for &(wa, wb, color) in &snap.witness_lines {
+        lines.push(GpuOverlayLine3d {
+            start: wa,
+            end: wb,
+            color,
+        });
+    }
+
+    let measure_col = [0.16, 0.78, 0.92, 1.0];
+    for &(res, _) in &snap.active_measures {
+        lines.push(GpuOverlayLine3d {
+            start: res.primary_point,
+            end: res.secondary_point,
+            color: measure_col,
+        });
+    }
+
+    if let Some((ref sketch, _)) = snap.active_sketch {
+        let sk_col = [0.24, 0.68, 1.0, 1.0];
+        for seg in sketch.segments.values() {
+            match seg.kind {
+                SketchSegmentKind::Line { start, end } => {
+                    lines.push(GpuOverlayLine3d {
+                        start: sketch.plane.lift_point(start),
+                        end: sketch.plane.lift_point(end),
+                        color: sk_col,
+                    });
+                }
+                SketchSegmentKind::Circle { center, radius } => {
+                    let steps = 32_usize;
+                    for i in 0..steps {
+                        let t0 = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                        let t1 = std::f64::consts::TAU * ((i + 1) as f64) / (steps as f64);
+                        let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+                        let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+                        lines.push(GpuOverlayLine3d {
+                            start: sketch.plane.lift_point(p0),
+                            end: sketch.plane.lift_point(p1),
+                            color: sk_col,
+                        });
+                    }
+                }
+                SketchSegmentKind::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep,
+                } => {
+                    let steps = 16_usize;
+                    for i in 0..steps {
+                        let t0 = start_angle + sweep * (i as f64) / (steps as f64);
+                        let t1 = start_angle + sweep * ((i + 1) as f64) / (steps as f64);
+                        let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+                        let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+                        lines.push(GpuOverlayLine3d {
+                            start: sketch.plane.lift_point(p0),
+                            end: sketch.plane.lift_point(p1),
+                            color: sk_col,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    lines
+}
+
 /// Renders `snap` into straight-alpha RGBA8 pixels (`width * height * 4` bytes) for headless CPU compositing.
 #[must_use]
 pub fn render_snapshot_rgba8(
@@ -300,6 +377,7 @@ struct GpuTextureTarget {
     render_view: wgpu::TextureView,
     resource_id: ResourceId,
     rendered_revision: u64,
+    rendered_sketch_revision: u64,
     rendered_theme: ThemeMode,
 }
 
@@ -345,6 +423,7 @@ impl GpuTextureTarget {
             render_view,
             resource_id,
             rendered_revision: 0,
+            rendered_sketch_revision: 0,
             rendered_theme: ThemeMode::Dark,
         })
     }
@@ -380,6 +459,7 @@ impl GpuTextureTarget {
         self.width = width;
         self.height = height;
         self.rendered_revision = 0;
+        self.rendered_sketch_revision = 0;
         Some(())
     }
 }
@@ -399,6 +479,7 @@ pub struct CalibrViewportWidget {
     gpu_target: Option<GpuTextureTarget>,
     pending_unregister: Vec<ResourceId>,
     last_frame_revision: u64,
+    last_sketch_revision: u64,
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
     cached_blob: Option<Blob<u8>>,
@@ -414,6 +495,7 @@ impl CalibrViewportWidget {
             gpu_target: None,
             pending_unregister: Vec::new(),
             last_frame_revision: 0,
+            last_sketch_revision: 0,
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
             cached_blob: None,
@@ -472,13 +554,27 @@ impl CalibrViewportWidget {
             target.resize(render_ctx, width, height)?;
         }
 
+        let needs_gpu_render = self.gpu_target.as_ref().is_some_and(|t| {
+            t.rendered_revision != snap.scene_revision
+                || t.rendered_sketch_revision != snap.sketch_revision
+                || t.rendered_theme != snap.theme
+        });
+        let gpu_overlay = if needs_gpu_render {
+            Some((
+                self.get_or_build_overlay(snap, width, height),
+                build_overlay_3d_lines(snap),
+            ))
+        } else {
+            None
+        };
+
         let target = self.gpu_target.as_mut()?;
         let mut measured_ms = None;
-        if target.rendered_revision != snap.scene_revision || target.rendered_theme != snap.theme {
+        if let Some((overlay, overlay_3d)) = gpu_overlay {
             let t0 = Instant::now();
             target
                 .pipeline
-                .render_to_texture_view(
+                .render_to_texture_view_with_overlay(
                     &target.handle.device,
                     &target.handle.queue,
                     &target.render_view,
@@ -486,13 +582,17 @@ impl CalibrViewportWidget {
                     height,
                     snap.scene.as_ref(),
                     snap.theme,
+                    Some(&overlay),
+                    &overlay_3d,
                 )
                 .ok()?;
             target.rendered_revision = snap.scene_revision;
+            target.rendered_sketch_revision = snap.sketch_revision;
             target.rendered_theme = snap.theme;
             measured_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
         self.last_frame_revision = snap.scene_revision;
+        self.last_sketch_revision = snap.sketch_revision;
         self.last_frame_size = (width, height);
         self.last_frame_theme = snap.theme;
         Some((target.resource_id, measured_ms))
@@ -536,6 +636,7 @@ impl Widget for CalibrViewportWidget {
         self.bridge.lock().ok().is_some_and(|guard| {
             guard.dirty
                 || guard.latest.scene_revision != self.last_frame_revision
+                || guard.latest.sketch_revision != self.last_sketch_revision
                 || guard.latest.theme != self.last_frame_theme
         })
     }

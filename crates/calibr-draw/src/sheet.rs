@@ -146,6 +146,9 @@ pub struct XrefSheet {
     pub clip_polygon: Vec<[f64; 2]>,
     /// Whether the external reference is currently loaded and active.
     pub loaded: bool,
+    /// Loaded 2D drafting entities in local XREF coordinates, populated by [`Self::load_from_disk`].
+    #[serde(default)]
+    pub entities: Vec<crate::xref::DraftingEntity>,
 }
 
 impl XrefSheet {
@@ -180,13 +183,24 @@ impl XrefSheet {
     }
 
     /// Loads this external reference from disk using [`crate::xref::load_xref_from_path`],
-    /// updating `content_blake3` and `loaded` status from the resolved attachment.
+    /// updating `content_blake3`, `loaded` status, and local `entities` from the resolved file.
     pub fn load_from_disk(&mut self) -> Result<crate::xref::XrefAttachment, DrawError> {
-        let mut att = crate::xref::XrefAttachment::from_xref_sheet(self);
-        crate::xref::load_xref_from_path(&mut att)?;
-        self.loaded = att.status == crate::xref::XrefStatus::Loaded;
-        if let Some(ref hash) = att.content_hash {
+        self.validate()?;
+        let mut raw_att = crate::xref::XrefAttachment::new(self.name.clone(), &self.path);
+        crate::xref::load_xref_from_path(&mut raw_att)?;
+        self.loaded = raw_att.status == crate::xref::XrefStatus::Loaded;
+        if let Some(ref hash) = raw_att.content_hash {
             self.content_blake3 = hash.clone();
+        }
+        self.entities = raw_att.entities.clone();
+
+        let layer_prefix = format!("{}_", self.name);
+        let mut att = raw_att;
+        att.translation_mm = self.offset_mm;
+        att.scale = self.scale;
+        att.layer_prefix = layer_prefix.clone();
+        for ent in &mut att.entities {
+            ent.apply_transform(self.offset_mm, 0.0, self.scale, &layer_prefix);
         }
         Ok(att)
     }
@@ -199,6 +213,7 @@ mod tests {
         ChainDimension, DrawingSheet, MultiLeader, OrdinateAxis, OrdinateDimension, PartMetadata,
         SheetSize, TextAlignment, TextNote,
     };
+    use crate::export_dxf::export_sheet_dxf;
     use crate::export_pdfa::export_sheet_pdfa2b;
     use crate::export_svg::export_sheet_svg;
     use crate::view::ProjectionStandard;
@@ -268,6 +283,7 @@ mod tests {
             scale: 1.0,
             clip_polygon: vec![[200.0, 90.0], [300.0, 90.0], [300.0, 170.0], [200.0, 170.0]],
             loaded: true,
+            entities: Vec::new(),
         });
 
         let svg = export_sheet_svg(&sheet)?;
@@ -290,6 +306,89 @@ mod tests {
         // Deterministic export check.
         let pdf2 = export_sheet_pdfa2b(&sheet)?;
         assert_eq!(pdf, pdf2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn loaded_dxf_xref_entities_render_transformed_and_clipped_in_svg_and_dxf()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dxf_payload = concat!(
+            "0\nSECTION\n2\nENTITIES\n",
+            // Local line from (-10, 10) to (30, 10): with scale 2 and offset (100, 50)
+            // -> sheet line (80, 70) to (160, 70); clipped to x in [100, 140] -> (100, 70) to (140, 70).
+            "0\nLINE\n8\nVISIBLE\n10\n-10.0\n20\n10.0\n11\n30.0\n21\n10.0\n",
+            // Local circle at (10, 15) r=4 -> sheet circle at (120, 80) r=8 (inside clip box).
+            "0\nCIRCLE\n8\nVISIBLE\n10\n10.0\n20\n15.0\n40\n4.0\n",
+            // Local text inside clip box -> sheet (110, 76).
+            "0\nTEXT\n8\nTEXT\n10\n5.0\n20\n13.0\n40\n2.0\n1\nXREF-INSIDE-NOTE\n",
+            // Local text outside clip box -> sheet (200, 200), must be clipped out.
+            "0\nTEXT\n8\nTEXT\n10\n50.0\n20\n75.0\n40\n2.0\n1\nXREF-OUTSIDE-NOTE\n",
+            "0\nENDSEC\n0\nEOF\n"
+        );
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "calibr_draw_xref_render_{}.dxf",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, dxf_payload)?;
+
+        let mut xref = XrefSheet {
+            name: "BRACKET-REF".to_string(),
+            path: temp_path.to_string_lossy().into_owned(),
+            content_blake3: String::new(),
+            offset_mm: [100.0, 50.0],
+            scale: 2.0,
+            clip_polygon: vec![[100.0, 60.0], [140.0, 60.0], [140.0, 100.0], [100.0, 100.0]],
+            loaded: false,
+            entities: Vec::new(),
+        };
+
+        let att = xref.load_from_disk()?;
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert!(xref.loaded);
+        assert_eq!(xref.entities.len(), 4);
+        assert_eq!(att.entities.len(), 4);
+        assert!(!xref.content_blake3.is_empty());
+
+        let mut sheet = DrawingSheet::new(
+            SheetSize::A3,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        sheet.xrefs.push(xref);
+
+        let svg = export_sheet_svg(&sheet)?;
+        let dxf = export_sheet_dxf(&sheet)?;
+
+        // Sheet A3 height = 297.0:
+        // Clipped line (100, 70) -> (140, 70) in CAD coords => SVG y = 297 - 70 = 227.
+        assert!(
+            svg.contains("<line x1=\"100\" y1=\"227\" x2=\"140\" y2=\"227\"/>"),
+            "expected clipped XREF line in SVG:\n{svg}"
+        );
+        // Transformed circle (120, 80) r=8 => SVG cy = 297 - 80 = 217.
+        assert!(
+            svg.contains("<circle cx=\"120\" cy=\"217\" r=\"8\"/>"),
+            "expected transformed XREF circle in SVG:\n{svg}"
+        );
+        assert!(svg.contains("XREF-INSIDE-NOTE"));
+        assert!(!svg.contains("XREF-OUTSIDE-NOTE"));
+
+        // DXF uses CAD Y-up coordinates directly with `.0` float formatting.
+        assert!(
+            dxf.contains(
+                "0\nLINE\n8\nVISIBLE\n10\n100.0\n20\n70.0\n30\n0.0\n11\n140.0\n21\n70.0\n31\n0.0"
+            ),
+            "expected clipped XREF line in DXF"
+        );
+        assert!(
+            dxf.contains("0\nCIRCLE\n8\nVISIBLE\n10\n120.0\n20\n80.0\n30\n0.0\n40\n8.0"),
+            "expected transformed XREF circle in DXF"
+        );
+        assert!(dxf.contains("XREF-INSIDE-NOTE"));
+        assert!(!dxf.contains("XREF-OUTSIDE-NOTE"));
 
         Ok(())
     }

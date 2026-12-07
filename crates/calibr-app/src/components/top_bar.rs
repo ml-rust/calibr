@@ -71,17 +71,10 @@ pub fn TopBar() -> Element {
                     class: "config-pill",
                     onclick: move |_| {
                         let mut app = state.write();
-                        if app.configs.len() > 1 {
-                            let idx = app
-                                .configs
-                                .iter()
-                                .position(|c| c == &app.active_config)
-                                .unwrap_or(0);
-                            let next = (idx + 1) % app.configs.len();
-                            if let Some(name) = app.configs.get(next).cloned() {
-                                app.active_config = name;
-                            }
+                        if let Err(err) = app.cycle_active_config() {
+                            app.toast = Some((true, format!("Config switch failed: {err}")));
                         }
+                        sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Layers, size: 12 }
                     span { "{active_config}" }

@@ -24,8 +24,10 @@ pub use error::ViewError;
 #[cfg(feature = "wgpu")]
 pub use gpu::{
     CAD_WGSL_SHADER, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d,
-    GpuSectionCapVertex, GpuVertex, GpuViewport, OVERLAY_WGSL_SHADER, SECTION_CAP_WGSL_SHADER,
-    SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuViewportPipeline,
+    GpuSectionCapVertex, GpuVertex, GpuViewport, HIDDEN_EDGE_WGSL_SHADER, OVERLAY_WGSL_SHADER,
+    SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuViewportPipeline,
+    build_scene_overlays_gpu, build_scene_overlays_gpu_with_rte, normalize_sample_count,
+    partition_visible_bodies,
 };
 pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
@@ -40,7 +42,8 @@ pub use pbr::{
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
     CadScene, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
-    DrawingViewRender, HoverState, ScalarColorbar, SceneBody, SelectionState, ShadingMode,
+    DrawingViewRender, HoverState, OverlayLine3d, ScalarColorbar, SceneBody, SelectionState,
+    ShadingMode,
 };
 pub use section::{
     ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,

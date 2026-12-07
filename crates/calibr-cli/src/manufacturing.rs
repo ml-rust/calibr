@@ -12,15 +12,20 @@ use calibr::accel::{
 };
 use calibr::cam::{
     AdaptivePocketConfig, CamProgram, Contour2dConfig, ContourSide, DexelGrid, GcodeSummary,
-    GougeReport, PostDialect, StockSpec, ToolSpec, TriangleSurface, WorkCoordinateSystem,
-    generate_adaptive_pocket, generate_contour_2d, post_process_gcode, validate_gcode,
-    verify_toolpath_gouges,
+    GougeReport, IndexedOperation, IndexedWorkPlane, PostDialect, StockSpec, ToolSpec,
+    TriangleSurface, WorkCoordinateSystem, build_indexed_world_operations,
+    generate_adaptive_pocket, generate_contour_2d, post_process_gcode, post_process_indexed_gcode,
+    validate_gcode, verify_toolpath_gouges_with_runtime,
 };
 use calibr::features::{EvaluatorConfig, evaluate_document};
 use clap::ValueEnum;
+use numr::dtype::DType;
+use numr::runtime::Runtime;
+use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use serde::Serialize;
 
 use crate::commands::{CliError, read_and_parse, stem_or_default, write_output_bytes};
+use crate::engineering::CliBackend;
 
 /// Supported CNC controller G-code dialects for `calibr cam`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -92,6 +97,12 @@ pub struct CamReport {
     pub output: String,
     /// Selected post-processor controller dialect.
     pub dialect: String,
+    /// Active compute backend (`cpu`, `wgpu`, or `cuda`).
+    pub backend: String,
+    /// `true` when 3+2 indexed workplane post-processing was enabled.
+    pub indexed: bool,
+    /// Indexed workplane rotary tilt angles `[A, B, C]` in degrees.
+    pub tilt_deg: [f64; 3],
     /// Primary evaluated body identifier.
     pub body_id: u64,
     /// Primary evaluated body name.
@@ -174,19 +185,34 @@ pub struct AccelReport {
     pub payload: AccelPayload,
 }
 
-/// Generates 2.5D facing pocket and outer contour toolpaths for `input`, verifies dexel stock
-/// removal against the target B-Rep solid, and writes post-processed G-code to `output`.
+/// Generates 2.5D or 3+2 indexed facing pocket and outer contour toolpaths for `input`, verifies
+/// dexel stock removal against the target B-Rep solid on `backend`, and writes post-processed
+/// G-code to `output`.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_cam(
     input: &Path,
     output: &Path,
     dialect: CliPostDialect,
     tool_dia: f64,
+    indexed: bool,
+    tilt_a: f64,
+    tilt_b: f64,
+    tilt_c: f64,
+    backend: CliBackend,
     json: bool,
 ) -> Result<String, CliError> {
+    backend.validate_available()?;
     if !tool_dia.is_finite() || tool_dia <= 0.0 {
         return Err(CliError::InvalidArgs(format!(
             "tool-dia must be finite and positive, got {tool_dia}"
         )));
+    }
+    for (flag, val) in [("tilt-a", tilt_a), ("tilt-b", tilt_b), ("tilt-c", tilt_c)] {
+        if !val.is_finite() {
+            return Err(CliError::InvalidArgs(format!(
+                "{flag} must be finite, got {val}"
+            )));
+        }
     }
 
     let doc = read_and_parse(input)?;
@@ -289,10 +315,49 @@ pub fn cmd_cam(
     let stock_span = (stock_max[0] - stock_min[0]).max(stock_max[1] - stock_min[1]);
     let dexel_res = (stock_span / 48.0).clamp(0.5, 2.5);
     let mut dexel = DexelGrid::from_stock(&stock, dexel_res)?;
-    dexel.simulate_program(&program)?;
-    let gouge = verify_toolpath_gouges(&dexel, &target_surface, 0.05)?;
 
-    let gcode_text = post_process_gcode(&program, dialect.to_post_dialect())?;
+    let gcode_text = if indexed {
+        let diag = (span_x * span_x + span_y * span_y + part_height * part_height).sqrt();
+        let clearance_r = (diag * 1.5).max(safe_z + 20.0);
+        let wp = IndexedWorkPlane {
+            name: "INDEXED".to_string(),
+            origin_mm: [0.0, 0.0, 0.0],
+            a_deg: tilt_a,
+            b_deg: tilt_b,
+            c_deg: tilt_c,
+        };
+        let indexed_ops: Vec<IndexedOperation> = program
+            .operations
+            .iter()
+            .cloned()
+            .map(|local_operation| IndexedOperation {
+                workplane: wp.clone(),
+                local_operation,
+                clearance_sphere_radius_mm: clearance_r,
+            })
+            .collect();
+        let center = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        let world_ops = build_indexed_world_operations(&indexed_ops, center)?;
+        for wop in &world_ops {
+            dexel.simulate_operation(wop)?;
+        }
+        post_process_indexed_gcode(
+            program.program_number,
+            &program.name,
+            &program.wcs,
+            &indexed_ops,
+            dialect.to_post_dialect(),
+        )?
+    } else {
+        dexel.simulate_program(&program)?;
+        post_process_gcode(&program, dialect.to_post_dialect())?
+    };
+
+    let gouge = verify_gouges_on_backend(backend, &dexel, &target_surface, 0.05)?;
     let gcode = validate_gcode(&gcode_text)?;
     let bytes_written = write_output_bytes(output, gcode_text.as_bytes())?;
 
@@ -300,6 +365,9 @@ pub fn cmd_cam(
         input: input.display().to_string(),
         output: output.display().to_string(),
         dialect: dialect.as_str().to_string(),
+        backend: backend.as_str().to_string(),
+        indexed,
+        tilt_deg: [tilt_a, tilt_b, tilt_c],
         body_id: body.id.0,
         body_name: body.name.clone(),
         tool_diameter_mm: tool_dia,
@@ -317,13 +385,15 @@ pub fn cmd_cam(
     let status = if report.gouge.passed { "PASS" } else { "GOUGE" };
     Ok(format!(
         concat!(
-            "cam {} -> {} [{}]: dialect={}, tool_dia={:.2} mm, ops={}, moves={}, lines={}, bytes={}\n",
+            "cam {} -> {} [{}]: dialect={}, backend={}, indexed={}, tool_dia={:.2} mm, ops={}, moves={}, lines={}, bytes={}\n",
             "  dexel: removed={:.2} mm^3, remaining={:.2} mm^3, max_gouge={:.4} mm, gouge_cells={}\n"
         ),
         report.input,
         report.output,
         status,
         report.dialect,
+        report.backend,
+        report.indexed,
         report.tool_diameter_mm,
         report.operation_count,
         report.total_moves,
@@ -334,6 +404,73 @@ pub fn cmd_cam(
         report.gouge.max_gouge_mm,
         report.gouge.gouge_cell_count,
     ))
+}
+
+fn verify_gouges_on_backend(
+    backend: CliBackend,
+    dexel: &DexelGrid,
+    target_surface: &TriangleSurface,
+    tol_mm: f64,
+) -> Result<GougeReport, CliError> {
+    match backend {
+        CliBackend::Cpu => {
+            let device = CpuDevice::new();
+            let client = CpuRuntime::default_client(&device);
+            Ok(verify_toolpath_gouges_with_runtime::<CpuRuntime>(
+                dexel,
+                target_surface,
+                tol_mm,
+                &client,
+                DType::F64,
+            )?)
+        }
+        CliBackend::Wgpu => {
+            #[cfg(feature = "wgpu")]
+            {
+                use numr::runtime::wgpu::{WgpuDevice, WgpuRuntime};
+                let device = WgpuDevice::new(0);
+                let client = WgpuRuntime::default_client(&device);
+                Ok(verify_toolpath_gouges_with_runtime::<WgpuRuntime>(
+                    dexel,
+                    target_surface,
+                    tol_mm,
+                    &client,
+                    DType::F32,
+                )?)
+            }
+            #[cfg(not(feature = "wgpu"))]
+            {
+                let _ = (dexel, target_surface, tol_mm);
+                Err(CliError::InvalidArgs(
+                    "backend `wgpu` is not enabled in this build; rebuild with `--features wgpu` or use `--backend cpu`"
+                        .to_string(),
+                ))
+            }
+        }
+        CliBackend::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                use numr::runtime::cuda::{CudaDevice, CudaRuntime};
+                let device = CudaDevice::new(0);
+                let client = CudaRuntime::default_client(&device);
+                Ok(verify_toolpath_gouges_with_runtime::<CudaRuntime>(
+                    dexel,
+                    target_surface,
+                    tol_mm,
+                    &client,
+                    DType::F64,
+                )?)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (dexel, target_surface, tol_mm);
+                Err(CliError::InvalidArgs(
+                    "backend `cuda` is not enabled in this build; rebuild with `--features cuda` or use `--backend cpu`"
+                        .to_string(),
+                ))
+            }
+        }
+    }
 }
 
 /// Runs a deterministic textbook mechanical design accelerator calculation.
@@ -609,6 +746,77 @@ mod tests {
         assert!(text.contains("dialect=siemens"));
         let siemens_gcode = fs::read_to_string(&siemens_path)?;
         assert!(siemens_gcode.contains("SUPA G00 Z0.000 D0"));
+        Ok(())
+    }
+
+    #[test]
+    fn cli_cam_indexed_and_backend_flags_work() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("cam_indexed")?;
+        let part_path = guard.0.join("indexed_block.calibr");
+        let fanuc_nc = guard.0.join("indexed_fanuc.nc");
+        let siemens_nc = guard.0.join("indexed_siemens.nc");
+        cmd_new(&part_path, CliUnit::Mm, "Indexed Block")?;
+
+        let fanuc_cli = Cli::try_parse_from([
+            "calibr",
+            "cam",
+            &part_path.display().to_string(),
+            "--output",
+            &fanuc_nc.display().to_string(),
+            "--dialect",
+            "fanuc",
+            "--indexed",
+            "--tilt-a",
+            "15.0",
+            "--tilt-b",
+            "-10.0",
+            "--tilt-c",
+            "5.0",
+            "--backend",
+            "cpu",
+            "--json",
+        ])?;
+        let fanuc_val: serde_json::Value = serde_json::from_str(&dispatch(fanuc_cli)?)?;
+        assert_eq!(fanuc_val["indexed"], serde_json::json!(true));
+        assert_eq!(fanuc_val["backend"], serde_json::json!("cpu"));
+        assert_eq!(fanuc_val["tilt_deg"], serde_json::json!([15.0, -10.0, 5.0]));
+        let fanuc_gcode = fs::read_to_string(&fanuc_nc)?;
+        assert!(fanuc_gcode.contains("G68.2"));
+        assert!(fanuc_gcode.contains("G53.1"));
+        assert!(fanuc_gcode.contains("G69"));
+
+        let siemens_cli = Cli::try_parse_from([
+            "calibr",
+            "cam",
+            &part_path.display().to_string(),
+            "--output",
+            &siemens_nc.display().to_string(),
+            "--dialect",
+            "siemens",
+            "--indexed",
+            "--tilt-b",
+            "20.0",
+        ])?;
+        let _ = dispatch(siemens_cli)?;
+        let siemens_gcode = fs::read_to_string(&siemens_nc)?;
+        assert!(siemens_gcode.contains("CYCLE800(1,\"TABLE\",100000,57,"));
+        assert!(siemens_gcode.contains("CYCLE800()"));
+
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let wgpu_nc = guard.0.join("wgpu.nc");
+            let wgpu_cli = Cli::try_parse_from([
+                "calibr",
+                "cam",
+                &part_path.display().to_string(),
+                "--output",
+                &wgpu_nc.display().to_string(),
+                "--backend",
+                "wgpu",
+            ])?;
+            let err = dispatch(wgpu_cli).err().ok_or("expected wgpu cam error")?;
+            assert!(err.to_string().contains("--features wgpu"));
+        }
         Ok(())
     }
 

@@ -18,8 +18,8 @@ pub use screenshots::{render_state_png, render_state_rgba8};
 pub use state::{
     BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState, DimHudState,
     DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
-    InspectorPanel, LayoutMetrics, MakerShapeKind, ParamRow, StudioState, WorkspaceMode,
-    WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile,
+    InspectorPanel, LayoutMetrics, MakerShapeKind, ParamRow, SimSetupState, StudioState,
+    WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

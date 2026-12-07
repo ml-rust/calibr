@@ -1720,7 +1720,9 @@ async fn dispatch_direct_tool(
         .get("dry_run")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let expected_revision = Some(host.engine().revision_tag().await);
+    // In-process AssistantHarness holds exclusive session ownership; passing None avoids
+    // false revision mismatches between engine revisions and AXP session counters.
+    let expected_revision: Option<String> = None;
 
     let run_res = host
         .run_tool(

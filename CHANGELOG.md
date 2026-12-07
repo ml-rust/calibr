@@ -7,6 +7,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+### Added
+
+- `calibr-io`, `calibr-cli`: add pure-Rust IGES 5.3 reader/writer, 2D DXF/SVG sketch import into `.calibr` CST, KiCad `.kicad_pcb` importer with manifold B-Rep board generation, and CLI `stl|obj|glb|3mf -> step|iges` conversion via `cadr::mesh::mesh_to_brep_analytic`.
+- `calibr-features`: add `BodyRole::Surface` open-shell support, 7 Class-A surface CST ops (`LoftSurface`, `SweepSurface`, `BoundarySurface`, `SurfaceTrim`, `SurfaceExtend`, `SurfaceKnit`, `Thicken`), curved `DirectEditOp::OffsetFace` + `DraftFace`, trapezoidal 60° `HelixThread`, and a 90-part closed-form analytic kernel oracle (`tests/kernel_oracle.rs`).
+- `calibr-ai`, `calibr-axp`: add 46-variant typed `CadCommand` bus + `ViewportHost` trait and embedded zero-wasmtime `axp 0.1` in-process host (`calibr-axp`) with `calibr.review.drawing`, `calibr.tutor.diagnose`, `calibr.hygiene.audit`, `calibr.view.screenshot`, 6 thin meta-tools, and loopback `axp-transport` router.
+- `calibr-view`, `calibr-app`: add pickable 3D gizmos, live `ActiveGizmoDrag` push/pull with `Esc` abort and single `Ctrl+Z` revert, interactive face-anchored sketching, selection-adaptive RMB context menus, `NavPreset::Trackpad` two-finger pan, Mesh scan-to-CAD toolbar, `WorkspaceMode::Surface` + `SurfaceKnit` inspector, Start Hub with 4 curated samples and tutorials, Copilot drawer with `@mentions` and 3D ghost-diff previews, 1-click 3MF slicer export, 4x MSAA, dashed `HiddenLine` GPU back-edges, and GPU magenta `open_boundary_edges`.
+- `calibr-model`, `calibr-mbd`, `calibr-sim`: add 7-SI thermal/time/force/pressure units, `SE(3)` PGS-LCP contact + Rigid-Body IPC with curved `SE(3)` CCD and 100-coin sorting benchmark, decoupled Neo-Hookean/Mooney-Rivlin/Ogden hyperelasticity, orthotropic 3D-printed FEA + Tsai-Wu + Goodman S-N fatigue, and coupled thermo-mechanical FEA with Robin convection.
+
+### Changed
+
+- `workspace`: require `cadr 0.6` and `femr 0.3`; include `calibr-axp` (crates.io `axp 0.1.0`) in workspace.
+- `calibr-draw`, `calibr-io`: render loaded XREF entities transformed and clipped in SVG/DXF; bind STEP AP242 PMI to persistent `EntityAnchor` refs.
+- `calibr-cam`: emit native per-dialect 5-axis tilted workplane cycles (`CYCLE800`, `G68.2` + `G53.1`) and tilted `FlatEndMill`/`BullNoseEndMill` dexel stamping.
+
+### Fixed
+
+- `calibr-app`: fix multi-body STEP/IGES export, remove STL-to-STEP AABB fallback, wire `FamilyTable::resolve` config switching, real `diff_documents` baseline, `PartEvaluation.flat_patterns`, and `DragDropped` file open.
+
 ## [0.4.1] - 2026-12-07
 
 ### Added
@@ -93,7 +113,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `workspace`: initial pure-Rust parametric CAD studio release (`calibr-model`, `calibr-sketch`, `calibr-features`, `calibr-step`, `calibr-io`, `calibr-draw`, `calibr-assembly`, `calibr-sim`, `calibr-ai`, `calibr-view`, `calibr`).
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ml-rust/calibr/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/ml-rust/calibr/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ml-rust/calibr/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/ml-rust/calibr/compare/v0.2.0...v0.3.0

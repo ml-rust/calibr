@@ -4,7 +4,7 @@ default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -12,8 +12,8 @@ repository = "https://github.com/ml-rust/calibr"
 publish = true
 
 [workspace.dependencies]
-cadr = { version = "0.5.1", default-features = false }
-femr = { version = "0.2.1", default-features = false }
+cadr = { version = "0.6", default-features = false }
+femr = { version = "0.3", default-features = false }
 numr = { version = "1.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -27,20 +27,20 @@ redb = "4.4"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 rayon = "1.12"
 clap = { version = "4.6.10", features = ["derive"] }
-calibr-model = { path = "crates/calibr-model", version = "=0.4.1" }
-calibr-sketch = { path = "crates/calibr-sketch", version = "=0.4.1", default-features = false }
-calibr-features = { path = "crates/calibr-features", version = "=0.4.1", default-features = false }
-calibr-step = { path = "crates/calibr-step", version = "=0.4.1" }
-calibr-io = { path = "crates/calibr-io", version = "=0.4.1" }
-calibr-draw = { path = "crates/calibr-draw", version = "=0.4.1" }
-calibr-assembly = { path = "crates/calibr-assembly", version = "=0.4.1", default-features = false }
-calibr-sim = { path = "crates/calibr-sim", version = "=0.4.1", default-features = false }
-calibr-ai = { path = "crates/calibr-ai", version = "=0.4.1" }
-calibr-view = { path = "crates/calibr-view", version = "=0.4.1" }
-calibr-frame = { path = "crates/calibr-frame", version = "=0.4.1", default-features = false }
-calibr-accel = { path = "crates/calibr-accel", version = "=0.4.1", default-features = false }
-calibr-mbd = { path = "crates/calibr-mbd", version = "=0.4.1", default-features = false }
-calibr-cam = { path = "crates/calibr-cam", version = "=0.4.1", default-features = false }
+calibr-model = { path = "crates/calibr-model", version = "=0.5.0" }
+calibr-sketch = { path = "crates/calibr-sketch", version = "=0.5.0", default-features = false }
+calibr-features = { path = "crates/calibr-features", version = "=0.5.0", default-features = false }
+calibr-step = { path = "crates/calibr-step", version = "=0.5.0" }
+calibr-io = { path = "crates/calibr-io", version = "=0.5.0" }
+calibr-draw = { path = "crates/calibr-draw", version = "=0.5.0" }
+calibr-assembly = { path = "crates/calibr-assembly", version = "=0.5.0", default-features = false }
+calibr-sim = { path = "crates/calibr-sim", version = "=0.5.0", default-features = false }
+calibr-ai = { path = "crates/calibr-ai", version = "=0.5.0" }
+calibr-view = { path = "crates/calibr-view", version = "=0.5.0" }
+calibr-frame = { path = "crates/calibr-frame", version = "=0.5.0", default-features = false }
+calibr-accel = { path = "crates/calibr-accel", version = "=0.5.0", default-features = false }
+calibr-mbd = { path = "crates/calibr-mbd", version = "=0.5.0", default-features = false }
+calibr-cam = { path = "crates/calibr-cam", version = "=0.5.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -18,7 +18,7 @@ use calibr_model::BodyId;
 use crate::camera::{norm3, sub3};
 use crate::error::ViewError;
 use crate::overlay::OverlayScene;
-use crate::scene::{CadScene, DiffTag, ScalarColorbar, SceneBody, ShadingMode};
+use crate::scene::{CadScene, DiffHighlight, DiffTag, ScalarColorbar, SceneBody, ShadingMode};
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::uniforms::{
     BODY_FLAG_FASTENER, BODY_FLAG_HAS_SCALARS, BODY_FLAG_HOVERED, BODY_FLAG_SELECTED,
@@ -55,6 +55,9 @@ pub const OVERLAY_WGSL_SHADER: &str = include_str!("shaders/overlay.wgsl");
 /// Dashed occluded back-edge WGSL shader source for [`ShadingMode::HiddenLine`].
 pub const HIDDEN_EDGE_WGSL_SHADER: &str = include_str!("shaders/hidden_edge.wgsl");
 
+/// Bright magenta (`#FF22DD`) highlight color for open-surface free boundary edges.
+const OPEN_BOUNDARY_MAGENTA: [f32; 4] = [1.0, 34.0 / 255.0, 221.0 / 255.0, 1.0];
+
 /// Normalizes a requested MSAA `sample_count` to a supported WebGPU value (`1` or `4`).
 #[inline]
 #[must_use]
@@ -78,7 +81,7 @@ pub fn partition_visible_bodies(scene: &CadScene) -> (Vec<BodyId>, Vec<BodyId>) 
         }
         let xray_sel =
             scene.selection.xray_selected && scene.selection.selected_bodies.contains(&body_id);
-        if body.material.opacity < 0.99 || xray_sel {
+        if body.material.opacity < 0.99 || xray_sel || body.diff_highlight != DiffHighlight::None {
             let center = body_aabb_center(body);
             let d = sub3(center, scene.camera.eye);
             let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
@@ -122,8 +125,11 @@ struct BodyGpuBuffers {
     index_count: u32,
     edge_buffer: Option<wgpu::Buffer>,
     edge_vertex_count: u32,
+    open_boundary_buffer: Option<wgpu::Buffer>,
+    open_boundary_vertex_count: u32,
     tri_count: usize,
     edge_count: usize,
+    open_boundary_edge_count: usize,
     vertex_count: usize,
     has_scalars: bool,
     scalar_range: (u32, u32),
@@ -839,6 +845,7 @@ impl WgpuViewportPipeline {
             let needs_upload = self.body_buffers.get(&body_id).is_none_or(|buf| {
                 buf.tri_count != body.mesh.welded_triangles.len()
                     || buf.edge_count != body.mesh.edges.len()
+                    || buf.open_boundary_edge_count != body.open_boundary_edges.len()
                     || buf.vertex_count != body.mesh.welded_positions.len()
                     || buf.has_scalars != has_scalars
                     || (has_scalars && buf.scalar_range != legend_bits)
@@ -875,21 +882,31 @@ impl WgpuViewportPipeline {
             if body.vertex_scalars.is_some() {
                 body_flags |= BODY_FLAG_HAS_SCALARS;
             }
-            let diff_u32 = match body.diff_tag {
-                DiffTag::Unchanged => 0,
-                DiffTag::Added => 1,
-                DiffTag::Removed => 2,
-                DiffTag::Modified => 3,
+            let (base_color, diff_u32) = match body.diff_highlight {
+                DiffHighlight::Added => ([0.18_f32, 0.82, 0.45, 0.42], 0_u32),
+                DiffHighlight::Removed => ([0.92_f32, 0.25, 0.25, 0.35], 0_u32),
+                DiffHighlight::None => {
+                    let tag_u32 = match body.diff_tag {
+                        DiffTag::Unchanged => 0,
+                        DiffTag::Added => 1,
+                        DiffTag::Removed => 2,
+                        DiffTag::Modified => 3,
+                    };
+                    (
+                        [
+                            body.material.base_rgb[0],
+                            body.material.base_rgb[1],
+                            body.material.base_rgb[2],
+                            body.material.opacity,
+                        ],
+                        tag_u32,
+                    )
+                }
             };
             let pbr_packed =
                 GpuBodyStyle::pack_pbr_u32(body.material.metallic, body.material.roughness);
             styles.push(GpuBodyStyle {
-                base_color: [
-                    body.material.base_rgb[0],
-                    body.material.base_rgb[1],
-                    body.material.base_rgb[2],
-                    body.material.opacity,
-                ],
+                base_color,
                 meta: [
                     u32::try_from(body_id.0).unwrap_or(NO_ENTITY_ID),
                     body_flags,
@@ -1265,7 +1282,12 @@ impl WgpuViewportPipeline {
             }
             let draw_edges = matches!(
                 scene.shading,
-                ShadingMode::ShadedWithEdges | ShadingMode::HiddenLine | ShadingMode::Wireframe
+                ShadingMode::ShadedWithEdges
+                    | ShadingMode::HiddenLine
+                    | ShadingMode::Wireframe
+                    | ShadingMode::Zebra
+                    | ShadingMode::Curvature
+                    | ShadingMode::DraftAngle
             );
             if draw_edges {
                 pass.set_pipeline(&self.edge_pipeline);
@@ -1281,6 +1303,29 @@ impl WgpuViewportPipeline {
                         pass.draw(0..gpu_buf.edge_vertex_count, 0..1);
                     }
                 }
+            }
+
+            // Bright magenta (#FF22DD) open-surface free-boundary edges across all shading modes.
+            let mut drew_open_edges = false;
+            for (&body_id, body) in &scene.bodies {
+                if !body.visible {
+                    continue;
+                }
+                if let Some(gpu_buf) = self.body_buffers.get(&body_id)
+                    && let Some(open_buf) = gpu_buf.open_boundary_buffer.as_ref()
+                    && gpu_buf.open_boundary_vertex_count > 0
+                {
+                    if !drew_open_edges {
+                        pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                        pass.set_pipeline(&self.overlay_3d_pipeline);
+                        drew_open_edges = true;
+                    }
+                    pass.set_vertex_buffer(0, open_buf.slice(..));
+                    pass.draw(0..gpu_buf.open_boundary_vertex_count, 0..1);
+                }
+            }
+            if drew_open_edges {
+                pass.set_bind_group(0, &self.bind_group, &[]);
             }
 
             // 1d. Pass 2 translucent / X-ray bodies (depth write OFF, back-to-front alpha blending).
@@ -1562,6 +1607,26 @@ fn build_body_gpu_buffers(
         }
     }
 
+    let mut open_boundary_verts = Vec::with_capacity(body.open_boundary_edges.len() * 2);
+    for &(pa, pb) in &body.open_boundary_edges {
+        open_boundary_verts.push(GpuOverlayVertex3d {
+            position: [
+                (pa[0] - rte_origin[0]) as f32,
+                (pa[1] - rte_origin[1]) as f32,
+                (pa[2] - rte_origin[2]) as f32,
+            ],
+            color: OPEN_BOUNDARY_MAGENTA,
+        });
+        open_boundary_verts.push(GpuOverlayVertex3d {
+            position: [
+                (pb[0] - rte_origin[0]) as f32,
+                (pb[1] - rte_origin[1]) as f32,
+                (pb[2] - rte_origin[2]) as f32,
+            ],
+            color: OPEN_BOUNDARY_MAGENTA,
+        });
+    }
+
     let v_bytes = bytemuck::cast_slice(&vertices);
     let i_bytes = bytemuck::cast_slice(&indices);
     let vertex_buffer = create_buffer_with_data(
@@ -1587,6 +1652,17 @@ fn build_body_gpu_buffers(
             wgpu::BufferUsages::VERTEX,
         ))
     };
+    let open_boundary_vertex_count = u32::try_from(open_boundary_verts.len()).unwrap_or(0);
+    let open_boundary_buffer = if open_boundary_verts.is_empty() {
+        None
+    } else {
+        Some(create_buffer_with_data(
+            device,
+            "calibr_body_open_boundary_edges",
+            bytemuck::cast_slice(&open_boundary_verts),
+            wgpu::BufferUsages::VERTEX,
+        ))
+    };
 
     Some(BodyGpuBuffers {
         vertex_buffer,
@@ -1594,8 +1670,11 @@ fn build_body_gpu_buffers(
         index_count: u32::try_from(indices.len()).unwrap_or(0),
         edge_buffer,
         edge_vertex_count,
+        open_boundary_buffer,
+        open_boundary_vertex_count,
         tri_count,
         edge_count: body.mesh.edges.len(),
+        open_boundary_edge_count: body.open_boundary_edges.len(),
         vertex_count: body.mesh.welded_positions.len(),
         has_scalars: body.vertex_scalars.is_some(),
         scalar_range,

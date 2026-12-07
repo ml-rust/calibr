@@ -1,6 +1,7 @@
 //! Local/BYOK MCP JSON-RPC 2.0 tool router, `.calibr` CST Language Server,
 //! 3D visual Git diff engine, and IDF 3.0 ECAD interchange for Calibr.
 
+pub mod commands;
 pub mod diff;
 pub mod error;
 pub mod idf;
@@ -8,6 +9,10 @@ pub mod lsp;
 pub mod macro_runner;
 pub mod mcp;
 
+pub use commands::{
+    CadCommand, CadCommandExecutor, CadCommandMeta, CadCommandResult, CadHygieneReport,
+    HeadlessViewportHost, ViewportHost, all_command_metadata,
+};
 pub use diff::{
     BodyDiff, DiffStatus, DiffSummary, FeatureDiff, ModelDiff, ParamDiff, diff_documents,
     preview_patch_diff,

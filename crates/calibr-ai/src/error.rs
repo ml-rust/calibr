@@ -32,4 +32,13 @@ pub enum AiError {
     /// Invalid IDF 3.0 ECAD `.emn` or `.emp` input or compilation error.
     #[error("IDF 3.0 error: {0}")]
     Idf(String),
+
+    /// Optimistic concurrency check failed because document revision changed.
+    #[error("revision conflict: expected {expected}, actual {actual}")]
+    RevisionConflict {
+        /// Revision expected by the caller.
+        expected: u64,
+        /// Current document revision on the executor.
+        actual: u64,
+    },
 }

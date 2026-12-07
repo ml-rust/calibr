@@ -16,8 +16,8 @@ use crate::pbr::{
     aces_tonemap, apply_screen_space_ao, eval_cook_torrance_pbr, ground_plane_shadow_attenuation,
 };
 use crate::scene::{
-    CadScene, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingViewRender,
-    ScalarColorbar, SceneBody, ShadingMode,
+    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
+    DrawingViewRender, ScalarColorbar, SceneBody, ShadingMode,
 };
 use crate::section::{SectionPlane, clip_triangle_against_planes, compute_section_cap_segments};
 use crate::theme::{
@@ -606,7 +606,10 @@ fn body_is_translucent(scene: &CadScene, body: &SceneBody) -> bool {
                 .selected_faces
                 .iter()
                 .any(|&(bid, _)| bid == body.id));
-    body.material.opacity < 0.99 || body.diff_tag == DiffTag::Removed || is_selected_xray
+    body.material.opacity < 0.99
+        || body.diff_tag == DiffTag::Removed
+        || body.diff_highlight != DiffHighlight::None
+        || is_selected_xray
 }
 
 fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
@@ -927,9 +930,10 @@ fn rasterize_screen_tri(
                 shade_fragment(ctx, n, view_dir, curv)
             };
 
-            // Apply diff tag and hover/select tints in linear space (keep HiddenLine faces matte neutral).
+            // Apply diff tag, ghost-diff highlight, and hover/select tints in linear space.
             if ctx.scene.shading != ShadingMode::HiddenLine {
                 lit = apply_diff_tint(lit, ctx.body.diff_tag, ctx.palette);
+                lit = apply_diff_highlight(lit, ctx.body.diff_highlight);
                 if is_selected {
                     let sel_lin = srgb_to_linear([
                         ctx.palette.select[0],
@@ -948,12 +952,18 @@ fn rasterize_screen_tri(
             }
 
             if translucent {
-                let alpha = if ctx.body.diff_tag == DiffTag::Removed {
-                    0.42
-                } else if ctx.body.material.opacity < 0.99 {
-                    ctx.body.material.opacity
-                } else {
-                    0.34
+                let alpha = match ctx.body.diff_highlight {
+                    DiffHighlight::Added => 0.42,
+                    DiffHighlight::Removed => 0.35,
+                    DiffHighlight::None => {
+                        if ctx.body.diff_tag == DiffTag::Removed {
+                            0.42
+                        } else if ctx.body.material.opacity < 0.99 {
+                            ctx.body.material.opacity
+                        } else {
+                            0.34
+                        }
+                    }
                 };
                 fb.blend_pixel(px, py, lit, alpha);
             } else {
@@ -1111,6 +1121,16 @@ fn apply_diff_tint(rgb: [f32; 3], tag: DiffTag, palette: &ThemePalette) -> [f32;
     };
     let tint = srgb_to_linear([tint_srgb[0], tint_srgb[1], tint_srgb[2]]);
     mix_rgb(rgb, tint, 0.48)
+}
+
+fn apply_diff_highlight(rgb: [f32; 3], highlight: DiffHighlight) -> [f32; 3] {
+    let tint_srgb = match highlight {
+        DiffHighlight::None => return rgb,
+        DiffHighlight::Added => [0.18_f32, 0.82, 0.45],
+        DiffHighlight::Removed => [0.92_f32, 0.25, 0.25],
+    };
+    let tint = srgb_to_linear(tint_srgb);
+    mix_rgb(rgb, tint, 0.65)
 }
 
 #[inline]

@@ -4,6 +4,7 @@
 pub mod dxf;
 pub mod error;
 pub mod gltf;
+pub mod iges;
 mod math;
 pub mod model;
 pub mod obj;
@@ -20,6 +21,10 @@ pub use dxf::{
 };
 pub use error::IoError;
 pub use gltf::{GltfSceneNode, export_glb, export_glb_scene, import_glb};
+pub use iges::{
+    IgesConfig, IgesImportReport, export_iges, export_solid_iges, import_iges,
+    import_iges_with_config,
+};
 pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
 pub use obj::{export_obj, import_obj};
 pub use step::{

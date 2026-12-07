@@ -4,6 +4,7 @@
 pub mod bvh;
 pub mod camera;
 pub mod error;
+pub mod gizmo;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 pub mod measure;
@@ -21,6 +22,7 @@ pub use camera::{
     ProjectionMode, SpaceMouseDelta, StandardView,
 };
 pub use error::ViewError;
+pub use gizmo::{GizmoHandle, GizmoKind, gizmo_handles_to_overlay_lines, pick_gizmo_handle};
 #[cfg(feature = "wgpu")]
 pub use gpu::{
     CAD_WGSL_SHADER, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d,
@@ -32,7 +34,7 @@ pub use gpu::{
 pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
 };
-pub use overlay::{BadgeKind, OverlayPrimitive, OverlayScene};
+pub use overlay::{BadgeKind, OverlayPrimitive, OverlayScene, build_curvature_comb_lines};
 pub use pbr::{
     HdriEnvironment, aces_tonemap, aces_tonemap_channel, apply_screen_space_ao,
     eval_cook_torrance_brdf, eval_cook_torrance_pbr, fresnel_schlick, fresnel_schlick_roughness,
@@ -41,9 +43,9 @@ pub use pbr::{
 };
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
-    CadScene, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
-    DrawingViewRender, HoverState, OverlayLine3d, ScalarColorbar, SceneBody, SelectionState,
-    ShadingMode,
+    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
+    DrawingTitleBlock, DrawingViewRender, HoverState, OverlayLine3d, ScalarColorbar, SceneBody,
+    SelectionState, ShadingMode,
 };
 pub use section::{
     ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,

@@ -11,8 +11,10 @@ use calibr_sketch::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::camera::OrbitCamera;
+use crate::camera::{OrbitCamera, add3, is_finite3, normalize_or, scale3};
+pub use crate::gizmo::gizmo_handles_to_overlay_lines;
 use crate::measure::{MeasurePrecision, MeasureResult, format_distance};
+use crate::scene::OverlayLine3d;
 use crate::theme::{ThemeMode, ThemePalette};
 
 /// Geometric or diagnostic glyph kind for [`OverlayPrimitive::Badge`].
@@ -632,6 +634,62 @@ const fn constraint_badge_kind(c: &SketchConstraint) -> BadgeKind {
         SketchConstraint::Symmetric(_, _, _) => BadgeKind::Symmetric,
         SketchConstraint::Radius(_, _) => BadgeKind::Radius,
     }
+}
+
+/// Builds 3D curvature comb tooth segments and continuous outer envelope lines for a sampled
+/// curve or surface isoparametric section.
+///
+/// Each tooth extends from `points[i]` along `normalize(normals[i])` by `curvatures[i] * scale`.
+#[must_use]
+pub fn build_curvature_comb_lines(
+    points: &[[f64; 3]],
+    normals: &[[f64; 3]],
+    curvatures: &[f64],
+    scale: f64,
+) -> Vec<OverlayLine3d> {
+    let n = points.len().min(normals.len()).min(curvatures.len());
+    if n == 0 || !scale.is_finite() {
+        return Vec::new();
+    }
+
+    let pos_tooth_color = [0.15_f32, 0.85, 0.95, 0.92];
+    let neg_tooth_color = [0.98_f32, 0.48, 0.20, 0.92];
+    let envelope_color = [0.98_f32, 0.88, 0.22, 0.95];
+
+    let mut lines = Vec::with_capacity(n.saturating_mul(2));
+    let mut tips = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let p = points[i];
+        let n_raw = normals[i];
+        let k = curvatures[i];
+        if !is_finite3(p) || !is_finite3(n_raw) || !k.is_finite() {
+            continue;
+        }
+        let n_unit = normalize_or(n_raw, [0.0, 0.0, 1.0]);
+        let tip = add3(p, scale3(n_unit, k * scale));
+        let tooth_color = if k >= 0.0 {
+            pos_tooth_color
+        } else {
+            neg_tooth_color
+        };
+        lines.push(OverlayLine3d {
+            start: p,
+            end: tip,
+            color: tooth_color,
+        });
+        tips.push(tip);
+    }
+
+    for pair in tips.windows(2) {
+        lines.push(OverlayLine3d {
+            start: pair[0],
+            end: pair[1],
+            color: envelope_color,
+        });
+    }
+
+    lines
 }
 
 #[cfg(test)]

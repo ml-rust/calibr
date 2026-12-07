@@ -2,64 +2,133 @@
 
 # calibr
 
-<h3>Pure-Rust parametric 3D CAD, assembly, drawing, and FEA studio. Local-first, exact, and GPU-ready.</h3>
+<h3>Open-source parametric 3D CAD, assembly, sheet metal, 2D drawing, FEA, and CNC CAM studio in pure Rust.</h3>
 
 <p>
-Parametric solid modeling, 2D constraint sketching, STEP AP214/AP242 interchange, manufacturing drawings, assemblies, and integrated finite-element simulation in Rust, built on <a href="https://github.com/ml-rust/cadr">cadr</a>, <a href="https://github.com/ml-rust/femr">femr</a>, <a href="https://github.com/ml-rust/solvr">solvr</a>, and <a href="https://github.com/ml-rust/numr">numr</a>.
+  Local-first, Apache-2.0, zero <code>unsafe</code>, and GPU-ready. Built on
+  <a href="https://github.com/ml-rust/cadr">cadr</a>,
+  <a href="https://github.com/ml-rust/femr">femr</a>, and
+  <a href="https://github.com/ml-rust/numr">numr</a>.
 </p>
 
 <p>
+  <a href="#showcase"><strong>Showcase</strong></a>
+  ·
+  <a href="#what-works"><strong>Features</strong></a>
+  ·
+  <a href="#download"><strong>Download</strong></a>
+  ·
   <a href="#crates"><strong>Crates</strong></a>
   ·
   <a href="#cli"><strong>CLI</strong></a>
-  ·
-  <a href="#backends"><strong>Backends</strong></a>
   ·
   <a href="#building-from-source"><strong>Build</strong></a>
 </p>
 
 <p>
-  <a href="https://discord.gg/jBhFk9kHPg">
-    <img src="https://img.shields.io/discord/1453357769720594543?label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Join the Discord">
-  </a>
-</p>
-
-<p>
   <a href="https://github.com/ml-rust/calibr/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/ml-rust/calibr/ci.yml?branch=main&label=ci" alt="CI status">
+    <img src="https://img.shields.io/github/actions/workflow/status/ml-rust/calibr/ci.yml?branch=main&label=CI" alt="CI status">
+  </a>
+  <a href="https://github.com/ml-rust/calibr/releases/latest">
+    <img src="https://img.shields.io/github/v/release/ml-rust/calibr?label=release" alt="Latest release">
+  </a>
+  <a href="https://crates.io/crates/calibr">
+    <img src="https://img.shields.io/crates/v/calibr.svg" alt="crates.io">
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/ml-rust/calibr" alt="License">
+    <img src="https://img.shields.io/github/license/ml-rust/calibr" alt="License: Apache-2.0">
+  </a>
+  <a href="https://discord.gg/jBhFk9kHPg">
+    <img src="https://img.shields.io/discord/1453357769720594543?label=Discord&logo=discord&logoColor=white&color=5865F2" alt="Join the Discord">
   </a>
   <a href="https://github.com/ml-rust/calibr/stargazers">
     <img src="https://img.shields.io/github/stars/ml-rust/calibr?style=social" alt="GitHub stars">
   </a>
 </p>
 
+<p>
+  <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A01_dark_bracket.png" alt="Calibr Studio — Parametric 3D CAD workspace" width="100%">
+</p>
+<p><em>Calibr Studio: exact B-Rep parametric modeling, live feature tree, and hardware-accelerated CAD shading in a single pure-Rust binary.</em></p>
+
 </div>
 
-`calibr` is an open-source mechanical CAD and simulation studio in Rust. It pairs a local-first, Git-diffable parametric feature graph with exact B-Rep geometry, STEP AP214/AP242 interchange, 2D manufacturing drawings, assemblies, and native FEA with no C++ or cloud dependencies.
+## Showcase
 
-- Canonical `.calibr` text IR serves as the single source of truth across GUI edits, external editors, MCP tools, and CLI automation.
-- Built on [cadr](https://github.com/ml-rust/cadr) (exact predicates, Radial-Edge B-Rep, NURBS, constraints, curved HLR), [femr](https://github.com/ml-rust/femr) (FEA), [solvr](https://github.com/ml-rust/solvr), and [numr](https://github.com/ml-rust/numr) (CPU, CUDA, and WebGPU compute).
-- Enforces `unsafe_code = "forbid"` and zero-panic error handling across every crate in the workspace.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A13_dark_sim_fea.png" alt="Integrated FEA Von Mises stress contours and colorbar" width="100%"><br>
+      <strong>Integrated FEA &amp; Multiphysics</strong> — Tet4/Tet10 static, modal, thermal, buckling, J2 elastoplastic, contact, and immersed GPU FCM
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A11_light_drawing.png" alt="Associative 2D ISO A3 multi-view engineering drawing" width="100%"><br>
+      <strong>Associative 2D Drawings</strong> — Analytic HLR multi-view projections, ISO/ASME GD&amp;T, hole tables, and PDF/A-2b + DXF export
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A10_dark_assembly.png" alt="Multi-part assembly with mates and socket-head cap screws" width="100%"><br>
+      <strong>Assemblies &amp; MBD</strong> — Instanced SE(3) mates, interference checks, standard fasteners, RK4 dynamics, and eBOM/mBOM
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A12_dark_sheet_metal.png" alt="Sheet metal U-bracket with analytical 90-degree bends" width="100%"><br>
+      <strong>Sheet Metal &amp; Weldments</strong> — Base/edge flanges, hems, jogs, K-factor unfold/flat patterns, and structural steel frames
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A14_light_maker.png" alt="Maker mode with primitives, holes, and light theme" width="100%"><br>
+      <strong>Maker &amp; 3D Print Mode</strong> — Primitives, Solid/Hole booleans, Group/Align, watertight STL/3MF export, and live DFM checks
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/ml-rust/calibr/screenshots/showcase/A15_dark_realistic_pbr.png" alt="Studio PBR viewport with ACES tone mapping and HDRI lighting" width="100%"><br>
+      <strong>Studio PBR Viewport</strong> — Cook-Torrance GGX, 4-preset HDRI IBL, ACES tone mapping, 16-tap depth SSAO, and 4x MSAA
+    </td>
+  </tr>
+</table>
+
+*All screenshots are captured automatically in CI at `2.0x` HiDPI on the [`screenshots`](https://github.com/ml-rust/calibr/tree/screenshots) branch.*
+
+## What Works
+
+- **Pure-Rust exact kernel**: Built on [cadr](https://github.com/ml-rust/cadr) with adaptive Shewchuk + exact rational predicates, Radial-Edge B-Rep, NURBS, Catmull-Clark SubD -> watertight NURBS solid, analytic quadric/NURBS mesh-to-B-Rep, and curved HLR. Zero C++ or OCCT dependencies.
+- **Parametric modeling & Git-diffable IR**: Lossless `.calibr` text CST serves as the single source of truth across GUI edits, external editors, CLI, and AI automation, backed by `redb`/`rkyv` incremental caching and persistent topological naming (PTN).
+- **Integrated simulation & DFM**: Built on [femr](https://github.com/ml-rust/femr) and [numr](https://github.com/ml-rust/numr) (CPU/CUDA/WebGPU) for Tet4/Tet10 static, modal, thermal, buckling, J2 elastoplastic, contact, SIMP topology optimization, immersed GPU FCM, live DFM linting, and Monte Carlo tolerance stack-up.
+- **Multi-axis CNC CAM**: 2.5D adaptive pockets, contours, drilling, 3+2 indexed positioning (`G68.2` / `CYCLE800`), 5-axis finishing, lathe turning, `numr` dexel gouge verification, and 5 G-code post-processors.
+- **Interchange & 3D printing**: STEP AP214/AP242 with semantic GD&T PMI (`EntityAnchor`), tolerant vendor healing, watertight STL/3MF/OBJ/glTF, true-arc DXF, SVG, PDF/A-2b, URDF, and IDF 3.0 ECAD.
+- **Memory-safe & deterministic**: Enforces `unsafe_code = "forbid"`, zero-panic Clippy lints, and deterministic `BTreeMap`/`BTreeSet` ordering across every crate.
+
+## Download
+
+Pre-built binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/ml-rust/calibr/releases/latest).
+
+Or install the headless CLI from crates.io:
+
+```sh
+cargo install calibr-cli
+```
 
 ## Crates
 
 | Crate | What it does |
 | --- | --- |
-| [`calibr-model`](crates/calibr-model) | Canonical parametric CST IR, multi-body/configuration feature DAG, and persistent topological naming |
-| [`calibr-sketch`](crates/calibr-sketch) | 2D parametric constraint sketcher and planar half-edge profile extractor |
-| [`calibr-features`](crates/calibr-features) | Multi-body 3D feature modeling (extrude, revolve, fillet, variable fillet, chamfer, shell, offset, NURBS sweep/loft, patterns, direct edits, sheet metal) |
-| [`calibr-step`](crates/calibr-step) | Pure-Rust STEP AP214/AP242 (ISO 10303-21) reader, writer, and tolerant geometry healer |
-| [`calibr-io`](crates/calibr-io) | Mesh (STL, 3MF, OBJ, glTF) and 2D vector (true-arc DXF, SVG) interchange |
-| [`calibr-draw`](crates/calibr-draw) | Associative 2D manufacturing drawings, hole tables, cosmetic threads, GD&T/MBD, and PDF/A-2b + DXF export |
-| [`calibr-assembly`](crates/calibr-assembly) | Instanced assembly DAG, `SE(3)` mate and kinematic motion solver, standard hardware library, interference checks, URDF export, and eBOM/mBOM |
-| [`calibr-sim`](crates/calibr-sim) | Watertight Tet4/Tet10 meshing, `femr` FEA bridge, live GPU DFM linter, and Monte Carlo tolerance stack-up |
-| [`calibr-ai`](crates/calibr-ai) | Local/BYOK MCP JSON-RPC 2.0 tool server, `.calibr` LSP server, 3D Git diff engine, and IDF 3.0 ECAD import |
-| [`calibr-view`](crates/calibr-view) | Hardware-accelerated CAD viewport controller, CAD shading modes, SAH BVH sub-element picking, and 3D diff overlays |
-| [`calibr-app`](crates/calibr-app) | Pure-Rust `dioxus-native` desktop studio with live 3D viewport, feature tree, interactive 2D sketcher, and inspector |
-| [`calibr-cli`](crates/calibr-cli) | Headless CLI for regeneration, STEP conversion/healing, mass/DFM checks, drawings, FEA, and MCP |
+| [`calibr-model`](crates/calibr-model) | Lossless `.calibr` CST IR, multi-body/configuration DAG, PTN resolver, and `redb`/`rkyv` cache |
+| [`calibr-sketch`](crates/calibr-sketch) | 2D parametric constraint sketcher, OSNAP/Ortho, freehand NURBS scribble, and planar profile extractor |
+| [`calibr-features`](crates/calibr-features) | Multi-body 3D ops (extrude, revolve, fillet, variable fillet, chamfer, shell, draft, rib, thread, NURBS sweep/loft, patterns, direct edit, sheet metal) |
+| [`calibr-step`](crates/calibr-step) | Pure-Rust STEP AP214/AP242 (ISO 10303-21) reader, writer, tolerant healer, and AnyCAD PTN rebinding |
+| [`calibr-io`](crates/calibr-io) | STEP AP242 GD&T PMI, STL, 3MF, OBJ, glTF/GLB, true-arc DXF, and SVG interchange |
+| [`calibr-draw`](crates/calibr-draw) | Associative 2D drawings, ISO/ASME GD&T FCFs, disk XREFs with hot-reload, hole tables, and PDF/A-2b + DXF export |
+| [`calibr-assembly`](crates/calibr-assembly) | Instanced assembly DAG, `SE(3)` mates, AutoDrop standard hardware, interference checks, URDF, and eBOM/mBOM |
+| [`calibr-frame`](crates/calibr-frame) | Structural steel weldments, miter/cope end treatments, and cut-list BOMs |
+| [`calibr-accel`](crates/calibr-accel) | Design accelerators (VDI 2230 bolts, shafts, ISO 281 bearings, Wahl springs, involute gears) and design rules |
+| [`calibr-sim`](crates/calibr-sim) | Watertight Tet4/Tet10 mesher, sparse `numr`/`femr` FEA (static/modal/thermal/buckling/J2/contact), GPU FCM, DFM linter, and tolerance stack-up |
+| [`calibr-mbd`](crates/calibr-mbd) | RK4 rigid-body dynamics, joint reaction export to FEA, and collision-aware exploded storyboards |
+| [`calibr-cam`](crates/calibr-cam) | 2.5D, 3+2 indexed, 5-axis, and lathe toolpaths, `numr` dexel gouge checking, and Fanuc/Haas/Siemens/LinuxCNC/GRBL posts |
+| [`calibr-ai`](crates/calibr-ai) | `.calibr` LSP server, 3D semantic `ModelDiff`, IDF 3.0 ECAD sync, and AI tool router |
+| [`calibr-view`](crates/calibr-view) | Hardware-accelerated `wgpu` CAD viewport (PBR, HDRI IBL, SSAO, 4x MSAA, 6-plane section caps, FEA contours, SAH BVH picking) |
+| [`calibr-app`](crates/calibr-app) | Pure-Rust desktop studio (`wgpu` + `dioxus-native`) with 5 workspace profiles, bundled `Inter`/`JetBrainsMono` fonts, and native OS dialogs |
+| [`calibr-cli`](crates/calibr-cli) | Headless CLI (`new`, `regen`, `mass`, `diff`, `check`, `convert`, `heal`, `draw`, `dfm`, `fea`, `cam`, `accel`, `mcp`) |
 
 ## CLI
 
@@ -74,8 +143,9 @@ Parametric solid modeling, 2D constraint sketching, STEP AP214/AP242 interchange
 | `heal` | Import STEP with tolerant healing, re-export AP242 STEP, and report repairs |
 | `draw` | Generate associative 2D manufacturing drawings (PDF/A-2b and DXF) |
 | `dfm` | Run manufacturability linting (wall thickness, draft, hole depth, radii) |
-| `fea` | Mesh solids and run linear static finite-element stress and displacement analysis |
-| `mcp` | Serve the JSON-RPC 2.0 MCP tool router over stdio for a `.calibr` document |
+| `fea` | Mesh solids and run static, modal, thermal, elastoplastic, or contact FEA (`--study`, `--preconditioner`, `--backend`) |
+| `cam` | Generate 2.5D or 3+2 indexed CNC toolpaths, verify dexel gouges, and emit G-code |
+| `accel` | Run mechanical engineering calculators (bolts, shafts, bearings, springs, gears) |
 
 ## Backends
 
@@ -89,10 +159,11 @@ Parametric solid modeling, 2D constraint sketching, STEP AP214/AP242 interchange
 
 Requires Rust 1.95 or newer:
 
-```bash
+```sh
 git clone https://github.com/ml-rust/calibr.git
 cd calibr
 cargo nextest run --workspace
+cargo run --release -p calibr-app
 ```
 
 ## License

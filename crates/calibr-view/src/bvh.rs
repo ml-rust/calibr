@@ -618,7 +618,7 @@ fn ray_triangle_intersect(origin: [f64; 3], dir: [f64; 3], v: [[f64; 3]; 3]) -> 
     }
 }
 
-fn ray_segment_closest(
+pub(crate) fn ray_segment_closest(
     origin: [f64; 3],
     unit_dir: [f64; 3],
     a: [f64; 3],

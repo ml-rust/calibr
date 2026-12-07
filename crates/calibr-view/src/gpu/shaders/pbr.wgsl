@@ -424,15 +424,6 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
         let fill = select(vec3<f32>(0.125, 0.141, 0.173), vec3<f32>(0.973, 0.980, 0.988), is_light);
         let k = 0.92 + 0.08 * max(dot(n, key_dir), 0.0);
         rgb = fill * k;
-    } else if (has_fea_scalar) {
-        // Per-vertex FEA Von Mises scalar contour colormap with matte engineering lighting.
-        let cmap = fea_colormap_srgb(in.scalar_t);
-        let hemi = 0.5 + 0.5 * n.z;
-        let n_dot_l = max(dot(n, key_dir), 0.0);
-        let fill_dir = normalize(vec3<f32>(-0.60, 0.50, 0.35));
-        let n_dot_fill = max(dot(n, fill_dir), 0.0);
-        let shade = clamp(0.42 + 0.22 * hemi + 0.48 * n_dot_l + 0.14 * n_dot_fill, 0.38, 1.08);
-        rgb = clamp(cmap * shade, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (mode == 3u) {
         // Zebra surface continuity stripes.
         let refl = reflect(-v_dir, n);
@@ -443,9 +434,14 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
         let v = 0.04 + 0.92 * band;
         rgb = vec3<f32>(v, v, v);
     } else if (mode == 4u) {
-        // Mean curvature heatmap via screen-space normal derivatives.
-        let curv = (length(dn_dx) + length(dn_dy)) * max(frame.analysis_vec.w, 0.01) * 4.0;
-        rgb = curvature_ramp(curv);
+        // Curvature heatmap: use analytic per-vertex curvature scalars when available,
+        // otherwise fall back to screen-space normal derivatives.
+        if (has_fea_scalar) {
+            rgb = curvature_ramp(in.scalar_t * max(frame.analysis_vec.w, 0.01));
+        } else {
+            let curv = (length(dn_dx) + length(dn_dy)) * max(frame.analysis_vec.w, 0.01) * 4.0;
+            rgb = curvature_ramp(curv);
+        }
     } else if (mode == 5u) {
         // Draft angle analysis relative to pull vector.
         let pull = normalize(frame.analysis_vec.xyz);
@@ -459,6 +455,15 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
             ramp = vec3<f32>(0.94 - 0.14 * u, 0.45 + 0.40 * u, 0.18);
         }
         rgb = ramp * (0.65 + 0.35 * max(dot(n, key_dir), 0.0));
+    } else if (has_fea_scalar) {
+        // Per-vertex FEA Von Mises scalar contour colormap with matte engineering lighting.
+        let cmap = fea_colormap_srgb(in.scalar_t);
+        let hemi = 0.5 + 0.5 * n.z;
+        let n_dot_l = max(dot(n, key_dir), 0.0);
+        let fill_dir = normalize(vec3<f32>(-0.60, 0.50, 0.35));
+        let n_dot_fill = max(dot(n, fill_dir), 0.0);
+        let shade = clamp(0.42 + 0.22 * hemi + 0.48 * n_dot_l + 0.14 * n_dot_fill, 0.38, 1.08);
+        rgb = clamp(cmap * shade, vec3<f32>(0.0), vec3<f32>(1.0));
     } else if (mode == 6u) {
         // Cook-Torrance GGX PBR with procedural Studio HDRI IBL and ACES tone mapping.
         rgb = eval_cook_torrance_pbr(rgb, metallic, roughness, n, v_dir, key_dir, env_id);

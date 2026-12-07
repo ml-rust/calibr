@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::{
-    BrepModel, EdgeId, FaceId, RenderMeshF32, SolidId, TessellatedEdge, TessellatedMesh,
-    TessellationLod, VertexId,
+    BrepError, BrepModel, EdgeId, FaceId, RenderMeshF32, ShellId, SolidId, Surface,
+    TessellatedEdge, TessellatedMesh, TessellationLod, VertexId,
 };
 use calibr_model::BodyId;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,20 @@ pub enum DiffTag {
     Removed,
     /// Geometry modified between revisions.
     Modified,
+}
+
+/// Translucent ghost-diff tinting for `dry_run` preview bodies in CPU and GPU render passes.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum DiffHighlight {
+    /// Standard body shading with no ghost-diff tint.
+    #[default]
+    None,
+    /// Translucent green (`[0.18, 0.82, 0.45]`, `opacity = 0.42`) ghost preview for added bodies.
+    Added,
+    /// Translucent red (`[0.92, 0.25, 0.25]`, `opacity = 0.35`) ghost preview for removed bodies.
+    Removed,
 }
 
 /// Physically based surface appearance parameters for engineering materials.
@@ -270,10 +284,14 @@ pub struct SceneBody {
     pub material: DisplayMaterial,
     /// Diff classification tag for visual revision comparison.
     pub diff_tag: DiffTag,
+    /// Translucent ghost-diff highlight override for `dry_run` previews.
+    pub diff_highlight: DiffHighlight,
     /// Visibility toggle.
     pub visible: bool,
     /// Fastener flag allowing section views to skip cutting standard hardware.
     pub is_fastener: bool,
+    /// Marks open sheet/shell bodies whose free boundary edges are highlighted in magenta.
+    pub is_open_surface: bool,
     /// Unmatched free boundary edges (`(a, b)`) highlighted on open surfaces.
     pub open_boundary_edges: Vec<([f64; 3], [f64; 3])>,
     /// Smooth same-face periodic UV seam edges omitted from display edges.
@@ -409,15 +427,18 @@ impl CadScene {
         self.add_mesh(id, name, mesh, material, false)
     }
 
-    /// Inserts an already-tessellated `mesh` (closed solid or open surface) as body `id`.
-    pub fn add_mesh(
+    /// Tessellates an open B-Rep `shell_id` inside `model` at `lod`, extracts all boundary edges
+    /// with `incident_tris == 1` into `open_boundary_edges`, and marks `is_open_surface: true`.
+    pub fn add_shell(
         &mut self,
         id: BodyId,
         name: impl Into<String>,
-        mesh: TessellatedMesh,
+        model: &BrepModel,
+        shell_id: ShellId,
+        lod: TessellationLod,
         material: DisplayMaterial,
-        is_fastener: bool,
     ) -> Result<(), ViewError> {
+        let mesh = tessellate_open_shell(model, shell_id, lod)?;
         let render_mesh = mesh.to_render_buffers(self.camera.eye);
         let open_boundary_edges = detect_open_boundary_edges(&mesh);
         let seam_edges = detect_seam_edges(&mesh);
@@ -430,8 +451,44 @@ impl CadScene {
                 render_mesh,
                 material,
                 diff_tag: DiffTag::Unchanged,
+                diff_highlight: DiffHighlight::None,
+                visible: true,
+                is_fastener: false,
+                is_open_surface: true,
+                open_boundary_edges,
+                seam_edges,
+                vertex_scalars: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// Inserts an already-tessellated `mesh` (closed solid or open surface) as body `id`.
+    pub fn add_mesh(
+        &mut self,
+        id: BodyId,
+        name: impl Into<String>,
+        mesh: TessellatedMesh,
+        material: DisplayMaterial,
+        is_fastener: bool,
+    ) -> Result<(), ViewError> {
+        let render_mesh = mesh.to_render_buffers(self.camera.eye);
+        let open_boundary_edges = detect_open_boundary_edges(&mesh);
+        let seam_edges = detect_seam_edges(&mesh);
+        let is_open_surface = !open_boundary_edges.is_empty();
+        self.bodies.insert(
+            id,
+            SceneBody {
+                id,
+                name: name.into(),
+                mesh,
+                render_mesh,
+                material,
+                diff_tag: DiffTag::Unchanged,
+                diff_highlight: DiffHighlight::None,
                 visible: true,
                 is_fastener,
+                is_open_surface,
                 open_boundary_edges,
                 seam_edges,
                 vertex_scalars: None,
@@ -492,24 +549,301 @@ impl CadScene {
     }
 }
 
-/// Detects unmatched half-edges `(a, b)` lacking a reversed twin `(b, a)` in `mesh`.
+/// Detects all boundary edges with `incident_tris == 1` in `mesh`.
 fn detect_open_boundary_edges(mesh: &TessellatedMesh) -> Vec<([f64; 3], [f64; 3])> {
-    let mut directed_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut edge_counts: BTreeMap<(usize, usize), (usize, (usize, usize))> = BTreeMap::new();
     for &[a, b, c] in &mesh.welded_triangles {
         for (u, v) in [(a, b), (b, c), (c, a)] {
             if u != v {
-                *directed_counts.entry((u, v)).or_insert(0) += 1;
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_counts
+                    .entry(key)
+                    .and_modify(|(cnt, _)| *cnt += 1)
+                    .or_insert((1, (u, v)));
             }
         }
     }
 
     let mut out = Vec::new();
-    for (&(u, v), &cnt) in &directed_counts {
-        if cnt > 0 && !directed_counts.contains_key(&(v, u)) {
+    for &(cnt, (u, v)) in edge_counts.values() {
+        if cnt == 1 {
             out.push((mesh.welded_positions[u], mesh.welded_positions[v]));
         }
     }
     out
+}
+
+fn tessellate_open_shell(
+    model: &BrepModel,
+    shell_id: ShellId,
+    lod: TessellationLod,
+) -> Result<TessellatedMesh, ViewError> {
+    let config = lod.config();
+    config.validate()?;
+
+    let shell = model
+        .shells
+        .get(shell_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing shell {shell_id:?}")))?;
+    if shell.faces.is_empty() {
+        return Err(ViewError::EmptyScene);
+    }
+
+    let grid_steps: usize = match lod {
+        TessellationLod::Drag => 8,
+        TessellationLod::Fine => 16,
+        TessellationLod::Custom(cfg) => {
+            let from_ang = (std::f64::consts::PI / cfg.angular_tolerance.max(1e-3)).ceil() as usize;
+            from_ang.max(cfg.min_edge_subdivisions).clamp(4, 48)
+        }
+    };
+
+    let mut welded_positions: Vec<[f64; 3]> = Vec::new();
+    let mut weld_map: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let mut welded_triangles: Vec<[usize; 3]> = Vec::new();
+    let mut face_normals: Vec<[[f64; 3]; 3]> = Vec::new();
+    let mut triangle_faces: Vec<FaceId> = Vec::new();
+    let mut edge_ids: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut vertices: BTreeMap<VertexId, usize> = BTreeMap::new();
+
+    let weld_point = |p: [f64; 3],
+                      positions: &mut Vec<[f64; 3]>,
+                      map: &mut BTreeMap<[i64; 3], usize>|
+     -> usize {
+        let key = [
+            (p[0] * 1e6).round() as i64,
+            (p[1] * 1e6).round() as i64,
+            (p[2] * 1e6).round() as i64,
+        ];
+        if let Some(&idx) = map.get(&key) {
+            idx
+        } else {
+            let idx = positions.len();
+            positions.push(p);
+            map.insert(key, idx);
+            idx
+        }
+    };
+
+    for &face_id in &shell.faces {
+        let face = model
+            .faces
+            .get(face_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?;
+
+        // Walk outer loop to collect topological edges and vertices.
+        let mut loop_points: Vec<[f64; 3]> = Vec::new();
+        if let Some(lp) = model.loops.get(face.outer_loop) {
+            let start_ce = lp.coedge;
+            let mut cur_ce = start_ce;
+            for _ in 0..4096 {
+                let Some(ce) = model.coedges.get(cur_ce) else {
+                    break;
+                };
+                edge_ids.insert(ce.edge);
+                if let Some(edge) = model.edges.get(ce.edge) {
+                    let (t0, t1) = edge.t_range;
+                    let steps = match edge.curve {
+                        cadr::brep::Curve::Line { .. } => 1usize,
+                        _ => grid_steps.max(4),
+                    };
+                    for s in 0..steps {
+                        let frac = (s as f64) / (steps as f64);
+                        let t = if ce.sense {
+                            t0 + frac * (t1 - t0)
+                        } else {
+                            t1 - frac * (t1 - t0)
+                        };
+                        if let Ok(pt) = edge.curve.try_eval(t) {
+                            loop_points.push(pt);
+                        }
+                    }
+                }
+                cur_ce = ce.next;
+                if cur_ce == start_ce {
+                    break;
+                }
+            }
+        }
+
+        match &face.surface {
+            Surface::Nurbs(ns) => {
+                let (u0, u1) = ns.domain_u();
+                let (v0, v1) = ns.domain_v();
+                let nu = grid_steps;
+                let nv = grid_steps;
+                let mut grid_idx = vec![vec![0usize; nv + 1]; nu + 1];
+                let mut grid_nrm = vec![vec![[0.0_f64, 0.0, 1.0]; nv + 1]; nu + 1];
+
+                for i in 0..=nu {
+                    let u = u0 + ((i as f64) / (nu as f64)) * (u1 - u0);
+                    for j in 0..=nv {
+                        let v = v0 + ((j as f64) / (nv as f64)) * (v1 - v0);
+                        let p = ns.eval(u, v).map_err(BrepError::from)?;
+                        let n = face.face_normal_at(u, v);
+                        grid_idx[i][j] = weld_point(p, &mut welded_positions, &mut weld_map);
+                        grid_nrm[i][j] = n;
+                    }
+                }
+
+                for i in 0..nu {
+                    for j in 0..nv {
+                        let i00 = grid_idx[i][j];
+                        let i10 = grid_idx[i + 1][j];
+                        let i11 = grid_idx[i + 1][j + 1];
+                        let i01 = grid_idx[i][j + 1];
+                        let n00 = grid_nrm[i][j];
+                        let n10 = grid_nrm[i + 1][j];
+                        let n11 = grid_nrm[i + 1][j + 1];
+                        let n01 = grid_nrm[i][j + 1];
+
+                        if i00 != i10 && i10 != i11 && i11 != i00 {
+                            if face.sense {
+                                welded_triangles.push([i00, i10, i11]);
+                                face_normals.push([n00, n10, n11]);
+                            } else {
+                                welded_triangles.push([i00, i11, i10]);
+                                face_normals.push([n00, n11, n10]);
+                            }
+                            triangle_faces.push(face_id);
+                        }
+                        if i00 != i11 && i11 != i01 && i01 != i00 {
+                            if face.sense {
+                                welded_triangles.push([i00, i11, i01]);
+                                face_normals.push([n00, n11, n01]);
+                            } else {
+                                welded_triangles.push([i00, i01, i11]);
+                                face_normals.push([n00, n01, n11]);
+                            }
+                            triangle_faces.push(face_id);
+                        }
+                    }
+                }
+            }
+            Surface::Plane { .. } => {
+                if loop_points.len() >= 3 {
+                    let n = face.face_normal_at(0.0, 0.0);
+                    let idxs: Vec<usize> = loop_points
+                        .iter()
+                        .map(|&p| weld_point(p, &mut welded_positions, &mut weld_map))
+                        .collect();
+                    let v0 = idxs[0];
+                    for k in 1..(idxs.len() - 1) {
+                        let v1 = idxs[k];
+                        let v2 = idxs[k + 1];
+                        if v0 != v1 && v1 != v2 && v2 != v0 {
+                            welded_triangles.push([v0, v1, v2]);
+                            face_normals.push([n, n, n]);
+                            triangle_faces.push(face_id);
+                        }
+                    }
+                }
+            }
+            other_surf => {
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                let mut v_min = f64::INFINITY;
+                let mut v_max = f64::NEG_INFINITY;
+                for &p in &loop_points {
+                    if let Ok((u, v)) = other_surf.uv_project(p) {
+                        u_min = u_min.min(u);
+                        u_max = u_max.max(u);
+                        v_min = v_min.min(v);
+                        v_max = v_max.max(v);
+                    }
+                }
+                if u_min.is_finite()
+                    && u_max.is_finite()
+                    && v_min.is_finite()
+                    && v_max.is_finite()
+                    && (u_max - u_min) > 1e-9
+                    && (v_max - v_min) > 1e-9
+                {
+                    let nu = grid_steps;
+                    let nv = grid_steps;
+                    let mut grid_idx = vec![vec![0usize; nv + 1]; nu + 1];
+                    let mut grid_nrm = vec![vec![[0.0_f64, 0.0, 1.0]; nv + 1]; nu + 1];
+
+                    for i in 0..=nu {
+                        let u = u_min + ((i as f64) / (nu as f64)) * (u_max - u_min);
+                        for j in 0..=nv {
+                            let v = v_min + ((j as f64) / (nv as f64)) * (v_max - v_min);
+                            let p = other_surf.eval(u, v);
+                            let n = face.face_normal_at(u, v);
+                            grid_idx[i][j] = weld_point(p, &mut welded_positions, &mut weld_map);
+                            grid_nrm[i][j] = n;
+                        }
+                    }
+
+                    for i in 0..nu {
+                        for j in 0..nv {
+                            let i00 = grid_idx[i][j];
+                            let i10 = grid_idx[i + 1][j];
+                            let i11 = grid_idx[i + 1][j + 1];
+                            let i01 = grid_idx[i][j + 1];
+                            let n00 = grid_nrm[i][j];
+                            let n10 = grid_nrm[i + 1][j];
+                            let n11 = grid_nrm[i + 1][j + 1];
+                            let n01 = grid_nrm[i][j + 1];
+
+                            if i00 != i10 && i10 != i11 && i11 != i00 {
+                                welded_triangles.push([i00, i10, i11]);
+                                face_normals.push([n00, n10, n11]);
+                                triangle_faces.push(face_id);
+                            }
+                            if i00 != i11 && i11 != i01 && i01 != i00 {
+                                welded_triangles.push([i00, i11, i01]);
+                                face_normals.push([n00, n11, n01]);
+                                triangle_faces.push(face_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut edges = Vec::with_capacity(edge_ids.len());
+    for eid in edge_ids {
+        let Some(edge) = model.edges.get(eid) else {
+            continue;
+        };
+        if let Some(vs) = model.vertices.get(edge.start) {
+            let idx = weld_point(vs.point, &mut welded_positions, &mut weld_map);
+            vertices.insert(edge.start, idx);
+        }
+        if let Some(ve) = model.vertices.get(edge.end) {
+            let idx = weld_point(ve.point, &mut welded_positions, &mut weld_map);
+            vertices.insert(edge.end, idx);
+        }
+
+        let (t0, t1) = edge.t_range;
+        let steps = match edge.curve {
+            cadr::brep::Curve::Line { .. } => 1usize,
+            _ => grid_steps.max(4),
+        };
+        let mut chain = Vec::with_capacity(steps + 1);
+        for s in 0..=steps {
+            let t = t0 + ((s as f64) / (steps as f64)) * (t1 - t0);
+            if let Ok(p) = edge.curve.try_eval(t) {
+                chain.push(weld_point(p, &mut welded_positions, &mut weld_map));
+            }
+        }
+        edges.push(TessellatedEdge {
+            edge: eid,
+            vertex_indices: chain,
+            is_sharp: true,
+        });
+    }
+
+    Ok(TessellatedMesh {
+        welded_positions,
+        welded_triangles,
+        face_normals,
+        triangle_faces,
+        edges,
+        vertices,
+    })
 }
 
 /// Detects smooth same-face periodic UV seam edges (e.g., cylinder/torus seams) so bores
@@ -675,6 +1009,69 @@ mod tests {
         assert_eq!(body.seam_edges.len(), 1);
         assert_eq!(body.display_edges().count() + 1, body.mesh.edges.len());
         assert!(body.display_edges().any(|e| !e.is_sharp));
+        Ok(())
+    }
+
+    #[test]
+    fn add_shell_extracts_open_boundary_edges_and_curvature_comb_emits_lines()
+    -> Result<(), ViewError> {
+        use cadr::brep::boundary_surface;
+        use cadr::nurbs::NurbsCurve;
+
+        use crate::overlay::build_curvature_comb_lines;
+
+        let line_nurbs = |a: [f64; 3], b: [f64; 3]| -> Result<NurbsCurve, ViewError> {
+            let c = NurbsCurve::new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![[a[0], a[1], a[2], 1.0], [b[0], b[1], b[2], 1.0]],
+            )
+            .map_err(BrepError::from)?;
+            Ok(c)
+        };
+        let c0 = line_nurbs([0.0, 0.0, 0.0], [20.0, 0.0, 0.0])?;
+        let c1 = line_nurbs([20.0, 0.0, 0.0], [20.0, 15.0, 4.0])?;
+        let c2 = line_nurbs([20.0, 15.0, 4.0], [0.0, 15.0, 0.0])?;
+        let c3 = line_nurbs([0.0, 15.0, 0.0], [0.0, 0.0, 0.0])?;
+
+        let mut model = BrepModel::new();
+        let face_id = boundary_surface(&mut model, &[c0, c1, c2, c3])?;
+        let shell_id = model.faces.get(face_id).ok_or(ViewError::EmptyScene)?.shell;
+
+        let mut scene = CadScene::new();
+        scene.add_shell(
+            BodyId(7),
+            "OpenPatch",
+            &model,
+            shell_id,
+            TessellationLod::Drag,
+            DisplayMaterial::anodized_blue(),
+        )?;
+
+        let body = scene.bodies.get(&BodyId(7)).ok_or(ViewError::EmptyScene)?;
+        assert!(body.is_open_surface);
+        assert!(!body.mesh.welded_triangles.is_empty());
+        // An 8x8 open quad grid has 4 * 8 = 32 boundary edges with incident_tris == 1.
+        assert_eq!(body.open_boundary_edges.len(), 32);
+
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [5.0, 0.0, 1.0],
+            [10.0, 0.0, 2.5],
+            [15.0, 0.0, 1.0],
+        ];
+        let nrms = [
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let curvs = [0.05, 0.12, -0.08, 0.04];
+        let comb = build_curvature_comb_lines(&pts, &nrms, &curvs, 10.0);
+        // 4 teeth + 3 envelope segments = 7 lines.
+        assert_eq!(comb.len(), 7);
+        assert!((comb[0].end[2] - 0.5).abs() < 1e-9);
+        assert!((comb[2].end[2] - 1.7).abs() < 1e-9);
         Ok(())
     }
 }

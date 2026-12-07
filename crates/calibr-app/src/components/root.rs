@@ -14,6 +14,7 @@ use crate::components::status_bar::StatusBar;
 use crate::components::tool_strip::ToolStrip;
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::Viewport;
+use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
 use crate::state::{
     FilePromptMode, FilePromptState, InitialStudioState, StudioState, WorkspaceMode,
@@ -212,21 +213,43 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("o") => {
                     let mut app = state.write();
-                    let default_path = app
+                    let default_dir = app
                         .history
                         .file_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| app.doc_title.clone());
-                    app.file_prompt = Some(FilePromptState {
-                        mode: FilePromptMode::Open,
-                        path_input: default_path,
-                    });
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(std::path::Path::to_path_buf);
+                    if has_native_file_dialog() {
+                        if let Some(path) = open_file_dialog(default_dir.as_deref()) {
+                            if let Err(err) = app.open_file(&path) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    } else {
+                        let default_path = app
+                            .history
+                            .file_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| app.doc_title.clone());
+                        app.file_prompt = Some(FilePromptState {
+                            mode: FilePromptMode::Open,
+                            path_input: default_path,
+                        });
+                    }
                 }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("s") => {
                     let mut app = state.write();
                     if let Some(existing) = app.history.file_path.clone() {
                         if let Err(err) = app.save_document(&existing) {
+                            app.toast = Some((true, format!("Save failed: {err}")));
+                        }
+                    } else if has_native_file_dialog() {
+                        let default_name = app.doc_title.clone();
+                        if let Some(path) = save_file_dialog(&default_name, None)
+                            && let Err(err) = app.save_document(&path)
+                        {
                             app.toast = Some((true, format!("Save failed: {err}")));
                         }
                     } else {

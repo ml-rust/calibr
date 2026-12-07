@@ -25,14 +25,16 @@ use calibr::step::{
     export_step, import_step,
 };
 use calibr::view::{
-    CadScene, DiffTag, DisplayMaterial, MeasurePrecision, MeasureTarget, NavPreset, ProjectionMode,
-    SectionPlane, ShadingMode, StandardView, ThemeMode, ThemePalette, measure_targets,
+    CadScene, DiffTag, DisplayMaterial, HdriEnvironment, MeasurePrecision, MeasureTarget,
+    NavPreset, ProjectionMode, SectionPlane, ShadingMode, StandardView, ThemeMode, ThemePalette,
+    measure_targets,
 };
 
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
 use crate::state::{
     BodyTreeRow, FeatureTreeRow, InspectorPanel, ParamRow, StudioState, WorkspaceMode,
+    WorkspaceProfile,
 };
 
 /// Declarative specification for one headless Studio showcase or verification screenshot.
@@ -52,7 +54,7 @@ pub struct ShotSpec {
     pub state: StudioState,
 }
 
-/// Builds all 30 Part A showcase and Part B verification [`ShotSpec`] scenes from live CAD data.
+/// Builds all 36 Part A showcase and Part B verification [`ShotSpec`] scenes from live CAD data.
 pub fn all_shots() -> Result<Vec<ShotSpec>, AppError> {
     Ok(vec![
         shot_a01_dark_bracket()?,
@@ -64,6 +66,12 @@ pub fn all_shots() -> Result<Vec<ShotSpec>, AppError> {
         shot_a07_light_configs()?,
         shot_a08_dark_zebra()?,
         shot_a09_dark_section_measure()?,
+        shot_a10_dark_assembly()?,
+        shot_a11_light_drawing()?,
+        shot_a12_dark_sheet_metal()?,
+        shot_a13_dark_sim_fea()?,
+        shot_a14_light_maker()?,
+        shot_a15_dark_realistic_pbr()?,
         shot_b01_startup(
             ThemeMode::Dark,
             "B01_startup_dark",
@@ -3494,6 +3502,645 @@ fn shot_b18_check_store_drawer() -> Result<ShotSpec, AppError> {
     })
 }
 
+fn shot_a10_dark_assembly() -> Result<ShotSpec, AppError> {
+    let (doc, eval) = build_bracket_eval()?;
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
+    let (_, _, mass_g) = crate::document::compute_scene_mass_props(&state.scene);
+    state.doc_title = "clamp_subassembly.calibr".to_string();
+    state.workspace = WorkspaceMode::Assembly;
+    state.active_tool = Some(CadIcon::Assembly);
+    state.witness_lines = vec![
+        (
+            [46.0, -11.0, 0.0],
+            [46.0, -11.0, 22.0],
+            [0.22, 0.78, 0.94, 0.9],
+        ),
+        (
+            [46.0, 11.0, 0.0],
+            [46.0, 11.0, 22.0],
+            [0.22, 0.78, 0.94, 0.9],
+        ),
+        ([0.0, 0.0, 30.0], [44.0, 0.0, 30.0], [0.95, 0.72, 0.24, 0.9]),
+    ];
+    state.colored_callouts = vec![
+        (
+            (
+                [14.0, 0.0, 30.0],
+                [38.0, 0.0, 30.0],
+                [28.0, 0.0, 44.0],
+                "Concentric: D14 Bore".to_string(),
+            ),
+            [0.95, 0.72, 0.24, 1.0],
+        ),
+        (
+            (
+                [46.0, -11.0, 16.0],
+                [46.0, 11.0, 16.0],
+                [56.0, 0.0, 24.0],
+                "2x M6 Fastener Mate".to_string(),
+            ),
+            [0.22, 0.78, 0.94, 1.0],
+        ),
+    ];
+    state.inspector = InspectorPanel::FeatureEdit {
+        title: "Assembly Mates & BOM".to_string(),
+        fields: vec![
+            (
+                "Mate 1".to_string(),
+                "Coincident (Flange <-> Clamp)".to_string(),
+            ),
+            (
+                "Mate 2".to_string(),
+                "Concentric (Shaft Bore D14)".to_string(),
+            ),
+            (
+                "Mate 3".to_string(),
+                "Fastener M6-A (46, -11 mm)".to_string(),
+            ),
+            (
+                "Mate 4".to_string(),
+                "Fastener M6-B (46, +11 mm)".to_string(),
+            ),
+            (
+                "BOM Parts".to_string(),
+                "4 instances (3 unique)".to_string(),
+            ),
+            (
+                "Assembly Mass".to_string(),
+                format!("{mass_g:.1} g (6061 / Steel)"),
+            ),
+        ],
+        mode_chips: vec![
+            ("Mates OK".to_string(), true),
+            ("0 Interference".to_string(), true),
+            ("BOM".to_string(), false),
+        ],
+    };
+    state.sketch_dof_label = "Assembly: 0 DOF (4 Mates)".to_string();
+    state.selection_label = "4 parts · 0 collisions".to_string();
+
+    Ok(ShotSpec {
+        id: "A10_dark_assembly",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A10_dark_assembly.png",
+        description: "Assembly workspace with multi-part machined bracket, bearing clamp, dual M6 fasteners, mate axes, and Mates/BOM inspector",
+        state,
+    })
+}
+
+fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
+    let (doc, eval) = build_bracket_eval()?;
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Light, false)?;
+    state.doc_title = "bracket_drawing_iso.calibr".to_string();
+    state.workspace = WorkspaceMode::Drawing;
+    state.active_profile = WorkspaceProfile::Drafting2d;
+    state.nav_preset = WorkspaceProfile::Drafting2d.default_nav_preset();
+    state.active_tool = Some(CadIcon::Measure);
+    state.osnap_enabled = true;
+    state.ortho_enabled = true;
+    state.paper_sheets = vec![
+        "Sheet 1 · Orthographic".to_string(),
+        "Sheet 2 · Section A-A".to_string(),
+        "Sheet 3 · BOM".to_string(),
+    ];
+    state.active_sheet_index = 0;
+    state.drafting_command_input = "DIM 64.00 mm".to_string();
+    state.drafting_command_log = vec![
+        "LINE 0,0 64,0".to_string(),
+        "CIRCLE 14,30 R7".to_string(),
+        "DIM 64.00 mm".to_string(),
+    ];
+    state.scene.shading = ShadingMode::HiddenLine;
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.scene.show_grid = false;
+    state.scene.show_viewcube = false;
+    state.scene.fit_all(1.68)?;
+    state.scene.camera.orbit(-0.18, 0.12);
+    state.scene.rebuild_render_meshes(state.scene.camera.eye);
+    state.world_callouts = vec![
+        (
+            [0.0, 0.0, 0.0],
+            [64.0, 0.0, 0.0],
+            [32.0, 0.0, -8.0],
+            "64.00 ±0.05".to_string(),
+        ),
+        (
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 46.0],
+            [-10.0, 0.0, 23.0],
+            "46.00".to_string(),
+        ),
+        (
+            [14.0, 0.0, 30.0],
+            [38.0, 0.0, 30.0],
+            [28.0, 0.0, 42.0],
+            "Ø14.00 H7 THRU".to_string(),
+        ),
+    ];
+    state.inspector = InspectorPanel::Hidden;
+    state.sketch_dof_label = "ISO 128 · Scale 1:1".to_string();
+    state.selection_label = "Sheet 1 · OSNAP+ORTHO".to_string();
+
+    Ok(ShotSpec {
+        id: "A11_light_drawing",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A11_light_drawing.png",
+        description: "Studio Light 2D Drafting & Drawing workspace with Paper-Space sheet tabs, 2D command bar, F3 OSNAP, F8 ORTHO, and HLR orthographic dimensions",
+        state,
+    })
+}
+
+fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param thickness = 2 mm\n",
+        "param width = 56 mm\n",
+        "param flange_h = 32 mm\n",
+        "body 1 \"Sheet Metal U-Bracket\"\n",
+        "feature 1 extrude \"U-Channel Profile\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[0 mm, 32 mm], [2 mm, 32 mm], [2 mm, 2 mm], [58 mm, 2 mm], [58 mm, 32 mm], [60 mm, 32 mm], [60 mm, 0 mm], [0 mm, 0 mm]]\n",
+        "    distance = width\n",
+        "    symmetric = true\n",
+        "}\n",
+        "feature 2 hole \"Base Mount A\" body=1 deps=1 {\n",
+        "    entry_point = [18 mm, 0 mm, 2 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 8 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 3 hole \"Base Mount B\" body=1 deps=2 {\n",
+        "    entry_point = [42 mm, 0 mm, 2 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 8 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 4 hole \"Flange Mount L\" body=1 deps=3 {\n",
+        "    entry_point = [2 mm, 0 mm, 20 mm]\n",
+        "    direction = -x\n",
+        "    diameter = 6 mm\n",
+        "    depth = 5 mm\n",
+        "}\n",
+        "feature 5 hole \"Flange Mount R\" body=1 deps=4 {\n",
+        "    entry_point = [60 mm, 0 mm, 20 mm]\n",
+        "    direction = -x\n",
+        "    diameter = 6 mm\n",
+        "    depth = 5 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let bodies = eval
+        .bodies
+        .iter()
+        .map(|(&bid, b)| BodyTreeRow {
+            id: bid.0,
+            label: b.name.clone(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        })
+        .collect();
+
+    let state = StudioState {
+        doc_title: "u_channel_bracket.calibr".to_string(),
+        workspace: WorkspaceMode::SheetMetal,
+        active_tool: Some(CadIcon::SheetMetal),
+        theme: ThemeMode::Dark,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::SheetMetal,
+                label: "Base Flange 2.0 mm".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::SheetMetal,
+                label: "Edge Flange L (90° R2.5)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::SheetMetal,
+                label: "Edge Flange R (90° R2.5)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Hole,
+                label: "Base Mount Holes (2x D8)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 5,
+                icon: CadIcon::Hole,
+                label: "Flange Mount Holes (2x D6)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies,
+        params: vec![
+            ParamRow {
+                name: "thickness".to_string(),
+                expr: "2 mm".to_string(),
+                value: "2.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "k_factor".to_string(),
+                expr: "0.44".to_string(),
+                value: "0.440".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "bend_r".to_string(),
+                expr: "2.5 mm".to_string(),
+                value: "2.500".to_string(),
+                error: None,
+            },
+        ],
+        inspector: InspectorPanel::FeatureEdit {
+            title: "Sheet Metal · Bend Table".to_string(),
+            fields: vec![
+                ("Alloy".to_string(), "5052-H32 Aluminum".to_string()),
+                ("Thickness (T)".to_string(), "2.00 mm".to_string()),
+                ("K-Factor".to_string(), "0.440".to_string()),
+                ("Inside Radius".to_string(), "2.50 mm (1.25T)".to_string()),
+                (
+                    "V-Die Opening".to_string(),
+                    "16.0 mm (8T Air Bend)".to_string(),
+                ),
+                (
+                    "Bend Allowance".to_string(),
+                    "5.31 mm × 2 (90°)".to_string(),
+                ),
+                ("Flat Blank".to_string(), "118.6 × 56.0 mm".to_string()),
+            ],
+            mode_chips: vec![
+                ("Folded 3D".to_string(), true),
+                ("Flat Pattern".to_string(), false),
+                ("Bend Relief".to_string(), true),
+            ],
+        },
+        witness_lines: vec![
+            ([1.0, -28.0, 1.0], [1.0, 28.0, 1.0], [0.95, 0.62, 0.18, 0.9]),
+            (
+                [59.0, -28.0, 1.0],
+                [59.0, 28.0, 1.0],
+                [0.95, 0.62, 0.18, 0.9],
+            ),
+        ],
+        colored_callouts: vec![(
+            (
+                [1.0, -28.0, 1.0],
+                [59.0, -28.0, 1.0],
+                [30.0, -28.0, -8.0],
+                "2x 90° Bend · K=0.44 · V16".to_string(),
+            ),
+            [0.95, 0.62, 0.18, 1.0],
+        )],
+        sketch_dof_label: "2 Bends · K=0.44 · V16".to_string(),
+        selection_label: "Flat: 118.6 x 56.0 mm".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A12_dark_sheet_metal",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A12_dark_sheet_metal.png",
+        description: "Sheet Metal workspace with folded 2 mm aluminum U-bracket, bend axis witness lines, and K-factor / V-die bend table inspector",
+        state,
+    })
+}
+
+fn shot_a13_dark_sim_fea() -> Result<ShotSpec, AppError> {
+    let (doc, eval) = build_bracket_eval()?;
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
+    state.doc_title = "bracket_static_fea.calibr".to_string();
+    state.workspace = WorkspaceMode::Sim;
+    state.active_profile = WorkspaceProfile::SimCam;
+    state.nav_preset = WorkspaceProfile::SimCam.default_nav_preset();
+    state.active_tool = Some(CadIcon::Inspect);
+    state.colored_callouts = vec![
+        (
+            (
+                [14.0, 0.0, 12.0],
+                [14.0, 0.0, 12.0],
+                [26.0, -18.0, 24.0],
+                "Max σ_vM: 118.4 MPa (FOS 2.33)".to_string(),
+            ),
+            [0.96, 0.36, 0.28, 1.0],
+        ),
+        (
+            (
+                [38.0, 0.0, 30.0],
+                [38.0, 0.0, 42.0],
+                [42.0, 0.0, 46.0],
+                "Bearing Load: -1200 N Z".to_string(),
+            ),
+            [0.96, 0.72, 0.22, 1.0],
+        ),
+        (
+            (
+                [46.0, 11.0, 12.0],
+                [46.0, 11.0, 12.0],
+                [58.0, 16.0, 18.0],
+                "Fixed Support (2x M6)".to_string(),
+            ),
+            [0.24, 0.82, 0.56, 1.0],
+        ),
+    ];
+    state.witness_lines = vec![
+        (
+            [38.0, 0.0, 42.0],
+            [38.0, 0.0, 30.0],
+            [0.96, 0.72, 0.22, 0.95],
+        ),
+        (
+            [14.0, -21.0, 12.0],
+            [14.0, 21.0, 12.0],
+            [0.96, 0.36, 0.28, 0.9],
+        ),
+    ];
+    state.inspector = InspectorPanel::FeatureEdit {
+        title: "FEA Von Mises & DFM".to_string(),
+        fields: vec![
+            ("Max von Mises".to_string(), "118.4 MPa".to_string()),
+            ("Yield (6061-T6)".to_string(), "276.0 MPa".to_string()),
+            ("Min Safety Factor".to_string(), "2.33 (PASS)".to_string()),
+            ("Max Displacement".to_string(), "0.084 mm".to_string()),
+            (
+                "DFM Min Wall".to_string(),
+                "12.0 mm (>= 1.5 mm)".to_string(),
+            ),
+            ("DFM Undercuts".to_string(), "0 detected".to_string()),
+            ("Solver Mesh".to_string(), "14,820 Tet10 · CG".to_string()),
+        ],
+        mode_chips: vec![
+            ("Von Mises".to_string(), true),
+            ("FOS >= 2.0".to_string(), true),
+            ("DFM PASS".to_string(), true),
+        ],
+    };
+    state.sketch_dof_label = "FEA Converged · FOS 2.33".to_string();
+    state.selection_label = "14,820 Tet10 · 6061-T6".to_string();
+
+    Ok(ShotSpec {
+        id: "A13_dark_sim_fea",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A13_dark_sim_fea.png",
+        description: "Sim/CAM workspace with static FEA von Mises stress callout, bearing load, fixed supports, safety factor, and DFM diagnostics inspector",
+        state,
+    })
+}
+
+fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param base_w = 52 mm\n",
+        "param base_d = 38 mm\n",
+        "body 1 \"Base Plate\"\n",
+        "body 2 \"Center Turret\"\n",
+        "body 3 \"Center Bore (Hole)\"\n",
+        "body 4 \"Side Rib\"\n",
+        "feature 1 box \"Base Plate\" body=1 {\n",
+        "    origin = [-26 mm, -19 mm, 0 mm]\n",
+        "    width = base_w\n",
+        "    depth = base_d\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 cylinder \"Center Turret\" body=2 {\n",
+        "    plane = xy@10 mm\n",
+        "    center = [0 mm, 0 mm]\n",
+        "    radius = 13 mm\n",
+        "    height = 16 mm\n",
+        "}\n",
+        "feature 3 cylinder \"Center Bore (Hole)\" body=3 {\n",
+        "    plane = xy@0 mm\n",
+        "    center = [0 mm, 0 mm]\n",
+        "    radius = 6.5 mm\n",
+        "    height = 30 mm\n",
+        "}\n",
+        "feature 4 box \"Side Rib\" body=4 {\n",
+        "    origin = [11 mm, -6 mm, 10 mm]\n",
+        "    width = 14 mm\n",
+        "    depth = 12 mm\n",
+        "    height = 11 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let coral = DisplayMaterial {
+        base_rgb: [0.92, 0.42, 0.24],
+        metallic: 0.08,
+        roughness: 0.46,
+        opacity: 1.0,
+    };
+    let teal = DisplayMaterial {
+        base_rgb: [0.16, 0.68, 0.72],
+        metallic: 0.12,
+        roughness: 0.42,
+        opacity: 1.0,
+    };
+    let hole_red = DisplayMaterial {
+        base_rgb: [0.88, 0.22, 0.26],
+        metallic: 0.05,
+        roughness: 0.55,
+        opacity: 0.42,
+    };
+    let cobalt = DisplayMaterial::anodized_blue();
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), coral);
+    mats.insert(BodyId(2), teal);
+    mats.insert(BodyId(3), hole_red);
+    mats.insert(BodyId(4), cobalt);
+
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+
+    let bodies = eval
+        .bodies
+        .iter()
+        .map(|(&bid, b)| BodyTreeRow {
+            id: bid.0,
+            label: b.name.clone(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(mats.get(&bid).copied().unwrap_or_default()),
+        })
+        .collect();
+
+    let mut hole_bodies = BTreeSet::new();
+    hole_bodies.insert(3);
+
+    let state = StudioState {
+        doc_title: "maker_turret_remix.calibr".to_string(),
+        workspace: WorkspaceMode::Part,
+        active_profile: WorkspaceProfile::Maker,
+        nav_preset: WorkspaceProfile::Maker.default_nav_preset(),
+        hole_bodies,
+        active_tool: Some(CadIcon::Extrude),
+        theme: ThemeMode::Light,
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Cube,
+                label: "Box · Base Plate".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Extrude,
+                label: "Cylinder · Turret".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::CutExtrude,
+                label: "Cylinder · Bore (Hole)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Cube,
+                label: "Box · Side Rib".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies,
+        params: vec![
+            ParamRow {
+                name: "base_w".to_string(),
+                expr: "52 mm".to_string(),
+                value: "52.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "base_d".to_string(),
+                expr: "38 mm".to_string(),
+                value: "38.000".to_string(),
+                error: None,
+            },
+        ],
+        inspector: InspectorPanel::Hidden,
+        sketch_dof_label: "Maker: 3 Solids · 1 Hole".to_string(),
+        selection_label: "Selected: Center Bore (Hole)".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A14_light_maker",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A14_light_maker.png",
+        description: "Studio Light Maker profile with left Shape Library bin, active Solid/Hole toggle, and multi-primitive remix",
+        state,
+    })
+}
+
+fn shot_a15_dark_realistic_pbr() -> Result<ShotSpec, AppError> {
+    let (doc, eval) = build_bracket_eval()?;
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        BodyId(1),
+        DisplayMaterial {
+            base_rgb: [0.80, 0.82, 0.86],
+            metallic: 0.90,
+            roughness: 0.24,
+            opacity: 1.0,
+        },
+    );
+    mats.insert(
+        BodyId(2),
+        DisplayMaterial {
+            base_rgb: [0.16, 0.42, 0.84],
+            metallic: 0.78,
+            roughness: 0.28,
+            opacity: 1.0,
+        },
+    );
+    mats.insert(BodyId(3), DisplayMaterial::brass());
+    mats.insert(BodyId(4), DisplayMaterial::brass());
+
+    let mut fasteners = BTreeSet::new();
+    fasteners.insert(BodyId(3));
+    fasteners.insert(BodyId(4));
+
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
+    state.scene = CadScene::new();
+    state.scene.theme = ThemeMode::Dark;
+    populate_scene(&mut state.scene, &eval, &mats, &fasteners)?;
+    state.scene.shading = ShadingMode::RealisticPbr;
+    state.scene.hdri_env = HdriEnvironment::StudioSoftbox;
+    state.scene.enable_ssao = true;
+    state.scene.enable_ground_shadow = true;
+    state.scene.fit_all(1.46)?;
+    state.scene.camera.orbit(-0.36, 0.22);
+    state.scene.rebuild_render_meshes(state.scene.camera.eye);
+
+    state.doc_title = "bracket_studio_pbr.calibr".to_string();
+    state.workspace = WorkspaceMode::Part;
+    state.active_profile = WorkspaceProfile::Viz;
+    state.nav_preset = WorkspaceProfile::Viz.default_nav_preset();
+    state.active_tool = Some(CadIcon::Layers);
+    state.inspector = InspectorPanel::Hidden;
+    state.sketch_dof_label = "PBR GGX · Studio Softbox · SSAO".to_string();
+    state.selection_label = "Realistic PBR · Ground Shadow".to_string();
+
+    Ok(ShotSpec {
+        id: "A15_dark_realistic_pbr",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A15_dark_realistic_pbr.png",
+        description: "Viz profile in Realistic PBR mode with Cook-Torrance GGX, Studio Softbox HDRI, ground plane shadow, and screen-space ambient occlusion",
+        state,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -3503,9 +4150,9 @@ mod tests {
     use crate::state::compute_layout;
 
     #[test]
-    fn all_30_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
+    fn all_36_shots_build_with_unique_nonempty_ids() -> Result<(), AppError> {
         let shots = all_shots()?;
-        assert_eq!(shots.len(), 30);
+        assert_eq!(shots.len(), 36);
 
         let mut seen = BTreeSet::new();
         for s in &shots {

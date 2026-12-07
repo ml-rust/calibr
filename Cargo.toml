@@ -37,6 +37,10 @@ calibr-assembly = { path = "crates/calibr-assembly", version = "=0.4.0", default
 calibr-sim = { path = "crates/calibr-sim", version = "=0.4.0", default-features = false }
 calibr-ai = { path = "crates/calibr-ai", version = "=0.4.0" }
 calibr-view = { path = "crates/calibr-view", version = "=0.4.0" }
+calibr-frame = { path = "crates/calibr-frame", version = "=0.4.0", default-features = false }
+calibr-accel = { path = "crates/calibr-accel", version = "=0.4.0", default-features = false }
+calibr-mbd = { path = "crates/calibr-mbd", version = "=0.4.0", default-features = false }
+calibr-cam = { path = "crates/calibr-cam", version = "=0.4.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -75,6 +79,10 @@ calibr-assembly = { workspace = true, default-features = false }
 calibr-sim = { workspace = true, default-features = false }
 calibr-ai = { workspace = true }
 calibr-view = { workspace = true }
+calibr-frame = { workspace = true, default-features = false }
+calibr-accel = { workspace = true, default-features = false }
+calibr-mbd = { workspace = true, default-features = false }
+calibr-cam = { workspace = true, default-features = false }
 cadr = { workspace = true, default-features = false }
 femr = { workspace = true, default-features = false }
 
@@ -87,6 +95,10 @@ rayon = [
     "calibr-features/rayon",
     "calibr-assembly/rayon",
     "calibr-sim/rayon",
+    "calibr-frame/rayon",
+    "calibr-accel/rayon",
+    "calibr-mbd/rayon",
+    "calibr-cam/rayon",
 ]
 cuda = [
     "cadr/cuda",
@@ -95,6 +107,10 @@ cuda = [
     "calibr-features/cuda",
     "calibr-assembly/cuda",
     "calibr-sim/cuda",
+    "calibr-frame/cuda",
+    "calibr-accel/cuda",
+    "calibr-mbd/cuda",
+    "calibr-cam/cuda",
 ]
 wgpu = [
     "cadr/wgpu",
@@ -104,6 +120,10 @@ wgpu = [
     "calibr-assembly/wgpu",
     "calibr-sim/wgpu",
     "calibr-view/wgpu",
+    "calibr-frame/wgpu",
+    "calibr-accel/wgpu",
+    "calibr-mbd/wgpu",
+    "calibr-cam/wgpu",
 ]
 store = ["calibr-model/store"]
 

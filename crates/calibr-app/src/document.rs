@@ -672,3 +672,101 @@ pub fn default_material_for_index(idx: usize) -> DisplayMaterial {
         _ => DisplayMaterial::steel(),
     }
 }
+
+/// Returns `true` when an interactive desktop display session is present for native OS file dialogs.
+#[must_use]
+pub fn has_native_file_dialog() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Opens a native OS file picker for supported CAD, mesh, and 2D vector formats.
+///
+/// Returns `None` if canceled or if no desktop display session is active (headless mode).
+#[must_use]
+pub fn open_file_dialog(default_dir: Option<&Path>) -> Option<PathBuf> {
+    if !has_native_file_dialog() {
+        return None;
+    }
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Open / Import CAD File")
+        .add_filter(
+            "All Supported CAD Files",
+            &[
+                "calibr", "step", "stp", "stl", "3mf", "obj", "glb", "dxf", "svg",
+            ],
+        )
+        .add_filter("Calibr Document", &["calibr"])
+        .add_filter("STEP AP214 / AP242", &["step", "stp"])
+        .add_filter("3D Mesh", &["stl", "3mf", "obj", "glb"])
+        .add_filter("2D Vector", &["dxf", "svg"]);
+    if let Some(dir) = default_dir
+        && dir.is_dir()
+    {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.pick_file()
+}
+
+/// Opens a native OS save dialog for `.calibr` CST documents.
+///
+/// Returns `None` if canceled or if no desktop display session is active (headless mode).
+#[must_use]
+pub fn save_file_dialog(default_name: &str, default_dir: Option<&Path>) -> Option<PathBuf> {
+    if !has_native_file_dialog() {
+        return None;
+    }
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save Calibr Document")
+        .add_filter("Calibr Document", &["calibr"]);
+    if !default_name.is_empty() {
+        dialog = dialog.set_file_name(default_name);
+    }
+    if let Some(dir) = default_dir
+        && dir.is_dir()
+    {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
+}
+
+/// Opens a native OS save dialog filtered for the selected export `format`.
+///
+/// Returns `None` if canceled or if no desktop display session is active (headless mode).
+#[must_use]
+pub fn export_file_dialog(
+    format: &str,
+    default_name: &str,
+    default_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if !has_native_file_dialog() {
+        return None;
+    }
+    let (filter_name, exts): (&str, &[&str]) = match format {
+        "STL" => ("STL Mesh", &["stl"]),
+        "3MF" => ("3MF Package", &["3mf"]),
+        "OBJ" => ("Wavefront OBJ", &["obj"]),
+        "GLB" => ("glTF Binary", &["glb"]),
+        "DXF" => ("AutoCAD DXF", &["dxf"]),
+        "SVG" => ("Scalable Vector Graphics", &["svg"]),
+        _ => ("STEP AP242", &["step", "stp"]),
+    };
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Export CAD / Mesh / Vector")
+        .add_filter(filter_name, exts);
+    if !default_name.is_empty() {
+        dialog = dialog.set_file_name(default_name);
+    }
+    if let Some(dir) = default_dir
+        && dir.is_dir()
+    {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.save_file()
+}

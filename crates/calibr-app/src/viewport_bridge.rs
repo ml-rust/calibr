@@ -1,7 +1,7 @@
 //! Custom `dioxus-native` 3D CAD viewport bridge supporting zero-readback `wgpu` rendering
 //! and headless CPU compositing via `VelloCpuImageRenderer`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scene};
@@ -15,6 +15,7 @@ use calibr::view::{
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
+use numr::runtime::wgpu::{WgpuClient, WgpuError};
 use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler};
 use wgpu_context::DeviceHandle;
 
@@ -22,6 +23,38 @@ use crate::state::{StudioState, WorldCallout};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [17, 20, 25, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [243, 245, 248, 255];
+
+static SHARED_NUMR_WGPU_CLIENT: OnceLock<Option<Arc<WgpuClient>>> = OnceLock::new();
+
+/// Returns the shared `numr` WebGPU client installed on the viewport's `wgpu::Device`,
+/// if a GPU viewport context has been acquired and satisfies compute shader limits.
+#[must_use]
+pub fn shared_numr_wgpu_client() -> Option<Arc<WgpuClient>> {
+    SHARED_NUMR_WGPU_CLIENT
+        .get()
+        .and_then(|opt| opt.as_ref().map(Arc::clone))
+}
+
+fn install_shared_numr_wgpu_client(handle: &DeviceHandle) {
+    let _ = SHARED_NUMR_WGPU_CLIENT.get_or_init(|| {
+        match WgpuClient::install(
+            0,
+            &handle.adapter,
+            handle.device.clone(),
+            handle.queue.clone(),
+        ) {
+            Ok(client) => Some(Arc::new(client)),
+            Err(WgpuError::IndexInUse { .. }) => WgpuClient::from_raw_device_queue(
+                Arc::new(handle.device.clone()),
+                Arc::new(handle.queue.clone()),
+                &handle.adapter,
+            )
+            .ok()
+            .map(Arc::new),
+            Err(_) => None,
+        }
+    });
+}
 
 /// Immutable frame snapshot synchronized from [`StudioState`] into [`CalibrViewportWidget`].
 #[derive(Debug, Clone)]
@@ -431,6 +464,7 @@ impl CalibrViewportWidget {
         if self.gpu_target.is_none() {
             let ctx_any = render_ctx.renderer_specific_context()?;
             let device_handle = ctx_any.downcast::<DeviceHandle>().ok()?;
+            install_shared_numr_wgpu_client(&device_handle);
             self.gpu_target = GpuTextureTarget::create(*device_handle, render_ctx, width, height);
         } else if let Some(target) = self.gpu_target.as_mut()
             && (target.width != width || target.height != height)

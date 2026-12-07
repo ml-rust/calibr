@@ -3,6 +3,7 @@
 //! WAL crash recovery banner, file/export modals, dirty-close guard, and toasts.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use calibr::view::{
     NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode, StandardView,
@@ -10,10 +11,13 @@ use calibr::view::{
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
+use dioxus_native::winit::window::Window;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
+use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
-    ContextMenuState, DraftingCommand, FilePromptMode, InspectorPanel, StudioState, WorkspaceMode,
+    ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
+    StudioState, WorkspaceMode,
 };
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
@@ -77,6 +81,7 @@ pub fn Viewport() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut drag = use_signal(PointerDragState::default);
+    let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
     let widget_attr = use_hook(|| {
         let widget = CalibrViewportWidget::new(bridge.read().clone());
@@ -663,7 +668,21 @@ pub fn Viewport() -> Element {
                                 button {
                                     class: "template-card",
                                     onclick: move |_| {
-                                        state.write().startup_modal = false;
+                                        let mut app = state.write();
+                                        app.startup_modal = false;
+                                        if has_window && has_native_file_dialog() {
+                                            if let Some(path) = open_file_dialog(None) {
+                                                if let Err(err) = app.open_file(&path) {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        } else {
+                                            app.file_prompt = Some(FilePromptState {
+                                                mode: FilePromptMode::Open,
+                                                path_input: app.doc_title.clone(),
+                                            });
+                                        }
                                     },
                                     CadIconSvg { icon: CadIcon::Heal, size: 18 }
                                     span { class: "template-card-title", "Import STEP" }
@@ -856,13 +875,36 @@ pub fn Viewport() -> Element {
                             div { class: "inspector-card",
                                 div { class: "field-row",
                                     span { class: "field-label", "Output Path" }
-                                    input {
-                                        class: "field-input",
-                                        r#type: "text",
-                                        value: "{export_path}",
-                                        oninput: move |evt: FormEvent| {
-                                            state.write().export_path = evt.value();
-                                        },
+                                    div { style: "display: flex; flex-direction: row; gap: 4px; flex: 1; min-width: 0;",
+                                        input {
+                                            class: "field-input",
+                                            r#type: "text",
+                                            value: "{export_path}",
+                                            oninput: move |evt: FormEvent| {
+                                                state.write().export_path = evt.value();
+                                            },
+                                        }
+                                        if has_window {
+                                            button {
+                                                class: "secondary-btn",
+                                                onclick: {
+                                                    let fmt = active_format.clone();
+                                                    let cur = export_path.clone();
+                                                    move |_| {
+                                                        if has_native_file_dialog() {
+                                                            let dir = Path::new(&cur).parent();
+                                                            if let Some(path) =
+                                                                export_file_dialog(&fmt, &cur, dir)
+                                                            {
+                                                                state.write().export_path =
+                                                                    path.display().to_string();
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                "Browse..."
+                                            }
+                                        }
                                     }
                                 }
                                 div { class: "field-row",

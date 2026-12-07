@@ -6,7 +6,9 @@ rust-version.workspace = true
 description = "CNC CAM toolpath generation (2.5D milling, 3+2/5-axis surface finishing, lathe turning), dexel stock removal verification, and G-code post-processors for Calibr"
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords = ["cam", "cnc", "gcode", "toolpath", "milling"]
+categories = ["science", "simulation", "algorithms"]
+publish.workspace = true
 
 [dependencies]
 cadr = { workspace = true, default-features = false }

@@ -24,6 +24,7 @@ use crate::engineering::{
     CliBackend, CliBoundaryAxis, CliDrawingStandard, CliLoadDir, CliMaterial, cmd_dfm, cmd_draw,
     cmd_fea, cmd_mcp,
 };
+use crate::manufacturing::{CliAccelKind, CliPostDialect, cmd_accel, cmd_cam};
 
 /// Top-level command-line interface for headless Calibr parametric CAD operations.
 #[derive(Debug, Parser)]
@@ -217,6 +218,32 @@ pub enum Command {
         #[arg(long)]
         call: Option<String>,
     },
+    /// Generate 2.5D contour/pocket CAM toolpaths, run dexel gouge verification, and emit G-code.
+    Cam {
+        /// Source `.calibr` document path.
+        input: PathBuf,
+        /// Destination G-code output file path (`.nc`).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Post-processor controller dialect (`fanuc`, `haas`, `siemens`, or `grbl`).
+        #[arg(long, value_enum, default_value_t = CliPostDialect::Fanuc)]
+        dialect: CliPostDialect,
+        /// Flat endmill cutting diameter in millimeters (defaults to `6.0`).
+        #[arg(long, default_value_t = 6.0)]
+        tool_dia: f64,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a deterministic textbook mechanical design accelerator calculator.
+    Accel {
+        /// Calculator kind (`gear`, `bolt`, `bearing`, or `spring`).
+        #[arg(value_enum)]
+        kind: CliAccelKind,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Supported tessellation level-of-detail flags for `calibr convert`.
@@ -303,6 +330,12 @@ pub enum CliError {
     /// MCP or AI tooling failure.
     #[error("AI/MCP error: {0}")]
     Ai(#[from] calibr::ai::AiError),
+    /// CNC CAM toolpath, dexel simulation, or post-processor failure.
+    #[error("CAM error: {0}")]
+    Cam(#[from] calibr::cam::CamError),
+    /// Mechanical design accelerator validation or calculation failure.
+    #[error("design accelerator error: {0}")]
+    Accel(#[from] calibr::accel::AccelError),
 }
 
 /// Per-body summary emitted by `calibr regen`.
@@ -572,6 +605,14 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             json,
         ),
         Command::Mcp { doc, stdio, call } => cmd_mcp(doc.as_deref(), stdio, call.as_deref()),
+        Command::Cam {
+            input,
+            output,
+            dialect,
+            tool_dia,
+            json,
+        } => cmd_cam(&input, &output, dialect, tool_dia, json),
+        Command::Accel { kind, json } => cmd_accel(kind, json),
     }
 }
 

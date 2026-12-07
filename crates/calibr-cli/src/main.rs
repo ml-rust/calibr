@@ -2,6 +2,7 @@
 
 mod commands;
 mod engineering;
+mod manufacturing;
 
 use std::process::ExitCode;
 

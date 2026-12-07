@@ -9,7 +9,9 @@ pub mod state;
 pub mod viewport_bridge;
 
 pub use components::{BrandMark, CadIcon, CadIconSvg, RootApp, StudioRoot, StudioRootProps};
-pub use document::CommandHistory;
+pub use document::{
+    CommandHistory, export_file_dialog, has_native_file_dialog, open_file_dialog, save_file_dialog,
+};
 pub use error::AppError;
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{render_state_png, render_state_rgba8};
@@ -21,5 +23,5 @@ pub use state::{
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
-    new_shared_bridge, sync_bridge,
+    new_shared_bridge, shared_numr_wgpu_client, sync_bridge,
 };

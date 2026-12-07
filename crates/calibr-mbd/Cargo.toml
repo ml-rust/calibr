@@ -6,7 +6,9 @@ rust-version.workspace = true
 description = "Rigid-body multi-body dynamics (RK4 DAE solver, joint reactions) and collision-aware exploded assembly storyboards for Calibr"
 license.workspace = true
 repository.workspace = true
-publish = false
+keywords = ["cad", "dynamics", "multibody", "assembly", "simulation"]
+categories = ["science", "simulation", "mathematics"]
+publish.workspace = true
 
 [dependencies]
 calibr-assembly = { workspace = true, default-features = false }

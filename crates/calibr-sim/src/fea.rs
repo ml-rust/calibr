@@ -1111,7 +1111,7 @@ pub fn bridge_hex8_static_femr<R>(
 ) -> Result<StaticFeaResult, SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     check_float_dtype::<R>(dtype)?;
     if nodes_mm.is_empty() || elements.is_empty() {
@@ -1430,7 +1430,7 @@ fn cholesky_reduce_symmetric<R>(
 ) -> Result<(Tensor<R>, Tensor<R>), SimError>
 where
     R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
     let chol = client.cholesky_decompose(&metric_t.contiguous()?)?;
     let l = chol.l.contiguous()?;

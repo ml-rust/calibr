@@ -21,25 +21,46 @@ pub const DEFAULT_SHOT_WIDTH: u32 = 1440;
 /// Default logical height in pixels for studio documentation screenshots.
 pub const DEFAULT_SHOT_HEIGHT: u32 = 900;
 
-/// Renders `state` headlessly through `DioxusDocument` + `VelloCpuImageRenderer` into
-/// straight-alpha RGBA8 pixels (`width * height * 4` bytes).
+/// Default HiDPI pixel scale factor for crisp Retina documentation screenshots.
+pub const DEFAULT_SHOT_SCALE: f32 = 2.0;
+
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Builds a Parley [`blitz_dom::FontContext`] preloaded with bundled Inter and JetBrains Mono.
+pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
+    let mut font_ctx = blitz_dom::FontContext::new();
+    for bytes in [INTER_REGULAR_TTF, INTER_MEDIUM_TTF, JETBRAINS_MONO_TTF] {
+        font_ctx
+            .collection
+            .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
+    }
+    font_ctx
+}
+
+/// Renders `state` headlessly at `scale` through `DioxusDocument` + `VelloCpuImageRenderer`
+/// into straight-alpha RGBA8 pixels (`phys_w * phys_h * 4` bytes).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Render`] if `width` or `height` is zero or exceeds `u16::MAX`.
-pub fn render_state_rgba8(
+/// Returns [`AppError::Render`] if dimensions or `scale` are invalid or exceed `u16::MAX`.
+pub fn render_state_rgba8_scaled(
     state: &StudioState,
     width: u32,
     height: u32,
-) -> Result<(Vec<u8>, LayoutMetrics), AppError> {
-    if width == 0 || height == 0 {
+    scale: f32,
+) -> Result<(Vec<u8>, u32, u32, LayoutMetrics), AppError> {
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
         return Err(AppError::Render(format!(
-            "screenshot dimensions must be non-zero, got {width}x{height}"
+            "screenshot dimensions and scale must be positive, got {width}x{height}@{scale}"
         )));
     }
-    if width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
+    let phys_w = ((width as f32) * scale).round() as u32;
+    let phys_h = ((height as f32) * scale).round() as u32;
+    if phys_w == 0 || phys_h == 0 || phys_w > u32::from(u16::MAX) || phys_h > u32::from(u16::MAX) {
         return Err(AppError::Render(format!(
-            "screenshot dimensions exceed u16::MAX, got {width}x{height}"
+            "scaled screenshot dimensions exceed u16::MAX, got {phys_w}x{phys_h}"
         )));
     }
 
@@ -60,7 +81,8 @@ pub fn render_state_rgba8(
     };
 
     let config = DocumentConfig {
-        viewport: Some(Viewport::new(width, height, 1.0, color_scheme)),
+        viewport: Some(Viewport::new(phys_w, phys_h, scale, color_scheme)),
+        font_ctx: Some(build_bundled_font_ctx()),
         ..Default::default()
     };
 
@@ -68,21 +90,35 @@ pub fn render_state_rgba8(
     doc.initial_build();
     doc.resolve_and_settle(0.0, None);
 
-    let mut renderer = VelloCpuImageRenderer::new(width, height);
+    let mut renderer = VelloCpuImageRenderer::new(phys_w, phys_h);
     let mut rgba = Vec::new();
     renderer.render_to_vec(
         |painter| {
             let mut inner = doc.inner.borrow_mut();
-            blitz_paint::paint_scene(painter, &mut inner, 1.0, width, height, 0, 0);
+            blitz_paint::paint_scene(painter, &mut inner, f64::from(scale), phys_w, phys_h, 0, 0);
         },
         &mut rgba,
     );
 
     unpremultiply_rgba8(&mut rgba);
+    Ok((rgba, phys_w, phys_h, metrics))
+}
+
+/// Renders `state` headlessly at `1.0x` scale into straight-alpha RGBA8 pixels.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if `width` or `height` is zero or exceeds `u16::MAX`.
+pub fn render_state_rgba8(
+    state: &StudioState,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, LayoutMetrics), AppError> {
+    let (rgba, _pw, _ph, metrics) = render_state_rgba8_scaled(state, width, height, 1.0)?;
     Ok((rgba, metrics))
 }
 
-/// Renders `state` headlessly and encodes the result as an 8-bit RGBA PNG byte vector.
+/// Renders `state` headlessly at HiDPI `2.0x` scale and encodes an 8-bit RGBA PNG byte vector.
 ///
 /// # Errors
 ///
@@ -92,10 +128,11 @@ pub fn render_state_png(
     width: u32,
     height: u32,
 ) -> Result<(Vec<u8>, LayoutMetrics), AppError> {
-    let (rgba, metrics) = render_state_rgba8(state, width, height)?;
+    let (rgba, phys_w, phys_h, metrics) =
+        render_state_rgba8_scaled(state, width, height, DEFAULT_SHOT_SCALE)?;
     let mut out = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
+        let mut encoder = png::Encoder::new(&mut out, phys_w, phys_h);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder

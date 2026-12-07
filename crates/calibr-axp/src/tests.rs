@@ -21,15 +21,19 @@ use calibr::sketch::{PointHandle, Sketch2d, SketchConstraint, SketchPlane};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::llm::{IncomingToolCall, resolve_tool_call_id};
+use crate::llm::{IncomingToolCall, axp_meta_tools_schema, resolve_tool_call_id};
 use crate::{
-    CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, ChatTurn, CopilotStreamEvent,
-    DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset, RedactedSecret,
-    STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
-    STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
-    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
-    STATE_URI_WORKSPACE_FILES, ToolingReviewReport, TutorDiagnosisReport, build_loopback_router,
-    test_connection, validate_base_url,
+    AssistantHarness, CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, ChatTurn,
+    CopilotStreamEvent, DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset,
+    LlmUsage, NarrativeMemory, PersistedSession, PersistedTurn, PinnedFacts, RedactedSecret,
+    STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
+    STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
+    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW,
+    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, ToolingReviewReport,
+    TutorDiagnosisReport, WorkerKind, build_loopback_router, capability_to_openai_name,
+    estimate_tokens, load_persisted_session_rkyv, openai_to_capability_name,
+    project_capabilities_to_openai_tools, save_persisted_session_rkyv,
+    select_direct_tools_for_prompt, test_connection, validate_base_url,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -609,10 +613,10 @@ async fn byok_llm_loop_executes_axp_meta_tools_and_returns_final_reply() -> Test
             .get("tools")
             .and_then(Value::as_array)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing tools array".to_owned()))?;
-        if tools.len() != 6 {
+        if tools.len() != 5 {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("expected exactly 6 meta-tools, got {}", tools.len()),
+                format!("expected exactly 5 meta-tools, got {}", tools.len()),
             ));
         }
         let tool_names: Vec<&str> = tools
@@ -624,7 +628,6 @@ async fn byok_llm_loop_executes_axp_meta_tools_and_returns_final_reply() -> Test
             "inspect_tools",
             "read_state",
             "run_tool",
-            "approve_job",
             "read_artifact",
         ];
         if tool_names != expected_names {
@@ -754,6 +757,7 @@ async fn byok_llm_loop_executes_axp_meta_tools_and_returns_final_reply() -> Test
         model: "gpt-oss:20b".to_owned(),
         max_tool_rounds: 8,
         temperature: 0.2,
+        context_window_tokens: 32_768,
         api_key_from_env: false,
     };
 
@@ -1008,6 +1012,7 @@ async fn test_connection_handles_ok_unauthorized_and_ollama_tags_fallback() -> T
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
+        context_window_tokens: 8_192,
         api_key_from_env: false,
     };
     let ok_res = test_connection(&ok_cfg).await?;
@@ -1034,6 +1039,7 @@ async fn test_connection_handles_ok_unauthorized_and_ollama_tags_fallback() -> T
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
+        context_window_tokens: 8_192,
         api_key_from_env: false,
     };
     let fallback_res = test_connection(&fallback_cfg).await?;
@@ -1126,6 +1132,7 @@ async fn chat_with_byok_llm_stream_emits_events_and_respects_cancel() -> TestRes
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
+        context_window_tokens: 8_192,
         api_key_from_env: false,
     };
 
@@ -1625,13 +1632,625 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
             Some(10_000),
         )
         .await?;
-    if let Some(res) = shot.result {
-        if let Some(id) = res["artifact_id"].as_str() {
-            let slice = host.read_artifact(id, None, None)?;
-            std::fs::write(demo_dir.join("out/final_part.png"), &slice.bytes)?;
-            eprintln!("\nSaved final 3D render PNG: {} bytes", slice.bytes.len());
+    if let Some(res) = shot.result
+        && let Some(id) = res["artifact_id"].as_str()
+    {
+        let slice = host.read_artifact(id, None, None)?;
+        std::fs::write(demo_dir.join("out/final_part.png"), &slice.bytes)?;
+        eprintln!("\nSaved final 3D render PNG: {} bytes", slice.bytes.len());
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_typed_tool_projection_and_no_approve_job_in_llm_schemas() -> TestResult {
+    // 1. Bidirectional naming & destructive reset exclusion.
+    assert_eq!(
+        capability_to_openai_name("calibr.param.set"),
+        "calibr_param_set"
+    );
+    assert_eq!(
+        openai_to_capability_name("calibr_param_set"),
+        Some("calibr.param.set")
+    );
+    assert_eq!(openai_to_capability_name("calibr_doc_reset"), None);
+
+    // 2. Built-in meta-tools never expose `approve_job`.
+    let meta_schemas = axp_meta_tools_schema();
+    assert_eq!(meta_schemas.len(), 5);
+    assert!(
+        !meta_schemas
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("approve_job"))
+    );
+
+    // 3. Project capabilities into OpenAI function schemas, automatically stripping calibr.doc.reset.
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let projected = project_capabilities_to_openai_tools(
+        &host,
+        &sid,
+        &["calibr.param.set", "calibr.doc.reset", "calibr.sim.fea"],
+    )?;
+    assert_eq!(projected.len(), 2);
+    assert_eq!(
+        projected[0]
+            .pointer("/function/name")
+            .and_then(Value::as_str),
+        Some("calibr_param_set")
+    );
+    assert_eq!(
+        projected[1]
+            .pointer("/function/name")
+            .and_then(Value::as_str),
+        Some("calibr_sim_fea")
+    );
+    assert!(
+        projected[0]
+            .pointer("/function/parameters/properties/name")
+            .is_some()
+    );
+
+    // 4. Intent selection always picks 5..=7 tools and never includes calibr.doc.reset.
+    for prompt in [
+        "Set height parameter h to 25 mm",
+        "Run linear static FEA at 500 N",
+        "Generate 2D SVG drawing and export STEP",
+        "Audit assembly interference and mold draft",
+    ] {
+        let selected = select_direct_tools_for_prompt(prompt);
+        assert!((5..=7).contains(&selected.len()));
+        assert!(!selected.contains(&"calibr.doc.reset"));
+    }
+
+    // 5. Two aligned workers cover all 24 non-destructive capabilities without overlap.
+    let modeler = WorkerKind::Modeler.capabilities();
+    let analyst = WorkerKind::AnalystAndMfg.capabilities();
+    assert_eq!(
+        modeler.len() + analyst.len(),
+        CALIBR_CAPABILITY_NAMES.len() - 1
+    );
+    assert!(!modeler.contains(&"calibr.doc.reset"));
+    assert!(!analyst.contains(&"calibr.doc.reset"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn state_document_cst_returns_live_cst_and_updates_after_apply_cst() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    // Initial state://document/cst matches host.current_cst_source().
+    let initial_batch = host.read_state(&sid, &[STATE_URI_DOCUMENT_CST.to_owned()])?;
+    let initial_cst = initial_batch
+        .entries
+        .get(STATE_URI_DOCUMENT_CST)
+        .and_then(|e| e.value.as_str())
+        .ok_or("missing state://document/cst")?;
+    assert_eq!(initial_cst, host.current_cst_source().await);
+    assert!(initial_cst.contains("param h = 10 mm"));
+
+    // Apply a new CST document and check live snapshot updates.
+    let apply_resp = host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": SAMPLE_HOLE_DOC, "dry_run": false }),
+            false,
+            Some("rev-0".to_owned()),
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(apply_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(apply_resp.revision.as_deref(), Some("rev-1"));
+
+    let updated_batch = host.read_state(&sid, &[STATE_URI_DOCUMENT_CST.to_owned()])?;
+    let updated_cst = updated_batch
+        .entries
+        .get(STATE_URI_DOCUMENT_CST)
+        .and_then(|e| e.value.as_str())
+        .ok_or("missing updated state://document/cst")?;
+    assert_eq!(updated_cst, host.current_cst_source().await);
+    assert!(updated_cst.contains("MountingBore"));
+
+    // Monotonic revisions on assign_material, assembly_mate, and generate_drawing.
+    let mat = host
+        .run_tool(
+            &sid,
+            "calibr.material.assign",
+            json!({ "preset": "al_6061_t6", "body_id": 1 }),
+            false,
+            Some("rev-1".to_owned()),
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(mat.revision.as_deref(), Some("rev-2"));
+    assert_eq!(host.engine().revision().await, 2);
+
+    let mate = host
+        .run_tool(
+            &sid,
+            "calibr.assembly.mate",
+            json!({ "part_a": "Plate", "part_b": "Cap", "mate_kind": "distance", "offset_mm": 2.0 }),
+            false,
+            Some("rev-2".to_owned()),
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(mate.revision.as_deref(), Some("rev-3"));
+    assert_eq!(host.engine().revision().await, 3);
+
+    let dwg = host
+        .run_tool(
+            &sid,
+            "calibr.drawing.generate",
+            json!({ "title": "Plate Rev 3", "format": "svg" }),
+            false,
+            Some("rev-3".to_owned()),
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(dwg.revision.as_deref(), Some("rev-4"));
+    assert_eq!(host.engine().revision().await, 4);
+
+    // Host set_workspace_root updates state://workspace/files.
+    let alt_dir = tempfile::tempdir()?;
+    host.set_workspace_root(alt_dir.path().to_path_buf()).await;
+    let ws_batch = host.read_state(&sid, &[STATE_URI_WORKSPACE_FILES.to_owned()])?;
+    let root_str = ws_batch
+        .entries
+        .get(STATE_URI_WORKSPACE_FILES)
+        .and_then(|e| e.value.get("root"))
+        .and_then(Value::as_str);
+    assert_eq!(root_str, Some(alt_dir.path().to_string_lossy().as_ref()));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_parsing_token_estimator_and_compaction_hysteresis_preserve_pinned_facts()
+-> TestResult {
+    // 1. Default context window sizes by preset.
+    assert_eq!(
+        LlmConfig::from_preset(LlmProviderPreset::OllamaCloud).context_window_tokens,
+        32_768
+    );
+    assert_eq!(
+        LlmConfig::from_preset(LlmProviderPreset::Custom).context_window_tokens,
+        32_768
+    );
+    assert_eq!(
+        LlmConfig::from_preset(LlmProviderPreset::OllamaLocal).context_window_tokens,
+        8_192
+    );
+    assert_eq!(
+        LlmConfig::from_preset(LlmProviderPreset::BlazrLocal).context_window_tokens,
+        8_192
+    );
+    assert_eq!(
+        LlmConfig::from_preset(LlmProviderPreset::OpenAi).context_window_tokens,
+        128_000
+    );
+
+    // 2. Calibrated token estimator handles ASCII, digits/punct, and multi-byte UTF-8.
+    assert_eq!(estimate_tokens(""), 0);
+    let prose_toks = estimate_tokens("Create a 60 mm mounting bracket with an 8 mm hole.");
+    let json_toks =
+        estimate_tokens("{\"width\":\"60.00\",\"depth\":\"40.00\",\"height\":\"20.00\"}");
+    let utf8_toks = estimate_tokens("ブラケット設計");
+    assert!(prose_toks > 10);
+    assert!(json_toks > prose_toks);
+    assert!(utf8_toks >= 14);
+
+    // 3. Compaction hysteresis (>= 80% -> <= 55%) preserves PinnedFacts and PTNs.
+    let mut harness = AssistantHarness::new();
+    harness.memory.pinned = PinnedFacts {
+        revision_tag: "rev-7".to_owned(),
+        active_body: Some("body:1".to_owned()),
+        active_feature: Some("feature:2".to_owned()),
+        material: Some("al_6061_t6".to_owned()),
+        exported_paths: vec!["out/bracket.step".to_owned()],
+        artifact_ids: vec!["sha256:deadbeef".to_owned()],
+    };
+    harness
+        .memory
+        .narrative
+        .constraints
+        .push("PTN-4201-A".to_owned());
+
+    // Push enough turns to exceed 80% of a 2000-token window.
+    let filler = "parameter height = 25 mm; edge fillet radius = 3.5 mm; check stress <= 120 MPa; "
+        .repeat(12);
+    for idx in 0..8 {
+        harness.push_turn("user", format!("Turn {idx} request: {filler}"));
+        harness.push_turn("assistant", format!("Turn {idx} result: {filler}"));
+    }
+
+    // Use an unreachable loopback port so compaction exercises its deterministic fallback cleanly.
+    let mut cfg = LlmConfig::from_preset(LlmProviderPreset::OllamaLocal);
+    cfg.base_url = "http://127.0.0.1:1/v1".to_owned();
+    cfg.context_window_tokens = 2_000;
+
+    let before = harness.context_usage(&cfg);
+    assert!(
+        before.percent >= 80,
+        "expected >= 80% before compaction, got {}%",
+        before.percent
+    );
+
+    let report = harness.compact_now(&cfg).await?;
+    assert!(!report.skipped);
+    assert!(report.turns_folded > 0);
+    assert!(report.after_tokens < report.before_tokens);
+
+    let after = harness.context_usage(&cfg);
+    assert!(
+        after.percent <= 55,
+        "expected <= 55% after compaction, got {}% ({}/{})",
+        after.percent,
+        after.used_tokens,
+        after.limit_tokens
+    );
+    assert_eq!(after.compacted_count, 1);
+
+    // PinnedFacts and PTN constraint survived compaction verbatim.
+    assert_eq!(harness.memory.pinned.revision_tag, "rev-7");
+    assert_eq!(
+        harness.memory.pinned.exported_paths,
+        vec!["out/bracket.step".to_owned()]
+    );
+    assert_eq!(
+        harness.memory.pinned.artifact_ids,
+        vec!["sha256:deadbeef".to_owned()]
+    );
+    assert!(
+        harness
+            .memory
+            .narrative
+            .constraints
+            .iter()
+            .any(|c| c.contains("PTN-4201-A"))
+    );
+
+    // Usage anchor overrides local estimate when provider reports higher prompt_tokens.
+    harness.record_usage(LlmUsage {
+        prompt_tokens: 1_900,
+        completion_tokens: 50,
+        total_tokens: 1_950,
+    });
+    assert_eq!(harness.context_usage(&cfg).used_tokens, 1_900);
+
+    Ok(())
+}
+
+#[test]
+fn rkyv_session_persistence_roundtrip_and_corrupt_magic_rejection() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let session_path = dir.path().join("sessions").join("copilot.rkyv");
+
+    let persisted = PersistedSession {
+        version: crate::PERSISTED_SESSION_VERSION,
+        pinned: PinnedFacts {
+            revision_tag: "rev-4".to_owned(),
+            active_body: Some("body:1".to_owned()),
+            active_feature: Some("feature:3".to_owned()),
+            material: Some("ti_6al_4v".to_owned()),
+            exported_paths: vec!["out/bracket.step".to_owned(), "out/bracket.svg".to_owned()],
+            artifact_ids: vec!["art-1234".to_owned()],
+        },
+        narrative: NarrativeMemory {
+            goal: "Design lightweight titanium bracket".to_owned(),
+            constraints: vec!["mass <= 0.15 kg".to_owned(), "PTN-9001".to_owned()],
+            decisions: vec!["Assigned ti_6al_4v and verified FEA".to_owned()],
+        },
+        turns: vec![
+            PersistedTurn {
+                role: "user".to_owned(),
+                content: "Set height to 20 mm".to_owned(),
+            },
+            PersistedTurn {
+                role: "assistant".to_owned(),
+                content: "Updated h = 20 mm at rev-4.".to_owned(),
+            },
+        ],
+        last_prompt_tokens: 1450,
+        compacted_count: 2,
+    };
+
+    save_persisted_session_rkyv(&persisted, &session_path)?;
+    assert!(session_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&session_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = load_persisted_session_rkyv(&session_path)?;
+    assert_eq!(loaded, persisted);
+
+    // AssistantHarness wrapper round-trip.
+    let harness = AssistantHarness::from_persisted_session(persisted.clone());
+    let harness_path = dir.path().join("harness.rkyv");
+    harness.save_session_rkyv(&harness_path)?;
+    let reloaded = AssistantHarness::load_session_rkyv(&harness_path)?;
+    assert_eq!(reloaded.to_persisted_session(), persisted);
+
+    // Corrupt magic rejection.
+    let bad_magic_path = dir.path().join("corrupt_magic.rkyv");
+    std::fs::write(&bad_magic_path, b"BADMAGIC1234567890")?;
+    let err = load_persisted_session_rkyv(&bad_magic_path);
+    assert!(matches!(err, Err(CalibrAxpError::InvalidInput(_))));
+
+    // Valid magic with corrupt rkyv payload is rejected by bytecheck.
+    let bad_payload_path = dir.path().join("corrupt_payload.rkyv");
+    let mut bad_bytes = Vec::from(crate::SESSION_MAGIC.as_slice());
+    bad_bytes.extend_from_slice(&[0xFF_u8; 32]);
+    std::fs::write(&bad_payload_path, bad_bytes)?;
+    let err_payload = load_persisted_session_rkyv(&bad_payload_path);
+    assert!(matches!(err_payload, Err(CalibrAxpError::InvalidInput(_))));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_mock_harness_fast_direct_path_delegate_worker_and_cancel() -> TestResult {
+    #[derive(Clone)]
+    struct HarnessMockState {
+        step: Arc<AtomicUsize>,
+    }
+
+    async fn mock_harness_endpoint(
+        State(state): State<HarnessMockState>,
+        Json(payload): Json<Value>,
+    ) -> Result<Json<Value>, (StatusCode, String)> {
+        let step = state.step.fetch_add(1, Ordering::SeqCst);
+        let tools = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing tools".to_owned()))?;
+        let tool_names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+
+        match step {
+            // Turn 1, Round 0: fast direct path calls calibr_param_set directly.
+            0 => {
+                if !tool_names.contains(&"calibr_param_set")
+                    || !tool_names.contains(&"delegate_worker")
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "expected direct typed tools + delegate_worker, got {tool_names:?}"
+                        ),
+                    ));
+                }
+                Ok(Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_direct_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "calibr_param_set",
+                                    "arguments": json!({ "name": "h", "value": "25 mm" }).to_string()
+                                }
+                            }]
+                        }
+                    }],
+                    "usage": {
+                        "prompt_tokens": 512,
+                        "completion_tokens": 24,
+                        "total_tokens": 536
+                    }
+                })))
+            }
+            // Turn 1, Round 1: final reply after direct mutation.
+            1 => Ok(Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Updated h to 25 mm at rev-1."
+                    }
+                }],
+                "usage": {
+                    "prompt_tokens": 640,
+                    "completion_tokens": 18,
+                    "total_tokens": 658
+                }
+            }))),
+            // Turn 2, Round 0: delegate to analyst_and_mfg worker.
+            2 => Ok(Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_delegate_1",
+                            "type": "function",
+                            "function": {
+                                "name": "delegate_worker",
+                                "arguments": json!({
+                                    "worker": "analyst_and_mfg",
+                                    "task": "Run hygiene audit on the current part."
+                                }).to_string()
+                            }
+                        }]
+                    }
+                }]
+            }))),
+            // Turn 2, Worker Round 0: worker has only analyst_and_mfg tools (no delegate_worker).
+            3 => {
+                if tool_names.contains(&"delegate_worker")
+                    || !tool_names.contains(&"calibr_hygiene_audit")
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("unexpected worker toolset: {tool_names:?}"),
+                    ));
+                }
+                Ok(Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_worker_audit",
+                                "type": "function",
+                                "function": {
+                                    "name": "calibr_hygiene_audit",
+                                    "arguments": "{}"
+                                }
+                            }]
+                        }
+                    }]
+                })))
+            }
+            // Turn 2, Worker Round 1: worker finishes with summary.
+            4 => Ok(Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Hygiene audit passed with 0 non-manifold edges."
+                    }
+                }]
+            }))),
+            // Turn 2, Outer Round 1: coordinator returns final answer.
+            _ => Ok(Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Worker verified part hygiene cleanly."
+                    }
+                }]
+            }))),
         }
     }
 
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let state = HarnessMockState {
+        step: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_harness_endpoint))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let mut cfg = LlmConfig::from_preset(LlmProviderPreset::OllamaCloud);
+    cfg.base_url = format!("http://{addr}/v1");
+
+    let mut harness = AssistantHarness::new();
+    let cancel = AtomicBool::new(false);
+
+    // 1. Fast direct path finishes in 2 HTTP calls, bumps revision to 1, parses usage.
+    let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+    let resp1 = harness
+        .chat_turn(
+            &host,
+            &sid,
+            &cfg,
+            "Change parameter h to 25 mm",
+            &cancel,
+            Some(&tx1),
+        )
+        .await?;
+    assert_eq!(resp1.revision, 1);
+    assert_eq!(resp1.tool_calls_made, vec!["calibr.param.set".to_owned()]);
+    assert_eq!(
+        resp1.usage,
+        Some(LlmUsage {
+            prompt_tokens: 640,
+            completion_tokens: 18,
+            total_tokens: 658,
+        })
+    );
+    assert_eq!(harness.memory.pinned.revision_tag, "rev-1");
+    let mut ev1 = Vec::new();
+    while let Ok(ev) = rx1.try_recv() {
+        ev1.push(ev);
+    }
+    assert!(ev1.iter().any(
+        |e| matches!(e, CopilotStreamEvent::ToolStarted { tool, .. } if tool == "calibr.param.set")
+    ));
+
+    // 2. Delegated worker executes inside an attenuated child session and emits WorkerStarted/Finished.
+    let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+    let resp2 = harness
+        .chat_turn(
+            &host,
+            &sid,
+            &cfg,
+            "Delegate a hygiene audit check",
+            &cancel,
+            Some(&tx2),
+        )
+        .await?;
+    assert_eq!(resp2.reply, "Worker verified part hygiene cleanly.");
+    assert!(
+        resp2
+            .tool_calls_made
+            .contains(&"calibr.hygiene.audit".to_owned())
+    );
+    assert!(
+        resp2
+            .tool_calls_made
+            .contains(&"delegate_worker:analyst_and_mfg".to_owned())
+    );
+    let mut ev2 = Vec::new();
+    while let Ok(ev) = rx2.try_recv() {
+        ev2.push(ev);
+    }
+    assert!(ev2.iter().any(|e| matches!(
+        e,
+        CopilotStreamEvent::WorkerStarted { worker, .. } if worker == "analyst_and_mfg"
+    )));
+    assert!(ev2.iter().any(|e| matches!(
+        e,
+        CopilotStreamEvent::WorkerFinished { worker, ok: true, .. } if worker == "analyst_and_mfg"
+    )));
+
+    // 3. Cooperative cancel aborts cleanly and emits Cancelled.
+    let cancelled_flag = AtomicBool::new(true);
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
+    let cancel_res = harness
+        .chat_turn(
+            &host,
+            &sid,
+            &cfg,
+            "This should cancel immediately",
+            &cancelled_flag,
+            Some(&tx3),
+        )
+        .await;
+    assert!(matches!(cancel_res, Err(CalibrAxpError::Cancelled)));
+    assert_eq!(rx3.try_recv().ok(), Some(CopilotStreamEvent::Cancelled));
+
+    server.abort();
     Ok(())
 }

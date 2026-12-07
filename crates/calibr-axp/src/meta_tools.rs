@@ -1,7 +1,7 @@
 //! `CalibrAxpHost` exposing the 6 thin LLM meta-tools (`find_tools`, `inspect_tools`,
 //! `read_state`, `run_tool`, `approve_job`, `read_artifact`) and scoped session management.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axp_core::{AxpRuntime, CapToken, CapabilitySet, SessionOptions};
@@ -67,6 +67,16 @@ impl CalibrAxpHost {
     /// Borrows the authoritative [`CadSessionEngine`].
     pub fn engine(&self) -> &CadSessionEngine {
         &self.engine
+    }
+
+    /// Returns the live canonical `.calibr` CST source text for the active document.
+    pub async fn current_cst_source(&self) -> String {
+        self.engine.current_cst_source().await
+    }
+
+    /// Sets the active workspace root on the underlying engine and refreshes host state snapshots.
+    pub async fn set_workspace_root(&self, root: PathBuf) {
+        self.engine.set_workspace_root(root).await;
     }
 
     /// Opens a scoped AI session with `allow_in_process_providers: true`.

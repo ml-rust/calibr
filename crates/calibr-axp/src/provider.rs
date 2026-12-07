@@ -924,7 +924,11 @@ pub fn build_calibr_provider(
                         .assign_material(&preset, body_id)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
-                    InProcessOutput::json(&res)
+                    let mut out = InProcessOutput::json(&res)?;
+                    if let Some(rev) = res.get("revision_tag").and_then(Value::as_str) {
+                        out = out.with_revision(rev);
+                    }
+                    Ok(out)
                 })
             },
         );
@@ -962,7 +966,11 @@ pub fn build_calibr_provider(
                         .assembly_mate(&part_a, &part_b, &mate_kind, offset_mm)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
-                    InProcessOutput::json(&res)
+                    let mut out = InProcessOutput::json(&res)?;
+                    if let Some(rev) = res.get("revision_tag").and_then(Value::as_str) {
+                        out = out.with_revision(rev);
+                    }
+                    Ok(out)
                 })
             },
         );
@@ -1094,7 +1102,11 @@ pub fn build_calibr_provider(
                         )
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
-                    InProcessOutput::json(&res)
+                    let mut out = InProcessOutput::json(&res)?;
+                    if let Some(rev) = res.get("revision_tag").and_then(Value::as_str) {
+                        out = out.with_revision(rev);
+                    }
+                    Ok(out)
                 })
             },
         );

@@ -466,6 +466,10 @@ impl CadSessionEngine {
                 }
             }
 
+            let new_revision = guard.revision.saturating_add(1);
+            guard.revision = new_revision;
+            let rev_tag = Self::format_revision(new_revision);
+
             let val = json!({
                 "preset": mat.id.as_str(),
                 "name": mat.name,
@@ -476,6 +480,8 @@ impl CadSessionEngine {
                 "poissons_ratio": poissons_ratio,
                 "yield_strength_mpa": yield_strength_mpa,
                 "mass_kg": updated_mass_kg,
+                "revision": new_revision,
+                "revision_tag": rev_tag,
             });
             let snaps = build_snapshots(&guard);
             (val, snaps)
@@ -537,10 +543,15 @@ impl CadSessionEngine {
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        {
+        let (new_revision, snapshots) = {
             let mut guard = self.inner.lock().await;
             guard.assembly_mates.push(new_mate);
-        }
+            let next_rev = guard.revision.saturating_add(1);
+            guard.revision = next_rev;
+            let snaps = build_snapshots(&guard);
+            (next_rev, snaps)
+        };
+        publish_snapshots(&self.state_store, snapshots);
 
         Ok(json!({
             "part_a": part_a.trim(),
@@ -554,6 +565,8 @@ impl CadSessionEngine {
             "clusters_solved": report.clusters_solved,
             "remaining_dof": report.remaining_dof,
             "redundant_equations": report.redundant_equations,
+            "revision": new_revision,
+            "revision_tag": Self::format_revision(new_revision),
         }))
     }
 
@@ -1044,7 +1057,15 @@ impl CadSessionEngine {
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        self.set_drawing_sheet(Some(sheet)).await;
+        let (new_revision, snapshots) = {
+            let mut guard = self.inner.lock().await;
+            guard.drawing_sheet = Some(sheet);
+            let next_rev = guard.revision.saturating_add(1);
+            guard.revision = next_rev;
+            let snaps = build_snapshots(&guard);
+            (next_rev, snaps)
+        };
+        publish_snapshots(&self.state_store, snapshots);
 
         Ok(json!({
             "title": title.unwrap_or("Drawing"),
@@ -1053,6 +1074,8 @@ impl CadSessionEngine {
             "curve_count": curve_count,
             "byte_len": byte_len,
             "path": output_path.map(|p| p.display().to_string()),
+            "revision": new_revision,
+            "revision_tag": Self::format_revision(new_revision),
         }))
     }
 

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use axp_proto::{ApprovalDecision, JobId, SessionId};
+use axp_proto::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -21,31 +21,32 @@ const DEFAULT_MAX_TOOL_ROUNDS: usize = 8;
 const DEFAULT_TEMPERATURE: f32 = 0.2;
 
 /// Default synchronous wait duration (ms) when the model invokes `run_tool`.
-const DEFAULT_RUN_TOOL_WAIT_MS: u64 = 10_000;
+pub(crate) const DEFAULT_RUN_TOOL_WAIT_MS: u64 = 10_000;
 
 /// TCP/TLS connect timeout for outbound BYOK LLM HTTP requests.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Total request timeout for BYOK `/chat/completions` rounds.
-const HTTP_CHAT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const HTTP_CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Total request timeout for [`test_connection`] probes.
 const HTTP_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum HTTP response body size (8 MiB) accepted from an LLM endpoint.
-const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum UTF-8 character length for streaming tool summary/detail strings.
-const MAX_STREAM_PREVIEW_CHARS: usize = 240;
+pub(crate) const MAX_STREAM_PREVIEW_CHARS: usize = 240;
 
-/// System prompt instructing the BYOK model to operate through the 6 AXP meta-tools.
+/// System prompt instructing the BYOK model to operate through the 5 AXP meta-tools.
 const COPILOT_SYSTEM_PROMPT: &str = "\
 You are Calibr's A-to-Z CAD, FEA, CFD, MBD, Drawing, and CAM engineering Assistant.
-Use the 6 AXP meta-tools (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, \
-`approve_job`, `read_artifact`) to run complete engineering workflows.
+Use the 5 AXP meta-tools (`find_tools`, `inspect_tools`, `read_state`, `run_tool`, \
+`read_artifact`) to run complete engineering workflows.
 Exact `read_state` URIs:
 - `state://project/summary`
 - `state://document/history`
+- `state://document/cst`
 - `state://workspace/files`
 - `state://selection/active`
 - `state://sketch/diagnostics`
@@ -113,6 +114,15 @@ impl LlmProviderPreset {
             Self::OllamaLocal => "qwen2.5-coder:14b",
             Self::OpenAi => "gpt-4o",
             Self::BlazrLocal | Self::Custom => "default",
+        }
+    }
+
+    /// Returns the default context window size in tokens for this preset.
+    pub const fn default_context_window_tokens(self) -> usize {
+        match self {
+            Self::OllamaCloud | Self::Custom => 32_768,
+            Self::OllamaLocal | Self::BlazrLocal => 8_192,
+            Self::OpenAi => 128_000,
         }
     }
 
@@ -237,7 +247,7 @@ pub fn validate_base_url(url: &str) -> Result<String, CalibrAxpError> {
 }
 
 /// Builds a hardened HTTP client with redirects disabled and explicit timeouts.
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, CalibrAxpError> {
+pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, CalibrAxpError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
@@ -247,7 +257,7 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, CalibrAxpErro
 }
 
 /// Reads an HTTP response body as UTF-8 while enforcing an upper byte limit.
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<String, CalibrAxpError> {
@@ -277,6 +287,10 @@ async fn read_bounded_body(
         .map_err(|err| CalibrAxpError::Llm(format!("HTTP response body is not valid UTF-8: {err}")))
 }
 
+fn default_context_window_tokens() -> usize {
+    32_768
+}
+
 /// Configuration for a BYOK OpenAI-compatible LLM endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -292,6 +306,9 @@ pub struct LlmConfig {
     pub max_tool_rounds: usize,
     /// Sampling temperature passed to `/chat/completions`.
     pub temperature: f32,
+    /// Context window capacity in tokens used for budget tracking and compaction.
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: usize,
     /// Whether `api_key` was populated from environment variables and must not
     /// be persisted to disk by [`Self::save_to_disk`].
     #[serde(skip)]
@@ -314,6 +331,7 @@ impl LlmConfig {
             model: preset.default_model().to_owned(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             temperature: DEFAULT_TEMPERATURE,
+            context_window_tokens: preset.default_context_window_tokens(),
             api_key_from_env: false,
         }
     }
@@ -381,12 +399,13 @@ impl LlmConfig {
             model,
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
             temperature: DEFAULT_TEMPERATURE,
+            context_window_tokens: preset.default_context_window_tokens(),
             api_key_from_env,
         }
     }
 
     /// Returns the trimmed bearer API key slice if configured and non-empty.
-    fn bearer_token(&self) -> Option<&str> {
+    pub(crate) fn bearer_token(&self) -> Option<&str> {
         self.api_key
             .as_ref()
             .map(|secret| secret.expose().trim())
@@ -471,6 +490,31 @@ pub enum CopilotStreamEvent {
         elapsed_ms: u64,
         /// Compact summary of the tool result.
         summary: String,
+    },
+    /// A delegated specialist worker has started executing a focused sub-task.
+    WorkerStarted {
+        /// Worker scope identifier (e.g. `"modeler"` or `"analyst_and_mfg"`).
+        worker: String,
+        /// Self-contained task assigned to the worker.
+        task: String,
+    },
+    /// A delegated specialist worker has finished executing.
+    WorkerFinished {
+        /// Worker scope identifier.
+        worker: String,
+        /// Whether the worker completed without error.
+        ok: bool,
+        /// Compact summary of the worker's result.
+        summary: String,
+    },
+    /// Context history was compacted into narrative memory.
+    ContextCompacted {
+        /// Estimated token count before compaction.
+        before_tokens: usize,
+        /// Estimated token count after compaction.
+        after_tokens: usize,
+        /// Number of older turns folded into narrative memory.
+        turns_folded: usize,
     },
     /// The assistant produced a final text reply.
     AssistantReply {
@@ -673,33 +717,52 @@ pub struct ChatTurn {
     pub content: String,
 }
 
+/// Token usage telemetry reported by an OpenAI-compatible `/chat/completions` endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmUsage {
+    /// Number of tokens in the prompt / input context.
+    #[serde(default)]
+    pub prompt_tokens: usize,
+    /// Number of tokens generated in the completion.
+    #[serde(default)]
+    pub completion_tokens: usize,
+    /// Total tokens billed for the request.
+    #[serde(default)]
+    pub total_tokens: usize,
+}
+
 /// Final response returned by [`CalibrAxpHost::chat_with_byok_llm`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmChatResponse {
     /// Final assistant reply text after tool execution completes.
     pub reply: String,
-    /// Ordered list of meta-tool invocations executed during the turn.
+    /// Ordered list of tool invocations executed during the turn.
     pub tool_calls_made: Vec<String>,
     /// Authoritative document revision on the session engine after the turn.
     pub revision: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatCompletionsResponse {
-    choices: Vec<ChatChoice>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoice {
-    message: AssistantMessage,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssistantMessage {
+    /// Token usage telemetry reported by the LLM endpoint, if provided.
     #[serde(default)]
-    content: Option<String>,
+    pub usage: Option<LlmUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChatCompletionsResponse {
+    pub(crate) choices: Vec<ChatChoice>,
     #[serde(default)]
-    tool_calls: Option<Vec<IncomingToolCall>>,
+    pub(crate) usage: Option<LlmUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChatChoice {
+    pub(crate) message: AssistantMessage,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct AssistantMessage {
+    #[serde(default)]
+    pub(crate) content: Option<String>,
+    #[serde(default)]
+    pub(crate) tool_calls: Option<Vec<IncomingToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -724,13 +787,16 @@ pub(crate) fn resolve_tool_call_id(raw_id: Option<&str>, round: usize, idx: usiz
     }
 }
 
-fn emit_stream_event(tx: Option<&UnboundedSender<CopilotStreamEvent>>, event: CopilotStreamEvent) {
+pub(crate) fn emit_stream_event(
+    tx: Option<&UnboundedSender<CopilotStreamEvent>>,
+    event: CopilotStreamEvent,
+) {
     if let Some(sender) = tx {
         let _ = sender.send(event);
     }
 }
 
-fn truncate_preview(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let preview: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -754,8 +820,11 @@ fn default_function_type() -> String {
     "function".to_owned()
 }
 
-/// Returns the strictly bounded 6 AXP meta-tool definitions in OpenAI function-calling schema.
-fn axp_meta_tools_schema() -> Vec<Value> {
+/// Returns the strictly bounded 5 AXP meta-tool definitions in OpenAI function-calling schema.
+///
+/// `approve_job` is intentionally omitted so an LLM cannot self-approve destructive
+/// operations such as `calibr.doc.reset`.
+pub(crate) fn axp_meta_tools_schema() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
@@ -830,23 +899,6 @@ fn axp_meta_tools_schema() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
-                "name": "approve_job",
-                "description": "Resolve a pending approval prompt on a paused destructive job.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "job_id": { "type": "string", "description": "Paused job identifier." },
-                        "approval_id": { "type": "string", "description": "Approval prompt identifier." },
-                        "decision": { "type": "string", "enum": ["approve", "deny"], "description": "Approval decision." },
-                        "input": { "type": "object", "description": "Optional structured approval input." }
-                    },
-                    "required": ["job_id", "approval_id", "decision"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
                 "name": "read_artifact",
                 "description": "Read a content-addressed binary artifact or byte range from the runtime ArtifactStore.",
                 "parameters": {
@@ -863,7 +915,7 @@ fn axp_meta_tools_schema() -> Vec<Value> {
     ]
 }
 
-fn parse_tool_arguments(raw: &Value) -> Result<Value, CalibrAxpError> {
+pub(crate) fn parse_tool_arguments(raw: &Value) -> Result<Value, CalibrAxpError> {
     match raw {
         Value::String(text) => {
             let trimmed = text.trim();
@@ -880,7 +932,7 @@ fn parse_tool_arguments(raw: &Value) -> Result<Value, CalibrAxpError> {
     }
 }
 
-fn format_arguments_string(raw: &Value) -> String {
+pub(crate) fn format_arguments_string(raw: &Value) -> String {
     match raw {
         Value::String(text) => text.clone(),
         other => other.to_string(),
@@ -900,21 +952,6 @@ fn extract_string_vec(args: &Value, field: &str) -> Result<Vec<String>, CalibrAx
         out.push(s.to_owned());
     }
     Ok(out)
-}
-
-fn parse_approval_decision(args: &Value) -> Result<ApprovalDecision, CalibrAxpError> {
-    let val = args
-        .get("decision")
-        .ok_or_else(|| CalibrAxpError::InvalidInput("missing field `decision`".to_owned()))?;
-    if let Some(s) = val.as_str() {
-        match s.to_ascii_lowercase().as_str() {
-            "approve" | "approved" => return Ok(ApprovalDecision::Approve),
-            "deny" | "denied" | "reject" => return Ok(ApprovalDecision::Reject),
-            _ => {}
-        }
-    }
-    serde_json::from_value::<ApprovalDecision>(val.clone())
-        .map_err(|err| CalibrAxpError::InvalidInput(format!("invalid `decision`: {err}")))
 }
 
 impl CalibrAxpHost {
@@ -985,6 +1022,7 @@ impl CalibrAxpHost {
         }));
 
         let mut tool_calls_made = Vec::new();
+        let mut last_usage: Option<LlmUsage> = None;
         let auth_key = config.bearer_token();
 
         for round in 0..=config.max_tool_rounds {
@@ -1042,6 +1080,10 @@ impl CalibrAxpHost {
                 }
             };
 
+            if parsed.usage.is_some() {
+                last_usage = parsed.usage;
+            }
+
             let Some(choice) = parsed.choices.into_iter().next() else {
                 let err = CalibrAxpError::Llm("LLM response contained no choices".to_owned());
                 emit_stream_event(tx, CopilotStreamEvent::Error(err.to_string()));
@@ -1063,6 +1105,7 @@ impl CalibrAxpHost {
                     reply,
                     tool_calls_made,
                     revision,
+                    usage: last_usage,
                 });
             }
 
@@ -1233,34 +1276,6 @@ impl CalibrAxpHost {
                     "missing string field `name` for `run_tool`".to_owned(),
                 )),
             },
-            "approve_job" => {
-                let parsed_req = (|| -> Result<(JobId, String, ApprovalDecision, Option<Value>), CalibrAxpError> {
-                    let job_id_val = args
-                        .get("job_id")
-                        .cloned()
-                        .ok_or_else(|| CalibrAxpError::InvalidInput("missing field `job_id`".to_owned()))?;
-                    let job_id: JobId = serde_json::from_value(job_id_val).map_err(|err| {
-                        CalibrAxpError::InvalidInput(format!("invalid `job_id`: {err}"))
-                    })?;
-                    let approval_id = args
-                        .get("approval_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            CalibrAxpError::InvalidInput("missing string field `approval_id`".to_owned())
-                        })?
-                        .to_owned();
-                    let decision = parse_approval_decision(&args)?;
-                    let input = args.get("input").cloned();
-                    Ok((job_id, approval_id, decision, input))
-                })();
-                parsed_req.and_then(|(job_id, approval_id, decision, input)| {
-                    self.approve_job(session_id, &job_id, approval_id, decision, input)
-                        .and_then(|resp| {
-                            serde_json::to_value(resp)
-                                .map_err(|err| CalibrAxpError::Llm(err.to_string()))
-                        })
-                })
-            }
             "read_artifact" => match args.get("artifact_id").and_then(Value::as_str) {
                 Some(artifact_id) => {
                     let start = args.get("start").and_then(Value::as_u64);

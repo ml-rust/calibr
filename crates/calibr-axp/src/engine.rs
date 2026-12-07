@@ -58,6 +58,8 @@ pub const STATE_URI_TOOLING_REVIEW: &str = "state://tooling/review";
 pub const STATE_URI_DOCUMENT_HISTORY: &str = "state://document/history";
 /// State URI for bounded deterministic CAD file listing inside the session workspace.
 pub const STATE_URI_WORKSPACE_FILES: &str = "state://workspace/files";
+/// State URI for the live canonical `.calibr` CST document source text.
+pub const STATE_URI_DOCUMENT_CST: &str = "state://document/cst";
 
 /// Maximum number of workspace file entries exposed in `state://workspace/files` and `calibr.fs.list_files`.
 pub(crate) const MAX_WORKSPACE_FILES: usize = 200;
@@ -229,6 +231,7 @@ pub(crate) struct StateSnapshots {
     pub(crate) viewport_camera: Value,
     pub(crate) document_history: Value,
     pub(crate) workspace_files: Value,
+    pub(crate) document_cst: Value,
 }
 
 /// Thread-safe authoritative CAD session engine backing in-process AXP capabilities.
@@ -329,6 +332,12 @@ impl CadSessionEngine {
     pub async fn document(&self) -> CstDocument {
         let guard = self.inner.lock().await;
         guard.doc.clone()
+    }
+
+    /// Returns the live canonical `.calibr` CST source text for the active document.
+    pub async fn current_cst_source(&self) -> String {
+        let guard = self.inner.lock().await;
+        guard.doc.to_canonical_text()
     }
 
     /// Attaches or replaces the active [`DrawingSheet`] and republishes state snapshots.
@@ -1659,6 +1668,8 @@ pub(crate) fn build_snapshots(inner: &SessionInner) -> StateSnapshots {
         }),
     };
 
+    let document_cst = Value::String(inner.doc.to_canonical_text());
+
     StateSnapshots {
         project_summary,
         selection_active,
@@ -1669,6 +1680,7 @@ pub(crate) fn build_snapshots(inner: &SessionInner) -> StateSnapshots {
         viewport_camera,
         document_history,
         workspace_files,
+        document_cst,
     }
 }
 
@@ -1718,4 +1730,5 @@ pub(crate) fn publish_snapshots(store: &HostStateStore, snaps: StateSnapshots) {
         "application/json",
         snaps.workspace_files,
     );
+    store.set(STATE_URI_DOCUMENT_CST, "text/plain", snaps.document_cst);
 }

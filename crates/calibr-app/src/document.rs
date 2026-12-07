@@ -21,8 +21,9 @@ use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::io::{
     DxfExportConfig, IgesConfig, IoColorRgba, IoMesh, IoUnit, SvgExportConfig, ThreeMfConfig,
     export_3mf, export_dxf_profiles, export_glb, export_iges, export_obj, export_stl_binary,
-    export_svg_profiles, import_3mf, import_dxf_profiles, import_glb, import_iges, import_obj,
-    import_stl, import_svg_profiles,
+    export_svg_profiles, import_3mf, import_dxf_profiles, import_dxf_sketch, import_glb,
+    import_iges, import_kicad_pcb, import_obj, import_stl, import_svg_profiles,
+    kicad_board_to_brep,
 };
 use calibr::model::{
     BodyId, ConfigId, Configuration, CstDocument, CstItem, CstPatch, Expr, ModelStore,
@@ -1054,24 +1055,113 @@ pub fn import_file_from_disk(path: &Path) -> Result<ImportedFileResult, AppError
         }
         "dxf" => {
             let src = std::fs::read_to_string(path)?;
-            let profiles = import_dxf_profiles(&src)?;
             let mut bodies = Vec::new();
-            for (idx, prof) in profiles.iter().enumerate() {
+            if let Ok(profiles) = import_dxf_profiles(&src) {
+                for (idx, prof) in profiles.iter().enumerate() {
+                    let mut model = BrepModel::new();
+                    if let Ok((solid, _)) = extrude_profile(
+                        &mut model,
+                        prof,
+                        ExtrudeConfig::new(5.0, false, OriginFeature::new((idx + 1) as u64, 0)),
+                    ) && let Ok(mesh) = model.tessellate_solid(solid, TessellationLod::Fine)
+                    {
+                        bodies.push((
+                            BodyId((idx + 1) as u64),
+                            format!("DXF Profile {}", idx + 1),
+                            mesh,
+                        ));
+                    }
+                }
+            }
+            if bodies.is_empty() {
+                let imported = import_dxf_sketch(&src)?;
                 let mut model = BrepModel::new();
-                if let Ok((solid, _)) = extrude_profile(
-                    &mut model,
-                    prof,
-                    ExtrudeConfig::new(5.0, false, OriginFeature::new((idx + 1) as u64, 0)),
-                ) && let Ok(mesh) = model.tessellate_solid(solid, TessellationLod::Fine)
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for ent in &imported.entities {
+                    match ent {
+                        calibr::io::SketchImportEntity::Line { start, end, .. } => {
+                            for p in [start, end] {
+                                min_x = min_x.min(p[0]);
+                                min_y = min_y.min(p[1]);
+                                max_x = max_x.max(p[0]);
+                                max_y = max_y.max(p[1]);
+                            }
+                        }
+                        calibr::io::SketchImportEntity::Circle { center, radius, .. }
+                        | calibr::io::SketchImportEntity::Arc { center, radius, .. } => {
+                            min_x = min_x.min(center[0] - radius);
+                            min_y = min_y.min(center[1] - radius);
+                            max_x = max_x.max(center[0] + radius);
+                            max_y = max_y.max(center[1] + radius);
+                        }
+                        calibr::io::SketchImportEntity::LwPolyline { vertices, .. } => {
+                            for v in vertices {
+                                min_x = min_x.min(v.point[0]);
+                                min_y = min_y.min(v.point[1]);
+                                max_x = max_x.max(v.point[0]);
+                                max_y = max_y.max(v.point[1]);
+                            }
+                        }
+                        calibr::io::SketchImportEntity::Spline { control_points, .. } => {
+                            for p in control_points {
+                                min_x = min_x.min(p[0]);
+                                min_y = min_y.min(p[1]);
+                                max_x = max_x.max(p[0]);
+                                max_y = max_y.max(p[1]);
+                            }
+                        }
+                    }
+                }
+                if min_x.is_finite()
+                    && max_x > min_x + 1e-6
+                    && min_y.is_finite()
+                    && max_y > min_y + 1e-6
                 {
-                    bodies.push((
-                        BodyId((idx + 1) as u64),
-                        format!("DXF Profile {}", idx + 1),
-                        mesh,
-                    ));
+                    let rect = ProfileLoop2d::from_segments(vec![
+                        ProfileSegment2d::Line {
+                            start: [min_x, min_y],
+                            end: [max_x, min_y],
+                        },
+                        ProfileSegment2d::Line {
+                            start: [max_x, min_y],
+                            end: [max_x, max_y],
+                        },
+                        ProfileSegment2d::Line {
+                            start: [max_x, max_y],
+                            end: [min_x, max_y],
+                        },
+                        ProfileSegment2d::Line {
+                            start: [min_x, max_y],
+                            end: [min_x, min_y],
+                        },
+                    ])?;
+                    let prof = Profile2d::xy(rect, Vec::new())?;
+                    if let Ok((solid, _)) = extrude_profile(
+                        &mut model,
+                        &prof,
+                        ExtrudeConfig::new(5.0, false, OriginFeature::new(1, 0)),
+                    ) && let Ok(mesh) = model.tessellate_solid(solid, TessellationLod::Fine)
+                    {
+                        bodies.push((BodyId(1), "DXF Sketch Bounds".to_string(), mesh));
+                    }
                 }
             }
             Ok(ImportedFileResult::Meshes(bodies))
+        }
+        "kicad_pcb" => {
+            let src = std::fs::read_to_string(path)?;
+            let board = import_kicad_pcb(&src)?;
+            let thickness_mm = board.thickness_mm.unwrap_or(1.6).max(0.2);
+            let (model, solid) = kicad_board_to_brep(&board, thickness_mm)?;
+            let mesh = model.tessellate_solid(solid, TessellationLod::Fine)?;
+            let label = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| "KiCad PCB".to_string(), |s| format!("PCB {s}"));
+            Ok(ImportedFileResult::Meshes(vec![(BodyId(1), label, mesh)]))
         }
         "svg" => {
             let src = std::fs::read_to_string(path)?;
@@ -1095,7 +1185,7 @@ pub fn import_file_from_disk(path: &Path) -> Result<ImportedFileResult, AppError
             Ok(ImportedFileResult::Svg { profiles, bodies })
         }
         _ => Err(AppError::Cli(format!(
-            "unsupported file extension '.{ext}' (expected .calibr, .step, .igs, .iges, .stl, .3mf, .obj, .glb, .dxf, .svg)"
+            "unsupported file extension '.{ext}' (expected .calibr, .step, .igs, .iges, .stl, .3mf, .obj, .glb, .dxf, .svg, .kicad_pcb)"
         ))),
     }
 }
@@ -1164,14 +1254,26 @@ pub fn open_file_dialog(default_dir: Option<&Path>) -> Option<PathBuf> {
         .add_filter(
             "All Supported CAD Files",
             &[
-                "calibr", "step", "stp", "igs", "iges", "stl", "3mf", "obj", "glb", "dxf", "svg",
+                "calibr",
+                "step",
+                "stp",
+                "igs",
+                "iges",
+                "stl",
+                "3mf",
+                "obj",
+                "glb",
+                "dxf",
+                "svg",
+                "kicad_pcb",
             ],
         )
         .add_filter("Calibr Document", &["calibr"])
         .add_filter("STEP AP214 / AP242", &["step", "stp"])
         .add_filter("IGES 5.3", &["igs", "iges"])
         .add_filter("3D Mesh", &["stl", "3mf", "obj", "glb"])
-        .add_filter("2D Vector", &["dxf", "svg"]);
+        .add_filter("2D Vector", &["dxf", "svg"])
+        .add_filter("ECAD PCB", &["kicad_pcb"]);
     if let Some(dir) = default_dir
         && dir.is_dir()
     {

@@ -1146,6 +1146,20 @@ pub struct SweepSurfaceSpec {
     pub tolerance_mm: f64,
 }
 
+/// Geometric continuity order enforced across boundary edges adjacent to existing faces.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum BoundaryContinuitySpec {
+    /// Positional continuity (G0).
+    G0,
+    /// Tangent-plane / unit-normal continuity (G1).
+    G1,
+    /// Curvature continuity (G2).
+    #[default]
+    G2,
+}
+
 /// Parametric G2-blended boundary fill surface feature specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoundarySurfaceSpec {
@@ -1156,6 +1170,9 @@ pub struct BoundarySurfaceSpec {
     /// Endpoint chaining and coplanarity tolerance in millimeters (`> 0`).
     #[serde(default = "default_surface_tol_mm")]
     pub tolerance_mm: f64,
+    /// Continuity order enforced against existing neighbor faces sharing boundary edges.
+    #[serde(default)]
+    pub continuity: BoundaryContinuitySpec,
 }
 
 /// Mutual surface-surface trim specification cutting `target_body` against `tool_body`.
@@ -3309,10 +3326,25 @@ fn parse_boundary_surface_op(
         )));
     }
     let tolerance_mm = opt_len(decl, params, &["tolerance", "tol"])?.unwrap_or(1e-2);
+    let continuity = match opt_string(decl, "continuity") {
+        Some(raw) => match strip_quotes(raw.trim()).to_ascii_lowercase().as_str() {
+            "g0" | "position" => BoundaryContinuitySpec::G0,
+            "g1" | "tangent" => BoundaryContinuitySpec::G1,
+            "g2" | "curvature" => BoundaryContinuitySpec::G2,
+            other => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "invalid boundary_surface continuity `{other}` in feature {} (expected `g0`, `g1`, or `g2`)",
+                    decl.id
+                )));
+            }
+        },
+        None => BoundaryContinuitySpec::G2,
+    };
     Ok(FeatureOp::BoundarySurface(BoundarySurfaceSpec {
         body,
         boundary_curves,
         tolerance_mm,
+        continuity,
     }))
 }
 

@@ -349,7 +349,7 @@ pub struct FrameUniforms {
     pub render_params: [u32; 4],
     /// Active IDs `[hover_body, hover_face, selected_body, selected_face]` (`NO_ENTITY_ID` if none) (16 bytes).
     pub hover_select_ids: [u32; 4],
-    /// Analysis vector `[draft_pull_x, draft_pull_y, draft_pull_z, curvature_scale]` (16 bytes).
+    /// Analysis vector `[pull_x, pull_y, pull_z, curvature_scale_or_min_draft_deg]` (16 bytes).
     pub analysis_vec: [f32; 4],
 }
 
@@ -455,13 +455,13 @@ impl FrameUniforms {
                 (NO_ENTITY_ID, NO_ENTITY_ID)
             };
 
-        let pull = normalize_or(scene.draft_pull_dir, [0.0, 0.0, 1.0]);
-        let analysis_vec = [
-            pull[0] as f32,
-            pull[1] as f32,
-            pull[2] as f32,
-            scene.curvature_scale as f32,
-        ];
+        let pull = normalize_or(scene.effective_pull_direction(), [0.0, 0.0, 1.0]);
+        let analysis_w = if scene.shading == ShadingMode::DraftAngle {
+            scene.min_draft_deg
+        } else {
+            scene.curvature_scale as f32
+        };
+        let analysis_vec = [pull[0] as f32, pull[1] as f32, pull[2] as f32, analysis_w];
 
         Self {
             view_proj,

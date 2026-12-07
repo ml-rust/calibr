@@ -377,15 +377,15 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
     if (eye_dist > 1e-6) {
         v_dir = normalize(to_eye);
     }
-    var n = normalize(in.normal);
-    if (dot(n, v_dir) < 0.0) {
-        n = -n;
-    }
-
     let key_dir = normalize(frame.light_dir_ambient.xyz);
     let ambient = frame.light_dir_ambient.w;
     let mode = frame.render_params.x;
     let env_id = (flags >> 8u) & 3u;
+
+    var n = normalize(in.normal);
+    if (mode != 5u && dot(n, v_dir) < 0.0) {
+        n = -n;
+    }
 
     var metallic = 0.65;
     var roughness = 0.34;
@@ -443,16 +443,16 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
             rgb = curvature_ramp(curv);
         }
     } else if (mode == 5u) {
-        // Draft angle analysis relative to pull vector.
+        // Signed 3-zone mold draft angle analysis relative to pull vector.
         let pull = normalize(frame.analysis_vec.xyz);
+        let min_draft = max(frame.analysis_vec.w, 0.1);
         let sin_draft = clamp(dot(n, pull), -1.0, 1.0);
         let draft_deg = asin(sin_draft) * 57.2957795;
-        var ramp = vec3<f32>(0.14, 0.72, 0.46);
-        if (draft_deg < -0.5) {
-            ramp = vec3<f32>(0.88, 0.22, 0.28);
-        } else if (draft_deg < 3.0) {
-            let u = clamp((draft_deg + 0.5) / 3.5, 0.0, 1.0);
-            ramp = vec3<f32>(0.94 - 0.14 * u, 0.45 + 0.40 * u, 0.18);
+        var ramp = vec3<f32>(0.95, 0.76, 0.12);
+        if (draft_deg >= min_draft) {
+            ramp = vec3<f32>(0.14, 0.72, 0.36);
+        } else if (draft_deg <= -min_draft) {
+            ramp = vec3<f32>(0.18, 0.48, 0.88);
         }
         rgb = ramp * (0.65 + 0.35 * max(dot(n, key_dir), 0.0));
     } else if (has_fea_scalar) {

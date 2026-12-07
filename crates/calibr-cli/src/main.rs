@@ -3,6 +3,7 @@
 mod commands;
 mod engineering;
 mod manufacturing;
+mod physics;
 
 use std::process::ExitCode;
 

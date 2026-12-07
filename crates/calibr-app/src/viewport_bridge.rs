@@ -237,6 +237,21 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
         }
     }
 
+    for o_line in &snap.overlay_3d_lines {
+        if let (Some(pa), Some(pb)) = (
+            snap.scene.camera.project_point(o_line.start, vp_w, vp_h),
+            snap.scene.camera.project_point(o_line.end, vp_w, vp_h),
+        ) {
+            combined.push(OverlayPrimitive::Line {
+                start: [pa[0], pa[1]],
+                end: [pb[0], pb[1]],
+                color: o_line.color,
+                width: 1.8,
+                dashed: false,
+            });
+        }
+    }
+
     let callout_col = vp_pal.text_fg;
     for (wa, wb, wt, label) in &snap.world_callouts {
         if let (Some(pa), Some(pb), Some(pt)) = (

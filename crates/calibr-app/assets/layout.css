@@ -37,9 +37,9 @@ body {
   display: grid;
   grid-template-columns: auto 1fr auto;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   height: 38px;
-  padding: 0 10px;
+  padding: 0 8px;
   background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   min-width: 0;
@@ -52,7 +52,7 @@ body {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 

@@ -113,7 +113,7 @@ pub fn TopBar() -> Element {
                             onclick: move |_| {
                                 state.write().set_workspace(mode);
                             },
-                            CadIconSvg { icon: mode.icon(), size: 13 }
+                            CadIconSvg { icon: mode.icon(), size: 12 }
                             span { "{mode.label()}" }
                         }
                     }
@@ -135,13 +135,13 @@ pub fn TopBar() -> Element {
                     span { "Home" }
                 }
                 button {
-                    class: "cmd-pill",
+                    class: "cmd-pill cmd-trigger",
                     onclick: move |_| {
                         state.write().toggle_command_palette();
                     },
-                    CadIconSvg { icon: CadIcon::Search, size: 13 }
-                    span { "Commands..." }
-                    span { class: "kbd-chip", "Ctrl+K" }
+                    CadIconSvg { icon: CadIcon::Search, size: 12 }
+                    span { class: "cmd-trigger-label", "Search..." }
+                    span { class: "kbd-chip", "^K" }
                 }
                 button {
                     class: if copilot_open { "cmd-pill active" } else { "cmd-pill" },

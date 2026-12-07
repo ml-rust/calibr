@@ -410,6 +410,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     label: "Curvature",
                     flyout: false,
                 },
+                ToolSpec {
+                    icon: CadIcon::Spline,
+                    label: "Combs",
+                    flyout: false,
+                },
             ],
         ],
         WorkspaceMode::Sketch => &[
@@ -646,6 +651,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     label: "DFM",
                     flyout: false,
                 },
+                ToolSpec {
+                    icon: CadIcon::Inspect,
+                    label: "Mold Draft",
+                    flyout: false,
+                },
             ],
         ],
     }
@@ -754,6 +764,12 @@ pub fn execute_toolbar_action(
         "Curvature" => {
             app.toggle_curvature_shading();
         }
+        "Combs" => {
+            app.toggle_curvature_combs();
+        }
+        "Mold Draft" => {
+            let _ = app.run_mold_tooling_analysis()?;
+        }
 
         // --- Mesh / Scan-to-CAD Toolbar (Phase 14.3) ---
         "Move" if !app.mesh_bodies.is_empty() => {
@@ -805,10 +821,7 @@ pub fn execute_toolbar_action(
         }
         "Trim" => {
             if app.workspace == WorkspaceMode::Surface {
-                app.toast = Some((
-                    false,
-                    "Surface Trim ready (select target & tool surfaces)".to_string(),
-                ));
+                let _ = app.surface_trim()?;
             } else {
                 app.sketch_trim()?;
             }

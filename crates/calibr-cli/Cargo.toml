@@ -13,13 +13,18 @@ name = "calibr"
 path = "src/main.rs"
 
 [dependencies]
+axum = "0.8"
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon"] }
+calibr-axp = { path = "../calibr-axp" }
+cfdr = "0.1"
 clap = { workspace = true }
+matlr = "0.1"
 numr = { workspace = true, default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [features]
 default = []

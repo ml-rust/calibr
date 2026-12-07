@@ -171,7 +171,7 @@ fn GlobalShortcutsHost() -> Element {
         WindowEvent::DragEntered { .. } => {
             if state.read().hovered_file.is_none() {
                 state.write().hovered_file = Some(std::path::PathBuf::from(
-                    "Drop CAD file (.calibr / .step / .igs / .stl / .3mf / .glb / .dxf / .svg)",
+                    "Drop CAD file (.calibr / .step / .igs / .stl / .3mf / .glb / .dxf / .svg / .kicad_pcb)",
                 ));
             }
         }

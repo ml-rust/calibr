@@ -7,7 +7,7 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::state::{CopilotPlaybookKind, CopilotTab, StudioState};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-const MENTION_CHIPS: [&str; 7] = [
+const MENTION_CHIPS: [&str; 9] = [
     "@selection",
     "@body",
     "@feature",
@@ -15,6 +15,8 @@ const MENTION_CHIPS: [&str; 7] = [
     "@drawing",
     "@fea",
     "@dfm",
+    "@tooling",
+    "@hygiene",
 ];
 
 /// Toggleable right-side AI-native Copilot drawer.

@@ -21,7 +21,7 @@ pub use engine::{
     CadSessionEngine, CommandHistory, CommitOutcome, DryRunPreview, FeaSummary, HistoryEntry,
     STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
     STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
-    STATE_URI_VIEWPORT_CAMERA, SelectionSummary, SolverStatus,
+    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, SelectionSummary, SolverStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use error::CalibrAxpError;
@@ -32,7 +32,8 @@ pub use provider::{CALIBR_CAPABILITY_NAMES, all_calibr_capabilities, build_calib
 #[cfg(not(target_arch = "wasm32"))]
 pub use review::{
     DrawingFinding, DrawingFindingCategory, DrawingFindingSeverity, DrawingReviewReport,
-    RebuildIssue, SketchIssue, TutorDiagnosisReport, audit_hygiene, diagnose_model, review_drawing,
+    RebuildIssue, SketchIssue, ToolingReviewReport, TutorDiagnosisReport, audit_hygiene,
+    diagnose_model, review_drawing, review_mold_tooling,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::build_loopback_router;

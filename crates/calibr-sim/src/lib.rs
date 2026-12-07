@@ -17,7 +17,10 @@ pub mod tolerance;
 
 pub use constitutive::{HyperelasticModel, HyperelasticResponse, evaluate_hyperelastic};
 
-pub use dfm::{DfmConfig, DfmFinding, DfmFindingKind, DfmReport, run_dfm_check};
+pub use dfm::{
+    DfmConfig, DfmFinding, DfmFindingKind, DfmReport, MoldFaceZone, MoldToolingReport,
+    PartingLineLoop, analyze_mold_tooling, run_dfm_check,
+};
 pub use error::{CsrMatrix, SimError};
 pub use fcm::{FcmBoundaryCondition, FcmConfig, FcmResult, solve_immersed_fcm};
 pub use fea::{

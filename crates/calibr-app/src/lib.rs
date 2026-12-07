@@ -23,8 +23,8 @@ pub use state::{
     CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState, CopilotTab,
     DimHudState, DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState,
     InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind, OnboardingTutorial,
-    ParamRow, SimSetupState, StartHubSample, StudioState, WorkspaceMode, WorkspaceProfile,
-    WorldCallout, compute_layout, palette_items_for_profile, start_hub_samples,
+    ParamRow, SimSetupState, SimStudyKind, StartHubSample, StudioState, WorkspaceMode,
+    WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile, start_hub_samples,
     start_hub_tutorials,
 };
 pub use viewport_bridge::{

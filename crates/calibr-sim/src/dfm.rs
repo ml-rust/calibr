@@ -1,9 +1,10 @@
 //! Live vectorized `numr` GPU/CPU Design-for-Manufacturing (DFM) linter over raw B-Rep solids.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::{
-    BrepError, BrepModel, FaceId, SolidId, Surface, TessellationLod, TriangleBvh, tessellate_solid,
+    BrepError, BrepModel, FaceId, SolidId, Surface, TessellatedMesh, TessellationLod, TriangleBvh,
+    tessellate_solid,
 };
 use numr::dtype::DType;
 use numr::ops::{
@@ -13,7 +14,7 @@ use numr::runtime::{Runtime, RuntimeClient};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    SimError, check_float_dtype, cross3, dot3, norm3, scale3, solid_angle_winding, sub3,
+    SimError, add3, check_float_dtype, cross3, dot3, norm3, scale3, solid_angle_winding, sub3,
     tensor_from_f64, tensor_to_f64,
 };
 
@@ -769,4 +770,466 @@ fn ray_hits_overhang(
         }
     }
     false
+}
+
+/// Mold tooling visibility and draft classification for a surface mesh triangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MoldFaceZone {
+    /// Triangle faces `+pull_dir` with sufficient draft (`draft_deg >= min_draft_deg`) and is not occluded from both pull directions.
+    Core,
+    /// Triangle faces `-pull_dir` with sufficient draft (`draft_deg <= -min_draft_deg`) and is not occluded from both pull directions.
+    Cavity,
+    /// Triangle is not occluded from both pull directions, but its draft angle falls below `min_draft_deg`.
+    MarginalDraft,
+    /// Triangle is occluded along both `+pull_dir` and `-pull_dir`, requiring side actions or lifters.
+    Undercut,
+}
+
+/// Ordered 3D polyline representing a mold parting-line boundary between core-side and cavity-side faces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartingLineLoop {
+    /// Ordered 3D coordinates `[x, y, z]` in millimeters along the parting-line chain.
+    pub points_mm: Vec<[f64; 3]>,
+    /// `true` when the polyline forms a closed loop (`points_mm.first() == points_mm.last()`).
+    pub is_closed: bool,
+}
+
+/// Complete two-half mold tooling analysis report for a tessellated solid mesh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoldToolingReport {
+    /// Unit mold pull direction vector `[dx, dy, dz]` (core pull is `+pull_direction`, cavity pull is `-pull_direction`).
+    pub pull_direction: [f64; 3],
+    /// Minimum required wall draft angle in degrees.
+    pub min_draft_deg: f64,
+    /// Per-triangle [`MoldFaceZone`] classification matching `mesh.welded_triangles`.
+    pub triangle_zones: Vec<MoldFaceZone>,
+    /// Total surface area classified as [`MoldFaceZone::Core`] in square millimeters.
+    pub core_area_mm2: f64,
+    /// Total surface area classified as [`MoldFaceZone::Cavity`] in square millimeters.
+    pub cavity_area_mm2: f64,
+    /// Total surface area classified as [`MoldFaceZone::MarginalDraft`] in square millimeters.
+    pub marginal_draft_area_mm2: f64,
+    /// Total surface area classified as [`MoldFaceZone::Undercut`] in square millimeters.
+    pub undercut_area_mm2: f64,
+    /// Number of triangles classified as [`MoldFaceZone::Undercut`].
+    pub undercut_triangle_count: usize,
+    /// Deterministically extracted parting-line polylines along sign transitions of `n · pull_direction`.
+    pub parting_lines: Vec<PartingLineLoop>,
+    /// `true` when the mesh has zero undercut triangles and zero marginal-draft surface area.
+    pub tooling_ready: bool,
+}
+
+/// Analyzes two-half mold tooling visibility along `±pull_dir`, classifies every triangle into
+/// [`MoldFaceZone`], and extracts deterministic [`PartingLineLoop`] polylines.
+pub fn analyze_mold_tooling(
+    mesh: &TessellatedMesh,
+    pull_dir: [f64; 3],
+    min_draft_deg: f64,
+) -> Result<MoldToolingReport, SimError> {
+    if !pull_dir.iter().all(|v| v.is_finite()) {
+        return Err(SimError::InvalidParameter(
+            "pull_dir components must be finite".to_string(),
+        ));
+    }
+    let pull_len = norm3(pull_dir);
+    if !pull_len.is_finite() || pull_len <= 1e-12 {
+        return Err(SimError::InvalidParameter(
+            "pull_dir must have non-zero norm".to_string(),
+        ));
+    }
+    if !min_draft_deg.is_finite() || !(0.0..90.0).contains(&min_draft_deg) {
+        return Err(SimError::InvalidParameter(
+            "min_draft_deg must be finite and in [0, 90)".to_string(),
+        ));
+    }
+
+    let pts = &mesh.welded_positions;
+    let tris = &mesh.welded_triangles;
+    if pts.is_empty() || tris.is_empty() {
+        return Err(SimError::InvalidParameter(
+            "mesh must contain at least one vertex and one triangle".to_string(),
+        ));
+    }
+    for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+        if i0 >= pts.len() || i1 >= pts.len() || i2 >= pts.len() {
+            return Err(SimError::InvalidParameter(format!(
+                "triangle {ti} references out-of-bounds vertex index (vertices = {})",
+                pts.len()
+            )));
+        }
+    }
+
+    let pull = scale3(pull_dir, pull_len.recip());
+    let neg_pull = scale3(pull, -1.0);
+    let bvh = TriangleBvh::from_mesh(pts, tris);
+
+    const RAY_ORIGIN_EPS: f64 = 1e-5;
+    const SELF_HIT_T_MIN: f64 = 1e-4;
+
+    let mut triangle_zones = Vec::with_capacity(tris.len());
+    let mut tri_dots = Vec::with_capacity(tris.len());
+    let mut core_area_mm2 = 0.0_f64;
+    let mut cavity_area_mm2 = 0.0_f64;
+    let mut marginal_draft_area_mm2 = 0.0_f64;
+    let mut undercut_area_mm2 = 0.0_f64;
+    let mut undercut_triangle_count = 0usize;
+
+    for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+        let p0 = pts[i0];
+        let p1 = pts[i1];
+        let p2 = pts[i2];
+        let n_raw = cross3(sub3(p1, p0), sub3(p2, p0));
+        let n_len = norm3(n_raw);
+        if !n_len.is_finite() || n_len <= 1e-15 {
+            triangle_zones.push(MoldFaceZone::MarginalDraft);
+            tri_dots.push(0.0);
+            continue;
+        }
+
+        let area = 0.5 * n_len;
+        let normal = scale3(n_raw, n_len.recip());
+        let centroid = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        let dot = dot3(normal, pull);
+        let draft_deg = dot.clamp(-1.0, 1.0).asin().to_degrees();
+        tri_dots.push(dot);
+
+        let origin = add3(centroid, scale3(normal, RAY_ORIGIN_EPS));
+        let occluded_pos = bvh
+            .ray_intersect_all(origin, pull, SELF_HIT_T_MIN, f64::INFINITY, 1e-12, 0.0)
+            .into_iter()
+            .any(|hit| hit.triangle_index != ti);
+        let occluded_neg = bvh
+            .ray_intersect_all(origin, neg_pull, SELF_HIT_T_MIN, f64::INFINITY, 1e-12, 0.0)
+            .into_iter()
+            .any(|hit| hit.triangle_index != ti);
+
+        let zone = if occluded_pos && occluded_neg {
+            MoldFaceZone::Undercut
+        } else if draft_deg >= min_draft_deg {
+            MoldFaceZone::Core
+        } else if draft_deg <= -min_draft_deg {
+            MoldFaceZone::Cavity
+        } else {
+            MoldFaceZone::MarginalDraft
+        };
+
+        match zone {
+            MoldFaceZone::Core => core_area_mm2 += area,
+            MoldFaceZone::Cavity => cavity_area_mm2 += area,
+            MoldFaceZone::MarginalDraft => marginal_draft_area_mm2 += area,
+            MoldFaceZone::Undercut => {
+                undercut_area_mm2 += area;
+                undercut_triangle_count += 1;
+            }
+        }
+        triangle_zones.push(zone);
+    }
+
+    let parting_lines = extract_parting_lines(pts, tris, &tri_dots);
+    let tooling_ready = undercut_triangle_count == 0 && marginal_draft_area_mm2 == 0.0;
+
+    Ok(MoldToolingReport {
+        pull_direction: pull,
+        min_draft_deg,
+        triangle_zones,
+        core_area_mm2,
+        cavity_area_mm2,
+        marginal_draft_area_mm2,
+        undercut_area_mm2,
+        undercut_triangle_count,
+        parting_lines,
+        tooling_ready,
+    })
+}
+
+#[inline]
+fn canonical_edge(a: usize, b: usize) -> (usize, usize) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn extract_parting_lines(
+    pts: &[[f64; 3]],
+    tris: &[[usize; 3]],
+    tri_dots: &[f64],
+) -> Vec<PartingLineLoop> {
+    let mut edge_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (ti, &[i0, i1, i2]) in tris.iter().enumerate() {
+        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+            if a != b {
+                edge_tris.entry(canonical_edge(a, b)).or_default().push(ti);
+            }
+        }
+    }
+
+    let mut remaining: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (edge, incident) in edge_tris {
+        if incident.len() < 2 {
+            continue;
+        }
+        let has_core_side = incident.iter().any(|&ti| tri_dots[ti] >= 0.0);
+        let has_cavity_side = incident.iter().any(|&ti| tri_dots[ti] < 0.0);
+        if has_core_side && has_cavity_side {
+            remaining.insert(edge);
+            adj.entry(edge.0).or_default().insert(edge.1);
+            adj.entry(edge.1).or_default().insert(edge.0);
+        }
+    }
+
+    let mut loops = Vec::new();
+
+    // 1. Chain open paths starting from degree-1 vertices in deterministic vertex order.
+    let all_vertices: Vec<usize> = adj.keys().copied().collect();
+    for &start in &all_vertices {
+        let rem_deg = adj.get(&start).map_or(0, |nbrs| {
+            nbrs.iter()
+                .filter(|&&n| remaining.contains(&canonical_edge(start, n)))
+                .count()
+        });
+        if rem_deg != 1 {
+            continue;
+        }
+        let mut verts = vec![start];
+        let mut cur = start;
+        while let Some(next) = next_unvisited_neighbor(cur, &adj, &remaining) {
+            remaining.remove(&canonical_edge(cur, next));
+            verts.push(next);
+            cur = next;
+        }
+        if verts.len() >= 2 {
+            let is_closed = verts.len() >= 4 && verts.first() == verts.last();
+            let points_mm = verts.into_iter().map(|vi| pts[vi]).collect();
+            loops.push(PartingLineLoop {
+                points_mm,
+                is_closed,
+            });
+        }
+    }
+
+    // 2. Chain all remaining cycles and branched segments deterministically.
+    while let Some(&(u, v)) = remaining.iter().next() {
+        remaining.remove(&(u, v));
+        let mut verts = vec![u, v];
+        let mut cur = v;
+        while let Some(next) = next_unvisited_neighbor(cur, &adj, &remaining) {
+            remaining.remove(&canonical_edge(cur, next));
+            verts.push(next);
+            cur = next;
+            if cur == u {
+                break;
+            }
+        }
+        // If not closed, extend backward from the start vertex if unvisited edges remain.
+        if verts.first() != verts.last() {
+            verts.reverse();
+            let mut cur_back = verts[verts.len() - 1];
+            while let Some(prev) = next_unvisited_neighbor(cur_back, &adj, &remaining) {
+                remaining.remove(&canonical_edge(cur_back, prev));
+                verts.push(prev);
+                cur_back = prev;
+                if verts.first() == verts.last() {
+                    break;
+                }
+            }
+            verts.reverse();
+        }
+        let is_closed = verts.len() >= 4 && verts.first() == verts.last();
+        let points_mm = verts.into_iter().map(|vi| pts[vi]).collect();
+        loops.push(PartingLineLoop {
+            points_mm,
+            is_closed,
+        });
+    }
+
+    loops
+}
+
+fn next_unvisited_neighbor(
+    vertex: usize,
+    adj: &BTreeMap<usize, BTreeSet<usize>>,
+    remaining: &BTreeSet<(usize, usize)>,
+) -> Option<usize> {
+    adj.get(&vertex)?
+        .iter()
+        .copied()
+        .find(|&nbr| remaining.contains(&canonical_edge(vertex, nbr)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_mesh(
+        welded_positions: Vec<[f64; 3]>,
+        welded_triangles: Vec<[usize; 3]>,
+    ) -> TessellatedMesh {
+        let face_normals = welded_triangles
+            .iter()
+            .map(|&[i0, i1, i2]| {
+                let p0 = welded_positions[i0];
+                let p1 = welded_positions[i1];
+                let p2 = welded_positions[i2];
+                let n = cross3(sub3(p1, p0), sub3(p2, p0));
+                let len = norm3(n);
+                let unit = if len > 1e-15 {
+                    scale3(n, len.recip())
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                [unit, unit, unit]
+            })
+            .collect();
+        TessellatedMesh {
+            welded_positions,
+            welded_triangles,
+            face_normals,
+            triangle_faces: Vec::new(),
+            edges: Vec::new(),
+            vertices: BTreeMap::new(),
+        }
+    }
+
+    fn make_drafted_frustum_mesh(half_base: f64, height: f64, draft_deg: f64) -> TessellatedMesh {
+        let inset = height * draft_deg.to_radians().tan();
+        let half_top = half_base - inset;
+        let positions = vec![
+            // Bottom ring (z = 0), CCW from +Z
+            [-half_base, -half_base, 0.0],
+            [half_base, -half_base, 0.0],
+            [half_base, half_base, 0.0],
+            [-half_base, half_base, 0.0],
+            // Top ring (z = height), CCW from +Z
+            [-half_top, -half_top, height],
+            [half_top, -half_top, height],
+            [half_top, half_top, height],
+            [-half_top, half_top, height],
+        ];
+        let triangles = vec![
+            // Bottom face (outward normal -Z)
+            [0, 2, 1],
+            [0, 3, 2],
+            // Top face (outward normal +Z)
+            [4, 5, 6],
+            [4, 6, 7],
+            // -Y side wall
+            [0, 1, 5],
+            [0, 5, 4],
+            // +X side wall
+            [1, 2, 6],
+            [1, 6, 5],
+            // +Y side wall
+            [2, 3, 7],
+            [2, 7, 6],
+            // -X side wall
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        make_test_mesh(positions, triangles)
+    }
+
+    fn make_box_with_side_slot_mesh() -> TessellatedMesh {
+        // Watertight 20x20x20 mm box with a horizontal through-slot cut into the +X wall:
+        // x in [14, 20], z in [6, 14], y in [0, 20].
+        let profile_xz: [[f64; 2]; 8] = [
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 6.0],
+            [14.0, 6.0],
+            [14.0, 14.0],
+            [20.0, 14.0],
+            [20.0, 20.0],
+            [0.0, 20.0],
+        ];
+        let mut positions = Vec::with_capacity(16);
+        for &[x, z] in &profile_xz {
+            positions.push([x, 0.0, z]);
+        }
+        for &[x, z] in &profile_xz {
+            positions.push([x, 20.0, z]);
+        }
+
+        let mut triangles = Vec::new();
+        // Perimeter quads (edge 0 is bottom face, edges 2/3/4 are slot floor/back/ceiling).
+        for k in 0..8 {
+            let kn = (k + 1) % 8;
+            let a0 = k;
+            let a1 = kn;
+            let b0 = k + 8;
+            let b1 = kn + 8;
+            triangles.push([a0, b0, b1]);
+            triangles.push([a0, b1, a1]);
+        }
+
+        // Conforming triangulation of the C-shaped end caps (no T-junctions).
+        let cap_tris: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 3],
+            [0, 3, 4],
+            [0, 4, 7],
+            [4, 5, 6],
+            [4, 6, 7],
+        ];
+        // Front cap (y = 0, outward normal -Y)
+        for &[i0, i1, i2] in &cap_tris {
+            triangles.push([i0, i1, i2]);
+        }
+        // Back cap (y = 20, outward normal +Y)
+        for &[i0, i1, i2] in &cap_tris {
+            triangles.push([i0 + 8, i2 + 8, i1 + 8]);
+        }
+
+        make_test_mesh(positions, triangles)
+    }
+
+    #[test]
+    fn mold_tooling_detects_side_undercut_without_cavity_false_positives_and_extracts_parting_line()
+    -> Result<(), SimError> {
+        // 1. Clean 3-degree drafted frustum pulled along +Z.
+        let frustum = make_drafted_frustum_mesh(20.0, 20.0, 3.0);
+        let frustum_report = analyze_mold_tooling(&frustum, [0.0, 0.0, 1.0], 1.0)?;
+
+        assert_eq!(frustum_report.undercut_triangle_count, 0);
+        assert_eq!(frustum_report.undercut_area_mm2, 0.0);
+        assert_eq!(frustum_report.marginal_draft_area_mm2, 0.0);
+        assert!(frustum_report.core_area_mm2 > 0.0);
+        assert!(
+            (frustum_report.cavity_area_mm2 - 1600.0).abs() < 1e-6,
+            "expected bottom cavity area 1600 mm^2, got {}",
+            frustum_report.cavity_area_mm2
+        );
+        assert!(frustum_report.tooling_ready);
+        assert_eq!(frustum_report.parting_lines.len(), 1);
+        assert!(frustum_report.parting_lines[0].is_closed);
+        assert_eq!(frustum_report.parting_lines[0].points_mm.len(), 5);
+        for p in &frustum_report.parting_lines[0].points_mm {
+            assert!(p[2].abs() < 1e-9, "parting line must lie on z = 0 base");
+        }
+
+        // 2. Box with a horizontal side recess/slot cut into the +X wall.
+        let slotted = make_box_with_side_slot_mesh();
+        let slotted_report = analyze_mold_tooling(&slotted, [0.0, 0.0, 1.0], 1.0)?;
+
+        assert!(slotted_report.undercut_triangle_count > 0);
+        assert_eq!(slotted_report.undercut_triangle_count, 6);
+        assert!(
+            (slotted_report.undercut_area_mm2 - 400.0).abs() < 1e-6,
+            "expected slot undercut area 400 mm^2, got {}",
+            slotted_report.undercut_area_mm2
+        );
+        assert!(!slotted_report.tooling_ready);
+
+        // Bottom cavity face triangles (indices 0 and 1) must be Cavity, never false-positive Undercut.
+        assert_eq!(slotted_report.triangle_zones[0], MoldFaceZone::Cavity);
+        assert_eq!(slotted_report.triangle_zones[1], MoldFaceZone::Cavity);
+        assert!(
+            (slotted_report.cavity_area_mm2 - 400.0).abs() < 1e-6,
+            "expected bottom cavity area 400 mm^2, got {}",
+            slotted_report.cavity_area_mm2
+        );
+        Ok(())
+    }
 }

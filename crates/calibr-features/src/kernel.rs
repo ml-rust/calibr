@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
 
 use cadr::brep::{
-    BooleanOp, BoundaryFillSpec, BrepError, BrepModel, CoEdge, Curve, Curve2d, DEFAULT_EXACT_TOL,
-    Edge, EdgeEvolution, EdgeId, EdgeSignature, EndCondition, EntityKind, EvolutionHistory,
-    EvolutionKind, ExtrudeConfig, Face, FaceEvolution, FaceId, FaceSignature, HoleSpec, LocalRole,
-    Loop, MassProperties, NurbsLoftSpec, NurbsSweepSpec, OriginFeature, PersistentRef, Profile2d,
-    ProfileLoop2d, ProfileSegment2d, RadiusLaw, RevolveConfig, SewConfig, Shell, ShellId,
-    ShellOffsetConfig, Solid, SolidId, Surface, SurfaceExtendSide, SurfaceKind, TopoTag, Vertex,
-    VertexEvolution, VertexId, VertexSignature, boolean_solids, chamfer_edges,
-    combine_mass_properties, extend_surface, extrude_profile, fill_surface_g2, fillet_edges,
-    fillet_edges_variable, hole_feature, knit_faces, loft_nurbs_solid, make_cone, make_sphere,
-    make_torus, offset_solid, revolve_profile, sew_faces, shell_solid, sweep_nurbs_solid,
-    sweep_nurbs_surface, sweep_nurbs_two_rail_surface, thicken_open_shell, trim_mutual_surfaces,
+    BooleanOp, BoundaryContinuity, BoundaryContinuityConstraint, BoundaryFillSpec, BrepError,
+    BrepModel, CoEdge, Curve, Curve2d, DEFAULT_EXACT_TOL, Edge, EdgeEvolution, EdgeId,
+    EdgeSignature, EndCondition, EntityKind, EvolutionHistory, EvolutionKind, ExtrudeConfig, Face,
+    FaceEvolution, FaceId, FaceSignature, HoleSpec, LocalRole, Loop, MassProperties, NurbsLoftSpec,
+    NurbsSweepSpec, OriginFeature, PersistentRef, Profile2d, ProfileLoop2d, ProfileSegment2d,
+    RadiusLaw, RevolveConfig, SewConfig, Shell, ShellId, ShellOffsetConfig, Solid, SolidId,
+    Surface, SurfaceExtendSide, SurfaceKind, TopoTag, Vertex, VertexEvolution, VertexId,
+    VertexSignature, boolean_solids, chamfer_edges, combine_mass_properties, extend_surface,
+    extrude_profile, fill_surface_g2, fillet_edges, fillet_edges_variable, hole_feature,
+    knit_faces, loft_nurbs_solid, make_cone, make_sphere, make_torus, offset_solid,
+    revolve_profile, sew_faces, shell_solid, sweep_nurbs_solid, sweep_nurbs_surface,
+    sweep_nurbs_two_rail_surface, thicken_open_shell, trim_mutual_surfaces,
 };
 use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr::predicates::{ExactPlane, ExactRational};
@@ -22,11 +23,11 @@ use calibr_model::{BodyId, ContentHash, EntityAnchor, FeatureId, PtnResolution, 
 
 use crate::error::FeatureError;
 use crate::spec::{
-    BoundarySurfaceSpec, ConeSpec, DraftSpec, FilletRadiusLaw, HelixThreadSpec, LoftSurfaceSpec,
-    NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec,
-    PrismSpec, RibSide, RibSpec, SphereSpec, SurfaceExtendSideSpec, SurfaceExtendSpec,
-    SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec, Text3dSpec, ThickenSpec, TorusSpec,
-    WedgeSpec,
+    BoundaryContinuitySpec, BoundarySurfaceSpec, ConeSpec, DraftSpec, FilletRadiusLaw,
+    HelixThreadSpec, LoftSurfaceSpec, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
+    NurbsSectionSpec, NurbsSweepFeatureSpec, PrismSpec, RibSide, RibSpec, SphereSpec,
+    SurfaceExtendSideSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec,
+    Text3dSpec, ThickenSpec, TorusSpec, WedgeSpec,
 };
 
 const ISO_TOL: f64 = 1e-8;
@@ -4269,8 +4270,184 @@ pub fn kernel_sweep_surface(
     build_open_nurbs_face_solid(surf, origin)
 }
 
+fn to_cadr_boundary_continuity(c: BoundaryContinuitySpec) -> BoundaryContinuity {
+    match c {
+        BoundaryContinuitySpec::G0 => BoundaryContinuity::G0,
+        BoundaryContinuitySpec::G1 => BoundaryContinuity::G1,
+        BoundaryContinuitySpec::G2 => BoundaryContinuity::G2,
+    }
+}
+
+fn point_dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn point_to_segment_dist3(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+    let ab_len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    let t = if ab_len2 <= 1e-24 {
+        0.0
+    } else {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab_len2).clamp(0.0, 1.0)
+    };
+    let q = [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
+    point_dist3(p, q)
+}
+
+fn curve_point_to_edge_dist(
+    edge: &Edge,
+    p: [f64; 3],
+    alpha: f64,
+    forward: bool,
+) -> Result<f64, FeatureError> {
+    let (t0, t1) = edge.t_range;
+    let t_direct = if forward {
+        t0 + alpha * (t1 - t0)
+    } else {
+        t1 - alpha * (t1 - t0)
+    };
+    let direct_err = point_dist3(p, edge.curve.try_eval(t_direct)?);
+    if direct_err <= 1e-6 {
+        return Ok(direct_err);
+    }
+
+    const SAMPLES: usize = 16;
+    let mut best = direct_err;
+    let mut prev = edge.curve.try_eval(t0)?;
+    for k in 1..=SAMPLES {
+        let t = t0 + (t1 - t0) * (k as f64 / SAMPLES as f64);
+        let cur = edge.curve.try_eval(t)?;
+        let d = point_to_segment_dist3(p, prev, cur);
+        if d < best {
+            best = d;
+        }
+        prev = cur;
+    }
+    Ok(best)
+}
+
+fn collect_boundary_continuity_constraints(
+    target: &KernelSolid,
+    curves: &[NurbsCurve],
+    continuity: BoundaryContinuity,
+    tolerance_mm: f64,
+) -> Result<Vec<BoundaryContinuityConstraint>, FeatureError> {
+    if continuity == BoundaryContinuity::G0 || curves.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut edge_faces: BTreeMap<EdgeId, BTreeSet<FaceId>> = BTreeMap::new();
+    for fid in target.face_ids() {
+        let Some(face) = target.model.faces.get(fid) else {
+            continue;
+        };
+        for lid in std::iter::once(face.outer_loop).chain(face.inner_loops.iter().copied()) {
+            let Ok(ces) = target.model.loop_coedges(lid) else {
+                continue;
+            };
+            for ce_id in ces {
+                if let Some(ce) = target.model.coedges.get(ce_id) {
+                    edge_faces.entry(ce.edge).or_default().insert(fid);
+                }
+            }
+        }
+    }
+
+    if edge_faces.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tol = tolerance_mm.max(1e-6);
+    let mut constraints = Vec::new();
+
+    for (boundary_index, curve) in curves.iter().enumerate() {
+        let (u0, u1) = curve.domain();
+        let c0 = curve.eval(u0).map_err(BrepError::from)?;
+        let c1 = curve.eval(u1).map_err(BrepError::from)?;
+        let c_q1 = curve.eval(u0 + 0.25 * (u1 - u0)).map_err(BrepError::from)?;
+        let c_mid = curve.eval(u0 + 0.50 * (u1 - u0)).map_err(BrepError::from)?;
+        let c_q3 = curve.eval(u0 + 0.75 * (u1 - u0)).map_err(BrepError::from)?;
+
+        // Tuple: (is_interior_edge, max_error, neighbor_face) so free edges win over interior edges.
+        let mut best: Option<(bool, f64, FaceId)> = None;
+
+        for (&eid, faces) in &edge_faces {
+            let Some(&neighbor_face) = faces.iter().next() else {
+                continue;
+            };
+            let Some(edge) = target.model.edges.get(eid) else {
+                continue;
+            };
+            let (Some(v_start), Some(v_end)) = (
+                target.model.vertices.get(edge.start),
+                target.model.vertices.get(edge.end),
+            ) else {
+                continue;
+            };
+
+            let d00 = point_dist3(c0, v_start.point);
+            let d11 = point_dist3(c1, v_end.point);
+            let d01 = point_dist3(c0, v_end.point);
+            let d10 = point_dist3(c1, v_start.point);
+
+            let (forward, end_err) = if d00 <= tol && d11 <= tol {
+                (true, d00.max(d11))
+            } else if d01 <= tol && d10 <= tol {
+                (false, d01.max(d10))
+            } else {
+                continue;
+            };
+
+            let mid_err = curve_point_to_edge_dist(edge, c_mid, 0.50, forward)?;
+            if mid_err > tol {
+                continue;
+            }
+            let q1_err = curve_point_to_edge_dist(edge, c_q1, 0.25, forward)?;
+            if q1_err > tol {
+                continue;
+            }
+            let q3_err = curve_point_to_edge_dist(edge, c_q3, 0.75, forward)?;
+            if q3_err > tol {
+                continue;
+            }
+
+            let max_err = end_err.max(mid_err).max(q1_err).max(q3_err);
+            let is_interior = faces.len() > 1;
+            let replace = match best {
+                None => true,
+                Some((best_interior, best_err, _)) => {
+                    (!is_interior && best_interior)
+                        || (is_interior == best_interior && max_err < best_err)
+                }
+            };
+            if replace {
+                best = Some((is_interior, max_err, neighbor_face));
+            }
+        }
+
+        if let Some((_, _, neighbor_face)) = best {
+            constraints.push(BoundaryContinuityConstraint {
+                boundary_index,
+                continuity,
+                neighbor_face,
+            });
+        }
+    }
+
+    Ok(constraints)
+}
+
 /// Constructs an open G2 boundary-fill surface shell from `spec`.
+///
+/// When `target` is `Some`, existing faces sharing edges with `spec.boundary_curves`
+/// automatically supply [`BoundaryContinuityConstraint`] entries into
+/// [`BoundaryFillSpec::adjacent_tangents`].
 pub fn kernel_boundary_surface(
+    target: Option<&KernelSolid>,
     spec: &BoundarySurfaceSpec,
     origin: OriginFeature,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
@@ -4284,12 +4461,24 @@ pub fn kernel_boundary_surface(
     for pts in &spec.boundary_curves {
         curves.push(build_spine_nurbs_curve(pts, false)?);
     }
+    let continuity = to_cadr_boundary_continuity(spec.continuity);
+    let (mut model, adjacent_tangents) = match target {
+        Some(existing) => {
+            let constraints = collect_boundary_continuity_constraints(
+                existing,
+                &curves,
+                continuity,
+                spec.tolerance_mm,
+            )?;
+            (existing.model.clone(), constraints)
+        }
+        None => (BrepModel::new(), Vec::new()),
+    };
     let fill_spec = BoundaryFillSpec {
         curves,
         tolerance: spec.tolerance_mm,
-        adjacent_tangents: Vec::new(),
+        adjacent_tangents,
     };
-    let mut model = BrepModel::new();
     let faces = fill_surface_g2(&mut model, &[], &fill_spec)?;
     pack_faces_into_open_shell_solid(&model, &faces, origin)
 }
@@ -5882,6 +6071,145 @@ mod tests {
         let m_cyl = cyl_mir.mass_properties(1.0)?;
         assert!((m_cyl.volume - PI * 4.0 * 5.0).abs() < 1e-6);
         assert!((m_cyl.centroid[0] + 4.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_boundary_surface_populates_neighbor_tangent_constraints_and_fills_smoothly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Build a 5-sided curved opening on a sphere (R = 10 mm) bounded by 5 existing sphere faces.
+        let radius = 10.0_f64;
+        let sphere_surf = Surface::sphere([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], None, radius)?;
+        let mut model = BrepModel::new();
+        let (solid_id, shell_id) = model.create_solid_shell();
+
+        let theta = 0.45_f64;
+        let r_ring = radius * theta.sin();
+        let z_ring = radius * theta.cos();
+        let mut corners = Vec::with_capacity(5);
+        for i in 0..5 {
+            let phi = (i as f64 / 5.0) * TAU;
+            corners.push([r_ring * phi.cos(), r_ring * phi.sin(), z_ring]);
+        }
+
+        let mut boundary_curves = Vec::with_capacity(5);
+        let mut neighbor_faces = Vec::with_capacity(5);
+        for i in 0..5 {
+            let next = (i + 1) % 5;
+            let mut pts = Vec::with_capacity(7);
+            for k in 0..=6 {
+                let t = (k as f64) / 6.0;
+                let p_chord = [
+                    corners[i][0] * (1.0 - t) + corners[next][0] * t,
+                    corners[i][1] * (1.0 - t) + corners[next][1] * t,
+                    corners[i][2] * (1.0 - t) + corners[next][2] * t,
+                ];
+                let len =
+                    (p_chord[0] * p_chord[0] + p_chord[1] * p_chord[1] + p_chord[2] * p_chord[2])
+                        .sqrt();
+                pts.push([
+                    p_chord[0] * radius / len,
+                    p_chord[1] * radius / len,
+                    p_chord[2] * radius / len,
+                ]);
+            }
+            let c = build_spine_nurbs_curve(&pts, false)?;
+            let v0 = model.add_vertex(pts[0])?;
+            let v1 = model.add_vertex(pts[6])?;
+            let dom = c.domain();
+            let eid = model.add_edge(v0, v1, Curve::Nurbs(c), dom);
+            let neighbor_fid = model.add_face_with_loops(
+                shell_id,
+                sphere_surf.clone(),
+                true,
+                &[(eid, true, None)],
+                &[],
+            )?;
+            neighbor_faces.push(neighbor_fid);
+            boundary_curves.push(pts);
+        }
+
+        let target = KernelSolid::new(model, solid_id)?;
+        let spec = BoundarySurfaceSpec {
+            body: BodyId(1),
+            boundary_curves: boundary_curves.clone(),
+            tolerance_mm: 1e-3,
+            continuity: BoundaryContinuitySpec::G2,
+        };
+
+        // 1. Verify constraint collection populates all 5 neighbor faces with G2 continuity.
+        let mut nurbs_curves = Vec::with_capacity(5);
+        for pts in &boundary_curves {
+            nurbs_curves.push(build_spine_nurbs_curve(pts, false)?);
+        }
+        let constraints = collect_boundary_continuity_constraints(
+            &target,
+            &nurbs_curves,
+            BoundaryContinuity::G2,
+            spec.tolerance_mm,
+        )?;
+        assert_eq!(constraints.len(), 5);
+        for (i, c) in constraints.iter().enumerate() {
+            assert_eq!(c.boundary_index, i);
+            assert_eq!(c.continuity, BoundaryContinuity::G2);
+            assert_eq!(c.neighbor_face, neighbor_faces[i]);
+        }
+
+        // 2. Verify G1 continuity mode is also wired faithfully.
+        let g1_constraints = collect_boundary_continuity_constraints(
+            &target,
+            &nurbs_curves,
+            BoundaryContinuity::G1,
+            spec.tolerance_mm,
+        )?;
+        assert_eq!(g1_constraints.len(), 5);
+        assert!(
+            g1_constraints
+                .iter()
+                .all(|c| c.continuity == BoundaryContinuity::G1)
+        );
+
+        // 3. Verify kernel_boundary_surface with target succeeds and matches sphere normals <= 0.1 deg.
+        let (filled, _hist) =
+            kernel_boundary_surface(Some(&target), &spec, OriginFeature::new(10, 0))?;
+        filled.validate_open_shell()?;
+        let fill_fids = filled.face_ids();
+        assert_eq!(fill_fids.len(), 5);
+
+        let mut max_angle_deg = 0.0_f64;
+        for fid in fill_fids {
+            let face = filled
+                .model
+                .faces
+                .get(fid)
+                .ok_or("missing filled face in kernel_boundary_surface result")?;
+            let Surface::Nurbs(ref ns) = face.surface else {
+                return Err("expected NURBS fill face".into());
+            };
+            let (u0, u1) = ns.domain_u();
+            let (v0, _) = ns.domain_v();
+            for k in 0..=16 {
+                let u = u0 + (u1 - u0) * (k as f64 / 16.0);
+                let p = ns.eval(u, v0)?;
+                let n_patch = face.face_normal_at(u, v0);
+                let (su, sv) = sphere_surf.uv_project(p)?;
+                let n_sphere = sphere_surf.try_normal(su, sv)?;
+                let cos_ang = dot3(n_patch, n_sphere).abs().clamp(0.0, 1.0);
+                let angle_deg = cos_ang.acos().to_degrees();
+                if angle_deg > max_angle_deg {
+                    max_angle_deg = angle_deg;
+                }
+            }
+        }
+        assert!(
+            max_angle_deg <= 0.1,
+            "boundary_surface G2 fill max normal angle error {max_angle_deg:.4} deg > 0.1 deg"
+        );
+
+        // 4. Verify kernel_boundary_surface without target still succeeds cleanly.
+        let (free_fill, _) = kernel_boundary_surface(None, &spec, OriginFeature::new(11, 0))?;
+        free_fill.validate_open_shell()?;
+        assert!(!free_fill.face_ids().is_empty());
         Ok(())
     }
 }

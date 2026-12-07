@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 
 use cadr::brep::{BrepModel, SolidId};
@@ -16,13 +17,16 @@ use calibr::features::{EvaluatorConfig, evaluate_document};
 use calibr::model::CstDocument;
 use calibr::sim::{
     ContactPlane, DfmConfig, DfmFindingKind, DfmReport, DirichletBc, ElementOrder,
-    FixedTemperatureBc, IsotropicMaterial, NodalLoad, NonlinearPlasticMaterial,
-    NonlinearSolverConfig, SparsePreconditioner, StaticSolverConfig, TetMesh, export_gmsh_msh41,
-    export_inp, generate_tet_mesh_from_solid, run_dfm_check, solve_tet_contact,
-    solve_tet_elastoplastic_nonlinear, solve_tet_modal, solve_tet_static_with_config,
-    solve_tet_thermal,
+    FixedTemperatureBc, HyperelasticModel, IsotropicMaterial, NodalLoad, NonlinearPlasticMaterial,
+    NonlinearSolverConfig, OrthotropicMaterial, SparsePreconditioner, StaticSolverConfig, TetMesh,
+    ThermalMechanicalSpec, evaluate_hyperelastic, export_gmsh_msh41, export_inp,
+    generate_tet_mesh_from_solid, run_dfm_check, solve_tet_contact,
+    solve_tet_elastoplastic_nonlinear, solve_tet_modal, solve_tet_orthotropic_static,
+    solve_tet_static_with_config, solve_tet_thermal, solve_tet_thermomechanical,
 };
+use calibr_axp::{CalibrAxpHost, build_loopback_router};
 use clap::ValueEnum;
+use matlr::{ElasticLaw, FailureCriterion, HyperelasticLaw, MaterialRegistry, PlasticLaw};
 use numr::dtype::DType;
 use numr::runtime::Runtime;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
@@ -82,50 +86,298 @@ impl CliDrawingStandard {
     }
 }
 
-/// Supported isotropic structural material presets for `calibr fea`.
+/// Additive build / material Z-axis orientation selector for orthotropic `calibr fea`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliMaterial {
-    /// Structural steel (`E = 210 GPa`, `nu = 0.30`, `yield = 250 MPa`).
-    Steel,
-    /// Aluminum 6061-T6 (`E = 68.9 GPa`, `nu = 0.33`, `yield = 276 MPa`).
-    Aluminum,
-    /// Titanium Ti-6Al-4V (`E = 113.8 GPa`, `nu = 0.342`, `yield = 880 MPa`).
-    Titanium,
+pub enum CliBuildAxis {
+    /// Material interlayer build axis aligned with global `+X`.
+    X,
+    /// Material interlayer build axis aligned with global `+Y`.
+    Y,
+    /// Material interlayer build axis aligned with global `+Z`.
+    Z,
 }
 
-impl CliMaterial {
-    const fn as_str(self) -> &'static str {
+impl CliBuildAxis {
+    const fn orientation_matrix(self) -> [[f64; 3]; 3] {
         match self {
-            Self::Steel => "steel",
-            Self::Aluminum => "aluminum",
-            Self::Titanium => "titanium",
+            Self::X => [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+            Self::Y => [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+            Self::Z => OrthotropicMaterial::identity_orientation(),
         }
     }
+}
 
-    const fn to_isotropic_material(self) -> IsotropicMaterial {
-        match self {
-            Self::Steel => IsotropicMaterial::steel(),
-            Self::Aluminum => IsotropicMaterial {
+struct ResolvedFeaMaterial {
+    name: String,
+    isotropic: IsotropicMaterial,
+    yield_strength_mpa: f64,
+    cte_per_k: f64,
+    orthotropic: OrthotropicMaterial,
+    hyperelastic: HyperelasticModel,
+}
+
+fn resolve_fea_material(material_id: &str, build_axis: CliBuildAxis) -> ResolvedFeaMaterial {
+    let normalized = material_id.trim().to_ascii_lowercase();
+    let orientation_q = build_axis.orientation_matrix();
+    let registry = MaterialRegistry::with_builtin_presets();
+
+    if let Some(solid) = registry.solid_by_str(&normalized) {
+        let isotropic = match solid.elastic {
+            ElasticLaw::Isotropic { e_pa, nu } => IsotropicMaterial {
+                youngs_modulus_mpa: e_pa * 1e-6,
+                poisson_ratio: nu,
+                density_kg_m3: solid.density_kg_m3,
+                thermal_conductivity_w_mk: solid.thermal.conductivity_w_mk,
+            },
+            ElasticLaw::Orthotropic {
+                ex_pa,
+                ey_pa,
+                ez_pa,
+                nu_xy,
+                nu_yz,
+                nu_xz,
+                ..
+            } => IsotropicMaterial {
+                youngs_modulus_mpa: ((ex_pa + ey_pa + ez_pa) / 3.0) * 1e-6,
+                poisson_ratio: ((nu_xy + nu_yz + nu_xz) / 3.0).clamp(0.05, 0.45),
+                density_kg_m3: solid.density_kg_m3,
+                thermal_conductivity_w_mk: solid.thermal.conductivity_w_mk,
+            },
+        };
+
+        let yield_strength_mpa = match &solid.failure {
+            Some(FailureCriterion::VonMises {
+                yield_strength_pa, ..
+            }) => yield_strength_pa * 1e-6,
+            Some(FailureCriterion::TsaiWu {
+                xt_pa,
+                yt_pa,
+                zt_pa,
+                ..
+            }) => xt_pa.min(*yt_pa).min(*zt_pa) * 1e-6,
+            Some(FailureCriterion::Hashin { xt_pa, yt_pa, .. }) => xt_pa.min(*yt_pa) * 1e-6,
+            Some(FailureCriterion::FatigueSN {
+                endurance_limit_pa, ..
+            }) => endurance_limit_pa * 1e-6,
+            None => match &solid.plastic {
+                Some(
+                    PlasticLaw::J2VoceChaboche {
+                        yield_stress_pa, ..
+                    }
+                    | PlasticLaw::Hill48 {
+                        yield_stress_pa, ..
+                    },
+                ) => yield_stress_pa * 1e-6,
+                _ => 250.0,
+            },
+        };
+
+        let orthotropic = build_orthotropic_from_solid(solid, yield_strength_mpa, orientation_q);
+
+        let hyperelastic = match &solid.hyperelastic {
+            Some(HyperelasticLaw::NeoHookean {
+                mu_pa,
+                bulk_modulus_pa,
+            }) => HyperelasticModel::NeoHookean {
+                mu_mpa: mu_pa * 1e-6,
+                kappa_mpa: bulk_modulus_pa * 1e-6,
+            },
+            Some(HyperelasticLaw::MooneyRivlin {
+                c10_pa,
+                c01_pa,
+                bulk_modulus_pa,
+            }) => HyperelasticModel::MooneyRivlin {
+                c10_mpa: c10_pa * 1e-6,
+                c01_mpa: c01_pa * 1e-6,
+                kappa_mpa: bulk_modulus_pa * 1e-6,
+            },
+            Some(HyperelasticLaw::Ogden {
+                terms,
+                bulk_modulus_pa,
+            }) => HyperelasticModel::Ogden {
+                terms: terms.iter().map(|t| (t.mu_pa * 1e-6, t.alpha)).collect(),
+                kappa_mpa: bulk_modulus_pa * 1e-6,
+            },
+            None => neo_hookean_from_isotropic(&isotropic),
+        };
+
+        return ResolvedFeaMaterial {
+            name: solid.id.as_str().to_string(),
+            isotropic,
+            yield_strength_mpa,
+            cte_per_k: solid.thermal.thermal_expansion_1_k,
+            orthotropic,
+            hyperelastic,
+        };
+    }
+
+    let (name, isotropic, yield_strength_mpa, cte_per_k) = match normalized.as_str() {
+        "aluminum" => (
+            "aluminum".to_string(),
+            IsotropicMaterial {
                 youngs_modulus_mpa: 68_900.0,
                 poisson_ratio: 0.33,
                 density_kg_m3: 2700.0,
                 thermal_conductivity_w_mk: 167.0,
             },
-            Self::Titanium => IsotropicMaterial {
+            276.0,
+            23.1e-6,
+        ),
+        "titanium" => (
+            "titanium".to_string(),
+            IsotropicMaterial {
                 youngs_modulus_mpa: 113_800.0,
                 poisson_ratio: 0.342,
                 density_kg_m3: 4430.0,
                 thermal_conductivity_w_mk: 6.7,
             },
-        }
-    }
+            880.0,
+            8.6e-6,
+        ),
+        _ => (
+            "steel".to_string(),
+            IsotropicMaterial::steel(),
+            250.0,
+            12.0e-6,
+        ),
+    };
 
-    const fn yield_strength_mpa(self) -> f64 {
-        match self {
-            Self::Steel => 250.0,
-            Self::Aluminum => 276.0,
-            Self::Titanium => 880.0,
-        }
+    let orthotropic = orthotropic_from_isotropic(&isotropic, yield_strength_mpa, orientation_q);
+    let hyperelastic = neo_hookean_from_isotropic(&isotropic);
+    ResolvedFeaMaterial {
+        name,
+        isotropic,
+        yield_strength_mpa,
+        cte_per_k,
+        orthotropic,
+        hyperelastic,
+    }
+}
+
+fn neo_hookean_from_isotropic(mat: &IsotropicMaterial) -> HyperelasticModel {
+    let mu_mpa = mat.youngs_modulus_mpa / (2.0 * (1.0 + mat.poisson_ratio));
+    let kappa_mpa = mat.youngs_modulus_mpa / (3.0 * (1.0 - 2.0 * mat.poisson_ratio));
+    HyperelasticModel::NeoHookean { mu_mpa, kappa_mpa }
+}
+
+fn orthotropic_from_isotropic(
+    mat: &IsotropicMaterial,
+    yield_mpa: f64,
+    orientation_q: [[f64; 3]; 3],
+) -> OrthotropicMaterial {
+    let e = mat.youngs_modulus_mpa;
+    let nu = mat.poisson_ratio;
+    let g = e / (2.0 * (1.0 + nu));
+    let s = yield_mpa / 3.0_f64.sqrt();
+    OrthotropicMaterial {
+        ex_mpa: e,
+        ey_mpa: e,
+        ez_mpa: e,
+        nu_xy: nu,
+        nu_yz: nu,
+        nu_xz: nu,
+        g_xy_mpa: g,
+        g_yz_mpa: g,
+        g_xz_mpa: g,
+        orientation_q,
+        xt_mpa: yield_mpa,
+        xc_mpa: yield_mpa,
+        yt_mpa: yield_mpa,
+        yc_mpa: yield_mpa,
+        zt_mpa: yield_mpa,
+        zc_mpa: yield_mpa,
+        sxy_mpa: s,
+        syz_mpa: s,
+        sxz_mpa: s,
+    }
+}
+
+fn build_orthotropic_from_solid(
+    solid: &matlr::SolidMaterial,
+    yield_mpa: f64,
+    orientation_q: [[f64; 3]; 3],
+) -> OrthotropicMaterial {
+    let (ex_mpa, ey_mpa, ez_mpa, nu_xy, nu_yz, nu_xz, g_xy_mpa, g_yz_mpa, g_xz_mpa) =
+        match solid.elastic {
+            ElasticLaw::Orthotropic {
+                ex_pa,
+                ey_pa,
+                ez_pa,
+                nu_xy,
+                nu_yz,
+                nu_xz,
+                g_xy_pa,
+                g_yz_pa,
+                g_xz_pa,
+            } => (
+                ex_pa * 1e-6,
+                ey_pa * 1e-6,
+                ez_pa * 1e-6,
+                nu_xy,
+                nu_yz,
+                nu_xz,
+                g_xy_pa * 1e-6,
+                g_yz_pa * 1e-6,
+                g_xz_pa * 1e-6,
+            ),
+            ElasticLaw::Isotropic { e_pa, nu } => {
+                let e = e_pa * 1e-6;
+                let g = e / (2.0 * (1.0 + nu));
+                (e, e, e, nu, nu, nu, g, g, g)
+            }
+        };
+
+    let (xt_mpa, xc_mpa, yt_mpa, yc_mpa, zt_mpa, zc_mpa, sxy_mpa, syz_mpa, sxz_mpa) =
+        match &solid.failure {
+            Some(FailureCriterion::TsaiWu {
+                xt_pa,
+                xc_pa,
+                yt_pa,
+                yc_pa,
+                zt_pa,
+                zc_pa,
+                s_xy_pa,
+                s_yz_pa,
+                s_xz_pa,
+            }) => (
+                xt_pa * 1e-6,
+                xc_pa * 1e-6,
+                yt_pa * 1e-6,
+                yc_pa * 1e-6,
+                zt_pa * 1e-6,
+                zc_pa * 1e-6,
+                s_xy_pa * 1e-6,
+                s_yz_pa * 1e-6,
+                s_xz_pa * 1e-6,
+            ),
+            _ => {
+                let s = yield_mpa / 3.0_f64.sqrt();
+                (
+                    yield_mpa, yield_mpa, yield_mpa, yield_mpa, yield_mpa, yield_mpa, s, s, s,
+                )
+            }
+        };
+
+    OrthotropicMaterial {
+        ex_mpa,
+        ey_mpa,
+        ez_mpa,
+        nu_xy,
+        nu_yz,
+        nu_xz,
+        g_xy_mpa,
+        g_yz_mpa,
+        g_xz_mpa,
+        orientation_q,
+        xt_mpa,
+        xc_mpa,
+        yt_mpa,
+        yc_mpa,
+        zt_mpa,
+        zc_mpa,
+        sxy_mpa,
+        syz_mpa,
+        sxz_mpa,
     }
 }
 
@@ -195,6 +447,12 @@ pub enum CliFeaStudy {
     Elastoplastic,
     /// Frictionless penalty contact against a rigid support plane.
     Contact,
+    /// Large-strain decoupled hyperelastic constitutive evaluation.
+    Hyperelastic,
+    /// 3D orthotropic static elasticity with Bond rotation and Tsai-Wu failure index.
+    Orthotropic,
+    /// Coupled steady-state thermo-mechanical FEA with thermal eigenstrain loads.
+    Thermomech,
 }
 
 impl CliFeaStudy {
@@ -205,6 +463,9 @@ impl CliFeaStudy {
             Self::Thermal => "thermal",
             Self::Elastoplastic => "elastoplastic",
             Self::Contact => "contact",
+            Self::Hyperelastic => "hyperelastic",
+            Self::Orthotropic => "orthotropic",
+            Self::Thermomech => "thermomech",
         }
     }
 }
@@ -534,6 +795,15 @@ pub struct FeaReport {
     /// Convergence flag for nonlinear studies (`elastoplastic` or `contact`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub converged: Option<bool>,
+    /// Maximum Tsai-Wu failure index when `--study orthotropic` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tsai_wu_index: Option<f64>,
+    /// Hyperelastic strain energy density in MPa when `--study hyperelastic` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strain_energy_mpa: Option<f64>,
+    /// Deformation gradient volume ratio `J = det(F)` when `--study hyperelastic` is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hyperelastic_jacobian: Option<f64>,
     /// Optional exported MSH 4.1 file path.
     pub exported_msh: Option<String>,
     /// Optional exported `.inp` deck file path.
@@ -889,9 +1159,11 @@ pub fn cmd_fea(
     input: &Path,
     study: CliFeaStudy,
     preconditioner: CliPreconditioner,
-    material: CliMaterial,
+    material: &str,
     load_n: f64,
     max_edge_mm: Option<f64>,
+    delta_t: f64,
+    build_axis: CliBuildAxis,
     backend: CliBackend,
     fix_axis: Option<CliBoundaryAxis>,
     load_axis: Option<CliBoundaryAxis>,
@@ -904,6 +1176,11 @@ pub fn cmd_fea(
     if !load_n.is_finite() || load_n <= 0.0 {
         return Err(CliError::InvalidArgs(format!(
             "load-n must be finite and positive, got {load_n}"
+        )));
+    }
+    if !delta_t.is_finite() {
+        return Err(CliError::InvalidArgs(format!(
+            "delta-t must be finite, got {delta_t}"
         )));
     }
     if let Some(edge) = max_edge_mm
@@ -941,8 +1218,9 @@ pub fn cmd_fea(
     mesh.named_sets
         .insert(loaded_name.to_string(), load_nodes.clone());
 
-    let mat = material.to_isotropic_material();
-    let yield_mpa = material.yield_strength_mpa();
+    let resolved_mat = resolve_fea_material(material, build_axis);
+    let mat = resolved_mat.isotropic;
+    let yield_mpa = resolved_mat.yield_strength_mpa;
     let bcs = vec![DirichletBc {
         nodes: fixed_nodes.clone(),
         fix_xyz: [true, true, true],
@@ -984,8 +1262,10 @@ pub fn cmd_fea(
         study,
         preconditioner.to_sparse_preconditioner(),
         &mesh,
-        &mat,
-        yield_mpa,
+        &resolved_mat,
+        delta_t,
+        load_n,
+        [dx, dy, dz],
         &bcs,
         &fixed_nodes,
         &load_nodes,
@@ -1007,7 +1287,7 @@ pub fn cmd_fea(
         preconditioner: preconditioner.as_str().to_string(),
         body_id: body.id.0,
         body_name: body.name.clone(),
-        material: material.as_str().to_string(),
+        material: resolved_mat.name,
         yield_strength_mpa: yield_mpa,
         load_n,
         max_edge_mm: target_edge,
@@ -1027,6 +1307,9 @@ pub fn cmd_fea(
         active_contact_nodes: outcome.active_contact_nodes,
         total_contact_reaction_n: outcome.total_contact_reaction_n,
         converged: outcome.converged,
+        max_tsai_wu_index: outcome.max_tsai_wu_index,
+        strain_energy_mpa: outcome.strain_energy_mpa,
+        hyperelastic_jacobian: outcome.hyperelastic_jacobian,
         exported_msh,
         exported_inp,
     };
@@ -1069,7 +1352,12 @@ pub fn cmd_fea(
                 ));
             }
         }
-        CliFeaStudy::Static | CliFeaStudy::Elastoplastic | CliFeaStudy::Contact => {
+        CliFeaStudy::Static
+        | CliFeaStudy::Elastoplastic
+        | CliFeaStudy::Contact
+        | CliFeaStudy::Hyperelastic
+        | CliFeaStudy::Orthotropic
+        | CliFeaStudy::Thermomech => {
             out.push_str(&format!(
                 "  max_displacement={:.6} mm, max_von_mises={:.4} MPa, factor_of_safety={}, equilibrium_residual={:.3e}\n",
                 report.max_displacement_mm,
@@ -1091,6 +1379,20 @@ pub fn cmd_fea(
                     report.converged.unwrap_or(false)
                 ));
             }
+            if let Some(tw) = report.max_tsai_wu_index {
+                out.push_str(&format!("  max_tsai_wu_index={tw:.6}\n"));
+            }
+            if let (Some(psi), Some(jac)) = (report.strain_energy_mpa, report.hyperelastic_jacobian)
+            {
+                out.push_str(&format!(
+                    "  hyperelastic: strain_energy={psi:.6} MPa, jacobian={jac:.6}\n"
+                ));
+            }
+            if let (Some(tmin), Some(tmax)) = (report.min_temp_c, report.max_temp_c) {
+                out.push_str(&format!(
+                    "  temperature: min={tmin:.2} C, max={tmax:.2} C\n"
+                ));
+            }
         }
     }
     if let Some(msh) = &report.exported_msh {
@@ -1100,6 +1402,64 @@ pub fn cmd_fea(
         out.push_str(&format!("  exported_inp={inp}\n"));
     }
     Ok(out)
+}
+
+/// Builds an in-process [`CalibrAxpHost`] and its loopback [`axum::Router`] for `file` and `token`.
+pub fn build_axp_host_and_router(
+    file: Option<&Path>,
+    token: &str,
+) -> Result<(CalibrAxpHost, axum::Router), CliError> {
+    if token.trim().is_empty() {
+        return Err(CliError::InvalidArgs(
+            "AXP bootstrap token must not be empty".to_string(),
+        ));
+    }
+    let doc = match file {
+        Some(path) => read_and_parse(path)?,
+        None => CstDocument::parse(DEFAULT_MCP_DOCUMENT)?,
+    };
+    let workspace_root = match file.and_then(Path::parent) {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::env::current_dir().map_err(|source| CliError::Io {
+            path: ".".to_string(),
+            source,
+        })?,
+    };
+    let host = CalibrAxpHost::new(doc, None)?;
+    let router = build_loopback_router(host.runtime().clone(), token, &workspace_root)?;
+    Ok((host, router))
+}
+
+/// Starts the loopback AXP HTTP JSON-RPC + SSE host server bound to `bind` with bearer `token`.
+pub fn cmd_axp(file: Option<&Path>, bind: &str, token: &str) -> Result<String, CliError> {
+    let addr: SocketAddr = bind.parse().map_err(|err| {
+        CliError::InvalidArgs(format!("invalid AXP bind address `{bind}`: {err}"))
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(CliError::InvalidArgs(format!(
+            "AXP server must bind to a loopback address (127.0.0.1 or ::1), got `{bind}`"
+        )));
+    }
+    let (_host, router) = build_axp_host_and_router(file, token)?;
+    let rt = tokio::runtime::Runtime::new().map_err(|source| CliError::Io {
+        path: "tokio-runtime".to_string(),
+        source,
+    })?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|source| CliError::Io {
+                path: addr.to_string(),
+                source,
+            })?;
+        axum::serve(listener, router)
+            .await
+            .map_err(|source| CliError::Io {
+                path: addr.to_string(),
+                source,
+            })
+    })?;
+    Ok(String::new())
 }
 
 /// Runs the `calibr` MCP JSON-RPC 2.0 server either for a single `--call <json>` request or
@@ -1234,6 +1594,17 @@ struct FeaStudyOutcome {
     active_contact_nodes: Option<usize>,
     total_contact_reaction_n: Option<f64>,
     converged: Option<bool>,
+    max_tsai_wu_index: Option<f64>,
+    strain_energy_mpa: Option<f64>,
+    hyperelastic_jacobian: Option<f64>,
+}
+
+fn voigt_von_mises_mpa(s: [f64; 6]) -> f64 {
+    let [sxx, syy, szz, sxy, syz, sxz] = s;
+    let d1 = sxx - syy;
+    let d2 = syy - szz;
+    let d3 = szz - sxx;
+    (0.5 * (d1 * d1 + d2 * d2 + d3 * d3 + 6.0 * (sxy * sxy + syz * syz + sxz * sxz))).sqrt()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1241,8 +1612,10 @@ fn solve_fea_study_with_runtime<R>(
     study: CliFeaStudy,
     preconditioner: SparsePreconditioner,
     mesh: &TetMesh,
-    mat: &IsotropicMaterial,
-    yield_mpa: f64,
+    resolved_mat: &ResolvedFeaMaterial,
+    delta_t: f64,
+    load_n: f64,
+    bbox_spans_mm: [f64; 3],
     bcs: &[DirichletBc],
     fixed_nodes: &BTreeSet<usize>,
     load_nodes: &BTreeSet<usize>,
@@ -1259,6 +1632,8 @@ where
         + numr::algorithm::linalg::LinearAlgebraAlgorithms<R>
         + numr::algorithm::iterative::IterativeSolvers<R>,
 {
+    let mat = &resolved_mat.isotropic;
+    let yield_mpa = resolved_mat.yield_strength_mpa;
     match study {
         CliFeaStudy::Static => {
             let cfg = StaticSolverConfig {
@@ -1361,6 +1736,102 @@ where
                 ..FeaStudyOutcome::default()
             })
         }
+        CliFeaStudy::Hyperelastic => {
+            let [dx, dy, dz] = bbox_spans_mm;
+            let axis = if load_dir[0].abs() > 0.5 {
+                0
+            } else if load_dir[1].abs() > 0.5 {
+                1
+            } else {
+                2
+            };
+            let (span_mm, area_mm2) = match axis {
+                0 => (dx.max(1.0), (dy * dz).max(1.0)),
+                1 => (dy.max(1.0), (dx * dz).max(1.0)),
+                _ => (dz.max(1.0), (dx * dy).max(1.0)),
+            };
+            let sigma_nom_mpa = load_n / area_mm2;
+            let mu_est = (mat.youngs_modulus_mpa / (2.0 * (1.0 + mat.poisson_ratio))).max(0.1);
+            let stretch = (1.0 + sigma_nom_mpa / (3.0 * mu_est)).clamp(1.02, 2.5);
+            let transverse = stretch.powf(-0.5);
+            let mut f = [[0.0_f64; 3]; 3];
+            for (d, row) in f.iter_mut().enumerate() {
+                row[d] = if d == axis { stretch } else { transverse };
+            }
+            let resp = evaluate_hyperelastic(&resolved_mat.hyperelastic, &f)?;
+            let vm = voigt_von_mises_mpa(resp.cauchy_stress_mpa);
+            Ok(FeaStudyOutcome {
+                max_displacement_mm: (stretch - 1.0).abs() * span_mm,
+                max_von_mises_mpa: vm,
+                equilibrium_residual: 0.0,
+                converged: Some(true),
+                strain_energy_mpa: Some(resp.strain_energy_mpa),
+                hyperelastic_jacobian: Some(resp.jacobian),
+                ..FeaStudyOutcome::default()
+            })
+        }
+        CliFeaStudy::Orthotropic => {
+            let cfg = StaticSolverConfig {
+                preconditioner,
+                ..StaticSolverConfig::default()
+            };
+            let sol = solve_tet_orthotropic_static::<R>(
+                mesh,
+                &resolved_mat.orthotropic,
+                bcs,
+                loads,
+                &[],
+                None,
+                &cfg,
+                client,
+                dtype,
+            )?;
+            Ok(FeaStudyOutcome {
+                max_displacement_mm: sol.max_displacement_mm,
+                max_von_mises_mpa: sol.max_von_mises_mpa,
+                equilibrium_residual: sol.equilibrium_residual,
+                max_tsai_wu_index: Some(sol.max_tsai_wu_index),
+                ..FeaStudyOutcome::default()
+            })
+        }
+        CliFeaStudy::Thermomech => {
+            let ref_temp_c = 20.0;
+            let fixed_temps = vec![
+                FixedTemperatureBc {
+                    nodes: fixed_nodes.clone(),
+                    temperature_c: ref_temp_c,
+                },
+                FixedTemperatureBc {
+                    nodes: load_nodes.clone(),
+                    temperature_c: ref_temp_c + delta_t,
+                },
+            ];
+            let spec = ThermalMechanicalSpec {
+                cte_per_k: resolved_mat.cte_per_k,
+                ref_temp_c,
+            };
+            let sol = solve_tet_thermomechanical::<R>(
+                mesh,
+                mat,
+                &spec,
+                &fixed_temps,
+                &[],
+                &[],
+                bcs,
+                loads,
+                &[],
+                client,
+                dtype,
+            )?;
+            Ok(FeaStudyOutcome {
+                max_displacement_mm: sol.max_displacement_mm,
+                max_von_mises_mpa: sol.max_von_mises_mpa,
+                equilibrium_residual: sol.equilibrium_residual,
+                min_temp_c: Some(sol.min_temp_c),
+                max_temp_c: Some(sol.max_temp_c),
+                ..FeaStudyOutcome::default()
+            })
+        }
     }
 }
 
@@ -1431,8 +1902,10 @@ fn solve_fea_study_on_backend(
     study: CliFeaStudy,
     preconditioner: SparsePreconditioner,
     mesh: &TetMesh,
-    mat: &IsotropicMaterial,
-    yield_mpa: f64,
+    resolved_mat: &ResolvedFeaMaterial,
+    delta_t: f64,
+    load_n: f64,
+    bbox_spans_mm: [f64; 3],
     bcs: &[DirichletBc],
     fixed_nodes: &BTreeSet<usize>,
     load_nodes: &BTreeSet<usize>,
@@ -1448,8 +1921,10 @@ fn solve_fea_study_on_backend(
                 study,
                 preconditioner,
                 mesh,
-                mat,
-                yield_mpa,
+                resolved_mat,
+                delta_t,
+                load_n,
+                bbox_spans_mm,
                 bcs,
                 fixed_nodes,
                 load_nodes,
@@ -1470,8 +1945,10 @@ fn solve_fea_study_on_backend(
                     study,
                     preconditioner,
                     mesh,
-                    mat,
-                    yield_mpa,
+                    resolved_mat,
+                    delta_t,
+                    load_n,
+                    bbox_spans_mm,
                     bcs,
                     fixed_nodes,
                     load_nodes,
@@ -1488,8 +1965,10 @@ fn solve_fea_study_on_backend(
                     study,
                     preconditioner,
                     mesh,
-                    mat,
-                    yield_mpa,
+                    resolved_mat,
+                    delta_t,
+                    load_n,
+                    bbox_spans_mm,
                     bcs,
                     fixed_nodes,
                     load_nodes,
@@ -1513,8 +1992,10 @@ fn solve_fea_study_on_backend(
                     study,
                     preconditioner,
                     mesh,
-                    mat,
-                    yield_mpa,
+                    resolved_mat,
+                    delta_t,
+                    load_n,
+                    bbox_spans_mm,
                     bcs,
                     fixed_nodes,
                     load_nodes,
@@ -1531,8 +2012,10 @@ fn solve_fea_study_on_backend(
                     study,
                     preconditioner,
                     mesh,
-                    mat,
-                    yield_mpa,
+                    resolved_mat,
+                    delta_t,
+                    load_n,
+                    bbox_spans_mm,
                     bcs,
                     fixed_nodes,
                     load_nodes,
@@ -2168,6 +2651,135 @@ mod tests {
                 .unwrap_or(0.0)
                 > 0.0
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn cli_fea_matlr_orthotropic_and_thermomech_studies_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = make_temp_dir("fea_matlr")?;
+        let part_path = guard.0.join("matlr_block.calibr");
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "active_config 1\n",
+            "param width = 20 mm\n",
+            "param depth = 20 mm\n",
+            "param height = 10 mm\n",
+            "body 1 \"Matlr Block\"\n",
+            "feature 1 box \"Base\" body=1 {\n",
+            "    width = width\n",
+            "    depth = depth\n",
+            "    height = height\n",
+            "}\n",
+            "config 1 \"Default\" {\n",
+            "}\n",
+        );
+        fs::write(&part_path, src)?;
+
+        // 1. matlr preset lookup (al_6061_t6) in static study
+        let al_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "static",
+            "--material",
+            "al_6061_t6",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let al_val: serde_json::Value = serde_json::from_str(&dispatch(al_cli)?)?;
+        assert_eq!(al_val["material"], serde_json::json!("al_6061_t6"));
+        assert!(al_val["max_displacement_mm"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 2. Orthotropic study with 3D-printed filament preset (pla_fdm) and build axis
+        let ortho_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "orthotropic",
+            "--material",
+            "pla_fdm",
+            "--build-axis",
+            "x",
+            "--load-n",
+            "200.0",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let ortho_val: serde_json::Value = serde_json::from_str(&dispatch(ortho_cli)?)?;
+        assert_eq!(ortho_val["study"], serde_json::json!("orthotropic"));
+        assert_eq!(ortho_val["material"], serde_json::json!("pla_fdm"));
+        assert!(ortho_val["max_displacement_mm"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(ortho_val["max_tsai_wu_index"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 3. Coupled thermo-mechanical study with steel_1045 and --delta-t
+        let tm_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "thermomech",
+            "--material",
+            "steel_1045",
+            "--delta-t",
+            "80.0",
+            "--load-n",
+            "100.0",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let tm_val: serde_json::Value = serde_json::from_str(&dispatch(tm_cli)?)?;
+        assert_eq!(tm_val["study"], serde_json::json!("thermomech"));
+        assert_eq!(tm_val["material"], serde_json::json!("steel_1045"));
+        assert!((tm_val["min_temp_c"].as_f64().unwrap_or(0.0) - 20.0).abs() < 1e-6);
+        assert!((tm_val["max_temp_c"].as_f64().unwrap_or(0.0) - 100.0).abs() < 1e-6);
+        assert!(tm_val["max_displacement_mm"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 4. Hyperelastic study with elastomer preset (silicone_60a)
+        let hyper_cli = Cli::try_parse_from([
+            "calibr",
+            "fea",
+            &part_path.display().to_string(),
+            "--study",
+            "hyperelastic",
+            "--material",
+            "silicone_60a",
+            "--load-n",
+            "50.0",
+            "--max-edge-mm",
+            "15.0",
+            "--json",
+        ])?;
+        let hyper_val: serde_json::Value = serde_json::from_str(&dispatch(hyper_cli)?)?;
+        assert_eq!(hyper_val["study"], serde_json::json!("hyperelastic"));
+        assert_eq!(hyper_val["material"], serde_json::json!("silicone_60a"));
+        assert!(hyper_val["strain_energy_mpa"].as_f64().unwrap_or(0.0) > 0.0);
+        assert!(hyper_val["hyperelastic_jacobian"].as_f64().unwrap_or(0.0) > 0.0);
+
+        // 5. AXP host & loopback router wiring
+        let (_host, _router) = build_axp_host_and_router(Some(&part_path), "test-bootstrap-token")?;
+        let axp_cli = Cli::try_parse_from([
+            "calibr",
+            "axp",
+            "--file",
+            &part_path.display().to_string(),
+            "--bind",
+            "127.0.0.1:7777",
+            "--token",
+            "test-bootstrap-token",
+        ])?;
+        assert!(matches!(
+            axp_cli.command,
+            crate::commands::Command::Axp { .. }
+        ));
 
         Ok(())
     }

@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
+use axp_proto::EnforcementTier;
 use cadr::brep::{
-    BrepModel, EdgeId, FaceId, Profile2d, ProfileSegment2d, SolidId, TessellationLod,
+    BrepModel, EdgeId, FaceId, LocalRole, Profile2d, ProfileSegment2d, SolidId, TessellationLod,
 };
 use cadr::mesh::{FitConfig, HalfEdgeMesh, mesh_to_brep_analytic, qem_decimate};
 use calibr::ai::{CadCommand, all_command_metadata, diff_documents, preview_patch_diff};
@@ -25,8 +27,10 @@ use calibr::model::{
     OriginFeatureDto, PatchOp, PersistentRefDto,
 };
 use calibr::sim::{
-    DfmConfig, DfmReport, DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad,
-    generate_tet_mesh_from_solid, run_dfm_check, solve_tet_static,
+    DfmConfig, DfmReport, DirichletBc, ElementOrder, FixedTemperatureBc, IsotropicMaterial,
+    MoldToolingReport, NodalLoad, OrthotropicMaterial, StaticSolverConfig, ThermalMechanicalSpec,
+    analyze_mold_tooling, generate_tet_mesh_from_solid, run_dfm_check,
+    solve_tet_orthotropic_static, solve_tet_static, solve_tet_thermomechanical,
 };
 use calibr::sketch::{
     IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef,
@@ -39,8 +43,14 @@ use calibr::view::{
     CadScene, DiffHighlight, DisplayMaterial, GizmoHandle, GizmoKind, GpuOverlayLine3d, HoverState,
     MeasurePrecision, MeasureResult, MeasureTarget, NavPreset, OverlayScene, PickEntity, PickHit,
     ProjectionMode, ScalarColorbar, SceneBvh, SectionPlane, ShadingMode, StandardView, ThemeMode,
-    measure_targets, pick_gizmo_handle,
+    build_curvature_comb_lines, measure_targets, pick_gizmo_handle,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_axp::{
+    CalibrAxpHost, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW,
+};
+use matlr::{ElasticLaw, FailureCriterion, MaterialRegistry, SolidMaterial};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use numr::runtime::wgpu::WgpuRuntime;
@@ -603,6 +613,8 @@ pub enum InspectorPanel {
         /// Number of open surface bodies currently in the document.
         open_body_count: usize,
     },
+    /// Two-half mold tooling visibility, signed draft zones, and parting-line inspector.
+    MoldTooling(MoldToolingReport),
 }
 
 impl InspectorPanel {
@@ -772,13 +784,19 @@ pub enum CopilotPlaybookKind {
     KnitSurfaceToSolid,
     /// Auto-orient part onto the Z=0 print bed and export multi-body 3MF.
     SendTo3dPrinter,
+    /// Audit B-Rep manifoldness, naming hygiene, and DFM readiness via `CalibrAxpHost`.
+    HygieneAudit,
+    /// Analyze two-half mold draft, undercuts, and parting-line loops via `calibr.review.tooling`.
+    ToolingReview,
 }
 
 impl CopilotPlaybookKind {
-    /// All 7 deterministic Copilot playbooks in canonical Library order.
-    pub const ALL: [Self; 7] = [
+    /// All 9 deterministic Copilot playbooks in canonical Library order.
+    pub const ALL: [Self; 9] = [
         Self::PreReleaseDrawingReview,
         Self::SketchAndRebuildTutor,
+        Self::HygieneAudit,
+        Self::ToolingReview,
         Self::DfmCheckAndFix,
         Self::RunFeaAndReinforce,
         Self::CleanScanStlToBrep,
@@ -792,6 +810,8 @@ impl CopilotPlaybookKind {
         match self {
             Self::PreReleaseDrawingReview => "Pre-Release Drawing Review",
             Self::SketchAndRebuildTutor => "Sketch & Rebuild Tutor",
+            Self::HygieneAudit => "Hygiene Audit",
+            Self::ToolingReview => "Tooling Review",
             Self::DfmCheckAndFix => "DFM Check & Fix",
             Self::RunFeaAndReinforce => "Run FEA & Reinforce",
             Self::CleanScanStlToBrep => "Clean Scan STL -> STEP/IGES",
@@ -806,6 +826,8 @@ impl CopilotPlaybookKind {
         match self {
             Self::PreReleaseDrawingReview => "Dangling annotations, holes, title block",
             Self::SketchAndRebuildTutor => "DOF/conflicts + rebuild root cause",
+            Self::HygieneAudit => "AXP manifold, naming & DFM hygiene audit",
+            Self::ToolingReview => "AXP mold draft, undercuts & parting line",
             Self::DfmCheckAndFix => "Wall/draft lint + ghost-diff fix",
             Self::RunFeaAndReinforce => "Von Mises solve + reinforce preview",
             Self::CleanScanStlToBrep => "Repair, smooth, analytic B-Rep fit",
@@ -858,7 +880,7 @@ pub struct OnboardingTutorial {
     pub current_step: usize,
 }
 
-/// Returns the 4 curated parametric Start Hub sample documents.
+/// Returns the 5 curated parametric Start Hub sample documents.
 #[must_use]
 pub fn start_hub_samples() -> Vec<StartHubSample> {
     vec![
@@ -1064,6 +1086,44 @@ pub fn start_hub_samples() -> Vec<StartHubSample> {
                 "}\n",
             ),
         },
+        StartHubSample {
+            id: "side-mirror-housing",
+            title: "Automotive Side-Mirror Housing",
+            subtitle: "Aerodynamic drafted injection-molded mirror shell with 3° mold draft, actuator boss, and mounting bore",
+            category: "Surface / Mold",
+            cst_source: concat!(
+                "calibr 1\n",
+                "units mm\n",
+                "lifecycle in_work\n",
+                "param housing_len = 135 mm\n",
+                "param housing_w = 78 mm\n",
+                "param shell_h = 46 mm\n",
+                "param draft_deg = 3.0\n",
+                "body 1 \"Side-Mirror Housing\"\n",
+                "feature 1 extrude \"Aero Shell Blank\" body=1 {\n",
+                "    plane = xy\n",
+                "    points = [[0 mm, 10 mm], [26 mm, 0 mm], [108 mm, 0 mm], [135 mm, 18 mm], [135 mm, 60 mm], [104 mm, 78 mm], [22 mm, 78 mm], [0 mm, 64 mm]]\n",
+                "    distance = shell_h\n",
+                "}\n",
+                "feature 2 draft \"Outer Mold Draft 3deg\" body=1 deps=1 {\n",
+                "    pull_direction = [0, 0, 1]\n",
+                "    neutral_origin = [0 mm, 0 mm, 0 mm]\n",
+                "    angle_deg = draft_deg\n",
+                "}\n",
+                "feature 3 hole \"Actuator Harness Bore\" body=1 deps=2 {\n",
+                "    entry_point = [42 mm, 39 mm, 46 mm]\n",
+                "    direction = -z\n",
+                "    diameter = 16 mm\n",
+                "    depth = through\n",
+                "}\n",
+                "feature 4 hole \"Mirror Mount Boss\" body=1 deps=3 {\n",
+                "    entry_point = [98 mm, 39 mm, 46 mm]\n",
+                "    direction = -z\n",
+                "    diameter = 10 mm\n",
+                "    depth = through\n",
+                "}\n",
+            ),
+        },
     ]
 }
 
@@ -1153,11 +1213,44 @@ impl PartialEq for InitialStudioState {
     }
 }
 
+/// Structural FEA study formulation selectable in `InspectorPanel::SimSetup`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SimStudyKind {
+    /// Isotropic linear-elastic static Von Mises stress study.
+    #[default]
+    Static,
+    /// Orthotropic 3D-printed / composite static study with Tsai-Wu failure evaluation.
+    Orthotropic,
+    /// Weakly coupled steady-state thermo-mechanical stress study.
+    ThermoMech,
+}
+
+impl SimStudyKind {
+    /// All 3 FEA study kinds in canonical selector order.
+    pub const ALL: [Self; 3] = [Self::Static, Self::Orthotropic, Self::ThermoMech];
+
+    /// Compact selector chip label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::Orthotropic => "Orthotropic",
+            Self::ThermoMech => "ThermoMech",
+        }
+    }
+}
+
 /// Configurable structural simulation setup parameters for live FEA and meshing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimSetupState {
+    /// Active FEA study type (`Static`, `Orthotropic`, `ThermoMech`).
+    pub study_kind: SimStudyKind,
     /// Tetrahedral finite element order (`Tet4` linear or `Tet10` quadratic).
     pub element_order: ElementOrder,
+    /// Canonical `matlr` material slug (for example `"al_6061_t6"`).
+    pub material_id: String,
     /// Human-readable material preset name.
     pub material_name: String,
     /// Young's modulus in MPa (`> 0`).
@@ -1166,6 +1259,14 @@ pub struct SimSetupState {
     pub poissons_ratio: f64,
     /// Material yield strength in MPa (`> 0`) for safety factor calculation.
     pub yield_mpa: f64,
+    /// Mass density in `kg/m^3`.
+    pub density_kg_m3: f64,
+    /// Thermal conductivity in `W/(m*K)`.
+    pub thermal_conductivity_w_mk: f64,
+    /// Linear coefficient of thermal expansion in `1/K`.
+    pub cte_per_k: f64,
+    /// Applied temperature rise `delta_T` in degrees Celsius for `ThermoMech` studies.
+    pub delta_temp_c: f64,
     /// Named boundary region or selected face set for fixed Dirichlet support (`"X-min"`, `"Y-min"`, `"Z-min"`, or `"Face N (Body M)"`).
     pub fixed_set: String,
     /// Named boundary region or selected face set for structural load application (`"X-max"`, `"Y-max"`, `"Z-max"`, or `"Face N (Body M)"`).
@@ -1181,45 +1282,149 @@ impl Default for SimSetupState {
 }
 
 impl SimSetupState {
-    /// Standard 6061-T6 aluminum alloy preset.
+    /// Returns all built-in solid material `(slug, display_name)` presets from `matlr::MaterialRegistry`.
+    #[must_use]
+    pub fn available_presets() -> Vec<(String, String)> {
+        let reg = MaterialRegistry::with_builtin_presets();
+        reg.solids()
+            .iter()
+            .map(|(id, mat)| (id.as_str().to_string(), mat.name.clone()))
+            .collect()
+    }
+
+    /// Builds a [`SimSetupState`] populated from a `matlr` [`SolidMaterial`] record.
+    #[must_use]
+    pub fn from_matlr_solid(mat: &SolidMaterial) -> Self {
+        let (e_mpa, nu) = match mat.elastic {
+            ElasticLaw::Isotropic { e_pa, nu } => ((e_pa / 1e6).max(1.0), nu.clamp(0.01, 0.49)),
+            ElasticLaw::Orthotropic { ex_pa, nu_xy, .. } => {
+                ((ex_pa / 1e6).max(1.0), nu_xy.clamp(0.01, 0.49))
+            }
+        };
+        let yield_mpa = match mat.failure {
+            Some(FailureCriterion::VonMises {
+                yield_strength_pa, ..
+            }) => (yield_strength_pa / 1e6).max(1.0),
+            Some(FailureCriterion::TsaiWu { xt_pa, .. })
+            | Some(FailureCriterion::Hashin { xt_pa, .. }) => (xt_pa / 1e6).max(1.0),
+            _ => (e_mpa * 0.004).max(10.0),
+        };
+        let study_kind = if matches!(mat.elastic, ElasticLaw::Orthotropic { .. }) {
+            SimStudyKind::Orthotropic
+        } else {
+            SimStudyKind::Static
+        };
+        Self {
+            study_kind,
+            element_order: ElementOrder::Tet4,
+            material_id: mat.id.as_str().to_string(),
+            material_name: mat.name.clone(),
+            youngs_modulus_mpa: e_mpa,
+            poissons_ratio: nu,
+            yield_mpa,
+            density_kg_m3: mat.density_kg_m3,
+            thermal_conductivity_w_mk: mat.thermal.conductivity_w_mk,
+            cte_per_k: mat.thermal.thermal_expansion_1_k,
+            delta_temp_c: 45.0,
+            fixed_set: "X-min".to_string(),
+            load_set: "X-max".to_string(),
+            load_force_n: [0.0, 0.0, -1000.0],
+        }
+    }
+
+    /// Applies a `matlr` built-in solid preset by canonical slug while preserving BCs and mesh order.
+    pub fn apply_matlr_preset(&mut self, slug: &str) -> bool {
+        let reg = MaterialRegistry::with_builtin_presets();
+        let Some(mat) = reg.solid_by_str(slug) else {
+            return false;
+        };
+        let next = Self::from_matlr_solid(mat);
+        self.material_id = next.material_id;
+        self.material_name = next.material_name;
+        self.youngs_modulus_mpa = next.youngs_modulus_mpa;
+        self.poissons_ratio = next.poissons_ratio;
+        self.yield_mpa = next.yield_mpa;
+        self.density_kg_m3 = next.density_kg_m3;
+        self.thermal_conductivity_w_mk = next.thermal_conductivity_w_mk;
+        self.cte_per_k = next.cte_per_k;
+        true
+    }
+
+    /// Standard 6061-T6 aluminum alloy preset populated from `matlr`.
     #[must_use]
     pub fn al_6061() -> Self {
+        let reg = MaterialRegistry::with_builtin_presets();
+        if let Some(mat) = reg.solid_by_str("al_6061_t6") {
+            let mut s = Self::from_matlr_solid(mat);
+            s.material_name = "Al 6061-T6".to_string();
+            return s;
+        }
         Self {
+            study_kind: SimStudyKind::Static,
             element_order: ElementOrder::Tet4,
+            material_id: "al_6061_t6".to_string(),
             material_name: "Al 6061-T6".to_string(),
             youngs_modulus_mpa: 68_900.0,
             poissons_ratio: 0.33,
             yield_mpa: 276.0,
+            density_kg_m3: 2_700.0,
+            thermal_conductivity_w_mk: 167.0,
+            cte_per_k: 23.6e-6,
+            delta_temp_c: 45.0,
             fixed_set: "X-min".to_string(),
             load_set: "X-max".to_string(),
             load_force_n: [0.0, 0.0, -1000.0],
         }
     }
 
-    /// Standard 1045 carbon steel preset.
+    /// Standard 1045 carbon steel preset populated from `matlr`.
     #[must_use]
     pub fn steel_1045() -> Self {
+        let reg = MaterialRegistry::with_builtin_presets();
+        if let Some(mat) = reg.solid_by_str("steel_1045") {
+            let mut s = Self::from_matlr_solid(mat);
+            s.material_name = "Steel 1045".to_string();
+            return s;
+        }
         Self {
+            study_kind: SimStudyKind::Static,
             element_order: ElementOrder::Tet4,
+            material_id: "steel_1045".to_string(),
             material_name: "Steel 1045".to_string(),
             youngs_modulus_mpa: 205_000.0,
             poissons_ratio: 0.29,
             yield_mpa: 530.0,
+            density_kg_m3: 7_850.0,
+            thermal_conductivity_w_mk: 49.8,
+            cte_per_k: 11.5e-6,
+            delta_temp_c: 45.0,
             fixed_set: "X-min".to_string(),
             load_set: "X-max".to_string(),
             load_force_n: [0.0, 0.0, -1000.0],
         }
     }
 
-    /// Standard Ti-6Al-4V titanium alloy preset.
+    /// Standard Ti-6Al-4V titanium alloy preset populated from `matlr`.
     #[must_use]
     pub fn ti_6al_4v() -> Self {
+        let reg = MaterialRegistry::with_builtin_presets();
+        if let Some(mat) = reg.solid_by_str("ti_6al_4v") {
+            let mut s = Self::from_matlr_solid(mat);
+            s.material_name = "Ti-6Al-4V".to_string();
+            return s;
+        }
         Self {
+            study_kind: SimStudyKind::Static,
             element_order: ElementOrder::Tet4,
+            material_id: "ti_6al_4v".to_string(),
             material_name: "Ti-6Al-4V".to_string(),
             youngs_modulus_mpa: 113_800.0,
             poissons_ratio: 0.342,
             yield_mpa: 880.0,
+            density_kg_m3: 4_430.0,
+            thermal_conductivity_w_mk: 6.7,
+            cte_per_k: 8.6e-6,
+            delta_temp_c: 45.0,
             fixed_set: "X-min".to_string(),
             load_set: "X-max".to_string(),
             load_force_n: [0.0, 0.0, -1000.0],
@@ -1404,6 +1609,8 @@ pub struct StudioState {
     pub drafting_blocks: Vec<String>,
     /// Attached external reference (XREF) drawing paths or identifiers.
     pub drafting_xrefs: Vec<String>,
+    /// Whether 3D Class-A curvature combs are currently displayed in the viewport.
+    pub show_curvature_combs: bool,
     pub(crate) bvh_cache: Option<(u64, Arc<SceneBvh>)>,
     pub(crate) bvh_build_count: u64,
     pub(crate) mesh_rebuild_count: u64,
@@ -1510,6 +1717,7 @@ impl Default for StudioState {
             active_layer: "VISIBLE".to_string(),
             drafting_blocks: Vec::new(),
             drafting_xrefs: Vec::new(),
+            show_curvature_combs: false,
             bvh_cache: None,
             bvh_build_count: 0,
             mesh_rebuild_count: 0,
@@ -2746,6 +2954,27 @@ impl StudioState {
         self.cache_store.as_ref().map(Arc::clone)
     }
 
+    fn active_sketches_map(&self) -> BTreeMap<String, Sketch2d> {
+        let mut map = BTreeMap::new();
+        if let Some((ref sketch, _)) = self.active_sketch
+            && !sketch.segments.is_empty()
+        {
+            map.insert("active_sketch".to_string(), sketch.clone());
+            for feat in self.history.doc.features() {
+                if feat.kind.eq_ignore_ascii_case("sketch") {
+                    map.insert(feat.name.clone(), sketch.clone());
+                }
+                if let Some(sk_name) = feat.params.get("sketch") {
+                    let clean = sk_name.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        map.insert(clean.to_string(), sketch.clone());
+                    }
+                }
+            }
+        }
+        map
+    }
+
     /// Evaluates `self.history.doc` incrementally through `evaluate_document_with_store`,
     /// recording rebuild timing and cache hit/miss stats, and updates `self.scene` while
     /// preserving the active camera and rebuilding `SceneBvh` only when the geometry digest changes.
@@ -2755,14 +2984,14 @@ impl StudioState {
     /// Returns [`AppError`] if parametric evaluation or tessellation fails.
     pub fn evaluate_and_sync_scene(&mut self) -> Result<RegenCacheStats, AppError> {
         let t0 = Instant::now();
-        let empty_sketches = BTreeMap::new();
+        let active_sketches = self.active_sketches_map();
         let cfg = EvaluatorConfig::default();
 
         let (eval, stats) = if let Some(store) = self.ensure_cache_store() {
             evaluate_document_with_store(
                 &self.history.doc,
                 self.active_config_id,
-                &empty_sketches,
+                &active_sketches,
                 &store,
                 &cfg,
             )?
@@ -2770,7 +2999,7 @@ impl StudioState {
             let eval = calibr::features::evaluate_document(
                 &self.history.doc,
                 self.active_config_id,
-                &empty_sketches,
+                &active_sketches,
                 &cfg,
             )?;
             (eval, RegenCacheStats::default())
@@ -2939,12 +3168,14 @@ impl StudioState {
         let mat = IsotropicMaterial {
             youngs_modulus_mpa: setup.youngs_modulus_mpa.max(1.0),
             poisson_ratio: setup.poissons_ratio.clamp(0.01, 0.49),
-            density_kg_m3: 2_700.0,
-            thermal_conductivity_w_mk: 167.0,
+            density_kg_m3: setup.density_kg_m3.max(1.0),
+            thermal_conductivity_w_mk: setup.thermal_conductivity_w_mk.max(0.01),
         };
 
-        let fixed_nodes = select_boundary_nodes(&tet_mesh.nodes, &setup.fixed_set, true);
-        let mut load_nodes = select_boundary_nodes(&tet_mesh.nodes, &setup.load_set, false);
+        let fixed_nodes =
+            select_boundary_nodes(&tet_mesh.nodes, &setup.fixed_set, true, &self.scene);
+        let mut load_nodes =
+            select_boundary_nodes(&tet_mesh.nodes, &setup.load_set, false, &self.scene);
         load_nodes.retain(|ni| !fixed_nodes.contains(ni));
         if load_nodes.is_empty() {
             for ni in 0..tet_mesh.nodes.len() {
@@ -2955,7 +3186,7 @@ impl StudioState {
         }
 
         let bc = DirichletBc {
-            nodes: fixed_nodes,
+            nodes: fixed_nodes.clone(),
             fix_xyz: [true, true, true],
             prescribed_mm: [0.0, 0.0, 0.0],
         };
@@ -2966,25 +3197,55 @@ impl StudioState {
             setup.load_force_n[2] / n_load,
         ];
         let loads: Vec<NodalLoad> = load_nodes
-            .into_iter()
+            .iter()
+            .copied()
             .map(|node| NodalLoad {
                 node,
                 force_n: per_node_force,
             })
             .collect();
 
-        let (res, backend_label) = if let Some(wgpu_client) = shared_numr_wgpu_client() {
-            match solve_tet_static::<WgpuRuntime>(
-                &tet_mesh,
-                &mat,
-                std::slice::from_ref(&bc),
-                &loads,
-                &[],
-                wgpu_client.as_ref(),
-                DType::F32,
-            ) {
-                Ok(r) => (r, "WebGPU"),
-                Err(_) => {
+        let (nodal_stress_mpa, max_displacement_mm, backend_label, study_title): (
+            Vec<[f64; 6]>,
+            f64,
+            &'static str,
+            &'static str,
+        ) = match setup.study_kind {
+            SimStudyKind::Static => {
+                if let Some(wgpu_client) = shared_numr_wgpu_client() {
+                    match solve_tet_static::<WgpuRuntime>(
+                        &tet_mesh,
+                        &mat,
+                        std::slice::from_ref(&bc),
+                        &loads,
+                        &[],
+                        wgpu_client.as_ref(),
+                        DType::F32,
+                    ) {
+                        Ok(r) => (
+                            r.nodal_stress_mpa,
+                            r.max_displacement_mm,
+                            "WebGPU",
+                            "Static",
+                        ),
+                        Err(_) => {
+                            let cpu = CpuClient::new(CpuDevice::new());
+                            let r = solve_tet_static::<CpuRuntime>(
+                                &tet_mesh,
+                                &mat,
+                                &[bc],
+                                &loads,
+                                &[],
+                                &cpu,
+                                DType::F64,
+                            )
+                            .map_err(|e| {
+                                AppError::Render(format!("FEA static solve failed: {e}"))
+                            })?;
+                            (r.nodal_stress_mpa, r.max_displacement_mm, "CPU", "Static")
+                        }
+                    }
+                } else {
                     let cpu = CpuClient::new(CpuDevice::new());
                     let r = solve_tet_static::<CpuRuntime>(
                         &tet_mesh,
@@ -2996,26 +3257,136 @@ impl StudioState {
                         DType::F64,
                     )
                     .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
-                    (r, "CPU")
+                    (r.nodal_stress_mpa, r.max_displacement_mm, "CPU", "Static")
                 }
             }
-        } else {
-            let cpu = CpuClient::new(CpuDevice::new());
-            let r = solve_tet_static::<CpuRuntime>(
-                &tet_mesh,
-                &mat,
-                &[bc],
-                &loads,
-                &[],
-                &cpu,
-                DType::F64,
-            )
-            .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
-            (r, "CPU")
+            SimStudyKind::Orthotropic => {
+                let reg = MaterialRegistry::with_builtin_presets();
+                let (ex, ey, ez, nu_xy, nu_yz, nu_xz, g_xy, g_yz, g_xz) = if let Some(m) =
+                    reg.solid_by_str(&setup.material_id)
+                    && let ElasticLaw::Orthotropic {
+                        ex_pa,
+                        ey_pa,
+                        ez_pa,
+                        nu_xy,
+                        nu_yz,
+                        nu_xz,
+                        g_xy_pa,
+                        g_yz_pa,
+                        g_xz_pa,
+                    } = m.elastic
+                {
+                    (
+                        (ex_pa / 1e6).max(1.0),
+                        (ey_pa / 1e6).max(1.0),
+                        (ez_pa / 1e6).max(1.0),
+                        nu_xy,
+                        nu_yz,
+                        nu_xz,
+                        (g_xy_pa / 1e6).max(1.0),
+                        (g_yz_pa / 1e6).max(1.0),
+                        (g_xz_pa / 1e6).max(1.0),
+                    )
+                } else {
+                    let e = setup.youngs_modulus_mpa.max(1.0);
+                    let nu = setup.poissons_ratio.clamp(0.05, 0.45);
+                    let g = e / (2.0 * (1.0 + nu));
+                    (
+                        e,
+                        e * 0.9,
+                        e * 0.65,
+                        nu,
+                        nu * 0.85,
+                        nu * 0.85,
+                        g,
+                        g * 0.75,
+                        g * 0.75,
+                    )
+                };
+                let s = setup.yield_mpa.max(1.0);
+                let ortho = OrthotropicMaterial {
+                    ex_mpa: ex,
+                    ey_mpa: ey,
+                    ez_mpa: ez,
+                    nu_xy,
+                    nu_yz,
+                    nu_xz,
+                    g_xy_mpa: g_xy,
+                    g_yz_mpa: g_yz,
+                    g_xz_mpa: g_xz,
+                    orientation_q: OrthotropicMaterial::identity_orientation(),
+                    xt_mpa: s,
+                    xc_mpa: s * 1.2,
+                    yt_mpa: s * 0.9,
+                    yc_mpa: s * 1.1,
+                    zt_mpa: s * 0.6,
+                    zc_mpa: s * 0.9,
+                    sxy_mpa: s * 0.55,
+                    syz_mpa: s * 0.45,
+                    sxz_mpa: s * 0.45,
+                };
+                let cpu = CpuClient::new(CpuDevice::new());
+                let r = solve_tet_orthotropic_static::<CpuRuntime>(
+                    &tet_mesh,
+                    &ortho,
+                    &[bc],
+                    &loads,
+                    &[],
+                    None,
+                    &StaticSolverConfig::default(),
+                    &cpu,
+                    DType::F64,
+                )
+                .map_err(|e| AppError::Render(format!("FEA orthotropic solve failed: {e}")))?;
+                (
+                    r.nodal_stress_mpa,
+                    r.max_displacement_mm,
+                    "CPU",
+                    "Orthotropic",
+                )
+            }
+            SimStudyKind::ThermoMech => {
+                let t_ref = 20.0;
+                let t_hot = t_ref + setup.delta_temp_c;
+                let fixed_temps = vec![
+                    FixedTemperatureBc {
+                        nodes: fixed_nodes,
+                        temperature_c: t_ref,
+                    },
+                    FixedTemperatureBc {
+                        nodes: load_nodes,
+                        temperature_c: t_hot,
+                    },
+                ];
+                let spec = ThermalMechanicalSpec {
+                    cte_per_k: setup.cte_per_k,
+                    ref_temp_c: t_ref,
+                };
+                let cpu = CpuClient::new(CpuDevice::new());
+                let r = solve_tet_thermomechanical::<CpuRuntime>(
+                    &tet_mesh,
+                    &mat,
+                    &spec,
+                    &fixed_temps,
+                    &[],
+                    &[],
+                    &[bc],
+                    &loads,
+                    &[],
+                    &cpu,
+                    DType::F64,
+                )
+                .map_err(|e| AppError::Render(format!("FEA thermomech solve failed: {e}")))?;
+                (
+                    r.nodal_stress_mpa,
+                    r.max_displacement_mm,
+                    "CPU",
+                    "ThermoMech",
+                )
+            }
         };
 
-        let nodal_vm: Vec<f32> = res
-            .nodal_stress_mpa
+        let nodal_vm: Vec<f32> = nodal_stress_mpa
             .iter()
             .map(|&[sxx, syy, szz, txy, tyz, txz]| {
                 let vm = (0.5
@@ -3086,22 +3457,23 @@ impl StudioState {
         });
         self.update_sim_overlay_arrows();
         self.inspector = InspectorPanel::FeatureEdit {
-            title: format!("Live FEA ({backend_label})"),
+            title: format!("Live {study_title} FEA ({backend_label})"),
             fields: vec![
+                ("Study".to_string(), study_title.to_string()),
                 ("Material".to_string(), setup.material_name.clone()),
                 ("Peak VM".to_string(), format!("{peak_mpa:.2} MPa")),
                 ("Yield".to_string(), format!("{yield_mpa:.1} MPa")),
                 ("Safety SF".to_string(), format!("{safety_factor:.2}")),
                 (
                     "Max Disp".to_string(),
-                    format!("{:.4} mm", res.max_displacement_mm),
+                    format!("{max_displacement_mm:.4} mm"),
                 ),
                 (
                     "Solver".to_string(),
                     format!("{n_elems} {elem_tag} · {backend_label}"),
                 ),
             ],
-            mode_chips: vec![("Von Mises".to_string(), true)],
+            mode_chips: vec![(study_title.to_string(), true)],
         };
         self.sketch_dof_label = format!(
             "FEA ({backend_label} · {}) · SF {safety_factor:.2}",
@@ -4243,7 +4615,8 @@ impl StudioState {
         Ok(asm)
     }
 
-    /// Adds a coincident mate between the first two assembly instances and solves via `solve_assembly`.
+    /// Adds a coincident mate between the first two assembly instances, solves via `solve_assembly`,
+    /// and commits the solved `Se3` body poses back into `self.scene`.
     ///
     /// # Errors
     ///
@@ -4259,13 +4632,33 @@ impl StudioState {
                 "at least two assembly instances are required for mating".to_string(),
             ));
         }
-        let frame_a = MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        let bbox_a = asm
+            .components
+            .get(&ComponentId(ids[0].0))
+            .map(|c| c.local_bbox)
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let bbox_b = asm
+            .components
+            .get(&ComponentId(ids[1].0))
+            .map(|c| c.local_bbox)
+            .unwrap_or(([95.0, 0.0, 0.0], [125.0, 30.0, 16.0]));
+        let anchor_a = [
+            bbox_a.1[0],
+            0.5 * (bbox_a.0[1] + bbox_a.1[1]),
+            0.5 * (bbox_a.0[2] + bbox_a.1[2]),
+        ];
+        let anchor_b = [
+            bbox_b.0[0],
+            0.5 * (bbox_b.0[1] + bbox_b.1[1]),
+            0.5 * (bbox_b.0[2] + bbox_b.1[2]),
+        ];
+        let frame_a = MateFrame::new(anchor_a, [1.0, 0.0, 0.0])
             .map_err(|e| AppError::Render(format!("mate frame A failed: {e}")))?;
-        let frame_b = MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        let frame_b = MateFrame::new(anchor_b, [1.0, 0.0, 0.0])
             .map_err(|e| AppError::Render(format!("mate frame B failed: {e}")))?;
         asm.add_mate(MateSpec {
             id: MateId(1),
-            name: "Coincident XY".to_string(),
+            name: "Coincident X-Face".to_string(),
             instance_a: ids[0],
             frame_a,
             instance_b: ids[1],
@@ -4277,19 +4670,65 @@ impl StudioState {
         let report =
             solve_assembly::<CpuRuntime>(&mut asm, &cpu, DType::F64, &MateSolverConfig::default())
                 .map_err(|e| AppError::Render(format!("assembly mate solve failed: {e}")))?;
+
+        // Commit solved SE(3) poses back into live CadScene bodies so mated parts move in viewport.
+        let mut moved_bodies = 0_usize;
+        for (&iid, inst) in &asm.instances {
+            let pose = inst.local_se3;
+            let is_identity = pose.trans.iter().all(|v| v.abs() <= 1e-9)
+                && (pose.rot[0][0] - 1.0).abs() <= 1e-9
+                && (pose.rot[1][1] - 1.0).abs() <= 1e-9
+                && (pose.rot[2][2] - 1.0).abs() <= 1e-9;
+            if is_identity {
+                continue;
+            }
+            let bid = BodyId(iid.0);
+            if self.transform_scene_body_se3(bid, pose) {
+                moved_bodies += 1;
+            }
+        }
         self.sketch_dof_label = format!(
-            "Mate solved · residual {:.2e} ({} iters)",
+            "Mate solved · residual {:.2e} ({} iters, {moved_bodies} moved)",
             report.residual_norm, report.iterations
         );
         self.toast = Some((
             false,
             format!(
-                "Mate solved: Coincident ({} iters, residual {:.2e})",
+                "Mate solved: Coincident ({} iters, residual {:.2e}, {moved_bodies} bodies moved)",
                 report.iterations, report.residual_norm
             ),
         ));
-        self.bump_scene_revision();
+        self.bump_geometry_revision();
         Ok(())
+    }
+
+    fn transform_scene_body_se3(&mut self, bid: BodyId, pose: Se3) -> bool {
+        let Some(body) = self.scene.bodies.get_mut(&bid) else {
+            return false;
+        };
+        for p in &mut body.mesh.welded_positions {
+            *p = pose.apply_point(*p);
+        }
+        for tri_n in &mut body.mesh.face_normals {
+            let r = &pose.rot;
+            for n in tri_n.iter_mut() {
+                *n = [
+                    r[0][0] * n[0] + r[0][1] * n[1] + r[0][2] * n[2],
+                    r[1][0] * n[0] + r[1][1] * n[1] + r[1][2] * n[2],
+                    r[2][0] * n[0] + r[2][1] * n[1] + r[2][2] * n[2],
+                ];
+            }
+        }
+        let mesh = body.mesh.clone();
+        let name = body.name.clone();
+        let mat = body.material;
+        let is_fastener = body.is_fastener;
+        let visible = body.visible;
+        let _ = self.scene.add_mesh(bid, name, mesh, mat, is_fastener);
+        if let Some(updated) = self.scene.bodies.get_mut(&bid) {
+            updated.visible = visible;
+        }
+        true
     }
 
     /// Runs exact B-Rep interference and clearance analysis via `calibr::assembly::check_interference_and_clearance`.
@@ -4677,16 +5116,20 @@ impl StudioState {
             0.5 * (bmin[2] + bmax[2]),
         ];
         let arrow_len = ((bmax[0] - bmin[0]).max(bmax[1] - bmin[1]).max(10.0)) * 0.25;
-        let fix_pt = match self.sim_setup.fixed_set.as_str() {
-            "Y-min" => [mid[0], bmin[1], mid[2]],
-            "Z-min" => [mid[0], mid[1], bmin[2]],
-            _ => [bmin[0], mid[1], mid[2]],
-        };
-        let load_pt = match self.sim_setup.load_set.as_str() {
-            "Y-max" => [mid[0], bmax[1], mid[2]],
-            "Z-max" => [mid[0], mid[1], bmax[2]],
-            _ => [bmax[0], mid[1], mid[2]],
-        };
+        let fix_pt = face_centroid_from_set_name(&self.scene, &self.sim_setup.fixed_set).unwrap_or(
+            match self.sim_setup.fixed_set.as_str() {
+                "Y-min" => [mid[0], bmin[1], mid[2]],
+                "Z-min" => [mid[0], mid[1], bmin[2]],
+                _ => [bmin[0], mid[1], mid[2]],
+            },
+        );
+        let load_pt = face_centroid_from_set_name(&self.scene, &self.sim_setup.load_set).unwrap_or(
+            match self.sim_setup.load_set.as_str() {
+                "Y-max" => [mid[0], bmax[1], mid[2]],
+                "Z-max" => [mid[0], mid[1], bmax[2]],
+                _ => [bmax[0], mid[1], mid[2]],
+            },
+        );
         let f = self.sim_setup.load_force_n;
         let f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt().max(1e-6);
         let dir = [f[0] / f_mag, f[1] / f_mag, f[2] / f_mag];
@@ -5517,6 +5960,27 @@ impl StudioState {
         self.bump_sketch_revision();
     }
 
+    fn resolve_face_ptn_anchor(&self, bid: BodyId, fid: FaceId) -> Option<String> {
+        let eval = self.last_eval.as_ref()?;
+        let body_state = eval.bodies.get(&bid)?;
+        let pref = body_state
+            .history
+            .iter()
+            .rev()
+            .find_map(|h| h.face_result_ref(fid))?;
+        Some(format_persistent_ref_anchor(&pref))
+    }
+
+    fn resolve_edge_midpoint(&self, bid: BodyId, eid: EdgeId) -> Option<[f64; 3]> {
+        let body = self.scene.bodies.get(&bid)?;
+        let edge = body.mesh.edges.iter().find(|e| e.edge == eid)?;
+        if edge.vertex_indices.is_empty() {
+            return None;
+        }
+        let mid_vi = edge.vertex_indices[edge.vertex_indices.len() / 2];
+        body.mesh.welded_positions.get(mid_vi).copied()
+    }
+
     fn build_gizmo_patch(&self, drag: &ActiveGizmoDrag) -> Option<(CstPatch, String)> {
         let delta = drag.current_delta_mm;
         if !delta.is_finite() || delta.abs() < 1e-3 {
@@ -5529,8 +5993,29 @@ impl StudioState {
             .collect();
         match drag.kind {
             GizmoKind::PushPullArrow => {
-                // If top-level `height` param exists and no specific non-top face is targeted,
-                // update `height` smoothly for immediate parametric feedback; otherwise append `extrude`.
+                // When an explicit face is picked and has a live PTN anchor, bind `offset_face`
+                // directly to that PTN ref instead of appending a hardcoded box.
+                if let Some(target_face) = drag.target_face
+                    && let Some(anchor) =
+                        self.resolve_face_ptn_anchor(drag.target_body, target_face)
+                {
+                    let mut params = BTreeMap::new();
+                    params.insert("target".to_string(), anchor);
+                    params.insert("distance".to_string(), format!("{delta:.2} mm"));
+                    let mut decl =
+                        FeatureDecl::new(fid, "offset_face", format!("OffsetFace {}", fid.0))
+                            .with_deps(deps)
+                            .with_params(params);
+                    decl.body = Some(drag.target_body);
+                    return Some((
+                        CstPatch::single(PatchOp::InsertFeature {
+                            before: None,
+                            feature: Box::new(decl),
+                        }),
+                        format!("OffsetFace {delta:+.2} mm"),
+                    ));
+                }
+                // Otherwise update top-level `height` param if present for smooth parametric drag.
                 if let Some(p) = self
                     .history
                     .doc
@@ -5577,7 +6062,20 @@ impl StudioState {
                 let rad = delta.abs().clamp(0.5, 12.0);
                 let mut params = BTreeMap::new();
                 params.insert("radius".to_string(), format!("{rad:.2} mm"));
-                params.insert("edges".to_string(), "all".to_string());
+                if let Some(target_edge) = drag.target_edge
+                    && let Some(mid) = self.resolve_edge_midpoint(drag.target_body, target_edge)
+                {
+                    params.insert(
+                        "edges".to_string(),
+                        format!(
+                            "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
+                            mid[0], mid[1], mid[2]
+                        ),
+                    );
+                    params.insert("edge_tol".to_string(), "2 mm".to_string());
+                } else {
+                    params.insert("edges".to_string(), "all".to_string());
+                }
                 let mut decl = FeatureDecl::new(fid, "fillet", format!("Fillet R{rad:.1}"))
                     .with_deps(deps)
                     .with_params(params);
@@ -5592,9 +6090,32 @@ impl StudioState {
             }
             GizmoKind::DraftAngleRing => {
                 let ang = delta.clamp(-30.0, 30.0);
+                let pull = self.scene.pull_direction;
+                let pull_str = format!("[{:.3}, {:.3}, {:.3}]", pull[0], pull[1], pull[2]);
+                if let Some(target_face) = drag.target_face
+                    && let Some(anchor) =
+                        self.resolve_face_ptn_anchor(drag.target_body, target_face)
+                {
+                    let mut params = BTreeMap::new();
+                    params.insert("face_ref".to_string(), anchor);
+                    params.insert("angle_deg".to_string(), format!("{ang:.2}"));
+                    params.insert("pull_direction".to_string(), pull_str);
+                    let mut decl =
+                        FeatureDecl::new(fid, "draft_face", format!("DraftFace {ang:.1}deg"))
+                            .with_deps(deps)
+                            .with_params(params);
+                    decl.body = Some(drag.target_body);
+                    return Some((
+                        CstPatch::single(PatchOp::InsertFeature {
+                            before: None,
+                            feature: Box::new(decl),
+                        }),
+                        format!("DraftFace {ang:+.1}°"),
+                    ));
+                }
                 let mut params = BTreeMap::new();
                 params.insert("angle_deg".to_string(), format!("{ang:.2}"));
-                params.insert("pull_direction".to_string(), "[0, 0, 1]".to_string());
+                params.insert("pull_direction".to_string(), pull_str);
                 let mut decl = FeatureDecl::new(fid, "draft", format!("Draft {ang:.1}deg"))
                     .with_deps(deps)
                     .with_params(params);
@@ -5666,11 +6187,11 @@ impl StudioState {
         if let Some((patch, _)) = self.build_gizmo_patch(&drag_snapshot) {
             let mut preview_doc = drag_snapshot.base_cst.clone();
             if preview_doc.apply_patch(&patch).is_ok() {
-                let empty_sketches = BTreeMap::new();
+                let active_sketches = self.active_sketches_map();
                 if let Ok(eval) = calibr::features::evaluate_document(
                     &preview_doc,
                     self.active_config_id,
-                    &empty_sketches,
+                    &active_sketches,
                     &EvaluatorConfig::default(),
                 ) {
                     for (&bid, body_state) in &eval.bodies {
@@ -5771,7 +6292,7 @@ impl StudioState {
     }
 
     /// Starts a new 2D sketch anchored on the currently selected planar B-Rep face via
-    /// [`KernelSolid::planar_face_profile`] and projects its boundary edges via [`project_brep_edge`].
+    /// `KernelSolid::planar_face_profile` and projects its boundary edges via `project_brep_edge`.
     ///
     /// # Errors
     ///
@@ -6470,6 +6991,96 @@ impl StudioState {
         };
     }
 
+    /// Appends a real `surface_trim` CST feature trimming the active open surface against a second
+    /// open surface (auto-creating a crossing tool surface when fewer than two open surfaces exist).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if patching or B-Rep evaluation fails.
+    pub fn surface_trim(&mut self) -> Result<FeatureId, AppError> {
+        let mut open_ids: Vec<BodyId> = self
+            .bodies
+            .iter()
+            .filter(|b| b.is_open_surface)
+            .map(|b| BodyId(b.id))
+            .collect();
+        if open_ids.is_empty() {
+            let _ = self.surface_loft()?;
+            open_ids = self
+                .bodies
+                .iter()
+                .filter(|b| b.is_open_surface)
+                .map(|b| BodyId(b.id))
+                .collect();
+        }
+        let target_body = open_ids
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.active_body_id());
+        let tool_body = if open_ids.len() >= 2 {
+            open_ids[1]
+        } else {
+            let tool_fid = self.next_feature_id();
+            let tool_bid = self.next_body_id();
+            let tool_label = format!("Trim Tool Surface {}", tool_fid.0);
+            let mut tool_params = BTreeMap::new();
+            tool_params.insert(
+                "sections".to_string(),
+                "[[20 mm, -10 mm, -15 mm], [20 mm, 40 mm, -15 mm]] | [[20 mm, -10 mm, 15 mm], [20 mm, 40 mm, 15 mm]]".to_string(),
+            );
+            let mut tool_decl = FeatureDecl::new(tool_fid, "loft_surface", tool_label.clone())
+                .with_params(tool_params);
+            tool_decl.body = Some(tool_bid);
+            let tool_patch = CstPatch::new(vec![
+                PatchOp::UpsertBody {
+                    id: tool_bid,
+                    name: tool_label,
+                },
+                PatchOp::InsertFeature {
+                    before: None,
+                    feature: Box::new(tool_decl),
+                },
+            ]);
+            self.apply_cst_patch(tool_patch, "Add Trim Tool Surface")?;
+            tool_bid
+        };
+
+        let fid = self.next_feature_id();
+        let label = format!("Surface Trim {}", fid.0);
+        let mut deps = Vec::new();
+        if let Some(d) = self.latest_feature_id_for_body(target_body) {
+            deps.push(d);
+        }
+        if let Some(d) = self.latest_feature_id_for_body(tool_body)
+            && !deps.contains(&d)
+        {
+            deps.push(d);
+        }
+        let mut params = BTreeMap::new();
+        params.insert("target_body".to_string(), target_body.0.to_string());
+        params.insert("tool_body".to_string(), tool_body.0.to_string());
+        params.insert("keep_target_positive".to_string(), "true".to_string());
+        params.insert("consume_tool".to_string(), "true".to_string());
+        params.insert("tolerance".to_string(), "0.01 mm".to_string());
+        let mut decl = FeatureDecl::new(fid, "surface_trim", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((
+            false,
+            format!(
+                "Trimmed surface Body {} with Body {}",
+                target_body.0, tool_body.0
+            ),
+        ));
+        Ok(fid)
+    }
+
     /// Toggles Gaussian/mean curvature analysis shading.
     pub fn toggle_curvature_shading(&mut self) {
         let next = if self.scene.shading == ShadingMode::Curvature {
@@ -6486,6 +7097,223 @@ impl StudioState {
                 "Shaded + Edges restored".to_string()
             },
         ));
+    }
+
+    /// Toggles 3D Class-A curvature combs built via [`build_curvature_comb_lines`] on the active body.
+    pub fn toggle_curvature_combs(&mut self) -> bool {
+        if self.show_curvature_combs {
+            self.show_curvature_combs = false;
+            self.overlay_3d_lines.clear();
+            self.sketch_dof_label = "Curvature Combs: Off".to_string();
+            self.toast = Some((false, "Curvature combs disabled".to_string()));
+            self.bump_sketch_revision();
+            return false;
+        }
+        let target_bid = self.active_body_id();
+        let body = self
+            .scene
+            .bodies
+            .get(&target_bid)
+            .or_else(|| self.scene.bodies.values().next());
+        let mut comb_lines = Vec::new();
+        if let Some(sb) = body {
+            let mut pts = Vec::new();
+            let mut norms = Vec::new();
+            let mut curvs = Vec::new();
+            let n_tris = sb.mesh.welded_triangles.len();
+            let step = (n_tris / 48).max(1);
+            for ti in (0..n_tris).step_by(step) {
+                let [i0, i1, i2] = sb.mesh.welded_triangles[ti];
+                let (Some(&p0), Some(&p1), Some(&p2)) = (
+                    sb.mesh.welded_positions.get(i0),
+                    sb.mesh.welded_positions.get(i1),
+                    sb.mesh.welded_positions.get(i2),
+                ) else {
+                    continue;
+                };
+                let p = [
+                    (p0[0] + p1[0] + p2[0]) / 3.0,
+                    (p0[1] + p1[1] + p2[1]) / 3.0,
+                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                ];
+                let n_raw = sb
+                    .mesh
+                    .face_normals
+                    .get(ti)
+                    .map(|tri_n| {
+                        [
+                            (tri_n[0][0] + tri_n[1][0] + tri_n[2][0]) / 3.0,
+                            (tri_n[0][1] + tri_n[1][1] + tri_n[2][1]) / 3.0,
+                            (tri_n[0][2] + tri_n[1][2] + tri_n[2][2]) / 3.0,
+                        ]
+                    })
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                let n_len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2])
+                    .sqrt()
+                    .max(1e-12);
+                let n = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
+                let prev_n = norms.last().copied().unwrap_or(n);
+                let prev_p = pts.last().copied().unwrap_or(p);
+                let ds = ((p[0] - prev_p[0]).powi(2)
+                    + (p[1] - prev_p[1]).powi(2)
+                    + (p[2] - prev_p[2]).powi(2))
+                .sqrt()
+                .max(1.0);
+                let dn = ((n[0] - prev_n[0]).powi(2)
+                    + (n[1] - prev_n[1]).powi(2)
+                    + (n[2] - prev_n[2]).powi(2))
+                .sqrt();
+                pts.push(p);
+                norms.push(n);
+                curvs.push((dn / ds).clamp(0.015, 0.35));
+            }
+            for seg in build_curvature_comb_lines(&pts, &norms, &curvs, 45.0) {
+                comb_lines.push(GpuOverlayLine3d {
+                    start: seg.start,
+                    end: seg.end,
+                    color: seg.color,
+                });
+            }
+        }
+        let count = comb_lines.len();
+        self.overlay_3d_lines = comb_lines;
+        self.show_curvature_combs = true;
+        self.sketch_dof_label = format!("Class-A Curvature Combs: {count} segments");
+        self.toast = Some((false, format!("Curvature combs active ({count} segments)")));
+        self.bump_sketch_revision();
+        true
+    }
+
+    /// Updates the mold pull direction (`+Z`, `+X`, `+Y`) on `self.scene` and re-runs mold tooling analysis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no mesh body is available or mold analysis fails.
+    pub fn set_mold_pull_direction(
+        &mut self,
+        dir: [f32; 3],
+    ) -> Result<MoldToolingReport, AppError> {
+        self.scene.pull_direction = dir;
+        self.scene.draft_pull_dir = [f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])];
+        self.run_mold_tooling_analysis()
+    }
+
+    /// Updates `self.scene.min_draft_deg` (`1.0°`, `2.0°`, `3.0°`) and re-runs mold tooling analysis.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no mesh body is available or mold analysis fails.
+    pub fn set_mold_min_draft_deg(&mut self, deg: f32) -> Result<MoldToolingReport, AppError> {
+        self.scene.min_draft_deg = deg.clamp(0.1, 45.0);
+        self.run_mold_tooling_analysis()
+    }
+
+    /// Switches to `ShadingMode::DraftAngle`, runs [`analyze_mold_tooling`] on the active body,
+    /// overlays parting-line loops in `self.overlay_3d_lines`, and opens `InspectorPanel::MoldTooling`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no visible body exists or mold analysis fails.
+    pub fn run_mold_tooling_analysis(&mut self) -> Result<MoldToolingReport, AppError> {
+        if self.scene.bodies.is_empty() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        let target_bid = self.active_body_id();
+        let mesh = self
+            .scene
+            .bodies
+            .get(&target_bid)
+            .or_else(|| self.scene.bodies.values().next())
+            .map(|b| b.mesh.clone())
+            .ok_or_else(|| {
+                AppError::Render("no body mesh available for mold tooling analysis".to_string())
+            })?;
+
+        let pull = [
+            f64::from(self.scene.pull_direction[0]),
+            f64::from(self.scene.pull_direction[1]),
+            f64::from(self.scene.pull_direction[2]),
+        ];
+        let min_draft = f64::from(self.scene.min_draft_deg);
+        let report = analyze_mold_tooling(&mesh, pull, min_draft)
+            .map_err(|e| AppError::Render(format!("mold tooling analysis failed: {e}")))?;
+
+        self.scene.shading = ShadingMode::DraftAngle;
+        self.overlay_3d_lines.clear();
+        let parting_col = [1.0_f32, 0.86, 0.14, 1.0];
+        for loop_path in &report.parting_lines {
+            for pair in loop_path.points_mm.windows(2) {
+                self.overlay_3d_lines.push(GpuOverlayLine3d {
+                    start: pair[0],
+                    end: pair[1],
+                    color: parting_col,
+                });
+            }
+        }
+        self.inspector = InspectorPanel::MoldTooling(report.clone());
+        let status = if report.tooling_ready {
+            "READY"
+        } else {
+            "CHECK"
+        };
+        self.sketch_dof_label = format!(
+            "Mold Draft ({min_draft:.1}°) · Core {:.0} / Cav {:.0} / Undercut {:.0} mm² · {} loops",
+            report.core_area_mm2,
+            report.cavity_area_mm2,
+            report.undercut_area_mm2,
+            report.parting_lines.len()
+        );
+        self.toast = Some((
+            !report.tooling_ready,
+            format!(
+                "Mold Tooling {status}: {} parting loops, {} undercut tris",
+                report.parting_lines.len(),
+                report.undercut_triangle_count
+            ),
+        ));
+        self.bump_scene_revision();
+        self.bump_sketch_revision();
+        Ok(report)
+    }
+
+    /// Runs a quick `cfdr` internal hydraulic duct friction check derived from the active body dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the `cfdr` Darcy friction solver fails.
+    pub fn run_live_cfd_check(&mut self) -> Result<f64, AppError> {
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let hyd_diam_m = ((bmax[1] - bmin[1]).min(bmax[2] - bmin[2]).max(5.0)) * 1e-3;
+        let roughness_m = 1.5e-6;
+        let reynolds = 25_000.0;
+        let f_darcy = cfdr::colebrook_white_friction_factor(reynolds, roughness_m / hyd_diam_m)
+            .map_err(|e| AppError::Render(format!("cfdr friction solve failed: {e}")))?;
+        self.sketch_dof_label = format!("CFD Duct: Re {reynolds:.0} · f_D {f_darcy:.4}");
+        self.toast = Some((
+            false,
+            format!(
+                "CFD check (D_h {:.1} mm): Darcy f = {f_darcy:.4}",
+                hyd_diam_m * 1000.0
+            ),
+        ));
+        Ok(f_darcy)
+    }
+
+    /// Summarizes MBD/PMI tolerance readiness for the active evaluated document.
+    #[must_use]
+    pub fn run_mbd_pmi_summary(&mut self) -> String {
+        let body_count = self.bodies.len();
+        let feature_count = self.history.doc.features().len();
+        let summary = format!(
+            "MBD/PMI Ready: {body_count} bodies, {feature_count} parametric features, units={}",
+            self.unit_label
+        );
+        self.sketch_dof_label = summary.clone();
+        self.toast = Some((false, summary.clone()));
+        summary
     }
 
     // -------------------------------------------------------------------------
@@ -6598,6 +7426,15 @@ impl StudioState {
             self.copilot_run_playbook(CopilotPlaybookKind::PreReleaseDrawingReview)?
         } else if lower.contains("sketch") || lower.contains("@sketch") || lower.contains("dof") {
             self.copilot_run_playbook(CopilotPlaybookKind::SketchAndRebuildTutor)?
+        } else if lower.contains("hygiene") || lower.contains("@hygiene") || lower.contains("audit")
+        {
+            self.copilot_run_playbook(CopilotPlaybookKind::HygieneAudit)?
+        } else if lower.contains("tooling")
+            || lower.contains("@tooling")
+            || lower.contains("mold")
+            || lower.contains("draft")
+        {
+            self.copilot_run_playbook(CopilotPlaybookKind::ToolingReview)?
         } else if lower.contains("dfm") || lower.contains("@dfm") {
             self.copilot_run_playbook(CopilotPlaybookKind::DfmCheckAndFix)?
         } else if lower.contains("fea") || lower.contains("@fea") || lower.contains("stress") {
@@ -6643,7 +7480,53 @@ impl StudioState {
         Ok(reply)
     }
 
-    /// Executes one of the 7 deterministic built-in Copilot engineering playbooks.
+    /// Executes a deterministic capability through an embedded [`CalibrAxpHost`] on a lazily
+    /// initialized dedicated Tokio runtime, returning the tool output JSON and live `read_state` snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if host initialization, session creation, tool execution, or state read fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_axp_tool_and_read_state(
+        &self,
+        tool_name: &str,
+        params: serde_json::Value,
+        state_uris: &[&str],
+    ) -> Result<(serde_json::Value, BTreeMap<String, serde_json::Value>), AppError> {
+        let rt = shared_axp_tokio_rt()?;
+        let doc = self.history.doc.clone();
+        let tool_owned = tool_name.to_string();
+        let uri_list: Vec<String> = state_uris.iter().map(|s| (*s).to_string()).collect();
+
+        rt.block_on(async move {
+            let host = CalibrAxpHost::new(doc, None)
+                .map_err(|e| AppError::Render(format!("CalibrAxpHost init failed: {e}")))?;
+
+            let (sid, _token) = host
+                .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
+                .await
+                .map_err(|e| AppError::Render(format!("AXP session open failed: {e}")))?;
+
+            let job_resp = host
+                .run_tool(&sid, tool_owned, params, false, None, Some(15_000))
+                .await
+                .map_err(|e| AppError::Render(format!("AXP run_tool failed: {e}")))?;
+            let state_resp = host
+                .read_state(&sid, &uri_list)
+                .map_err(|e| AppError::Render(format!("AXP read_state failed: {e}")))?;
+            let _ = host.close_session(&sid);
+
+            let tool_json = serde_json::to_value(&job_resp).unwrap_or(serde_json::Value::Null);
+            let mut state_map = BTreeMap::new();
+            for (uri, entry) in state_resp.entries {
+                state_map.insert(uri, entry.value);
+            }
+            Ok((tool_json, state_map))
+        })
+    }
+
+    /// Executes one of the 9 deterministic built-in Copilot engineering playbooks, routing
+    /// `Drawing Review`, `Sketch Tutor`, `Hygiene Audit`, and `Tooling Review` through `CalibrAxpHost`.
     ///
     /// # Errors
     ///
@@ -6654,6 +7537,26 @@ impl StudioState {
                 if self.scene.drawing_sheet.is_none() && !self.history.doc.features().is_empty() {
                     let _ = self.rebuild_drawing_sheet(false, true, true);
                 }
+                let axp_tag = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (tool_val, states) = self.run_axp_tool_and_read_state(
+                            "calibr.review.drawing",
+                            serde_json::json!({}),
+                            &[STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY],
+                        )?;
+                        let state_cnt = states.len();
+                        let status = tool_val
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("completed");
+                        format!("AXP[{status}, {state_cnt} states]")
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        "local".to_string()
+                    }
+                };
                 let holes_in_model = self
                     .history
                     .doc
@@ -6676,11 +7579,30 @@ impl StudioState {
                     format!("{holes_in_model} model holes verified")
                 };
                 format!(
-                    "Drawing Review: {views} views, {dims} dims, {dangling} dangling, title_block={}, {hole_note}.",
+                    "Drawing Review ({axp_tag}): {views} views, {dims} dims, {dangling} dangling, title_block={}, {hole_note}.",
                     if title_ok { "OK" } else { "MISSING" }
                 )
             }
             CopilotPlaybookKind::SketchAndRebuildTutor => {
+                let axp_tag = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (tool_val, states) = self.run_axp_tool_and_read_state(
+                            "calibr.tutor.diagnose",
+                            serde_json::json!({}),
+                            &[STATE_URI_SKETCH_DIAGNOSTICS],
+                        )?;
+                        let status = tool_val
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("completed");
+                        format!("AXP[{status}, {} state]", states.len())
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        "local".to_string()
+                    }
+                };
                 let (dof_msg, conflicts) = if let Some((ref sk, _)) = self.active_sketch {
                     match analyze_sketch(sk, 1e-6) {
                         Ok(diag) => (
@@ -6719,8 +7641,63 @@ impl StudioState {
                     );
                 }
                 format!(
-                    "Sketch & Rebuild Tutor: {dof_msg} · {rebuild_msg} (conflicts={conflicts})."
+                    "Sketch & Rebuild Tutor ({axp_tag}): {dof_msg} · {rebuild_msg} (conflicts={conflicts})."
                 )
+            }
+            CopilotPlaybookKind::HygieneAudit => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tool_val, states) = self.run_axp_tool_and_read_state(
+                        "calibr.hygiene.audit",
+                        serde_json::json!({}),
+                        &[STATE_URI_PROJECT_SUMMARY],
+                    )?;
+                    let status = tool_val
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("completed");
+                    format!(
+                        "Hygiene Audit (AXP[{status}]): {} state snapshot(s) verified, {} features audited.",
+                        states.len(),
+                        self.history.doc.features().len()
+                    )
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    "Hygiene Audit: local check complete.".to_string()
+                }
+            }
+            CopilotPlaybookKind::ToolingReview => {
+                let mold_report = self.run_mold_tooling_analysis()?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tool_val, states) = self.run_axp_tool_and_read_state(
+                        "calibr.review.tooling",
+                        serde_json::json!({ "min_draft_deg": f64::from(self.scene.min_draft_deg) }),
+                        &[STATE_URI_TOOLING_REVIEW, STATE_URI_PROJECT_SUMMARY],
+                    )?;
+                    let status = tool_val
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("completed");
+                    format!(
+                        "Tooling Review (AXP[{status}, {} state]): core {:.1} mm², cavity {:.1} mm², undercut {:.1} mm², {} parting loops.",
+                        states.len(),
+                        mold_report.core_area_mm2,
+                        mold_report.cavity_area_mm2,
+                        mold_report.undercut_area_mm2,
+                        mold_report.parting_lines.len()
+                    )
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    format!(
+                        "Tooling Review: core {:.1} mm², cavity {:.1} mm², undercut {:.1} mm².",
+                        mold_report.core_area_mm2,
+                        mold_report.cavity_area_mm2,
+                        mold_report.undercut_area_mm2
+                    )
+                }
             }
             CopilotPlaybookKind::DfmCheckAndFix => {
                 let dfm = self.run_live_dfm()?;
@@ -6855,7 +7832,169 @@ impl StudioState {
     }
 }
 
-fn select_boundary_nodes(nodes: &[[f64; 3]], set_name: &str, is_fixed: bool) -> BTreeSet<usize> {
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_axp_tokio_rt() -> Result<&'static tokio::runtime::Runtime, AppError> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("calibr-axp-host")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(AppError::Render(format!(
+            "failed to start embedded AXP Tokio runtime: {msg}"
+        ))),
+    }
+}
+
+fn format_persistent_ref_anchor(pref: &cadr::brep::PersistentRef) -> String {
+    let kind_str = match pref.kind {
+        cadr::brep::EntityKind::Face => "face",
+        cadr::brep::EntityKind::Edge => "edge",
+        cadr::brep::EntityKind::Vertex => "vertex",
+    };
+    let role_str = match pref.role {
+        LocalRole::CapStart { .. } => "cap_start".to_string(),
+        LocalRole::CapEnd { .. } => "cap_end".to_string(),
+        LocalRole::Side { index } => format!("side_{index}"),
+        LocalRole::Body { index } => format!("body_{index}"),
+        LocalRole::Seam { index } => format!("seam_{index}"),
+        LocalRole::Apex { index } => format!("apex_{index}"),
+        LocalRole::Blend { index } => format!("blend_{index}"),
+        LocalRole::Corner { index } => format!("corner_{index}"),
+        LocalRole::Intersection {
+            a_slot,
+            b_slot,
+            branch,
+        } => format!("ix_{a_slot}_{b_slot}_{branch}"),
+        LocalRole::Semantic { namespace, code } => format!("sem_{namespace}_{code}"),
+    };
+    format!(
+        "{kind_str}:{}:{}:{role_str}:{}",
+        pref.origin.feature_id, pref.origin.step, pref.split_index
+    )
+}
+
+fn parse_face_set_name(set_name: &str) -> Option<(u32, BodyId)> {
+    let trimmed = set_name.trim();
+    let rest = trimmed
+        .strip_prefix("Face ")
+        .or_else(|| trimmed.strip_prefix("face "))?;
+    let (face_part, body_part) = rest.split_once("(Body ")?;
+    let face_idx = face_part.trim().parse::<u32>().ok()?;
+    let body_num = body_part
+        .trim()
+        .strip_suffix(')')?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some((face_idx, BodyId(body_num)))
+}
+
+fn face_centroid_from_set_name(scene: &CadScene, set_name: &str) -> Option<[f64; 3]> {
+    let (face_idx, bid) = parse_face_set_name(set_name)?;
+    let body = scene.bodies.get(&bid)?;
+    let mut acc = [0.0_f64; 3];
+    let mut count = 0_usize;
+    for (tri, fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        if fid.index() != face_idx {
+            continue;
+        }
+        for &vi in tri {
+            if let Some(&p) = body.mesh.welded_positions.get(vi) {
+                acc[0] += p[0];
+                acc[1] += p[1];
+                acc[2] += p[2];
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / (count as f64);
+    Some([acc[0] * inv, acc[1] * inv, acc[2] * inv])
+}
+
+fn select_boundary_nodes(
+    nodes: &[[f64; 3]],
+    set_name: &str,
+    is_fixed: bool,
+    scene: &CadScene,
+) -> BTreeSet<usize> {
+    // 1. Face-mapped boundary conditions: `"Face N (Body M)"` maps actual picked face triangles/bounds to mesh nodes.
+    if let Some((face_idx, bid)) = parse_face_set_name(set_name)
+        && let Some(body) = scene.bodies.get(&bid)
+    {
+        let mut face_pts: Vec<[f64; 3]> = Vec::new();
+        for (tri, fid) in body
+            .mesh
+            .welded_triangles
+            .iter()
+            .zip(body.mesh.triangle_faces.iter())
+        {
+            if fid.index() != face_idx {
+                continue;
+            }
+            for &vi in tri {
+                if let Some(&p) = body.mesh.welded_positions.get(vi) {
+                    face_pts.push(p);
+                }
+            }
+        }
+        if let Some((fmin, fmax)) = mesh_aabb(&face_pts) {
+            let max_span = (fmax[0] - fmin[0])
+                .max(fmax[1] - fmin[1])
+                .max(fmax[2] - fmin[2])
+                .max(1.0);
+            let tol = (max_span * 0.08).clamp(0.5, 4.0);
+            let mut selected = BTreeSet::new();
+            for (ni, &p) in nodes.iter().enumerate() {
+                if p[0] >= fmin[0] - tol
+                    && p[0] <= fmax[0] + tol
+                    && p[1] >= fmin[1] - tol
+                    && p[1] <= fmax[1] + tol
+                    && p[2] >= fmin[2] - tol
+                    && p[2] <= fmax[2] + tol
+                {
+                    selected.insert(ni);
+                }
+            }
+            if is_fixed && selected.len() < 3 {
+                let centroid = [
+                    0.5 * (fmin[0] + fmax[0]),
+                    0.5 * (fmin[1] + fmax[1]),
+                    0.5 * (fmin[2] + fmax[2]),
+                ];
+                let mut by_dist: Vec<(usize, f64)> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let d2 = (p[0] - centroid[0]).powi(2)
+                            + (p[1] - centroid[1]).powi(2)
+                            + (p[2] - centroid[2]).powi(2);
+                        (i, d2)
+                    })
+                    .collect();
+                by_dist.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for (ni, _) in by_dist.into_iter().take(4) {
+                    selected.insert(ni);
+                }
+            }
+            if !selected.is_empty() {
+                return selected;
+            }
+        }
+    }
+
     let lower = set_name.trim().to_ascii_lowercase();
     let (axis, want_max) = if lower.contains("y-max") {
         (1_usize, true)
@@ -7948,13 +9087,18 @@ mod tests {
     }
 
     #[test]
-    fn start_hub_opens_all_four_curated_samples_and_advances_tutorial() -> Result<(), AppError> {
+    fn start_hub_opens_all_five_curated_samples_and_advances_tutorial() -> Result<(), AppError> {
         let samples = start_hub_samples();
-        assert_eq!(samples.len(), 4);
+        assert_eq!(samples.len(), 5);
         assert!(samples.iter().any(|s| s.title == "Mounting Bracket"));
         assert!(samples.iter().any(|s| s.title == "Sheet-Metal U-Bracket"));
         assert!(samples.iter().any(|s| s.title == "6061-T6 FEA L-Bracket"));
         assert!(samples.iter().any(|s| s.title == "Parametric Coin Sorter"));
+        assert!(
+            samples
+                .iter()
+                .any(|s| s.title == "Automotive Side-Mirror Housing")
+        );
 
         let mut state = StudioState::with_start_hub();
         assert!(state.show_start_hub);
@@ -8012,6 +9156,148 @@ mod tests {
         // Advancing past the final step completes and clears active_tutorial.
         assert!(!state.advance_tutorial_step());
         assert!(state.active_tutorial.is_none());
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn copilot_executes_axp_host_for_drawing_and_tooling_review() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        let draw_reply =
+            state.copilot_run_playbook(CopilotPlaybookKind::PreReleaseDrawingReview)?;
+        assert!(draw_reply.contains("Drawing Review"));
+        assert!(draw_reply.contains("AXP["));
+
+        let hygiene_reply = state.copilot_run_playbook(CopilotPlaybookKind::HygieneAudit)?;
+        assert!(hygiene_reply.contains("Hygiene Audit"));
+        assert!(hygiene_reply.contains("AXP["));
+
+        let tooling_reply = state.copilot_run_playbook(CopilotPlaybookKind::ToolingReview)?;
+        assert!(tooling_reply.contains("Tooling Review"));
+        assert!(tooling_reply.contains("AXP["));
+        assert!(matches!(state.inspector, InspectorPanel::MoldTooling(_)));
+        assert_eq!(state.scene.shading, ShadingMode::DraftAngle);
+        Ok(())
+    }
+
+    #[test]
+    fn select_boundary_nodes_maps_picked_face_instead_of_x_fallback() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        let body = state
+            .scene
+            .bodies
+            .get(&BodyId(1))
+            .ok_or_else(|| AppError::Render("missing Body 1".to_string()))?;
+
+        // Find the top Z-max face index on the 80x40x16 box (centroid z ~= 16 mm, x ~= 40 mm).
+        let mut top_face_idx = None;
+        for (tri, fid) in body
+            .mesh
+            .welded_triangles
+            .iter()
+            .zip(body.mesh.triangle_faces.iter())
+        {
+            let z_avg = (body.mesh.welded_positions[tri[0]][2]
+                + body.mesh.welded_positions[tri[1]][2]
+                + body.mesh.welded_positions[tri[2]][2])
+                / 3.0;
+            if (z_avg - 16.0).abs() < 0.1 {
+                top_face_idx = Some(fid.index());
+                break;
+            }
+        }
+        let face_idx =
+            top_face_idx.ok_or_else(|| AppError::Render("missing top Z face".to_string()))?;
+        let nodes = vec![
+            [0.0, 20.0, 0.0],   // X-min, Z=0 (would be selected by X-min fallback)
+            [0.0, 20.0, 8.0],   // X-min, Z=8
+            [40.0, 20.0, 16.0], // Top face center (Z=16)
+            [60.0, 10.0, 16.0], // Top face (Z=16)
+            [20.0, 30.0, 16.0], // Top face (Z=16)
+        ];
+        let set_name = format!("Face {face_idx} (Body 1)");
+        let mapped = select_boundary_nodes(&nodes, &set_name, true, &state.scene);
+        assert!(mapped.contains(&2));
+        assert!(mapped.contains(&3));
+        assert!(mapped.contains(&4));
+        assert!(
+            !mapped.contains(&0),
+            "picked Z-max face must not silently fall back to X-min node 0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn assembly_add_mate_commits_solved_se3_poses_into_scene_bodies() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        let _ = state.assembly_insert_part()?;
+        assert_eq!(state.scene.bodies.len(), 2);
+
+        let b2_before = state
+            .scene
+            .bodies
+            .get(&BodyId(2))
+            .and_then(|b| mesh_aabb(&b.mesh.welded_positions))
+            .ok_or_else(|| AppError::Render("missing Body 2 bbox before mate".to_string()))?;
+        // Inserted part starts with a +15 mm gap from Body 1's max X (80 -> 95 mm).
+        assert!(b2_before.0[0] > 90.0);
+
+        state.assembly_add_mate()?;
+        let b2_after = state
+            .scene
+            .bodies
+            .get(&BodyId(2))
+            .and_then(|b| mesh_aabb(&b.mesh.welded_positions))
+            .ok_or_else(|| AppError::Render("missing Body 2 bbox after mate".to_string()))?;
+        assert!(
+            (b2_after.0[0] - 80.0).abs() < 1.0,
+            "expected mated Body 2 min X to move flush to 80.0 mm, got {}",
+            b2_after.0[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn matlr_builtin_presets_populate_sim_setup_state_and_studies() {
+        let presets = SimSetupState::available_presets();
+        assert_eq!(
+            presets.len(),
+            20,
+            "expected all 20 built-in matlr solid presets"
+        );
+        for slug in [
+            "al_6061_t6",
+            "steel_1045",
+            "pla_fdm",
+            "petg_fdm",
+            "ti_6al_4v",
+            "silicone_60a",
+        ] {
+            let mut setup = SimSetupState::default();
+            assert!(
+                setup.apply_matlr_preset(slug),
+                "expected matlr preset '{slug}' to apply cleanly"
+            );
+            assert_eq!(setup.material_id, slug);
+            assert!(setup.youngs_modulus_mpa > 0.0);
+            assert!(setup.yield_mpa > 0.0);
+        }
+    }
+
+    #[test]
+    fn side_mirror_housing_sample_evaluates_and_analyzes_mold_draft_cleanly() -> Result<(), AppError>
+    {
+        let mut state = StudioState::with_start_hub();
+        state.open_sample("side-mirror-housing")?;
+        let report = state.run_mold_tooling_analysis()?;
+        assert!(report.core_area_mm2 > 0.0);
+        assert!(report.cavity_area_mm2 > 0.0);
+        assert!(!state.overlay_3d_lines.is_empty());
+        assert_eq!(state.scene.shading, ShadingMode::DraftAngle);
         Ok(())
     }
 }

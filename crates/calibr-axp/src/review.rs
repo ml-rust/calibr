@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cadr::brep::BrepError;
+use cadr::brep::{
+    BrepError, ContinuityConfig, FaceId, TessellationLod, measure_surface_continuity,
+    tessellate_solid,
+};
 use calibr::ai::CadHygieneReport;
 use calibr::draw::{DimensionKind, DrawingAnchor, DrawingSheet, resolve_anchor};
 use calibr::features::{
@@ -12,7 +15,7 @@ use calibr::features::{
 use calibr::model::{
     ConfigId, CstDocument, CstPatch, FamilyTable, FeatureDag, FeatureId, PatchOp, Unit,
 };
-use calibr::sim::{DfmConfig, run_dfm_check};
+use calibr::sim::{DfmConfig, analyze_mold_tooling, run_dfm_check};
 use calibr::sketch::{ConflictKind, Sketch2d, SketchDiagnostics, analyze_sketch};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
@@ -883,5 +886,256 @@ pub fn audit_hygiene(doc: &CstDocument, evaluation: Option<&PartEvaluation>) -> 
         broken_xrefs,
         dfm_warnings,
         unnamed_features,
+    }
+}
+
+/// Combined surface continuity and two-half mold tooling review report returned by
+/// `calibr.review.tooling`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolingReviewReport {
+    /// Number of evaluated bodies analyzed.
+    pub bodies_analyzed: usize,
+    /// Unit mold pull direction vector `[dx, dy, dz]` used for draft and undercut analysis.
+    pub pull_direction: [f64; 3],
+    /// Minimum required wall draft angle in degrees.
+    pub min_draft_deg: f64,
+    /// Number of open boundary edges across analyzed body faces.
+    pub open_edge_count: usize,
+    /// Number of shared edges classified as `G0` positional continuity only.
+    pub g0_only_count: usize,
+    /// Number of shared edges classified as `G1` tangent-continuous.
+    pub g1_count: usize,
+    /// Number of shared edges classified as `G2` curvature-continuous.
+    pub g2_count: usize,
+    /// Worst sampled `G0` Euclidean gap across analyzed edges in millimeters.
+    pub worst_g0_gap_mm: f64,
+    /// Worst sampled `G1` normal angle across analyzed edges in degrees.
+    pub worst_g1_angle_deg: f64,
+    /// Total surface area classified as core-side in square millimeters.
+    pub core_area_mm2: f64,
+    /// Total surface area classified as cavity-side in square millimeters.
+    pub cavity_area_mm2: f64,
+    /// Total surface area with draft angle below `min_draft_deg` in square millimeters.
+    pub marginal_draft_area_mm2: f64,
+    /// Total surface area occluded from both pull directions in square millimeters.
+    pub undercut_area_mm2: f64,
+    /// Number of mesh triangles classified as undercuts.
+    pub undercut_triangle_count: usize,
+    /// Number of extracted parting-line polylines across analyzed bodies.
+    pub parting_line_count: usize,
+    /// `true` when mold tooling analysis passed with zero undercuts and zero marginal draft.
+    pub tooling_ready: bool,
+    /// `true` when both watertight surface continuity and mold tooling checks pass.
+    pub tooling_review_ready: bool,
+    /// Actionable findings summarizing continuity gaps, open edges, draft deficits, and undercuts.
+    pub findings: Vec<String>,
+    /// Optional content-addressed AXP artifact identifier when STEP AP242 export was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_artifact_id: Option<String>,
+}
+
+/// Runs B-Rep `G0`/`G1`/`G2` surface continuity measurement and two-half mold tooling analysis
+/// along `±pull_dir` with `min_draft_deg` across all evaluated bodies in `eval`.
+pub fn review_mold_tooling(
+    eval: &PartEvaluation,
+    pull_dir: [f64; 3],
+    min_draft_deg: f64,
+) -> ToolingReviewReport {
+    let cont_cfg = ContinuityConfig::default();
+    let mut findings = Vec::new();
+    let mut bodies_analyzed = 0usize;
+    let mut resolved_pull_dir = normalize_or_fallback(pull_dir);
+
+    let mut open_edge_count = 0usize;
+    let mut g0_only_count = 0usize;
+    let mut g1_count = 0usize;
+    let mut g2_count = 0usize;
+    let mut worst_g0_gap_mm = 0.0_f64;
+    let mut worst_g1_angle_deg = 0.0_f64;
+
+    let mut core_area_mm2 = 0.0_f64;
+    let mut cavity_area_mm2 = 0.0_f64;
+    let mut marginal_draft_area_mm2 = 0.0_f64;
+    let mut undercut_area_mm2 = 0.0_f64;
+    let mut undercut_triangle_count = 0usize;
+    let mut parting_line_count = 0usize;
+
+    let mut continuity_ok = true;
+    let mut all_mold_ready = true;
+
+    if eval.bodies.is_empty() {
+        findings.push("No evaluated 3D bodies available for mold tooling review.".to_string());
+        return ToolingReviewReport {
+            bodies_analyzed: 0,
+            pull_direction: resolved_pull_dir,
+            min_draft_deg,
+            open_edge_count: 0,
+            g0_only_count: 0,
+            g1_count: 0,
+            g2_count: 0,
+            worst_g0_gap_mm: 0.0,
+            worst_g1_angle_deg: 0.0,
+            core_area_mm2: 0.0,
+            cavity_area_mm2: 0.0,
+            marginal_draft_area_mm2: 0.0,
+            undercut_area_mm2: 0.0,
+            undercut_triangle_count: 0,
+            parting_line_count: 0,
+            tooling_ready: false,
+            tooling_review_ready: false,
+            findings,
+            step_artifact_id: None,
+        };
+    }
+
+    for body in eval.bodies.values() {
+        bodies_analyzed += 1;
+        let model = &body.solid.model;
+        let faces = collect_body_faces(body);
+
+        if faces.is_empty() {
+            continuity_ok = false;
+            findings.push(format!(
+                "Body `{}` has no B-Rep faces for surface continuity inspection.",
+                body.name
+            ));
+        } else {
+            match measure_surface_continuity(model, &faces, &cont_cfg) {
+                Ok(cont) => {
+                    open_edge_count += cont.open_edge_count;
+                    g0_only_count += cont.g0_only_count;
+                    g1_count += cont.g1_count;
+                    g2_count += cont.g2_count;
+                    worst_g0_gap_mm = worst_g0_gap_mm.max(cont.worst_g0_gap_mm);
+                    worst_g1_angle_deg = worst_g1_angle_deg.max(cont.worst_g1_angle_deg);
+
+                    if cont.open_edge_count > 0 {
+                        findings.push(format!(
+                            "Body `{}` has {} open boundary edge(s); knit or sew surfaces into a watertight solid before tooling.",
+                            body.name, cont.open_edge_count
+                        ));
+                    }
+                    if cont.worst_g0_gap_mm > cont_cfg.g0_tol_mm {
+                        findings.push(format!(
+                            "Body `{}` has maximum G0 surface gap {:.4} mm exceeding tolerance {:.4} mm.",
+                            body.name, cont.worst_g0_gap_mm, cont_cfg.g0_tol_mm
+                        ));
+                    }
+                }
+                Err(err) => {
+                    continuity_ok = false;
+                    findings.push(format!(
+                        "Body `{}` surface continuity measurement failed: {err}",
+                        body.name
+                    ));
+                }
+            }
+        }
+
+        match tessellate_solid(model, body.solid.solid, TessellationLod::Fine) {
+            Ok(tess) => match analyze_mold_tooling(&tess, pull_dir, min_draft_deg) {
+                Ok(mold) => {
+                    resolved_pull_dir = mold.pull_direction;
+                    core_area_mm2 += mold.core_area_mm2;
+                    cavity_area_mm2 += mold.cavity_area_mm2;
+                    marginal_draft_area_mm2 += mold.marginal_draft_area_mm2;
+                    undercut_area_mm2 += mold.undercut_area_mm2;
+                    undercut_triangle_count += mold.undercut_triangle_count;
+                    parting_line_count += mold.parting_lines.len();
+                    all_mold_ready &= mold.tooling_ready;
+
+                    if mold.undercut_triangle_count > 0 {
+                        findings.push(format!(
+                            "Body `{}` has {} undercut triangle(s) ({:.2} mm^2) along pull direction [{:.3}, {:.3}, {:.3}]; add side actions or redesign overhangs.",
+                            body.name,
+                            mold.undercut_triangle_count,
+                            mold.undercut_area_mm2,
+                            mold.pull_direction[0],
+                            mold.pull_direction[1],
+                            mold.pull_direction[2],
+                        ));
+                    }
+                    if mold.marginal_draft_area_mm2 > 0.0 {
+                        findings.push(format!(
+                            "Body `{}` has {:.2} mm^2 of surface area below minimum draft angle {:.2} deg; add draft along the mold pull axis.",
+                            body.name, mold.marginal_draft_area_mm2, min_draft_deg
+                        ));
+                    }
+                }
+                Err(err) => {
+                    all_mold_ready = false;
+                    findings.push(format!(
+                        "Body `{}` mold tooling analysis failed: {err}",
+                        body.name
+                    ));
+                }
+            },
+            Err(err) => {
+                all_mold_ready = false;
+                findings.push(format!(
+                    "Body `{}` tessellation failed for mold tooling analysis: {err}",
+                    body.name
+                ));
+            }
+        }
+    }
+
+    let tooling_ready = bodies_analyzed > 0 && all_mold_ready;
+    let tooling_review_ready = tooling_ready
+        && continuity_ok
+        && open_edge_count == 0
+        && worst_g0_gap_mm <= cont_cfg.g0_tol_mm;
+
+    ToolingReviewReport {
+        bodies_analyzed,
+        pull_direction: resolved_pull_dir,
+        min_draft_deg,
+        open_edge_count,
+        g0_only_count,
+        g1_count,
+        g2_count,
+        worst_g0_gap_mm,
+        worst_g1_angle_deg,
+        core_area_mm2,
+        cavity_area_mm2,
+        marginal_draft_area_mm2,
+        undercut_area_mm2,
+        undercut_triangle_count,
+        parting_line_count,
+        tooling_ready,
+        tooling_review_ready,
+        findings,
+        step_artifact_id: None,
+    }
+}
+
+fn collect_body_faces(body: &calibr::features::BodyState) -> Vec<FaceId> {
+    let mut face_set = BTreeSet::new();
+    if let Some(open_faces) = &body.open_shell {
+        for &fid in open_faces {
+            face_set.insert(fid);
+        }
+        return face_set.into_iter().collect();
+    }
+
+    let model = &body.solid.model;
+    if let Some(solid_ref) = model.solids.get(body.solid.solid) {
+        for &sh_id in std::iter::once(&solid_ref.outer_shell).chain(solid_ref.inner_shells.iter()) {
+            if let Some(sh) = model.shells.get(sh_id) {
+                for &fid in &sh.faces {
+                    face_set.insert(fid);
+                }
+            }
+        }
+    }
+    face_set.into_iter().collect()
+}
+
+fn normalize_or_fallback(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len.is_finite() && len > 1e-12 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
     }
 }

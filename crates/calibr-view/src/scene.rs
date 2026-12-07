@@ -362,6 +362,10 @@ pub struct CadScene {
     pub show_triad: bool,
     /// Mold/tooling pull vector used by [`ShadingMode::DraftAngle`].
     pub draft_pull_dir: [f64; 3],
+    /// Minimum acceptable draft angle in degrees for [`ShadingMode::DraftAngle`].
+    pub min_draft_deg: f32,
+    /// Mold/tooling pull direction vector for [`ShadingMode::DraftAngle`].
+    pub pull_direction: [f32; 3],
     /// Sensitivity multiplier for [`ShadingMode::Curvature`].
     pub curvature_scale: f64,
     /// Stripe frequency for [`ShadingMode::Zebra`].
@@ -402,6 +406,8 @@ impl CadScene {
             show_viewcube: true,
             show_triad: true,
             draft_pull_dir: [0.0, 0.0, 1.0],
+            min_draft_deg: 2.0,
+            pull_direction: [0.0, 0.0, 1.0],
             curvature_scale: 1.0,
             zebra_freq: 12,
             hdri_env: HdriEnvironment::StudioSoftbox,
@@ -545,6 +551,22 @@ impl CadScene {
     pub fn rebuild_render_meshes(&mut self, origin_shift: [f64; 3]) {
         for body in self.bodies.values_mut() {
             body.render_mesh = body.mesh.to_render_buffers(origin_shift);
+        }
+    }
+
+    /// Returns the active mold pull direction as `[f64; 3]`, preferring `pull_direction`
+    /// when modified from its `+Z` default and falling back to `draft_pull_dir`.
+    #[inline]
+    #[must_use]
+    pub fn effective_pull_direction(&self) -> [f64; 3] {
+        if self.pull_direction != [0.0, 0.0, 1.0] {
+            [
+                f64::from(self.pull_direction[0]),
+                f64::from(self.pull_direction[1]),
+                f64::from(self.pull_direction[2]),
+            ]
+        } else {
+            self.draft_pull_dir
         }
     }
 }

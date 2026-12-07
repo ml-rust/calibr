@@ -22,10 +22,11 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::engineering::{
-    CliBackend, CliBoundaryAxis, CliDrawingStandard, CliFeaStudy, CliLoadDir, CliMaterial,
-    CliPreconditioner, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp,
+    CliBackend, CliBoundaryAxis, CliBuildAxis, CliDrawingStandard, CliFeaStudy, CliLoadDir,
+    CliPreconditioner, cmd_axp, cmd_dfm, cmd_draw, cmd_fea, cmd_mcp,
 };
 use crate::manufacturing::{CliAccelKind, CliPostDialect, cmd_accel, cmd_cam};
+use crate::physics::{CliCfdMode, CliMbdPreset, CliMbdSolver, cmd_cfd, cmd_mbd};
 
 /// Top-level command-line interface for headless Calibr parametric CAD operations.
 #[derive(Debug, Parser)]
@@ -183,21 +184,27 @@ pub enum Command {
     Fea {
         /// Source `.calibr` document path.
         input: PathBuf,
-        /// FEA study kind (`static`, `modal`, `thermal`, `elastoplastic`, or `contact`).
+        /// FEA study kind (`static`, `modal`, `thermal`, `elastoplastic`, `contact`, `hyperelastic`, `orthotropic`, or `thermomech`).
         #[arg(long, value_enum, default_value_t = CliFeaStudy::Static)]
         study: CliFeaStudy,
         /// Sparse CG preconditioner (`jacobi`, `chebyshev`, or `amg`).
         #[arg(long, value_enum, default_value_t = CliPreconditioner::Jacobi)]
         preconditioner: CliPreconditioner,
-        /// Isotropic material preset (`steel`, `aluminum`, or `titanium`).
-        #[arg(long, value_enum, default_value_t = CliMaterial::Steel)]
-        material: CliMaterial,
+        /// Material preset ID from `matlr` (e.g. `al_6061_t6`, `steel_1045`, `pla_fdm`, `silicone_60a`) or legacy alias (`steel`, `aluminum`, `titanium`).
+        #[arg(long, default_value = "steel")]
+        material: String,
         /// Total applied load magnitude in Newtons on the opposing face.
         #[arg(long, default_value_t = 1000.0)]
         load_n: f64,
         /// Maximum target tetrahedral edge length in millimetres.
         #[arg(long)]
         max_edge_mm: Option<f64>,
+        /// Temperature differential in degrees Celsius for `--study thermomech`.
+        #[arg(long, default_value_t = 50.0, allow_hyphen_values = true)]
+        delta_t: f64,
+        /// Additive build / material Z-axis orientation (`x`, `y`, or `z`) for `--study orthotropic`.
+        #[arg(long, value_enum, default_value_t = CliBuildAxis::Z)]
+        build_axis: CliBuildAxis,
         /// Compute runtime backend (`cpu`, `wgpu`, or `cuda`).
         #[arg(long, value_enum, default_value_t = CliBackend::Cpu)]
         backend: CliBackend,
@@ -220,6 +227,18 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run the loopback AXP HTTP JSON-RPC + SSE host server backed by `calibr-axp`.
+    Axp {
+        /// Optional `.calibr` document path loaded into the AXP host session.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Loopback bind address (e.g. `127.0.0.1:7777`).
+        #[arg(long, default_value = "127.0.0.1:7777")]
+        bind: String,
+        /// Bearer bootstrap token for authenticating AXP HTTP requests.
+        #[arg(long)]
+        token: String,
+    },
     /// Run the local MCP JSON-RPC 2.0 server over stdio or execute a single request.
     Mcp {
         /// Optional `.calibr` document path loaded into the MCP server.
@@ -231,6 +250,27 @@ pub enum Command {
         /// Execute a single JSON-RPC 2.0 request payload and exit.
         #[arg(long)]
         call: Option<String>,
+    },
+    /// Run rigid-body multi-body contact dynamics (`pgs` or `ipc` solver).
+    Mbd {
+        /// Preset contact dynamics scene (`coin-sorter`).
+        #[arg(long, value_enum, default_value_t = CliMbdPreset::CoinSorter)]
+        preset: CliMbdPreset,
+        /// Contact solver backend (`pgs` or `ipc`).
+        #[arg(long, value_enum, default_value_t = CliMbdSolver::Pgs)]
+        solver: CliMbdSolver,
+        /// Number of coins to simulate for `coin-sorter`.
+        #[arg(long, default_value_t = 9)]
+        coins: usize,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run continuum fluid dynamics analyses (`pipe`, `wing`, or `lbm`) via `cfdr`.
+    Cfd {
+        /// CFD analysis mode (`pipe`, `wing`, or `lbm`).
+        #[command(subcommand)]
+        mode: CliCfdMode,
     },
     /// Generate 2.5D or 3+2 indexed CAM toolpaths, run dexel gouge verification, and emit G-code.
     Cam {
@@ -368,6 +408,15 @@ pub enum CliError {
     /// Mechanical design accelerator validation or calculation failure.
     #[error("design accelerator error: {0}")]
     Accel(#[from] calibr::accel::AccelError),
+    /// In-process AXP host or loopback router failure.
+    #[error("AXP error: {0}")]
+    Axp(#[from] calibr_axp::CalibrAxpError),
+    /// Rigid-body multi-body contact dynamics failure.
+    #[error("MBD error: {0}")]
+    Mbd(#[from] calibr::mbd::MbdError),
+    /// Continuum fluid dynamics solver failure.
+    #[error("CFD error: {0}")]
+    Cfd(#[from] cfdr::CfdError),
 }
 
 /// Per-body summary emitted by `calibr regen`.
@@ -620,6 +669,8 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             material,
             load_n,
             max_edge_mm,
+            delta_t,
+            build_axis,
             backend,
             fix_axis,
             load_axis,
@@ -631,9 +682,11 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             &input,
             study,
             preconditioner,
-            material,
+            &material,
             load_n,
             max_edge_mm,
+            delta_t,
+            build_axis,
             backend,
             fix_axis,
             load_axis,
@@ -642,7 +695,15 @@ pub fn dispatch(cli: Cli) -> Result<String, CliError> {
             export_inp.as_deref(),
             json,
         ),
+        Command::Axp { file, bind, token } => cmd_axp(file.as_deref(), &bind, &token),
         Command::Mcp { doc, stdio, call } => cmd_mcp(doc.as_deref(), stdio, call.as_deref()),
+        Command::Mbd {
+            preset,
+            solver,
+            coins,
+            json,
+        } => cmd_mbd(preset, solver, coins, json),
+        Command::Cfd { mode } => cmd_cfd(mode),
         Command::Cam {
             input,
             output,

@@ -19,8 +19,8 @@ use crate::{
     CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, DrawingFindingCategory,
     DrawingReviewReport, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
     STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
-    STATE_URI_SOLVER_STATUS, STATE_URI_VIEWPORT_CAMERA, TutorDiagnosisReport,
-    build_loopback_router,
+    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
+    ToolingReviewReport, TutorDiagnosisReport, build_loopback_router,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -499,6 +499,77 @@ async fn loopback_router_enforces_bootstrap_token_and_dispatches() -> TestResult
         json_val.get("result").is_some(),
         "expected session.open result, got {json_val}"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn tooling_review_capability_reports_continuity_draft_undercut_and_step_artifact()
+-> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let resp = host
+        .run_tool(
+            &sid,
+            "calibr.review.tooling",
+            json!({
+                "pull_dir": [0, 0, 1],
+                "min_draft_deg": 2.0,
+                "export_step": true
+            }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let report: ToolingReviewReport =
+        serde_json::from_value(resp.result.ok_or("missing tooling review result")?)?;
+    assert_eq!(report.bodies_analyzed, 1);
+    assert_eq!(report.open_edge_count, 0);
+    assert_eq!(report.g0_only_count, 12);
+    assert!(report.worst_g0_gap_mm < 1e-6);
+    assert!((report.worst_g1_angle_deg - 90.0).abs() < 1e-3);
+    assert!((report.core_area_mm2 - 200.0).abs() < 1e-3);
+    assert!((report.cavity_area_mm2 - 200.0).abs() < 1e-3);
+    assert!((report.marginal_draft_area_mm2 - 600.0).abs() < 1e-3);
+    assert_eq!(report.undercut_triangle_count, 0);
+    assert_eq!(report.undercut_area_mm2, 0.0);
+    assert!(report.parting_line_count >= 1);
+    assert!(!report.tooling_ready);
+    assert!(!report.tooling_review_ready);
+    assert!(!report.findings.is_empty());
+
+    assert_eq!(resp.artifacts.len(), 1);
+    let art_ref = &resp.artifacts[0];
+    assert_eq!(art_ref.media_type, "application/step");
+    assert!(art_ref.byte_len > 0);
+    assert_eq!(
+        report.step_artifact_id.as_deref(),
+        Some(art_ref.artifact_id.as_str())
+    );
+
+    let step_slice = host.read_artifact(&art_ref.artifact_id, None, None)?;
+    assert!(!step_slice.bytes.is_empty());
+    let step_text = std::str::from_utf8(&step_slice.bytes)?;
+    assert!(step_text.starts_with("ISO-10303-21;"));
+    assert!(step_text.contains("AP242"));
+    assert!(step_text.contains("END-ISO-10303-21;"));
+
+    let state_batch = host.read_state(&sid, &[STATE_URI_TOOLING_REVIEW.to_string()])?;
+    let published = state_batch
+        .entries
+        .get(STATE_URI_TOOLING_REVIEW)
+        .ok_or("missing state://tooling/review snapshot")?;
+    let published_report: ToolingReviewReport = serde_json::from_value(published.value.clone())?;
+    assert_eq!(published_report, report);
 
     Ok(())
 }

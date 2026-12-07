@@ -34,7 +34,8 @@ use tokio::sync::Mutex;
 
 use crate::error::CalibrAxpError;
 use crate::review::{
-    DrawingReviewReport, TutorDiagnosisReport, audit_hygiene, diagnose_model, review_drawing,
+    DrawingReviewReport, ToolingReviewReport, TutorDiagnosisReport, audit_hygiene, diagnose_model,
+    review_drawing, review_mold_tooling,
 };
 
 /// State URI for project summary metadata (revision, hash, body count, mass).
@@ -51,6 +52,8 @@ pub const STATE_URI_DRAWING_REVIEW: &str = "state://drawing/review";
 pub const STATE_URI_SOLVER_STATUS: &str = "state://solver/status";
 /// State URI for active viewport camera snapshot.
 pub const STATE_URI_VIEWPORT_CAMERA: &str = "state://viewport/camera";
+/// State URI for mold tooling and surface continuity review findings.
+pub const STATE_URI_TOOLING_REVIEW: &str = "state://tooling/review";
 
 /// Active viewport or feature-tree selection snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -702,6 +705,74 @@ impl CadSessionEngine {
         tokio::task::spawn_blocking(move || audit_hygiene(&doc, evaluation.as_ref()))
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))
+    }
+
+    /// Runs surface continuity and two-half mold tooling review on a blocking thread,
+    /// optionally generating STEP AP242 bytes for the primary solid body.
+    pub async fn review_tooling(
+        &self,
+        pull_dir: [f64; 3],
+        min_draft_deg: f64,
+        export_step: bool,
+    ) -> Result<(ToolingReviewReport, Option<Vec<u8>>), CalibrAxpError> {
+        if !pull_dir.iter().all(|v| v.is_finite()) {
+            return Err(CalibrAxpError::InvalidInput(
+                "pull_dir components must be finite".to_string(),
+            ));
+        }
+        let pull_len =
+            (pull_dir[0] * pull_dir[0] + pull_dir[1] * pull_dir[1] + pull_dir[2] * pull_dir[2])
+                .sqrt();
+        if !pull_len.is_finite() || pull_len <= 1e-12 {
+            return Err(CalibrAxpError::InvalidInput(
+                "pull_dir must have non-zero norm".to_string(),
+            ));
+        }
+        if !min_draft_deg.is_finite() || !(0.0..90.0).contains(&min_draft_deg) {
+            return Err(CalibrAxpError::InvalidInput(
+                "min_draft_deg must be finite and in [0, 90)".to_string(),
+            ));
+        }
+
+        let eval = {
+            let guard = self.inner.lock().await;
+            guard.evaluation.clone().ok_or_else(|| {
+                CalibrAxpError::InvalidInput(
+                    "no evaluated 3D bodies available for tooling review".to_string(),
+                )
+            })?
+        };
+
+        tokio::task::spawn_blocking(
+            move || -> Result<(ToolingReviewReport, Option<Vec<u8>>), CalibrAxpError> {
+                let report = review_mold_tooling(&eval, pull_dir, min_draft_deg);
+                let step_bytes = if export_step {
+                    let body = eval.bodies.values().next().ok_or_else(|| {
+                        CalibrAxpError::InvalidInput(
+                            "no evaluated 3D bodies available for STEP AP242 export".to_string(),
+                        )
+                    })?;
+                    let step_cfg = StepExportConfig {
+                        name: body.name.clone(),
+                        ..StepExportConfig::default()
+                    };
+                    let text = export_solid_step(&body.solid.model, body.solid.solid, &step_cfg)?;
+                    Some(text.into_bytes())
+                } else {
+                    None
+                };
+                Ok((report, step_bytes))
+            },
+        )
+        .await
+        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
+    }
+
+    /// Publishes the latest [`ToolingReviewReport`] snapshot into `state://tooling/review`.
+    pub fn publish_tooling_review(&self, report: &ToolingReviewReport) {
+        let value = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+        self.state_store
+            .set(STATE_URI_TOOLING_REVIEW, "application/json", value);
     }
 
     /// Captures a PNG screenshot via the configured [`ViewportHost`] on a blocking thread.

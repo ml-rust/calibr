@@ -439,7 +439,7 @@ pub fn render_scene(
     let key_dir = normalize_or([0.55, -0.45, 0.70], [0.0, 0.0, 1.0]);
     let fill_dir = normalize_or([-0.60, 0.50, 0.35], [0.0, 0.0, 1.0]);
     let rim_dir = normalize_or([-0.20, 0.80, 0.40], [0.0, 0.0, 1.0]);
-    let pull_dir = normalize_or(scene.draft_pull_dir, [0.0, 0.0, 1.0]);
+    let pull_dir = normalize_or(scene.effective_pull_direction(), [0.0, 0.0, 1.0]);
     let active_planes = scene.section.active_planes();
 
     // 1. Opaque and translucent solid shading passes.
@@ -904,7 +904,7 @@ fn rasterize_screen_tri(
                 [0.0, 0.0, 1.0],
             );
             let view_dir = normalize_or(sub3(ctx.eye, world_p), [0.0, -1.0, 1.0]);
-            if dot3(n, view_dir) < 0.0 {
+            if ctx.scene.shading != ShadingMode::DraftAngle && dot3(n, view_dir) < 0.0 {
                 n = scale3(n, -1.0);
             }
 
@@ -1006,15 +1006,15 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
             srgb_to_linear(srgb)
         }
         ShadingMode::DraftAngle => {
+            let min_draft = ctx.scene.min_draft_deg.max(0.1);
             let sin_draft = dot3(n, ctx.pull_dir).clamp(-1.0, 1.0);
             let draft_deg = sin_draft.asin().to_degrees() as f32;
-            let srgb = if draft_deg < -0.5 {
-                [0.88, 0.22, 0.28] // Undercut warning
-            } else if draft_deg < 3.0 {
-                let u = ((draft_deg + 0.5) / 3.5).clamp(0.0, 1.0);
-                [0.94 - 0.14 * u, 0.45 + 0.40 * u, 0.18] // Near-vertical wall
+            let srgb = if draft_deg >= min_draft {
+                [0.14, 0.72, 0.36]
+            } else if draft_deg <= -min_draft {
+                [0.18, 0.48, 0.88]
             } else {
-                [0.14, 0.72, 0.46] // Positive release draft
+                [0.95, 0.76, 0.12]
             };
             let shade = 0.65 + 0.35 * (dot3(n, ctx.key_dir).max(0.0) as f32);
             let lin = srgb_to_linear(srgb);
@@ -3847,6 +3847,120 @@ mod tests {
         }
         assert!(white_count > 100_000);
         assert!(dim_blue_count > 100);
+        Ok(())
+    }
+
+    #[test]
+    fn draft_angle_3_zone_colors_core_cavity_and_marginal_band() -> Result<(), ViewError> {
+        #[cfg(feature = "wgpu")]
+        {
+            let module = wgpu::naga::front::wgsl::parse_str(crate::gpu::CAD_WGSL_SHADER)
+                .map_err(|e| ViewError::PngEncode(e.emit_to_string(crate::gpu::CAD_WGSL_SHADER)))?;
+            let mut validator = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .map_err(|e| ViewError::PngEncode(format!("pbr.wgsl validation error: {e:?}")))?;
+        }
+
+        let mut model = BrepModel::new();
+        let box_s = model.make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0])?;
+
+        let mut scene = CadScene::new();
+        scene.shading = ShadingMode::DraftAngle;
+        scene.min_draft_deg = 2.0;
+        scene.pull_direction = [0.0, 0.0, 1.0];
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+        scene.add_solid(
+            BodyId(1),
+            "DraftCube",
+            &model,
+            box_s,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+
+        let uniforms = crate::uniforms::FrameUniforms::from_scene_state(
+            &scene,
+            scene.camera.eye,
+            4.0 / 3.0,
+            None,
+        );
+        assert_eq!(uniforms.render_params[0], 5);
+        assert_eq!(uniforms.analysis_vec, [0.0, 0.0, 1.0, 2.0]);
+
+        let cfg = RenderConfig {
+            width: 240,
+            height: 180,
+            supersample: 1,
+        };
+
+        // Top-isometric view shows +Z core face (green) and vertical side face (amber/yellow).
+        scene
+            .camera
+            .snap_view(StandardView::Isometric, scene.bounding_box());
+        let iso_frame = render_scene(&scene, None, &cfg)?;
+
+        let top_p = scene
+            .camera
+            .project_point([10.0, 10.0, 20.0], cfg.width, cfg.height)
+            .ok_or(ViewError::EmptyScene)?;
+        let top_idx =
+            ((top_p[1].round() as usize) * (cfg.width as usize) + (top_p[0].round() as usize)) * 4;
+        let [tr, tg, tb, _] = [
+            iso_frame.rgba[top_idx],
+            iso_frame.rgba[top_idx + 1],
+            iso_frame.rgba[top_idx + 2],
+            iso_frame.rgba[top_idx + 3],
+        ];
+        assert!(
+            tg > tr.saturating_add(60) && tg > tb.saturating_add(40),
+            "expected +Z core face green, got [{tr}, {tg}, {tb}]"
+        );
+
+        let side_p = scene
+            .camera
+            .project_point([10.0, 0.0, 10.0], cfg.width, cfg.height)
+            .ok_or(ViewError::EmptyScene)?;
+        let side_idx = ((side_p[1].round() as usize) * (cfg.width as usize)
+            + (side_p[0].round() as usize))
+            * 4;
+        let [sr, sg, sb, _] = [
+            iso_frame.rgba[side_idx],
+            iso_frame.rgba[side_idx + 1],
+            iso_frame.rgba[side_idx + 2],
+            iso_frame.rgba[side_idx + 3],
+        ];
+        assert!(
+            sr > 170 && sg > 130 && sb < 75,
+            "expected vertical marginal face yellow/amber, got [{sr}, {sg}, {sb}]"
+        );
+
+        // Bottom view shows -Z cavity face (blue).
+        scene
+            .camera
+            .snap_view(StandardView::Bottom, scene.bounding_box());
+        let bot_frame = render_scene(&scene, None, &cfg)?;
+        let bot_p = scene
+            .camera
+            .project_point([10.0, 10.0, 0.0], cfg.width, cfg.height)
+            .ok_or(ViewError::EmptyScene)?;
+        let bot_idx =
+            ((bot_p[1].round() as usize) * (cfg.width as usize) + (bot_p[0].round() as usize)) * 4;
+        let [br, bg, bb, _] = [
+            bot_frame.rgba[bot_idx],
+            bot_frame.rgba[bot_idx + 1],
+            bot_frame.rgba[bot_idx + 2],
+            bot_frame.rgba[bot_idx + 3],
+        ];
+        assert!(
+            bb > bg.saturating_add(40) && bb > br.saturating_add(80),
+            "expected -Z cavity face blue, got [{br}, {bg}, {bb}]"
+        );
         Ok(())
     }
 }

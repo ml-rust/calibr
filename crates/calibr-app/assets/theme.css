@@ -32,25 +32,25 @@
 }
 
 .doc-title {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 180px;
+  max-width: 116px;
 }
 
 .lifecycle-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 20px;
-  padding: 0 7px;
+  padding: 0 5px;
   border-radius: var(--radius-pill);
-  font-size: 11.5px;
+  font-size: 10px;
   font-weight: 500;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
   border: 1px solid transparent;
   flex-shrink: 0;
@@ -83,14 +83,14 @@
 .config-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 5px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
@@ -106,27 +106,29 @@
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   padding: 2px;
   border-radius: var(--radius-sm);
   background-color: var(--bg-input);
   border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .ws-tab {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 6px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 11px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ws-tab:hover {
@@ -144,16 +146,18 @@
 .cmd-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-input);
   color: var(--text-muted);
-  font-size: 12.5px;
+  font-size: 11px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .cmd-pill:hover {
@@ -161,22 +165,43 @@
   color: var(--text-primary);
 }
 
+.cmd-pill.active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.cmd-trigger {
+  width: 156px;
+  justify-content: space-between;
+  padding: 0 7px;
+  flex-shrink: 0;
+}
+
+.cmd-trigger-label {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .kbd-chip {
   font-family: var(--font-mono);
-  font-size: 11.5px;
-  padding: 1px 4px;
+  font-size: 10.5px;
+  padding: 0 4px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 22px;
+  height: 22px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
@@ -1098,14 +1123,14 @@
 .profile-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 5px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;

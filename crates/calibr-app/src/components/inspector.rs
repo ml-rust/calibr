@@ -5,7 +5,7 @@ use calibr::sim::ElementOrder;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{InspectorPanel, SimSetupState, StudioState};
+use crate::state::{InspectorPanel, SimSetupState, SimStudyKind, StudioState};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// Right contextual inspector panel (`260 px`).
@@ -13,9 +13,14 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-    let (panel, sim_setup) = {
+    let (panel, sim_setup, pull_direction, min_draft_deg) = {
         let app = state.read();
-        (app.inspector.clone(), app.sim_setup.clone())
+        (
+            app.inspector.clone(),
+            app.sim_setup.clone(),
+            app.scene.pull_direction,
+            app.scene.min_draft_deg,
+        )
     };
 
     if !panel.is_docked() {
@@ -32,6 +37,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::ModelStoreDrawer { .. } => "Topology & Store".to_string(),
         InspectorPanel::SimSetup => "FEA Simulation Setup".to_string(),
         InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
+        InspectorPanel::MoldTooling(_) => "Mold Tooling & Draft".to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -320,105 +326,90 @@ pub fn Inspector() -> Element {
                             }
                         }
                     },
-                    InspectorPanel::SimSetup => rsx! {
-                        div { class: "chip-row",
-                            button {
-                                class: if sim_setup.material_name.contains("6061") {
-                                    "mode-chip active"
-                                } else {
-                                    "mode-chip"
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    let prev_order = app.sim_setup.element_order;
-                                    let prev_fix = app.sim_setup.fixed_set.clone();
-                                    let prev_load = app.sim_setup.load_set.clone();
-                                    let prev_f = app.sim_setup.load_force_n;
-                                    app.sim_setup = SimSetupState::al_6061();
-                                    app.sim_setup.element_order = prev_order;
-                                    app.sim_setup.fixed_set = prev_fix;
-                                    app.sim_setup.load_set = prev_load;
-                                    app.sim_setup.load_force_n = prev_f;
-                                },
-                                "Al 6061"
-                            }
-                            button {
-                                class: if sim_setup.material_name.contains("Steel") {
-                                    "mode-chip active"
-                                } else {
-                                    "mode-chip"
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    let prev_order = app.sim_setup.element_order;
-                                    let prev_fix = app.sim_setup.fixed_set.clone();
-                                    let prev_load = app.sim_setup.load_set.clone();
-                                    let prev_f = app.sim_setup.load_force_n;
-                                    app.sim_setup = SimSetupState::steel_1045();
-                                    app.sim_setup.element_order = prev_order;
-                                    app.sim_setup.fixed_set = prev_fix;
-                                    app.sim_setup.load_set = prev_load;
-                                    app.sim_setup.load_force_n = prev_f;
-                                },
-                                "Steel 1045"
-                            }
-                            button {
-                                class: if sim_setup.material_name.contains("Ti-") {
-                                    "mode-chip active"
-                                } else {
-                                    "mode-chip"
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    let prev_order = app.sim_setup.element_order;
-                                    let prev_fix = app.sim_setup.fixed_set.clone();
-                                    let prev_load = app.sim_setup.load_set.clone();
-                                    let prev_f = app.sim_setup.load_force_n;
-                                    app.sim_setup = SimSetupState::ti_6al_4v();
-                                    app.sim_setup.element_order = prev_order;
-                                    app.sim_setup.fixed_set = prev_fix;
-                                    app.sim_setup.load_set = prev_load;
-                                    app.sim_setup.load_force_n = prev_f;
-                                },
-                                "Ti-6Al-4V"
-                            }
-                        }
-                        div { class: "chip-row",
-                            button {
-                                class: if sim_setup.element_order == ElementOrder::Tet4 {
-                                    "mode-chip active"
-                                } else {
-                                    "mode-chip"
-                                },
-                                onclick: move |_| {
-                                    state.write().sim_setup.element_order = ElementOrder::Tet4;
-                                },
-                                "Tet4"
-                            }
-                            button {
-                                class: if sim_setup.element_order == ElementOrder::Tet10Straight {
-                                    "mode-chip active"
-                                } else {
-                                    "mode-chip"
-                                },
-                                onclick: move |_| {
-                                    state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
-                                },
-                                "Tet10"
-                            }
-                        }
-                        div { class: "inspector-card",
-                            div { class: "field-row",
-                                span { class: "field-label", "Material" }
-                                input {
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.material_name}",
-                                    oninput: move |evt: FormEvent| {
-                                        state.write().sim_setup.material_name = evt.value();
-                                    },
+                    InspectorPanel::SimSetup => {
+                        let matlr_count = SimSetupState::available_presets().len();
+                        let quick_presets: [(&str, &str); 6] = [
+                            ("al_6061_t6", "Al 6061"),
+                            ("steel_1045", "Steel 1045"),
+                            ("ti_6al_4v", "Ti-6Al-4V"),
+                            ("pla_fdm", "PLA FDM"),
+                            ("petg_fdm", "PETG FDM"),
+                            ("silicone_60a", "Silicone 60A"),
+                        ];
+                        rsx! {
+                            div { class: "chip-row",
+                                for study in SimStudyKind::ALL {
+                                    button {
+                                        key: "study-{study.label()}",
+                                        class: if sim_setup.study_kind == study {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            state.write().sim_setup.study_kind = study;
+                                        },
+                                        "{study.label()}"
+                                    }
                                 }
                             }
+                            div { class: "chip-row",
+                                for (slug, label) in quick_presets {
+                                    button {
+                                        key: "matlr-{slug}",
+                                        class: if sim_setup.material_id == slug {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.sim_setup.apply_matlr_preset(slug);
+                                        },
+                                        "{label}"
+                                    }
+                                }
+                            }
+                            div { class: "chip-row",
+                                button {
+                                    class: if sim_setup.element_order == ElementOrder::Tet4 {
+                                        "mode-chip active"
+                                    } else {
+                                        "mode-chip"
+                                    },
+                                    onclick: move |_| {
+                                        state.write().sim_setup.element_order = ElementOrder::Tet4;
+                                    },
+                                    "Tet4"
+                                }
+                                button {
+                                    class: if sim_setup.element_order == ElementOrder::Tet10Straight {
+                                        "mode-chip active"
+                                    } else {
+                                        "mode-chip"
+                                    },
+                                    onclick: move |_| {
+                                        state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
+                                    },
+                                    "Tet10"
+                                }
+                            }
+                            div { class: "inspector-card",
+                                div { class: "field-row",
+                                    span { class: "field-label", "matlr DB" }
+                                    span { class: "field-value mono", "{matlr_count} presets" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Material" }
+                                    input {
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{sim_setup.material_name}",
+                                        oninput: move |evt: FormEvent| {
+                                            state.write().sim_setup.material_name = evt.value();
+                                        },
+                                    }
+                                }
                             div { class: "field-row",
                                 span { class: "field-label", "E (MPa)" }
                                 input {
@@ -533,6 +524,86 @@ pub fn Inspector() -> Element {
                                         sync_bridge(&bridge.read(), &app);
                                     },
                                     "Run FEA"
+                                }
+                                }
+                            }
+                        }
+                    },
+                    InspectorPanel::MoldTooling(report) => {
+                        let pull_opts: [(&str, [f32; 3]); 3] = [
+                            ("+Z", [0.0, 0.0, 1.0]),
+                            ("+X", [1.0, 0.0, 0.0]),
+                            ("+Y", [0.0, 1.0, 0.0]),
+                        ];
+                        let draft_opts: [f32; 3] = [1.0, 2.0, 3.0];
+                        rsx! {
+                            div { class: "chip-row",
+                                for (label, dir) in pull_opts {
+                                    button {
+                                        key: "pull-{label}",
+                                        class: if (pull_direction[0] - dir[0]).abs() < 0.05
+                                            && (pull_direction[1] - dir[1]).abs() < 0.05
+                                            && (pull_direction[2] - dir[2]).abs() < 0.05
+                                        {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.set_mold_pull_direction(dir) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Pull {label}"
+                                    }
+                                }
+                            }
+                            div { class: "chip-row",
+                                for deg in draft_opts {
+                                    button {
+                                        key: "draft-{deg:.0}",
+                                        class: if (min_draft_deg - deg).abs() < 0.05 {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.set_mold_min_draft_deg(deg) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "{deg:.1}°"
+                                    }
+                                }
+                            }
+                            div { class: "inspector-card",
+                                div { class: "field-row",
+                                    span { class: "field-label", "Tooling" }
+                                    span { class: "field-value mono", if report.tooling_ready { "READY" } else { "CHECK" } }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Core Area" }
+                                    span { class: "field-value mono", "{report.core_area_mm2:.1} mm²" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Cavity Area" }
+                                    span { class: "field-value mono", "{report.cavity_area_mm2:.1} mm²" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Marginal" }
+                                    span { class: "field-value mono", "{report.marginal_draft_area_mm2:.1} mm²" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Undercut" }
+                                    span { class: "field-value mono", "{report.undercut_area_mm2:.1} mm²" }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Parting Loops" }
+                                    span { class: "field-value mono", "{report.parting_lines.len()}" }
                                 }
                             }
                         }

@@ -603,6 +603,7 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
             touch.writes.insert(ss.body);
         }
         FeatureOp::BoundarySurface(bs) => {
+            touch.reads.insert(bs.body);
             touch.writes.insert(bs.body);
         }
         FeatureOp::SurfaceTrim(st) => {
@@ -1056,7 +1057,7 @@ fn evaluate_single_feature(
         FeatureOp::NurbsLoft(lf) => eval_nurbs_loft_feature(fid, lf, ctx, origin),
         FeatureOp::LoftSurface(ls) => eval_loft_surface_feature(fid, ls, origin),
         FeatureOp::SweepSurface(ss) => eval_sweep_surface_feature(fid, ss, origin),
-        FeatureOp::BoundarySurface(bs) => eval_boundary_surface_feature(fid, bs, origin),
+        FeatureOp::BoundarySurface(bs) => eval_boundary_surface_feature(fid, bs, slots, origin),
         FeatureOp::SurfaceTrim(st) => eval_surface_trim_feature(fid, st, slots, origin),
         FeatureOp::SurfaceExtend(se) => eval_surface_extend_feature(fid, se, slots, origin),
         FeatureOp::SurfaceKnit(sk) => eval_surface_knit_feature(fid, sk, slots, origin),
@@ -3182,9 +3183,11 @@ fn eval_sweep_surface_feature(
 fn eval_boundary_surface_feature(
     fid: FeatureId,
     bs: &BoundarySurfaceSpec,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let (solid, hist) = kernel_boundary_surface(bs, origin)?;
+    let target = slots.get(&bs.body).map(|slot| &slot.solid);
+    let (solid, hist) = kernel_boundary_surface(target, bs, origin)?;
     Ok(eval_primitive_output(
         fid,
         bs.body,

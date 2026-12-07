@@ -18,6 +18,7 @@ use crate::error::CalibrAxpError;
 /// Canonical list of all capability names exposed by the in-process `"calibr"` provider.
 pub const CALIBR_CAPABILITY_NAMES: &[&str] = &[
     "calibr.review.drawing",
+    "calibr.review.tooling",
     "calibr.tutor.diagnose",
     "calibr.hygiene.audit",
     "calibr.view.screenshot",
@@ -93,6 +94,43 @@ fn optional_f64(params: &Value, field: &str) -> Option<f64> {
     params.get(field).and_then(Value::as_f64)
 }
 
+fn optional_bool(params: &Value, field: &str) -> Result<Option<bool>, AxpError> {
+    match params.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(v)) => Ok(Some(*v)),
+        Some(_) => Err(AxpError::InvalidParams {
+            reason: format!("parameter `{field}` must be a boolean"),
+        }),
+    }
+}
+
+fn parse_pull_dir(params: &Value) -> Result<[f64; 3], AxpError> {
+    let Some(raw) = params.get("pull_dir") else {
+        return Ok([0.0, 0.0, 1.0]);
+    };
+    let arr = raw.as_array().ok_or_else(|| AxpError::InvalidParams {
+        reason: "parameter `pull_dir` must be a 3-element numeric array".to_owned(),
+    })?;
+    if arr.len() != 3 {
+        return Err(AxpError::InvalidParams {
+            reason: "parameter `pull_dir` must contain exactly 3 numbers".to_owned(),
+        });
+    }
+    let mut out = [0.0_f64; 3];
+    for (idx, item) in arr.iter().enumerate() {
+        let v = item.as_f64().ok_or_else(|| AxpError::InvalidParams {
+            reason: format!("parameter `pull_dir[{idx}]` must be a finite number"),
+        })?;
+        if !v.is_finite() {
+            return Err(AxpError::InvalidParams {
+                reason: format!("parameter `pull_dir[{idx}]` must be finite"),
+            });
+        }
+        out[idx] = v;
+    }
+    Ok(out)
+}
+
 fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
     let candidate = Path::new(raw);
     if candidate.is_absolute() {
@@ -166,6 +204,101 @@ pub fn build_calibr_provider(
                 let eng = eng.clone();
                 Box::pin(async move {
                     let report = eng.review_drawing().await;
+                    InProcessOutput::json(&report)
+                })
+            },
+        );
+    }
+
+    // 1b. calibr.review.tooling
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.review.tooling",
+            "Inspect surface continuity, mold draft angles, undercuts, parting lines, and optional STEP AP242 export",
+            "calibr.review.tooling(pull_dir?: number[3], min_draft_deg?: number, export_step?: boolean): ToolingReviewReport",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pull_dir": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3
+                    },
+                    "min_draft_deg": {
+                        "type": "number",
+                        "minimum": 0,
+                        "exclusiveMaximum": 90
+                    },
+                    "export_step": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "bodies_analyzed": { "type": "integer" },
+                    "pull_direction": { "type": "array", "items": { "type": "number" } },
+                    "min_draft_deg": { "type": "number" },
+                    "open_edge_count": { "type": "integer" },
+                    "g0_only_count": { "type": "integer" },
+                    "g1_count": { "type": "integer" },
+                    "g2_count": { "type": "integer" },
+                    "worst_g0_gap_mm": { "type": "number" },
+                    "worst_g1_angle_deg": { "type": "number" },
+                    "core_area_mm2": { "type": "number" },
+                    "cavity_area_mm2": { "type": "number" },
+                    "marginal_draft_area_mm2": { "type": "number" },
+                    "undercut_area_mm2": { "type": "number" },
+                    "undercut_triangle_count": { "type": "integer" },
+                    "parting_line_count": { "type": "integer" },
+                    "tooling_ready": { "type": "boolean" },
+                    "tooling_review_ready": { "type": "boolean" },
+                    "findings": { "type": "array", "items": { "type": "string" } },
+                    "step_artifact_id": { "type": "string" }
+                },
+                "required": [
+                    "bodies_analyzed",
+                    "pull_direction",
+                    "min_draft_deg",
+                    "open_edge_count",
+                    "g0_only_count",
+                    "g1_count",
+                    "g2_count",
+                    "worst_g0_gap_mm",
+                    "worst_g1_angle_deg",
+                    "core_area_mm2",
+                    "cavity_area_mm2",
+                    "marginal_draft_area_mm2",
+                    "undercut_area_mm2",
+                    "undercut_triangle_count",
+                    "parting_line_count",
+                    "tooling_ready",
+                    "tooling_review_ready",
+                    "findings"
+                ]
+            })),
+            read_only_annotations(),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let pull_dir = parse_pull_dir(&params_owned)?;
+                    let min_draft_deg = optional_f64(&params_owned, "min_draft_deg").unwrap_or(1.0);
+                    let export_step = optional_bool(&params_owned, "export_step")?.unwrap_or(false);
+                    let (mut report, step_bytes) = eng
+                        .review_tooling(pull_dir, min_draft_deg, export_step)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    if let Some(bytes) = step_bytes {
+                        let emitter = ctx.emitter.ok_or_else(|| AxpError::JobSpawn {
+                            reason: "STEP export requires an active job emitter".to_owned(),
+                        })?;
+                        let meta = emitter.emit_artifact("application/step", Bytes::from(bytes))?;
+                        report.step_artifact_id = Some(meta.id);
+                    }
+                    eng.publish_tooling_review(&report);
                     InProcessOutput::json(&report)
                 })
             },

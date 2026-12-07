@@ -26,9 +26,11 @@ blitz-traits = "=0.3.0-beta.6"
 bytemuck = { workspace = true }
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon", "store", "wgpu"] }
+cfdr = "0.1"
 clap = { workspace = true }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
 kurbo = "0.13"
+matlr = "0.1"
 numr = { workspace = true, features = ["wgpu", "wgpu-raw-interop"] }
 peniko = "0.6"
 png = { workspace = true }
@@ -36,7 +38,12 @@ rfd = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 wgpu_context = "0.11"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axp-proto = { version = "0.1", features = ["rkyv"] }
+calibr-axp = { path = "../calibr-axp" }
 
 [lints]
 workspace = true

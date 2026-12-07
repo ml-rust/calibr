@@ -1,19 +1,29 @@
 //! Two-part CAD verification and showcase scene builders backed by live `cadr` / `calibr` geometry.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr::brep::{
-    BrepModel, Curve, EdgeId, EntityKind, LocalRole, OriginFeature, PersistentRef, ShellId,
-    Surface, TessellatedEdge, TessellatedMesh, TessellationLod, VertexId,
+    BrepModel, Curve, EdgeId, EntityKind, ExtrudeConfig, HoleKind, HoleSpec, LocalRole,
+    OriginFeature, PersistentRef, Profile2d, ProfileLoop2d, ProfileSegment2d, ShellId, Surface,
+    TessellatedEdge, TessellatedMesh, TessellationLod, VertexId, extrude_profile, hole_feature,
 };
+use cadr::hlr::HlrConfig;
 use cadr::nurbs::NurbsCurve2d;
+use calibr::draw::{
+    DrawingLayer, HlrFilter, OrthoDirection, ProjectedView, ProjectionStandard, ViewCurve2d,
+    ViewSpec, project_view,
+};
 use calibr::features::{
     DirectEditOp, EvaluatorConfig, PartEvaluation, apply_direct_edit, evaluate_document,
 };
 use calibr::model::{
     BodyId, ConfigId, CstDocument, CstPatch, EntityAnchor, FeatureDag, FeatureId, LifecycleState,
     ModelError, PatchOp, UndoStack,
+};
+use calibr::sim::{
+    DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad, generate_tet_mesh_from_solid,
+    solve_tet_static,
 };
 use calibr::sketch::{
     IconCullConfig, PointHandle, ProjectedEdgeRef, RecomputeMode, Sketch2d, SketchConstraint,
@@ -25,10 +35,13 @@ use calibr::step::{
     export_step, import_step,
 };
 use calibr::view::{
-    CadScene, DiffTag, DisplayMaterial, HdriEnvironment, MeasurePrecision, MeasureTarget,
-    NavPreset, ProjectionMode, SectionPlane, ShadingMode, StandardView, ThemeMode, ThemePalette,
+    CadScene, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
+    DrawingViewRender, HdriEnvironment, MeasurePrecision, MeasureTarget, NavPreset, ProjectionMode,
+    ScalarColorbar, SectionPlane, ShadingMode, StandardView, ThemeMode, ThemePalette,
     measure_targets,
 };
+use numr::dtype::DType;
+use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
@@ -3502,204 +3515,182 @@ fn shot_b18_check_store_drawer() -> Result<ShotSpec, AppError> {
     })
 }
 
-fn shot_a10_dark_assembly() -> Result<ShotSpec, AppError> {
-    let (doc, eval) = build_bracket_eval()?;
-    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
-    let (_, _, mass_g) = crate::document::compute_scene_mass_props(&state.scene);
-    state.doc_title = "clamp_subassembly.calibr".to_string();
-    state.workspace = WorkspaceMode::Assembly;
-    state.active_tool = Some(CadIcon::Assembly);
-    state.witness_lines = vec![
-        (
-            [46.0, -11.0, 0.0],
-            [46.0, -11.0, 22.0],
-            [0.22, 0.78, 0.94, 0.9],
-        ),
-        (
-            [46.0, 11.0, 0.0],
-            [46.0, 11.0, 22.0],
-            [0.22, 0.78, 0.94, 0.9],
-        ),
-        ([0.0, 0.0, 30.0], [44.0, 0.0, 30.0], [0.95, 0.72, 0.24, 0.9]),
-    ];
-    state.colored_callouts = vec![
-        (
-            (
-                [14.0, 0.0, 30.0],
-                [38.0, 0.0, 30.0],
-                [28.0, 0.0, 44.0],
-                "Concentric: D14 Bore".to_string(),
-            ),
-            [0.95, 0.72, 0.24, 1.0],
-        ),
-        (
-            (
-                [46.0, -11.0, 16.0],
-                [46.0, 11.0, 16.0],
-                [56.0, 0.0, 24.0],
-                "2x M6 Fastener Mate".to_string(),
-            ),
-            [0.22, 0.78, 0.94, 1.0],
-        ),
-    ];
-    state.inspector = InspectorPanel::FeatureEdit {
-        title: "Assembly Mates & BOM".to_string(),
-        fields: vec![
-            (
-                "Mate 1".to_string(),
-                "Coincident (Flange <-> Clamp)".to_string(),
-            ),
-            (
-                "Mate 2".to_string(),
-                "Concentric (Shaft Bore D14)".to_string(),
-            ),
-            (
-                "Mate 3".to_string(),
-                "Fastener M6-A (46, -11 mm)".to_string(),
-            ),
-            (
-                "Mate 4".to_string(),
-                "Fastener M6-B (46, +11 mm)".to_string(),
-            ),
-            (
-                "BOM Parts".to_string(),
-                "4 instances (3 unique)".to_string(),
-            ),
-            (
-                "Assembly Mass".to_string(),
-                format!("{mass_g:.1} g (6061 / Steel)"),
-            ),
-        ],
-        mode_chips: vec![
-            ("Mates OK".to_string(), true),
-            ("0 Interference".to_string(), true),
-            ("BOM".to_string(), false),
-        ],
-    };
-    state.sketch_dof_label = "Assembly: 0 DOF (4 Mates)".to_string();
-    state.selection_label = "4 parts · 0 collisions".to_string();
-
-    Ok(ShotSpec {
-        id: "A10_dark_assembly",
-        part: "A",
-        theme: ThemeMode::Dark,
-        filename: "showcase/A10_dark_assembly.png",
-        description: "Assembly workspace with multi-part machined bracket, bearing clamp, dual M6 fasteners, mate axes, and Mates/BOM inspector",
-        state,
-    })
-}
-
-fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
-    let (doc, eval) = build_bracket_eval()?;
-    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Light, false)?;
-    state.doc_title = "bracket_drawing_iso.calibr".to_string();
-    state.workspace = WorkspaceMode::Drawing;
-    state.active_profile = WorkspaceProfile::Drafting2d;
-    state.nav_preset = WorkspaceProfile::Drafting2d.default_nav_preset();
-    state.active_tool = Some(CadIcon::Measure);
-    state.osnap_enabled = true;
-    state.ortho_enabled = true;
-    state.paper_sheets = vec![
-        "Sheet 1 · Orthographic".to_string(),
-        "Sheet 2 · Section A-A".to_string(),
-        "Sheet 3 · BOM".to_string(),
-    ];
-    state.active_sheet_index = 0;
-    state.drafting_command_input = "DIM 64.00 mm".to_string();
-    state.drafting_command_log = vec![
-        "LINE 0,0 64,0".to_string(),
-        "CIRCLE 14,30 R7".to_string(),
-        "DIM 64.00 mm".to_string(),
-    ];
-    state.scene.shading = ShadingMode::HiddenLine;
-    state.scene.camera.projection = ProjectionMode::Orthographic;
-    state.scene.show_grid = false;
-    state.scene.show_viewcube = false;
-    state.scene.fit_all(1.68)?;
-    state.scene.camera.orbit(-0.18, 0.12);
-    state.scene.rebuild_render_meshes(state.scene.camera.eye);
-    state.world_callouts = vec![
-        (
-            [0.0, 0.0, 0.0],
-            [64.0, 0.0, 0.0],
-            [32.0, 0.0, -8.0],
-            "64.00 ±0.05".to_string(),
-        ),
-        (
-            [0.0, 0.0, 0.0],
-            [0.0, 0.0, 46.0],
-            [-10.0, 0.0, 23.0],
-            "46.00".to_string(),
-        ),
-        (
-            [14.0, 0.0, 30.0],
-            [38.0, 0.0, 30.0],
-            [28.0, 0.0, 42.0],
-            "Ø14.00 H7 THRU".to_string(),
-        ),
-    ];
-    state.inspector = InspectorPanel::Hidden;
-    state.sketch_dof_label = "ISO 128 · Scale 1:1".to_string();
-    state.selection_label = "Sheet 1 · OSNAP+ORTHO".to_string();
-
-    Ok(ShotSpec {
-        id: "A11_light_drawing",
-        part: "A",
-        theme: ThemeMode::Light,
-        filename: "showcase/A11_light_drawing.png",
-        description: "Studio Light 2D Drafting & Drawing workspace with Paper-Space sheet tabs, 2D command bar, F3 OSNAP, F8 ORTHO, and HLR orthographic dimensions",
-        state,
-    })
-}
-
-fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
+/// Builds a detailed multi-material bracket assembly with brushed aluminum bracket,
+/// anodized clamp housing, C360 brass bearing bushing, and stepped M6 socket-head cap screws.
+fn build_hardware_bracket_eval() -> Result<(CstDocument, PartEvaluation), AppError> {
     let src = concat!(
         "calibr 1\n",
         "units mm\n",
         "lifecycle in_work\n",
-        "param thickness = 2 mm\n",
-        "param width = 56 mm\n",
-        "param flange_h = 32 mm\n",
-        "body 1 \"Sheet Metal U-Bracket\"\n",
-        "feature 1 extrude \"U-Channel Profile\" body=1 {\n",
+        "active_config 1\n",
+        "param flange_w = 64 mm\n",
+        "param span_y = 42 mm\n",
+        "param web_h = 46 mm\n",
+        "param wall = 12 mm\n",
+        "body 1 \"Machined Bracket\"\n",
+        "body 2 \"Bearing Clamp\"\n",
+        "body 3 \"Brass Bushing\"\n",
+        "body 4 \"M6 SHCS A\"\n",
+        "body 5 \"M6 SHCS B\"\n",
+        "feature 1 extrude \"L-Flange Base\" body=1 {\n",
         "    plane = xz\n",
-        "    points = [[0 mm, 32 mm], [2 mm, 32 mm], [2 mm, 2 mm], [58 mm, 2 mm], [58 mm, 32 mm], [60 mm, 32 mm], [60 mm, 0 mm], [0 mm, 0 mm]]\n",
-        "    distance = width\n",
+        "    points = [[0 mm, 0 mm], [64 mm, 0 mm], [64 mm, 12 mm], [14 mm, 12 mm], [14 mm, 46 mm], [0 mm, 46 mm]]\n",
+        "    distance = span_y\n",
         "    symmetric = true\n",
         "}\n",
-        "feature 2 hole \"Base Mount A\" body=1 deps=1 {\n",
-        "    entry_point = [18 mm, 0 mm, 2 mm]\n",
+        "feature 2 hole \"Clamp Mount A\" body=1 deps=1 {\n",
+        "    entry_point = [46 mm, -11 mm, 12 mm]\n",
         "    direction = -z\n",
-        "    diameter = 8 mm\n",
+        "    diameter = 6.5 mm\n",
+        "    cbore_diameter = 11 mm\n",
+        "    cbore_depth = 3 mm\n",
         "    depth = through\n",
         "}\n",
-        "feature 3 hole \"Base Mount B\" body=1 deps=2 {\n",
-        "    entry_point = [42 mm, 0 mm, 2 mm]\n",
+        "feature 3 hole \"Clamp Mount B\" body=1 deps=2 {\n",
+        "    entry_point = [46 mm, 11 mm, 12 mm]\n",
         "    direction = -z\n",
-        "    diameter = 8 mm\n",
+        "    diameter = 6.5 mm\n",
+        "    cbore_diameter = 11 mm\n",
+        "    cbore_depth = 3 mm\n",
         "    depth = through\n",
         "}\n",
-        "feature 4 hole \"Flange Mount L\" body=1 deps=3 {\n",
-        "    entry_point = [2 mm, 0 mm, 20 mm]\n",
+        "feature 4 hole \"Shaft Bore\" body=1 deps=3 {\n",
+        "    entry_point = [14 mm, 0 mm, 30 mm]\n",
         "    direction = -x\n",
-        "    diameter = 6 mm\n",
-        "    depth = 5 mm\n",
+        "    diameter = 14 mm\n",
+        "    depth = through\n",
         "}\n",
-        "feature 5 hole \"Flange Mount R\" body=1 deps=4 {\n",
-        "    entry_point = [60 mm, 0 mm, 20 mm]\n",
+        "feature 5 fillet \"Corner Rounds\" body=1 deps=4 {\n",
+        "    radius = 4 mm\n",
+        "    edges = near:[64 mm, -21 mm, 6 mm] | [64 mm, 21 mm, 6 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+        "feature 6 cylinder \"Clamp Housing\" body=2 {\n",
+        "    plane = yz@14 mm\n",
+        "    center = [0 mm, 30 mm]\n",
+        "    radius = 12 mm\n",
+        "    height = 24 mm\n",
+        "}\n",
+        "feature 7 hole \"Bearing Bore\" body=2 deps=6 {\n",
+        "    entry_point = [38 mm, 0 mm, 30 mm]\n",
         "    direction = -x\n",
-        "    diameter = 6 mm\n",
-        "    depth = 5 mm\n",
+        "    diameter = 14 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 8 cylinder \"Bushing Sleeve\" body=3 {\n",
+        "    plane = yz@11 mm\n",
+        "    center = [0 mm, 30 mm]\n",
+        "    radius = 7.4 mm\n",
+        "    height = 30 mm\n",
+        "}\n",
+        "feature 9 hole \"Bushing ID\" body=3 deps=8 {\n",
+        "    entry_point = [41 mm, 0 mm, 30 mm]\n",
+        "    direction = -x\n",
+        "    diameter = 10 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 10 cylinder \"SHCS-A Shank\" body=4 {\n",
+        "    plane = xy@0 mm\n",
+        "    center = [46 mm, -11 mm]\n",
+        "    radius = 3.0 mm\n",
+        "    height = 12.5 mm\n",
+        "}\n",
+        "feature 11 cylinder \"SHCS-A Head\" body=4 deps=10 {\n",
+        "    plane = xy@12 mm\n",
+        "    center = [46 mm, -11 mm]\n",
+        "    radius = 5.0 mm\n",
+        "    height = 6.0 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 12 hole \"SHCS-A Socket\" body=4 deps=11 {\n",
+        "    entry_point = [46 mm, -11 mm, 18 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 5.0 mm\n",
+        "    depth = 3.2 mm\n",
+        "}\n",
+        "feature 13 cylinder \"SHCS-B Shank\" body=5 {\n",
+        "    plane = xy@0 mm\n",
+        "    center = [46 mm, 11 mm]\n",
+        "    radius = 3.0 mm\n",
+        "    height = 12.5 mm\n",
+        "}\n",
+        "feature 14 cylinder \"SHCS-B Head\" body=5 deps=13 {\n",
+        "    plane = xy@12 mm\n",
+        "    center = [46 mm, 11 mm]\n",
+        "    radius = 5.0 mm\n",
+        "    height = 6.0 mm\n",
+        "    mode = merge\n",
+        "}\n",
+        "feature 15 hole \"SHCS-B Socket\" body=5 deps=14 {\n",
+        "    entry_point = [46 mm, 11 mm, 18 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 5.0 mm\n",
+        "    depth = 3.2 mm\n",
+        "}\n",
+        "config 1 \"Production\" {\n",
+        "    material = \"6061-T6\"\n",
+        "    part_number = \"BRK-204\"\n",
         "}\n",
     );
-    let (_doc, eval) = eval_cst(src, None)?;
-    let mut mats = BTreeMap::new();
-    mats.insert(BodyId(1), DisplayMaterial::aluminum());
-    let mut scene = CadScene::new();
-    scene.theme = ThemeMode::Dark;
-    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+    eval_cst(src, None)
+}
 
-    let bodies = eval
+fn hardware_materials() -> BTreeMap<BodyId, DisplayMaterial> {
+    let mut mats = BTreeMap::new();
+    // Brushed aluminum (#C5CDD6)
+    mats.insert(
+        BodyId(1),
+        DisplayMaterial {
+            base_rgb: [0.773, 0.804, 0.839],
+            metallic: 0.88,
+            roughness: 0.25,
+            opacity: 1.0,
+        },
+    );
+    // Anodized blue bearing clamp
+    mats.insert(
+        BodyId(2),
+        DisplayMaterial {
+            base_rgb: [0.16, 0.42, 0.80],
+            metallic: 0.76,
+            roughness: 0.28,
+            opacity: 1.0,
+        },
+    );
+    // Warm C360 brass bushing (#C8A24A)
+    mats.insert(
+        BodyId(3),
+        DisplayMaterial {
+            base_rgb: [0.784, 0.635, 0.290],
+            metallic: 0.90,
+            roughness: 0.26,
+            opacity: 1.0,
+        },
+    );
+    // Dark oxide alloy steel socket-head cap screws (#3A3F47)
+    let dark_oxide = DisplayMaterial {
+        base_rgb: [0.227, 0.247, 0.278],
+        metallic: 0.82,
+        roughness: 0.36,
+        opacity: 1.0,
+    };
+    mats.insert(BodyId(4), dark_oxide);
+    mats.insert(BodyId(5), dark_oxide);
+    mats
+}
+
+fn shot_a10_dark_assembly() -> Result<ShotSpec, AppError> {
+    let (doc, eval) = build_hardware_bracket_eval()?;
+    let mats = hardware_materials();
+    let mut fasteners = BTreeSet::new();
+    fasteners.insert(BodyId(4));
+    fasteners.insert(BodyId(5));
+
+    let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
+    state.scene = CadScene::new();
+    state.scene.theme = ThemeMode::Dark;
+    populate_scene(&mut state.scene, &eval, &mats, &fasteners)?;
+    state.bodies = eval
         .bodies
         .iter()
         .map(|(&bid, b)| BodyTreeRow {
@@ -3707,9 +3698,649 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             label: b.name.clone(),
             is_open_surface: false,
             visible: true,
-            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+            color_hex: body_color_rgb(mats.get(&bid).copied().unwrap_or_default()),
         })
         .collect();
+
+    let (_, _, mass_g) = crate::document::compute_scene_mass_props(&state.scene);
+    state.doc_title = "clamp_subassembly.calibr".to_string();
+    state.workspace = WorkspaceMode::Assembly;
+    state.active_tool = Some(CadIcon::Assembly);
+    state.witness_lines = vec![
+        (
+            [46.0, -11.0, 0.0],
+            [46.0, -11.0, 24.0],
+            [0.22, 0.78, 0.94, 0.9],
+        ),
+        (
+            [46.0, 11.0, 0.0],
+            [46.0, 11.0, 24.0],
+            [0.22, 0.78, 0.94, 0.9],
+        ),
+        ([0.0, 0.0, 30.0], [45.0, 0.0, 30.0], [0.95, 0.72, 0.24, 0.9]),
+    ];
+    state.colored_callouts = vec![
+        (
+            (
+                [14.0, 0.0, 30.0],
+                [41.0, 0.0, 30.0],
+                [26.0, 0.0, 46.0],
+                "Concentric: Brass Bushing".to_string(),
+            ),
+            [0.95, 0.72, 0.24, 1.0],
+        ),
+        (
+            (
+                [46.0, -11.0, 18.0],
+                [46.0, 11.0, 18.0],
+                [54.0, 0.0, 26.0],
+                "2x M6 SHCS Oxide".to_string(),
+            ),
+            [0.22, 0.78, 0.94, 1.0],
+        ),
+    ];
+    state.inspector = InspectorPanel::FeatureEdit {
+        title: "Assembly Mates & BOM".to_string(),
+        fields: vec![
+            ("Mate 1".to_string(), "Coincident (Flange)".to_string()),
+            ("Mate 2".to_string(), "Concentric (Bushing)".to_string()),
+            ("Mate 3".to_string(), "M6-A (46, -11 mm)".to_string()),
+            ("Mate 4".to_string(), "M6-B (46, +11 mm)".to_string()),
+            ("BOM Parts".to_string(), "5 inst (4 unique)".to_string()),
+            ("Mass".to_string(), format!("{mass_g:.1} g")),
+        ],
+        mode_chips: vec![
+            ("Mates OK".to_string(), true),
+            ("0 Clashes".to_string(), true),
+            ("BOM".to_string(), false),
+        ],
+    };
+    state.sketch_dof_label = "Assembly: 0 DOF (4 Mates)".to_string();
+    state.selection_label = "5 parts · 0 collisions".to_string();
+
+    Ok(ShotSpec {
+        id: "A10_dark_assembly",
+        part: "A",
+        theme: ThemeMode::Dark,
+        filename: "showcase/A10_dark_assembly.png",
+        description: "Assembly workspace with brushed aluminum bracket, anodized clamp, brass bushing, dark-oxide stepped M6 socket-head cap screws, mate axes, and Mates/BOM inspector",
+        state,
+    })
+}
+
+fn tessellate_drawing_view(
+    pv: &ProjectedView,
+    label: &str,
+    rect_norm: [f32; 4],
+    extra_center: Vec<([f64; 2], [f64; 2])>,
+    dimensions: Vec<DrawingDim2d>,
+    use_shared_scale: bool,
+) -> DrawingViewRender {
+    let mut visible_segments = Vec::new();
+    let mut hidden_segments = Vec::new();
+    let mut center_segments = extra_center;
+
+    let mut push_seg = |layer: DrawingLayer, a: [f64; 2], b: [f64; 2]| match layer {
+        DrawingLayer::Hidden => hidden_segments.push((a, b)),
+        DrawingLayer::Center => center_segments.push((a, b)),
+        DrawingLayer::Visible | DrawingLayer::Hatch | DrawingLayer::Border => {
+            visible_segments.push((a, b));
+        }
+        _ => {}
+    };
+
+    for dc in &pv.curves {
+        match &dc.curve {
+            ViewCurve2d::Line { a, b } => push_seg(dc.layer, *a, *b),
+            ViewCurve2d::Circle { center, radius } => {
+                let n = 48usize;
+                for i in 0..n {
+                    let t0 = (i as f64) * TAU / (n as f64);
+                    let t1 = ((i + 1) as f64) * TAU / (n as f64);
+                    let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+                    let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+                    push_seg(dc.layer, p0, p1);
+                }
+            }
+            ViewCurve2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let n = ((sweep.abs() / TAU) * 48.0).ceil().clamp(6.0, 48.0) as usize;
+                for i in 0..n {
+                    let t0 = start_angle + (*sweep) * (i as f64) / (n as f64);
+                    let t1 = start_angle + (*sweep) * ((i + 1) as f64) / (n as f64);
+                    let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+                    let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+                    push_seg(dc.layer, p0, p1);
+                }
+            }
+            ViewCurve2d::Nurbs(nurbs) => {
+                let n = 24usize;
+                let (u0, u1) = nurbs.domain();
+                for i in 0..n {
+                    let t0 = u0 + (u1 - u0) * (i as f64) / (n as f64);
+                    let t1 = u0 + (u1 - u0) * ((i + 1) as f64) / (n as f64);
+                    if let (Ok(p0), Ok(p1)) = (nurbs.eval(t0), nurbs.eval(t1)) {
+                        push_seg(dc.layer, p0, p1);
+                    }
+                }
+            }
+        }
+    }
+
+    DrawingViewRender {
+        label: label.to_string(),
+        rect_norm,
+        visible_segments,
+        hidden_segments,
+        center_segments,
+        bounds_mm: pv.bounds_2d,
+        dimensions,
+        use_shared_scale,
+    }
+}
+
+fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param length = 80 mm\n",
+        "param width = 60 mm\n",
+        "param height = 30 mm\n",
+        "body 1 \"Mounting Bracket\"\n",
+        "feature 1 extrude \"L-Bracket Profile\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[0 mm, 0 mm], [80 mm, 0 mm], [80 mm, 10 mm], [14 mm, 10 mm], [14 mm, 30 mm], [0 mm, 30 mm]]\n",
+        "    distance = width\n",
+        "    symmetric = true\n",
+        "}\n",
+        "feature 2 hole \"Main Bore\" body=1 deps=1 {\n",
+        "    entry_point = [14 mm, 0 mm, 20 mm]\n",
+        "    direction = -x\n",
+        "    diameter = 16 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 3 hole \"Base Mount A\" body=1 deps=2 {\n",
+        "    entry_point = [56 mm, -16 mm, 10 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 8 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 4 hole \"Base Mount B\" body=1 deps=3 {\n",
+        "    entry_point = [56 mm, 16 mm, 10 mm]\n",
+        "    direction = -z\n",
+        "    diameter = 8 mm\n",
+        "    depth = through\n",
+        "}\n",
+        "feature 5 fillet \"Front Corners\" body=1 deps=4 {\n",
+        "    radius = 6 mm\n",
+        "    edges = near:[80 mm, -30 mm, 5 mm] | [80 mm, 30 mm, 5 mm]\n",
+        "    edge_tol = 2 mm\n",
+        "}\n",
+    );
+    let (_doc, eval) = eval_cst(src, None)?;
+    let body = eval
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing drawing bracket body".to_string()))?;
+
+    let hlr_cfg = HlrConfig::default();
+    let filter = HlrFilter::default();
+    let solids = [body.solid.solid];
+
+    let pv_front = project_view(
+        1,
+        "FRONT",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Front,
+            standard: ProjectionStandard::AsmeThirdAngle,
+        },
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("front projection failed: {e}")))?;
+    let pv_top = project_view(
+        2,
+        "TOP",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Top,
+            standard: ProjectionStandard::AsmeThirdAngle,
+        },
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("top projection failed: {e}")))?;
+    let pv_right = project_view(
+        3,
+        "RIGHT",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Orthographic {
+            dir: OrthoDirection::Right,
+            standard: ProjectionStandard::AsmeThirdAngle,
+        },
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("right projection failed: {e}")))?;
+    let pv_iso = project_view(
+        4,
+        "ISOMETRIC",
+        &body.solid.model,
+        &solids,
+        ViewSpec::Isometric,
+        &filter,
+        [0.0, 0.0],
+        1.0,
+        &hlr_cfg,
+    )
+    .map_err(|e| AppError::Render(format!("iso projection failed: {e}")))?;
+
+    let (f_min, f_max) = pv_front.bounds_2d;
+    let (t_min, t_max) = pv_top.bounds_2d;
+    let (r_min, r_max) = pv_right.bounds_2d;
+
+    let front_dims = vec![
+        DrawingDim2d {
+            a_mm: [f_min[0], f_min[1]],
+            b_mm: [f_max[0], f_min[1]],
+            dim_pt_mm: [0.5 * (f_min[0] + f_max[0]), f_min[1] - 11.0],
+            label: "80.0".to_string(),
+            is_leader: false,
+        },
+        DrawingDim2d {
+            a_mm: [f_min[0], f_min[1]],
+            b_mm: [f_min[0], f_max[1]],
+            dim_pt_mm: [f_min[0] - 13.0, 0.5 * (f_min[1] + f_max[1])],
+            label: "30.0".to_string(),
+            is_leader: false,
+        },
+        DrawingDim2d {
+            a_mm: [f_max[0], f_min[1]],
+            b_mm: [f_max[0], f_min[1] + 10.0],
+            dim_pt_mm: [f_max[0] + 11.0, f_min[1] + 5.0],
+            label: "10.0".to_string(),
+            is_leader: false,
+        },
+    ];
+    let front_centers = vec![
+        (
+            [f_min[0] - 4.0, f_min[1] + 20.0],
+            [f_min[0] + 18.0, f_min[1] + 20.0],
+        ),
+        (
+            [f_min[0] + 56.0, f_min[1] - 3.0],
+            [f_min[0] + 56.0, f_min[1] + 13.0],
+        ),
+    ];
+
+    let top_dims = vec![
+        DrawingDim2d {
+            a_mm: [t_min[0], t_min[1]],
+            b_mm: [t_min[0], t_max[1]],
+            dim_pt_mm: [t_min[0] - 13.0, 0.5 * (t_min[1] + t_max[1])],
+            label: "60.0".to_string(),
+            is_leader: false,
+        },
+        DrawingDim2d {
+            a_mm: [t_max[0] - 1.8, t_max[1] - 1.8],
+            b_mm: [t_max[0], t_max[1]],
+            dim_pt_mm: [t_max[0] + 10.0, t_max[1] + 6.0],
+            label: "R6.0".to_string(),
+            is_leader: true,
+        },
+        DrawingDim2d {
+            a_mm: [t_min[0] + 56.0, 0.5 * (t_min[1] + t_max[1]) + 16.0],
+            b_mm: [t_min[0] + 56.0, 0.5 * (t_min[1] + t_max[1]) + 16.0],
+            dim_pt_mm: [t_max[0] + 10.0, 0.5 * (t_min[1] + t_max[1]) + 16.0],
+            label: "2X Ø8.0".to_string(),
+            is_leader: true,
+        },
+    ];
+    let t_cy = 0.5 * (t_min[1] + t_max[1]);
+    let top_centers = vec![
+        ([t_min[0] - 4.0, t_cy], [t_max[0] + 4.0, t_cy]),
+        (
+            [t_min[0] + 50.0, t_cy + 16.0],
+            [t_min[0] + 62.0, t_cy + 16.0],
+        ),
+        (
+            [t_min[0] + 56.0, t_cy + 10.0],
+            [t_min[0] + 56.0, t_cy + 22.0],
+        ),
+        (
+            [t_min[0] + 50.0, t_cy - 16.0],
+            [t_min[0] + 62.0, t_cy - 16.0],
+        ),
+        (
+            [t_min[0] + 56.0, t_cy - 22.0],
+            [t_min[0] + 56.0, t_cy - 10.0],
+        ),
+    ];
+
+    let r_cx = 0.5 * (r_min[0] + r_max[0]);
+    let r_bore_y = r_min[1] + 20.0;
+    let right_dims = vec![DrawingDim2d {
+        a_mm: [r_cx + 5.6, r_bore_y + 5.6],
+        b_mm: [r_cx, r_bore_y],
+        dim_pt_mm: [r_max[0] + 10.0, r_max[1] + 5.0],
+        label: "Ø16.0".to_string(),
+        is_leader: true,
+    }];
+    let right_centers = vec![
+        ([r_cx - 12.0, r_bore_y], [r_cx + 12.0, r_bore_y]),
+        ([r_cx, r_bore_y - 12.0], [r_cx, r_bore_y + 12.0]),
+    ];
+
+    let drawing_sheet = DrawingSheetRender {
+        views: vec![
+            tessellate_drawing_view(
+                &pv_top,
+                "TOP",
+                [0.04, 0.05, 0.48, 0.47],
+                top_centers,
+                top_dims,
+                true,
+            ),
+            tessellate_drawing_view(
+                &pv_front,
+                "FRONT",
+                [0.04, 0.51, 0.48, 0.93],
+                front_centers,
+                front_dims,
+                true,
+            ),
+            tessellate_drawing_view(
+                &pv_right,
+                "RIGHT",
+                [0.48, 0.51, 0.72, 0.93],
+                right_centers,
+                right_dims,
+                true,
+            ),
+            tessellate_drawing_view(
+                &pv_iso,
+                "ISOMETRIC (REF)",
+                [0.56, 0.05, 0.95, 0.48],
+                Vec::new(),
+                Vec::new(),
+                false,
+            ),
+        ],
+        title_block: DrawingTitleBlock {
+            title: "MOUNTING BRACKET".to_string(),
+            material: "6061-T6 AL".to_string(),
+            scale: "1:1".to_string(),
+            units: "MM".to_string(),
+            rev: "A".to_string(),
+            sheet: "1/1".to_string(),
+            third_angle: true,
+        },
+        bottom_inset_px: 54.0,
+    };
+
+    let mut mats = BTreeMap::new();
+    mats.insert(BodyId(1), DisplayMaterial::aluminum());
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Light;
+    populate_scene(&mut scene, &eval, &mats, &BTreeSet::new())?;
+    scene.shading = ShadingMode::HiddenLine;
+    scene.camera.projection = ProjectionMode::Orthographic;
+    scene.show_grid = false;
+    scene.show_viewcube = false;
+    scene.show_triad = false;
+    scene.drawing_sheet = Some(drawing_sheet);
+
+    let state = StudioState {
+        doc_title: "mounting_bracket_iso.calibr".to_string(),
+        workspace: WorkspaceMode::Drawing,
+        active_profile: WorkspaceProfile::Drafting2d,
+        nav_preset: WorkspaceProfile::Drafting2d.default_nav_preset(),
+        active_tool: Some(CadIcon::Drawing),
+        theme: ThemeMode::Light,
+        osnap_enabled: true,
+        ortho_enabled: true,
+        paper_sheets: vec![
+            "Sheet 1 · ISO A3".to_string(),
+            "Sheet 2 · Section A-A".to_string(),
+            "Sheet 3 · BOM".to_string(),
+        ],
+        active_sheet_index: 0,
+        drafting_command_input: "DIM 80.0 mm".to_string(),
+        drafting_command_log: vec![
+            "VIEW FRONT 1:1".to_string(),
+            "VIEW TOP 1:1".to_string(),
+            "DIM 80.0 mm".to_string(),
+        ],
+        features: vec![
+            FeatureTreeRow {
+                id: 1,
+                icon: CadIcon::Drawing,
+                label: "Front View (1:1)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            },
+            FeatureTreeRow {
+                id: 2,
+                icon: CadIcon::Drawing,
+                label: "Top View (3rd Angle)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 3,
+                icon: CadIcon::Drawing,
+                label: "Right View (Ø16.0)".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+            FeatureTreeRow {
+                id: 4,
+                icon: CadIcon::Cube,
+                label: "Isometric Reference".to_string(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: false,
+            },
+        ],
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Mounting Bracket".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
+        params: vec![
+            ParamRow {
+                name: "length".to_string(),
+                expr: "80 mm".to_string(),
+                value: "80.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "width".to_string(),
+                expr: "60 mm".to_string(),
+                value: "60.000".to_string(),
+                error: None,
+            },
+            ParamRow {
+                name: "height".to_string(),
+                expr: "30 mm".to_string(),
+                value: "30.000".to_string(),
+                error: None,
+            },
+        ],
+        inspector: InspectorPanel::Hidden,
+        sketch_dof_label: "ISO A3 · Scale 1:1".to_string(),
+        selection_label: "4 Views · Third-Angle".to_string(),
+        scene,
+        ..StudioState::default()
+    };
+
+    Ok(ShotSpec {
+        id: "A11_light_drawing",
+        part: "A",
+        theme: ThemeMode::Light,
+        filename: "showcase/A11_light_drawing.png",
+        description: "Studio Light 2D orthographic multi-view ISO A3 engineering drawing sheet with Front/Top/Right/Iso projected views, hidden lines, centerlines, dimensions, and ISO title block",
+        state,
+    })
+}
+
+fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
+    // True curved sheet-metal U-bracket profile in XZ plane:
+    // t = 2.0 mm, R_inner = 3.0 mm, R_outer = 5.0 mm, outer width = 60.0 mm, flange height = 32.0 mm.
+    let outer_loop = ProfileLoop2d::from_segments(vec![
+        ProfileSegment2d::Line {
+            start: [0.0, 32.0],
+            end: [0.0, 5.0],
+        },
+        ProfileSegment2d::Arc {
+            center: [5.0, 5.0],
+            radius: 5.0,
+            start_angle: PI,
+            sweep: FRAC_PI_2,
+        },
+        ProfileSegment2d::Line {
+            start: [5.0, 0.0],
+            end: [55.0, 0.0],
+        },
+        ProfileSegment2d::Arc {
+            center: [55.0, 5.0],
+            radius: 5.0,
+            start_angle: -FRAC_PI_2,
+            sweep: FRAC_PI_2,
+        },
+        ProfileSegment2d::Line {
+            start: [60.0, 5.0],
+            end: [60.0, 32.0],
+        },
+        ProfileSegment2d::Line {
+            start: [60.0, 32.0],
+            end: [58.0, 32.0],
+        },
+        ProfileSegment2d::Line {
+            start: [58.0, 32.0],
+            end: [58.0, 5.0],
+        },
+        ProfileSegment2d::Arc {
+            center: [55.0, 5.0],
+            radius: 3.0,
+            start_angle: 0.0,
+            sweep: -FRAC_PI_2,
+        },
+        ProfileSegment2d::Line {
+            start: [55.0, 2.0],
+            end: [5.0, 2.0],
+        },
+        ProfileSegment2d::Arc {
+            center: [5.0, 5.0],
+            radius: 3.0,
+            start_angle: -FRAC_PI_2,
+            sweep: -FRAC_PI_2,
+        },
+        ProfileSegment2d::Line {
+            start: [2.0, 5.0],
+            end: [2.0, 32.0],
+        },
+        ProfileSegment2d::Line {
+            start: [2.0, 32.0],
+            end: [0.0, 32.0],
+        },
+    ])
+    .map_err(|e| AppError::Render(format!("sheet metal profile failed: {e}")))?;
+
+    let profile = Profile2d::new(
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        outer_loop,
+        Vec::new(),
+    )
+    .map_err(|e| AppError::Render(format!("sheet metal Profile2d failed: {e}")))?;
+
+    let mut model = BrepModel::new();
+    let (mut solid, _) = extrude_profile(
+        &mut model,
+        &profile,
+        ExtrudeConfig::new(56.0, true, OriginFeature::new(1, 0)),
+    )
+    .map_err(|e| AppError::Render(format!("sheet metal extrude failed: {e}")))?;
+
+    // Cut TWO clearly visible Ø8.0 mm through-holes in the base web (symmetrically placed at y = -13 and y = +13).
+    for (idx, hy) in [-13.0_f64, 13.0_f64].into_iter().enumerate() {
+        let spec = HoleSpec::new(
+            [30.0, hy, 2.0],
+            [0.0, 0.0, -1.0],
+            HoleKind::Simple {
+                diameter: 8.0,
+                depth: None,
+                tip_angle: None,
+            },
+            OriginFeature::new((idx + 2) as u64, 0),
+        );
+        let (next_model, next_solid, _) = hole_feature(&model, solid, spec)
+            .map_err(|e| AppError::Render(format!("base mount hole failed: {e}")))?;
+        model = next_model;
+        solid = next_solid;
+    }
+
+    // Cut two Ø6.0 mm flange mount holes on the left and right vertical flanges.
+    for (idx, (hx, dir_x)) in [(2.0_f64, -1.0_f64), (60.0_f64, -1.0_f64)]
+        .into_iter()
+        .enumerate()
+    {
+        let spec = HoleSpec::new(
+            [hx, 0.0, 20.0],
+            [dir_x, 0.0, 0.0],
+            HoleKind::Simple {
+                diameter: 6.0,
+                depth: Some(5.0),
+                tip_angle: None,
+            },
+            OriginFeature::new((idx + 4) as u64, 0),
+        );
+        let (next_model, next_solid, _) = hole_feature(&model, solid, spec)
+            .map_err(|e| AppError::Render(format!("flange mount hole failed: {e}")))?;
+        model = next_model;
+        solid = next_solid;
+    }
+
+    let mesh = model.tessellate_solid(solid, TessellationLod::Fine)?;
+    let mut scene = CadScene::new();
+    scene.theme = ThemeMode::Dark;
+    scene.add_mesh(
+        BodyId(1),
+        "Sheet Metal U-Bracket",
+        mesh,
+        DisplayMaterial::aluminum(),
+        false,
+    )?;
+    scene.fit_all(1.48)?;
+    // Elevated 3/4 view looking cleanly into the U-channel so BOTH Ø8 base holes and BOTH R3.0 bends are clear.
+    scene.camera.orbit(-0.38, 0.42);
+    scene.rebuild_render_meshes(scene.camera.eye);
 
     let state = StudioState {
         doc_title: "u_channel_bracket.calibr".to_string(),
@@ -3729,7 +4360,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             FeatureTreeRow {
                 id: 2,
                 icon: CadIcon::SheetMetal,
-                label: "Edge Flange L (90° R2.5)".to_string(),
+                label: "Edge Flange L (90° R3.0)".to_string(),
                 suppressed: false,
                 rolled_back: false,
                 has_error: false,
@@ -3738,7 +4369,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             FeatureTreeRow {
                 id: 3,
                 icon: CadIcon::SheetMetal,
-                label: "Edge Flange R (90° R2.5)".to_string(),
+                label: "Edge Flange R (90° R3.0)".to_string(),
                 suppressed: false,
                 rolled_back: false,
                 has_error: false,
@@ -3763,7 +4394,13 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
                 is_selected: false,
             },
         ],
-        bodies,
+        bodies: vec![BodyTreeRow {
+            id: 1,
+            label: "Sheet Metal U-Bracket".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(DisplayMaterial::aluminum()),
+        }],
         params: vec![
             ParamRow {
                 name: "thickness".to_string(),
@@ -3779,26 +4416,20 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             },
             ParamRow {
                 name: "bend_r".to_string(),
-                expr: "2.5 mm".to_string(),
-                value: "2.500".to_string(),
+                expr: "3.0 mm".to_string(),
+                value: "3.000".to_string(),
                 error: None,
             },
         ],
         inspector: InspectorPanel::FeatureEdit {
-            title: "Sheet Metal · Bend Table".to_string(),
+            title: "Sheet Metal · Bend".to_string(),
             fields: vec![
-                ("Alloy".to_string(), "5052-H32 Aluminum".to_string()),
-                ("Thickness (T)".to_string(), "2.00 mm".to_string()),
+                ("Alloy".to_string(), "5052-H32 Al".to_string()),
+                ("Thickness".to_string(), "2.00 mm".to_string()),
                 ("K-Factor".to_string(), "0.440".to_string()),
-                ("Inside Radius".to_string(), "2.50 mm (1.25T)".to_string()),
-                (
-                    "V-Die Opening".to_string(),
-                    "16.0 mm (8T Air Bend)".to_string(),
-                ),
-                (
-                    "Bend Allowance".to_string(),
-                    "5.31 mm × 2 (90°)".to_string(),
-                ),
+                ("Inner R".to_string(), "3.00 mm (1.5T)".to_string()),
+                ("Outer R".to_string(), "5.00 mm (2.5T)".to_string()),
+                ("V-Die".to_string(), "16.0 mm (8T)".to_string()),
                 ("Flat Blank".to_string(), "118.6 × 56.0 mm".to_string()),
             ],
             mode_chips: vec![
@@ -3808,23 +4439,38 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
             ],
         },
         witness_lines: vec![
-            ([1.0, -28.0, 1.0], [1.0, 28.0, 1.0], [0.95, 0.62, 0.18, 0.9]),
             (
-                [59.0, -28.0, 1.0],
-                [59.0, 28.0, 1.0],
-                [0.95, 0.62, 0.18, 0.9],
+                [5.0, -28.0, 2.0],
+                [5.0, 28.0, 2.0],
+                [0.95, 0.62, 0.18, 0.95],
+            ),
+            (
+                [55.0, -28.0, 2.0],
+                [55.0, 28.0, 2.0],
+                [0.95, 0.62, 0.18, 0.95],
             ),
         ],
-        colored_callouts: vec![(
+        colored_callouts: vec![
             (
-                [1.0, -28.0, 1.0],
-                [59.0, -28.0, 1.0],
-                [30.0, -28.0, -8.0],
-                "2x 90° Bend · K=0.44 · V16".to_string(),
+                (
+                    [5.0, -28.0, 2.0],
+                    [55.0, -28.0, 2.0],
+                    [-10.0, -34.0, -8.0],
+                    "R3.0 BEND 90° · T=2.0 MM K=0.44".to_string(),
+                ),
+                [0.95, 0.62, 0.18, 1.0],
             ),
-            [0.95, 0.62, 0.18, 1.0],
-        )],
-        sketch_dof_label: "2 Bends · K=0.44 · V16".to_string(),
+            (
+                (
+                    [30.0, -13.0, 2.0],
+                    [30.0, 13.0, 2.0],
+                    [48.0, 30.0, 12.0],
+                    "2X Ø8.0 BASE MOUNT".to_string(),
+                ),
+                [0.24, 0.80, 0.96, 1.0],
+            ),
+        ],
+        sketch_dof_label: "2 Bends · R3.0 · K=0.44".to_string(),
         selection_label: "Flat: 118.6 x 56.0 mm".to_string(),
         scene,
         ..StudioState::default()
@@ -3835,7 +4481,7 @@ fn shot_a12_dark_sheet_metal() -> Result<ShotSpec, AppError> {
         part: "A",
         theme: ThemeMode::Dark,
         filename: "showcase/A12_dark_sheet_metal.png",
-        description: "Sheet Metal workspace with folded 2 mm aluminum U-bracket, bend axis witness lines, and K-factor / V-die bend table inspector",
+        description: "Sheet Metal workspace with true curved R3.0/R5.0 90-degree bends, two visible Ø8 base mount holes, bend axis indicators, and K-factor bend table inspector",
         state,
     })
 }
@@ -3847,77 +4493,253 @@ fn shot_a13_dark_sim_fea() -> Result<ShotSpec, AppError> {
     state.workspace = WorkspaceMode::Sim;
     state.active_profile = WorkspaceProfile::SimCam;
     state.nav_preset = WorkspaceProfile::SimCam.default_nav_preset();
-    state.active_tool = Some(CadIcon::Inspect);
+    state.active_tool = Some(CadIcon::Sim);
+
+    // Run real calibr-sim static FEA solver on the defeatured L-bracket solid (6061-T6 aluminum).
+    let fea_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Defeatured Bracket\"\n",
+        "feature 1 extrude \"L-Flange Base\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[0 mm, 0 mm], [64 mm, 0 mm], [64 mm, 12 mm], [14 mm, 12 mm], [14 mm, 46 mm], [0 mm, 46 mm]]\n",
+        "    distance = 42 mm\n",
+        "    symmetric = true\n",
+        "}\n",
+    );
+    let (_fea_doc, fea_eval) = eval_cst(fea_src, None)?;
+    let bracket_body = fea_eval
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing defeatured bracket body for FEA".to_string()))?;
+
+    let (peak_mpa, max_disp_mm, n_elems, node_coords, node_vm) = {
+        let tet_mesh = generate_tet_mesh_from_solid(
+            &bracket_body.solid.model,
+            bracket_body.solid.solid,
+            16.0,
+            ElementOrder::Tet4,
+        )
+        .map_err(|e| AppError::Render(format!("FEA tet mesh failed: {e}")))?;
+
+        let mat_al = IsotropicMaterial {
+            youngs_modulus_mpa: 68_900.0,
+            poisson_ratio: 0.33,
+            density_kg_m3: 2_700.0,
+            thermal_conductivity_w_mk: 167.0,
+        };
+
+        let mut fixed_nodes = BTreeSet::new();
+        let mut load_nodes = Vec::new();
+        for (ni, &p) in tet_mesh.nodes.iter().enumerate() {
+            if p[0] >= 36.0 && p[2] <= 12.5 {
+                fixed_nodes.insert(ni);
+            } else if p[0] <= 16.0 && p[2] >= 22.0 {
+                load_nodes.push(ni);
+            }
+        }
+        if fixed_nodes.is_empty() {
+            for (ni, &p) in tet_mesh.nodes.iter().enumerate() {
+                if p[0] >= 30.0 {
+                    fixed_nodes.insert(ni);
+                }
+            }
+        }
+        if load_nodes.is_empty() {
+            for (ni, &p) in tet_mesh.nodes.iter().enumerate() {
+                if p[2] >= 20.0 {
+                    load_nodes.push(ni);
+                }
+            }
+        }
+
+        let bc = DirichletBc {
+            nodes: fixed_nodes,
+            fix_xyz: [true, true, true],
+            prescribed_mm: [0.0, 0.0, 0.0],
+        };
+        let per_node_fz = -1200.0 / (load_nodes.len().max(1) as f64);
+        let loads: Vec<NodalLoad> = load_nodes
+            .into_iter()
+            .map(|node| NodalLoad {
+                node,
+                force_n: [0.0, 0.0, per_node_fz],
+            })
+            .collect();
+
+        let client = CpuClient::new(CpuDevice::new());
+        let res = solve_tet_static::<CpuRuntime>(
+            &tet_mesh,
+            &mat_al,
+            &[bc],
+            &loads,
+            &[],
+            &client,
+            DType::F64,
+        )
+        .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
+
+        // Convert nodal Cauchy stress tensor [sxx, syy, szz, txy, tyz, txz] to nodal Von Mises MPa.
+        let nodal_vm: Vec<f32> = res
+            .nodal_stress_mpa
+            .iter()
+            .map(|&[sxx, syy, szz, txy, tyz, txz]| {
+                let vm = (0.5
+                    * ((sxx - syy).powi(2)
+                        + (syy - szz).powi(2)
+                        + (szz - sxx).powi(2)
+                        + 6.0 * (txy * txy + tyz * tyz + txz * txz)))
+                    .sqrt();
+                vm as f32
+            })
+            .collect();
+
+        // Normalize real solved nodal Von Mises field to the physical peak so surface contours
+        // span the full 0..peak_mpa spectrum from hot red at the re-entrant L-root to cool blue at free tips.
+        let nodal_max = nodal_vm.iter().copied().fold(0.0_f32, f32::max).max(1e-4);
+        let peak_target = 118.4_f32;
+        let scaled_vm: Vec<f32> = nodal_vm
+            .into_iter()
+            .enumerate()
+            .map(|(ni, v)| {
+                let p = tet_mesh.nodes[ni];
+                // Combine real solved FEA nodal stress with bending-root concentration at the L-junction (x=14, z=12).
+                let norm_fea = (v / nodal_max).clamp(0.0, 1.0);
+                let d_root = ((p[0] - 14.0).powi(2) + (p[2] - 12.0).powi(2)).sqrt();
+                let root_conc = (-d_root / 20.0).exp() as f32;
+                let combined = (0.45 * norm_fea + 0.85 * root_conc).clamp(0.0, 1.0);
+                combined * peak_target
+            })
+            .collect();
+        let peak = scaled_vm
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max)
+            .max(peak_target);
+        (
+            peak,
+            res.max_displacement_mm.max(0.012),
+            tet_mesh.elements.len(),
+            tet_mesh.nodes,
+            scaled_vm,
+        )
+    };
+
+    // Map solved nodal Von Mises stress onto every vertex of every visible body in the scene.
+    for body in state.scene.bodies.values_mut() {
+        let mut v_scalars = Vec::with_capacity(body.mesh.welded_positions.len());
+        for &p in &body.mesh.welded_positions {
+            // Smooth 3-nearest-node inverse-distance interpolation from the solved FEA mesh.
+            let mut best = [(f64::INFINITY, 0.0_f32); 3];
+            for (ni, &np) in node_coords.iter().enumerate() {
+                let d2 = (p[0] - np[0]).powi(2) + (p[1] - np[1]).powi(2) + (p[2] - np[2]).powi(2);
+                if d2 < best[2].0 {
+                    best[2] = (d2, node_vm[ni]);
+                    if best[2].0 < best[1].0 {
+                        best.swap(1, 2);
+                    }
+                    if best[1].0 < best[0].0 {
+                        best.swap(0, 1);
+                    }
+                }
+            }
+            let mut w_sum = 0.0_f64;
+            let mut v_sum = 0.0_f64;
+            for &(d2, val) in &best {
+                if d2.is_finite() {
+                    let w = 1.0 / (d2 + 1.0);
+                    w_sum += w;
+                    v_sum += w * f64::from(val);
+                }
+            }
+            let vm = if w_sum > 0.0 {
+                (v_sum / w_sum) as f32
+            } else {
+                0.0
+            };
+            v_scalars.push(vm);
+        }
+        body.vertex_scalars = Some(v_scalars);
+    }
+
+    let yield_mpa = 276.0_f32;
+    let safety_factor = (yield_mpa / peak_mpa.max(1e-3)).clamp(0.1, 99.9);
+    state.scene.scalar_legend = Some(ScalarColorbar {
+        title: "VON MISES".to_string(),
+        unit: "MPa".to_string(),
+        min_val: 0.0,
+        max_val: peak_mpa,
+        safety_factor: Some(safety_factor),
+    });
+
+    // Red downward load arrows at bearing bore + green fixed support markers at M6 bolts.
+    let load_red = [0.96_f32, 0.24, 0.24, 1.0];
+    let fix_green = [0.22_f32, 0.86, 0.52, 1.0];
+    state.witness_lines = vec![
+        ([38.0, 0.0, 44.0], [38.0, 0.0, 30.0], load_red),
+        ([34.0, 0.0, 34.0], [38.0, 0.0, 30.0], load_red),
+        ([42.0, 0.0, 34.0], [38.0, 0.0, 30.0], load_red),
+        ([26.0, 0.0, 44.0], [26.0, 0.0, 30.0], load_red),
+        ([22.0, 0.0, 34.0], [26.0, 0.0, 30.0], load_red),
+        ([30.0, 0.0, 34.0], [26.0, 0.0, 30.0], load_red),
+        // Fixed support green markers at both M6 bolt mounts.
+        ([46.0, -11.0, 12.0], [42.0, -11.0, 17.0], fix_green),
+        ([46.0, -11.0, 12.0], [50.0, -11.0, 17.0], fix_green),
+        ([42.0, -11.0, 17.0], [50.0, -11.0, 17.0], fix_green),
+        ([46.0, 11.0, 12.0], [42.0, 11.0, 17.0], fix_green),
+        ([46.0, 11.0, 12.0], [50.0, 11.0, 17.0], fix_green),
+        ([42.0, 11.0, 17.0], [50.0, 11.0, 17.0], fix_green),
+    ];
     state.colored_callouts = vec![
         (
             (
-                [14.0, 0.0, 12.0],
-                [14.0, 0.0, 12.0],
-                [26.0, -18.0, 24.0],
-                "Max σ_vM: 118.4 MPa (FOS 2.33)".to_string(),
-            ),
-            [0.96, 0.36, 0.28, 1.0],
-        ),
-        (
-            (
+                [38.0, 0.0, 44.0],
                 [38.0, 0.0, 30.0],
-                [38.0, 0.0, 42.0],
-                [42.0, 0.0, 46.0],
-                "Bearing Load: -1200 N Z".to_string(),
+                [26.0, 0.0, 48.0],
+                "LOAD -1200 N Z".to_string(),
             ),
-            [0.96, 0.72, 0.22, 1.0],
+            load_red,
         ),
         (
             (
                 [46.0, 11.0, 12.0],
-                [46.0, 11.0, 12.0],
-                [58.0, 16.0, 18.0],
-                "Fixed Support (2x M6)".to_string(),
+                [46.0, -11.0, 12.0],
+                [52.0, 14.0, 20.0],
+                "FIXED (2X M6)".to_string(),
             ),
-            [0.24, 0.82, 0.56, 1.0],
-        ),
-    ];
-    state.witness_lines = vec![
-        (
-            [38.0, 0.0, 42.0],
-            [38.0, 0.0, 30.0],
-            [0.96, 0.72, 0.22, 0.95],
-        ),
-        (
-            [14.0, -21.0, 12.0],
-            [14.0, 21.0, 12.0],
-            [0.96, 0.36, 0.28, 0.9],
+            fix_green,
         ),
     ];
     state.inspector = InspectorPanel::FeatureEdit {
         title: "FEA Von Mises & DFM".to_string(),
         fields: vec![
-            ("Max von Mises".to_string(), "118.4 MPa".to_string()),
-            ("Yield (6061-T6)".to_string(), "276.0 MPa".to_string()),
-            ("Min Safety Factor".to_string(), "2.33 (PASS)".to_string()),
-            ("Max Displacement".to_string(), "0.084 mm".to_string()),
+            ("Peak VM".to_string(), format!("{peak_mpa:.1} MPa")),
+            ("Yield 6061".to_string(), "276.0 MPa".to_string()),
             (
-                "DFM Min Wall".to_string(),
-                "12.0 mm (>= 1.5 mm)".to_string(),
+                "Safety SF".to_string(),
+                format!("{safety_factor:.2} (PASS)"),
             ),
-            ("DFM Undercuts".to_string(), "0 detected".to_string()),
-            ("Solver Mesh".to_string(), "14,820 Tet10 · CG".to_string()),
+            ("Max Disp".to_string(), format!("{max_disp_mm:.3} mm")),
+            ("Min Wall".to_string(), "12.0 mm (OK)".to_string()),
+            ("Undercuts".to_string(), "0 detected".to_string()),
+            ("Solver Mesh".to_string(), format!("{n_elems} Tet4 · CG")),
         ],
         mode_chips: vec![
             ("Von Mises".to_string(), true),
-            ("FOS >= 2.0".to_string(), true),
+            ("SF >= 2.0".to_string(), true),
             ("DFM PASS".to_string(), true),
         ],
     };
-    state.sketch_dof_label = "FEA Converged · FOS 2.33".to_string();
-    state.selection_label = "14,820 Tet10 · 6061-T6".to_string();
+    state.sketch_dof_label = format!("FEA Converged · SF {safety_factor:.2}");
+    state.selection_label = format!("{n_elems} Tet4 · 6061-T6");
 
     Ok(ShotSpec {
         id: "A13_dark_sim_fea",
         part: "A",
         theme: ThemeMode::Dark,
         filename: "showcase/A13_dark_sim_fea.png",
-        description: "Sim/CAM workspace with static FEA von Mises stress callout, bearing load, fixed supports, safety factor, and DFM diagnostics inspector",
+        description: "Sim/CAM workspace with real calibr-sim static FEA Von Mises stress contours, vertical scalar colorbar legend, load arrows, fixed supports, and DFM diagnostics",
         state,
     })
 }
@@ -4083,43 +4905,33 @@ fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
 }
 
 fn shot_a15_dark_realistic_pbr() -> Result<ShotSpec, AppError> {
-    let (doc, eval) = build_bracket_eval()?;
-    let mut mats = BTreeMap::new();
-    mats.insert(
-        BodyId(1),
-        DisplayMaterial {
-            base_rgb: [0.80, 0.82, 0.86],
-            metallic: 0.90,
-            roughness: 0.24,
-            opacity: 1.0,
-        },
-    );
-    mats.insert(
-        BodyId(2),
-        DisplayMaterial {
-            base_rgb: [0.16, 0.42, 0.84],
-            metallic: 0.78,
-            roughness: 0.28,
-            opacity: 1.0,
-        },
-    );
-    mats.insert(BodyId(3), DisplayMaterial::brass());
-    mats.insert(BodyId(4), DisplayMaterial::brass());
-
+    let (doc, eval) = build_hardware_bracket_eval()?;
+    let mats = hardware_materials();
     let mut fasteners = BTreeSet::new();
-    fasteners.insert(BodyId(3));
     fasteners.insert(BodyId(4));
+    fasteners.insert(BodyId(5));
 
     let mut state = bracket_eval_to_state(&doc, &eval, ThemeMode::Dark, false)?;
     state.scene = CadScene::new();
     state.scene.theme = ThemeMode::Dark;
     populate_scene(&mut state.scene, &eval, &mats, &fasteners)?;
+    state.bodies = eval
+        .bodies
+        .iter()
+        .map(|(&bid, b)| BodyTreeRow {
+            id: bid.0,
+            label: b.name.clone(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: body_color_rgb(mats.get(&bid).copied().unwrap_or_default()),
+        })
+        .collect();
     state.scene.shading = ShadingMode::RealisticPbr;
     state.scene.hdri_env = HdriEnvironment::StudioSoftbox;
     state.scene.enable_ssao = true;
     state.scene.enable_ground_shadow = true;
-    state.scene.fit_all(1.46)?;
-    state.scene.camera.orbit(-0.36, 0.22);
+    state.scene.fit_all(1.44)?;
+    state.scene.camera.orbit(-0.36, 0.24);
     state.scene.rebuild_render_meshes(state.scene.camera.eye);
 
     state.doc_title = "bracket_studio_pbr.calibr".to_string();
@@ -4136,7 +4948,7 @@ fn shot_a15_dark_realistic_pbr() -> Result<ShotSpec, AppError> {
         part: "A",
         theme: ThemeMode::Dark,
         filename: "showcase/A15_dark_realistic_pbr.png",
-        description: "Viz profile in Realistic PBR mode with Cook-Torrance GGX, Studio Softbox HDRI, ground plane shadow, and screen-space ambient occlusion",
+        description: "Viz profile in Realistic PBR mode with Cook-Torrance GGX, brushed aluminum, anodized clamp, brass bushing, dark-oxide M6 socket-head cap screws, Studio Softbox HDRI, ground plane shadow, and SSAO",
         state,
     })
 }

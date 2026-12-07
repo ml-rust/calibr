@@ -50,7 +50,11 @@ pub fn Inspector() -> Element {
                             for (idx, (label, val)) in fields.iter().enumerate() {
                                 div {
                                     key: "field-{idx}-{label}",
-                                    class: "field-row",
+                                    class: if label.len() + val.len() > 21 || val.len() > 13 {
+                                        "field-row field-stacked"
+                                    } else {
+                                        "field-row"
+                                    },
                                     span { class: "field-label", "{label}" }
                                     input {
                                         class: "field-input",

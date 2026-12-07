@@ -29,9 +29,9 @@ pub const TOP_BAR_ROW1_PX: u32 = 38;
 /// Tool-strip Row 2 height in logical pixels.
 pub const TOOL_STRIP_ROW2_PX: u32 = 36;
 /// Left sidebar dock width in logical pixels when open.
-pub const LEFT_DOCK_WIDTH_PX: u32 = 244;
+pub const LEFT_DOCK_WIDTH_PX: u32 = 196;
 /// Contextual right inspector dock width in logical pixels when active.
-pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 260;
+pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 204;
 /// Bottom status strip height in logical pixels when visible.
 pub const STATUS_BAR_HEIGHT_PX: u32 = 28;
 

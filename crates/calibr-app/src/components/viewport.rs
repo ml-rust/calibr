@@ -17,7 +17,7 @@ use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
-    StudioState, WorkspaceMode,
+    StudioState, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
@@ -50,6 +50,29 @@ fn export_ext_for_format(fmt: &str) -> &'static str {
         "DXF" => "dxf",
         "SVG" => "svg",
         _ => "step",
+    }
+}
+
+fn mode_pill_label(
+    workspace: WorkspaceMode,
+    profile: WorkspaceProfile,
+    shading: ShadingMode,
+    tool: CadIcon,
+) -> String {
+    if workspace == WorkspaceMode::Drawing {
+        "Drawing · ISO A3".to_string()
+    } else if profile == WorkspaceProfile::Maker {
+        "Maker · Shapes".to_string()
+    } else if shading == ShadingMode::RealisticPbr {
+        "Studio PBR · ACES".to_string()
+    } else if workspace == WorkspaceMode::Assembly {
+        "Assembly · Mates".to_string()
+    } else if workspace == WorkspaceMode::SheetMetal {
+        "Sheet Metal · Bend".to_string()
+    } else if workspace == WorkspaceMode::Sim {
+        "Sim FEA · Von Mises".to_string()
+    } else {
+        format!("{tool:?}")
     }
 }
 
@@ -112,6 +135,8 @@ pub fn Viewport() -> Element {
         pick_hits_len,
         isolated_body,
         workspace,
+        active_profile,
+        has_drawing_sheet,
         drafting_bar_visible,
         drafting_input,
         paper_sheets,
@@ -144,6 +169,8 @@ pub fn Viewport() -> Element {
             app.last_pick_hits.len(),
             app.isolated_body,
             app.workspace,
+            app.active_profile,
+            app.scene.drawing_sheet.is_some(),
             app.is_drafting_bar_visible(),
             app.drafting_command_input.clone(),
             app.paper_sheets.clone(),
@@ -349,7 +376,7 @@ pub fn Viewport() -> Element {
                     if let Some(tool) = active_tool {
                         div { class: "hud-pill accent",
                             CadIconSvg { icon: tool, size: 14 }
-                            span { "{tool:?}" }
+                            span { "{mode_pill_label(workspace, active_profile, shading, tool)}" }
                         }
                     }
                     if let Some(summary) = mass_summary {
@@ -984,14 +1011,16 @@ pub fn Viewport() -> Element {
 
             // 2D Paper-Space Frame Overlay & Interactive Sheet Layout Tabs (`Drawing` mode)
             if !zen_mode && workspace == WorkspaceMode::Drawing {
-                div { class: "paper-space-frame",
-                    div { class: "paper-space-border",
-                        div { class: "paper-title-block",
-                            span { class: "paper-title-main",
-                                "{paper_sheets.get(active_sheet_index).map_or(\"Sheet 1\", String::as_str)}"
-                            }
-                            span { class: "paper-title-meta mono",
-                                "{doc_title} · 1:1 · {unit_label} · Third-Angle"
+                if !has_drawing_sheet {
+                    div { class: "paper-space-frame",
+                        div { class: "paper-space-border",
+                            div { class: "paper-title-block",
+                                span { class: "paper-title-main",
+                                    "{paper_sheets.get(active_sheet_index).map_or(\"Sheet 1\", String::as_str)}"
+                                }
+                                span { class: "paper-title-meta mono",
+                                    "{doc_title} · 1:1 · {unit_label} · Third-Angle"
+                                }
                             }
                         }
                     }

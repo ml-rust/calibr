@@ -19,7 +19,7 @@ use serde::Serialize;
 )]
 struct Cli {
     /// Output directory where showcase/*.png, verify/*.png, and manifest.json are written.
-    #[arg(long, default_value = "calibr-screenshots-out")]
+    #[arg(long, alias = "out", default_value = "calibr-screenshots-out")]
     out_dir: PathBuf,
 
     /// Output image width in pixels.
@@ -30,8 +30,8 @@ struct Cli {
     #[arg(long, default_value_t = 900)]
     height: u32,
 
-    /// Optional shot ID prefix filter (for example `A01` or `B01`).
-    #[arg(long)]
+    /// Optional comma-separated shot ID prefix filter (for example `A01,B01,A10`).
+    #[arg(long, alias = "only")]
     filter: Option<String>,
 }
 
@@ -59,10 +59,15 @@ fn run(cli: Cli) -> Result<(), AppError> {
     let mut entries = Vec::new();
 
     for shot in all {
-        if let Some(prefix) = &cli.filter
-            && !shot.id.starts_with(prefix.as_str())
-        {
-            continue;
+        if let Some(filter_str) = &cli.filter {
+            let matches = filter_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .any(|prefix| shot.id.starts_with(prefix));
+            if !matches {
+                continue;
+            }
         }
 
         let (png_bytes, metrics) = render_state_png(&shot.state, cli.width, cli.height)?;

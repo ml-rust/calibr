@@ -163,6 +163,87 @@ impl Default for DisplayMaterial {
     }
 }
 
+/// Scalar field legend metadata for FEA stress or displacement contour plots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScalarColorbar {
+    /// Header title (for example `"VON MISES"`).
+    pub title: String,
+    /// Engineering unit label (for example `"MPa"`).
+    pub unit: String,
+    /// Lower bound mapped to cool blue (`0.0`).
+    pub min_val: f32,
+    /// Upper bound mapped to hot red (`1.0`).
+    pub max_val: f32,
+    /// Optional minimum safety factor badge (`SF`).
+    pub safety_factor: Option<f32>,
+}
+
+/// Linear, diameter, or radius dimension drawn inside a 2D orthographic drawing view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingDim2d {
+    /// First witness anchor in view-local mm.
+    pub a_mm: [f64; 2],
+    /// Second witness anchor in view-local mm.
+    pub b_mm: [f64; 2],
+    /// Dimension line offset or leader elbow point in view-local mm.
+    pub dim_pt_mm: [f64; 2],
+    /// Formatted engineering dimension text (for example `"80.0"`, `"Ø16.0"`, `"R6.0"`).
+    pub label: String,
+    /// Draws a single leader arrow from `a_mm` to `dim_pt_mm` when `true`, or a dual-arrow linear dimension when `false`.
+    pub is_leader: bool,
+}
+
+/// Projected 2D view placed on a paper-space engineering drawing sheet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingViewRender {
+    /// View title printed below the view (for example `"FRONT"`, `"TOP"`, `"RIGHT"`, `"ISO"`).
+    pub label: String,
+    /// Normalized placement box `[x0, y0, x1, y1]` inside the sheet drawing frame (`0.0..=1.0`).
+    pub rect_norm: [f32; 4],
+    /// Solid visible outline segments in view-local mm.
+    pub visible_segments: Vec<([f64; 2], [f64; 2])>,
+    /// Dashed hidden-line segments in view-local mm.
+    pub hidden_segments: Vec<([f64; 2], [f64; 2])>,
+    /// Dash-dot chain centerline segments in view-local mm.
+    pub center_segments: Vec<([f64; 2], [f64; 2])>,
+    /// View-local axis-aligned bounds `(min_xy, max_xy)` in mm.
+    pub bounds_mm: ([f64; 2], [f64; 2]),
+    /// Engineering dimension annotations in view-local mm.
+    pub dimensions: Vec<DrawingDim2d>,
+    /// Whether this view participates in the shared orthographic scale (`false` for reference ISO).
+    pub use_shared_scale: bool,
+}
+
+/// ISO A3 engineering drawing title block metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingTitleBlock {
+    /// Part or assembly drawing title.
+    pub title: String,
+    /// Material specification.
+    pub material: String,
+    /// Drawing scale string (for example `"1:1"`).
+    pub scale: String,
+    /// Drawing unit string (for example `"MM"`).
+    pub units: String,
+    /// Revision code (for example `"A"`).
+    pub rev: String,
+    /// Sheet pagination (for example `"1/1"`).
+    pub sheet: String,
+    /// Draws third-angle projection symbol when `true`.
+    pub third_angle: bool,
+}
+
+/// Complete 2D orthographic multi-view engineering drawing sheet rendered in paper space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingSheetRender {
+    /// Ordered projected views on the sheet.
+    pub views: Vec<DrawingViewRender>,
+    /// Bottom-right ISO title block.
+    pub title_block: DrawingTitleBlock,
+    /// Extra bottom margin in logical pixels reserved for UI sheet tabs and command bar.
+    pub bottom_inset_px: f32,
+}
+
 /// Tessellated B-Rep solid or open surface body stored inside a [`CadScene`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneBody {
@@ -186,6 +267,8 @@ pub struct SceneBody {
     pub open_boundary_edges: Vec<([f64; 3], [f64; 3])>,
     /// Smooth same-face periodic UV seam edges omitted from display edges.
     pub seam_edges: BTreeSet<EdgeId>,
+    /// Optional per-vertex scalar field (parallel to `mesh.welded_positions`) for FEA contour shading.
+    pub vertex_scalars: Option<Vec<f32>>,
 }
 
 impl SceneBody {
@@ -260,6 +343,10 @@ pub struct CadScene {
     pub enable_ssao: bool,
     /// Enables soft directional ground-plane shadow attenuation on the `z = 0` plane.
     pub enable_ground_shadow: bool,
+    /// Optional FEA scalar contour colorbar legend.
+    pub scalar_legend: Option<ScalarColorbar>,
+    /// Optional 2D orthographic multi-view engineering drawing sheet rendered in paper space.
+    pub drawing_sheet: Option<DrawingSheetRender>,
 }
 
 impl Default for CadScene {
@@ -289,6 +376,8 @@ impl CadScene {
             hdri_env: HdriEnvironment::StudioSoftbox,
             enable_ssao: false,
             enable_ground_shadow: false,
+            scalar_legend: None,
+            drawing_sheet: None,
         }
     }
 
@@ -331,6 +420,7 @@ impl CadScene {
                 is_fastener,
                 open_boundary_edges,
                 seam_edges,
+                vertex_scalars: None,
             },
         );
         Ok(())

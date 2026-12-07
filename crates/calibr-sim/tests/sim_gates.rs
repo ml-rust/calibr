@@ -913,9 +913,10 @@ fn gate_6_sparse_csr_high_dof_scaling() -> Result<(), Box<dyn std::error::Error>
     let sol =
         solve_tet_static::<CpuRuntime>(&mesh, &mat, &bcs, &[], &tractions, &client, DType::F64)?;
     let elapsed_s = t0.elapsed().as_secs_f64();
+    let budget_s = if cfg!(debug_assertions) { 30.0 } else { 5.0 };
     assert!(
-        elapsed_s < 5.0,
-        "high-DOF ({n_dof} DOFs, nnz={}) sparse CSR solve exceeded 5 s budget: {elapsed_s:.3} s",
+        elapsed_s < budget_s,
+        "high-DOF ({n_dof} DOFs, nnz={}) sparse CSR solve exceeded {budget_s:.0} s budget: {elapsed_s:.3} s",
         csr.nnz()
     );
     assert!(

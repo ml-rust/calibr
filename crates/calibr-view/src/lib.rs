@@ -35,7 +35,8 @@ pub use pbr::{
 };
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
-    CadScene, DiffTag, DisplayMaterial, HoverState, SceneBody, SelectionState, ShadingMode,
+    CadScene, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
+    DrawingViewRender, HoverState, ScalarColorbar, SceneBody, SelectionState, ShadingMode,
 };
 pub use section::{
     ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,

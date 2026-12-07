@@ -19,6 +19,29 @@ fn next_nav_preset(current: NavPreset) -> NavPreset {
     all[(idx + 1) % all.len()]
 }
 
+fn compact_timeline_label(label: &str, max_chars: usize) -> String {
+    let trimmed = label.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    // Drop parenthetical detail first (e.g. "Clamp Mount A (M6)" -> "Clamp Mount A").
+    if let Some((base, _)) = trimmed.split_once(" (") {
+        let base_t = base.trim();
+        if base_t.chars().count() <= max_chars {
+            return base_t.to_string();
+        }
+    }
+    let budget = max_chars.saturating_sub(3);
+    let prefix: String = trimmed.chars().take(budget).collect();
+    // Prefer breaking on a word boundary when near the end.
+    let cut = prefix
+        .rfind(' ')
+        .filter(|&i| i >= budget / 2)
+        .map_or(prefix.as_str(), |i| &prefix[..i])
+        .trim_end();
+    format!("{cut}...")
+}
+
 /// Bottom studio status strip (`28 px`).
 #[component]
 pub fn StatusBar() -> Element {
@@ -109,7 +132,7 @@ pub fn StatusBar() -> Element {
             }
 
             div { class: "status-center",
-                for feat in features.iter().take(7) {
+                for feat in features.iter().take(4) {
                     span {
                         key: "tl-{feat.id}",
                         class: {
@@ -122,8 +145,16 @@ pub fn StatusBar() -> Element {
                             }
                             cls
                         },
+                        title: "{feat.label}",
                         CadIconSvg { icon: feat.icon, size: 11 }
-                        span { "{feat.label}" }
+                        span { class: "timeline-chip-label", "{compact_timeline_label(&feat.label, 14)}" }
+                    }
+                }
+                if features.len() > 4 {
+                    span {
+                        class: "timeline-chip mono",
+                        title: "{features.len()} total features",
+                        "+{features.len() - 4}"
                     }
                 }
             }

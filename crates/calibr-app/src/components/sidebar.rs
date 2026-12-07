@@ -88,7 +88,7 @@ pub fn Sidebar() -> Element {
                                     }
                                     sync_bridge(&bridge.read(), &app);
                                 },
-                                "Solid / Hole (H)"
+                                "Solid/Hole (H)"
                             }
                             button {
                                 class: "maker-action-btn",
@@ -100,7 +100,7 @@ pub fn Sidebar() -> Element {
                                     }
                                     sync_bridge(&bridge.read(), &app);
                                 },
-                                "Group (Ctrl+G)"
+                                "Group (^G)"
                             }
                             button {
                                 class: "maker-action-btn",

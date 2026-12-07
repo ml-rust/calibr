@@ -8,18 +8,23 @@ pub mod screenshots;
 pub mod state;
 pub mod viewport_bridge;
 
-pub use components::{BrandMark, CadIcon, CadIconSvg, RootApp, StudioRoot, StudioRootProps};
+pub use components::{
+    BrandMark, CadIcon, CadIconSvg, CopilotDrawer, RootApp, StudioRoot, StudioRootProps,
+};
 pub use document::{
-    CommandHistory, export_file_dialog, has_native_file_dialog, open_file_dialog, save_file_dialog,
+    CommandHistory, export_file_dialog, export_scene_with_eval_and_meshes, has_native_file_dialog,
+    open_file_dialog, save_file_dialog,
 };
 pub use error::AppError;
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{render_state_png, render_state_rgba8};
 pub use state::{
-    BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState, DimHudState,
-    DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
-    InspectorPanel, LayoutMetrics, MakerShapeKind, ParamRow, SimSetupState, StudioState,
-    WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile,
+    ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ContextMenuState,
+    CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState, CopilotTab,
+    DimHudState, DraftingCommand, FeatureTreeRow, FilePromptMode, FilePromptState,
+    InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind, ParamRow, SimSetupState,
+    StudioState, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
+    palette_items_for_profile,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

@@ -31,6 +31,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::CstDiff { .. } => "CST Revision Diff".to_string(),
         InspectorPanel::ModelStoreDrawer { .. } => "Topology & Store".to_string(),
         InspectorPanel::SimSetup => "FEA Simulation Setup".to_string(),
+        InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -532,6 +533,71 @@ pub fn Inspector() -> Element {
                                         sync_bridge(&bridge.read(), &app);
                                     },
                                     "Run FEA"
+                                }
+                            }
+                        }
+                    },
+                    InspectorPanel::SurfaceKnit {
+                        free_edges,
+                        tolerance_mm,
+                        open_body_count,
+                    } => rsx! {
+                        div { class: "inspector-card",
+                            div { class: "field-row",
+                                span { class: "field-label", "Open Shells" }
+                                span { class: "field-value mono", "{open_body_count}" }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Free Edges" }
+                                span { class: "field-value mono", "{free_edges}" }
+                            }
+                            div { class: "field-row",
+                                span { class: "field-label", "Heal Tol (mm)" }
+                                input {
+                                    class: "field-input",
+                                    r#type: "text",
+                                    value: "{tolerance_mm:.4}",
+                                    oninput: move |evt: FormEvent| {
+                                        if let Ok(v) = evt.value().trim().parse::<f64>()
+                                            && v > 0.0
+                                            && let InspectorPanel::SurfaceKnit {
+                                                ref mut tolerance_mm,
+                                                ..
+                                            } = state.write().inspector
+                                        {
+                                            *tolerance_mm = v;
+                                        }
+                                    },
+                                }
+                            }
+                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                                button {
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let tol = match app.inspector {
+                                            InspectorPanel::SurfaceKnit { tolerance_mm, .. } => {
+                                                tolerance_mm
+                                            }
+                                            _ => 0.01,
+                                        };
+                                        if let Err(err) = app.surface_knit(tol) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Knit to Solid"
+                                }
+                                button {
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.surface_thicken(2.0) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Thicken"
                                 }
                             }
                         }

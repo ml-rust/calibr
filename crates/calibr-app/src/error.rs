@@ -37,6 +37,14 @@ pub enum AppError {
     #[error("NURBS error: {0}")]
     Nurbs(#[from] cadr::nurbs::NurbsError),
 
+    /// Underlying `cadr` half-edge mesh processing or B-Rep conversion error.
+    #[error("mesh error: {0}")]
+    Mesh(#[from] cadr::mesh::MeshError),
+
+    /// Parametric AI command, diff, or diagnostic error.
+    #[error("AI error: {0}")]
+    Ai(#[from] calibr::ai::AiError),
+
     /// Filesystem read or write error.
     #[error("filesystem I/O error: {0}")]
     StdIo(#[from] std::io::Error),

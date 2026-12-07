@@ -25,6 +25,7 @@ pub fn TopBar() -> Element {
         active_profile,
         theme,
         zen_mode,
+        copilot_open,
     ) = {
         let app = state.read();
         (
@@ -37,6 +38,7 @@ pub fn TopBar() -> Element {
             app.active_profile,
             app.theme,
             app.zen_mode,
+            app.copilot.open,
         )
     };
     let display_title = if is_dirty {
@@ -125,6 +127,14 @@ pub fn TopBar() -> Element {
                     CadIconSvg { icon: CadIcon::Search, size: 13 }
                     span { "Commands..." }
                     span { class: "kbd-chip", "Ctrl+K" }
+                }
+                button {
+                    class: if copilot_open { "cmd-pill active" } else { "cmd-pill" },
+                    title: "Toggle AI Copilot Drawer",
+                    onclick: move |_| {
+                        state.write().toggle_copilot();
+                    },
+                    span { "Copilot" }
                 }
                 button {
                     class: "icon-btn",

@@ -10,8 +10,9 @@ use blitz_dom::node::ComputedStyles;
 use calibr::model::LifecycleState;
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind};
 use calibr::view::{
-    CadScene, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive, OverlayScene,
-    RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline, render_scene,
+    CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive,
+    OverlayScene, RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline,
+    gizmo_handles_to_overlay_lines, render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -81,6 +82,8 @@ pub struct ViewportSnapshot {
     pub witness_lines: Vec<([f64; 3], [f64; 3], [f32; 4])>,
     /// Active 3D world-space colored overlay lines (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
+    /// Active pickable 3D direct-manipulation gizmo handles rendered into viewport overlays.
+    pub gizmo_handles: Vec<GizmoHandle>,
     /// Monotonic revision counter bumped on every visual change.
     pub scene_revision: u64,
     /// Monotonic revision counter bumped when 2D sketch/overlay geometry changes.
@@ -108,6 +111,7 @@ impl ViewportSnapshot {
             colored_callouts: state.colored_callouts.clone(),
             witness_lines: state.witness_lines.clone(),
             overlay_3d_lines: state.overlay_3d_lines.clone(),
+            gizmo_handles: state.active_gizmo_handles.clone(),
             scene_revision: state.scene_revision,
             sketch_revision: state.sketch_revision,
         }
@@ -218,6 +222,21 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
         }
     }
 
+    for g_line in gizmo_handles_to_overlay_lines(&snap.gizmo_handles) {
+        if let (Some(pa), Some(pb)) = (
+            snap.scene.camera.project_point(g_line.start, vp_w, vp_h),
+            snap.scene.camera.project_point(g_line.end, vp_w, vp_h),
+        ) {
+            combined.push(OverlayPrimitive::Line {
+                start: [pa[0], pa[1]],
+                end: [pb[0], pb[1]],
+                color: g_line.color,
+                width: 2.0,
+                dashed: false,
+            });
+        }
+    }
+
     let callout_col = vp_pal.text_fg;
     for (wa, wb, wt, label) in &snap.world_callouts {
         if let (Some(pa), Some(pb), Some(pt)) = (
@@ -265,6 +284,14 @@ fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
             start: wa,
             end: wb,
             color,
+        });
+    }
+
+    for g_line in gizmo_handles_to_overlay_lines(&snap.gizmo_handles) {
+        lines.push(GpuOverlayLine3d {
+            start: g_line.start,
+            end: g_line.end,
+            color: g_line.color,
         });
     }
 

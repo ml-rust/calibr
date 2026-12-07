@@ -52,11 +52,65 @@ const MAKER_TOOLS: &[&[ToolSpec]] = &[
             flyout: true,
         },
     ],
-    &[ToolSpec {
-        icon: CadIcon::Export,
-        label: "Export 3MF/STL",
-        flyout: false,
-    }],
+    &[
+        ToolSpec {
+            icon: CadIcon::Export,
+            label: "Send to Slicer",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Export,
+            label: "Export 3MF/STL",
+            flyout: false,
+        },
+    ],
+];
+
+const MESH_TOOLS: &[&[ToolSpec]] = &[
+    &[
+        ToolSpec {
+            icon: CadIcon::MoveFace,
+            label: "Move",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Layers,
+            label: "Copy",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Measure,
+            label: "Scale",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Section,
+            label: "Plane Cut",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::Spline,
+            label: "Smooth",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Heal,
+            label: "Repair",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Trim,
+            label: "Decimate",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Part,
+            label: "Convert to B-Rep",
+            flyout: false,
+        },
+    ],
 ];
 
 const DRAFTING_2D_TOOLS: &[&[ToolSpec]] = &[
@@ -301,6 +355,59 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 ToolSpec {
                     icon: CadIcon::Export,
                     label: "Export",
+                    flyout: false,
+                },
+            ],
+        ],
+        WorkspaceMode::Surface => &[
+            &[
+                ToolSpec {
+                    icon: CadIcon::Spline,
+                    label: "Loft Surface",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Extrude,
+                    label: "Sweep Surface",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Layers,
+                    label: "Boundary Fill",
+                    flyout: false,
+                },
+            ],
+            &[
+                ToolSpec {
+                    icon: CadIcon::Trim,
+                    label: "Trim",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Extend,
+                    label: "Extend",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Heal,
+                    label: "Knit to Solid",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Shell,
+                    label: "Thicken",
+                    flyout: false,
+                },
+            ],
+            &[
+                ToolSpec {
+                    icon: CadIcon::Inspect,
+                    label: "Zebra",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Measure,
+                    label: "Curvature",
                     flyout: false,
                 },
             ],
@@ -628,6 +735,58 @@ pub fn execute_toolbar_action(
             app.toast = Some((false, "Select a .step file to import and heal".to_string()));
         }
 
+        // --- Surface Workspace (Phase 15.3) ---
+        "Loft Surface" => {
+            let _ = app.surface_loft()?;
+        }
+        "Sweep Surface" => {
+            let _ = app.surface_sweep()?;
+        }
+        "Boundary Fill" => {
+            let _ = app.surface_boundary_fill()?;
+        }
+        "Knit to Solid" => {
+            app.open_surface_knit_inspector(0.01);
+        }
+        "Thicken" => {
+            let _ = app.surface_thicken(2.0)?;
+        }
+        "Curvature" => {
+            app.toggle_curvature_shading();
+        }
+
+        // --- Mesh / Scan-to-CAD Toolbar (Phase 14.3) ---
+        "Move" if !app.mesh_bodies.is_empty() => {
+            app.mesh_move([10.0, 0.0, 0.0])?;
+        }
+        "Copy" if !app.mesh_bodies.is_empty() => {
+            let _ = app.mesh_copy()?;
+        }
+        "Scale" if !app.mesh_bodies.is_empty() => {
+            app.mesh_scale([1.1, 1.1, 1.1])?;
+        }
+        "Plane Cut" if !app.mesh_bodies.is_empty() => {
+            app.mesh_plane_cut([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?;
+        }
+        "Smooth" if !app.mesh_bodies.is_empty() => {
+            app.mesh_smooth(3)?;
+        }
+        "Repair" if !app.mesh_bodies.is_empty() => {
+            let _ = app.mesh_repair()?;
+        }
+        "Decimate" if !app.mesh_bodies.is_empty() => {
+            let _ = app.mesh_decimate(0.5)?;
+        }
+        "Convert to B-Rep" if !app.mesh_bodies.is_empty() => {
+            let _ = app.mesh_convert_to_brep()?;
+        }
+
+        // --- Slicer / Maker Ergonomics (Phase 16.3) ---
+        "Send to Slicer" => {
+            let out_path = std::env::temp_dir().join("calibr_slicer_export.3mf");
+            let _ = app.send_to_slicer_3mf(&out_path)?;
+        }
+
         // --- Sketch & Drafting 2D ---
         "Line" => {
             app.sketch_add_line(30.0)?;
@@ -645,10 +804,21 @@ pub fn execute_toolbar_action(
             app.sketch_add_spline()?;
         }
         "Trim" => {
-            app.sketch_trim()?;
+            if app.workspace == WorkspaceMode::Surface {
+                app.toast = Some((
+                    false,
+                    "Surface Trim ready (select target & tool surfaces)".to_string(),
+                ));
+            } else {
+                app.sketch_trim()?;
+            }
         }
         "Extend" => {
-            app.sketch_extend()?;
+            if app.workspace == WorkspaceMode::Surface {
+                let _ = app.surface_extend(10.0)?;
+            } else {
+                app.sketch_extend()?;
+            }
         }
         "Offset" => {
             app.sketch_offset(4.0)?;
@@ -767,12 +937,21 @@ pub fn execute_toolbar_action(
 pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
-    let (workspace, active_profile, active_tool) = {
+    let (workspace, active_profile, active_tool, has_mesh_bodies) = {
         let app = state.read();
-        (app.workspace, app.active_profile, app.active_tool)
+        (
+            app.workspace,
+            app.active_profile,
+            app.active_tool,
+            !app.mesh_bodies.is_empty(),
+        )
     };
 
-    let groups = tools_for_profile_and_workspace(active_profile, workspace);
+    let groups = if has_mesh_bodies && workspace == WorkspaceMode::Part {
+        MESH_TOOLS
+    } else {
+        tools_for_profile_and_workspace(active_profile, workspace)
+    };
 
     rsx! {
         div { class: "tool-strip",

@@ -43,6 +43,7 @@ fn map_mouse_button(btn: Option<MouseButton>) -> Option<NavMouseButton> {
 
 fn export_ext_for_format(fmt: &str) -> &'static str {
     match fmt {
+        "IGES" | "IGES 5.3" | "IGS" => "igs",
         "STL" => "stl",
         "3MF" => "3mf",
         "OBJ" => "obj",
@@ -199,25 +200,55 @@ pub fn Viewport() -> Element {
                         alt: mods_in.alt(),
                         meta: mods_in.meta(),
                     };
+                    let mut consumed = false;
                     let action = {
                         let mut app = state.write();
                         app.context_menu = None;
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
-                        map_mouse_button(btn)
-                            .and_then(|nb| app.nav_preset.resolve_drag(nb, nav_mods))
+                        if btn == Some(MouseButton::Primary)
+                            && (app.begin_gizmo_drag(coords.x, coords.y)
+                                || app.sketch_pointer_down(coords.x, coords.y))
+                        {
+                            consumed = true;
+                            sync_bridge(&bridge.read(), &app);
+                            None
+                        } else {
+                            map_mouse_button(btn)
+                                .and_then(|nb| app.nav_preset.resolve_drag(nb, nav_mods))
+                        }
                     };
-                    drag.set(PointerDragState {
-                        action,
-                        button: btn,
-                        last_x: coords.x,
-                        last_y: coords.y,
-                        moved_px: 0.0,
-                    });
+                    if consumed {
+                        drag.set(PointerDragState::default());
+                    } else {
+                        drag.set(PointerDragState {
+                            action,
+                            button: btn,
+                            last_x: coords.x,
+                            last_y: coords.y,
+                            moved_px: 0.0,
+                        });
+                    }
                 },
                 onmousemove: move |evt| {
                     let coords = evt.element_coordinates();
+                    let gizmo_or_sketch_active = {
+                        let app = state.read();
+                        app.active_gizmo_drag.is_some() || !app.sketch_scribble_points.is_empty()
+                    };
+                    if gizmo_or_sketch_active {
+                        let mut app = state.write();
+                        if app.active_gizmo_drag.is_some() {
+                            app.update_gizmo_drag(coords.x, coords.y);
+                            sync_bridge(&bridge.read(), &app);
+                            return;
+                        }
+                        if app.sketch_pointer_move(coords.x, coords.y) {
+                            sync_bridge(&bridge.read(), &app);
+                            return;
+                        }
+                    }
                     let cur = *drag.read();
                     if let Some(action) = cur.action {
                         let dx = coords.x - cur.last_x;
@@ -269,6 +300,20 @@ pub fn Viewport() -> Element {
                 onmouseup: move |evt| {
                     let cur = *drag.read();
                     drag.set(PointerDragState::default());
+                    {
+                        let mut app = state.write();
+                        if app.active_gizmo_drag.is_some() {
+                            if let Err(err) = app.commit_gizmo_drag() {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                            return;
+                        }
+                        if app.sketch_pointer_up() {
+                            sync_bridge(&bridge.read(), &app);
+                            return;
+                        }
+                    }
                     if cur.moved_px < 4.0 {
                         let coords = evt.element_coordinates();
                         if cur.button == Some(MouseButton::Primary) {
@@ -297,19 +342,32 @@ pub fn Viewport() -> Element {
                                     .next()
                                     .map(|&(_, f)| f)
                             });
+                            let edge_id = app.scene.hover.edge_id.or_else(|| {
+                                app.scene
+                                    .selection
+                                    .selected_edges
+                                    .iter()
+                                    .next()
+                                    .map(|&(_, e)| e)
+                            });
                             app.context_menu = Some(ContextMenuState {
                                 x: coords.x,
                                 y: coords.y,
                                 body_id,
                                 face_id,
+                                edge_id,
                             });
                             sync_bridge(&bridge.read(), &app);
                         }
                     }
                 },
                 onwheel: move |evt| {
-                    let delta_y = evt.delta().strip_units().y;
-                    let alt = evt.modifiers().alt();
+                    let wheel = evt.delta().strip_units();
+                    let delta_x = wheel.x;
+                    let delta_y = wheel.y;
+                    let mods = evt.modifiers();
+                    let alt = mods.alt();
+                    let ctrl = mods.ctrl() || mods.meta();
                     let coords = evt.element_coordinates();
                     let mut app = state.write();
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
@@ -319,6 +377,12 @@ pub fn Viewport() -> Element {
                     if (alt || app.context_menu.is_some()) && app.last_pick_hits.len() > 1 {
                         let step = if delta_y >= 0.0 { 1 } else { -1 };
                         app.cycle_select_other(step);
+                        sync_bridge(&bridge.read(), &app);
+                        return;
+                    }
+                    // Route two-finger trackpad scroll deltas to pan when Trackpad preset is active.
+                    if app.nav_preset.bindings().two_finger_pan && !ctrl && !alt {
+                        app.pan_by(-delta_x, -delta_y);
                         sync_bridge(&bridge.read(), &app);
                         return;
                     }
@@ -452,42 +516,124 @@ pub fn Viewport() -> Element {
                 }
             }
 
-            // Right-Mouse-Button (RMB) Context Menu
+            // Selection-Adaptive Right-Mouse-Button (RMB) Context Menu
             if let Some(menu) = context_menu {
                 div {
                     class: "context-menu",
                     style: format!("left: {:.0}px; top: {:.0}px;", menu.x, menu.y),
-                    button {
-                        class: "context-menu-item",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.context_menu = None;
-                            app.open_feature_inspector();
-                        },
-                        "Edit Feature"
-                    }
-                    button {
-                        class: "context-menu-item",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.context_menu = None;
-                            app.set_workspace(WorkspaceMode::Sketch);
-                            app.bump_sketch_revision();
-                            app.toast = Some((false, "New sketch started on picked face".to_string()));
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "New Sketch on Face"
-                    }
-                    button {
-                        class: "context-menu-item",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.context_menu = None;
-                            app.active_tool = Some(CadIcon::Measure);
-                            let label = app.live_mass_props_label();
-                            app.toast = Some((false, format!("Measure: {label}")));
-                        },
-                        "Measure"
+                    if menu.face_id.is_some() {
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                app.refresh_gizmo_handles();
+                                app.start_direct_edit();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Push/Pull"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                if let Err(err) = app.start_sketch_on_selected_face() {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Sketch on Face"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                if let Err(err) = app.append_shell_feature(2.0) {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Shell"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                if let Err(err) = app.append_draft_feature(2.0) {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Draft"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                app.open_feature_inspector();
+                            },
+                            "Delete Face"
+                        }
+                    } else if menu.edge_id.is_some() {
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                if let Err(err) = app.append_fillet_feature(2.0) {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Fillet (G1 Chain)"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                if let Err(err) = app.append_chamfer_feature(1.5) {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Chamfer"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                let _ = app.run_live_measure();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Measure"
+                        }
+                    } else {
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                let _ = app.start_sketch_on_selected_face();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "New Sketch"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.context_menu = None;
+                                let _ = app.fit_all();
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Fit View"
+                        }
                     }
                     if let Some(bid) = menu.body_id {
                         button {
@@ -887,7 +1033,7 @@ pub fn Viewport() -> Element {
                         }
                         div { class: "modal-body",
                             div { class: "chip-row",
-                                for fmt in ["STEP AP242", "STL", "3MF", "OBJ", "GLB", "DXF", "SVG"] {
+                                for fmt in ["STEP AP242", "IGES 5.3", "STL", "3MF", "OBJ", "GLB", "DXF", "SVG"] {
                                     button {
                                         key: "exp-{fmt}",
                                         class: if active_format == fmt {

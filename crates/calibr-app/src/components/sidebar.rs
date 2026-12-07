@@ -173,11 +173,38 @@ pub fn Sidebar() -> Element {
                                 if feat.has_error {
                                     span { class: "tree-badge-err", "ERR" }
                                 }
+                                button {
+                                    class: "icon-btn",
+                                    title: "Set Rollback Here",
+                                    onclick: {
+                                        let fid = calibr::model::FeatureId(feat.id);
+                                        let is_here = rollback_index == Some(idx);
+                                        move |evt| {
+                                            evt.stop_propagation();
+                                            let mut app = state.write();
+                                            let target = if is_here { None } else { Some(fid) };
+                                            if let Err(err) = app.set_rollback_cursor(target) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                    "⤓"
+                                }
                             }
                             if rollback_index == Some(idx) {
-                                div { class: "rollback-bar",
+                                button {
+                                    class: "rollback-bar",
+                                    title: "Click to clear rollback cursor",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.set_rollback_cursor(None) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
                                     div { class: "rollback-line" }
-                                    span { class: "rollback-tag", "Rollback" }
+                                    span { class: "rollback-tag", "Rollback ×" }
                                 }
                             }
                         }
@@ -253,12 +280,22 @@ pub fn Sidebar() -> Element {
                     if configs.len() > 1 {
                         div { class: "chip-row",
                             for cfg in &configs {
-                                span {
+                                button {
                                     key: "cfg-{cfg}",
                                     class: if cfg == &active_config {
                                         "mode-chip active"
                                     } else {
                                         "mode-chip"
+                                    },
+                                    onclick: {
+                                        let cfg_name = cfg.clone();
+                                        move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.apply_config(&cfg_name) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
                                     },
                                     "{cfg}"
                                 }

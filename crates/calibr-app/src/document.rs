@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cadr::brep::{
-    BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
-    TessellatedMesh, TessellationLod, extrude_profile,
+    BrepModel, EdgeId, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
+    ShellId, SolidId, TessellatedMesh, TessellationLod, Vertex, VertexId, extrude_profile,
 };
 use cadr::hlr::{HlrConfig, SectionPlane as HlrSectionPlane};
+use cadr::mesh::{FitConfig, HalfEdgeMesh, mesh_to_brep_analytic};
 use calibr::draw::{
     DrawingLayer, DrawingSheet, HlrFilter, OrthoDirection, PartMetadata as DrawPartMetadata,
     ProjectedView, ProjectionStandard, SheetSize, ViewCurve2d, ViewSpec, export_sheet_dxf,
@@ -18,15 +19,19 @@ use calibr::draw::{
 };
 use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::io::{
-    DxfExportConfig, IoColorRgba, IoMesh, IoUnit, SvgExportConfig, ThreeMfConfig, export_3mf,
-    export_dxf_profiles, export_glb, export_obj, export_stl_binary, export_svg_profiles,
-    import_3mf, import_dxf_profiles, import_glb, import_obj, import_stl, import_svg_profiles,
+    DxfExportConfig, IgesConfig, IoColorRgba, IoMesh, IoUnit, SvgExportConfig, ThreeMfConfig,
+    export_3mf, export_dxf_profiles, export_glb, export_iges, export_obj, export_stl_binary,
+    export_svg_profiles, import_3mf, import_dxf_profiles, import_glb, import_iges, import_obj,
+    import_stl, import_svg_profiles,
 };
 use calibr::model::{
-    BodyId, CstDocument, CstItem, CstPatch, Expr, ModelStore, ParameterTable, PatchOp, UndoEntry,
-    UndoStack, Unit,
+    BodyId, ConfigId, Configuration, CstDocument, CstItem, CstPatch, Expr, ModelStore,
+    ParameterTable, PatchOp, UndoEntry, UndoStack, Unit,
 };
-use calibr::step::{StepImportConfig, StepImportReport, import_step};
+use calibr::step::{
+    StepBody, StepBodyKind, StepExportConfig, StepImportConfig, StepImportReport, StepPlacement,
+    StepRgb, export_step, import_step,
+};
 use calibr::view::{
     CadScene, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
     DrawingViewRender,
@@ -254,7 +259,8 @@ pub fn open_session_model_store() -> Option<Arc<ModelStore>> {
     ModelStore::open(&path).ok().map(Arc::new)
 }
 
-/// Constructs a minimal valid editable `.calibr` [`CstDocument`] with a live parametric box body.
+/// Constructs a minimal valid editable `.calibr` [`CstDocument`] with a live parametric box body
+/// and a real 3-entry `FamilyTable` (`Standard`, `Heavy-Duty`, `Lightweight`).
 #[must_use]
 pub fn default_cst_document() -> CstDocument {
     let src = concat!(
@@ -272,7 +278,24 @@ pub fn default_cst_document() -> CstDocument {
         "    height = height\n",
         "}\n",
     );
-    CstDocument::parse(src).unwrap_or_else(|_| CstDocument::new(Unit::Mm))
+    let mut doc = CstDocument::parse(src).unwrap_or_else(|_| CstDocument::new(Unit::Mm));
+    let std_cfg = Configuration::new(ConfigId(1), "Standard");
+    let mut heavy_cfg = Configuration::new(ConfigId(2), "Heavy-Duty");
+    heavy_cfg
+        .param_overrides
+        .insert("height".to_string(), "24 mm".to_string());
+    let mut light_cfg = Configuration::new(ConfigId(3), "Lightweight");
+    light_cfg
+        .param_overrides
+        .insert("height".to_string(), "10 mm".to_string());
+    let patch = CstPatch::new(vec![
+        PatchOp::UpsertConfig(Box::new(std_cfg)),
+        PatchOp::UpsertConfig(Box::new(heavy_cfg)),
+        PatchOp::UpsertConfig(Box::new(light_cfg)),
+        PatchOp::SetActiveConfig(Some(ConfigId(1))),
+    ]);
+    let _ = doc.apply_patch(&patch);
+    doc
 }
 
 /// Computes combined volume (`cm³`), surface area (`cm²`), and aluminum mass (`g`) across visible scene bodies.
@@ -351,7 +374,7 @@ pub fn export_scene_to_disk(
 }
 
 /// Exports `scene` (and live evaluated B-Rep solids when `eval` is `Some`) to `path` in `format`
-/// (`STEP AP242`, `STL`, `3MF`, `OBJ`, `GLB`/`GLTF`, `DXF`, `SVG`), returning bytes written.
+/// (`STEP AP242`, `IGES 5.3`, `STL`, `3MF`, `OBJ`, `GLB`/`GLTF`, `DXF`, `SVG`), returning bytes written.
 ///
 /// # Errors
 ///
@@ -363,13 +386,48 @@ pub fn export_scene_with_eval(
     unit_str: &str,
     path: &Path,
 ) -> Result<usize, AppError> {
+    let empty_meshes = BTreeMap::new();
+    let empty_breps = BTreeMap::new();
+    export_scene_with_eval_and_meshes(
+        scene,
+        eval,
+        &empty_meshes,
+        &empty_breps,
+        format,
+        unit_str,
+        path,
+    )
+}
+
+/// Exports `scene` together with evaluated B-Rep bodies, editable [`HalfEdgeMesh`] bodies, and
+/// converted B-Rep solids to `path` in `format` (`STEP AP242`, `IGES 5.3`, `STL`, `3MF`, `OBJ`,
+/// `GLB`/`GLTF`, `DXF`, `SVG`), returning bytes written.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if serialization, mesh-to-B-Rep conversion, or filesystem writing fails.
+pub fn export_scene_with_eval_and_meshes(
+    scene: &CadScene,
+    eval: Option<&PartEvaluation>,
+    mesh_bodies: &BTreeMap<BodyId, HalfEdgeMesh>,
+    converted_breps: &BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
+    format: &str,
+    unit_str: &str,
+    path: &Path,
+) -> Result<usize, AppError> {
     let unit = match unit_str {
         "m" => IoUnit::Metre,
         "in" => IoUnit::Inch,
         _ => IoUnit::Millimetre,
     };
+    let ext_hint = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let fmt_upper = format.trim().to_ascii_uppercase();
     let meshes = scene_to_io_meshes(scene);
-    let bytes: Vec<u8> = match format {
+    let bytes: Vec<u8> = match fmt_upper.as_str() {
         "STL" => {
             let merged = merge_io_meshes(&meshes);
             export_stl_binary(&merged)?
@@ -382,7 +440,7 @@ pub fn export_scene_with_eval(
             },
         )?,
         "OBJ" => export_obj(&meshes)?.into_bytes(),
-        "GLB" | "GLTF" | "glTF" => export_glb(&meshes)?,
+        "GLB" | "GLTF" => export_glb(&meshes)?,
         "DXF" => {
             if let Some(ev) = eval
                 && let Ok(sheet) = build_hlr_drawing_sheet_from_eval(ev, "Calibr Part")
@@ -412,60 +470,346 @@ pub fn export_scene_with_eval(
                 export_svg_profiles(&profiles, &SvgExportConfig::default())?.into_bytes()
             }
         }
+        "IGES" | "IGES 5.3" | "IGS" => {
+            let (merged_model, _) =
+                build_combined_brep_for_export(scene, eval, mesh_bodies, converted_breps)?;
+            let iges_str = export_iges(
+                &merged_model,
+                &IgesConfig {
+                    unit,
+                    ..IgesConfig::default()
+                },
+            )?;
+            iges_str.into_bytes()
+        }
+        _ if ext_hint == "igs" || ext_hint == "iges" => {
+            let (merged_model, _) =
+                build_combined_brep_for_export(scene, eval, mesh_bodies, converted_breps)?;
+            let iges_str = export_iges(
+                &merged_model,
+                &IgesConfig {
+                    unit,
+                    ..IgesConfig::default()
+                },
+            )?;
+            iges_str.into_bytes()
+        }
         _ => {
-            // STEP AP242: export the live evaluated B-Rep solid directly when available,
-            // falling back to a manifold B-Rep block matching the active scene bounds.
-            if let Some(body) = eval.and_then(|ev| ev.bodies.values().next()) {
-                let step_str = calibr::step::export_solid_step(
-                    &body.solid.model,
-                    body.solid.solid,
-                    &calibr::step::StepExportConfig::default(),
-                )?;
-                step_str.into_bytes()
-            } else {
-                let (bmin, bmax) = scene
-                    .bounding_box()
-                    .unwrap_or(([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]));
-                let dx = (bmax[0] - bmin[0]).max(1.0);
-                let dy = (bmax[1] - bmin[1]).max(1.0);
-                let dz = (bmax[2] - bmin[2]).max(1.0);
-                let outer = ProfileLoop2d::from_segments(vec![
-                    ProfileSegment2d::Line {
-                        start: [bmin[0], bmin[1]],
-                        end: [bmin[0] + dx, bmin[1]],
-                    },
-                    ProfileSegment2d::Line {
-                        start: [bmin[0] + dx, bmin[1]],
-                        end: [bmin[0] + dx, bmin[1] + dy],
-                    },
-                    ProfileSegment2d::Line {
-                        start: [bmin[0] + dx, bmin[1] + dy],
-                        end: [bmin[0], bmin[1] + dy],
-                    },
-                    ProfileSegment2d::Line {
-                        start: [bmin[0], bmin[1] + dy],
-                        end: [bmin[0], bmin[1]],
-                    },
-                ])?;
-                let profile = Profile2d::xy(outer, Vec::new())?;
-                let mut model = BrepModel::new();
-                let (solid, _) = extrude_profile(
-                    &mut model,
-                    &profile,
-                    ExtrudeConfig::new(dz, false, OriginFeature::new(1, 0)),
-                )?;
-                let step_str = calibr::step::export_solid_step(
-                    &model,
-                    solid,
-                    &calibr::step::StepExportConfig::default(),
-                )?;
-                step_str.into_bytes()
-            }
+            // STEP AP242: export ALL evaluated closed solids + open surface shells, or converted
+            // analytic/NURBS B-Rep models from imported STL/OBJ/3MF meshes (never a dummy AABB box).
+            let (merged_model, step_bodies) =
+                build_combined_brep_for_export(scene, eval, mesh_bodies, converted_breps)?;
+            let step_str = export_step(&merged_model, &step_bodies, &StepExportConfig::default())?;
+            step_str.into_bytes()
         }
     };
 
     std::fs::write(path, &bytes)?;
     Ok(bytes.len())
+}
+
+fn build_combined_brep_for_export(
+    scene: &CadScene,
+    eval: Option<&PartEvaluation>,
+    mesh_bodies: &BTreeMap<BodyId, HalfEdgeMesh>,
+    converted_breps: &BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
+) -> Result<(BrepModel, Vec<StepBody>), AppError> {
+    let mut merged = BrepModel::new();
+    let mut step_bodies = Vec::new();
+
+    if let Some(ev) = eval {
+        for (&bid, body_state) in &ev.bodies {
+            let color = scene.bodies.get(&bid).map(|sb| {
+                StepRgb::new(
+                    f64::from(sb.material.base_rgb[0]),
+                    f64::from(sb.material.base_rgb[1]),
+                    f64::from(sb.material.base_rgb[2]),
+                )
+            });
+            let is_open = body_state.open_shell.is_some();
+            append_brep_into_model(
+                &mut merged,
+                &body_state.solid.model,
+                Some(body_state.solid.solid),
+                is_open,
+                &body_state.name,
+                color,
+                &mut step_bodies,
+            )?;
+        }
+    }
+
+    if step_bodies.is_empty() && !converted_breps.is_empty() {
+        for (&bid, (brep_model, solid_opt)) in converted_breps {
+            let name = scene
+                .bodies
+                .get(&bid)
+                .map_or_else(|| format!("Body_{}", bid.0), |sb| sb.name.clone());
+            let color = scene.bodies.get(&bid).map(|sb| {
+                StepRgb::new(
+                    f64::from(sb.material.base_rgb[0]),
+                    f64::from(sb.material.base_rgb[1]),
+                    f64::from(sb.material.base_rgb[2]),
+                )
+            });
+            append_brep_into_model(
+                &mut merged,
+                brep_model,
+                *solid_opt,
+                solid_opt.is_none(),
+                &name,
+                color,
+                &mut step_bodies,
+            )?;
+        }
+    }
+
+    if step_bodies.is_empty() && !mesh_bodies.is_empty() {
+        let fit_cfg = FitConfig::default();
+        for (&bid, he_mesh) in mesh_bodies {
+            let name = scene
+                .bodies
+                .get(&bid)
+                .map_or_else(|| format!("MeshBody_{}", bid.0), |sb| sb.name.clone());
+            let color = scene.bodies.get(&bid).map(|sb| {
+                StepRgb::new(
+                    f64::from(sb.material.base_rgb[0]),
+                    f64::from(sb.material.base_rgb[1]),
+                    f64::from(sb.material.base_rgb[2]),
+                )
+            });
+            let (brep_model, solid_opt, _report) = mesh_to_brep_analytic(he_mesh, &fit_cfg)?;
+            append_brep_into_model(
+                &mut merged,
+                &brep_model,
+                solid_opt,
+                solid_opt.is_none(),
+                &name,
+                color,
+                &mut step_bodies,
+            )?;
+        }
+    }
+
+    if step_bodies.is_empty() {
+        let fit_cfg = FitConfig::default();
+        for (&bid, sb) in &scene.bodies {
+            if !sb.visible || sb.mesh.welded_triangles.is_empty() {
+                continue;
+            }
+            let he_mesh = tessellated_to_half_edge(&sb.mesh)?;
+            let color = Some(StepRgb::new(
+                f64::from(sb.material.base_rgb[0]),
+                f64::from(sb.material.base_rgb[1]),
+                f64::from(sb.material.base_rgb[2]),
+            ));
+            let (brep_model, solid_opt, _report) = mesh_to_brep_analytic(&he_mesh, &fit_cfg)?;
+            append_brep_into_model(
+                &mut merged,
+                &brep_model,
+                solid_opt,
+                solid_opt.is_none(),
+                &sb.name,
+                color,
+                &mut step_bodies,
+            )?;
+            let _ = bid;
+        }
+    }
+
+    if step_bodies.is_empty() {
+        return Err(AppError::Render(
+            "no B-Rep solids, open shells, or convertible meshes available to export".to_string(),
+        ));
+    }
+
+    Ok((merged, step_bodies))
+}
+
+fn append_brep_into_model(
+    dst: &mut BrepModel,
+    src: &BrepModel,
+    primary_solid: Option<SolidId>,
+    treat_as_open_shell: bool,
+    body_name: &str,
+    color: Option<StepRgb>,
+    step_bodies: &mut Vec<StepBody>,
+) -> Result<(), AppError> {
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    for (old_vid, v) in src.vertices.iter() {
+        let new_vid = dst.vertices.insert(Vertex {
+            point: v.point,
+            exact: v.exact.clone(),
+        });
+        v_map.insert(old_vid, new_vid);
+    }
+
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    for (old_eid, e) in src.edges.iter() {
+        let (Some(&ns), Some(&ne)) = (v_map.get(&e.start), v_map.get(&e.end)) else {
+            continue;
+        };
+        let new_eid = dst.add_edge(ns, ne, e.curve.clone(), e.t_range);
+        e_map.insert(old_eid, new_eid);
+    }
+
+    let mut sh_map: BTreeMap<ShellId, ShellId> = BTreeMap::new();
+    let mut created_solids: BTreeMap<SolidId, SolidId> = BTreeMap::new();
+    let mut solid_shells: BTreeSet<ShellId> = BTreeSet::new();
+
+    // First create solids + their outer and inner void shells cleanly via `create_solid_shell`.
+    for (old_sid, old_solid) in src.solids.iter() {
+        let (new_sid, new_outer) = dst.create_solid_shell();
+        created_solids.insert(old_sid, new_sid);
+        sh_map.insert(old_solid.outer_shell, new_outer);
+        solid_shells.insert(old_solid.outer_shell);
+        for &old_inner in &old_solid.inner_shells {
+            let new_inner = dst.add_void_shell(new_sid)?;
+            sh_map.insert(old_inner, new_inner);
+            solid_shells.insert(old_inner);
+        }
+    }
+
+    // Create standalone shells (if any open shells aren't owned by a solid).
+    let mut standalone_shells: Vec<ShellId> = Vec::new();
+    for (old_sh, _) in src.shells.iter() {
+        if let std::collections::btree_map::Entry::Vacant(e) = sh_map.entry(old_sh) {
+            let (_, new_sh) = dst.create_solid_shell();
+            e.insert(new_sh);
+            standalone_shells.push(new_sh);
+        }
+    }
+
+    for (_, face) in src.faces.iter() {
+        let Some(&new_sh) = sh_map.get(&face.shell) else {
+            continue;
+        };
+        let outer_ces = src.loop_coedges(face.outer_loop)?;
+        let mut mapped_outer = Vec::with_capacity(outer_ces.len());
+        for old_ce_id in outer_ces {
+            if let Some(ce) = src.coedges.get(old_ce_id)
+                && let Some(&new_eid) = e_map.get(&ce.edge)
+            {
+                mapped_outer.push((new_eid, ce.sense, ce.pcurve.clone()));
+            }
+        }
+        let mut mapped_inners = Vec::with_capacity(face.inner_loops.len());
+        for &in_lid in &face.inner_loops {
+            let ces = src.loop_coedges(in_lid)?;
+            let mut inner_vec = Vec::with_capacity(ces.len());
+            for old_ce_id in ces {
+                if let Some(ce) = src.coedges.get(old_ce_id)
+                    && let Some(&new_eid) = e_map.get(&ce.edge)
+                {
+                    inner_vec.push((new_eid, ce.sense, ce.pcurve.clone()));
+                }
+            }
+            if !inner_vec.is_empty() {
+                mapped_inners.push(inner_vec);
+            }
+        }
+        if !mapped_outer.is_empty() {
+            let new_fid = dst.add_face_with_loops(
+                new_sh,
+                face.surface.clone(),
+                face.sense,
+                &mapped_outer,
+                &mapped_inners,
+            )?;
+            if let Some(nf) = dst.faces.get_mut(new_fid) {
+                nf.exact_plane = face.exact_plane.clone();
+            }
+        }
+    }
+
+    if treat_as_open_shell {
+        let target_shell = primary_solid
+            .and_then(|sid| src.solids.get(sid))
+            .map(|s| s.outer_shell)
+            .and_then(|old_sh| sh_map.get(&old_sh).copied())
+            .or_else(|| sh_map.values().next().copied());
+        if let Some(new_sh) = target_shell {
+            step_bodies.push(StepBody {
+                name: body_name.to_string(),
+                kind: StepBodyKind::OpenSurface(new_sh),
+                color,
+                face_colors: BTreeMap::new(),
+                placement: StepPlacement::identity(),
+            });
+        }
+        return Ok(());
+    }
+
+    if let Some(old_sid) = primary_solid
+        && let Some(&new_sid) = created_solids.get(&old_sid)
+    {
+        step_bodies.push(StepBody {
+            name: body_name.to_string(),
+            kind: StepBodyKind::ClosedSolid(new_sid),
+            color,
+            face_colors: BTreeMap::new(),
+            placement: StepPlacement::identity(),
+        });
+        return Ok(());
+    }
+
+    for (idx, (_, &new_sid)) in created_solids.iter().enumerate() {
+        step_bodies.push(StepBody {
+            name: if idx == 0 {
+                body_name.to_string()
+            } else {
+                format!("{body_name}_{}", idx + 1)
+            },
+            kind: StepBodyKind::ClosedSolid(new_sid),
+            color,
+            face_colors: BTreeMap::new(),
+            placement: StepPlacement::identity(),
+        });
+    }
+
+    for new_sh in standalone_shells {
+        step_bodies.push(StepBody {
+            name: format!("{body_name}_Shell"),
+            kind: StepBodyKind::OpenSurface(new_sh),
+            color,
+            face_colors: BTreeMap::new(),
+            placement: StepPlacement::identity(),
+        });
+    }
+
+    let _ = solid_shells;
+    Ok(())
+}
+
+/// Converts a `cadr` [`TessellatedMesh`] into an editable [`HalfEdgeMesh`].
+///
+/// # Errors
+///
+/// Returns [`AppError::Mesh`] if the triangle mesh is empty or invalid.
+pub fn tessellated_to_half_edge(mesh: &TessellatedMesh) -> Result<HalfEdgeMesh, AppError> {
+    let mut he =
+        HalfEdgeMesh::from_indexed_triangles(&mesh.welded_positions, &mesh.welded_triangles)?;
+    if he.stats().boundary_edges > 0 || !he.stats().is_manifold {
+        let _ = he.prepare_scan_mesh(1e-4);
+    }
+    Ok(he)
+}
+
+/// Converts an editable [`HalfEdgeMesh`] back into a viewport [`TessellatedMesh`].
+#[must_use]
+pub fn half_edge_to_tessellated(mesh: &HalfEdgeMesh) -> TessellatedMesh {
+    let (positions, triangles) = mesh.to_indexed_triangles();
+    let io_mesh = IoMesh {
+        name: "mesh".to_string(),
+        positions,
+        normals: None,
+        uvs: Vec::new(),
+        triangles,
+        triangle_faces: Vec::new(),
+        color: None,
+        material: None,
+    };
+    io_mesh_to_tessellated(&io_mesh)
 }
 
 fn merge_io_meshes(meshes: &[IoMesh]) -> IoMesh {
@@ -634,6 +978,22 @@ pub fn import_file_from_disk(path: &Path) -> Result<ImportedFileResult, AppError
                 bodies,
             })
         }
+        "igs" | "iges" => {
+            let src = std::fs::read_to_string(path)?;
+            let report = import_iges(&src)?;
+            let mut bodies = Vec::new();
+            let mut next_id = 1_u64;
+            for &solid_id in &report.solids {
+                if let Ok(mesh) = report
+                    .model
+                    .tessellate_solid(solid_id, TessellationLod::Fine)
+                {
+                    bodies.push((BodyId(next_id), format!("IGES Solid {next_id}"), mesh));
+                    next_id += 1;
+                }
+            }
+            Ok(ImportedFileResult::Meshes(bodies))
+        }
         "stl" => {
             let bytes = std::fs::read(path)?;
             let mesh = import_stl(&bytes)?;
@@ -735,7 +1095,7 @@ pub fn import_file_from_disk(path: &Path) -> Result<ImportedFileResult, AppError
             Ok(ImportedFileResult::Svg { profiles, bodies })
         }
         _ => Err(AppError::Cli(format!(
-            "unsupported file extension '.{ext}' (expected .calibr, .step, .stl, .3mf, .obj, .glb, .dxf, .svg)"
+            "unsupported file extension '.{ext}' (expected .calibr, .step, .igs, .iges, .stl, .3mf, .obj, .glb, .dxf, .svg)"
         ))),
     }
 }
@@ -804,11 +1164,12 @@ pub fn open_file_dialog(default_dir: Option<&Path>) -> Option<PathBuf> {
         .add_filter(
             "All Supported CAD Files",
             &[
-                "calibr", "step", "stp", "stl", "3mf", "obj", "glb", "dxf", "svg",
+                "calibr", "step", "stp", "igs", "iges", "stl", "3mf", "obj", "glb", "dxf", "svg",
             ],
         )
         .add_filter("Calibr Document", &["calibr"])
         .add_filter("STEP AP214 / AP242", &["step", "stp"])
+        .add_filter("IGES 5.3", &["igs", "iges"])
         .add_filter("3D Mesh", &["stl", "3mf", "obj", "glb"])
         .add_filter("2D Vector", &["dxf", "svg"]);
     if let Some(dir) = default_dir
@@ -854,6 +1215,7 @@ pub fn export_file_dialog(
         return None;
     }
     let (filter_name, exts): (&str, &[&str]) = match format {
+        "IGES" | "IGES 5.3" | "IGS" => ("IGES 5.3", &["igs", "iges"]),
         "STL" => ("STL Mesh", &["stl"]),
         "3MF" => ("3MF Package", &["3mf"]),
         "OBJ" => ("Wavefront OBJ", &["obj"]),

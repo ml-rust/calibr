@@ -8,6 +8,7 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::{Key, ModifiersState, NamedKey};
 use dioxus_native::winit::window::Window;
 
+use crate::components::copilot::CopilotDrawer;
 use crate::components::inspector::Inspector;
 use crate::components::sidebar::Sidebar;
 use crate::components::status_bar::StatusBar;
@@ -55,13 +56,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
 
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
-    let (theme, zen_mode, left_open, right_open) = {
+    let (theme, zen_mode, left_open, right_open, copilot_open) = {
         let app = state.read();
         (
             app.theme,
             app.zen_mode,
             !app.zen_mode && app.left_dock_open,
-            !app.zen_mode && app.inspector.is_docked(),
+            !app.zen_mode && (app.inspector.is_docked() || app.copilot.open),
+            !app.zen_mode && app.copilot.open,
         )
     };
 
@@ -104,7 +106,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     Sidebar {}
                 }
                 Viewport {}
-                if right_open {
+                if copilot_open {
+                    CopilotDrawer {}
+                } else if right_open {
                     Inspector {}
                 }
             }
@@ -127,20 +131,38 @@ fn GlobalShortcutsHost() -> Element {
             modifiers.set(mods.state());
         }
         WindowEvent::DragEntered { .. } => {
-            state.write().hovered_file = Some(std::path::PathBuf::from(
-                "Drop CAD file (.calibr / .step / .stl / .3mf / .glb / .dxf / .svg)",
-            ));
+            if state.read().hovered_file.is_none() {
+                state.write().hovered_file = Some(std::path::PathBuf::from(
+                    "Drop CAD file (.calibr / .step / .igs / .stl / .3mf / .glb / .dxf / .svg)",
+                ));
+            }
         }
         WindowEvent::DragLeft { .. } => {
             state.write().hovered_file = None;
         }
         WindowEvent::DragDropped { .. } => {
             let mut app = state.write();
-            app.hovered_file = None;
-            app.file_prompt = Some(FilePromptState {
-                mode: FilePromptMode::Open,
-                path_input: app.doc_title.clone(),
-            });
+            let dropped = app.hovered_file.take();
+            if let Some(path) = dropped
+                && path.is_file()
+            {
+                if let Err(err) = app.open_file(&path) {
+                    app.toast = Some((true, format!("Drop import failed: {err}")));
+                }
+                sync_bridge(&bridge.read(), &app);
+            } else if has_native_file_dialog() {
+                if let Some(path) = open_file_dialog(None) {
+                    if let Err(err) = app.open_file(&path) {
+                        app.toast = Some((true, format!("Drop import failed: {err}")));
+                    }
+                    sync_bridge(&bridge.read(), &app);
+                }
+            } else {
+                app.file_prompt = Some(FilePromptState {
+                    mode: FilePromptMode::Open,
+                    path_input: app.doc_title.clone(),
+                });
+            }
         }
         WindowEvent::CloseRequested => {
             let is_dirty = state.read().is_dirty();
@@ -319,7 +341,7 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Character(ch) if !ctrl && ch.len() == 1 => {
                     if let Some(byte) = ch.bytes().next()
-                        && (b'1'..=b'7').contains(&byte)
+                        && (b'1'..=b'8').contains(&byte)
                         && let Some(mode) = WorkspaceMode::from_digit(byte - b'0')
                     {
                         state.write().set_workspace(mode);

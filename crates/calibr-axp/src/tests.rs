@@ -754,7 +754,7 @@ async fn byok_llm_loop_executes_axp_meta_tools_and_returns_final_reply() -> Test
         preset: LlmProviderPreset::OllamaCloud,
         base_url: format!("http://{addr}/v1"),
         api_key: Some(RedactedSecret::new("test-ollama-key")),
-        model: "gpt-oss:20b".to_owned(),
+        model: "deepseek-v4.1-flash:cloud".to_owned(),
         max_tool_rounds: 8,
         temperature: 0.2,
         context_window_tokens: 32_768,
@@ -800,7 +800,7 @@ fn llm_config_env_and_disk_roundtrip_selects_ollama_cloud_preset() -> TestResult
 
     assert_eq!(cfg.preset, LlmProviderPreset::OllamaCloud);
     assert_eq!(cfg.base_url, "https://ollama.com/v1");
-    assert_eq!(cfg.model, "gpt-oss:20b");
+    assert_eq!(cfg.model, "deepseek-v4.1-flash:cloud");
     assert_eq!(
         cfg.api_key.as_ref().map(RedactedSecret::expose),
         Some("test-ollama-cloud-key")
@@ -1203,7 +1203,10 @@ async fn live_ollama_cloud_connection_and_tool_call() -> TestResult {
                 .map(ToOwned::to_owned)
         })
         .ok_or("missing OLLAMA_API_KEY env var or ollama_cloud api_key in settings.json")?;
-    let model = prof["model"].as_str().unwrap_or("gpt-oss:20b").to_owned();
+    let model = prof["model"]
+        .as_str()
+        .unwrap_or("deepseek-v4.1-flash:cloud")
+        .to_owned();
     let base_url = prof["base_url"]
         .as_str()
         .unwrap_or("https://ollama.com/v1")
@@ -1556,7 +1559,10 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
                 .map(ToOwned::to_owned)
         })
         .ok_or("missing OLLAMA_API_KEY env var or ollama_cloud api_key in settings.json")?;
-    let model = prof["model"].as_str().unwrap_or("gpt-oss:20b").to_owned();
+    let model = prof["model"]
+        .as_str()
+        .unwrap_or("deepseek-v4.1-flash:cloud")
+        .to_owned();
     let base_url = prof["base_url"]
         .as_str()
         .unwrap_or("https://ollama.com/v1")
@@ -2299,5 +2305,123 @@ async fn offline_mock_harness_fast_direct_path_delegate_worker_and_cancel() -> T
     assert_eq!(rx3.try_recv().ok(), Some(CopilotStreamEvent::Cancelled));
 
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn harness_one_retry_guard_nudges_prose_cst_into_live_apply_cst() -> TestResult {
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    struct NudgeMockState {
+        calls: Arc<AtomicUsize>,
+    }
+
+    async fn mock_handler(
+        axum::extract::State(st): axum::extract::State<NudgeMockState>,
+        axum::Json(payload): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let idx = st.calls.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            return axum::Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "Here is the CST:\n```calibr\ncalibr 1\nunits mm\nlifecycle in_work\nparam w = 80 mm\nbody 1 \"Plate\"\nfeature 1 box \"Base\" body=1 { width = w depth = 40 mm height = 10 mm }\n```"
+                    }
+                }]
+            }));
+        }
+        if idx == 1 {
+            let last_user = payload["messages"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or_default();
+            assert!(
+                last_user.contains("Call calibr_doc_apply_cst now"),
+                "expected 1-retry nudge message, got: {last_user}"
+            );
+            return axum::Json(json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_nudge_1",
+                            "type": "function",
+                            "function": {
+                                "name": "calibr_doc_apply_cst",
+                                "arguments": json!({
+                                    "cst": "calibr 1\nunits mm\nlifecycle in_work\nparam w = 80 mm\nbody 1 \"Plate\"\nfeature 1 box \"Base\" body=1 {\n    origin = (0 mm, 0 mm, 0 mm)\n    width = w\n    depth = 40 mm\n    height = 10 mm\n}\n",
+                                    "dry_run": false
+                                }).to_string()
+                            }
+                        }]
+                    }
+                }]
+            }));
+        }
+        axum::Json(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Applied 80 x 40 x 10 mm Plate live at rev-1."
+                }
+            }]
+        }))
+    }
+
+    let st = NudgeMockState {
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(mock_handler))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let cfg = LlmConfig {
+        preset: LlmProviderPreset::Custom,
+        base_url: format!("http://{addr}/v1"),
+        api_key: None,
+        model: "mock-model".to_owned(),
+        max_tool_rounds: 6,
+        temperature: 0.2,
+        context_window_tokens: 32_768,
+        api_key_from_env: false,
+    };
+
+    let mut harness = AssistantHarness::new();
+    let cancel = AtomicBool::new(false);
+    let resp = harness
+        .chat_turn(
+            &host,
+            &sid,
+            &cfg,
+            "Build an 80 x 40 x 10 mm rectangular plate",
+            &cancel,
+            None,
+        )
+        .await?;
+
+    server.abort();
+    assert_eq!(st.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(resp.revision, 1);
+    assert_eq!(
+        resp.tool_calls_made,
+        vec!["calibr.doc.apply_cst".to_owned()]
+    );
+    assert!(resp.reply.contains("rev-1"));
     Ok(())
 }

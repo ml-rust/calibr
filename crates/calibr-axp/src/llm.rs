@@ -110,7 +110,7 @@ impl LlmProviderPreset {
     /// Returns the default model identifier for this preset.
     pub const fn default_model(self) -> &'static str {
         match self {
-            Self::OllamaCloud => "gpt-oss:20b",
+            Self::OllamaCloud => "deepseek-v4.1-flash:cloud",
             Self::OllamaLocal => "qwen2.5-coder:14b",
             Self::OpenAi => "gpt-4o",
             Self::BlazrLocal | Self::Custom => "default",

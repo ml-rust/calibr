@@ -50,34 +50,24 @@ pub const PERSISTED_SESSION_VERSION: u32 = 1;
 /// Fixed token overhead accounting for base system prompt and active tool schemas.
 const FIXED_SCHEMA_OVERHEAD_TOKENS: usize = 420;
 
-/// Compact system prompt for the fast direct path + optional specialist worker delegation.
-const HARNESS_SYSTEM_PROMPT: &str = "\
-You are Calibr's CAD, FEA, CFD, MBD, Drawing, and CAM engineering assistant.
-Use the directly provided typed tools for single-domain tasks so you finish in 1-2 rounds.
-For complex multi-domain workflows, call `delegate_worker` with `modeler` (CST/geometry/materials) \
-or `analyst_and_mfg` (FEA/CFD/MBD/assembly/drawing/CAM/export).
+/// Built-in Calibr CAD engineering skill prompt teaching exact `.calibr` CST primitives,
+/// A-to-Z tool order, and mandatory live tool execution.
+pub const CALIBR_CAD_SKILL: &str = "\
+Calibr CAD/FEA/CFD/MBD/Drawing/CAM assistant. Use typed tools directly (1-2 rounds), or `delegate_worker` (`modeler`|`analyst_and_mfg`).
 Rules:
-1. Always include units on length parameters (e.g. \"20 mm\", never bare numbers).
-2. Commit requested edits with `dry_run: false` unless the user asks for a preview.
-3. Prefer `calibr_doc_apply_cst` whenever resizing box dimensions or adding/replacing features (`calibr_param_set` only modifies existing declared params). Exact `.calibr` CST syntax:
+1. NEVER print raw `.calibr` CST blocks in chat; ALWAYS call `calibr_doc_apply_cst` (`dry_run: false` unless preview requested).
+2. Always include units (`20 mm`). Order: `calibr_doc_apply_cst`->`param_set`->`material_assign`->`hygiene_audit`->`sim_fea`/`cfd`/`mbd`->`drawing_generate`->`cam_generate`->`io_export`.
+CST syntax:
 calibr 1
 units mm
 lifecycle in_work
 param w = 60 mm
-param d = 40 mm
-param h = 20 mm
 body 1 \"Block\"
-feature 1 box \"Base\" body=1 {
-    width = w
-    depth = d
-    height = h
-}
-feature 2 hole \"CenterHole\" body=1 deps=1 {
-    diameter = 8 mm
-    entry_point = (30 mm, 20 mm, 20 mm)
-    direction = (0, 0, -1)
-}
-4. Reply concisely in the user's language (English or Bahasa Malaysia).";
+feature 1 box \"Base\" body=1 { origin = (0 mm, 0 mm, 0 mm) width = w depth = 40 mm height = 20 mm }
+feature 2 cylinder \"Boss\" body=1 deps=1 { plane = xy@20 mm center = [30 mm, 20 mm] radius = 10 mm height = 8 mm }
+feature 3 hole \"Hole\" body=1 deps=2 { diameter = 8 mm entry_point = (30 mm, 20 mm, 28 mm) direction = (0, 0, -1) }
+feature 4 fillet \"Rounds\" body=1 deps=3 { radius = 2 mm }
+Reply concisely (English or Bahasa Malaysia).";
 
 /// System prompt for a fresh-context delegated specialist worker.
 const WORKER_SYSTEM_PROMPT: &str = "\
@@ -870,7 +860,7 @@ impl AssistantHarness {
     /// Estimates current context tokens from system prompt + memory + schemas + retained turns.
     fn estimate_local_tokens(&self) -> usize {
         let mut total = FIXED_SCHEMA_OVERHEAD_TOKENS
-            .saturating_add(estimate_tokens(HARNESS_SYSTEM_PROMPT))
+            .saturating_add(estimate_tokens(CALIBR_CAD_SKILL))
             .saturating_add(estimate_tokens(&self.memory.render_compact()));
         for turn in &self.turns {
             total = total
@@ -962,7 +952,7 @@ impl AssistantHarness {
                 .map(|t| estimate_tokens(&t.content) + 4)
                 .sum();
             let projected = FIXED_SCHEMA_OVERHEAD_TOKENS
-                .saturating_add(estimate_tokens(HARNESS_SYSTEM_PROMPT))
+                .saturating_add(estimate_tokens(CALIBR_CAD_SKILL))
                 .saturating_add(estimate_tokens(&self.memory.render_compact()))
                 .saturating_add(tail_tokens);
             if projected > target_tokens {
@@ -1078,7 +1068,7 @@ impl AssistantHarness {
         tools.push(delegate_worker_tool_schema());
 
         let system_content = format!(
-            "{HARNESS_SYSTEM_PROMPT}\n\n[SessionMemory]\n{}\n\n[Blackboard]\n{blackboard_snippet}",
+            "{CALIBR_CAD_SKILL}\n\n[SessionMemory]\n{}\n\n[Blackboard]\n{blackboard_snippet}",
             self.memory.render_compact()
         );
 
@@ -1103,6 +1093,7 @@ impl AssistantHarness {
         let mut tool_calls_made = Vec::new();
         let mut tool_budget_remaining = SHARED_TURN_TOOL_BUDGET;
         let mut last_usage: Option<LlmUsage> = None;
+        let mut nudged_cst_retry = false;
 
         for round in 0..=config.max_tool_rounds {
             if cancel.load(Ordering::Relaxed) {
@@ -1128,6 +1119,23 @@ impl AssistantHarness {
             let incoming_calls = choice.message.tool_calls.unwrap_or_default();
             if incoming_calls.is_empty() {
                 let reply = choice.message.content.unwrap_or_default();
+                if !nudged_cst_retry
+                    && round == 0
+                    && tool_calls_made.is_empty()
+                    && round < config.max_tool_rounds
+                    && should_nudge_cst_tool_execution(user_prompt, &reply)
+                {
+                    nudged_cst_retry = true;
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": reply,
+                    }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "Do not show CST code in prose. Call calibr_doc_apply_cst now to apply that geometry live.",
+                    }));
+                    continue;
+                }
                 self.memory.pinned.refresh_from_blackboard(host, session_id);
                 self.push_turn("user", user_prompt);
                 self.push_turn("assistant", &reply);
@@ -1874,4 +1882,23 @@ fn deterministic_narrative_fallback(
         constraints: constraints.into_iter().collect(),
         decisions,
     }
+}
+
+/// Returns `true` when the first completion round printed raw `.calibr` CST prose instead of
+/// invoking `calibr_doc_apply_cst` for a user prompt asking to create or modify geometry.
+pub(crate) fn should_nudge_cst_tool_execution(user_prompt: &str, reply: &str) -> bool {
+    let has_cst_prose = reply.contains("```calibr")
+        || reply.contains("calibr 1\n")
+        || reply.contains("calibr 1\r\n");
+    if !has_cst_prose {
+        return false;
+    }
+    let lower = user_prompt.to_ascii_lowercase();
+    [
+        "build", "create", "make", "add", "update", "modify", "change", "resize", "cut", "drill",
+        "hole", "fillet", "extrude", "box", "cylinder", "bracket", "plate", "flange", "model",
+        "geometry", "part",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }

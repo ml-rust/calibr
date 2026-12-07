@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{
     CsrBuilder, CsrMatrix, DIRECT_SOLVE_MAX_DOF, SimError, check_finite_slice, check_float_dtype,
-    cross3, dot3, invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr, sub3, tensor_from_f64,
-    tensor_to_f64,
+    cross3, dot3, invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr,
+    solve_spd_csr_with_preconditioner, sub3, tensor_from_f64, tensor_to_f64,
 };
 use crate::mesher::{
     ElementOrder, TetMesh, sorted_edge_key, tet_det4, tet_gauss4, tet10_eval_jacobian,
@@ -158,6 +158,51 @@ pub struct SurfaceHeatFlux {
     pub triangles: Vec<[usize; 3]>,
     /// Heat flux into the solid in `W/m^2`.
     pub flux_w_m2: f64,
+}
+
+/// Preconditioner strategy for sparse conjugate-gradient static FEA solves.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum SparsePreconditioner {
+    /// Diagonal Jacobi inverse scaling (`M^-1 = diag(A)^-1`).
+    #[default]
+    Jacobi,
+    /// Polynomial Chebyshev preconditioner using Gershgorin spectral bounds.
+    Chebyshev,
+    /// Algebraic multigrid (AMG) preconditioner.
+    Amg,
+}
+
+impl SparsePreconditioner {
+    pub(crate) const fn to_numr(self) -> PreconditionerType {
+        match self {
+            Self::Jacobi => PreconditionerType::Jacobi,
+            Self::Chebyshev => PreconditionerType::Chebyshev,
+            Self::Amg => PreconditionerType::Amg,
+        }
+    }
+}
+
+/// Configuration for [`solve_tet_static_with_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StaticSolverConfig {
+    /// Sparse preconditioner passed to `numr` conjugate gradient.
+    pub preconditioner: SparsePreconditioner,
+    /// Relative residual convergence tolerance (`> 0`).
+    pub tolerance: f64,
+    /// Maximum conjugate gradient iterations (`>= 1`).
+    pub max_iterations: usize,
+}
+
+impl Default for StaticSolverConfig {
+    fn default() -> Self {
+        Self {
+            preconditioner: SparsePreconditioner::Jacobi,
+            tolerance: 1e-10,
+            max_iterations: 4_000,
+        }
+    }
 }
 
 /// Linear static structural FEA results in millimeters and megapascals.
@@ -407,6 +452,64 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_tet_static_impl::<R>(mesh, material, bcs, loads, tractions, None, client, dtype)
+}
+
+/// Solves 3D linear static elasticity on a `Tet4` or `Tet10` mesh using `numr` preconditioned
+/// conjugate gradient configured by [`StaticSolverConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_tet_static_with_config<R>(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    config: &StaticSolverConfig,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<StaticFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    if !config.tolerance.is_finite() || config.tolerance <= 0.0 {
+        return Err(SimError::InvalidParameter(format!(
+            "StaticSolverConfig tolerance must be finite and > 0, got {}",
+            config.tolerance
+        )));
+    }
+    if config.max_iterations == 0 {
+        return Err(SimError::InvalidParameter(
+            "StaticSolverConfig max_iterations must be >= 1".to_string(),
+        ));
+    }
+    solve_tet_static_impl::<R>(
+        mesh,
+        material,
+        bcs,
+        loads,
+        tractions,
+        Some(*config),
+        client,
+        dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_tet_static_impl<R>(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    config: Option<StaticSolverConfig>,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<StaticFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
     check_geometric_rigid_body_modes(mesh, bcs)?;
@@ -420,9 +523,14 @@ where
     let (fixed_mask, prescribed_vals) = collect_dirichlet_maps(n_nodes, bcs)?;
     let (free_dofs, cons_dofs, u_c) = partition_structural_dofs(&fixed_mask, &prescribed_vals);
 
-    let (full_u, equilibrium_residual) = solve_partitioned_static::<R>(
-        client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, dtype,
-    )?;
+    let (full_u, equilibrium_residual) = match config {
+        Some(cfg) => solve_partitioned_static_with_config::<R>(
+            client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, &cfg, dtype,
+        )?,
+        None => solve_partitioned_static::<R>(
+            client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, dtype,
+        )?,
+    };
 
     let mut displacements_mm = Vec::with_capacity(n_nodes);
     let mut max_displacement_mm = 0.0_f64;
@@ -1423,6 +1531,63 @@ where
     Ok((full_u, res_sq.sqrt()))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn solve_partitioned_static_with_config<R>(
+    client: &R::Client,
+    k_global: &CsrMatrix,
+    f_global: &[f64],
+    free: &[usize],
+    cons: &[usize],
+    u_c: &[f64],
+    n_dof: usize,
+    config: &StaticSolverConfig,
+    dtype: DType,
+) -> Result<(Vec<f64>, f64), SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    let nf = free.len();
+    let mut full_u = vec![0.0_f64; n_dof];
+    for (&g, &val) in cons.iter().zip(u_c.iter()) {
+        full_u[g] = val;
+    }
+    if nf == 0 {
+        return Ok((full_u, 0.0));
+    }
+
+    let global_to_free = build_global_to_free_map(n_dof, free);
+    let k_ff = k_global.extract_principal_submatrix(free, &global_to_free);
+    let mut rhs: Vec<f64> = free.iter().map(|&g| f_global[g]).collect();
+
+    if !cons.is_empty() && u_c.iter().any(|&v| v != 0.0) {
+        k_global.subtract_constrained_rhs(free, &full_u, &mut rhs);
+    }
+
+    let u_f = solve_spd_csr_with_preconditioner::<R>(
+        client,
+        &k_ff,
+        &rhs,
+        config.preconditioner.to_numr(),
+        config.tolerance,
+        config.max_iterations,
+        dtype,
+    )?;
+    for (&g, &val) in free.iter().zip(u_f.iter()) {
+        full_u[g] = val;
+    }
+
+    let mut ku = vec![0.0_f64; nf];
+    k_ff.matvec(&u_f, &mut ku)?;
+    let res_sq: f64 = ku
+        .iter()
+        .zip(rhs.iter())
+        .map(|(&kui, &rhsi)| (kui - rhsi) * (kui - rhsi))
+        .sum();
+
+    Ok((full_u, res_sq.sqrt()))
+}
+
 fn cholesky_reduce_symmetric<R>(
     client: &R::Client,
     metric_t: &Tensor<R>,
@@ -2378,4 +2543,111 @@ pub(crate) fn hex8_element_stress(
     let mut b = vec![0.0_f64; 6 * 24];
     b_matrix_at_grads(&grads, &mut b);
     Ok(stress_from_b(&b, d_mat, u_elem, 24))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use numr::dtype::DType;
+    use numr::runtime::Runtime;
+    use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+
+    use super::{
+        DirichletBc, IsotropicMaterial, NodalLoad, SparsePreconditioner, StaticSolverConfig,
+        solve_tet_static, solve_tet_static_with_config,
+    };
+    use crate::mesher::{ElementOrder, generate_tet_mesh_from_box};
+
+    #[test]
+    fn sparse_preconditioners_match_cantilever_deflection() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+
+        // Slender cantilever beam: L = 100 mm, b = 10 mm, h = 10 mm, F = -100 N at x = L.
+        let length = 100.0;
+        let width = 10.0;
+        let height = 10.0;
+        let mesh = generate_tet_mesh_from_box(
+            [0.0, 0.0, 0.0],
+            [length, width, height],
+            8,
+            2,
+            2,
+            ElementOrder::Tet10Straight,
+        )?;
+        let mat = IsotropicMaterial::steel();
+
+        let fixed_nodes: BTreeSet<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[0].abs() < 1e-6).then_some(i))
+            .collect();
+        let tip_nodes: Vec<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| ((p[0] - length).abs() < 1e-6).then_some(i))
+            .collect();
+        let bcs = vec![DirichletBc {
+            nodes: fixed_nodes,
+            fix_xyz: [true, true, true],
+            prescribed_mm: [0.0, 0.0, 0.0],
+        }];
+        let total_load = -100.0;
+        let per_node = total_load / (tip_nodes.len() as f64);
+        let loads: Vec<NodalLoad> = tip_nodes
+            .iter()
+            .map(|&node| NodalLoad {
+                node,
+                force_n: [0.0, 0.0, per_node],
+            })
+            .collect();
+
+        let baseline =
+            solve_tet_static::<CpuRuntime>(&mesh, &mat, &bcs, &loads, &[], &client, DType::F64)?;
+        let tip_deflection = |disps: &[[f64; 3]]| -> f64 {
+            tip_nodes.iter().map(|&n| disps[n][2]).sum::<f64>() / (tip_nodes.len() as f64)
+        };
+        let base_w = tip_deflection(&baseline.displacements_mm);
+
+        // Euler-Bernoulli analytical tip deflection delta = F * L^3 / (3 * E * I).
+        let i_yy = width * height.powi(3) / 12.0;
+        let euler_w = total_load * length.powi(3) / (3.0 * mat.youngs_modulus_mpa * i_yy);
+        assert!(
+            ((base_w - euler_w) / euler_w).abs() < 0.05,
+            "baseline cantilever deflection {base_w} should match analytical {euler_w}"
+        );
+
+        for precond in [
+            SparsePreconditioner::Jacobi,
+            SparsePreconditioner::Chebyshev,
+            SparsePreconditioner::Amg,
+        ] {
+            let cfg = StaticSolverConfig {
+                preconditioner: precond,
+                tolerance: 1e-9,
+                max_iterations: 6_000,
+            };
+            let res = solve_tet_static_with_config::<CpuRuntime>(
+                &mesh,
+                &mat,
+                &bcs,
+                &loads,
+                &[],
+                &cfg,
+                &client,
+                DType::F64,
+            )?;
+            let w = tip_deflection(&res.displacements_mm);
+            let rel_diff = ((w - base_w) / base_w).abs();
+            assert!(
+                rel_diff < 1e-4,
+                "preconditioner {precond:?} differed from baseline by {rel_diff:.3e} (w={w}, base={base_w})"
+            );
+        }
+        Ok(())
+    }
 }

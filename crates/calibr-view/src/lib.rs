@@ -22,7 +22,11 @@ pub use camera::{
 };
 pub use error::ViewError;
 #[cfg(feature = "wgpu")]
-pub use gpu::{CAD_WGSL_SHADER, GpuEdgeVertex, GpuVertex, WgpuViewportPipeline};
+pub use gpu::{
+    CAD_WGSL_SHADER, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d,
+    GpuSectionCapVertex, GpuVertex, GpuViewport, OVERLAY_WGSL_SHADER, SECTION_CAP_WGSL_SHADER,
+    SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuViewportPipeline,
+};
 pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
 };
@@ -43,4 +47,7 @@ pub use section::{
     compute_section_cap_segments,
 };
 pub use theme::{ThemeMode, ThemePalette};
-pub use uniforms::{FrameUniforms, GpuBodyStyle, GpuSelectedFace, GridUniforms};
+pub use uniforms::{
+    FrameUniforms, GpuBodyStyle, GpuSelectedFace, GridUniforms, GroundShadowUniforms,
+    OverlayUniforms, SsaoUniforms,
+};

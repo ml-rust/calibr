@@ -33,6 +33,8 @@ pub enum CliPostDialect {
     Siemens,
     /// Grbl lightweight ISO dialect.
     Grbl,
+    /// LinuxCNC RS274NGC controller dialect.
+    LinuxCnc,
 }
 
 impl CliPostDialect {
@@ -42,6 +44,7 @@ impl CliPostDialect {
             Self::Haas => PostDialect::Haas,
             Self::Siemens => PostDialect::Siemens,
             Self::Grbl => PostDialect::Grbl,
+            Self::LinuxCnc => PostDialect::LinuxCnc,
         }
     }
 
@@ -51,6 +54,7 @@ impl CliPostDialect {
             Self::Haas => "haas",
             Self::Siemens => "siemens",
             Self::Grbl => "grbl",
+            Self::LinuxCnc => "linuxcnc",
         }
     }
 }

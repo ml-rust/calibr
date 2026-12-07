@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CamError;
+use crate::indexed::IndexedOperation;
 use crate::toolpath::{CamProgram, MachiningPlane, ToolMove};
+use crate::tools::WorkCoordinateSystem;
 
 /// Supported CNC controller G-code post-processor dialects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,6 +21,8 @@ pub enum PostDialect {
     Siemens,
     /// Grbl lightweight ISO controller dialect (expands canned drill cycles to `G00`/`G01`).
     Grbl,
+    /// LinuxCNC RS274NGC controller dialect (`G53 G00 Z0`, `G43 Hxx`, `G68.2`/`G69`).
+    LinuxCnc,
 }
 
 /// Summary extracted by [`validate_gcode`] when parsing generated G-code text.
@@ -99,6 +103,12 @@ pub fn post_process_gcode(program: &CamProgram, dialect: PostDialect) -> Result<
             writeln!(out, "G90 G21 G17 {}", program.wcs.offset.gcode()).map_err(fmt_err)?;
             writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
         }
+        PostDialect::LinuxCnc => {
+            writeln!(out, "({safe_name})").map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", program.wcs.offset.gcode()).map_err(fmt_err)?;
+            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+        }
     }
 
     let mut active_plane = MachiningPlane::Xy;
@@ -117,7 +127,7 @@ pub fn post_process_gcode(program: &CamProgram, dialect: PostDialect) -> Result<
 
         // Tool change and length offset.
         match dialect {
-            PostDialect::Fanuc | PostDialect::Haas => {
+            PostDialect::Fanuc | PostDialect::Haas | PostDialect::LinuxCnc => {
                 writeln!(out, "T{:02} M06", op.tool.id).map_err(fmt_err)?;
                 if op.plane == MachiningPlane::Xy {
                     writeln!(out, "G43 H{:02}", op.tool.id).map_err(fmt_err)?;
@@ -281,7 +291,315 @@ pub fn post_process_gcode(program: &CamProgram, dialect: PostDialect) -> Result<
             writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
             writeln!(out, "G90").map_err(fmt_err)?;
         }
-        PostDialect::Haas | PostDialect::Grbl => {
+        PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
+            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+        }
+        PostDialect::Siemens => {
+            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
+        }
+    }
+    writeln!(out, "M30").map_err(fmt_err)?;
+    writeln!(out, "%").map_err(fmt_err)?;
+
+    Ok(out)
+}
+
+/// Post-processes a sequence of 3+2 [`IndexedOperation`]s into modal G-code text, emitting
+/// safe machine retracts, `G68.2` tilted working plane activation, rotary `G00 A... B... C...`
+/// positioning blocks, local 3-axis toolpath moves, and `G69` cancel blocks.
+pub fn post_process_indexed_gcode(
+    program_number: u32,
+    name: &str,
+    wcs: &WorkCoordinateSystem,
+    operations: &[IndexedOperation],
+    dialect: PostDialect,
+) -> Result<String, CamError> {
+    wcs.validate()?;
+    if operations.is_empty() {
+        return Err(CamError::Toolpath(
+            "indexed CAM program contains no operations".to_string(),
+        ));
+    }
+    for op in operations {
+        op.validate()?;
+    }
+
+    let mut out = String::with_capacity(4096);
+    let safe_name = sanitize_comment(name);
+
+    writeln!(out, "%").map_err(fmt_err)?;
+    match dialect {
+        PostDialect::Fanuc => {
+            writeln!(out, "O{:04} ({safe_name})", program_number % 10_000).map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
+            writeln!(out, "G90").map_err(fmt_err)?;
+        }
+        PostDialect::Haas => {
+            writeln!(out, "O{:05} ({safe_name})", program_number % 100_000).map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+        }
+        PostDialect::Siemens => {
+            writeln!(out, "; PROGRAM O{:04} {safe_name}", program_number).map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
+        }
+        PostDialect::Grbl => {
+            writeln!(out, "({safe_name})").map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 {}", wcs.offset.gcode()).map_err(fmt_err)?;
+            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+        }
+        PostDialect::LinuxCnc => {
+            writeln!(out, "({safe_name})").map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+        }
+    }
+
+    for indexed_op in operations {
+        let wp = &indexed_op.workplane;
+        let op = &indexed_op.local_operation;
+        let op_comment = sanitize_comment(&op.name);
+        let wp_comment = sanitize_comment(&wp.name);
+        match dialect {
+            PostDialect::Siemens => {
+                writeln!(out, "; OP {op_comment} WORKPLANE {wp_comment}").map_err(fmt_err)?;
+            }
+            _ => {
+                writeln!(out, "({op_comment} - {wp_comment})").map_err(fmt_err)?;
+            }
+        }
+
+        // Safe machine retract before rotary indexing.
+        match dialect {
+            PostDialect::Fanuc => {
+                writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
+                writeln!(out, "G90").map_err(fmt_err)?;
+            }
+            PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
+                writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+            }
+            PostDialect::Siemens => {
+                writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
+            }
+        }
+
+        // Tool change and length offset.
+        match dialect {
+            PostDialect::Fanuc | PostDialect::Haas | PostDialect::LinuxCnc => {
+                writeln!(out, "T{:02} M06", op.tool.id).map_err(fmt_err)?;
+                writeln!(out, "G43 H{:02}", op.tool.id).map_err(fmt_err)?;
+            }
+            PostDialect::Siemens => {
+                writeln!(out, "T{} D1", op.tool.id).map_err(fmt_err)?;
+                writeln!(out, "M06").map_err(fmt_err)?;
+            }
+            PostDialect::Grbl => {
+                writeln!(out, "T{} M06", op.tool.id).map_err(fmt_err)?;
+            }
+        }
+
+        // Indexed 3+2 tilted working plane activation and rotary positioning.
+        let tilted = wp.is_tilted();
+        if tilted {
+            match dialect {
+                PostDialect::Fanuc
+                | PostDialect::Haas
+                | PostDialect::LinuxCnc
+                | PostDialect::Siemens => {
+                    writeln!(
+                        out,
+                        "G68.2 X{} Y{} Z{} I{} J{} K{}",
+                        fmt_finite(wp.origin_mm[0], 3)?,
+                        fmt_finite(wp.origin_mm[1], 3)?,
+                        fmt_finite(wp.origin_mm[2], 3)?,
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                }
+                PostDialect::Grbl => {
+                    writeln!(
+                        out,
+                        "(INDEXED WORKPLANE X{} Y{} Z{} A{} B{} C{})",
+                        fmt_finite(wp.origin_mm[0], 3)?,
+                        fmt_finite(wp.origin_mm[1], 3)?,
+                        fmt_finite(wp.origin_mm[2], 3)?,
+                        fmt_finite(wp.a_deg, 3)?,
+                        fmt_finite(wp.b_deg, 3)?,
+                        fmt_finite(wp.c_deg, 3)?,
+                    )
+                    .map_err(fmt_err)?;
+                }
+            }
+            writeln!(
+                out,
+                "G00 A{} B{} C{}",
+                fmt_finite(wp.a_deg, 3)?,
+                fmt_finite(wp.b_deg, 3)?,
+                fmt_finite(wp.c_deg, 3)?,
+            )
+            .map_err(fmt_err)?;
+        }
+
+        // Spindle and coolant start.
+        writeln!(out, "S{} M03", fmt_finite(op.tool.rpm.round(), 0)?).map_err(fmt_err)?;
+        if op.coolant {
+            writeln!(out, "M08").map_err(fmt_err)?;
+        }
+
+        let mut in_drill_cycle = false;
+        let mut active_motion: Option<ModalMotion> = None;
+        let mut active_feed: Option<f64> = None;
+
+        for mv in &op.moves {
+            let is_drill = matches!(mv, ToolMove::DrillCycle { .. });
+            if in_drill_cycle && !is_drill {
+                writeln!(out, "G80").map_err(fmt_err)?;
+                in_drill_cycle = false;
+                active_motion = None;
+            }
+
+            match *mv {
+                ToolMove::Rapid { target, axis } => {
+                    emit_motion_line(
+                        &mut out,
+                        ModalMotion::Rapid,
+                        &mut active_motion,
+                        &mut active_feed,
+                        op.plane,
+                        target,
+                        None,
+                        None,
+                        axis,
+                    )?;
+                }
+                ToolMove::Linear {
+                    target,
+                    feed_mm_min,
+                    axis,
+                } => {
+                    emit_motion_line(
+                        &mut out,
+                        ModalMotion::Linear,
+                        &mut active_motion,
+                        &mut active_feed,
+                        op.plane,
+                        target,
+                        None,
+                        Some(feed_mm_min),
+                        axis,
+                    )?;
+                }
+                ToolMove::ArcCw {
+                    target,
+                    center_offset,
+                    feed_mm_min,
+                    axis,
+                } => {
+                    emit_motion_line(
+                        &mut out,
+                        ModalMotion::ArcCw,
+                        &mut active_motion,
+                        &mut active_feed,
+                        op.plane,
+                        target,
+                        Some(center_offset),
+                        Some(feed_mm_min),
+                        axis,
+                    )?;
+                }
+                ToolMove::ArcCcw {
+                    target,
+                    center_offset,
+                    feed_mm_min,
+                    axis,
+                } => {
+                    emit_motion_line(
+                        &mut out,
+                        ModalMotion::ArcCcw,
+                        &mut active_motion,
+                        &mut active_feed,
+                        op.plane,
+                        target,
+                        Some(center_offset),
+                        Some(feed_mm_min),
+                        axis,
+                    )?;
+                }
+                ToolMove::DrillCycle {
+                    x,
+                    y,
+                    z_bottom,
+                    retract_z,
+                    peck_depth_mm,
+                    feed_mm_min,
+                    ..
+                } => {
+                    if dialect == PostDialect::Grbl {
+                        emit_expanded_drill(
+                            &mut out,
+                            x,
+                            y,
+                            z_bottom,
+                            retract_z,
+                            peck_depth_mm,
+                            feed_mm_min,
+                            &mut active_motion,
+                            &mut active_feed,
+                        )?;
+                    } else {
+                        let cycle_code = if peck_depth_mm.is_some() {
+                            "G83"
+                        } else {
+                            "G81"
+                        };
+                        write!(
+                            out,
+                            "{cycle_code} G98 X{} Y{} Z{} R{}",
+                            fmt_finite(x, 3)?,
+                            fmt_finite(y, 3)?,
+                            fmt_finite(z_bottom, 3)?,
+                            fmt_finite(retract_z, 3)?
+                        )
+                        .map_err(fmt_err)?;
+                        if let Some(q) = peck_depth_mm {
+                            write!(out, " Q{}", fmt_finite(q, 3)?).map_err(fmt_err)?;
+                        }
+                        writeln!(out, " F{}", fmt_finite(feed_mm_min, 1)?).map_err(fmt_err)?;
+                        in_drill_cycle = true;
+                        active_motion = None;
+                        active_feed = Some(feed_mm_min);
+                    }
+                }
+            }
+        }
+
+        if in_drill_cycle {
+            writeln!(out, "G80").map_err(fmt_err)?;
+        }
+        if op.coolant {
+            writeln!(out, "M09").map_err(fmt_err)?;
+        }
+        writeln!(out, "M05").map_err(fmt_err)?;
+
+        if tilted && dialect != PostDialect::Grbl {
+            writeln!(out, "G69").map_err(fmt_err)?;
+        }
+    }
+
+    match dialect {
+        PostDialect::Fanuc => {
+            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
+            writeln!(out, "G90").map_err(fmt_err)?;
+        }
+        PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
             writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
         }
         PostDialect::Siemens => {

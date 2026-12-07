@@ -3,6 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::camera::normalize_or;
+use crate::pbr::HdriEnvironment;
 use crate::scene::{CadScene, ShadingMode};
 use crate::theme::{ThemeMode, ThemePalette};
 
@@ -16,6 +17,12 @@ pub const FLAG_SHOW_CAPS: u32 = 1 << 2;
 pub const FLAG_HATCH_CAPS: u32 = 1 << 3;
 /// Bitflag indicating fasteners are excluded from section cuts in `FrameUniforms::render_params[2]`.
 pub const FLAG_EXCLUDE_FASTENERS: u32 = 1 << 4;
+/// Bitflag indicating screen-space ambient occlusion is enabled in `FrameUniforms::render_params[2]`.
+pub const FLAG_ENABLE_SSAO: u32 = 1 << 5;
+/// Bitflag indicating soft ground-plane contact shadow is enabled in `FrameUniforms::render_params[2]`.
+pub const FLAG_ENABLE_GROUND_SHADOW: u32 = 1 << 6;
+/// Bit shift for the 2-bit [`HdriEnvironment`] preset ID inside `FrameUniforms::render_params[2]`.
+pub const FLAG_HDRI_ENV_SHIFT: u32 = 8;
 
 /// Per-body style bitflag indicating the entire body is selected.
 pub const BODY_FLAG_SELECTED: u32 = 1 << 0;
@@ -25,6 +32,8 @@ pub const BODY_FLAG_HOVERED: u32 = 1 << 1;
 pub const BODY_FLAG_FASTENER: u32 = 1 << 2;
 /// Per-body style bitflag indicating translucent X-ray rendering for this body.
 pub const BODY_FLAG_XRAY: u32 = 1 << 3;
+/// Per-body style bitflag indicating per-vertex FEA scalar contour shading is active for this body.
+pub const BODY_FLAG_HAS_SCALARS: u32 = 1 << 4;
 
 /// Sentinel value encoding `None` for body/face IDs inside `hover_select_ids`.
 pub const NO_ENTITY_ID: u32 = u32::MAX;
@@ -35,11 +44,130 @@ pub const NO_ENTITY_ID: u32 = u32::MAX;
 pub struct GpuBodyStyle {
     /// Body base albedo and opacity `[r, g, b, opacity]`.
     pub base_color: [f32; 4],
-    /// Packed metadata `[body_id, body_flags, diff_tag, reserved]`.
+    /// Packed metadata `[body_id, body_flags, diff_tag, pbr_packed_unorm16]`.
     pub meta: [u32; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<GpuBodyStyle>() == 32);
+
+impl GpuBodyStyle {
+    /// Packs `(metallic, roughness)` into a `u32` compatible with WGSL `unpack2x16unorm`.
+    #[inline]
+    #[must_use]
+    pub fn pack_pbr_u32(metallic: f32, roughness: f32) -> u32 {
+        let m = (metallic.clamp(0.0, 1.0) * 65535.0).round() as u32;
+        let r = (roughness.clamp(0.04, 1.0) * 65535.0).round() as u32;
+        (m & 0xFFFF) | ((r & 0xFFFF) << 16)
+    }
+}
+
+/// 64-byte uniform block for the soft ground-plane contact shadow pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GroundShadowUniforms {
+    /// Scene AABB minimum `[min_x, min_y, min_z]` and `ground_z` plane height (`16` bytes).
+    pub bounds_min_ground_z: [f32; 4],
+    /// Scene AABB maximum `[max_x, max_y, max_z]` and `enabled` flag (`1.0` or `0.0`) (`16` bytes).
+    pub bounds_max_enabled: [f32; 4],
+    /// Normalized key light direction `[dx, dy, dz]` and max shadow darkness opacity (`16` bytes).
+    pub key_dir_opacity: [f32; 4],
+    /// RTE origin in world space `[ox, oy, oz, 0.0]` (`16` bytes).
+    pub rte_origin_pad: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GroundShadowUniforms>() == 64);
+
+impl GroundShadowUniforms {
+    /// Builds [`GroundShadowUniforms`] from `scene` and `rte_origin`.
+    #[must_use]
+    pub fn from_scene_state(scene: &CadScene, rte_origin: [f64; 3]) -> Self {
+        let key_dir = normalize_or([0.55, -0.45, 0.70], [0.0, 0.0, 1.0]);
+        let Some((bmin, bmax)) = scene.bounding_box() else {
+            return Self {
+                bounds_min_ground_z: [0.0; 4],
+                bounds_max_enabled: [0.0; 4],
+                key_dir_opacity: [key_dir[0] as f32, key_dir[1] as f32, key_dir[2] as f32, 0.0],
+                rte_origin_pad: [
+                    rte_origin[0] as f32,
+                    rte_origin[1] as f32,
+                    rte_origin[2] as f32,
+                    0.0,
+                ],
+            };
+        };
+        let enabled = if scene.enable_ground_shadow {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        Self {
+            bounds_min_ground_z: [bmin[0] as f32, bmin[1] as f32, bmin[2] as f32, 0.0],
+            bounds_max_enabled: [bmax[0] as f32, bmax[1] as f32, bmax[2] as f32, enabled],
+            key_dir_opacity: [
+                key_dir[0] as f32,
+                key_dir[1] as f32,
+                key_dir[2] as f32,
+                0.62,
+            ],
+            rte_origin_pad: [
+                rte_origin[0] as f32,
+                rte_origin[1] as f32,
+                rte_origin[2] as f32,
+                0.0,
+            ],
+        }
+    }
+}
+
+/// 32-byte uniform block for the screen-space ambient occlusion (SSAO) depth post-pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct SsaoUniforms {
+    /// `[1.0 / width, 1.0 / height, radius_px, strength]` (`16` bytes).
+    pub texel_size_radius_strength: [f32; 4],
+    /// `[depth_bias, depth_range, enabled_f32, 0.0]` (`16` bytes).
+    pub bias_range_enabled_pad: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<SsaoUniforms>() == 32);
+
+impl SsaoUniforms {
+    /// Builds [`SsaoUniforms`] for a viewport of `(width, height)` pixels.
+    #[must_use]
+    pub fn new(width: u32, height: u32, radius_px: f32, strength: f32, enabled: bool) -> Self {
+        let inv_w = 1.0 / (width.max(1) as f32);
+        let inv_h = 1.0 / (height.max(1) as f32);
+        Self {
+            texel_size_radius_strength: [
+                inv_w,
+                inv_h,
+                radius_px.max(1.0),
+                strength.clamp(0.0, 1.0),
+            ],
+            bias_range_enabled_pad: [1.5e-4, 0.045, if enabled { 1.0 } else { 0.0 }, 0.0],
+        }
+    }
+}
+
+/// 16-byte uniform block for 2D pixel-space GPU HUD overlays and scalar colorbar quads.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct OverlayUniforms {
+    /// `[viewport_width_px, viewport_height_px, 0.0, 0.0]` (`16` bytes).
+    pub viewport_size_pad: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<OverlayUniforms>() == 16);
+
+impl OverlayUniforms {
+    /// Builds [`OverlayUniforms`] for a viewport of `(width, height)` logical pixels.
+    #[must_use]
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            viewport_size_pad: [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0],
+        }
+    }
+}
 
 /// Selected `(body_id, face_id)` pair uploaded to the multi-selection storage buffer (`8` bytes).
 #[repr(C)]
@@ -293,6 +421,19 @@ impl FrameUniforms {
         if scene.section.exclude_fasteners {
             flags |= FLAG_EXCLUDE_FASTENERS;
         }
+        if scene.enable_ssao {
+            flags |= FLAG_ENABLE_SSAO;
+        }
+        if scene.enable_ground_shadow {
+            flags |= FLAG_ENABLE_GROUND_SHADOW;
+        }
+        let hdri_u32 = match scene.hdri_env {
+            HdriEnvironment::StudioSoftbox => 0_u32,
+            HdriEnvironment::Warehouse => 1_u32,
+            HdriEnvironment::OvercastOutdoor => 2_u32,
+            HdriEnvironment::HighContrastLab => 3_u32,
+        };
+        flags |= (hdri_u32 & 0x3) << FLAG_HDRI_ENV_SHIFT;
 
         let hover_body = scene
             .hover

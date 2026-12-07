@@ -178,6 +178,18 @@ impl XrefSheet {
         }
         Ok(())
     }
+
+    /// Loads this external reference from disk using [`crate::xref::load_xref_from_path`],
+    /// updating `content_blake3` and `loaded` status from the resolved attachment.
+    pub fn load_from_disk(&mut self) -> Result<crate::xref::XrefAttachment, DrawError> {
+        let mut att = crate::xref::XrefAttachment::from_xref_sheet(self);
+        crate::xref::load_xref_from_path(&mut att)?;
+        self.loaded = att.status == crate::xref::XrefStatus::Loaded;
+        if let Some(ref hash) = att.content_hash {
+            self.content_blake3 = hash.clone();
+        }
+        Ok(att)
+    }
 }
 
 #[cfg(test)]

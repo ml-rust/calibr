@@ -3,7 +3,8 @@
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile};
+use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// One button descriptor inside the Row 2 context-sensitive tool strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,13 +148,13 @@ const SIM_CAM_TOOLS: &[&[ToolSpec]] = &[
     ],
     &[
         ToolSpec {
-            icon: CadIcon::Inspect,
-            label: "Von Mises",
+            icon: CadIcon::Check,
+            label: "Run FEA",
             flyout: false,
         },
         ToolSpec {
-            icon: CadIcon::Check,
-            label: "Factor of Safety",
+            icon: CadIcon::Inspect,
+            label: "Von Mises",
             flyout: false,
         },
         ToolSpec {
@@ -473,13 +474,13 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
             ],
             &[
                 ToolSpec {
-                    icon: CadIcon::Inspect,
-                    label: "Von Mises",
+                    icon: CadIcon::Check,
+                    label: "Run FEA",
                     flyout: false,
                 },
                 ToolSpec {
-                    icon: CadIcon::Check,
-                    label: "Factor of Safety",
+                    icon: CadIcon::Inspect,
+                    label: "Von Mises",
                     flyout: false,
                 },
             ],
@@ -527,6 +528,7 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
 #[component]
 pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let (workspace, active_profile, active_tool) = {
         let app = state.read();
         (app.workspace, app.active_profile, app.active_tool)
@@ -551,38 +553,60 @@ pub fn ToolStrip() -> Element {
                             },
                             onclick: move |_| {
                                 let mut app = state.write();
-                                if tool.icon == CadIcon::Export {
-                                    app.inspector = InspectorPanel::ExportModal {
-                                        active_format: "STEP AP242".to_string(),
-                                        unit: app.unit_label.clone(),
-                                        lod_fine: true,
-                                        tri_count: app
-                                            .scene
-                                            .bodies
-                                            .values()
-                                            .map(|b| b.mesh.welded_triangles.len())
-                                            .sum(),
-                                        face_count: app
-                                            .scene
-                                            .bodies
-                                            .values()
-                                            .map(|b| {
-                                                b.mesh
-                                                    .triangle_faces
-                                                    .iter()
-                                                    .copied()
-                                                    .collect::<std::collections::BTreeSet<_>>()
-                                                    .len()
-                                            })
-                                            .sum(),
-                                        est_bytes: 48_120,
-                                    };
-                                    app.active_tool = Some(tool.icon);
-                                } else if app.active_tool == Some(tool.icon) {
-                                    app.active_tool = None;
-                                } else {
-                                    app.active_tool = Some(tool.icon);
+                                let res: Option<Result<(), crate::error::AppError>> = match tool.label
+                                {
+                                    "Run FEA" | "Von Mises"
+                                        if app.workspace == WorkspaceMode::Sim
+                                            || app.active_profile == WorkspaceProfile::SimCam =>
+                                    {
+                                        app.active_tool = Some(tool.icon);
+                                        Some(app.run_live_fea().map(|_| ()))
+                                    }
+                                    "Extrude" | "Add" => {
+                                        app.active_tool = Some(tool.icon);
+                                        Some(app.append_extrude_feature(false).map(|_| ()))
+                                    }
+                                    "Cut" => {
+                                        app.active_tool = Some(tool.icon);
+                                        Some(app.append_extrude_feature(true).map(|_| ()))
+                                    }
+                                    "Hole" => {
+                                        app.active_tool = Some(tool.icon);
+                                        if app.active_profile == WorkspaceProfile::Maker {
+                                            Some(app.toggle_active_body_hole_role().map(|_| ()))
+                                        } else {
+                                            Some(app.append_hole_feature(8.0).map(|_| ()))
+                                        }
+                                    }
+                                    "Fillet" | "Round"
+                                        if app.workspace == WorkspaceMode::Part
+                                            && app.active_profile != WorkspaceProfile::Drafting2d =>
+                                    {
+                                        app.active_tool = Some(tool.icon);
+                                        Some(app.append_fillet_feature(2.0).map(|_| ()))
+                                    }
+                                    "Chamfer" => {
+                                        app.active_tool = Some(tool.icon);
+                                        Some(app.append_chamfer_feature(1.5).map(|_| ()))
+                                    }
+                                    _ if tool.icon == CadIcon::Export => {
+                                        app.open_export_modal();
+                                        app.active_tool = Some(tool.icon);
+                                        None
+                                    }
+                                    _ => {
+                                        if app.active_tool == Some(tool.icon) {
+                                            app.active_tool = None;
+                                        } else {
+                                            app.active_tool = Some(tool.icon);
+                                        }
+                                        None
+                                    }
+                                };
+                                if let Some(Err(err)) = res {
+                                    app.toast = Some((true, format!("{err}")));
                                 }
+                                sync_bridge(&bridge.read(), &app);
                             },
                             CadIconSvg { icon: tool.icon, size: 17 }
                             span { "{tool.label}" }

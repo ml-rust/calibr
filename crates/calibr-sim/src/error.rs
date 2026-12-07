@@ -756,3 +756,94 @@ where
         )))
     }
 }
+
+/// Solves a symmetric positive definite sparse CSR linear system `A x = b` using `numr`
+/// preconditioned conjugate gradient with an explicitly selected [`PreconditionerType`].
+pub(crate) fn solve_spd_csr_with_preconditioner<R>(
+    client: &R::Client,
+    a_csr: &CsrMatrix,
+    rhs: &[f64],
+    preconditioner: PreconditionerType,
+    tolerance: f64,
+    max_iterations: usize,
+    dtype: DType,
+) -> Result<Vec<f64>, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_float_dtype::<R>(dtype)?;
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(SimError::InvalidParameter(format!(
+            "solver tolerance must be finite and > 0, got {tolerance}"
+        )));
+    }
+    if max_iterations == 0 {
+        return Err(SimError::InvalidParameter(
+            "solver max_iterations must be >= 1".to_string(),
+        ));
+    }
+
+    let n = a_csr.n_rows;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if a_csr.n_cols != n || rhs.len() != n {
+        return Err(SimError::InvalidParameter(format!(
+            "sparse linear system dimension mismatch: A={}x{}, b={}",
+            a_csr.n_rows,
+            a_csr.n_cols,
+            rhs.len()
+        )));
+    }
+
+    let (a_hat, inv_sqrt_d) = a_csr.equilibrate_symmetric()?;
+    let b_hat: Vec<f64> = rhs
+        .iter()
+        .zip(inv_sqrt_d.iter())
+        .map(|(&bi, &di)| bi * di)
+        .collect();
+    let b_norm = b_hat.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !b_norm.is_finite() {
+        return Err(SimError::Solver(
+            "equilibrated right-hand side contains non-finite entries".to_string(),
+        ));
+    }
+    if b_norm == 0.0 {
+        return Ok(vec![0.0_f64; n]);
+    }
+
+    let device = client.device();
+    let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
+    let b_t = tensor_from_f64::<R>(&b_hat, &[n], dtype, device)?;
+    let opts = CgOptions {
+        max_iter: max_iterations,
+        rtol: tolerance,
+        atol: tolerance * 1e-4,
+        preconditioner,
+    };
+    let res = client.cg(&a_hat_csr, &b_t, None, opts)?;
+    let mut y = tensor_to_f64(&res.solution)?;
+    check_finite_slice(&y, "preconditioned CG solution")?;
+
+    let mut ay = vec![0.0_f64; n];
+    a_hat.matvec(&y, &mut ay)?;
+    let rel_res = b_hat
+        .iter()
+        .zip(ay.iter())
+        .map(|(&bi, &ayi)| (bi - ayi) * (bi - ayi))
+        .sum::<f64>()
+        .sqrt()
+        / b_norm;
+    if !res.converged && (!rel_res.is_finite() || rel_res > tolerance * 10.0) {
+        return Err(SimError::Solver(format!(
+            "preconditioned CG ({preconditioner:?}) failed to converge in {max_iterations} iterations (rel_res={rel_res:.3e}, tol={tolerance:.3e})"
+        )));
+    }
+
+    for (yi, &di) in y.iter_mut().zip(inv_sqrt_d.iter()) {
+        *yi *= di;
+    }
+    check_finite_slice(&y, "unscaled preconditioned CG solution")?;
+    Ok(y)
+}

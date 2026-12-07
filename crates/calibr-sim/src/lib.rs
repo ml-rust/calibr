@@ -9,6 +9,7 @@ pub mod fea;
 pub mod handoff;
 pub mod mesher;
 pub mod multiphysics;
+pub mod nonlinear;
 pub mod tolerance;
 
 pub use dfm::{DfmConfig, DfmFinding, DfmFindingKind, DfmReport, run_dfm_check};
@@ -16,10 +17,10 @@ pub use error::{CsrMatrix, SimError};
 pub use fcm::{FcmBoundaryCondition, FcmConfig, FcmResult, solve_immersed_fcm};
 pub use fea::{
     BucklingFeaResult, DirichletBc, FixedTemperatureBc, IsotropicMaterial, ModalFeaResult,
-    NodalLoad, SimpConfig, SimpResult, StaticFeaResult, SurfaceHeatFlux, SurfaceTraction,
-    ThermalFeaResult, assemble_tet_stiffness_csr, bridge_hex8_static_femr,
-    check_boundary_conditions, solve_simp_topology, solve_tet_buckling, solve_tet_modal,
-    solve_tet_static, solve_tet_thermal,
+    NodalLoad, SimpConfig, SimpResult, SparsePreconditioner, StaticFeaResult, StaticSolverConfig,
+    SurfaceHeatFlux, SurfaceTraction, ThermalFeaResult, assemble_tet_stiffness_csr,
+    bridge_hex8_static_femr, check_boundary_conditions, solve_simp_topology, solve_tet_buckling,
+    solve_tet_modal, solve_tet_static, solve_tet_static_with_config, solve_tet_thermal,
 };
 pub use handoff::{export_gmsh_msh41, export_inp};
 pub use mesher::{
@@ -32,6 +33,9 @@ pub use multiphysics::{
     ElastoplasticConfig, ElastoplasticFeaResult, LoadStepSummary, NodalLoad6, PlasticMaterial,
     ShellPressureLoad, ShellTri3Element, solve_beam_shell_static, solve_bolt_preload_static,
     solve_contact_static, solve_tet_elastoplastic,
+};
+pub use nonlinear::{
+    ContactPlane, ContactResult, ElastoPlasticResult, NonlinearSolverConfig, solve_tet_contact,
 };
 pub use tolerance::{
     DistributionKind, MonteCarloResult, RssResult, StackDimension, StackSpec, compute_rss,

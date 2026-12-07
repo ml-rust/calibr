@@ -2,16 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cadr::brep::{
     BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
     TessellatedMesh, TessellationLod, extrude_profile,
 };
-use calibr::features::{EvaluatorConfig, evaluate_document};
+use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
 use calibr::io::{
     DxfExportConfig, IoColorRgba, IoMesh, IoUnit, SvgExportConfig, ThreeMfConfig, export_3mf,
     export_dxf_profiles, export_glb, export_obj, export_stl_binary, export_svg_profiles,
-    import_3mf, import_dxf_profiles, import_glb, import_obj, import_stl,
+    import_3mf, import_dxf_profiles, import_glb, import_obj, import_stl, import_svg_profiles,
 };
 use calibr::model::{
     BodyId, CstDocument, CstItem, CstPatch, Expr, ModelStore, ParameterTable, PatchOp, UndoEntry,
@@ -230,10 +232,36 @@ impl CommandHistory {
     }
 }
 
-/// Constructs a minimal valid editable `.calibr` [`CstDocument`].
+static SESSION_STORE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Opens a fresh session-scoped `redb`-backed [`ModelStore`] in the OS temp directory
+/// for incremental DAG wave checkpoint caching during parametric evaluation and undo/redo.
+#[must_use]
+pub fn open_session_model_store() -> Option<Arc<ModelStore>> {
+    let seq = SESSION_STORE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("calibr-studio-cache-{pid}-{seq}.redb"));
+    ModelStore::open(&path).ok().map(Arc::new)
+}
+
+/// Constructs a minimal valid editable `.calibr` [`CstDocument`] with a live parametric box body.
 #[must_use]
 pub fn default_cst_document() -> CstDocument {
-    let src = "calibr 1\nunits mm\nlifecycle in_work\nparam width = 80 mm\nparam depth = 40 mm\nparam height = 16 mm\n";
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "param width = 80 mm\n",
+        "param depth = 40 mm\n",
+        "param height = 16 mm\n",
+        "body 1 \"Main Body\"\n",
+        "feature 1 box \"Base Block\" body=1 {\n",
+        "    origin = [0 mm, 0 mm, 0 mm]\n",
+        "    width = width\n",
+        "    depth = depth\n",
+        "    height = height\n",
+        "}\n",
+    );
     CstDocument::parse(src).unwrap_or_else(|_| CstDocument::new(Unit::Mm))
 }
 
@@ -309,6 +337,22 @@ pub fn export_scene_to_disk(
     unit_str: &str,
     path: &Path,
 ) -> Result<usize, AppError> {
+    export_scene_with_eval(scene, None, format, unit_str, path)
+}
+
+/// Exports `scene` (and live evaluated B-Rep solids when `eval` is `Some`) to `path` in `format`
+/// (`STEP AP242`, `STL`, `3MF`, `OBJ`, `GLB`/`GLTF`, `DXF`, `SVG`), returning bytes written.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if serialization or filesystem writing fails.
+pub fn export_scene_with_eval(
+    scene: &CadScene,
+    eval: Option<&PartEvaluation>,
+    format: &str,
+    unit_str: &str,
+    path: &Path,
+) -> Result<usize, AppError> {
     let unit = match unit_str {
         "m" => IoUnit::Metre,
         "in" => IoUnit::Inch,
@@ -328,7 +372,7 @@ pub fn export_scene_to_disk(
             },
         )?,
         "OBJ" => export_obj(&meshes)?.into_bytes(),
-        "GLB" => export_glb(&meshes)?,
+        "GLB" | "GLTF" | "glTF" => export_glb(&meshes)?,
         "DXF" => {
             let profiles = scene_bounding_profiles(scene)?;
             export_dxf_profiles(
@@ -345,45 +389,54 @@ pub fn export_scene_to_disk(
             export_svg_profiles(&profiles, &SvgExportConfig::default())?.into_bytes()
         }
         _ => {
-            // STEP AP242: synthesize a valid manifold B-Rep block matching the active scene bounds
-            // when no raw BrepModel handle is attached, and write canonical ISO 10303-21 STEP.
-            let (bmin, bmax) = scene
-                .bounding_box()
-                .unwrap_or(([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]));
-            let dx = (bmax[0] - bmin[0]).max(1.0);
-            let dy = (bmax[1] - bmin[1]).max(1.0);
-            let dz = (bmax[2] - bmin[2]).max(1.0);
-            let outer = ProfileLoop2d::from_segments(vec![
-                ProfileSegment2d::Line {
-                    start: [bmin[0], bmin[1]],
-                    end: [bmin[0] + dx, bmin[1]],
-                },
-                ProfileSegment2d::Line {
-                    start: [bmin[0] + dx, bmin[1]],
-                    end: [bmin[0] + dx, bmin[1] + dy],
-                },
-                ProfileSegment2d::Line {
-                    start: [bmin[0] + dx, bmin[1] + dy],
-                    end: [bmin[0], bmin[1] + dy],
-                },
-                ProfileSegment2d::Line {
-                    start: [bmin[0], bmin[1] + dy],
-                    end: [bmin[0], bmin[1]],
-                },
-            ])?;
-            let profile = Profile2d::xy(outer, Vec::new())?;
-            let mut model = BrepModel::new();
-            let (solid, _) = extrude_profile(
-                &mut model,
-                &profile,
-                ExtrudeConfig::new(dz, false, OriginFeature::new(1, 0)),
-            )?;
-            let step_str = calibr::step::export_solid_step(
-                &model,
-                solid,
-                &calibr::step::StepExportConfig::default(),
-            )?;
-            step_str.into_bytes()
+            // STEP AP242: export the live evaluated B-Rep solid directly when available,
+            // falling back to a manifold B-Rep block matching the active scene bounds.
+            if let Some(body) = eval.and_then(|ev| ev.bodies.values().next()) {
+                let step_str = calibr::step::export_solid_step(
+                    &body.solid.model,
+                    body.solid.solid,
+                    &calibr::step::StepExportConfig::default(),
+                )?;
+                step_str.into_bytes()
+            } else {
+                let (bmin, bmax) = scene
+                    .bounding_box()
+                    .unwrap_or(([0.0, 0.0, 0.0], [40.0, 30.0, 10.0]));
+                let dx = (bmax[0] - bmin[0]).max(1.0);
+                let dy = (bmax[1] - bmin[1]).max(1.0);
+                let dz = (bmax[2] - bmin[2]).max(1.0);
+                let outer = ProfileLoop2d::from_segments(vec![
+                    ProfileSegment2d::Line {
+                        start: [bmin[0], bmin[1]],
+                        end: [bmin[0] + dx, bmin[1]],
+                    },
+                    ProfileSegment2d::Line {
+                        start: [bmin[0] + dx, bmin[1]],
+                        end: [bmin[0] + dx, bmin[1] + dy],
+                    },
+                    ProfileSegment2d::Line {
+                        start: [bmin[0] + dx, bmin[1] + dy],
+                        end: [bmin[0], bmin[1] + dy],
+                    },
+                    ProfileSegment2d::Line {
+                        start: [bmin[0], bmin[1] + dy],
+                        end: [bmin[0], bmin[1]],
+                    },
+                ])?;
+                let profile = Profile2d::xy(outer, Vec::new())?;
+                let mut model = BrepModel::new();
+                let (solid, _) = extrude_profile(
+                    &mut model,
+                    &profile,
+                    ExtrudeConfig::new(dz, false, OriginFeature::new(1, 0)),
+                )?;
+                let step_str = calibr::step::export_solid_step(
+                    &model,
+                    solid,
+                    &calibr::step::StepExportConfig::default(),
+                )?;
+                step_str.into_bytes()
+            }
         }
     };
 
@@ -495,11 +548,18 @@ pub enum ImportedFileResult {
         /// Tessellated bodies extracted from the STEP model.
         bodies: Vec<(BodyId, String, TessellatedMesh)>,
     },
+    /// Loaded SVG 2D profiles and extruded B-Rep bodies for live sketch/document import.
+    Svg {
+        /// Imported 2D closed vector profiles.
+        profiles: Vec<Profile2d>,
+        /// Extruded solid bodies built from the imported profiles.
+        bodies: Vec<(BodyId, String, TessellatedMesh)>,
+    },
     /// Loaded mesh or extruded 2D profile bodies.
     Meshes(Vec<(BodyId, String, TessellatedMesh)>),
 }
 
-/// Imports a `.calibr`, `.step`/`.stp`, `.stl`, `.3mf`, `.obj`, `.glb`, or `.dxf` file from disk.
+/// Imports a `.calibr`, `.step`/`.stp`, `.stl`, `.3mf`, `.obj`, `.glb`, `.dxf`, or `.svg` file from disk.
 ///
 /// # Errors
 ///
@@ -629,8 +689,29 @@ pub fn import_file_from_disk(path: &Path) -> Result<ImportedFileResult, AppError
             }
             Ok(ImportedFileResult::Meshes(bodies))
         }
+        "svg" => {
+            let src = std::fs::read_to_string(path)?;
+            let profiles = import_svg_profiles(&src)?;
+            let mut bodies = Vec::new();
+            for (idx, prof) in profiles.iter().enumerate() {
+                let mut model = BrepModel::new();
+                if let Ok((solid, _)) = extrude_profile(
+                    &mut model,
+                    prof,
+                    ExtrudeConfig::new(5.0, false, OriginFeature::new((idx + 1) as u64, 0)),
+                ) && let Ok(mesh) = model.tessellate_solid(solid, TessellationLod::Fine)
+                {
+                    bodies.push((
+                        BodyId((idx + 1) as u64),
+                        format!("SVG Profile {}", idx + 1),
+                        mesh,
+                    ));
+                }
+            }
+            Ok(ImportedFileResult::Svg { profiles, bodies })
+        }
         _ => Err(AppError::Cli(format!(
-            "unsupported file extension '.{ext}' (expected .calibr, .step, .stl, .3mf, .obj, .glb, .dxf)"
+            "unsupported file extension '.{ext}' (expected .calibr, .step, .stl, .3mf, .obj, .glb, .dxf, .svg)"
         ))),
     }
 }

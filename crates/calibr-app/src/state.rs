@@ -3,26 +3,39 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use cadr::brep::FaceId;
+use cadr::brep::{FaceId, Profile2d, ProfileSegment2d, TessellationLod};
+use calibr::features::{
+    BodyRole, EvaluatorConfig, PartEvaluation, RegenCacheStats, evaluate_document_with_store,
+};
 use calibr::model::{
-    BodyId, CstDocument, CstItem, CstPatch, FeatureDecl, FeatureId, LifecycleState, ModelStore,
-    PatchOp,
+    BodyId, ContentHash, CstDocument, CstItem, CstPatch, FeatureDecl, FeatureId, LifecycleState,
+    ModelStore, PatchOp,
+};
+use calibr::sim::{
+    DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad, generate_tet_mesh_from_solid,
+    solve_tet_static,
 };
 use calibr::sketch::{IconCullConfig, Sketch2d};
 use calibr::step::StepImportReport;
 use calibr::view::{
     CadScene, HoverState, MeasurePrecision, MeasureResult, NavPreset, OverlayScene, PickEntity,
-    PickHit, ProjectionMode, SceneBvh, ShadingMode, StandardView, ThemeMode,
+    PickHit, ProjectionMode, ScalarColorbar, SceneBvh, ShadingMode, StandardView, ThemeMode,
 };
+use numr::dtype::DType;
+use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+use numr::runtime::wgpu::WgpuRuntime;
 use serde::{Deserialize, Serialize};
 
 use crate::components::icons::CadIcon;
 use crate::document::{
     CommandHistory, ImportedFileResult, compute_scene_mass_props, count_scene_faces,
-    default_material_for_index, export_scene_to_disk, import_file_from_disk, upsert_param_patch,
+    default_material_for_index, export_scene_with_eval, import_file_from_disk,
+    open_session_model_store, upsert_param_patch,
 };
 use crate::error::AppError;
+use crate::viewport_bridge::shared_numr_wgpu_client;
 
 /// Top-bar Row 1 height in logical pixels.
 pub const TOP_BAR_ROW1_PX: u32 = 38;
@@ -231,14 +244,14 @@ impl MakerShapeKind {
     #[must_use]
     pub const fn cst_kind(self) -> &'static str {
         match self {
-            Self::Box => "primitive_box",
-            Self::Cylinder => "primitive_cylinder",
-            Self::Sphere => "primitive_sphere",
-            Self::Cone => "primitive_cone",
-            Self::Torus => "primitive_torus",
-            Self::Wedge => "primitive_wedge",
-            Self::Prism => "primitive_prism",
-            Self::Text3d => "primitive_text3d",
+            Self::Box => "box",
+            Self::Cylinder => "cylinder",
+            Self::Sphere => "sphere",
+            Self::Cone => "cone",
+            Self::Torus => "torus",
+            Self::Wedge => "wedge",
+            Self::Prism => "prism",
+            Self::Text3d => "text3d",
         }
     }
 
@@ -272,7 +285,7 @@ impl MakerShapeKind {
                 params.insert("radius".to_string(), "10 mm".to_string());
             }
             Self::Cone => {
-                params.insert("base_radius".to_string(), "10 mm".to_string());
+                params.insert("bottom_radius".to_string(), "10 mm".to_string());
                 params.insert("top_radius".to_string(), "0 mm".to_string());
                 params.insert("height".to_string(), "20 mm".to_string());
             }
@@ -786,6 +799,16 @@ pub struct StudioState {
     pub last_render_ms: Option<f64>,
     /// Real `CstDocument` undo/redo patch history, dirty flag, file path, and WAL recovery buffer.
     pub history: CommandHistory,
+    /// Session-scoped `redb`-backed [`ModelStore`] used by `evaluate_document_with_store` for cached regen & undo/redo.
+    pub cache_store: Option<Arc<ModelStore>>,
+    /// Most recent live parametric B-Rep [`PartEvaluation`] synchronized into `scene`.
+    pub last_eval: Option<Arc<PartEvaluation>>,
+    /// BLAKE3 digest of the last applied [`PartEvaluation`] (gates scene mesh & BVH rebuilds).
+    pub last_eval_digest: Option<ContentHash>,
+    /// Real measured parametric rebuild duration in milliseconds from `evaluate_document_with_store`.
+    pub last_regen_ms: Option<f64>,
+    /// Cache hit/miss statistics recorded by the most recent `evaluate_document_with_store` call.
+    pub last_cache_stats: Option<RegenCacheStats>,
     /// Floating viewport numeric/expression HUD (`Tab` between dims, `Enter` commit).
     pub dim_hud: Option<DimHudState>,
     /// Floating viewport right-click context menu state.
@@ -865,6 +888,11 @@ impl Default for StudioState {
             viewport_size: (1196, 798),
             last_render_ms: None,
             history: CommandHistory::default(),
+            cache_store: None,
+            last_eval: None,
+            last_eval_digest: None,
+            last_regen_ms: None,
+            last_cache_stats: None,
             dim_hud: None,
             context_menu: None,
             file_prompt: None,
@@ -1140,61 +1168,122 @@ impl StudioState {
         FeatureId(max_doc.max(max_ui).saturating_add(1))
     }
 
-    /// Appends a Maker primitive shape feature to the CST document through [`CommandHistory`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppError::Model`] if the CST patch fails validation.
-    pub fn append_maker_shape(&mut self, shape: MakerShapeKind) -> Result<FeatureId, AppError> {
-        let fid = self.next_feature_id();
-        let label = format!("{} {}", shape.label(), fid.0);
-        let decl = FeatureDecl::new(fid, shape.cst_kind(), label.clone())
-            .with_params(shape.default_params());
-        let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
-            feature: Box::new(decl),
-        });
-        self.apply_cst_patch(patch, format!("Add {label}"))?;
-        for row in &mut self.features {
-            row.is_selected = false;
-        }
-        self.features.push(FeatureTreeRow {
-            id: fid.0,
-            icon: shape.icon(),
-            label: label.clone(),
-            suppressed: false,
-            rolled_back: false,
-            has_error: false,
-            is_selected: true,
-        });
-        self.selection_label = format!("Feature: {label}");
-        self.toast = Some((false, format!("Added Maker shape: {label}")));
-        Ok(fid)
+    fn next_body_id(&self) -> BodyId {
+        let max_doc = self
+            .history
+            .doc
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::Body(b) => Some(b.id.0),
+                CstItem::Feature(f) => f.body.map(|b| b.0),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_scene = self.scene.bodies.keys().map(|b| b.0).max().unwrap_or(0);
+        let max_ui = self.bodies.iter().map(|b| b.id).max().unwrap_or(0);
+        BodyId(max_doc.max(max_scene).max(max_ui).saturating_add(1))
     }
 
-    /// Toggles the active body or selected Maker feature between Solid and Hole roles (`H`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AppError::Model`] if recording the role change in CST history fails.
-    pub fn toggle_active_body_hole_role(&mut self) -> Result<bool, AppError> {
-        let target_body_id = self
-            .scene
+    fn active_body_id(&self) -> BodyId {
+        self.scene
             .selection
             .selected_bodies
             .iter()
             .next()
-            .map(|b| b.0)
+            .copied()
             .or_else(|| {
                 self.scene
                     .selection
                     .selected_faces
                     .iter()
                     .next()
-                    .map(|(b, _)| b.0)
+                    .map(|&(b, _)| b)
             })
-            .or_else(|| self.bodies.first().map(|b| b.id))
-            .unwrap_or(1);
+            .or_else(|| self.bodies.first().map(|b| BodyId(b.id)))
+            .or_else(|| self.scene.bodies.keys().next().copied())
+            .unwrap_or(BodyId(1))
+    }
+
+    fn latest_feature_id_for_body(&self, body: BodyId) -> Option<FeatureId> {
+        self.history
+            .doc
+            .features()
+            .into_iter()
+            .rev()
+            .find(|f| f.body.unwrap_or(BodyId(1)) == body)
+            .map(|f| f.id)
+    }
+
+    fn doc_body_ids(&self) -> Vec<BodyId> {
+        let mut ids: BTreeSet<BodyId> = self.scene.bodies.keys().copied().collect();
+        if ids.is_empty() {
+            for f in self.history.doc.features() {
+                if let Some(b) = f.body {
+                    ids.insert(b);
+                }
+            }
+        }
+        if ids.is_empty() {
+            ids.insert(BodyId(1));
+        }
+        ids.into_iter().collect()
+    }
+
+    /// Appends a Maker primitive shape feature to the CST document through [`CommandHistory`]
+    /// and evaluates it into live B-Rep geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or live B-Rep evaluation fails.
+    pub fn append_maker_shape(&mut self, shape: MakerShapeKind) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let bid = self.next_body_id();
+        let label = format!("{} {}", shape.label(), fid.0);
+        let mut decl = FeatureDecl::new(fid, shape.cst_kind(), label.clone())
+            .with_params(shape.default_params());
+        decl.body = Some(bid);
+        let patch = CstPatch::new(vec![
+            PatchOp::UpsertBody {
+                id: bid,
+                name: label.clone(),
+            },
+            PatchOp::InsertFeature {
+                before: None,
+                feature: Box::new(decl),
+            },
+        ]);
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        for row in &mut self.features {
+            row.is_selected = false;
+        }
+        if let Some(row) = self.features.iter_mut().find(|r| r.id == fid.0) {
+            row.is_selected = true;
+        } else {
+            self.features.push(FeatureTreeRow {
+                id: fid.0,
+                icon: shape.icon(),
+                label: label.clone(),
+                suppressed: false,
+                rolled_back: false,
+                has_error: false,
+                is_selected: true,
+            });
+        }
+        self.selection_label = format!("Feature: {label}");
+        self.toast = Some((false, format!("Added Maker shape: {label}")));
+        Ok(fid)
+    }
+
+    /// Toggles the active body or selected Maker feature between Solid and Hole roles (`H`)
+    /// and re-evaluates the live B-Rep document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if recording the role change or re-evaluation fails.
+    pub fn toggle_active_body_hole_role(&mut self) -> Result<bool, AppError> {
+        let target_body_id = self.active_body_id().0;
 
         let is_now_hole = if self.hole_bodies.contains(&target_body_id) {
             self.hole_bodies.remove(&target_body_id);
@@ -1209,37 +1298,37 @@ impl StudioState {
             .features
             .iter()
             .find(|f| f.is_selected)
-            .map(|f| FeatureId(f.id));
-        let in_doc = selected_fid.is_some_and(|fid| {
-            self.history
-                .doc
-                .items()
-                .iter()
-                .any(|item| matches!(item, CstItem::Feature(f) if f.id == fid))
-        });
+            .map(|f| FeatureId(f.id))
+            .filter(|fid| {
+                self.history
+                    .doc
+                    .items()
+                    .iter()
+                    .any(|item| matches!(item, CstItem::Feature(f) if f.id == *fid))
+            })
+            .or_else(|| self.latest_feature_id_for_body(BodyId(target_body_id)));
 
-        let patch = if let Some(fid) = selected_fid
-            && in_doc
-        {
-            CstPatch::single(PatchOp::UpdateFeatureParam {
-                feature_id: fid,
-                key: "role".to_string(),
-                value: Some(role_str.to_string()),
-            })
-        } else {
-            let fid = self.next_feature_id();
-            let mut params = BTreeMap::new();
-            params.insert("body".to_string(), target_body_id.to_string());
-            params.insert("role".to_string(), role_str.to_string());
-            let decl = FeatureDecl::new(fid, "body_role", format!("Role Body {target_body_id}"))
-                .with_params(params);
-            CstPatch::single(PatchOp::InsertFeature {
-                before: None,
-                feature: Box::new(decl),
-            })
+        let Some(fid) = selected_fid else {
+            self.toast = Some((
+                false,
+                format!("Body {target_body_id} role: {}", role_str.to_uppercase()),
+            ));
+            self.bump_scene_revision();
+            return Ok(is_now_hole);
         };
 
+        let patch = CstPatch::single(PatchOp::UpdateFeatureParam {
+            feature_id: fid,
+            key: "role".to_string(),
+            value: Some(role_str.to_string()),
+        });
+
         self.apply_cst_patch(patch, format!("Set Body {target_body_id} {role_str}"))?;
+        if is_now_hole {
+            self.hole_bodies.insert(target_body_id);
+        } else {
+            self.hole_bodies.remove(&target_body_id);
+        }
         self.toast = Some((
             false,
             format!("Body {target_body_id} role: {}", role_str.to_uppercase()),
@@ -1247,95 +1336,273 @@ impl StudioState {
         Ok(is_now_hole)
     }
 
-    /// Appends a Maker boolean Group feature (`Ctrl+G`) through [`CommandHistory`].
+    /// Appends a Maker boolean `group` feature (`Ctrl+G`) through [`CommandHistory`] and evaluates live.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn group_maker_selection(&mut self) -> Result<FeatureId, AppError> {
         let fid = self.next_feature_id();
         let label = format!("Group {}", fid.0);
+        let body_ids = self.doc_body_ids();
+        let target_list = format!(
+            "[{}]",
+            body_ids
+                .iter()
+                .map(|b| b.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let deps: Vec<FeatureId> = self
+            .history
+            .doc
+            .features()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
         let mut params = BTreeMap::new();
-        params.insert("mode".to_string(), "union_cut".to_string());
-        params.insert("holes".to_string(), self.hole_bodies.len().to_string());
-        let decl = FeatureDecl::new(fid, "maker_group", label.clone()).with_params(params);
+        params.insert("target_bodies".to_string(), target_list);
+        let mut decl = FeatureDecl::new(fid, "group", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = body_ids.first().copied();
         let patch = CstPatch::single(PatchOp::InsertFeature {
             before: None,
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Group {label}"))?;
         for row in &mut self.features {
-            row.is_selected = false;
+            row.is_selected = row.id == fid.0;
         }
-        self.features.push(FeatureTreeRow {
-            id: fid.0,
-            icon: CadIcon::Layers,
-            label: label.clone(),
-            suppressed: false,
-            rolled_back: false,
-            has_error: false,
-            is_selected: true,
-        });
         self.toast = Some((false, format!("Grouped selection: {label} (Ctrl+G)")));
         Ok(fid)
     }
 
-    /// Appends a Maker Align feature through [`CommandHistory`].
+    /// Appends a Maker `align` feature through [`CommandHistory`] and evaluates live.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn align_maker_selection(&mut self) -> Result<FeatureId, AppError> {
         let fid = self.next_feature_id();
         let label = format!("Align {}", fid.0);
+        let body_ids = self.doc_body_ids();
+        let bodies_list = format!(
+            "[{}]",
+            body_ids
+                .iter()
+                .map(|b| b.0.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let deps: Vec<FeatureId> = self
+            .history
+            .doc
+            .features()
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
         let mut params = BTreeMap::new();
-        params.insert("axes".to_string(), "center_xy".to_string());
-        let decl = FeatureDecl::new(fid, "maker_align", label.clone()).with_params(params);
+        params.insert("bodies".to_string(), bodies_list);
+        params.insert("axis_x".to_string(), "center".to_string());
+        params.insert("axis_y".to_string(), "center".to_string());
+        let decl = FeatureDecl::new(fid, "align", label.clone())
+            .with_deps(deps)
+            .with_params(params);
         let patch = CstPatch::single(PatchOp::InsertFeature {
             before: None,
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Align {label}"))?;
-        self.features.push(FeatureTreeRow {
-            id: fid.0,
-            icon: CadIcon::Constraint,
-            label: label.clone(),
-            suppressed: false,
-            rolled_back: false,
-            has_error: false,
-            is_selected: false,
-        });
         self.toast = Some((false, format!("Aligned selection: {label}")));
         Ok(fid)
     }
 
-    /// Appends a Maker Drop-to-Workplane feature (`D`) through [`CommandHistory`].
+    /// Appends a Maker `drop_to_workplane` feature (`D`) through [`CommandHistory`] and evaluates live.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Model`] if the CST patch fails validation.
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn drop_to_workplane(&mut self) -> Result<FeatureId, AppError> {
         let fid = self.next_feature_id();
         let label = format!("Drop Workplane {}", fid.0);
+        let target_body = self.active_body_id();
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
         let mut params = BTreeMap::new();
-        params.insert("plane".to_string(), "XY".to_string());
-        params.insert("z_offset".to_string(), "0 mm".to_string());
-        let decl = FeatureDecl::new(fid, "drop_workplane", label.clone()).with_params(params);
+        params.insert("plane_z".to_string(), "0 mm".to_string());
+        let mut decl = FeatureDecl::new(fid, "drop_to_workplane", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
             before: None,
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Drop to workplane ({label})"))?;
-        self.features.push(FeatureTreeRow {
-            id: fid.0,
-            icon: CadIcon::MoveFace,
-            label: label.clone(),
-            suppressed: false,
-            rolled_back: false,
-            has_error: false,
-            is_selected: false,
-        });
         self.toast = Some((false, "Dropped active body to XY workplane (D)".to_string()));
+        Ok(fid)
+    }
+
+    /// Appends a parametric `box` (boss or cut) extrusion feature to `self.history.doc` and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or B-Rep evaluation fails.
+    pub fn append_extrude_feature(&mut self, cut: bool) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let cx = 0.5 * (bmin[0] + bmax[0]);
+        let cy = 0.5 * (bmin[1] + bmax[1]);
+        let sx = ((bmax[0] - bmin[0]) * 0.35).clamp(8.0, 30.0);
+        let sy = ((bmax[1] - bmin[1]) * 0.35).clamp(8.0, 24.0);
+        let sz = if cut {
+            ((bmax[2] - bmin[2]) * 0.6).clamp(4.0, 20.0)
+        } else {
+            10.0
+        };
+        let z0 = if cut { bmax[2] - sz + 0.5 } else { bmax[2] };
+
+        let label = if cut {
+            format!("Cut Extrude {}", fid.0)
+        } else {
+            format!("Boss Extrude {}", fid.0)
+        };
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert(
+            "origin".to_string(),
+            format!(
+                "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                cx - 0.5 * sx,
+                cy - 0.5 * sy,
+                z0
+            ),
+        );
+        params.insert("width".to_string(), format!("{sx:.2} mm"));
+        params.insert("depth".to_string(), format!("{sy:.2} mm"));
+        params.insert("height".to_string(), format!("{sz:.2} mm"));
+        if cut {
+            params.insert("cut".to_string(), "true".to_string());
+        }
+        let mut decl = FeatureDecl::new(fid, "box", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a through-`hole` feature centered on the active body's top face and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or B-Rep evaluation fails.
+    pub fn append_hole_feature(&mut self, diameter_mm: f64) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let cx = 0.5 * (bmin[0] + bmax[0]);
+        let cy = 0.5 * (bmin[1] + bmax[1]);
+        let top_z = bmax[2];
+        let label = format!("Hole D{diameter_mm:.0} #{}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("diameter".to_string(), format!("{diameter_mm:.2} mm"));
+        params.insert("depth".to_string(), "through".to_string());
+        params.insert(
+            "entry_point".to_string(),
+            format!("[{cx:.2} mm, {cy:.2} mm, {top_z:.2} mm]"),
+        );
+        params.insert("direction".to_string(), "[0, 0, -1]".to_string());
+        let mut decl = FeatureDecl::new(fid, "hole", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `fillet` feature on the active body and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or B-Rep evaluation fails.
+    pub fn append_fillet_feature(&mut self, radius_mm: f64) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let label = format!("Fillet R{radius_mm:.1} #{}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("radius".to_string(), format!("{radius_mm:.2} mm"));
+        params.insert("edges".to_string(), "all".to_string());
+        let mut decl = FeatureDecl::new(fid, "fillet", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `chamfer` feature on the active body and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or B-Rep evaluation fails.
+    pub fn append_chamfer_feature(&mut self, distance_mm: f64) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let label = format!("Chamfer C{distance_mm:.1} #{}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("distance".to_string(), format!("{distance_mm:.2} mm"));
+        params.insert("edges".to_string(), "all".to_string());
+        let mut decl = FeatureDecl::new(fid, "chamfer", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: None,
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
         Ok(fid)
     }
 
@@ -1554,11 +1821,370 @@ impl StudioState {
         }
     }
 
-    /// Applies a real `CstPatch` to `self.history.doc`, syncs UI parameters, and triggers live regen.
+    /// Attaches an explicit [`ModelStore`] checkpoint cache used by `evaluate_document_with_store`.
+    pub fn set_cache_store(&mut self, store: Arc<ModelStore>) {
+        self.cache_store = Some(store);
+    }
+
+    fn ensure_cache_store(&mut self) -> Option<Arc<ModelStore>> {
+        if self.cache_store.is_none() {
+            self.cache_store = open_session_model_store();
+        }
+        self.cache_store.as_ref().map(Arc::clone)
+    }
+
+    /// Evaluates `self.history.doc` incrementally through `evaluate_document_with_store`,
+    /// recording rebuild timing and cache hit/miss stats, and updates `self.scene` while
+    /// preserving the active camera and rebuilding `SceneBvh` only when the geometry digest changes.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Model`] if the patch fails validation.
+    /// Returns [`AppError`] if parametric evaluation or tessellation fails.
+    pub fn evaluate_and_sync_scene(&mut self) -> Result<RegenCacheStats, AppError> {
+        let t0 = Instant::now();
+        let empty_sketches = BTreeMap::new();
+        let cfg = EvaluatorConfig::default();
+
+        let (eval, stats) = if let Some(store) = self.ensure_cache_store() {
+            evaluate_document_with_store(&self.history.doc, None, &empty_sketches, &store, &cfg)?
+        } else {
+            let eval = calibr::features::evaluate_document(
+                &self.history.doc,
+                None,
+                &empty_sketches,
+                &cfg,
+            )?;
+            (eval, RegenCacheStats::default())
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_regen_ms = Some(elapsed_ms);
+        self.last_cache_stats = Some(stats.clone());
+        self.fps_label = format!("{elapsed_ms:.1} ms");
+
+        // Skip mesh replacement and BVH invalidation when the evaluated content digest is unchanged.
+        if self.last_eval_digest == Some(eval.digest) && !self.scene.bodies.is_empty() {
+            self.last_eval = Some(Arc::new(eval));
+            return Ok(stats);
+        }
+
+        let prev_materials: BTreeMap<BodyId, (calibr::view::DisplayMaterial, bool)> = self
+            .scene
+            .bodies
+            .iter()
+            .map(|(&bid, b)| (bid, (b.material, b.visible)))
+            .collect();
+
+        let prev_selected_feature = self.features.iter().find(|f| f.is_selected).map(|f| f.id);
+
+        self.scene.bodies.clear();
+        self.bodies.clear();
+        self.hole_bodies.clear();
+
+        for (idx, (&bid, body_state)) in eval.bodies.iter().enumerate() {
+            let (mat, visible) = prev_materials
+                .get(&bid)
+                .copied()
+                .unwrap_or_else(|| (default_material_for_index(idx), true));
+            self.scene.add_solid(
+                bid,
+                body_state.name.clone(),
+                &body_state.solid.model,
+                body_state.solid.solid,
+                TessellationLod::Fine,
+                mat,
+            )?;
+            if let Some(sb) = self.scene.bodies.get_mut(&bid) {
+                sb.visible = visible;
+            }
+            if body_state.role == BodyRole::Hole {
+                self.hole_bodies.insert(bid.0);
+            }
+            self.bodies.push(BodyTreeRow {
+                id: bid.0,
+                label: body_state.name.clone(),
+                is_open_surface: false,
+                visible,
+                color_hex: [
+                    (mat.base_rgb[0] * 255.0) as u8,
+                    (mat.base_rgb[1] * 255.0) as u8,
+                    (mat.base_rgb[2] * 255.0) as u8,
+                ],
+            });
+        }
+
+        let doc_features = self.history.doc.features();
+        if !doc_features.is_empty() {
+            self.features = doc_features
+                .into_iter()
+                .map(|f| FeatureTreeRow {
+                    id: f.id.0,
+                    icon: icon_for_feature_kind(&f.kind),
+                    label: f.name.clone(),
+                    suppressed: f.suppressed,
+                    rolled_back: false,
+                    has_error: false,
+                    is_selected: prev_selected_feature == Some(f.id.0),
+                })
+                .collect();
+        }
+
+        self.last_eval_digest = Some(eval.digest);
+        self.last_eval = Some(Arc::new(eval));
+        self.mesh_rebuild_count = self.mesh_rebuild_count.saturating_add(1);
+        self.sketch_dof_label = if stats.cache_hits > 0 {
+            format!("Regen {elapsed_ms:.1} ms · {} cached", stats.cache_hits)
+        } else {
+            format!("Regen {elapsed_ms:.1} ms · Manifold OK")
+        };
+        self.bump_geometry_revision();
+        Ok(stats)
+    }
+
+    /// Runs live 3D static FEA on the active evaluated `BRepSolid` using the shared `numr` WebGPU
+    /// client (`shared_numr_wgpu_client()`) when available, falling back cleanly to `CpuRuntime`,
+    /// maps nodal Von Mises stress (`MPa`) onto `SceneBody.vertex_scalars`, and populates
+    /// `CadScene.scalar_legend`. Returns the peak Von Mises stress in `MPa`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no evaluated solid exists, tet meshing fails, or the FEA solver fails.
+    pub fn run_live_fea(&mut self) -> Result<f32, AppError> {
+        if self.last_eval.is_none() {
+            if !self.history.doc.features().is_empty() {
+                let _ = self.evaluate_and_sync_scene()?;
+            } else {
+                return Err(AppError::Render(
+                    "no evaluated B-Rep solid available for live FEA".to_string(),
+                ));
+            }
+        }
+        let eval = self
+            .last_eval
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing evaluated B-Rep document".to_string()))?
+            .clone();
+
+        let target_bid = self.active_body_id();
+        let body_state = eval
+            .bodies
+            .get(&target_bid)
+            .or_else(|| eval.bodies.values().next())
+            .ok_or_else(|| AppError::Render("no solid body in evaluation for FEA".to_string()))?;
+
+        let (bmin, bmax) = self
+            .scene
+            .bounding_box()
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let max_ext = (bmax[0] - bmin[0])
+            .max(bmax[1] - bmin[1])
+            .max(bmax[2] - bmin[2])
+            .max(1.0);
+        let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+
+        let tet_mesh = generate_tet_mesh_from_solid(
+            &body_state.solid.model,
+            body_state.solid.solid,
+            target_edge_mm,
+            ElementOrder::Tet4,
+        )
+        .map_err(|e| AppError::Render(format!("FEA tet mesh failed: {e}")))?;
+
+        let mat_al = IsotropicMaterial {
+            youngs_modulus_mpa: 68_900.0,
+            poisson_ratio: 0.33,
+            density_kg_m3: 2_700.0,
+            thermal_conductivity_w_mk: 167.0,
+        };
+
+        let mut x_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        for &p in &tet_mesh.nodes {
+            x_min = x_min.min(p[0]);
+            x_max = x_max.max(p[0]);
+        }
+        let x_span = (x_max - x_min).max(1e-3);
+
+        let mut fixed_nodes = BTreeSet::new();
+        let mut load_nodes = Vec::new();
+        for (ni, &p) in tet_mesh.nodes.iter().enumerate() {
+            if p[0] <= x_min + 0.15 * x_span {
+                fixed_nodes.insert(ni);
+            } else if p[0] >= x_max - 0.15 * x_span {
+                load_nodes.push(ni);
+            }
+        }
+        if fixed_nodes.len() < 3 {
+            let mut by_x: Vec<(usize, f64)> = tet_mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, p[0]))
+                .collect();
+            by_x.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (ni, _) in by_x.into_iter().take(4) {
+                fixed_nodes.insert(ni);
+            }
+        }
+        if load_nodes.is_empty() {
+            for ni in 0..tet_mesh.nodes.len() {
+                if !fixed_nodes.contains(&ni) {
+                    load_nodes.push(ni);
+                }
+            }
+        }
+
+        let bc = DirichletBc {
+            nodes: fixed_nodes,
+            fix_xyz: [true, true, true],
+            prescribed_mm: [0.0, 0.0, 0.0],
+        };
+        let per_node_fz = -1000.0 / (load_nodes.len().max(1) as f64);
+        let loads: Vec<NodalLoad> = load_nodes
+            .into_iter()
+            .map(|node| NodalLoad {
+                node,
+                force_n: [0.0, 0.0, per_node_fz],
+            })
+            .collect();
+
+        let (res, backend_label) = if let Some(wgpu_client) = shared_numr_wgpu_client() {
+            match solve_tet_static::<WgpuRuntime>(
+                &tet_mesh,
+                &mat_al,
+                std::slice::from_ref(&bc),
+                &loads,
+                &[],
+                wgpu_client.as_ref(),
+                DType::F32,
+            ) {
+                Ok(r) => (r, "WebGPU"),
+                Err(_) => {
+                    let cpu = CpuClient::new(CpuDevice::new());
+                    let r = solve_tet_static::<CpuRuntime>(
+                        &tet_mesh,
+                        &mat_al,
+                        &[bc],
+                        &loads,
+                        &[],
+                        &cpu,
+                        DType::F64,
+                    )
+                    .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
+                    (r, "CPU")
+                }
+            }
+        } else {
+            let cpu = CpuClient::new(CpuDevice::new());
+            let r = solve_tet_static::<CpuRuntime>(
+                &tet_mesh,
+                &mat_al,
+                &[bc],
+                &loads,
+                &[],
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
+            (r, "CPU")
+        };
+
+        let nodal_vm: Vec<f32> = res
+            .nodal_stress_mpa
+            .iter()
+            .map(|&[sxx, syy, szz, txy, tyz, txz]| {
+                let vm = (0.5
+                    * ((sxx - syy).powi(2)
+                        + (syy - szz).powi(2)
+                        + (szz - sxx).powi(2)
+                        + 6.0 * (txy * txy + tyz * tyz + txz * txz)))
+                    .sqrt();
+                vm as f32
+            })
+            .collect();
+
+        let peak_mpa = nodal_vm.iter().copied().fold(0.0_f32, f32::max);
+        let n_elems = tet_mesh.elements.len();
+
+        for body in self.scene.bodies.values_mut() {
+            if !body.visible {
+                continue;
+            }
+            let mut v_scalars = Vec::with_capacity(body.mesh.welded_positions.len());
+            for &p in &body.mesh.welded_positions {
+                let mut best = [(f64::INFINITY, 0.0_f32); 3];
+                for (ni, &np) in tet_mesh.nodes.iter().enumerate() {
+                    let d2 =
+                        (p[0] - np[0]).powi(2) + (p[1] - np[1]).powi(2) + (p[2] - np[2]).powi(2);
+                    if d2 < best[2].0 {
+                        best[2] = (d2, nodal_vm[ni]);
+                        if best[2].0 < best[1].0 {
+                            best.swap(1, 2);
+                        }
+                        if best[1].0 < best[0].0 {
+                            best.swap(0, 1);
+                        }
+                    }
+                }
+                let mut w_sum = 0.0_f64;
+                let mut v_sum = 0.0_f64;
+                for &(d2, val) in &best {
+                    if d2.is_finite() {
+                        let w = 1.0 / (d2 + 1e-3);
+                        w_sum += w;
+                        v_sum += w * f64::from(val);
+                    }
+                }
+                let vm = if w_sum > 0.0 {
+                    (v_sum / w_sum) as f32
+                } else {
+                    0.0
+                };
+                v_scalars.push(vm);
+            }
+            body.vertex_scalars = Some(v_scalars);
+        }
+
+        let yield_mpa = 276.0_f32;
+        let safety_factor = (yield_mpa / peak_mpa.max(1e-3)).clamp(0.1, 99.9);
+        self.scene.scalar_legend = Some(ScalarColorbar {
+            title: "VON MISES".to_string(),
+            unit: "MPa".to_string(),
+            min_val: 0.0,
+            max_val: peak_mpa.max(1e-3),
+            safety_factor: Some(safety_factor),
+        });
+        self.inspector = InspectorPanel::FeatureEdit {
+            title: format!("Live FEA ({backend_label})"),
+            fields: vec![
+                ("Peak VM".to_string(), format!("{peak_mpa:.2} MPa")),
+                ("Yield 6061".to_string(), "276.0 MPa".to_string()),
+                ("Safety SF".to_string(), format!("{safety_factor:.2}")),
+                (
+                    "Max Disp".to_string(),
+                    format!("{:.4} mm", res.max_displacement_mm),
+                ),
+                (
+                    "Solver".to_string(),
+                    format!("{n_elems} Tet4 · {backend_label}"),
+                ),
+            ],
+            mode_chips: vec![("Von Mises".to_string(), true)],
+        };
+        self.sketch_dof_label = format!("FEA ({backend_label}) · SF {safety_factor:.2}");
+        self.toast = Some((
+            false,
+            format!("FEA converged ({backend_label}): Peak VM {peak_mpa:.2} MPa · {n_elems} Tet4"),
+        ));
+        self.bump_scene_revision();
+        Ok(peak_mpa)
+    }
+
+    /// Applies a real `CstPatch` to `self.history.doc`, syncs UI parameters, and triggers live regen
+    /// through `evaluate_document_with_store` when features are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the patch or live parametric evaluation fails.
     pub fn apply_cst_patch(
         &mut self,
         patch: CstPatch,
@@ -1567,7 +2193,11 @@ impl StudioState {
         self.ensure_history_seeded();
         self.history.apply_patch(patch, label)?;
         self.sync_params_from_history();
-        self.bump_geometry_revision();
+        if !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        } else {
+            self.bump_geometry_revision();
+        }
         Ok(())
     }
 
@@ -1598,16 +2228,21 @@ impl StudioState {
         Ok(())
     }
 
-    /// Executes real [`CommandHistory`] Undo, mutating `CstDocument` and syncing UI state.
+    /// Executes real [`CommandHistory`] Undo, mutating `CstDocument`, re-evaluating through
+    /// `evaluate_document_with_store` (hitting `ModelStore` cache), and syncing UI state.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Model`] if reverting the inverse patch fails.
+    /// Returns [`AppError`] if reverting the inverse patch or re-evaluating fails.
     pub fn undo(&mut self) -> Result<bool, AppError> {
         match self.history.undo()? {
             Some(label) => {
                 self.sync_params_from_history();
-                self.bump_geometry_revision();
+                if !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                } else {
+                    self.bump_geometry_revision();
+                }
                 self.toast = Some((
                     false,
                     format!(
@@ -1624,16 +2259,22 @@ impl StudioState {
         }
     }
 
-    /// Executes real [`CommandHistory`] Redo, re-applying the patch to `CstDocument` and syncing UI state.
+    /// Executes real [`CommandHistory`] Redo, re-applying the patch to `CstDocument`,
+    /// re-evaluating through `evaluate_document_with_store` (hitting `ModelStore` cache),
+    /// and syncing UI state.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Model`] if re-applying the forward patch fails.
+    /// Returns [`AppError`] if re-applying the forward patch or re-evaluating fails.
     pub fn redo(&mut self) -> Result<bool, AppError> {
         match self.history.redo()? {
             Some(label) => {
                 self.sync_params_from_history();
-                self.bump_geometry_revision();
+                if !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                } else {
+                    self.bump_geometry_revision();
+                }
                 self.toast = Some((
                     false,
                     format!(
@@ -1810,7 +2451,8 @@ impl StudioState {
             } => (active_format.clone(), unit.clone()),
             _ => ("STEP AP242".to_string(), self.unit_label.clone()),
         };
-        let bytes = export_scene_to_disk(&self.scene, &fmt, &unit, path)?;
+        let bytes =
+            export_scene_with_eval(&self.scene, self.last_eval.as_deref(), &fmt, &unit, path)?;
         self.inspector = InspectorPanel::Hidden;
         self.toast = Some((
             false,
@@ -1838,19 +2480,72 @@ impl StudioState {
                 self.history.file_path = Some(path.to_path_buf());
                 self.doc_title = file_name.clone();
                 self.params = self.history.extract_param_rows();
-                if !bodies.is_empty() {
+                self.last_eval = None;
+                self.last_eval_digest = None;
+                if !self.history.doc.features().is_empty() && self.evaluate_and_sync_scene().is_ok()
+                {
+                    let _ = self.fit_all();
+                } else if !bodies.is_empty() {
                     self.replace_scene_bodies(bodies)?;
                 }
                 self.toast = Some((false, format!("Opened {file_name}")));
             }
             ImportedFileResult::Step { report, bodies } => {
                 self.doc_title = file_name.clone();
+                self.last_eval = None;
+                self.last_eval_digest = None;
                 self.replace_scene_bodies(bodies)?;
                 self.inspector = InspectorPanel::HealReport(report);
                 self.toast = Some((false, format!("Imported STEP: {file_name}")));
             }
+            ImportedFileResult::Svg { profiles, bodies } => {
+                self.doc_title = file_name.clone();
+                let mut appended = 0_usize;
+                for (idx, prof) in profiles.iter().enumerate() {
+                    if let Some(pts_str) = profile_outer_points_cst(prof) {
+                        let fid = self.next_feature_id();
+                        let bid = self.next_body_id();
+                        let mut params = BTreeMap::new();
+                        params.insert("plane".to_string(), "xy".to_string());
+                        params.insert("points".to_string(), pts_str);
+                        params.insert("distance".to_string(), "5 mm".to_string());
+                        let label = format!("SVG Sketch {}", idx + 1);
+                        let mut decl =
+                            FeatureDecl::new(fid, "extrude", label.clone()).with_params(params);
+                        decl.body = Some(bid);
+                        let patch = CstPatch::new(vec![
+                            PatchOp::UpsertBody {
+                                id: bid,
+                                name: label,
+                            },
+                            PatchOp::InsertFeature {
+                                before: None,
+                                feature: Box::new(decl),
+                            },
+                        ]);
+                        if self
+                            .history
+                            .apply_patch(patch, format!("Import SVG #{}", idx + 1))
+                            .is_ok()
+                        {
+                            appended += 1;
+                        }
+                    }
+                }
+                if appended > 0 && self.evaluate_and_sync_scene().is_ok() {
+                    let _ = self.fit_all();
+                } else {
+                    self.replace_scene_bodies(bodies)?;
+                }
+                self.toast = Some((
+                    false,
+                    format!("Imported SVG: {file_name} ({} profiles)", profiles.len()),
+                ));
+            }
             ImportedFileResult::Meshes(bodies) => {
                 self.doc_title = file_name.clone();
+                self.last_eval = None;
+                self.last_eval_digest = None;
                 self.replace_scene_bodies(bodies)?;
                 self.toast = Some((false, format!("Imported {file_name}")));
             }
@@ -1933,12 +2628,80 @@ impl StudioState {
         self.toast = Some((false, "Discarded WAL recovery patches".to_string()));
     }
 
-    /// Replaces the active `CstDocument` in `self.history` (used for tests and file loading).
+    /// Replaces the active `CstDocument` in `self.history` and evaluates it live when features exist.
     pub fn set_cst_document(&mut self, doc: CstDocument) {
         self.history = CommandHistory::new(doc, 128);
+        self.last_eval = None;
+        self.last_eval_digest = None;
         self.sync_params_from_history();
+        if !self.history.doc.features().is_empty() && self.evaluate_and_sync_scene().is_ok() {
+            return;
+        }
         self.bump_geometry_revision();
     }
+}
+
+fn icon_for_feature_kind(kind: &str) -> CadIcon {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "box" | "wedge" | "prism" => CadIcon::Cube,
+        "cylinder" | "cone" | "extrude" | "extrude_rect" => CadIcon::Extrude,
+        "cut" => CadIcon::CutExtrude,
+        "hole" => CadIcon::Hole,
+        "fillet" => CadIcon::Fillet,
+        "chamfer" => CadIcon::Chamfer,
+        "revolve" | "sphere" | "torus" => CadIcon::Revolve,
+        "group" => CadIcon::Layers,
+        "align" => CadIcon::Constraint,
+        "drop_to_workplane" | "drop" => CadIcon::MoveFace,
+        "sketch" | "text3d" | "text_3d" | "text" => CadIcon::Sketch,
+        _ => CadIcon::Part,
+    }
+}
+
+fn profile_outer_points_cst(profile: &Profile2d) -> Option<String> {
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for seg in &profile.outer.segments {
+        match seg {
+            ProfileSegment2d::Line { start, .. } => pts.push(*start),
+            ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let steps = 8_usize;
+                for i in 0..steps {
+                    let t = start_angle + sweep * (i as f64) / (steps as f64);
+                    pts.push([center[0] + radius * t.cos(), center[1] + radius * t.sin()]);
+                }
+            }
+            ProfileSegment2d::Circle { center, radius, .. } => {
+                let steps = 24_usize;
+                for i in 0..steps {
+                    let t = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                    pts.push([center[0] + radius * t.cos(), center[1] + radius * t.sin()]);
+                }
+            }
+            ProfileSegment2d::Nurbs(curve) => {
+                let (u0, u1) = curve.domain();
+                let steps = 12_usize;
+                for i in 0..steps {
+                    let u = u0 + (u1 - u0) * (i as f64) / (steps as f64);
+                    if let Ok(p) = curve.eval(u) {
+                        pts.push(p);
+                    }
+                }
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let formatted: Vec<String> = pts
+        .into_iter()
+        .map(|[x, y]| format!("[{x:.3} mm, {y:.3} mm]"))
+        .collect();
+    Some(format!("[{}]", formatted.join(", ")))
 }
 
 /// Default deterministic command list shown in the `Ctrl+K` command palette for MCAD.
@@ -2277,26 +3040,187 @@ mod tests {
         let initial_text = state.history.doc.to_text();
 
         let box_id = state.append_maker_shape(MakerShapeKind::Box)?;
-        assert!(state.history.doc.to_text().contains("primitive_box"));
+        assert!(state.history.doc.to_text().contains("box"));
         assert_eq!(state.features.last().map(|f| f.id), Some(box_id.0));
+        assert!(state.last_eval.is_some());
 
         assert!(state.toggle_active_body_hole_role()?);
         assert!(state.history.doc.to_text().contains("hole"));
 
         let _grp = state.group_maker_selection()?;
-        assert!(state.history.doc.to_text().contains("maker_group"));
+        assert!(state.history.doc.to_text().contains("group"));
 
         let _align = state.align_maker_selection()?;
-        assert!(state.history.doc.to_text().contains("maker_align"));
+        assert!(state.history.doc.to_text().contains("align"));
 
         let _drop = state.drop_to_workplane()?;
-        assert!(state.history.doc.to_text().contains("drop_workplane"));
+        assert!(state.history.doc.to_text().contains("drop_to_workplane"));
 
         // Undo all 5 edits back to initial CST text
         for _ in 0..5 {
             assert!(state.undo()?);
         }
         assert_eq!(state.history.doc.to_text(), initial_text);
+        Ok(())
+    }
+
+    #[test]
+    fn live_param_edit_undo_redo_updates_brep_volume_and_hits_cache_store() -> Result<(), AppError>
+    {
+        let mut state = StudioState::default();
+        let initial_stats = state.evaluate_and_sync_scene()?;
+        assert!(initial_stats.cache_misses > 0);
+        assert!(state.last_regen_ms.is_some());
+
+        let initial_eye = state.scene.camera.eye;
+        let (vol_before, _, _) = compute_scene_mass_props(&state.scene);
+        // 80 mm * 40 mm * 16 mm = 51.2 cm³.
+        assert!(
+            (vol_before - 51.2).abs() < 0.5,
+            "expected ~51.2 cm³, got {vol_before}"
+        );
+        let (_, bmax_before) = state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing bbox before edit".to_string()))?;
+        assert!((bmax_before[0] - 80.0).abs() < 1e-3);
+
+        // Edit width -> 120 mm: volume becomes 120 * 40 * 16 = 76.8 cm³, camera stays preserved.
+        state.apply_param_edit("width", "120 mm")?;
+        assert_eq!(state.scene.camera.eye, initial_eye);
+        let (vol_after, _, _) = compute_scene_mass_props(&state.scene);
+        assert!(
+            (vol_after - 76.8).abs() < 0.5,
+            "expected ~76.8 cm³, got {vol_after}"
+        );
+        let (_, bmax_after) = state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing bbox after edit".to_string()))?;
+        assert!((bmax_after[0] - 120.0).abs() < 1e-3);
+
+        // Undo restores exact previous volume and hits ModelStore checkpoint cache.
+        assert!(state.undo()?);
+        let (vol_undo, _, _) = compute_scene_mass_props(&state.scene);
+        assert!(
+            (vol_undo - vol_before).abs() < 1e-3,
+            "undo volume {vol_undo} != {vol_before}"
+        );
+        let undo_hits = state.last_cache_stats.as_ref().map_or(0, |s| s.cache_hits);
+        assert!(
+            undo_hits > 0,
+            "expected ModelStore cache hit on undo, got {undo_hits}"
+        );
+
+        // Redo reapplies edited volume and hits ModelStore checkpoint cache.
+        assert!(state.redo()?);
+        let (vol_redo, _, _) = compute_scene_mass_props(&state.scene);
+        assert!(
+            (vol_redo - vol_after).abs() < 1e-3,
+            "redo volume {vol_redo} != {vol_after}"
+        );
+        let redo_hits = state.last_cache_stats.as_ref().map_or(0, |s| s.cache_hits);
+        assert!(
+            redo_hits > 0,
+            "expected ModelStore cache hit on redo, got {redo_hits}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_export_step_stl_dxf_glb_and_svg_import_roundtrip() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        let dir =
+            std::env::temp_dir().join(format!("calibr-app-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+
+        let formats = [
+            ("STEP AP242", "part.step"),
+            ("STL", "part.stl"),
+            ("DXF", "part.dxf"),
+            ("GLB", "part.glb"),
+            ("SVG", "part.svg"),
+        ];
+        for (fmt, fname) in formats {
+            state.open_export_modal();
+            if let InspectorPanel::ExportModal {
+                ref mut active_format,
+                ..
+            } = state.inspector
+            {
+                *active_format = fmt.to_string();
+            }
+            let out_path = dir.join(fname);
+            let written = state.export_to_disk(&out_path)?;
+            assert!(written > 0, "expected non-empty {fmt} output");
+            let bytes = std::fs::read(&out_path)?;
+            assert_eq!(bytes.len(), written);
+            match fmt {
+                "STEP AP242" => {
+                    let txt = String::from_utf8_lossy(&bytes);
+                    assert!(txt.contains("ISO-10303-21;"));
+                }
+                "STL" => {
+                    assert!(bytes.len() >= 84);
+                }
+                "GLB" => {
+                    assert!(bytes.starts_with(b"glTF"));
+                }
+                "DXF" => {
+                    let txt = String::from_utf8_lossy(&bytes);
+                    assert!(txt.contains("SECTION"));
+                }
+                "SVG" => {
+                    let txt = String::from_utf8_lossy(&bytes);
+                    assert!(txt.contains("<svg"));
+                }
+                _ => {}
+            }
+        }
+
+        // Round-trip SVG import into live CST extrude features and viewport bodies.
+        let svg_path = dir.join("part.svg");
+        let before_feats = state.history.doc.features().len();
+        state.open_file(&svg_path)?;
+        assert!(
+            state.history.doc.features().len() > before_feats,
+            "expected SVG import to append sketch/extrude features"
+        );
+        assert!(!state.scene.bodies.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn live_fea_populates_vertex_scalars_and_positive_von_mises_legend() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        let peak_mpa = state.run_live_fea()?;
+        assert!(
+            peak_mpa.is_finite() && peak_mpa > 0.0,
+            "expected positive peak Von Mises stress, got {peak_mpa}"
+        );
+
+        let legend = state.scene.scalar_legend.as_ref().ok_or_else(|| {
+            AppError::Render("missing scalar_legend after run_live_fea".to_string())
+        })?;
+        assert_eq!(legend.title, "VON MISES");
+        assert_eq!(legend.unit, "MPa");
+        assert!(legend.max_val > 0.0);
+        assert!(legend.safety_factor.is_some());
+
+        for body in state.scene.bodies.values().filter(|b| b.visible) {
+            let scalars = body.vertex_scalars.as_ref().ok_or_else(|| {
+                AppError::Render("missing vertex_scalars after run_live_fea".to_string())
+            })?;
+            assert_eq!(scalars.len(), body.mesh.welded_positions.len());
+            assert!(scalars.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(scalars.iter().copied().fold(0.0_f32, f32::max) > 0.0);
+        }
         Ok(())
     }
 

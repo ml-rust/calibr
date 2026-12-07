@@ -29,6 +29,9 @@ pub enum DrawError {
     /// Vector export (`SVG`, `DXF`, or `PDF/A-2b`) failed.
     #[error("export error: {0}")]
     Export(String),
+    /// External reference (XREF) disk loading or resolution failed.
+    #[error("XREF error: {0}")]
+    Xref(#[from] crate::xref::XrefError),
 }
 
 #[cfg(test)]

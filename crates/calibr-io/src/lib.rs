@@ -7,6 +7,7 @@ pub mod gltf;
 mod math;
 pub mod model;
 pub mod obj;
+pub mod step;
 pub mod stl;
 pub mod svg;
 pub mod threemf;
@@ -21,6 +22,10 @@ pub use error::IoError;
 pub use gltf::{GltfSceneNode, export_glb, export_glb_scene, import_glb};
 pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
 pub use obj::{export_obj, import_obj};
+pub use step::{
+    PmiAnnotationSet, PmiDatum, PmiDatumRef, PmiMaterialModifier, PmiTolerance, PmiToleranceKind,
+    export_step_with_pmi, import_step,
+};
 pub use stl::{
     StlFormat, StlImportReport, export_stl_ascii, export_stl_binary, import_stl,
     import_stl_with_report,

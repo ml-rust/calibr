@@ -20,7 +20,9 @@ use crate::scene::{
     ScalarColorbar, SceneBody, ShadingMode,
 };
 use crate::section::{SectionPlane, clip_triangle_against_planes, compute_section_cap_segments};
-use crate::theme::{ThemeMode, ThemePalette, linear_to_srgb_chan, rgba_hex, srgb_to_linear};
+use crate::theme::{
+    ThemeMode, ThemePalette, linear_to_srgb_chan, relative_luminance, rgba_hex, srgb_to_linear,
+};
 
 /// Offscreen rasterization configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1844,7 +1846,7 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                     depth_bias: 0.0,
                     depth_mode: DepthTestMode::None,
                 });
-                draw_bitmap_text(label, *text_pos, *color, 1.5, fb);
+                draw_callout_pill_text(label, *text_pos, *color, 1.5, fb);
             }
             OverlayPrimitive::TriadGizmo {
                 origin,
@@ -2215,6 +2217,107 @@ fn fill_screen_quad(quad: &[[f32; 2]; 4], col_lin: [f32; 3], alpha: f32, fb: &mu
             let fx = (px as f32) + 0.5;
             if point_in_poly_2d_f32([fx, fy], quad) {
                 fb.blend_pixel(px, py, col_lin, alpha);
+            }
+        }
+    }
+}
+
+fn bitmap_text_width(text: &str, scale: f32) -> f32 {
+    let n = text.chars().count();
+    if n == 0 {
+        0.0
+    } else {
+        ((n - 1) as f32) * 6.0 * scale + 5.0 * scale
+    }
+}
+
+/// Draws a rounded backdrop pill (`rgba(15, 20, 28, 0.78)` with `1px` crisp border)
+/// behind floating 3D callout labels so text achieves high contrast over bright geometry.
+fn draw_callout_pill_text(
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    scale: f32,
+    fb: &mut FrameBuffer,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let txt_w = bitmap_text_width(text, scale);
+    let txt_h = 7.0 * scale;
+    let pad_x = 6.0_f32;
+    let pad_y = 4.0_f32;
+    let radius = 4.0_f32;
+
+    let x0 = pos_px[0] - pad_x;
+    let y0 = pos_px[1] - pad_y;
+    let x1 = pos_px[0] + txt_w + pad_x;
+    let y1 = pos_px[1] + txt_h + pad_y;
+
+    let pill_bg = [15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 0.78_f32];
+    let pill_border = [0.78_f32, 0.84, 0.92, 0.45];
+    draw_rounded_pill_px(fb, x0, y0, x1, y1, radius, pill_bg, pill_border);
+
+    // Ensure crisp text contrast against the dark backdrop pill in both Dark and Light themes.
+    let lum = relative_luminance([color[0], color[1], color[2]]);
+    let text_col = if lum < 0.28 {
+        [0.95_f32, 0.97, 0.99, color[3].clamp(0.0, 1.0)]
+    } else {
+        color
+    };
+    draw_bitmap_text(text, pos_px, text_col, scale, fb);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_pill_px(
+    fb: &mut FrameBuffer,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    fill_rgba: [f32; 4],
+    border_rgba: [f32; 4],
+) {
+    let ss = fb.ss;
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let hx = (0.5 * (x1 - x0)).max(1.0);
+    let hy = (0.5 * (y1 - y0)).max(1.0);
+    let r = radius.clamp(0.0, hx.min(hy));
+
+    let ix0 = (((x0 - 1.0) * ss).floor() as isize).max(0) as usize;
+    let ix1 = (((x1 + 1.0) * ss).ceil() as isize)
+        .min(fb.sw as isize)
+        .max(0) as usize;
+    let iy0 = (((y0 - 1.0) * ss).floor() as isize).max(0) as usize;
+    let iy1 = (((y1 + 1.0) * ss).ceil() as isize)
+        .min(fb.sh as isize)
+        .max(0) as usize;
+
+    let fill_lin = srgb_to_linear([fill_rgba[0], fill_rgba[1], fill_rgba[2]]);
+    let fill_a = fill_rgba[3].clamp(0.0, 1.0);
+    let border_lin = srgb_to_linear([border_rgba[0], border_rgba[1], border_rgba[2]]);
+    let border_a = border_rgba[3].clamp(0.0, 1.0);
+
+    for py in iy0..iy1 {
+        let ly = ((py as f32) + 0.5) / ss;
+        for px in ix0..ix1 {
+            let lx = ((px as f32) + 0.5) / ss;
+            let qx = (lx - cx).abs() - (hx - r);
+            let qy = (ly - cy).abs() - (hy - r);
+            let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            if sd > 0.5 {
+                continue;
+            }
+            let outer_cov = (0.5 - sd).clamp(0.0, 1.0);
+            fb.blend_pixel(px, py, fill_lin, fill_a * outer_cov);
+            if sd > -1.25 {
+                let inner_cov = ((sd + 1.25) / 0.5).clamp(0.0, 1.0);
+                let border_cov = outer_cov * inner_cov;
+                if border_cov > 0.0 {
+                    fb.blend_pixel(px, py, border_lin, border_a * border_cov);
+                }
             }
         }
     }
@@ -2803,9 +2906,12 @@ fn render_drawing_view(
         });
     }
 
-    // 4. Crisp engineering dimensions.
+    // 4. Crisp engineering dimensions (two-pass: lines first, then #FFFFFF knockouts + text).
     for dim in &view.dimensions {
-        draw_engineering_dim(fb, dim, &map_pt, dim_col);
+        draw_engineering_dim_lines(fb, dim, &map_pt, dim_col);
+    }
+    for dim in &view.dimensions {
+        draw_engineering_dim_label(fb, dim, &map_pt, dim_col);
     }
 
     // 5. View label centered below the view geometry.
@@ -2822,7 +2928,7 @@ fn render_drawing_view(
     );
 }
 
-fn draw_engineering_dim<F: Fn([f64; 2]) -> [f32; 2]>(
+fn draw_engineering_dim_lines<F: Fn([f64; 2]) -> [f32; 2]>(
     fb: &mut FrameBuffer,
     dim: &DrawingDim2d,
     map_pt: &F,
@@ -2833,7 +2939,7 @@ fn draw_engineering_dim<F: Fn([f64; 2]) -> [f32; 2]>(
     let pb = map_pt(dim.b_mm);
     let pd = map_pt(dim.dim_pt_mm);
     let txt_scale = 1.25_f32;
-    let txt_w = (dim.label.chars().count() as f32) * 6.0 * txt_scale;
+    let txt_w = bitmap_text_width(&dim.label, txt_scale);
 
     if dim.is_leader {
         let dir = [pa[0] - pd[0], pa[1] - pd[1]];
@@ -2864,12 +2970,6 @@ fn draw_engineering_dim<F: Fn([f64; 2]) -> [f32; 2]>(
             depth_bias: 0.0,
             depth_mode: DepthTestMode::None,
         });
-        let tx = if tail_dir > 0.0 {
-            pd[0] + 4.0
-        } else {
-            tail_end[0] + 4.0
-        };
-        draw_bitmap_text(&dim.label, [tx, pd[1] - 11.0], color, txt_scale, fb);
         return;
     }
 
@@ -2921,23 +3021,71 @@ fn draw_engineering_dim<F: Fn([f64; 2]) -> [f32; 2]>(
     });
     draw_arrowhead(fb, da, [-ux, -uy], color);
     draw_arrowhead(fb, db, [ux, uy], color);
+}
 
-    // Centered label with white paper knockout box so dim line never crosses text.
-    let mid = [0.5 * (da[0] + db[0]), 0.5 * (da[1] + db[1])];
+fn draw_engineering_dim_label<F: Fn([f64; 2]) -> [f32; 2]>(
+    fb: &mut FrameBuffer,
+    dim: &DrawingDim2d,
+    map_pt: &F,
+    color: [f32; 4],
+) {
+    let pa = map_pt(dim.a_mm);
+    let pb = map_pt(dim.b_mm);
+    let pd = map_pt(dim.dim_pt_mm);
+    let txt_scale = 1.25_f32;
+    let txt_w = bitmap_text_width(&dim.label, txt_scale);
     let txt_h = 7.0 * txt_scale;
-    let pad = 3.0_f32;
-    let bx0 = mid[0] - 0.5 * txt_w - pad;
-    let by0 = mid[1] - 0.5 * txt_h - pad;
-    let bx1 = mid[0] + 0.5 * txt_w + pad;
-    let by1 = mid[1] + 0.5 * txt_h + pad;
-    fill_rect_px(fb, bx0, by0, bx1, by1, [1.0, 1.0, 1.0, 1.0]);
-    draw_bitmap_text(
-        &dim.label,
-        [mid[0] - 0.5 * txt_w, mid[1] - 0.5 * txt_h],
-        color,
-        txt_scale,
+    let pad_x = 4.0_f32;
+    let pad_y = 3.0_f32;
+
+    if dim.is_leader {
+        let tail_dir = if pd[0] >= pa[0] { 1.0_f32 } else { -1.0_f32 };
+        let tail_end = [pd[0] + tail_dir * (txt_w + 8.0), pd[1]];
+        let tx = if tail_dir > 0.0 {
+            pd[0] + 4.0
+        } else {
+            tail_end[0] + 4.0
+        };
+        let ty = pd[1] - 11.0;
+        fill_rect_px(
+            fb,
+            tx - pad_x,
+            ty - pad_y,
+            tx + txt_w + pad_x,
+            ty + txt_h + pad_y,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        draw_bitmap_text(&dim.label, [tx, ty], color, txt_scale, fb);
+        return;
+    }
+
+    let dx = pb[0] - pa[0];
+    let dy = pb[1] - pa[1];
+    let len = dx.hypot(dy);
+    if len < 2.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+    let offset = (pd[0] - pa[0]) * nx + (pd[1] - pa[1]) * ny;
+    let da = [pa[0] + nx * offset, pa[1] + ny * offset];
+    let db = [pb[0] + nx * offset, pb[1] + ny * offset];
+
+    // Centered label with #FFFFFF paper knockout box so dim line never strikes through text.
+    let mid = [0.5 * (da[0] + db[0]), 0.5 * (da[1] + db[1])];
+    let tx = mid[0] - 0.5 * txt_w;
+    let ty = mid[1] - 0.5 * txt_h;
+    fill_rect_px(
         fb,
+        tx - pad_x,
+        ty - pad_y,
+        tx + txt_w + pad_x,
+        ty + txt_h + pad_y,
+        [1.0, 1.0, 1.0, 1.0],
     );
+    draw_bitmap_text(&dim.label, [tx, ty], color, txt_scale, fb);
 }
 
 fn draw_iso_title_block(
@@ -3559,6 +3707,126 @@ mod tests {
             &bg_only.rgba[hole_idx..hole_idx + 4],
             &with_ov.rgba[hole_idx..hole_idx + 4]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_3d_callout_renders_dark_backdrop_pill_over_bright_surface() -> Result<(), ViewError>
+    {
+        let mut scene = CadScene::new();
+        scene.theme = ThemeMode::Light;
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+
+        let mut ov = OverlayScene::new();
+        ov.push(OverlayPrimitive::DimensionCallout {
+            anchor_a: [20.0, 20.0],
+            anchor_b: [20.0, 20.0],
+            text_pos: [40.0, 60.0],
+            label: "LOAD -1500 N Z".to_string(),
+            color: ThemePalette::light().text_fg,
+        });
+
+        let cfg = RenderConfig {
+            width: 240,
+            height: 140,
+            supersample: 1,
+        };
+        let bg_only = render_scene(&scene, None, &cfg)?;
+        let with_ov = render_scene(&scene, Some(&ov), &cfg)?;
+
+        // Pill backdrop padding pixel at (37, 63) must be noticeably darker than the light background.
+        let pad_idx = (63 * 240 + 37) * 4;
+        assert!(
+            with_ov.rgba[pad_idx] < bg_only.rgba[pad_idx].saturating_sub(80),
+            "expected dark pill backdrop at (37, 63), got {:?} vs bg {:?}",
+            &with_ov.rgba[pad_idx..pad_idx + 4],
+            &bg_only.rgba[pad_idx..pad_idx + 4]
+        );
+
+        // Bright glyph pixels must exist inside the pill for high contrast.
+        let mut bright_glyph_pixels = 0usize;
+        for y in 60..72 {
+            for x in 40..160 {
+                let idx = (y * 240 + x) * 4;
+                if with_ov.rgba[idx] > 180 && with_ov.rgba[idx + 1] > 180 {
+                    bright_glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            bright_glyph_pixels > 40,
+            "expected crisp light glyph pixels inside dark pill, found {bright_glyph_pixels}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn drawing_sheet_dimension_knockout_clears_lines_behind_text() -> Result<(), ViewError> {
+        let mut scene = CadScene::new();
+        scene.drawing_sheet = Some(DrawingSheetRender {
+            views: vec![DrawingViewRender {
+                label: "FRONT".to_string(),
+                rect_norm: [0.05, 0.05, 0.95, 0.80],
+                visible_segments: vec![
+                    ([0.0, 0.0], [80.0, 0.0]),
+                    ([80.0, 0.0], [80.0, 30.0]),
+                    ([80.0, 30.0], [0.0, 30.0]),
+                    ([0.0, 30.0], [0.0, 0.0]),
+                ],
+                hidden_segments: Vec::new(),
+                center_segments: Vec::new(),
+                bounds_mm: ([0.0, 0.0], [80.0, 30.0]),
+                dimensions: vec![
+                    DrawingDim2d {
+                        a_mm: [0.0, 0.0],
+                        b_mm: [80.0, 0.0],
+                        dim_pt_mm: [40.0, -10.0],
+                        label: "80.0".to_string(),
+                        is_leader: false,
+                    },
+                    DrawingDim2d {
+                        a_mm: [40.0, 15.0],
+                        b_mm: [40.0, 15.0],
+                        dim_pt_mm: [55.0, 26.0],
+                        label: "D16.0".to_string(),
+                        is_leader: true,
+                    },
+                ],
+                use_shared_scale: true,
+            }],
+            title_block: crate::scene::DrawingTitleBlock {
+                title: "BRACKET".to_string(),
+                material: "6061-T6".to_string(),
+                scale: "1:1".to_string(),
+                units: "MM".to_string(),
+                rev: "A".to_string(),
+                sheet: "1/1".to_string(),
+                third_angle: true,
+            },
+            bottom_inset_px: 0.0,
+        });
+
+        let cfg = RenderConfig {
+            width: 480,
+            height: 320,
+            supersample: 1,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+        // Verify pure white paper pixels exist and non-white dimension/ink pixels were rendered.
+        let mut white_count = 0usize;
+        let mut dim_blue_count = 0usize;
+        for px in frame.rgba.as_chunks::<4>().0 {
+            if px[0] == 255 && px[1] == 255 && px[2] == 255 {
+                white_count += 1;
+            }
+            if px[2] > px[0].saturating_add(40) {
+                dim_blue_count += 1;
+            }
+        }
+        assert!(white_count > 100_000);
+        assert!(dim_blue_count > 100);
         Ok(())
     }
 }

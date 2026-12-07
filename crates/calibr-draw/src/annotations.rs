@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::anchor::{DrawingAnchor, ResolvedAnchor2d, resolve_anchor};
 use crate::error::DrawError;
-use crate::gdt::FeatureControlFrame;
+use crate::gdt::{DatumTargetCallout, FeatureControlFrame};
 use crate::iso286::{FitClass, lookup_iso286_fit};
 use crate::sheet::{CtbPlotStyle, XrefSheet};
 use crate::util::{canon_f64, canon_pt2};
@@ -817,6 +817,8 @@ pub struct DrawingSheet {
     pub cosmetic_threads: Vec<CosmeticThread>,
     /// Semantic GD&T feature control frame annotations.
     pub gdt_frames: Vec<GdtAnnotation>,
+    /// ISO/ASME circular datum target callouts.
+    pub datum_targets: Vec<DatumTargetCallout>,
     /// Bill-of-Materials balloons with persistent anchor leaders.
     pub bom_balloons: Vec<BomBalloon>,
     /// Structured Bill-of-Materials tables.
@@ -863,6 +865,7 @@ impl DrawingSheet {
             hole_tables: Vec::new(),
             cosmetic_threads: Vec::new(),
             gdt_frames: Vec::new(),
+            datum_targets: Vec::new(),
             bom_balloons: Vec::new(),
             bom_tables: Vec::new(),
             weld_symbols: Vec::new(),
@@ -1114,6 +1117,10 @@ impl DrawingSheet {
 
         for chain in &self.chain_dimensions {
             append_chain_dimension(&mut curves, &mut styled_texts, chain)?;
+        }
+
+        for dt in &self.datum_targets {
+            append_datum_target_callout(&mut curves, &mut texts, dt)?;
         }
 
         for xref in &self.xrefs {
@@ -1529,6 +1536,68 @@ fn append_gdt_annotation(
         push_sheet_line(curves, DrawingLayer::Gdt, start, target);
     }
 
+    Ok(())
+}
+
+fn append_datum_target_callout(
+    curves: &mut Vec<DrawingCurve>,
+    texts: &mut Vec<SheetText>,
+    callout: &DatumTargetCallout,
+) -> Result<(), DrawError> {
+    callout.validate()?;
+    let [cx, cy] = callout.origin_mm;
+    let r = callout.radius_mm;
+    let [tx, ty] = callout.target_point_mm;
+    let cross = (r * 0.35).max(1.2);
+
+    curves.push(DrawingCurve {
+        layer: DrawingLayer::Gdt,
+        curve: ViewCurve2d::Circle {
+            center: [canon_f64(cx), canon_f64(cy)],
+            radius: canon_f64(r),
+        },
+        source_edge: None,
+    });
+    push_sheet_line(curves, DrawingLayer::Gdt, [cx - r, cy], [cx + r, cy]);
+
+    if let Some(dia) = callout.target_area_diameter_mm {
+        texts.push(SheetText {
+            layer: DrawingLayer::Text,
+            pos: [canon_f64(cx), canon_f64(cy + 0.35 * r)],
+            height_mm: 2.2,
+            align_center: true,
+            text: format!("Ø{}", fmt_dim_value(dia)),
+        });
+    }
+    texts.push(SheetText {
+        layer: DrawingLayer::Text,
+        pos: [canon_f64(cx), canon_f64(cy - 0.55 * r)],
+        height_mm: 2.4,
+        align_center: true,
+        text: callout.datum_label.trim().to_string(),
+    });
+
+    let dx = tx - cx;
+    let dy = ty - cy;
+    let dist = dx.hypot(dy);
+    let start = if dist > r {
+        [cx + r * dx / dist, cy + r * dy / dist]
+    } else {
+        [cx, cy]
+    };
+    push_sheet_line(curves, DrawingLayer::Gdt, start, [tx, ty]);
+    push_sheet_line(
+        curves,
+        DrawingLayer::Gdt,
+        [tx - cross, ty - cross],
+        [tx + cross, ty + cross],
+    );
+    push_sheet_line(
+        curves,
+        DrawingLayer::Gdt,
+        [tx - cross, ty + cross],
+        [tx + cross, ty - cross],
+    );
     Ok(())
 }
 

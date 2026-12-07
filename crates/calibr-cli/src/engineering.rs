@@ -15,8 +15,9 @@ use calibr::draw::{
 use calibr::features::{EvaluatorConfig, evaluate_document};
 use calibr::model::CstDocument;
 use calibr::sim::{
-    DfmConfig, DfmFindingKind, DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad,
-    export_gmsh_msh41, export_inp, generate_tet_mesh_from_solid, run_dfm_check, solve_tet_static,
+    DfmConfig, DfmFindingKind, DfmReport, DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad,
+    StaticFeaResult, TetMesh, export_gmsh_msh41, export_inp, generate_tet_mesh_from_solid,
+    run_dfm_check, solve_tet_static,
 };
 use clap::ValueEnum;
 use numr::dtype::DType;
@@ -716,9 +717,6 @@ pub fn cmd_dfm(
         ));
     }
 
-    let device = CpuDevice::new();
-    let client = CpuRuntime::default_client(&device);
-
     let mut bodies = Vec::with_capacity(eval.bodies.len());
     let mut counts_by_kind: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_faces_checked = 0usize;
@@ -726,13 +724,7 @@ pub fn cmd_dfm(
     let mut all_passed = true;
 
     for body in eval.bodies.values() {
-        let rep = run_dfm_check::<CpuRuntime>(
-            &body.solid.model,
-            body.solid.solid,
-            &cfg,
-            &client,
-            DType::F64,
-        )?;
+        let rep = run_dfm_on_backend(backend, &body.solid.model, body.solid.solid, &cfg)?;
         all_passed &= rep.passed;
         total_faces_checked += rep.faces_checked;
         total_findings += rep.findings.len();
@@ -900,9 +892,7 @@ pub fn cmd_fea(
         None
     };
 
-    let device = CpuDevice::new();
-    let client = CpuRuntime::default_client(&device);
-    let sol = solve_tet_static::<CpuRuntime>(&mesh, &mat, &bcs, &loads, &[], &client, DType::F64)?;
+    let sol = solve_fea_on_backend(backend, &mesh, &mat, &bcs, &loads)?;
 
     let yield_mpa = material.yield_strength_mpa();
     let factor_of_safety = if sol.max_von_mises_mpa > 1e-12 {
@@ -1022,6 +1012,147 @@ pub fn run_mcp_stdio<R: BufRead, W: Write>(
         })?;
     }
     Ok(())
+}
+
+fn run_dfm_on_backend(
+    backend: CliBackend,
+    model: &BrepModel,
+    solid: SolidId,
+    cfg: &DfmConfig,
+) -> Result<DfmReport, CliError> {
+    match backend {
+        CliBackend::Cpu => {
+            let device = CpuDevice::new();
+            let client = CpuRuntime::default_client(&device);
+            Ok(run_dfm_check::<CpuRuntime>(
+                model,
+                solid,
+                cfg,
+                &client,
+                DType::F64,
+            )?)
+        }
+        CliBackend::Wgpu => {
+            #[cfg(feature = "wgpu")]
+            {
+                use numr::runtime::wgpu::{WgpuDevice, WgpuRuntime};
+                let device = WgpuDevice::new(0);
+                let client = WgpuRuntime::default_client(&device);
+                Ok(run_dfm_check::<WgpuRuntime>(
+                    model,
+                    solid,
+                    cfg,
+                    &client,
+                    DType::F32,
+                )?)
+            }
+            #[cfg(not(feature = "wgpu"))]
+            {
+                let _ = (model, solid, cfg);
+                Err(CliError::InvalidArgs(
+                    "backend `wgpu` is not enabled in this build; rebuild with `--features wgpu` or use `--backend cpu`"
+                        .to_string(),
+                ))
+            }
+        }
+        CliBackend::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                use numr::runtime::cuda::{CudaDevice, CudaRuntime};
+                let device = CudaDevice::new(0);
+                let client = CudaRuntime::default_client(&device);
+                Ok(run_dfm_check::<CudaRuntime>(
+                    model,
+                    solid,
+                    cfg,
+                    &client,
+                    DType::F64,
+                )?)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (model, solid, cfg);
+                Err(CliError::InvalidArgs(
+                    "backend `cuda` is not enabled in this build; rebuild with `--features cuda` or use `--backend cpu`"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+}
+
+fn solve_fea_on_backend(
+    backend: CliBackend,
+    mesh: &TetMesh,
+    mat: &IsotropicMaterial,
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+) -> Result<StaticFeaResult, CliError> {
+    match backend {
+        CliBackend::Cpu => {
+            let device = CpuDevice::new();
+            let client = CpuRuntime::default_client(&device);
+            Ok(solve_tet_static::<CpuRuntime>(
+                mesh,
+                mat,
+                bcs,
+                loads,
+                &[],
+                &client,
+                DType::F64,
+            )?)
+        }
+        CliBackend::Wgpu => {
+            #[cfg(feature = "wgpu")]
+            {
+                use numr::runtime::wgpu::{WgpuDevice, WgpuRuntime};
+                let device = WgpuDevice::new(0);
+                let client = WgpuRuntime::default_client(&device);
+                Ok(solve_tet_static::<WgpuRuntime>(
+                    mesh,
+                    mat,
+                    bcs,
+                    loads,
+                    &[],
+                    &client,
+                    DType::F32,
+                )?)
+            }
+            #[cfg(not(feature = "wgpu"))]
+            {
+                let _ = (mesh, mat, bcs, loads);
+                Err(CliError::InvalidArgs(
+                    "backend `wgpu` is not enabled in this build; rebuild with `--features wgpu` or use `--backend cpu`"
+                        .to_string(),
+                ))
+            }
+        }
+        CliBackend::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                use numr::runtime::cuda::{CudaDevice, CudaRuntime};
+                let device = CudaDevice::new(0);
+                let client = CudaRuntime::default_client(&device);
+                Ok(solve_tet_static::<CudaRuntime>(
+                    mesh,
+                    mat,
+                    bcs,
+                    loads,
+                    &[],
+                    &client,
+                    DType::F64,
+                )?)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (mesh, mat, bcs, loads);
+                Err(CliError::InvalidArgs(
+                    "backend `cuda` is not enabled in this build; rebuild with `--features cuda` or use `--backend cpu`"
+                        .to_string(),
+                ))
+            }
+        }
+    }
 }
 
 fn dfm_kind_str(kind: DfmFindingKind) -> &'static str {

@@ -1,8 +1,9 @@
 //! Uniform 2D dexel stock removal simulation and vectorized `numr` gouge verification.
 
+use numr::dtype::DType;
 use numr::ops::{BinaryOps, ReduceOps, ScalarOps};
-use numr::runtime::Runtime;
 use numr::runtime::cpu::{CpuDevice, CpuRuntime};
+use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
@@ -202,33 +203,90 @@ impl DexelGrid {
         Ok(())
     }
 
-    /// Computes initial stock volume in cubic millimeters using vectorized `numr` tensor ops.
+    /// Computes initial stock volume in cubic millimeters using vectorized `numr` tensor ops
+    /// on the default `CpuRuntime` (`DType::F64`).
     pub fn initial_volume_mm3(&self) -> Result<f64, CamError> {
-        tensor_column_volume(
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        self.initial_volume_mm3_with_runtime::<CpuRuntime>(&client, DType::F64)
+    }
+
+    /// Computes initial stock volume in cubic millimeters using vectorized `numr` tensor ops
+    /// on an explicitly supplied `numr::Runtime`.
+    pub fn initial_volume_mm3_with_runtime<R>(
+        &self,
+        client: &R::Client,
+        dtype: DType,
+    ) -> Result<f64, CamError>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: BinaryOps<R> + ReduceOps<R> + ScalarOps<R>,
+    {
+        tensor_column_volume_with_runtime::<R>(
             &self.initial_z_top,
             &self.z_bottom,
             &self.active_mask,
             self.cell_area_mm2(),
+            client,
+            dtype,
         )
     }
 
-    /// Computes remaining machined stock volume in cubic millimeters using vectorized `numr` ops.
+    /// Computes remaining machined stock volume in cubic millimeters using vectorized `numr` ops
+    /// on the default `CpuRuntime` (`DType::F64`).
     pub fn remaining_volume_mm3(&self) -> Result<f64, CamError> {
-        tensor_column_volume(
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        self.remaining_volume_mm3_with_runtime::<CpuRuntime>(&client, DType::F64)
+    }
+
+    /// Computes remaining machined stock volume in cubic millimeters using vectorized `numr` ops
+    /// on an explicitly supplied `numr::Runtime`.
+    pub fn remaining_volume_mm3_with_runtime<R>(
+        &self,
+        client: &R::Client,
+        dtype: DType,
+    ) -> Result<f64, CamError>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: BinaryOps<R> + ReduceOps<R> + ScalarOps<R>,
+    {
+        tensor_column_volume_with_runtime::<R>(
             &self.z_top,
             &self.z_bottom,
             &self.active_mask,
             self.cell_area_mm2(),
+            client,
+            dtype,
         )
     }
 
-    /// Computes total removed material volume in cubic millimeters using vectorized `numr` ops.
+    /// Computes total removed material volume in cubic millimeters using vectorized `numr` ops
+    /// on the default `CpuRuntime` (`DType::F64`).
     pub fn removed_volume_mm3(&self) -> Result<f64, CamError> {
-        tensor_column_volume(
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        self.removed_volume_mm3_with_runtime::<CpuRuntime>(&client, DType::F64)
+    }
+
+    /// Computes total removed material volume in cubic millimeters using vectorized `numr` ops
+    /// on an explicitly supplied `numr::Runtime`.
+    pub fn removed_volume_mm3_with_runtime<R>(
+        &self,
+        client: &R::Client,
+        dtype: DType,
+    ) -> Result<f64, CamError>
+    where
+        R: Runtime<DType = DType>,
+        R::Client: BinaryOps<R> + ReduceOps<R> + ScalarOps<R>,
+    {
+        tensor_column_volume_with_runtime::<R>(
             &self.initial_z_top,
             &self.z_top,
             &self.active_mask,
             self.cell_area_mm2(),
+            client,
+            dtype,
         )
     }
 
@@ -357,12 +415,39 @@ impl DexelGrid {
 }
 
 /// Compares simulated dexel stock against a target B-Rep [`TriangleSurface`] using vectorized
-/// `numr` tensor operations and reports max gouge depth, gouge cell count, and excess stock volume.
+/// `numr` tensor operations on `CpuRuntime` (`DType::F64`) and reports max gouge depth, gouge
+/// cell count, and excess stock volume.
 pub fn verify_toolpath_gouges(
     dexel: &DexelGrid,
     target_mesh: &TriangleSurface,
     tol_mm: f64,
 ) -> Result<GougeReport, CamError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    verify_toolpath_gouges_with_runtime::<CpuRuntime>(
+        dexel,
+        target_mesh,
+        tol_mm,
+        &client,
+        DType::F64,
+    )
+}
+
+/// Compares simulated dexel stock against a target B-Rep [`TriangleSurface`] using vectorized
+/// `numr` tensor operations on an explicitly supplied `numr::Runtime` without any silent CPU
+/// fallback.
+pub fn verify_toolpath_gouges_with_runtime<R>(
+    dexel: &DexelGrid,
+    target_mesh: &TriangleSurface,
+    tol_mm: f64,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<GougeReport, CamError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: BinaryOps<R> + ReduceOps<R> + ScalarOps<R>,
+{
+    check_float_dtype::<R>(dtype)?;
     check_non_negative(tol_mm, "gouge.tol_mm")?;
 
     let total = dexel.nx * dexel.ny;
@@ -418,16 +503,16 @@ pub fn verify_toolpath_gouges(
         }
     }
 
-    // Vectorized numr evaluation of gouge depth and excess stock volume.
-    let device = CpuDevice::new();
-    let client = CpuRuntime::default_client(&device);
+    // Vectorized numr evaluation of gouge depth and excess stock volume on the requested runtime.
+    let device = client.device();
     let shape = [total];
+    let zeros = vec![0.0_f64; total];
 
-    let dexel_t = Tensor::<CpuRuntime>::from_slice(&dexel.z_top, &shape, &device)?;
-    let target_t = Tensor::<CpuRuntime>::from_slice(&target_z, &shape, &device)?;
-    let tmask_t = Tensor::<CpuRuntime>::from_slice(&target_mask, &shape, &device)?;
-    let amask_t = Tensor::<CpuRuntime>::from_slice(&dexel.active_mask, &shape, &device)?;
-    let zeros_t = Tensor::<CpuRuntime>::from_slice(&vec![0.0_f64; total], &shape, &device)?;
+    let dexel_t = tensor_from_f64::<R>(&dexel.z_top, &shape, dtype, device)?;
+    let target_t = tensor_from_f64::<R>(&target_z, &shape, dtype, device)?;
+    let tmask_t = tensor_from_f64::<R>(&target_mask, &shape, dtype, device)?;
+    let amask_t = tensor_from_f64::<R>(&dexel.active_mask, &shape, dtype, device)?;
+    let zeros_t = tensor_from_f64::<R>(&zeros, &shape, dtype, device)?;
 
     // Gouge = max(0, target_z - dexel_z) * target_mask * active_mask
     let active_target_mask = client.mul(&tmask_t, &amask_t)?;
@@ -436,10 +521,10 @@ pub fn verify_toolpath_gouges(
     let masked_gouge = client.mul(&pos_gouge, &active_target_mask)?;
 
     let max_gouge_t = client.max(&masked_gouge, &[0], false)?;
-    let max_gouge_vec = max_gouge_t.try_to_vec::<f64>()?;
+    let max_gouge_vec = tensor_to_f64(&max_gouge_t)?;
     let max_gouge_mm = max_gouge_vec.first().copied().unwrap_or(0.0);
 
-    let gouge_vals = masked_gouge.try_to_vec::<f64>()?;
+    let gouge_vals = tensor_to_f64(&masked_gouge)?;
     let gouge_cell_count = gouge_vals.iter().filter(|&&g| g > tol_mm).count();
 
     // Excess stock = sum(max(0, dexel_z - target_z) * active_mask) * cell_area
@@ -447,15 +532,14 @@ pub fn verify_toolpath_gouges(
     let pos_excess = client.maximum(&raw_excess, &zeros_t)?;
     let masked_excess = client.mul(&pos_excess, &amask_t)?;
     let excess_sum_t = client.sum(&masked_excess, &[0], false)?;
-    let excess_sum = excess_sum_t
-        .try_to_vec::<f64>()?
+    let excess_sum = tensor_to_f64(&excess_sum_t)?
         .first()
         .copied()
         .unwrap_or(0.0);
     let excess_stock_volume_mm3 = excess_sum * dexel.cell_area_mm2();
 
-    let removed_volume_mm3 = dexel.removed_volume_mm3()?;
-    let remaining_volume_mm3 = dexel.remaining_volume_mm3()?;
+    let removed_volume_mm3 = dexel.removed_volume_mm3_with_runtime::<R>(client, dtype)?;
+    let remaining_volume_mm3 = dexel.remaining_volume_mm3_with_runtime::<R>(client, dtype)?;
 
     Ok(GougeReport {
         max_gouge_mm,
@@ -467,29 +551,78 @@ pub fn verify_toolpath_gouges(
     })
 }
 
-fn tensor_column_volume(
+fn tensor_column_volume_with_runtime<R>(
     upper: &[f64],
     lower: &[f64],
     mask: &[f64],
     cell_area_mm2: f64,
-) -> Result<f64, CamError> {
+    client: &R::Client,
+    dtype: DType,
+) -> Result<f64, CamError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: BinaryOps<R> + ReduceOps<R> + ScalarOps<R>,
+{
+    check_float_dtype::<R>(dtype)?;
     let n = upper.len();
-    let device = CpuDevice::new();
-    let client = CpuRuntime::default_client(&device);
+    let device = client.device();
     let shape = [n];
+    let zeros = vec![0.0_f64; n];
 
-    let hi_t = Tensor::<CpuRuntime>::from_slice(upper, &shape, &device)?;
-    let lo_t = Tensor::<CpuRuntime>::from_slice(lower, &shape, &device)?;
-    let mask_t = Tensor::<CpuRuntime>::from_slice(mask, &shape, &device)?;
-    let zeros_t = Tensor::<CpuRuntime>::from_slice(&vec![0.0_f64; n], &shape, &device)?;
+    let hi_t = tensor_from_f64::<R>(upper, &shape, dtype, device)?;
+    let lo_t = tensor_from_f64::<R>(lower, &shape, dtype, device)?;
+    let mask_t = tensor_from_f64::<R>(mask, &shape, dtype, device)?;
+    let zeros_t = tensor_from_f64::<R>(&zeros, &shape, dtype, device)?;
 
     let diff = client.sub(&hi_t, &lo_t)?;
     let pos = client.maximum(&diff, &zeros_t)?;
     let masked = client.mul(&pos, &mask_t)?;
     let vol_cells = client.mul_scalar(&masked, cell_area_mm2)?;
     let sum_t = client.sum(&vol_cells, &[0], false)?;
-    let sum_vec = sum_t.try_to_vec::<f64>()?;
+    let sum_vec = tensor_to_f64(&sum_t)?;
     Ok(sum_vec.first().copied().unwrap_or(0.0))
+}
+
+fn check_float_dtype<R: Runtime<DType = DType>>(dtype: DType) -> Result<(), CamError> {
+    if !matches!(dtype, DType::F64 | DType::F32) || !R::computes_float_dtype(dtype) {
+        return Err(CamError::Simulation(format!(
+            "unsupported floating-point dtype {dtype:?} for active runtime"
+        )));
+    }
+    Ok(())
+}
+
+fn tensor_from_f64<R: Runtime<DType = DType>>(
+    data: &[f64],
+    shape: &[usize],
+    dtype: DType,
+    device: &R::Device,
+) -> Result<Tensor<R>, CamError> {
+    check_float_dtype::<R>(dtype)?;
+    match dtype {
+        DType::F64 => Ok(Tensor::<R>::from_slice(data, shape, device)?),
+        DType::F32 => {
+            let casted: Vec<f32> = data.iter().map(|&v| v as f32).collect();
+            Ok(Tensor::<R>::from_slice(&casted, shape, device)?)
+        }
+        other => Err(CamError::Simulation(format!(
+            "unsupported floating-point dtype {other:?}"
+        ))),
+    }
+}
+
+fn tensor_to_f64<R: Runtime<DType = DType>>(tensor: &Tensor<R>) -> Result<Vec<f64>, CamError> {
+    let contig = tensor.contiguous()?;
+    match contig.dtype() {
+        DType::F64 => Ok(contig.try_to_vec::<f64>()?),
+        DType::F32 => {
+            let vals = contig.try_to_vec::<f32>()?;
+            Ok(vals.into_iter().map(f64::from).collect())
+        }
+        other => Err(CamError::Simulation(format!(
+            "unsupported floating-point dtype {other:?}"
+        ))),
+    }
 }
 
 fn vertical_ray_triangle_z(

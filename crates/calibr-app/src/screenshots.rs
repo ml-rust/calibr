@@ -37,8 +37,8 @@ pub struct ShowcaseFeature {
     pub title: &'static str,
 }
 
-/// Canonical 16 non-redundant showcase features rendered in both `dark/` and `light/` (32 PNGs).
-pub const SHOWCASE_FEATURES: [ShowcaseFeature; 16] = [
+/// Canonical 17 non-redundant showcase features rendered in both `dark/` and `light/` (34 PNGs).
+pub const SHOWCASE_FEATURES: [ShowcaseFeature; 17] = [
     ShowcaseFeature {
         slug: "bracket-hero",
         source_shot_id: "A01_dark_bracket",
@@ -68,6 +68,11 @@ pub const SHOWCASE_FEATURES: [ShowcaseFeature; 16] = [
         slug: "assembly-mates",
         source_shot_id: "A10_dark_assembly",
         title: "Multi-Part Assemblies & Mates",
+    },
+    ShowcaseFeature {
+        slug: "assembly-exploded",
+        source_shot_id: "A10_dark_assembly",
+        title: "Assembly Exploded View",
     },
     ShowcaseFeature {
         slug: "drawing-sheet",
@@ -151,7 +156,7 @@ pub fn apply_theme(state: &mut StudioState, theme: ThemeMode) {
     state.bump_scene_revision();
 }
 
-/// Builds all 32 symmetric Dark + Light showcase shots (`dark/<slug>.png` and `light/<slug>.png`).
+/// Builds all 34 symmetric Dark + Light showcase shots (`dark/<slug>.png` and `light/<slug>.png`).
 ///
 /// # Errors
 ///
@@ -171,6 +176,10 @@ pub fn showcase_shots() -> Result<Vec<DualThemeShot>, AppError> {
         })?;
         for (theme, dir) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
             let mut state = base_state.clone();
+            if feature.slug == "assembly-exploded" && !state.exploded_view {
+                let _ = state.toggle_exploded_view();
+                let _ = state.fit_all();
+            }
             apply_theme(&mut state, theme);
             out.push(DualThemeShot {
                 slug: feature.slug,
@@ -385,16 +394,19 @@ mod tests {
     }
 
     #[test]
-    fn showcase_shots_builds_32_symmetric_dark_and_light_pairs() -> Result<(), AppError> {
+    fn showcase_shots_builds_34_symmetric_dark_and_light_pairs() -> Result<(), AppError> {
         let shots = showcase_shots()?;
         assert_eq!(shots.len(), SHOWCASE_FEATURES.len() * 2);
-        assert_eq!(shots.len(), 32);
+        assert_eq!(shots.len(), 34);
 
         let mut dark_slugs = BTreeSet::new();
         let mut light_slugs = BTreeSet::new();
         for shot in &shots {
             assert_eq!(shot.state.theme, shot.theme);
             assert_eq!(shot.state.scene.theme, shot.theme);
+            if shot.slug == "assembly-exploded" {
+                assert!(shot.state.exploded_view);
+            }
             match shot.theme {
                 ThemeMode::Dark => {
                     assert_eq!(shot.rel_path, format!("dark/{}.png", shot.slug));
@@ -407,7 +419,7 @@ mod tests {
             }
         }
         assert_eq!(dark_slugs, light_slugs);
-        assert_eq!(dark_slugs.len(), 16);
+        assert_eq!(dark_slugs.len(), 17);
         Ok(())
     }
 }

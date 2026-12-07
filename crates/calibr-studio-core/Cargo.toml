@@ -1,0 +1,29 @@
+[package]
+name = "calibr-studio-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Host-agnostic, wasm32-clean parametric CAD studio session core for Calibr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cadr = { workspace = true, default-features = false }
+calibr-ai = { workspace = true }
+calibr-features = { workspace = true, default-features = false }
+calibr-io = { workspace = true }
+calibr-model = { workspace = true, default-features = false }
+calibr-sketch = { workspace = true, default-features = false }
+calibr-step = { workspace = true }
+calibr-view = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = []
+wgpu = ["calibr-view/wgpu"]
+
+[lints]
+workspace = true

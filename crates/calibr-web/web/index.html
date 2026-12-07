@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Calibr Web Studio</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #111318;
+      --panel: #191d26;
+      --border: #2a3140;
+      --text: #e6ebf5;
+      --muted: #98a2b3;
+      --accent: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-rows: auto 1fr;
+      height: 100vh;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.6rem 1rem;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      font-size: 0.875rem;
+    }
+    header strong { letter-spacing: 0.04em; }
+    label { display: inline-flex; align-items: center; gap: 0.35rem; color: var(--muted); }
+    input, select, button {
+      background: #10131a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0.3rem 0.55rem;
+      font-size: 0.85rem;
+    }
+    button { cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    main {
+      display: grid;
+      grid-template-columns: 1fr 280px;
+      min-height: 0;
+    }
+    .viewport {
+      display: grid;
+      place-items: center;
+      padding: 0.75rem;
+      overflow: hidden;
+    }
+    canvas {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: grab;
+      max-width: 100%;
+      max-height: 100%;
+    }
+    canvas:active { cursor: grabbing; }
+    aside {
+      border-left: 1px solid var(--border);
+      background: var(--panel);
+      padding: 0.75rem;
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>CALIBR WEB</strong>
+    <label>width <input id="param-width" value="80 mm" size="8" /></label>
+    <button id="btn-apply" type="button">Apply</button>
+    <button id="btn-undo" type="button">Undo</button>
+    <button id="btn-redo" type="button">Redo</button>
+    <select id="shading-mode" aria-label="Shading mode">
+      <option value="shaded_with_edges">Shaded + Edges</option>
+      <option value="wireframe">Wireframe</option>
+      <option value="hidden_line">Hidden Line</option>
+      <option value="zebra">Zebra</option>
+      <option value="curvature">Curvature</option>
+      <option value="draft_angle">Draft Angle</option>
+      <option value="realistic_pbr">Realistic PBR</option>
+    </select>
+    <button id="btn-step" type="button">Export STEP</button>
+    <button id="btn-iges" type="button">Export IGES</button>
+    <button id="btn-stl" type="button">Export STL</button>
+  </header>
+  <main>
+    <section class="viewport">
+      <canvas id="studio-canvas" width="800" height="600"></canvas>
+    </section>
+    <aside id="summary-out">Loading calibr-web wasm module...</aside>
+  </main>
+
+  <script type="module">
+    import init, { WebStudioHandle } from "./pkg/calibr_web.js";
+
+    const canvas = document.getElementById("studio-canvas");
+    const ctx = canvas.getContext("2d");
+    const summaryEl = document.getElementById("summary-out");
+    const widthInput = document.getElementById("param-width");
+    const shadingSelect = document.getElementById("shading-mode");
+
+    function downloadBlob(name, blob) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    await init();
+    const studio = new WebStudioHandle();
+
+    function redraw(summaryText) {
+      const pixels = studio.render_rgba_frame(canvas.width, canvas.height);
+      const image = new ImageData(new Uint8ClampedArray(pixels), canvas.width, canvas.height);
+      ctx.putImageData(image, 0, 0);
+      const raw = summaryText ?? studio.summary_json();
+      summaryEl.textContent = JSON.stringify(JSON.parse(raw), null, 2);
+    }
+
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    canvas.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = (e.clientX - lastX) * 0.01;
+      const dy = (e.clientY - lastY) * 0.01;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      studio.orbit(dx, dy);
+      redraw();
+    });
+    canvas.addEventListener("pointerup", () => { dragging = false; });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      studio.zoom(e.deltaY > 0 ? 1.08 : 0.92);
+      redraw();
+    }, { passive: false });
+
+    document.getElementById("btn-apply").addEventListener("click", () => {
+      redraw(studio.set_parameter("width", widthInput.value));
+    });
+    document.getElementById("btn-undo").addEventListener("click", () => {
+      redraw(studio.undo());
+    });
+    document.getElementById("btn-redo").addEventListener("click", () => {
+      redraw(studio.redo());
+    });
+    shadingSelect.addEventListener("change", () => {
+      studio.set_shading_mode(shadingSelect.value);
+      redraw();
+    });
+    document.getElementById("btn-step").addEventListener("click", () => {
+      downloadBlob("calibr_part.step", new Blob([studio.export_step()], { type: "text/plain" }));
+    });
+    document.getElementById("btn-iges").addEventListener("click", () => {
+      downloadBlob("calibr_part.igs", new Blob([studio.export_iges()], { type: "text/plain" }));
+    });
+    document.getElementById("btn-stl").addEventListener("click", () => {
+      const bytes = new Uint8Array(studio.export_stl());
+      downloadBlob("calibr_part.stl", new Blob([bytes], { type: "application/octet-stream" }));
+    });
+
+    redraw();
+  </script>
+</body>
+</html>

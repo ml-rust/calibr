@@ -1,0 +1,23 @@
+[package]
+name = "calibr-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Browser WebAssembly bridge and HTML5 canvas shell for Calibr Studio"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+calibr-studio-core = { path = "../calibr-studio-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

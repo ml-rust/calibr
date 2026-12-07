@@ -25,10 +25,11 @@ use crate::llm::{IncomingToolCall, resolve_tool_call_id};
 use crate::{
     CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost, ChatTurn, CopilotStreamEvent,
     DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset, RedactedSecret,
-    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
-    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, ToolingReviewReport, TutorDiagnosisReport,
-    build_loopback_router, test_connection, validate_base_url,
+    STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
+    STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
+    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
+    STATE_URI_WORKSPACE_FILES, ToolingReviewReport, TutorDiagnosisReport, build_loopback_router,
+    test_connection, validate_base_url,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1233,5 +1234,293 @@ async fn live_ollama_cloud_connection_and_tool_call() -> TestResult {
     }
     assert!(!resp.reply.trim().is_empty());
     assert!(event_count >= 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_to_z_autonomous_workflow() -> TestResult {
+    let blank_doc = CstDocument::parse("calibr 1\nunits mm\nlifecycle in_work\n")?;
+    let host = CalibrAxpHost::new(blank_doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    // Check all 25 capabilities are registered (14 original + 11 A-to-Z).
+    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 25);
+
+    // 1. Dry-run full CST creation from blank canvas.
+    let dry = host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": SAMPLE_BOX_DOC, "dry_run": true }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(dry.status, Some(JobStatusProto::Exited { code: 0 }));
+    let dry_out = dry.result.ok_or("missing apply_cst dry_run output")?;
+    assert_eq!(dry_out["dry_run"], json!(true));
+    assert_eq!(dry_out["body_count"], json!(1));
+    assert_eq!(host.engine().revision().await, 0);
+
+    // 2. Commit full CST creation atomically.
+    let commit = host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": SAMPLE_BOX_DOC, "dry_run": false }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(commit.status, Some(JobStatusProto::Exited { code: 0 }));
+    let commit_out = commit.result.ok_or("missing apply_cst commit output")?;
+    assert_eq!(commit_out["dry_run"], json!(false));
+    assert_eq!(commit_out["revision"], json!(1));
+    assert_eq!(commit_out["body_count"], json!(1));
+    assert_eq!(commit_out["feature_count"], json!(1));
+
+    // 3. Inspect full document history via capability and state://document/history.
+    let hist = host
+        .run_tool(
+            &sid,
+            "calibr.doc.history",
+            json!({}),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(hist.status, Some(JobStatusProto::Exited { code: 0 }));
+    let hist_out = hist.result.ok_or("missing history output")?;
+    assert_eq!(hist_out["features"].as_array().map(Vec::len), Some(1));
+    assert_eq!(hist_out["parameters"].as_array().map(Vec::len), Some(1));
+    assert_eq!(hist_out["undo_depth"], json!(1));
+
+    let state_batch = host.read_state(
+        &sid,
+        &[
+            STATE_URI_DOCUMENT_HISTORY.to_owned(),
+            STATE_URI_WORKSPACE_FILES.to_owned(),
+        ],
+    )?;
+    assert_eq!(state_batch.entries.len(), 2);
+
+    // 4. Assign engineering material preset and verify mass recalculation.
+    let mat = host
+        .run_tool(
+            &sid,
+            "calibr.material.assign",
+            json!({ "preset": "al_6061_t6", "body_id": 1 }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(mat.status, Some(JobStatusProto::Exited { code: 0 }));
+    let mat_out = mat.result.ok_or("missing material assign output")?;
+    assert_eq!(mat_out["preset"], json!("al_6061_t6"));
+    assert_eq!(mat_out["density_kg_m3"], json!(2700.0));
+    let mass_kg = mat_out["mass_kg"]
+        .as_f64()
+        .ok_or("missing numeric mass_kg")?;
+    assert!(mass_kg > 0.0, "expected positive recalculated mass");
+
+    // 5. Assembly mate + interference check.
+    let mate = host
+        .run_tool(
+            &sid,
+            "calibr.assembly.mate",
+            json!({
+                "part_a": "Block",
+                "part_b": "Bracket_B",
+                "mate_kind": "distance",
+                "offset_mm": 5.0
+            }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(mate.status, Some(JobStatusProto::Exited { code: 0 }));
+    let mate_out = mate.result.ok_or("missing assembly mate output")?;
+    assert_eq!(mate_out["converged"], json!(true));
+    assert!(mate_out["remaining_dof"].as_u64().is_some());
+
+    let interf = host
+        .run_tool(
+            &sid,
+            "calibr.assembly.interference",
+            json!({}),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(interf.status, Some(JobStatusProto::Exited { code: 0 }));
+    let interf_out = interf.result.ok_or("missing interference output")?;
+    assert_eq!(interf_out["interference_count"], json!(0));
+
+    // 6. Linear static FEA.
+    let fea = host
+        .run_tool(
+            &sid,
+            "calibr.sim.fea",
+            json!({ "body_id": 1, "target_edge_mm": 6.0, "load_newtons": 500.0 }),
+            false,
+            None,
+            Some(15_000),
+        )
+        .await?;
+    assert_eq!(fea.status, Some(JobStatusProto::Exited { code: 0 }));
+    let fea_out = fea.result.ok_or("missing FEA output")?;
+    assert!(fea_out["element_count"].as_u64().unwrap_or(0) > 0);
+
+    // 7. CFD (pipe, aero, thermal).
+    for (mode, fluid) in [("pipe", "water"), ("aero", "air"), ("thermal", "water_20c")] {
+        let cfd = host
+            .run_tool(
+                &sid,
+                "calibr.sim.cfd",
+                json!({ "mode": mode, "inlet_velocity_m_s": 2.5, "fluid": fluid }),
+                false,
+                None,
+                Some(10_000),
+            )
+            .await?;
+        assert_eq!(cfd.status, Some(JobStatusProto::Exited { code: 0 }));
+        let cfd_out = cfd.result.ok_or("missing CFD output")?;
+        assert_eq!(cfd_out["mode"], json!(mode));
+    }
+
+    // 8. MBD rigid-body simulation.
+    let mbd = host
+        .run_tool(
+            &sid,
+            "calibr.sim.mbd",
+            json!({ "duration_s": 0.2, "gravity_m_s2": 9.81 }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(mbd.status, Some(JobStatusProto::Exited { code: 0 }));
+    let mbd_out = mbd.result.ok_or("missing MBD output")?;
+    assert_eq!(mbd_out["body_count"], json!(1));
+    assert!(mbd_out["peak_velocity_m_s"].as_f64().unwrap_or(0.0) > 0.0);
+
+    // 9. 2D drawing generation + SVG export.
+    let dwg = host
+        .run_tool(
+            &sid,
+            "calibr.drawing.generate",
+            json!({ "title": "Block Drawing", "format": "svg", "path": "out/block.svg" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(dwg.status, Some(JobStatusProto::Exited { code: 0 }));
+    let dwg_out = dwg.result.ok_or("missing drawing output")?;
+    assert_eq!(dwg_out["view_count"], json!(4));
+    assert!(dir.path().join("out/block.svg").is_file());
+
+    // 10. CNC CAM toolpath + G-code generation.
+    let cam = host
+        .run_tool(
+            &sid,
+            "calibr.cam.generate",
+            json!({
+                "tool_diameter_mm": 6.0,
+                "stepdown_mm": 2.0,
+                "feed_mm_min": 800.0,
+                "path": "out/block.nc"
+            }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(cam.status, Some(JobStatusProto::Exited { code: 0 }));
+    let cam_out = cam.result.ok_or("missing CAM output")?;
+    assert!(cam_out["gcode_line_count"].as_u64().unwrap_or(0) > 10);
+    assert!(cam_out["toolpath_length_mm"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(dir.path().join("out/block.nc").is_file());
+
+    // 11. Export STL into workspace.
+    let exp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "stl", "path": "part.stl", "body_id": 1 }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(exp.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert!(dir.path().join("part.stl").is_file());
+
+    // 12. List workspace CAD files and verify path traversal rejection.
+    let files = host
+        .run_tool(
+            &sid,
+            "calibr.fs.list_files",
+            json!({}),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(files.status, Some(JobStatusProto::Exited { code: 0 }));
+    let files_out = files.result.ok_or("missing list_files output")?;
+    let file_arr = files_out["files"].as_array().ok_or("missing files array")?;
+    assert!(
+        file_arr.iter().any(|f| f["path"] == json!("part.stl")),
+        "expected part.stl in workspace listing: {files_out}"
+    );
+
+    let traversal = host
+        .run_tool(
+            &sid,
+            "calibr.fs.list_files",
+            json!({ "subdir": "../outside" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    let traversal_rejected = match traversal {
+        Err(_) => true,
+        Ok(resp) => matches!(resp.status, Some(JobStatusProto::Failed { .. })),
+    };
+    assert!(traversal_rejected, "expected path traversal to be rejected");
+
+    // 13. Import exported STL back into the active document.
+    let imp = host
+        .run_tool(
+            &sid,
+            "calibr.io.import",
+            json!({ "path": "part.stl" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(imp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let imp_out = imp.result.ok_or("missing import output")?;
+    assert_eq!(imp_out["format"], json!("stl"));
+    assert_eq!(imp_out["imported_bodies"], json!(1));
+
+    // 14. Undo full-CST import restores prior document cleanly.
+    let undo = host
+        .run_tool(&sid, "calibr.doc.undo", json!({}), false, None, Some(5_000))
+        .await?;
+    assert_eq!(undo.status, Some(JobStatusProto::Exited { code: 0 }));
+
     Ok(())
 }

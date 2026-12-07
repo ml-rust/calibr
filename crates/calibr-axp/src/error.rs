@@ -38,6 +38,26 @@ pub enum CalibrAxpError {
     #[error("STEP export error: {0}")]
     Step(#[from] calibr::step::StepError),
 
+    /// Assembly mate or interference solver error.
+    #[error("assembly error: {0}")]
+    Assembly(#[from] calibr::assembly::AssemblyError),
+
+    /// Fluid dynamics or aerodynamics CFD solver error.
+    #[error("CFD error: {0}")]
+    Cfd(#[from] cfdr::CfdError),
+
+    /// Multi-body rigid dynamics simulation error.
+    #[error("MBD error: {0}")]
+    Mbd(#[from] calibr::mbd::MbdError),
+
+    /// 2D engineering drawing projection or export error.
+    #[error("drawing error: {0}")]
+    Draw(#[from] calibr::draw::DrawError),
+
+    /// CNC CAM toolpath or G-code post-processing error.
+    #[error("CAM error: {0}")]
+    Cam(#[from] calibr::cam::CamError),
+
     /// Optimistic concurrency check failed because document revision changed.
     #[error("revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict {

@@ -21,6 +21,8 @@ axum = "0.8"
 bytes = "1"
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon"] }
+cfdr = "0.1"
+matlr = "0.1"
 numr = { workspace = true, default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }

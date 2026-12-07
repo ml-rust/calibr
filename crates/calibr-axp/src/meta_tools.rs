@@ -79,14 +79,16 @@ impl CalibrAxpHost {
         capabilities: Option<CapabilitySet>,
     ) -> Result<(SessionId, CapToken), CalibrAxpError> {
         let caps = capabilities.unwrap_or_else(|| CapabilitySet::new(all_calibr_capabilities()));
+        let workspace_path = workspace.as_ref().to_path_buf();
         let (sid, token) = self.runtime.open_session(
-            workspace,
+            &workspace_path,
             tier,
             caps,
             SessionOptions {
                 allow_in_process_providers: true,
             },
         )?;
+        self.engine.set_workspace_root(workspace_path).await;
         let rev_tag = self.engine.revision_tag().await;
         if let Some(session_arc) = self.runtime.sessions().get(&sid) {
             let mut guard = session_arc.write().unwrap_or_else(|p| p.into_inner());

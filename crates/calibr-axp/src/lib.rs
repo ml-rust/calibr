@@ -17,13 +17,16 @@ mod review;
 mod server;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod workflows;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::{
     CadSessionEngine, CommandHistory, CommitOutcome, DryRunPreview, FeaSummary, HistoryEntry,
-    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
-    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, SelectionSummary, SolverStatus,
+    STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
+    STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
+    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
+    STATE_URI_WORKSPACE_FILES, SelectionSummary, SolverStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use error::CalibrAxpError;

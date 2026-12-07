@@ -31,6 +31,17 @@ pub const CALIBR_CAPABILITY_NAMES: &[&str] = &[
     "calibr.sim.fea",
     "calibr.io.export",
     "calibr.doc.reset",
+    "calibr.doc.apply_cst",
+    "calibr.doc.history",
+    "calibr.material.assign",
+    "calibr.assembly.mate",
+    "calibr.assembly.interference",
+    "calibr.sim.cfd",
+    "calibr.sim.mbd",
+    "calibr.drawing.generate",
+    "calibr.cam.generate",
+    "calibr.io.import",
+    "calibr.fs.list_files",
 ];
 
 /// Returns `RuntimeCapability::Tool(...)` grants for every Calibr in-process capability.
@@ -84,6 +95,14 @@ fn required_string<'a>(params: &'a Value, field: &str) -> Result<&'a str, AxpErr
         .ok_or_else(|| AxpError::InvalidParams {
             reason: format!("missing or empty string parameter `{field}`"),
         })
+}
+
+fn optional_str<'a>(params: &'a Value, field: &str) -> Option<&'a str> {
+    params
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn optional_u64(params: &Value, field: &str) -> Option<u64> {
@@ -758,7 +777,7 @@ pub fn build_calibr_provider(
 
     // 13. calibr.doc.reset (destructive — requires explicit approval)
     {
-        let eng = engine;
+        let eng = engine.clone();
         builder = builder.capability_with_meta(
             "calibr.doc.reset",
             "Clear all model features and history after explicit caller approval",
@@ -808,6 +827,382 @@ pub fn build_calibr_provider(
                             "reset": false,
                         })),
                     }
+                })
+            },
+        );
+    }
+
+    // 14. calibr.doc.apply_cst
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.doc.apply_cst",
+            "Parse and evaluate a full .calibr CST document with optional dry-run preview and undoable commit",
+            "calibr.doc.apply_cst(cst: string, dry_run?: boolean): ApplyCstResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "cst": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["cst"],
+                "additionalProperties": false
+            }),
+            None,
+            mutating_annotations(false),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let cst = required_string(&params_owned, "cst")?.to_owned();
+                    let param_dry = optional_bool(&params_owned, "dry_run")?.unwrap_or(false);
+                    let dry_run = ctx.dry_run || param_dry;
+                    let val = eng
+                        .apply_cst(&cst, dry_run, None)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    let mut out = InProcessOutput::json(&val)?;
+                    if !dry_run {
+                        if let Some(rev) = val.get("revision_tag").and_then(Value::as_str) {
+                            out = out.with_revision(rev);
+                        }
+                        if let Some(tok) = val.get("undo_token").and_then(Value::as_str) {
+                            out = out.with_undo_token(tok);
+                        }
+                    }
+                    Ok(out)
+                })
+            },
+        );
+    }
+
+    // 15. calibr.doc.history
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.doc.history",
+            "Return the feature tree, parameter table, active item metadata, and undo/redo depth",
+            "calibr.doc.history(): DocumentHistory",
+            empty_object_schema(),
+            None,
+            read_only_annotations(),
+            move |_params, _ctx| {
+                let eng = eng.clone();
+                Box::pin(async move {
+                    let history = eng.document_history().await;
+                    InProcessOutput::json(&history)
+                })
+            },
+        );
+    }
+
+    // 16. calibr.material.assign
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.material.assign",
+            "List or assign a matlr engineering solid preset and recalculate body mass properties",
+            "calibr.material.assign(preset: string, body_id?: integer): MaterialAssignResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "preset": { "type": "string" },
+                    "body_id": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["preset"],
+                "additionalProperties": false
+            }),
+            None,
+            mutating_annotations(true),
+            move |params, _ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let preset = required_string(&params_owned, "preset")?.to_owned();
+                    let body_id = optional_u64(&params_owned, "body_id");
+                    let res = eng
+                        .assign_material(&preset, body_id)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 17. calibr.assembly.mate
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.assembly.mate",
+            "Create and solve a 3D assembly mate (coincident, concentric, distance, parallel, perpendicular) and report DOF",
+            "calibr.assembly.mate(part_a: string, part_b: string, mate_kind: string, offset_mm?: number): AssemblyMateResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "part_a": { "type": "string" },
+                    "part_b": { "type": "string" },
+                    "mate_kind": { "type": "string" },
+                    "offset_mm": { "type": "number" }
+                },
+                "required": ["part_a", "part_b", "mate_kind"],
+                "additionalProperties": false
+            }),
+            None,
+            mutating_annotations(false),
+            move |params, _ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let part_a = required_string(&params_owned, "part_a")?.to_owned();
+                    let part_b = required_string(&params_owned, "part_b")?.to_owned();
+                    let mate_kind = required_string(&params_owned, "mate_kind")?.to_owned();
+                    let offset_mm = optional_f64(&params_owned, "offset_mm");
+                    let res = eng
+                        .assembly_mate(&part_a, &part_b, &mate_kind, offset_mm)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 18. calibr.assembly.interference
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.assembly.interference",
+            "Run exact B-Rep clearance and volumetric interference checks across active bodies",
+            "calibr.assembly.interference(): InterferenceSummary",
+            empty_object_schema(),
+            None,
+            read_only_annotations(),
+            move |_params, _ctx| {
+                let eng = eng.clone();
+                Box::pin(async move {
+                    let res = eng
+                        .assembly_interference()
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 19. calibr.sim.cfd
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.sim.cfd",
+            "Run cfdr fluid analysis (pipe 1D network, aero VLM, or thermal LBM) on active model bounds",
+            "calibr.sim.cfd(mode?: string, inlet_velocity_m_s?: number, fluid?: string): CfdSummary",
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["pipe", "aero", "thermal"] },
+                    "inlet_velocity_m_s": { "type": "number", "exclusiveMinimum": 0 },
+                    "fluid": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            None,
+            read_only_annotations(),
+            move |params, _ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let mode = optional_str(&params_owned, "mode").map(str::to_owned);
+                    let vel = optional_f64(&params_owned, "inlet_velocity_m_s");
+                    let fluid = optional_str(&params_owned, "fluid").map(str::to_owned);
+                    let res = eng
+                        .run_cfd(mode.as_deref(), vel, fluid.as_deref())
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 20. calibr.sim.mbd
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.sim.mbd",
+            "Run calibr-mbd rigid-body dynamics simulation on active evaluated bodies",
+            "calibr.sim.mbd(duration_s?: number, gravity_m_s2?: number): MbdSummary",
+            json!({
+                "type": "object",
+                "properties": {
+                    "duration_s": { "type": "number", "exclusiveMinimum": 0 },
+                    "gravity_m_s2": { "type": "number" }
+                },
+                "additionalProperties": false
+            }),
+            None,
+            read_only_annotations(),
+            move |params, _ctx| {
+                let eng = eng.clone();
+                let duration_s = optional_f64(params, "duration_s");
+                let gravity_m_s2 = optional_f64(params, "gravity_m_s2");
+                Box::pin(async move {
+                    let res = eng
+                        .run_mbd(duration_s, gravity_m_s2)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 21. calibr.drawing.generate
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.drawing.generate",
+            "Project orthographic and isometric 2D views with title block and optional SVG/DXF/PDF export",
+            "calibr.drawing.generate(title?: string, format?: string, path?: string): DrawingGenerateResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "format": { "type": "string", "enum": ["svg", "dxf", "pdf"] },
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            None,
+            mutating_annotations(true),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let title = optional_str(&params_owned, "title").map(str::to_owned);
+                    let format = optional_str(&params_owned, "format").map(str::to_owned);
+                    let output_path = match optional_str(&params_owned, "path") {
+                        Some(raw) => Some(resolve_workspace_output_path(ctx.workspace.root(), raw)?),
+                        None => None,
+                    };
+                    let res = eng
+                        .generate_drawing(
+                            title.as_deref(),
+                            format.as_deref(),
+                            output_path.as_deref(),
+                        )
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 22. calibr.cam.generate
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.cam.generate",
+            "Generate 2.5D roughing and 3-axis finishing CNC toolpaths and optional Fanuc G-code .nc output",
+            "calibr.cam.generate(tool_diameter_mm?: number, stepdown_mm?: number, feed_mm_min?: number, path?: string): CamGenerateResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tool_diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
+                    "stepdown_mm": { "type": "number", "exclusiveMinimum": 0 },
+                    "feed_mm_min": { "type": "number", "exclusiveMinimum": 0 },
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            None,
+            read_only_annotations(),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let tool_d = optional_f64(&params_owned, "tool_diameter_mm");
+                    let stepdown = optional_f64(&params_owned, "stepdown_mm");
+                    let feed = optional_f64(&params_owned, "feed_mm_min");
+                    let output_path = match optional_str(&params_owned, "path") {
+                        Some(raw) => Some(resolve_workspace_output_path(ctx.workspace.root(), raw)?),
+                        None => None,
+                    };
+                    let res = eng
+                        .generate_cam(tool_d, stepdown, feed, output_path.as_deref())
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
+                })
+            },
+        );
+    }
+
+    // 23. calibr.io.import
+    {
+        let eng = engine.clone();
+        builder = builder.capability_with_meta(
+            "calibr.io.import",
+            "Import .calibr, .step/.stp, .fcstd, .3dm, .f3d/.f3z, .stl, .obj, or .3mf files into the document",
+            "calibr.io.import(path: string): ImportResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            None,
+            mutating_annotations(false),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let raw_path = required_string(&params_owned, "path")?;
+                    let input_path = resolve_workspace_output_path(ctx.workspace.root(), raw_path)?;
+                    let res = eng
+                        .import_file(&input_path)
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    let mut out = InProcessOutput::json(&res)?;
+                    if let Some(rev) = res.get("revision_tag").and_then(Value::as_str) {
+                        out = out.with_revision(rev);
+                    }
+                    Ok(out)
+                })
+            },
+        );
+    }
+
+    // 24. calibr.fs.list_files
+    {
+        let eng = engine;
+        builder = builder.capability_with_meta(
+            "calibr.fs.list_files",
+            "List CAD and project files inside the session workspace directory in deterministic sorted order",
+            "calibr.fs.list_files(subdir?: string): WorkspaceFileList",
+            json!({
+                "type": "object",
+                "properties": {
+                    "subdir": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            None,
+            read_only_annotations(),
+            move |params, ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let subdir = optional_str(&params_owned, "subdir").map(str::to_owned);
+                    let res = eng
+                        .list_files(ctx.workspace.root(), subdir.as_deref())
+                        .await
+                        .map_err(CalibrAxpError::into_axp_error)?;
+                    InProcessOutput::json(&res)
                 })
             },
         );

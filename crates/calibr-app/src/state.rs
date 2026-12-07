@@ -5141,7 +5141,7 @@ impl StudioState {
         Ok(report)
     }
 
-    /// Toggles real exploded view translation offsets across scene bodies.
+    /// Toggles auto-exploded view along per-part extraction axes with dashed trail lines.
     pub fn toggle_exploded_view(&mut self) -> bool {
         if self.exploded_view {
             let offsets = std::mem::take(&mut self.exploded_offsets);
@@ -5149,25 +5149,84 @@ impl StudioState {
                 self.translate_scene_body(bid, [-delta[0], -delta[1], -delta[2]]);
             }
             self.exploded_view = false;
+            self.active_tool = Some(CadIcon::Assembly);
             self.sketch_dof_label = "Assembly: Collapsed".to_string();
             self.toast = Some((false, "Exploded view collapsed".to_string()));
         } else {
             let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
             let count = bids.len();
             self.exploded_offsets.clear();
+
+            let body_centroid = |bodies: &BTreeMap<BodyId, calibr::view::SceneBody>,
+                                 bid: BodyId|
+             -> [f64; 3] {
+                let Some(body) = bodies.get(&bid) else {
+                    return [0.0, 0.0, 0.0];
+                };
+                if body.mesh.welded_positions.is_empty() {
+                    return [0.0, 0.0, 0.0];
+                }
+                let n = body.mesh.welded_positions.len() as f64;
+                let mut sum = [0.0_f64; 3];
+                for p in &body.mesh.welded_positions {
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                }
+                [sum[0] / n, sum[1] / n, sum[2] / n]
+            };
+
+            let anchor_center = bids
+                .first()
+                .map(|&bid| body_centroid(&self.scene.bodies, bid))
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let trail_color = [0.39_f32, 0.82, 1.0, 0.85];
+
+            let mut non_fastener_step = 0usize;
             for (idx, bid) in bids.into_iter().enumerate() {
+                if idx == 0 && count > 1 {
+                    // Keep the primary anchor body fixed at its assembled datum.
+                    continue;
+                }
+                let is_fastener = self
+                    .scene
+                    .bodies
+                    .get(&bid)
+                    .is_some_and(|b| b.is_fastener);
+                let origin = body_centroid(&self.scene.bodies, bid);
                 let shift = if count <= 1 {
-                    [0.0, 0.0, 15.0]
+                    [0.0, 0.0, 20.0]
+                } else if is_fastener {
+                    // Auto-extract fasteners straight up along +Z out of their mounting holes.
+                    [0.0, 0.0, 32.0]
                 } else {
-                    let k = idx as f64 - 0.5 * ((count - 1) as f64);
-                    [k * 35.0, 0.0, (idx as f64) * 10.0]
+                    non_fastener_step += 1;
+                    let dx = origin[0] - anchor_center[0];
+                    let dy = origin[1] - anchor_center[1];
+                    let dz = origin[2] - anchor_center[2];
+                    let dist = (non_fastener_step as f64) * 28.0;
+                    let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
+                    if ax >= ay && ax >= az && ax > 1.0 {
+                        [dx.signum() * dist, 0.0, 0.0]
+                    } else if ay >= ax && ay >= az && ay > 1.0 {
+                        [0.0, dy.signum() * dist, 0.0]
+                    } else {
+                        [dist, 0.0, 0.0]
+                    }
                 };
                 self.translate_scene_body(bid, shift);
                 self.exploded_offsets.insert(bid, shift);
+                let target = [
+                    origin[0] + shift[0],
+                    origin[1] + shift[1],
+                    origin[2] + shift[2],
+                ];
+                self.witness_lines.push((origin, target, trail_color));
             }
             self.exploded_view = true;
+            self.active_tool = Some(CadIcon::MoveFace);
             self.sketch_dof_label = format!("Assembly: Exploded ({count} bodies)");
-            self.toast = Some((false, format!("Exploded view active ({count} bodies)")));
+            self.toast = Some((false, format!("Auto-exploded view active ({count} bodies)")));
         }
         self.bump_geometry_revision();
         self.exploded_view

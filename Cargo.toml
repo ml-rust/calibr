@@ -43,6 +43,7 @@ calibr-accel = { path = "crates/calibr-accel", version = "=0.6.0", default-featu
 calibr-mbd = { path = "crates/calibr-mbd", version = "=0.6.0", default-features = false }
 calibr-cam = { path = "crates/calibr-cam", version = "=0.6.0", default-features = false }
 calibr-study = { path = "crates/calibr-study", version = "=0.6.0", default-features = false }
+calibr-ergo = { path = "crates/calibr-ergo", version = "=0.6.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -86,6 +87,7 @@ calibr-accel = { workspace = true, default-features = false }
 calibr-mbd = { workspace = true, default-features = false }
 calibr-cam = { workspace = true, default-features = false }
 calibr-study = { workspace = true, default-features = false }
+calibr-ergo = { workspace = true, default-features = false }
 cadr = { workspace = true, default-features = false }
 femr = { workspace = true, default-features = false }
 

@@ -6,6 +6,7 @@ pub use calibr_ai as ai;
 pub use calibr_assembly as assembly;
 pub use calibr_cam as cam;
 pub use calibr_draw as draw;
+pub use calibr_ergo as ergo;
 pub use calibr_features as features;
 pub use calibr_frame as frame;
 pub use calibr_io as io;

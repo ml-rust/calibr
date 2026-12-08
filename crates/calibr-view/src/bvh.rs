@@ -163,6 +163,21 @@ impl Aabb3 {
     }
 
     #[inline]
+    fn min_dist_sq(&self, p: [f64; 3]) -> f64 {
+        let mut sq = 0.0_f64;
+        for k in 0..3 {
+            if p[k] < self.min[k] {
+                let d = self.min[k] - p[k];
+                sq += d * d;
+            } else if p[k] > self.max[k] {
+                let d = p[k] - self.max[k];
+                sq += d * d;
+            }
+        }
+        sq
+    }
+
+    #[inline]
     fn intersects_ray_interval(
         &self,
         origin: [f64; 3],
@@ -552,6 +567,76 @@ impl SceneBvh {
         false
     }
 
+    /// Finds the closest surface point on any visible scene triangle to `point`.
+    ///
+    /// Uses exact closest-point-on-triangle projection with ordered BVH lower-bound
+    /// AABB squared-distance pruning. Returns `(body_id, closest_point, distance)`.
+    pub fn closest_point(&self, point: [f64; 3]) -> Option<(BodyId, [f64; 3], f64)> {
+        if self.nodes.is_empty() || !is_finite3(point) {
+            return None;
+        }
+
+        let mut best_dist_sq = f64::INFINITY;
+        let mut best: Option<(BodyId, [f64; 3])> = None;
+
+        let mut stack = [(0usize, 0.0_f64); 128];
+        let mut sp = 1usize;
+        stack[0] = (0usize, self.nodes[0].aabb.min_dist_sq(point));
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, lower_sq) = stack[sp];
+            if lower_sq > best_dist_sq {
+                continue;
+            }
+            let node = self.nodes[node_idx];
+            if node.is_leaf {
+                let start = node.first_or_left as usize;
+                let end = start + node.right_or_count as usize;
+                for prim in &self.primitives[start..end] {
+                    if let PrimKind::Triangle(tri) = prim.kind {
+                        let q = closest_point_on_triangle(point, tri.v[0], tri.v[1], tri.v[2]);
+                        let diff = sub3(q, point);
+                        let d_sq = dot3(diff, diff);
+                        let is_better = d_sq < best_dist_sq
+                            || (d_sq == best_dist_sq
+                                && best.is_some_and(|(prev_bid, _)| tri.body_id < prev_bid));
+                        if is_better {
+                            best_dist_sq = d_sq;
+                            best = Some((tri.body_id, q));
+                        }
+                    }
+                }
+            } else {
+                let left = node.first_or_left as usize;
+                let right = node.right_or_count as usize;
+                let dl = self.nodes[left].aabb.min_dist_sq(point);
+                let dr = self.nodes[right].aabb.min_dist_sq(point);
+                if dl <= dr {
+                    if dr <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = (right, dr);
+                        sp += 1;
+                    }
+                    if dl <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = (left, dl);
+                        sp += 1;
+                    }
+                } else {
+                    if dl <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = (left, dl);
+                        sp += 1;
+                    }
+                    if dr <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = (right, dr);
+                        sp += 1;
+                    }
+                }
+            }
+        }
+
+        best.map(|(bid, q)| (bid, q, best_dist_sq.sqrt()))
+    }
+
     /// Casts a ray `(origin, dir)` and returns all hits sorted for "Select Other" cycling,
     /// prioritizing `Vertex > Edge > Face` within screen tolerance `(edge_tol, vertex_tol)`.
     pub fn pick_ray(
@@ -911,6 +996,65 @@ fn ray_triangle_intersect(
     } else {
         None
     }
+}
+
+fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        let v = if denom.abs() > 1e-30 { d1 / denom } else { 0.0 };
+        return add3(a, scale3(ab, v));
+    }
+
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        let w = if denom.abs() > 1e-30 { d2 / denom } else { 0.0 };
+        return add3(a, scale3(ac, w));
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6);
+        let w = if denom.abs() > 1e-30 {
+            (d4 - d3) / denom
+        } else {
+            0.0
+        };
+        return add3(b, scale3(sub3(c, b), w));
+    }
+
+    let denom = va + vb + vc;
+    if denom.abs() <= 1e-30 {
+        return a;
+    }
+    let inv = 1.0 / denom;
+    let v = vb * inv;
+    let w = vc * inv;
+    add3(a, add3(scale3(ab, v), scale3(ac, w)))
 }
 
 pub(crate) fn ray_segment_closest(

@@ -1,0 +1,23 @@
+[package]
+name = "calibr-ergo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "CAD ergonomic analysis: ANSUR II anthropometry, 7-DOF arm IK, SAE J826 vision, RULA/REBA/NIOSH scoring, and exact BVH clearance for Calibr"
+license.workspace = true
+repository.workspace = true
+keywords = ["cad", "ergonomics", "anthropometry", "rula", "niosh"]
+categories = ["science", "simulation", "mathematics"]
+publish.workspace = true
+
+[dependencies]
+calibr-model = { workspace = true }
+calibr-view = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cadr = { workspace = true, default-features = false }
+
+[lints]
+workspace = true

@@ -208,6 +208,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
           $makensis = if (Get-Command makensis -ErrorAction SilentlyContinue) {
             "makensis"
           } else {

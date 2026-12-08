@@ -107,11 +107,13 @@ pub enum WorkspaceMode {
     Sim,
     /// Diagnostics, multi-plane sections, measurement, and STEP/Diff inspection.
     Inspect,
+    /// Physically based Render Studio with procedural HDRI, lens DOF, and progressive path tracing.
+    Render,
 }
 
 impl WorkspaceMode {
-    /// All 8 workspace tabs in canonical top-bar order.
-    pub const ALL: [Self; 8] = [
+    /// All 9 workspace tabs in canonical top-bar order.
+    pub const ALL: [Self; 9] = [
         Self::Part,
         Self::Surface,
         Self::Sketch,
@@ -120,6 +122,7 @@ impl WorkspaceMode {
         Self::SheetMetal,
         Self::Sim,
         Self::Inspect,
+        Self::Render,
     ];
 
     /// Short segmented-tab label displayed beside the workspace vector icon.
@@ -134,6 +137,7 @@ impl WorkspaceMode {
             Self::SheetMetal => "SheetMetal",
             Self::Sim => "Sim",
             Self::Inspect => "Inspect",
+            Self::Render => "Render",
         }
     }
 
@@ -149,10 +153,11 @@ impl WorkspaceMode {
             Self::SheetMetal => CadIcon::SheetMetal,
             Self::Sim => CadIcon::Sim,
             Self::Inspect => CadIcon::Inspect,
+            Self::Render => CadIcon::Sun,
         }
     }
 
-    /// Maps keyboard shortcut digits `1..=8` to workspace modes.
+    /// Maps keyboard shortcut digits `1..=9` to workspace modes.
     #[must_use]
     pub const fn from_digit(digit: u8) -> Option<Self> {
         match digit {
@@ -164,6 +169,7 @@ impl WorkspaceMode {
             6 => Some(Self::SheetMetal),
             7 => Some(Self::Sim),
             8 => Some(Self::Inspect),
+            9 => Some(Self::Render),
             _ => None,
         }
     }
@@ -632,6 +638,8 @@ pub enum InspectorPanel {
     MoldTooling(MoldToolingReport),
     /// Interactive Assembly exploded-view controller (auto-explode, 0–100% slider, ordered steps, manual/gizmo editing).
     ExplodedView,
+    /// Physically based Render Studio inspector (HDRI environment, camera lens DOF, `matlr` materials, path tracing).
+    RenderStudio,
 }
 
 impl InspectorPanel {
@@ -2156,6 +2164,8 @@ pub struct StudioState {
     pub sim_setup: SimSetupState,
     /// Interactive parametric Design Study & Multi-Objective Optimization state.
     pub design_study: crate::study::DesignStudyState,
+    /// Interactive Render Studio state (HDRI lighting, lens DOF, materials, progressive path tracing).
+    pub render_studio: crate::render_studio::RenderStudioState,
     /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
     /// Active pickable 3D direct-manipulation gizmo handles rendered in the viewport.
@@ -2312,6 +2322,7 @@ impl Default for StudioState {
             last_pick_index: 0,
             sim_setup: SimSetupState::default(),
             design_study: crate::study::DesignStudyState::default(),
+            render_studio: crate::render_studio::RenderStudioState::default(),
             overlay_3d_lines: Vec::new(),
             active_gizmo_handles: Vec::new(),
             active_gizmo_drag: None,
@@ -2477,6 +2488,10 @@ impl StudioState {
             ),
             WorkspaceMode::Part => (
                 "untitled_part.calibr",
+                crate::document::default_cst_document(),
+            ),
+            WorkspaceMode::Render => (
+                "untitled_render.calibr",
                 crate::document::default_cst_document(),
             ),
         };
@@ -2711,7 +2726,7 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
-    /// Switches active workspace mode (`Part`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`).
+    /// Switches active workspace mode (`Part`, `Surface`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, `Render`).
     pub fn set_workspace(&mut self, mode: WorkspaceMode) {
         if mode != WorkspaceMode::Assembly
             && (self.exploded_view || self.inspector == InspectorPanel::ExplodedView)
@@ -2720,6 +2735,11 @@ impl StudioState {
         }
         self.workspace = mode;
         self.active_tool = None;
+        if mode == WorkspaceMode::Render {
+            self.inspector = InspectorPanel::RenderStudio;
+            self.scene.shading = ShadingMode::RealisticPbr;
+            self.bump_scene_revision();
+        }
     }
 
     /// Switches active [`WorkspaceProfile`], updates default [`NavPreset`], and refreshes command ranking.
@@ -9359,6 +9379,7 @@ impl StudioState {
             WorkspaceMode::SheetMetal => "SheetMetal",
             WorkspaceMode::Sim => "Simulation",
             WorkspaceMode::Inspect => "Inspect",
+            WorkspaceMode::Render => "Render",
         }
         .to_owned();
 
@@ -9455,6 +9476,7 @@ impl StudioState {
             InspectorPanel::SurfaceKnit { .. } => Some("SurfaceKnit".to_owned()),
             InspectorPanel::MoldTooling(_) => Some("MoldTooling".to_owned()),
             InspectorPanel::ExplodedView => Some("ExplodedView".to_owned()),
+            InspectorPanel::RenderStudio => Some("RenderStudio".to_owned()),
         };
 
         let active_sketch_dof = if let Some((sk, _)) = self.active_sketch.as_ref() {

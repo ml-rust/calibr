@@ -541,6 +541,7 @@ fn shot_a02_light_housing() -> Result<ShotSpec, AppError> {
         metallic: 0.42,
         roughness: 0.56,
         opacity: 1.0,
+        ..DisplayMaterial::default()
     };
     let mut mats = BTreeMap::new();
     mats.insert(BodyId(1), cast_gray);
@@ -1493,6 +1494,7 @@ fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
         metallic: 0.48,
         roughness: 0.42,
         opacity: 1.0,
+        ..DisplayMaterial::default()
     };
     let mut mats = BTreeMap::new();
     mats.insert(BodyId(1), arm_mat);
@@ -2985,6 +2987,7 @@ fn shot_b13_ptn_delete_error() -> Result<ShotSpec, AppError> {
         metallic: 0.05,
         roughness: 0.45,
         opacity: 0.58,
+        ..DisplayMaterial::default()
     };
     scene.add_solid(
         BodyId(99),
@@ -3713,6 +3716,7 @@ fn hardware_materials() -> BTreeMap<BodyId, DisplayMaterial> {
             metallic: 0.88,
             roughness: 0.25,
             opacity: 1.0,
+            ..DisplayMaterial::default()
         },
     );
     // Anodized blue bearing clamp
@@ -3723,6 +3727,7 @@ fn hardware_materials() -> BTreeMap<BodyId, DisplayMaterial> {
             metallic: 0.76,
             roughness: 0.28,
             opacity: 1.0,
+            ..DisplayMaterial::default()
         },
     );
     // Warm C360 brass bushing (#C8A24A)
@@ -3733,6 +3738,7 @@ fn hardware_materials() -> BTreeMap<BodyId, DisplayMaterial> {
             metallic: 0.90,
             roughness: 0.26,
             opacity: 1.0,
+            ..DisplayMaterial::default()
         },
     );
     // Dark oxide alloy steel socket-head cap screws (#3A3F47)
@@ -3741,6 +3747,7 @@ fn hardware_materials() -> BTreeMap<BodyId, DisplayMaterial> {
         metallic: 0.82,
         roughness: 0.36,
         opacity: 1.0,
+        ..DisplayMaterial::default()
     };
     mats.insert(BodyId(4), dark_oxide);
     mats.insert(BodyId(5), dark_oxide);
@@ -5063,18 +5070,21 @@ fn shot_a14_light_maker() -> Result<ShotSpec, AppError> {
         metallic: 0.08,
         roughness: 0.46,
         opacity: 1.0,
+        ..DisplayMaterial::default()
     };
     let teal = DisplayMaterial {
         base_rgb: [0.16, 0.68, 0.72],
         metallic: 0.12,
         roughness: 0.42,
         opacity: 1.0,
+        ..DisplayMaterial::default()
     };
     let hole_red = DisplayMaterial {
         base_rgb: [0.88, 0.22, 0.26],
         metallic: 0.05,
         roughness: 0.55,
         opacity: 0.42,
+        ..DisplayMaterial::default()
     };
     let cobalt = DisplayMaterial::anodized_blue();
 

@@ -499,7 +499,7 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Character(ch) if !ctrl && !input_focused && ch.len() == 1 => {
                     if let Some(byte) = ch.bytes().next()
-                        && (b'1'..=b'8').contains(&byte)
+                        && (b'1'..=b'9').contains(&byte)
                         && let Some(mode) = WorkspaceMode::from_digit(byte - b'0')
                     {
                         let mut app = state.write();

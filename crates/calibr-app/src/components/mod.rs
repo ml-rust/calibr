@@ -5,6 +5,7 @@ pub mod design_study_panel;
 pub mod icons;
 pub mod inspector;
 pub mod markdown;
+pub mod render_studio_panel;
 pub mod root;
 pub mod sidebar;
 pub mod start_hub;

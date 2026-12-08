@@ -5,6 +5,7 @@ pub mod automation;
 pub mod components;
 pub mod document;
 pub mod error;
+pub mod render_studio;
 pub mod scenes;
 pub mod screenshots;
 pub mod settings;
@@ -28,6 +29,11 @@ pub use document::{
     open_file_dialog, save_file_dialog,
 };
 pub use error::AppError;
+pub use render_studio::{
+    RenderJobInput, RenderJobOutput, RenderQualityPreset, RenderStudioState, VIDEO_EXPORT_ENABLED,
+    display_material_from_matlr, encode_rgba8_to_png, execute_path_trace_render,
+    render_turntable_frame_cameras, resolve_render_material_appearance,
+};
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{render_state_png, render_state_rgba8};
 pub use state::{

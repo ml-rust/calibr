@@ -721,6 +721,30 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 },
             ],
         ],
+        WorkspaceMode::Render => &[
+            &[
+                ToolSpec {
+                    icon: CadIcon::Sun,
+                    label: "Render Studio",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Cube,
+                    label: "Studio PBR",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Layers,
+                    label: "Appearances",
+                    flyout: false,
+                },
+            ],
+            &[ToolSpec {
+                icon: CadIcon::Export,
+                label: "Export PNG",
+                flyout: false,
+            }],
+        ],
     }
 }
 
@@ -1003,6 +1027,12 @@ pub fn execute_toolbar_action(
         }
         "Appearances" => {
             app.cycle_active_body_appearance();
+        }
+        "Render Studio" | "Export PNG" => {
+            app.open_render_studio();
+        }
+        "Studio PBR" => {
+            app.set_shading_mode(calibr::view::ShadingMode::RealisticPbr);
         }
 
         // --- Export variants ---

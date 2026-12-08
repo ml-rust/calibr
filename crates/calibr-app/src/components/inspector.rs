@@ -12,6 +12,7 @@ use dioxus_native::prelude::*;
 
 use crate::components::design_study_panel::DesignStudyPanel;
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::state::{
     InspectorPanel, SimSetupState, SimStudyKind, StudioState, explode_axis_from_label,
     explode_axis_label,
@@ -76,6 +77,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
         InspectorPanel::MoldTooling(_) => "Mold Tooling & Draft".to_string(),
         InspectorPanel::ExplodedView => "Exploded View".to_string(),
+        InspectorPanel::RenderStudio => "Render Studio".to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -792,6 +794,9 @@ pub fn Inspector() -> Element {
                     },
                     InspectorPanel::DesignStudy => rsx! {
                         DesignStudyPanel {}
+                    },
+                    InspectorPanel::RenderStudio => rsx! {
+                        RenderStudioPanel {}
                     },
                     InspectorPanel::MoldTooling(report) => {
                         let pull_opts: [(&str, [f32; 3]); 3] = [

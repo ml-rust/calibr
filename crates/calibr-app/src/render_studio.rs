@@ -1,0 +1,948 @@
+//! Render Studio state, `matlr` PBR appearance bridge, progressive BVH path-tracing runner,
+//! PNG export, and turntable animation camera/frame generation.
+
+use std::f64::consts::TAU;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use calibr::view::{
+    CadScene, DisplayMaterial, OrbitCamera, PathTraceConfig, PathTraceEnv, ProgressivePathTracer,
+    SceneBvh, ShadingMode,
+};
+use matlr::{MaterialRegistry, PbrAppearance};
+use serde::{Deserialize, Serialize};
+
+use crate::state::{InspectorPanel, StudioState, WorkspaceMode};
+
+/// Whether the opt-in `video-export` Cargo feature is enabled in this build.
+pub const VIDEO_EXPORT_ENABLED: bool = cfg!(feature = "video-export");
+
+/// Converts a `matlr` [`PbrAppearance`] into a viewport/path-tracer [`DisplayMaterial`]
+/// preserving all 8 optical parameters losslessly.
+#[must_use]
+pub const fn display_material_from_matlr(pbr: &PbrAppearance) -> DisplayMaterial {
+    DisplayMaterial {
+        base_rgb: pbr.base_color_rgb,
+        metallic: pbr.metallic,
+        roughness: pbr.roughness,
+        opacity: 1.0,
+        ior: pbr.ior,
+        transmission: pbr.transmission,
+        clearcoat: pbr.clearcoat,
+        clearcoat_roughness: pbr.clearcoat_roughness,
+        anisotropy: pbr.anisotropy,
+    }
+}
+
+/// Returns the optical [`PbrAppearance`] for built-in Render Studio showcase presets
+/// (`"clear-glass"`, `"car-paint-red"`) or `matlr` registry slugs.
+#[must_use]
+pub fn resolve_render_material_appearance(slug: &str) -> Option<(String, PbrAppearance)> {
+    let trimmed = slug.trim();
+    match trimmed {
+        "clear-glass" | "clear_glass" => {
+            return Some((
+                "Clear Glass".to_string(),
+                PbrAppearance {
+                    base_color_rgb: [0.96, 0.99, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.03,
+                    ior: 1.52,
+                    transmission: 0.95,
+                    clearcoat: 0.25,
+                    clearcoat_roughness: 0.02,
+                    anisotropy: 0.0,
+                },
+            ));
+        }
+        "car-paint-red" | "car_paint_red" => {
+            return Some((
+                "Car Paint Red".to_string(),
+                PbrAppearance {
+                    base_color_rgb: [0.76, 0.06, 0.08],
+                    metallic: 0.35,
+                    roughness: 0.26,
+                    ior: 1.5,
+                    transmission: 0.0,
+                    clearcoat: 1.0,
+                    clearcoat_roughness: 0.04,
+                    anisotropy: 0.0,
+                },
+            ));
+        }
+        _ => {}
+    }
+
+    let registry = MaterialRegistry::with_builtin_presets();
+    if let Some(mat) = registry.solid_by_str(trimmed) {
+        return Some((mat.name.clone(), mat.appearance));
+    }
+    if trimmed.contains('-') {
+        let underscored = trimmed.replace('-', "_");
+        return registry
+            .solid_by_str(&underscored)
+            .map(|mat| (mat.name.clone(), mat.appearance));
+    }
+    None
+}
+
+/// Resolution, sample count, and bounce depth presets for progressive path tracing.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum RenderQualityPreset {
+    /// Fast interactive preview (`320x240`, 8 spp, 4 bounces).
+    #[default]
+    Draft,
+    /// Balanced studio proof (`640x480`, 32 spp, 6 bounces).
+    Studio,
+    /// High-resolution production render (`1280x720`, 64 spp, 8 bounces).
+    Production,
+}
+
+impl RenderQualityPreset {
+    /// All quality presets in canonical selector order.
+    pub const ALL: [Self; 3] = [Self::Draft, Self::Studio, Self::Production];
+
+    /// Compact selector chip label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Draft => "Draft",
+            Self::Studio => "Studio",
+            Self::Production => "Production",
+        }
+    }
+
+    /// Output pixel dimensions `(width, height)`.
+    #[must_use]
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Draft => (320, 240),
+            Self::Studio => (640, 480),
+            Self::Production => (1280, 720),
+        }
+    }
+
+    /// Target Monte Carlo samples per pixel.
+    #[must_use]
+    pub const fn target_samples(self) -> u32 {
+        match self {
+            Self::Draft => 8,
+            Self::Studio => 32,
+            Self::Production => 64,
+        }
+    }
+
+    /// Maximum ray bounce depth.
+    #[must_use]
+    pub const fn max_bounces(self) -> u32 {
+        match self {
+            Self::Draft => 4,
+            Self::Studio => 6,
+            Self::Production => 8,
+        }
+    }
+}
+
+/// Interactive Render Studio state driving environment, lens, material, and path-tracing controls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderStudioState {
+    /// Active path-trace quality preset (`Draft`, `Studio`, `Production`).
+    pub preset: RenderQualityPreset,
+    /// Linear exposure multiplier applied before ACES filmic tone mapping (`0.2..=3.0`).
+    pub exposure: f32,
+    /// Procedural HDRI azimuthal rotation in degrees (`0.0..=360.0`).
+    pub hdri_rotation_deg: f32,
+    /// Enables the infinite matte studio ground plane at scene `min_z`.
+    pub enable_ground_plane: bool,
+    /// Currently selected `matlr` or Render Studio optical material preset slug.
+    pub active_material_slug: String,
+    /// Frame count for 360-degree turntable animation export.
+    pub turntable_frames: u32,
+    /// `true` while an asynchronous progressive path trace is currently running.
+    #[serde(skip)]
+    pub running: bool,
+    /// Number of samples per pixel completed by the most recent or active render.
+    #[serde(skip)]
+    pub samples_completed: u32,
+    /// Target samples per pixel for the active or configured render pass.
+    pub target_samples: u32,
+    /// Cooperative cancellation token for the active background path-trace job.
+    #[serde(skip)]
+    pub cancel_token: Option<Arc<AtomicBool>>,
+    /// Filesystem path of the most recently exported PNG render, if any.
+    pub last_output_path: Option<String>,
+    /// Informational status readout displayed in the Render Studio panel.
+    pub status: Option<String>,
+    /// Diagnostic error string from the most recent failed or cancelled render.
+    pub error: Option<String>,
+    /// Most recently resolved preview frame `(width, height, rgba8_bytes)`.
+    #[serde(skip)]
+    pub last_frame_rgba: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl PartialEq for RenderStudioState {
+    fn eq(&self, other: &Self) -> bool {
+        self.preset == other.preset
+            && self.exposure == other.exposure
+            && self.hdri_rotation_deg == other.hdri_rotation_deg
+            && self.enable_ground_plane == other.enable_ground_plane
+            && self.active_material_slug == other.active_material_slug
+            && self.turntable_frames == other.turntable_frames
+            && self.running == other.running
+            && self.samples_completed == other.samples_completed
+            && self.target_samples == other.target_samples
+            && self.last_output_path == other.last_output_path
+            && self.status == other.status
+            && self.error == other.error
+            && self.last_frame_rgba == other.last_frame_rgba
+    }
+}
+
+impl Default for RenderStudioState {
+    fn default() -> Self {
+        let preset = RenderQualityPreset::Draft;
+        Self {
+            preset,
+            exposure: 1.0,
+            hdri_rotation_deg: 0.0,
+            enable_ground_plane: true,
+            active_material_slug: "al-6061-t6".to_string(),
+            turntable_frames: 36,
+            running: false,
+            samples_completed: 0,
+            target_samples: preset.target_samples(),
+            cancel_token: None,
+            last_output_path: None,
+            status: None,
+            error: None,
+            last_frame_rgba: None,
+        }
+    }
+}
+
+/// Self-contained `Send + 'static` input snapshot for synchronous or background path tracing.
+#[derive(Debug, Clone)]
+pub struct RenderJobInput {
+    /// Cloned 3D CAD scene graph, materials, HDRI environment, and thin-lens camera.
+    pub scene: CadScene,
+    /// Progressive path-tracer configuration (dimensions, bounces, exposure, ground plane, HDRI rotation).
+    pub config: PathTraceConfig,
+    /// Total number of Monte Carlo samples per pixel to accumulate.
+    pub target_samples: u32,
+    /// Optional PNG output path to write after resolving `RGBA8`.
+    pub output_path: Option<String>,
+    /// Optional cooperative cancellation flag polled between passes and scanlines.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Completed or cancelled output from [`execute_path_trace_render`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderJobOutput {
+    /// Output image width in pixels.
+    pub width: u32,
+    /// Output image height in pixels.
+    pub height: u32,
+    /// Number of samples per pixel actually accumulated before completion or cancellation.
+    pub samples_completed: u32,
+    /// Tightly packed sRGB `RGBA8` image bytes (`width * height * 4`).
+    pub rgba8: Vec<u8>,
+    /// Output PNG path written to disk, if requested and not cancelled.
+    pub output_path: Option<String>,
+    /// `true` when execution stopped early due to cooperative cancellation.
+    pub cancelled: bool,
+}
+
+/// Encodes an `RGBA8` pixel buffer into 8-bit PNG bytes.
+///
+/// # Errors
+///
+/// Returns an error string if dimensions are zero, buffer length mismatches, or PNG encoding fails.
+pub fn encode_rgba8_to_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid PNG dimensions {width}x{height}"));
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "PNG buffer size overflow".to_string())?;
+    if rgba8.len() != expected {
+        return Err(format!(
+            "RGBA8 buffer length mismatch: expected {expected}, got {}",
+            rgba8.len()
+        ));
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| format!("PNG header write failed: {err}"))?;
+        writer
+            .write_image_data(rgba8)
+            .map_err(|err| format!("PNG image write failed: {err}"))?;
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_png_file(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+) -> Result<(), String> {
+    let png_bytes = encode_rgba8_to_png(width, height, rgba8)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create output directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(path, png_bytes)
+        .map_err(|err| format!("failed to write PNG {}: {err}", path.display()))
+}
+
+/// Executes a progressive Monte Carlo BVH path trace synchronously on the current thread.
+///
+/// Builds [`SceneBvh::build`], traces single-sample passes up to `input.target_samples` while
+/// honoring `input.cancel`, resolves ACES-tonemapped `RGBA8`, and optionally writes a PNG file.
+///
+/// # Errors
+///
+/// Returns an error string if the camera or viewport configuration is invalid, or if PNG export fails.
+pub fn execute_path_trace_render(input: RenderJobInput) -> Result<RenderJobOutput, String> {
+    let width = input.config.width;
+    let height = input.config.height;
+    let bvh = SceneBvh::build(&input.scene);
+    let mut tracer = ProgressivePathTracer::new(width, height).map_err(|err| err.to_string())?;
+
+    let mut pass_cfg = input.config;
+    pass_cfg.samples_per_pass = 1;
+
+    let mut cancelled = false;
+    let target = input.target_samples;
+    for _ in 0..target {
+        if input
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            cancelled = true;
+            break;
+        }
+        let completed = tracer
+            .trace_pass(&input.scene, &bvh, &pass_cfg, input.cancel.as_deref())
+            .map_err(|err| err.to_string())?;
+        if !completed {
+            cancelled = true;
+            break;
+        }
+    }
+
+    let samples_completed = tracer.samples_accumulated();
+    let rgba8 = tracer.resolve_rgba8(input.config.exposure);
+
+    let written_path = if !cancelled {
+        if let Some(path) = input.output_path {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                write_png_file(std::path::Path::new(&path), width, height, &rgba8)?;
+                Some(path)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+                return Err("PNG file export is unavailable on wasm32 targets".to_string());
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(RenderJobOutput {
+        width,
+        height,
+        samples_completed,
+        rgba8,
+        output_path: written_path,
+        cancelled,
+    })
+}
+
+/// Generates `frames` evenly spaced 360-degree yaw orbit cameras around `base.target`
+/// at constant Euclidean radius from `base.target`.
+#[must_use]
+pub fn render_turntable_frame_cameras(base: &OrbitCamera, frames: u32) -> Vec<OrbitCamera> {
+    if frames == 0 {
+        return Vec::new();
+    }
+    let offset = [
+        base.eye[0] - base.target[0],
+        base.eye[1] - base.target[1],
+        base.eye[2] - base.target[2],
+    ];
+    let mut out = Vec::with_capacity(frames as usize);
+    let denom = f64::from(frames);
+    for idx in 0..frames {
+        let angle = TAU * f64::from(idx) / denom;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let rot_offset = [
+            offset[0] * cos_a - offset[1] * sin_a,
+            offset[0] * sin_a + offset[1] * cos_a,
+            offset[2],
+        ];
+        let rot_up = [
+            base.up[0] * cos_a - base.up[1] * sin_a,
+            base.up[0] * sin_a + base.up[1] * cos_a,
+            base.up[2],
+        ];
+        let mut cam = *base;
+        cam.eye = [
+            base.target[0] + rot_offset[0],
+            base.target[1] + rot_offset[1],
+            base.target[2] + rot_offset[2],
+        ];
+        cam.up = rot_up;
+        out.push(cam);
+    }
+    out
+}
+
+/// Native-only turntable frame-sequence export helpers (pairs with the opt-in `video-export` feature).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod video_export {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use calibr::view::{CadScene, PathTraceConfig, ProgressivePathTracer, SceneBvh};
+
+    use super::{render_turntable_frame_cameras, write_png_file};
+
+    /// Summary of an exported turntable PNG frame sequence.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TurntableExportReport {
+        /// Ordered filesystem paths of all rendered `frame_XXXX.png` images.
+        pub frame_paths: Vec<PathBuf>,
+        /// `true` if export halted early because `cancel` was signalled.
+        pub cancelled: bool,
+    }
+
+    /// Renders a 360-degree turntable PNG sequence (`frame_0000.png` .. `frame_{N-1}.png`)
+    /// into `output_dir`, reusing a single [`SceneBvh`] across all camera angles.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `frames == 0`, the camera or viewport is invalid, or disk I/O fails.
+    pub fn export_turntable_png_sequence(
+        scene: &CadScene,
+        config: &PathTraceConfig,
+        target_samples: u32,
+        frames: u32,
+        output_dir: &Path,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<TurntableExportReport, String> {
+        if frames == 0 {
+            return Err("turntable export requires at least 1 frame".to_string());
+        }
+        std::fs::create_dir_all(output_dir).map_err(|err| {
+            format!(
+                "failed to create turntable directory {}: {err}",
+                output_dir.display()
+            )
+        })?;
+
+        let bvh = SceneBvh::build(scene);
+        let cameras = render_turntable_frame_cameras(&scene.camera, frames);
+        let mut frame_paths = Vec::with_capacity(cameras.len());
+        let mut frame_scene = scene.clone();
+        let mut tracer = ProgressivePathTracer::new(config.width, config.height)
+            .map_err(|err| err.to_string())?;
+        let mut pass_cfg = *config;
+        pass_cfg.samples_per_pass = 1;
+
+        for (idx, cam) in cameras.into_iter().enumerate() {
+            if cancel
+                .as_deref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Ok(TurntableExportReport {
+                    frame_paths,
+                    cancelled: true,
+                });
+            }
+            frame_scene.camera = cam;
+            tracer.reset();
+            for _ in 0..target_samples {
+                let ok = tracer
+                    .trace_pass(&frame_scene, &bvh, &pass_cfg, cancel.as_deref())
+                    .map_err(|err| err.to_string())?;
+                if !ok {
+                    return Ok(TurntableExportReport {
+                        frame_paths,
+                        cancelled: true,
+                    });
+                }
+            }
+            let rgba8 = tracer.resolve_rgba8(config.exposure);
+            let frame_path = output_dir.join(format!("frame_{idx:04}.png"));
+            write_png_file(&frame_path, config.width, config.height, &rgba8)?;
+            frame_paths.push(frame_path);
+        }
+
+        Ok(TurntableExportReport {
+            frame_paths,
+            cancelled: false,
+        })
+    }
+}
+
+impl StudioState {
+    /// Opens the Render Studio workspace, docks [`InspectorPanel::RenderStudio`],
+    /// and activates [`ShadingMode::RealisticPbr`].
+    pub fn open_render_studio(&mut self) {
+        if self.exploded_view || self.inspector == InspectorPanel::ExplodedView {
+            self.close_explode_panel();
+        }
+        self.workspace = WorkspaceMode::Render;
+        self.inspector = InspectorPanel::RenderStudio;
+        self.scene.shading = ShadingMode::RealisticPbr;
+        self.active_tool = None;
+        self.bump_scene_revision();
+    }
+
+    /// Resolves `slug` via `matlr::MaterialRegistry` or built-in optical presets
+    /// (`"clear-glass"`, `"car-paint-red"`), converts via [`display_material_from_matlr`],
+    /// and applies the resulting [`DisplayMaterial`] to selected bodies (or all bodies when none are selected).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `slug` is unknown or the scene has no bodies.
+    pub fn apply_render_material_preset(&mut self, slug: &str) -> Result<(), String> {
+        let (display_name, appearance) = resolve_render_material_appearance(slug)
+            .ok_or_else(|| format!("unknown material preset '{slug}'"))?;
+        if self.scene.bodies.is_empty() {
+            return Err("no scene bodies available for material assignment".to_string());
+        }
+
+        let mat = display_material_from_matlr(&appearance);
+        let swatch = [
+            (mat.base_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (mat.base_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (mat.base_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        ];
+
+        let mut updated = 0_usize;
+        if self.scene.selection.selected_bodies.is_empty() {
+            for (&bid, body) in &mut self.scene.bodies {
+                body.material = mat;
+                updated += 1;
+                if let Some(row) = self.bodies.iter_mut().find(|r| r.id == bid.0) {
+                    row.color_hex = swatch;
+                }
+            }
+        } else {
+            for &bid in &self.scene.selection.selected_bodies {
+                if let Some(body) = self.scene.bodies.get_mut(&bid) {
+                    body.material = mat;
+                    updated += 1;
+                }
+                if let Some(row) = self.bodies.iter_mut().find(|r| r.id == bid.0) {
+                    row.color_hex = swatch;
+                }
+            }
+        }
+
+        self.render_studio.active_material_slug = slug.trim().to_string();
+        self.render_studio.error = None;
+        self.toast = Some((
+            false,
+            format!("Applied {display_name} to {updated} body(s)"),
+        ));
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Configures the 35mm full-frame focal length, thin-lens aperture `f_stop` (`0.0` = pinhole),
+    /// and focus distance in millimeters (`<= 0.0` = auto-focus on target).
+    pub fn set_render_camera_lens(&mut self, focal_mm: f64, f_stop: f64, focus_distance_mm: f64) {
+        self.scene.camera.set_focal_length_mm(focal_mm);
+        self.scene.camera.f_stop = if f_stop.is_finite() && f_stop > 0.0 {
+            f_stop
+        } else {
+            0.0
+        };
+        self.scene.camera.focus_distance_mm =
+            if focus_distance_mm.is_finite() && focus_distance_mm > 0.0 {
+                focus_distance_mm
+            } else {
+                0.0
+            };
+        self.bump_scene_revision();
+    }
+
+    /// Captures a self-contained [`RenderJobInput`] snapshot for synchronous or background path tracing
+    /// and arms the cooperative cancellation token on `self.render_studio`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if a render is already active or the camera is invalid.
+    pub fn prepare_render_job_input(
+        &mut self,
+        output_path: Option<String>,
+    ) -> Result<RenderJobInput, String> {
+        if self.render_studio.running {
+            return Err("a path-trace render is already running".to_string());
+        }
+        if let Err(err) = self.scene.camera.validate() {
+            self.render_studio.cancel_token = None;
+            return Err(format!("invalid camera: {err}"));
+        }
+
+        let preset = self.render_studio.preset;
+        let (width, height) = preset.dimensions();
+        let target_samples = preset.target_samples();
+        let max_bounces = preset.max_bounces();
+        let exposure =
+            if self.render_studio.exposure.is_finite() && self.render_studio.exposure > 0.0 {
+                self.render_studio.exposure.clamp(0.1, 10.0)
+            } else {
+                1.0
+            };
+        let hdri_rotation_rad = if self.render_studio.hdri_rotation_deg.is_finite() {
+            self.render_studio.hdri_rotation_deg.to_radians()
+        } else {
+            0.0
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.render_studio.running = true;
+        self.render_studio.samples_completed = 0;
+        self.render_studio.target_samples = target_samples;
+        self.render_studio.cancel_token = Some(Arc::clone(&cancel));
+        self.render_studio.error = None;
+        self.render_studio.status = Some(format!(
+            "Tracing {}x{} ({} spp)...",
+            width, height, target_samples
+        ));
+
+        let config = PathTraceConfig {
+            width,
+            height,
+            max_bounces,
+            samples_per_pass: 1,
+            exposure,
+            clamp_radiance: 10.0,
+            enable_ground_plane: self.render_studio.enable_ground_plane,
+            hdri_rotation_rad,
+            environment: PathTraceEnv::SceneHdri,
+        };
+
+        Ok(RenderJobInput {
+            scene: self.scene.clone(),
+            config,
+            target_samples,
+            output_path,
+            cancel: Some(cancel),
+        })
+    }
+
+    /// Signals cooperative cancellation to the active background path-trace job, if any.
+    pub fn cancel_render_job(&mut self) {
+        if let Some(ref token) = self.render_studio.cancel_token {
+            token.store(true, Ordering::Relaxed);
+        }
+        if self.render_studio.running {
+            self.render_studio.status = Some("Cancelling path trace...".to_string());
+            self.toast = Some((false, "Cancelling path-trace render...".to_string()));
+        } else {
+            self.render_studio.cancel_token = None;
+        }
+    }
+
+    /// Clears active job/cancellation state and records a path-trace failure diagnostic.
+    pub(crate) fn fail_render_job(&mut self, err: String) {
+        self.render_studio.running = false;
+        self.render_studio.cancel_token = None;
+        self.render_studio.status = None;
+        self.render_studio.error = Some(err.clone());
+        self.toast = Some((true, err));
+    }
+
+    /// Commits a completed or cancelled [`RenderJobOutput`] back into `self.render_studio`.
+    pub fn apply_render_job_output(&mut self, output: RenderJobOutput) {
+        self.render_studio.running = false;
+        self.render_studio.cancel_token = None;
+        self.render_studio.samples_completed = output.samples_completed;
+        self.render_studio.error = None;
+        if let Some(ref path) = output.output_path {
+            self.render_studio.last_output_path = Some(path.clone());
+        }
+        self.render_studio.last_frame_rgba = Some((output.width, output.height, output.rgba8));
+
+        let msg = if output.cancelled {
+            format!(
+                "Render cancelled at {}/{} spp",
+                output.samples_completed, self.render_studio.target_samples
+            )
+        } else if let Some(ref path) = output.output_path {
+            format!(
+                "Exported {}x{} ({} spp) to {path}",
+                output.width, output.height, output.samples_completed
+            )
+        } else {
+            format!(
+                "Rendered {}x{} ({}/{} spp)",
+                output.width,
+                output.height,
+                output.samples_completed,
+                self.render_studio.target_samples
+            )
+        };
+        self.render_studio.status = Some(msg.clone());
+        self.toast = Some((false, msg));
+        self.bump_scene_revision();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use cadr::brep::{
+        BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
+        TessellationLod, extrude_profile,
+    };
+    use calibr::model::BodyId;
+    use calibr::view::{DisplayMaterial, OrbitCamera, PathTraceConfig, PathTraceEnv};
+    use matlr::MaterialRegistry;
+
+    use super::{
+        RenderJobInput, display_material_from_matlr, execute_path_trace_render,
+        render_turntable_frame_cameras,
+    };
+    use crate::error::AppError;
+    use crate::state::StudioState;
+
+    fn sample_render_state() -> Result<StudioState, AppError> {
+        let mut state = StudioState::default();
+        let outer = ProfileLoop2d::from_segments(vec![
+            ProfileSegment2d::Line {
+                start: [-10.0, -10.0],
+                end: [10.0, -10.0],
+            },
+            ProfileSegment2d::Line {
+                start: [10.0, -10.0],
+                end: [10.0, 10.0],
+            },
+            ProfileSegment2d::Line {
+                start: [10.0, 10.0],
+                end: [-10.0, 10.0],
+            },
+            ProfileSegment2d::Line {
+                start: [-10.0, 10.0],
+                end: [-10.0, -10.0],
+            },
+        ])?;
+        let profile = Profile2d::xy(outer, Vec::new())?;
+        let mut model = BrepModel::new();
+        let (solid, _) = extrude_profile(
+            &mut model,
+            &profile,
+            ExtrudeConfig::new(20.0, false, OriginFeature::new(1, 0)),
+        )?;
+        state.scene.add_solid(
+            BodyId(1),
+            "Cube",
+            &model,
+            solid,
+            TessellationLod::Drag,
+            DisplayMaterial::aluminum(),
+        )?;
+        state.fit_all()?;
+        Ok(state)
+    }
+
+    #[test]
+    fn display_material_from_matlr_preserves_all_eight_optical_fields() -> Result<(), String> {
+        let reg = MaterialRegistry::with_builtin_presets();
+        assert!(!reg.solids().is_empty());
+
+        for mat in reg.solids().values() {
+            let pbr = &mat.appearance;
+            let dm = display_material_from_matlr(pbr);
+            assert_eq!(dm.base_rgb, pbr.base_color_rgb);
+            assert_eq!(dm.metallic, pbr.metallic);
+            assert_eq!(dm.roughness, pbr.roughness);
+            assert_eq!(dm.ior, pbr.ior);
+            assert_eq!(dm.transmission, pbr.transmission);
+            assert_eq!(dm.clearcoat, pbr.clearcoat);
+            assert_eq!(dm.clearcoat_roughness, pbr.clearcoat_roughness);
+            assert_eq!(dm.anisotropy, pbr.anisotropy);
+            assert_eq!(dm.opacity, 1.0);
+        }
+
+        // Explicitly check a preset with non-default anisotropy (al_6061_t6 has anisotropy = 0.35).
+        let al = reg
+            .solid_by_str("al_6061_t6")
+            .ok_or_else(|| "missing al_6061_t6 preset".to_string())?;
+        let dm = display_material_from_matlr(&al.appearance);
+        assert!((dm.anisotropy - al.appearance.anisotropy).abs() < 1e-6);
+        assert!((dm.metallic - al.appearance.metallic).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_render_material_preset_updates_scene_body_materials() -> Result<(), String> {
+        let mut state = sample_render_state().map_err(|e| e.to_string())?;
+
+        // Apply matlr slug with hyphens (normalized to underscores).
+        state.apply_render_material_preset("al-6061-t6")?;
+        let reg = MaterialRegistry::with_builtin_presets();
+        let al = reg
+            .solid_by_str("al_6061_t6")
+            .ok_or_else(|| "missing al_6061_t6".to_string())?;
+        let expected_al = display_material_from_matlr(&al.appearance);
+        let body_mat = state
+            .scene
+            .bodies
+            .get(&BodyId(1))
+            .ok_or_else(|| "missing body 1".to_string())?
+            .material;
+        assert_eq!(body_mat, expected_al);
+        assert_eq!(state.render_studio.active_material_slug, "al-6061-t6");
+
+        // Apply Clear Glass special optical preset.
+        state.apply_render_material_preset("clear-glass")?;
+        let glass_mat = state
+            .scene
+            .bodies
+            .get(&BodyId(1))
+            .ok_or_else(|| "missing body 1".to_string())?
+            .material;
+        assert!(glass_mat.transmission > 0.9);
+        assert!((glass_mat.ior - 1.52).abs() < 1e-6);
+
+        // Apply Car Paint Red special optical preset.
+        state.apply_render_material_preset("car-paint-red")?;
+        let paint_mat = state
+            .scene
+            .bodies
+            .get(&BodyId(1))
+            .ok_or_else(|| "missing body 1".to_string())?
+            .material;
+        assert!((paint_mat.clearcoat - 1.0).abs() < 1e-6);
+        assert!(paint_mat.base_rgb[0] > 0.7);
+        Ok(())
+    }
+
+    #[test]
+    fn execute_path_trace_render_is_deterministic_and_respects_cancel() -> Result<(), String> {
+        let state = sample_render_state().map_err(|e| e.to_string())?;
+        let cfg = PathTraceConfig {
+            width: 16,
+            height: 16,
+            max_bounces: 3,
+            samples_per_pass: 1,
+            exposure: 1.0,
+            clamp_radiance: 10.0,
+            enable_ground_plane: true,
+            hdri_rotation_rad: 0.0,
+            environment: PathTraceEnv::SceneHdri,
+        };
+
+        let out_a = execute_path_trace_render(RenderJobInput {
+            scene: state.scene.clone(),
+            config: cfg,
+            target_samples: 2,
+            output_path: None,
+            cancel: None,
+        })?;
+        let out_b = execute_path_trace_render(RenderJobInput {
+            scene: state.scene.clone(),
+            config: cfg,
+            target_samples: 2,
+            output_path: None,
+            cancel: None,
+        })?;
+
+        assert!(!out_a.cancelled);
+        assert_eq!(out_a.width, 16);
+        assert_eq!(out_a.height, 16);
+        assert_eq!(out_a.samples_completed, 2);
+        assert_eq!(out_a.rgba8.len(), 16 * 16 * 4);
+        assert_eq!(out_a.rgba8, out_b.rgba8);
+
+        // Pre-signalled cancellation token halts immediately with 0 samples.
+        let cancelled_flag = Arc::new(AtomicBool::new(true));
+        let out_cancelled = execute_path_trace_render(RenderJobInput {
+            scene: state.scene,
+            config: cfg,
+            target_samples: 8,
+            output_path: None,
+            cancel: Some(cancelled_flag),
+        })?;
+        assert!(out_cancelled.cancelled);
+        assert_eq!(out_cancelled.samples_completed, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn render_turntable_frame_cameras_produces_36_even_360_degree_cameras() {
+        let base = OrbitCamera {
+            eye: [60.0, -40.0, 30.0],
+            target: [10.0, 5.0, -2.0],
+            up: [0.0, 0.0, 1.0],
+            ..OrbitCamera::default()
+        };
+        let cameras = render_turntable_frame_cameras(&base, 36);
+        assert_eq!(cameras.len(), 36);
+
+        let dist = |cam: &OrbitCamera| -> f64 {
+            let dx = cam.eye[0] - cam.target[0];
+            let dy = cam.eye[1] - cam.target[1];
+            let dz = cam.eye[2] - cam.target[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        let base_r = dist(&base);
+        let expected_step = std::f64::consts::TAU / 36.0;
+
+        for (i, cam) in cameras.iter().enumerate() {
+            assert_eq!(cam.target, base.target);
+            assert!(
+                (dist(cam) - base_r).abs() < 1e-9,
+                "frame {i} radius drifted: {} vs {base_r}",
+                dist(cam)
+            );
+            assert!((cam.eye[2] - base.eye[2]).abs() < 1e-9);
+            if i > 0 {
+                let prev = &cameras[i - 1];
+                let a0 = (prev.eye[1] - base.target[1]).atan2(prev.eye[0] - base.target[0]);
+                let a1 = (cam.eye[1] - base.target[1]).atan2(cam.eye[0] - base.target[0]);
+                let mut delta = a1 - a0;
+                if delta < 0.0 {
+                    delta += std::f64::consts::TAU;
+                }
+                assert!(
+                    (delta - expected_step).abs() < 1e-9,
+                    "frame {i} angular step mismatch: {delta} vs {expected_step}"
+                );
+            }
+        }
+        // Frame 0 matches base eye exactly.
+        for k in 0..3 {
+            assert!((cameras[0].eye[k] - base.eye[k]).abs() < 1e-12);
+        }
+    }
+}

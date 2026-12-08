@@ -383,7 +383,7 @@ pub fn compute_ui_tree(
 
     // 2. Top-bar workspace tabs
     {
-        let tab_specs: [(&str, WorkspaceMode, f32); 8] = [
+        let tab_specs: [(&str, WorkspaceMode, f32); 9] = [
             ("workspace.part", WorkspaceMode::Part, 62.0),
             ("workspace.surface", WorkspaceMode::Surface, 76.0),
             ("workspace.sketch", WorkspaceMode::Sketch, 70.0),
@@ -392,9 +392,10 @@ pub fn compute_ui_tree(
             ("workspace.sheetmetal", WorkspaceMode::SheetMetal, 94.0),
             ("workspace.sim", WorkspaceMode::Sim, 56.0),
             ("workspace.inspect", WorkspaceMode::Inspect, 74.0),
+            ("workspace.render", WorkspaceMode::Render, 68.0),
         ];
         let tab_gap = 2.0;
-        let total_w: f32 = tab_specs.iter().map(|(_, _, w)| *w).sum::<f32>() + tab_gap * 7.0;
+        let total_w: f32 = tab_specs.iter().map(|(_, _, w)| *w).sum::<f32>() + tab_gap * 8.0;
         let mut cursor_x = ((win_w - total_w) * 0.5).max(220.0);
         let tab_h = 26.0;
         let tab_y = ((TOP_BAR_ROW1_PX as f32) - tab_h) * 0.5;

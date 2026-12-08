@@ -1,7 +1,13 @@
 //! Context-sensitive Right Inspector (`260 px`, hidden when idle or `ExportModal`)
 //! for Feature Edit, Direct Edit, STEP Healing, Measurement, CST Diff, Error Detail, and Model Store.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
+
 use calibr::sim::ElementOrder;
+use calibr::view::FeaPlotMode;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
@@ -542,6 +548,7 @@ pub fn Inspector() -> Element {
                             div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
                                 button {
                                     class: "secondary-btn",
+                                    disabled: sim_setup.is_solving,
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         if let Err(err) = app.sim_generate_mesh() {
@@ -551,17 +558,232 @@ pub fn Inspector() -> Element {
                                     },
                                     "Mesh"
                                 }
-                                button {
-                                    class: "primary-btn",
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if let Err(err) = app.run_live_fea() {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    "Run FEA"
+                                if sim_setup.is_solving {
+                                    button {
+                                        class: "secondary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.cancel_active_fea();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Cancel"
+                                    }
+                                } else {
+                                    button {
+                                        class: "primary-btn",
+                                        onclick: move |_| {
+                                            dispatch_fea_study(state, bridge);
+                                        },
+                                        "Run Study"
+                                    }
                                 }
+                            }
+                            }
+                            div { class: "inspector-card",
+                                div { class: "field-row",
+                                    span { class: "field-label", "Plot Mode" }
+                                    span { class: "field-value mono",
+                                        {
+                                            match sim_setup.plot_mode {
+                                                FeaPlotMode::VonMises => "Von Mises",
+                                                FeaPlotMode::Displacement => "Displacement",
+                                                FeaPlotMode::FactorOfSafety => "FOS",
+                                                FeaPlotMode::PrincipalMax => "Principal",
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "chip-row",
+                                    for (mode, mode_label) in [
+                                        (FeaPlotMode::VonMises, "Von Mises"),
+                                        (FeaPlotMode::Displacement, "Displacement"),
+                                        (FeaPlotMode::FactorOfSafety, "FOS"),
+                                    ] {
+                                        button {
+                                            key: "plot-{mode_label}",
+                                            class: if sim_setup.plot_mode == mode {
+                                                "mode-chip active"
+                                            } else {
+                                                "mode-chip"
+                                            },
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                app.sim_setup.plot_mode = mode;
+                                                app.apply_fea_post_settings();
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "{mode_label}"
+                                        }
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "FOS Limit" }
+                                    input {
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{sim_setup.fos_threshold:.1}",
+                                        oninput: move |evt: FormEvent| {
+                                            if let Ok(v) = evt.value().trim().parse::<f64>()
+                                                && v.is_finite()
+                                                && v > 0.0
+                                            {
+                                                let mut app = state.write();
+                                                app.sim_setup.fos_threshold = v;
+                                                app.apply_fea_post_settings();
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                    }
+                                }
+                                if let Some(min_fos) = sim_setup.min_fos {
+                                    div { class: "field-row",
+                                        span { class: "field-label", "Min FOS" }
+                                        span { class: "field-value mono", "{min_fos:.2}" }
+                                    }
+                                }
+                                div { class: "chip-row",
+                                    button {
+                                        class: if sim_setup.iso_clip_enabled {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.sim_setup.iso_clip_enabled = !app.sim_setup.iso_clip_enabled;
+                                            app.apply_fea_post_settings();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        if sim_setup.iso_clip_enabled { "ISO Clip: On" } else { "ISO Clip" }
+                                    }
+                                    button {
+                                        class: if sim_setup.probe_mode {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.sim_setup.probe_mode = !app.sim_setup.probe_mode;
+                                            let msg = if app.sim_setup.probe_mode {
+                                                "Stress Probe active: click any point on the model".to_string()
+                                            } else {
+                                                "Stress Probe disabled".to_string()
+                                            };
+                                            app.toast = Some((false, msg));
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        if sim_setup.probe_mode { "Probe: On" } else { "Stress Probe" }
+                                    }
+                                }
+                                if sim_setup.iso_clip_enabled {
+                                    div { class: "field-row",
+                                        span { class: "field-label", "ISO Min" }
+                                        input {
+                                            class: "field-input",
+                                            r#type: "text",
+                                            value: "{sim_setup.iso_clip_min:.2}",
+                                            oninput: move |evt: FormEvent| {
+                                                if let Ok(v) = evt.value().trim().parse::<f64>()
+                                                    && v.is_finite()
+                                                {
+                                                    let mut app = state.write();
+                                                    app.sim_setup.iso_clip_min = v;
+                                                    app.apply_fea_post_settings();
+                                                    sync_bridge(&bridge.read(), &app);
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if let Some(probe) = sim_setup.last_probe {
+                                    div { class: "field-row",
+                                        span { class: "field-label", "Probe VM" }
+                                        span { class: "field-value mono", "{probe.von_mises_mpa:.1} MPa" }
+                                    }
+                                    div { class: "field-row",
+                                        span { class: "field-label", "Probe Disp" }
+                                        span { class: "field-value mono", "{probe.displacement_mag_mm:.3} mm" }
+                                    }
+                                    if let Some(fos) = probe.factor_of_safety {
+                                        div { class: "field-row",
+                                            span { class: "field-label", "Probe FOS" }
+                                            span { class: "field-value mono", "{fos:.2}" }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(react) = sim_setup.total_reaction_n {
+                                div { class: "inspector-card",
+                                    if let Some(applied) = sim_setup.total_applied_load_n {
+                                        div { class: "field-row",
+                                            span { class: "field-label", "ΣF (N)" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{applied[0]:.0}, {applied[1]:.0}, {applied[2]:.0}"
+                                            }
+                                        }
+                                    }
+                                    div { class: "field-row",
+                                        span { class: "field-label", "ΣR (N)" }
+                                        span {
+                                            class: "field-value mono",
+                                            "{react[0]:.0}, {react[1]:.0}, {react[2]:.0}"
+                                        }
+                                    }
+                                    if let Some(res_n) = sim_setup.reaction_balance_residual_n {
+                                        div { class: "field-row",
+                                            span { class: "field-label", "||ΣF+ΣR||" }
+                                            span { class: "field-value mono", "{res_n:.2e} N" }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(blf) = sim_setup.buckling_load_factor {
+                                div { class: "inspector-card",
+                                    div { class: "field-row",
+                                        span { class: "field-label", "Buckling BLF" }
+                                        span { class: "field-value mono", "{blf:.3}" }
+                                    }
+                                }
+                            }
+                            if !sim_setup.modal_frequencies_hz.is_empty() {
+                                div { class: "inspector-card",
+                                    for (idx, freq) in sim_setup.modal_frequencies_hz.iter().enumerate() {
+                                        div {
+                                            key: "mode-freq-{idx}",
+                                            class: "field-row",
+                                            span { class: "field-label", "Mode {idx + 1}" }
+                                            span { class: "field-value mono", "{freq:.1} Hz" }
+                                        }
+                                    }
+                                }
+                            }
+                            if !sim_setup.h_adaptive_steps.is_empty() {
+                                div { class: "inspector-card",
+                                    if sim_setup.possible_singularity {
+                                        div { class: "error-code", "Possible Stress Singularity" }
+                                    }
+                                    div { class: "field-label mono", "Pass | Edge | DOFs | MPa | Δ%" }
+                                    for step in &sim_setup.h_adaptive_steps {
+                                        div {
+                                            key: "hadapt-{step.pass}",
+                                            class: "field-value mono",
+                                            {
+                                                let delta_str = step.rel_stress_change.map_or_else(
+                                                    || "--".to_string(),
+                                                    |d| format!("{:.1}%", d * 100.0),
+                                                );
+                                                format!(
+                                                    "{} | {:.1} | {} | {:.1} | {delta_str}",
+                                                    step.pass + 1,
+                                                    step.edge_mm,
+                                                    step.dof_count,
+                                                    step.max_von_mises_mpa
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1011,4 +1233,78 @@ pub fn Inspector() -> Element {
             }
         }
     }
+}
+
+/// Dispatches an FP64 structural FEA study asynchronously on the shared Tokio blocking pool
+/// with live atomic cancellation so the Dioxus UI thread never freezes.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let input = {
+        let mut app = state.write();
+        if app.sim_setup.is_solving {
+            return;
+        }
+        match app.prepare_fea_solve_input(Some(Arc::clone(&cancel))) {
+            Ok(input) => {
+                let study_label = app.sim_setup.study_kind.label();
+                app.sim_setup.is_solving = true;
+                app.sim_setup.active_cancel = Some(cancel);
+                app.toast = Some((false, format!("Running {study_label} FEA (CPU FP64)...")));
+                sync_bridge(&bridge.read(), &app);
+                input
+            }
+            Err(err) => {
+                app.toast = Some((true, format!("{err}")));
+                sync_bridge(&bridge.read(), &app);
+                return;
+            }
+        }
+    };
+
+    let rt = match crate::state::shared_axp_tokio_rt() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut app = state.write();
+            app.sim_setup.is_solving = false;
+            app.sim_setup.active_cancel = None;
+            app.toast = Some((true, format!("{err}")));
+            sync_bridge(&bridge.read(), &app);
+            return;
+        }
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn_blocking(move || {
+        let _ = tx.send(crate::state::execute_fea_solve(input));
+    });
+
+    dioxus_native::prelude::spawn(async move {
+        let res = rx.await;
+        let mut app = state.write();
+        match res {
+            Ok(Ok(output)) => {
+                let _ = app.apply_fea_solve_output(output);
+            }
+            Ok(Err(err)) => {
+                app.sim_setup.is_solving = false;
+                app.sim_setup.active_cancel = None;
+                app.toast = Some((true, format!("{err}")));
+            }
+            Err(_) => {
+                app.sim_setup.is_solving = false;
+                app.sim_setup.active_cancel = None;
+            }
+        }
+        sync_bridge(&bridge.read(), &app);
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
+    let mut app = state.write();
+    if let Err(err) = app.run_live_fea() {
+        app.toast = Some((true, format!("{err}")));
+    }
+    sync_bridge(&bridge.read(), &app);
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -27,10 +28,13 @@ use calibr::model::{
     OriginFeatureDto, PatchOp, PersistentRefDto,
 };
 use calibr::sim::{
-    DfmConfig, DfmReport, DirichletBc, ElementOrder, FixedTemperatureBc, IsotropicMaterial,
-    MoldToolingReport, NodalLoad, OrthotropicMaterial, StaticSolverConfig, ThermalMechanicalSpec,
-    analyze_mold_tooling, generate_tet_mesh_from_solid, run_dfm_check,
-    solve_tet_orthotropic_static, solve_tet_static, solve_tet_thermomechanical,
+    DfmConfig, DfmReport, DirichletBc, ElementOrder, FixedTemperatureBc, HAdaptiveConfig,
+    HAdaptiveStep, IsotropicMaterial, MoldToolingReport, NodalLoad, OrthotropicMaterial,
+    StaticFeaResult, StaticSolverConfig, StressProbeResult, TetMesh, ThermalMechanicalSpec,
+    analyze_mold_tooling, compute_nodal_fos, generate_tet_mesh_from_solid, probe_point_stress,
+    run_dfm_check, solve_h_adaptive_static, solve_tet_buckling_with_cancel,
+    solve_tet_modal_with_cancel, solve_tet_orthotropic_static, solve_tet_static_with_config,
+    solve_tet_thermomechanical,
 };
 use calibr::sketch::{
     IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef,
@@ -40,10 +44,11 @@ use calibr::sketch::{
 };
 use calibr::step::StepImportReport;
 use calibr::view::{
-    CadScene, DiffHighlight, DisplayMaterial, GizmoHandle, GizmoKind, GpuOverlayLine3d, HoverState,
-    MeasurePrecision, MeasureResult, MeasureTarget, NavPreset, OverlayScene, PickEntity, PickHit,
-    ProjectionMode, ScalarColorbar, SceneBvh, SectionPlane, ShadingMode, StandardView, ThemeMode,
-    build_curvature_comb_lines, measure_targets, pick_gizmo_handle,
+    CadScene, DiffHighlight, DisplayMaterial, FeaPlotMode, GizmoHandle, GizmoKind,
+    GpuOverlayLine3d, HoverState, MeasurePrecision, MeasureResult, MeasureTarget, NavPreset,
+    OverlayScene, PickEntity, PickHit, ProjectionMode, ScalarColorbar, SceneBvh, SectionPlane,
+    ShadingMode, StandardView, ThemeMode, build_curvature_comb_lines, measure_targets,
+    pick_gizmo_handle,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
@@ -55,7 +60,6 @@ use calibr_axp::{
 use matlr::{ElasticLaw, FailureCriterion, MaterialRegistry, SolidMaterial};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
-use numr::runtime::wgpu::WgpuRuntime;
 use serde::{Deserialize, Serialize};
 
 use crate::components::icons::CadIcon;
@@ -69,7 +73,6 @@ use crate::error::AppError;
 use crate::settings::{
     MIN_CONTEXT_WINDOW_TOKENS, PopupGeometry, UserSettings, default_session_rkyv_path,
 };
-use crate::viewport_bridge::shared_numr_wgpu_client;
 
 /// Top-bar Row 1 height in logical pixels.
 pub const TOP_BAR_ROW1_PX: u32 = 38;
@@ -1650,6 +1653,12 @@ pub enum SimStudyKind {
     /// Isotropic linear-elastic static Von Mises stress study.
     #[default]
     Static,
+    /// Undamped natural vibration modal frequency study.
+    Modal,
+    /// Linearized eigenvalue structural buckling study.
+    Buckling,
+    /// Automatic h-adaptive mesh convergence study.
+    HAdaptive,
     /// Orthotropic 3D-printed / composite static study with Tsai-Wu failure evaluation.
     Orthotropic,
     /// Weakly coupled steady-state thermo-mechanical stress study.
@@ -1657,24 +1666,38 @@ pub enum SimStudyKind {
 }
 
 impl SimStudyKind {
-    /// All 3 FEA study kinds in canonical selector order.
-    pub const ALL: [Self; 3] = [Self::Static, Self::Orthotropic, Self::ThermoMech];
+    /// All 6 FEA study kinds in canonical selector order.
+    pub const ALL: [Self; 6] = [
+        Self::Static,
+        Self::Modal,
+        Self::Buckling,
+        Self::HAdaptive,
+        Self::Orthotropic,
+        Self::ThermoMech,
+    ];
 
     /// Compact selector chip label.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Static => "Static",
+            Self::Modal => "Modal",
+            Self::Buckling => "Buckling",
+            Self::HAdaptive => "h-Adaptive",
             Self::Orthotropic => "Orthotropic",
-            Self::ThermoMech => "ThermoMech",
+            Self::ThermoMech => "Thermo-Mech",
         }
     }
 }
 
-/// Configurable structural simulation setup parameters for live FEA and meshing.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+const fn default_fos_threshold() -> f64 {
+    2.0
+}
+
+/// Configurable structural simulation setup parameters and live post-processing state for FEA.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimSetupState {
-    /// Active FEA study type (`Static`, `Orthotropic`, `ThermoMech`).
+    /// Active FEA study type (`Static`, `Modal`, `Buckling`, `HAdaptive`, `Orthotropic`, `ThermoMech`).
     pub study_kind: SimStudyKind,
     /// Tetrahedral finite element order (`Tet4` linear or `Tet10` quadratic).
     pub element_order: ElementOrder,
@@ -1702,6 +1725,94 @@ pub struct SimSetupState {
     pub load_set: String,
     /// Total applied force vector `[Fx, Fy, Fz]` in Newtons distributed across `load_set`.
     pub load_force_n: [f64; 3],
+    /// `true` while an asynchronous background FEA solve is currently executing.
+    #[serde(skip)]
+    pub is_solving: bool,
+    /// Runtime-only cancellation token for the active background FEA solve.
+    #[serde(skip)]
+    pub active_cancel: Option<Arc<AtomicBool>>,
+    /// Active FEA post-processing scalar plot mode (`VonMises`, `Displacement`, `FactorOfSafety`, `PrincipalMax`).
+    #[serde(default)]
+    pub plot_mode: FeaPlotMode,
+    /// Factor-of-safety design limit separating unsafe (`< fos_threshold`) from marginal/safe regions.
+    #[serde(default = "default_fos_threshold")]
+    pub fos_threshold: f64,
+    /// Minimum nodal Factor of Safety computed from the most recent static solve.
+    #[serde(default)]
+    pub min_fos: Option<f64>,
+    /// When `true`, clips viewport contour triangles whose mean scalar falls below `iso_clip_min`.
+    #[serde(default)]
+    pub iso_clip_enabled: bool,
+    /// Inclusive lower bound for ISO clipping in the active plot mode's engineering unit.
+    #[serde(default)]
+    pub iso_clip_min: f64,
+    /// Sum of applied nodal and surface-traction loads `[Fx, Fy, Fz]` in Newtons from the last solve.
+    #[serde(default)]
+    pub total_applied_load_n: Option<[f64; 3]>,
+    /// Sum of constrained nodal reaction forces `[Rx, Ry, Rz]` in Newtons from the last solve.
+    #[serde(default)]
+    pub total_reaction_n: Option<[f64; 3]>,
+    /// Global force-balance residual `||ΣF + ΣR||_2` in Newtons from the last solve.
+    #[serde(default)]
+    pub reaction_balance_residual_n: Option<f64>,
+    /// Lowest positive critical buckling load factor (`BLF`) from a `Buckling` study.
+    #[serde(default)]
+    pub buckling_load_factor: Option<f64>,
+    /// Natural vibration frequencies in Hz from a `Modal` study.
+    #[serde(default)]
+    pub modal_frequencies_hz: Vec<f64>,
+    /// Per-pass mesh convergence history recorded by an `HAdaptive` study.
+    #[serde(default)]
+    pub h_adaptive_steps: Vec<HAdaptiveStep>,
+    /// `true` when an `HAdaptive` study flagged a potential geometric stress singularity.
+    #[serde(default)]
+    pub possible_singularity: bool,
+    /// Cached tetrahedral mesh from the most recent solve for barycentric Stress Probe and instant plot switching.
+    #[serde(skip)]
+    pub last_fea_mesh: Option<Arc<TetMesh>>,
+    /// Cached static FEA result from the most recent solve for Stress Probe and instant plot switching.
+    #[serde(skip)]
+    pub last_fea_result: Option<Arc<StaticFeaResult>>,
+    /// Most recent interactive 3D barycentric stress probe readout.
+    #[serde(default)]
+    pub last_probe: Option<StressProbeResult>,
+    /// When `true`, clicking a 3D body in the viewport probes exact stress, displacement, and FOS.
+    #[serde(default)]
+    pub probe_mode: bool,
+}
+
+impl PartialEq for SimSetupState {
+    fn eq(&self, other: &Self) -> bool {
+        self.study_kind == other.study_kind
+            && self.element_order == other.element_order
+            && self.material_id == other.material_id
+            && self.material_name == other.material_name
+            && self.youngs_modulus_mpa == other.youngs_modulus_mpa
+            && self.poissons_ratio == other.poissons_ratio
+            && self.yield_mpa == other.yield_mpa
+            && self.density_kg_m3 == other.density_kg_m3
+            && self.thermal_conductivity_w_mk == other.thermal_conductivity_w_mk
+            && self.cte_per_k == other.cte_per_k
+            && self.delta_temp_c == other.delta_temp_c
+            && self.fixed_set == other.fixed_set
+            && self.load_set == other.load_set
+            && self.load_force_n == other.load_force_n
+            && self.is_solving == other.is_solving
+            && self.plot_mode == other.plot_mode
+            && self.fos_threshold == other.fos_threshold
+            && self.min_fos == other.min_fos
+            && self.iso_clip_enabled == other.iso_clip_enabled
+            && self.iso_clip_min == other.iso_clip_min
+            && self.total_applied_load_n == other.total_applied_load_n
+            && self.total_reaction_n == other.total_reaction_n
+            && self.reaction_balance_residual_n == other.reaction_balance_residual_n
+            && self.buckling_load_factor == other.buckling_load_factor
+            && self.modal_frequencies_hz == other.modal_frequencies_hz
+            && self.h_adaptive_steps == other.h_adaptive_steps
+            && self.possible_singularity == other.possible_singularity
+            && self.last_probe == other.last_probe
+            && self.probe_mode == other.probe_mode
+    }
 }
 
 impl Default for SimSetupState {
@@ -1719,6 +1830,54 @@ impl SimSetupState {
             .iter()
             .map(|(id, mat)| (id.as_str().to_string(), mat.name.clone()))
             .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_material(
+        study_kind: SimStudyKind,
+        material_id: String,
+        material_name: String,
+        youngs_modulus_mpa: f64,
+        poissons_ratio: f64,
+        yield_mpa: f64,
+        density_kg_m3: f64,
+        thermal_conductivity_w_mk: f64,
+        cte_per_k: f64,
+    ) -> Self {
+        Self {
+            study_kind,
+            element_order: ElementOrder::Tet4,
+            material_id,
+            material_name,
+            youngs_modulus_mpa,
+            poissons_ratio,
+            yield_mpa,
+            density_kg_m3,
+            thermal_conductivity_w_mk,
+            cte_per_k,
+            delta_temp_c: 45.0,
+            fixed_set: "X-min".to_string(),
+            load_set: "X-max".to_string(),
+            load_force_n: [0.0, 0.0, -1000.0],
+            is_solving: false,
+            active_cancel: None,
+            plot_mode: FeaPlotMode::VonMises,
+            fos_threshold: default_fos_threshold(),
+            min_fos: None,
+            iso_clip_enabled: false,
+            iso_clip_min: 0.0,
+            total_applied_load_n: None,
+            total_reaction_n: None,
+            reaction_balance_residual_n: None,
+            buckling_load_factor: None,
+            modal_frequencies_hz: Vec::new(),
+            h_adaptive_steps: Vec::new(),
+            possible_singularity: false,
+            last_fea_mesh: None,
+            last_fea_result: None,
+            last_probe: None,
+            probe_mode: false,
+        }
     }
 
     /// Builds a [`SimSetupState`] populated from a `matlr` [`SolidMaterial`] record.
@@ -1743,22 +1902,17 @@ impl SimSetupState {
         } else {
             SimStudyKind::Static
         };
-        Self {
+        Self::with_material(
             study_kind,
-            element_order: ElementOrder::Tet4,
-            material_id: mat.id.as_str().to_string(),
-            material_name: mat.name.clone(),
-            youngs_modulus_mpa: e_mpa,
-            poissons_ratio: nu,
+            mat.id.as_str().to_string(),
+            mat.name.clone(),
+            e_mpa,
+            nu,
             yield_mpa,
-            density_kg_m3: mat.density_kg_m3,
-            thermal_conductivity_w_mk: mat.thermal.conductivity_w_mk,
-            cte_per_k: mat.thermal.thermal_expansion_1_k,
-            delta_temp_c: 45.0,
-            fixed_set: "X-min".to_string(),
-            load_set: "X-max".to_string(),
-            load_force_n: [0.0, 0.0, -1000.0],
-        }
+            mat.density_kg_m3,
+            mat.thermal.conductivity_w_mk,
+            mat.thermal.thermal_expansion_1_k,
+        )
     }
 
     /// Applies a `matlr` built-in solid preset by canonical slug while preserving BCs and mesh order.
@@ -1788,22 +1942,17 @@ impl SimSetupState {
             s.material_name = "Al 6061-T6".to_string();
             return s;
         }
-        Self {
-            study_kind: SimStudyKind::Static,
-            element_order: ElementOrder::Tet4,
-            material_id: "al_6061_t6".to_string(),
-            material_name: "Al 6061-T6".to_string(),
-            youngs_modulus_mpa: 68_900.0,
-            poissons_ratio: 0.33,
-            yield_mpa: 276.0,
-            density_kg_m3: 2_700.0,
-            thermal_conductivity_w_mk: 167.0,
-            cte_per_k: 23.6e-6,
-            delta_temp_c: 45.0,
-            fixed_set: "X-min".to_string(),
-            load_set: "X-max".to_string(),
-            load_force_n: [0.0, 0.0, -1000.0],
-        }
+        Self::with_material(
+            SimStudyKind::Static,
+            "al_6061_t6".to_string(),
+            "Al 6061-T6".to_string(),
+            68_900.0,
+            0.33,
+            276.0,
+            2_700.0,
+            167.0,
+            23.6e-6,
+        )
     }
 
     /// Standard 1045 carbon steel preset populated from `matlr`.
@@ -1815,22 +1964,17 @@ impl SimSetupState {
             s.material_name = "Steel 1045".to_string();
             return s;
         }
-        Self {
-            study_kind: SimStudyKind::Static,
-            element_order: ElementOrder::Tet4,
-            material_id: "steel_1045".to_string(),
-            material_name: "Steel 1045".to_string(),
-            youngs_modulus_mpa: 205_000.0,
-            poissons_ratio: 0.29,
-            yield_mpa: 530.0,
-            density_kg_m3: 7_850.0,
-            thermal_conductivity_w_mk: 49.8,
-            cte_per_k: 11.5e-6,
-            delta_temp_c: 45.0,
-            fixed_set: "X-min".to_string(),
-            load_set: "X-max".to_string(),
-            load_force_n: [0.0, 0.0, -1000.0],
-        }
+        Self::with_material(
+            SimStudyKind::Static,
+            "steel_1045".to_string(),
+            "Steel 1045".to_string(),
+            205_000.0,
+            0.29,
+            530.0,
+            7_850.0,
+            49.8,
+            11.5e-6,
+        )
     }
 
     /// Standard Ti-6Al-4V titanium alloy preset populated from `matlr`.
@@ -1842,22 +1986,17 @@ impl SimSetupState {
             s.material_name = "Ti-6Al-4V".to_string();
             return s;
         }
-        Self {
-            study_kind: SimStudyKind::Static,
-            element_order: ElementOrder::Tet4,
-            material_id: "ti_6al_4v".to_string(),
-            material_name: "Ti-6Al-4V".to_string(),
-            youngs_modulus_mpa: 113_800.0,
-            poissons_ratio: 0.342,
-            yield_mpa: 880.0,
-            density_kg_m3: 4_430.0,
-            thermal_conductivity_w_mk: 6.7,
-            cte_per_k: 8.6e-6,
-            delta_temp_c: 45.0,
-            fixed_set: "X-min".to_string(),
-            load_set: "X-max".to_string(),
-            load_force_n: [0.0, 0.0, -1000.0],
-        }
+        Self::with_material(
+            SimStudyKind::Static,
+            "ti_6al_4v".to_string(),
+            "Ti-6Al-4V".to_string(),
+            113_800.0,
+            0.342,
+            880.0,
+            4_430.0,
+            6.7,
+            8.6e-6,
+        )
     }
 }
 
@@ -3693,15 +3832,16 @@ impl StudioState {
         Ok(stats)
     }
 
-    /// Runs live 3D static FEA on the active evaluated `BRepSolid` using the shared `numr` WebGPU
-    /// client (`shared_numr_wgpu_client()`) when available, falling back cleanly to `CpuRuntime`,
-    /// maps nodal Von Mises stress (`MPa`) onto `SceneBody.vertex_scalars`, and populates
-    /// `CadScene.scalar_legend`. Returns the peak Von Mises stress in `MPa`.
+    /// Prepares a self-contained `Send + 'static` [`FeaSolveInput`] snapshot from the active
+    /// evaluated B-Rep solid and current [`SimSetupState`] for synchronous or background solving.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError`] if no evaluated solid exists, tet meshing fails, or the FEA solver fails.
-    pub fn run_live_fea(&mut self) -> Result<f32, AppError> {
+    /// Returns [`AppError`] if no evaluated solid exists or evaluation fails.
+    pub(crate) fn prepare_fea_solve_input(
+        &mut self,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<FeaSolveInput, AppError> {
         if self.last_eval.is_none() {
             if !self.history.doc.features().is_empty() {
                 let _ = self.evaluate_and_sync_scene()?;
@@ -3716,355 +3856,267 @@ impl StudioState {
             .as_ref()
             .ok_or_else(|| AppError::Render("missing evaluated B-Rep document".to_string()))?
             .clone();
-
         let target_bid = self.active_body_id();
-        let body_state = eval
-            .bodies
-            .get(&target_bid)
-            .or_else(|| eval.bodies.values().next())
-            .ok_or_else(|| AppError::Render("no solid body in evaluation for FEA".to_string()))?;
-
-        let (bmin, bmax) = self
+        if !eval.bodies.contains_key(&target_bid) && eval.bodies.is_empty() {
+            return Err(AppError::Render(
+                "no solid body in evaluation for FEA".to_string(),
+            ));
+        }
+        let scene_bbox = self
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-        let max_ext = (bmax[0] - bmin[0])
-            .max(bmax[1] - bmin[1])
-            .max(bmax[2] - bmin[2])
-            .max(1.0);
-        let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+        let fixed_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.fixed_set);
+        let load_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.load_set);
 
-        let setup = self.sim_setup.clone();
-        let tet_mesh = generate_tet_mesh_from_solid(
-            &body_state.solid.model,
-            body_state.solid.solid,
-            target_edge_mm,
-            setup.element_order,
-        )
-        .map_err(|e| AppError::Render(format!("FEA tet mesh failed: {e}")))?;
+        Ok(FeaSolveInput {
+            eval,
+            target_bid,
+            scene_bbox,
+            fixed_face_box,
+            load_face_box,
+            setup: self.sim_setup.clone(),
+            cancel,
+        })
+    }
 
-        let mat = IsotropicMaterial {
-            youngs_modulus_mpa: setup.youngs_modulus_mpa.max(1.0),
-            poisson_ratio: setup.poissons_ratio.clamp(0.01, 0.49),
-            density_kg_m3: setup.density_kg_m3.max(1.0),
-            thermal_conductivity_w_mk: setup.thermal_conductivity_w_mk.max(0.01),
-        };
-
-        let fixed_nodes =
-            select_boundary_nodes(&tet_mesh.nodes, &setup.fixed_set, true, &self.scene);
-        let mut load_nodes =
-            select_boundary_nodes(&tet_mesh.nodes, &setup.load_set, false, &self.scene);
-        load_nodes.retain(|ni| !fixed_nodes.contains(ni));
-        if load_nodes.is_empty() {
-            for ni in 0..tet_mesh.nodes.len() {
-                if !fixed_nodes.contains(&ni) {
-                    load_nodes.insert(ni);
-                }
-            }
+    /// Cancels any in-flight asynchronous FEA solve by signalling its atomic cancellation token.
+    pub fn cancel_active_fea(&mut self) {
+        if let Some(ref cancel) = self.sim_setup.active_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.toast = Some((false, "Cancelling FEA study...".to_string()));
         }
+    }
 
-        let bc = DirichletBc {
-            nodes: fixed_nodes.clone(),
-            fix_xyz: [true, true, true],
-            prescribed_mm: [0.0, 0.0, 0.0],
-        };
-        let n_load = load_nodes.len().max(1) as f64;
-        let per_node_force = [
-            setup.load_force_n[0] / n_load,
-            setup.load_force_n[1] / n_load,
-            setup.load_force_n[2] / n_load,
-        ];
-        let loads: Vec<NodalLoad> = load_nodes
-            .iter()
-            .copied()
-            .map(|node| NodalLoad {
-                node,
-                force_n: per_node_force,
-            })
-            .collect();
+    /// Applies a completed [`FeaSolveOutput`] onto `self.sim_setup` and `self.scene`, updating
+    /// contours, colorbar, reaction balance, buckling/modal/h-adaptive diagnostics, and overlays.
+    /// Returns the peak Von Mises stress in `MPa` (or peak mode amplitude for modal studies).
+    pub(crate) fn apply_fea_solve_output(&mut self, output: FeaSolveOutput) -> f32 {
+        self.sim_setup.is_solving = false;
+        self.sim_setup.active_cancel = None;
+        self.sim_setup.total_applied_load_n = output.total_applied_load_n;
+        self.sim_setup.total_reaction_n = output.total_reaction_n;
+        self.sim_setup.reaction_balance_residual_n = output.reaction_balance_residual_n;
+        self.sim_setup.buckling_load_factor = output.buckling_load_factor;
+        self.sim_setup.modal_frequencies_hz = output.modal_frequencies_hz;
+        self.sim_setup.h_adaptive_steps = output.h_adaptive_steps;
+        self.sim_setup.possible_singularity = output.possible_singularity;
+        self.sim_setup.last_fea_mesh = Some(Arc::clone(&output.mesh));
+        self.sim_setup.last_fea_result = output.static_result.clone();
+        self.sim_setup.last_probe = None;
 
-        let (nodal_stress_mpa, max_displacement_mm, backend_label, study_title): (
-            Vec<[f64; 6]>,
-            f64,
-            &'static str,
-            &'static str,
-        ) = match setup.study_kind {
-            SimStudyKind::Static => {
-                if let Some(wgpu_client) = shared_numr_wgpu_client() {
-                    match solve_tet_static::<WgpuRuntime>(
-                        &tet_mesh,
-                        &mat,
-                        std::slice::from_ref(&bc),
-                        &loads,
-                        &[],
-                        wgpu_client.as_ref(),
-                        DType::F32,
-                    ) {
-                        Ok(r) => (
-                            r.nodal_stress_mpa,
-                            r.max_displacement_mm,
-                            "WebGPU",
-                            "Static",
-                        ),
-                        Err(_) => {
-                            let cpu = CpuClient::new(CpuDevice::new());
-                            let r = solve_tet_static::<CpuRuntime>(
-                                &tet_mesh,
-                                &mat,
-                                &[bc],
-                                &loads,
-                                &[],
-                                &cpu,
-                                DType::F64,
-                            )
-                            .map_err(|e| {
-                                AppError::Render(format!("FEA static solve failed: {e}"))
-                            })?;
-                            (r.nodal_stress_mpa, r.max_displacement_mm, "CPU", "Static")
-                        }
-                    }
-                } else {
-                    let cpu = CpuClient::new(CpuDevice::new());
-                    let r = solve_tet_static::<CpuRuntime>(
-                        &tet_mesh,
-                        &mat,
-                        &[bc],
-                        &loads,
-                        &[],
-                        &cpu,
-                        DType::F64,
-                    )
-                    .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
-                    (r.nodal_stress_mpa, r.max_displacement_mm, "CPU", "Static")
-                }
-            }
-            SimStudyKind::Orthotropic => {
-                let reg = MaterialRegistry::with_builtin_presets();
-                let (ex, ey, ez, nu_xy, nu_yz, nu_xz, g_xy, g_yz, g_xz) = if let Some(m) =
-                    reg.solid_by_str(&setup.material_id)
-                    && let ElasticLaw::Orthotropic {
-                        ex_pa,
-                        ey_pa,
-                        ez_pa,
-                        nu_xy,
-                        nu_yz,
-                        nu_xz,
-                        g_xy_pa,
-                        g_yz_pa,
-                        g_xz_pa,
-                    } = m.elastic
-                {
-                    (
-                        (ex_pa / 1e6).max(1.0),
-                        (ey_pa / 1e6).max(1.0),
-                        (ez_pa / 1e6).max(1.0),
-                        nu_xy,
-                        nu_yz,
-                        nu_xz,
-                        (g_xy_pa / 1e6).max(1.0),
-                        (g_yz_pa / 1e6).max(1.0),
-                        (g_xz_pa / 1e6).max(1.0),
-                    )
-                } else {
-                    let e = setup.youngs_modulus_mpa.max(1.0);
-                    let nu = setup.poissons_ratio.clamp(0.05, 0.45);
-                    let g = e / (2.0 * (1.0 + nu));
-                    (
-                        e,
-                        e * 0.9,
-                        e * 0.65,
-                        nu,
-                        nu * 0.85,
-                        nu * 0.85,
-                        g,
-                        g * 0.75,
-                        g * 0.75,
-                    )
-                };
-                let s = setup.yield_mpa.max(1.0);
-                let ortho = OrthotropicMaterial {
-                    ex_mpa: ex,
-                    ey_mpa: ey,
-                    ez_mpa: ez,
-                    nu_xy,
-                    nu_yz,
-                    nu_xz,
-                    g_xy_mpa: g_xy,
-                    g_yz_mpa: g_yz,
-                    g_xz_mpa: g_xz,
-                    orientation_q: OrthotropicMaterial::identity_orientation(),
-                    xt_mpa: s,
-                    xc_mpa: s * 1.2,
-                    yt_mpa: s * 0.9,
-                    yc_mpa: s * 1.1,
-                    zt_mpa: s * 0.6,
-                    zc_mpa: s * 0.9,
-                    sxy_mpa: s * 0.55,
-                    syz_mpa: s * 0.45,
-                    sxz_mpa: s * 0.45,
-                };
-                let cpu = CpuClient::new(CpuDevice::new());
-                let r = solve_tet_orthotropic_static::<CpuRuntime>(
-                    &tet_mesh,
-                    &ortho,
-                    &[bc],
-                    &loads,
-                    &[],
-                    None,
-                    &StaticSolverConfig::default(),
-                    &cpu,
-                    DType::F64,
-                )
-                .map_err(|e| AppError::Render(format!("FEA orthotropic solve failed: {e}")))?;
-                (
-                    r.nodal_stress_mpa,
-                    r.max_displacement_mm,
-                    "CPU",
-                    "Orthotropic",
-                )
-            }
-            SimStudyKind::ThermoMech => {
-                let t_ref = 20.0;
-                let t_hot = t_ref + setup.delta_temp_c;
-                let fixed_temps = vec![
-                    FixedTemperatureBc {
-                        nodes: fixed_nodes,
-                        temperature_c: t_ref,
-                    },
-                    FixedTemperatureBc {
-                        nodes: load_nodes,
-                        temperature_c: t_hot,
-                    },
-                ];
-                let spec = ThermalMechanicalSpec {
-                    cte_per_k: setup.cte_per_k,
-                    ref_temp_c: t_ref,
-                };
-                let cpu = CpuClient::new(CpuDevice::new());
-                let r = solve_tet_thermomechanical::<CpuRuntime>(
-                    &tet_mesh,
-                    &mat,
-                    &spec,
-                    &fixed_temps,
-                    &[],
-                    &[],
-                    &[bc],
-                    &loads,
-                    &[],
-                    &cpu,
-                    DType::F64,
-                )
-                .map_err(|e| AppError::Render(format!("FEA thermomech solve failed: {e}")))?;
-                (
-                    r.nodal_stress_mpa,
-                    r.max_displacement_mm,
-                    "CPU",
-                    "ThermoMech",
-                )
-            }
+        let n_elems = output.mesh.elements.len();
+        let peak_metric = if let Some(ref static_res) = output.static_result {
+            let peak_vm = static_res
+                .nodal_stress_mpa
+                .iter()
+                .map(|&s| von_mises_stress_mpa(s) as f32)
+                .fold(0.0_f32, f32::max);
+            self.apply_fea_post_settings();
+            let sf_val = self.sim_setup.min_fos.unwrap_or(99.9);
+            self.sketch_dof_label = format!(
+                "FEA ({} · {}) · SF {sf_val:.2}",
+                output.backend_label, output.setup_snapshot.material_name
+            );
+            let extra = if let Some(blf) = output.buckling_load_factor {
+                format!(" · BLF {blf:.2}")
+            } else if !self.sim_setup.h_adaptive_steps.is_empty() {
+                format!(" · {} passes", self.sim_setup.h_adaptive_steps.len())
+            } else {
+                String::new()
+            };
+            self.toast = Some((
+                false,
+                format!(
+                    "{} FEA converged ({}): Peak VM {peak_vm:.2} MPa{extra} · {n_elems} {}",
+                    output.study_title, output.backend_label, output.elem_tag
+                ),
+            ));
+            peak_vm
+        } else {
+            // Modal study: contour first mode shape displacement amplitude.
+            let mode_vals: Vec<f32> = output
+                .nodal_displacement_mag_mm
+                .iter()
+                .map(|&v| v as f32)
+                .collect();
+            let peak_amp = mode_vals.iter().copied().fold(0.0_f32, f32::max);
+            map_nodal_scalars_to_scene_bodies(&mut self.scene, &output.mesh.nodes, &mode_vals);
+            self.sim_setup.min_fos = None;
+            self.scene.fea_post.plot_mode = FeaPlotMode::Displacement;
+            self.scene.fea_post.fos_threshold = self.sim_setup.fos_threshold;
+            self.scene.fea_post.iso_clip_enabled = self.sim_setup.iso_clip_enabled;
+            self.scene.fea_post.iso_clip_min = self.sim_setup.iso_clip_min;
+            let f1 = self
+                .sim_setup
+                .modal_frequencies_hz
+                .first()
+                .copied()
+                .unwrap_or(0.0);
+            self.scene.scalar_legend = Some(ScalarColorbar {
+                title: format!("MODE 1 ({f1:.1} Hz)"),
+                unit: "mm".to_string(),
+                min_val: 0.0,
+                max_val: peak_amp.max(1e-6),
+                safety_factor: None,
+            });
+            self.sketch_dof_label = format!(
+                "Modal ({} · {}) · f1 {f1:.1} Hz",
+                output.backend_label, output.setup_snapshot.material_name
+            );
+            self.toast = Some((
+                false,
+                format!(
+                    "Modal FEA converged ({}): f1 = {f1:.1} Hz ({} modes) · {n_elems} {}",
+                    output.backend_label,
+                    self.sim_setup.modal_frequencies_hz.len(),
+                    output.elem_tag
+                ),
+            ));
+            peak_amp
         };
 
-        let nodal_vm: Vec<f32> = nodal_stress_mpa
-            .iter()
-            .map(|&[sxx, syy, szz, txy, tyz, txz]| {
-                let vm = (0.5
-                    * ((sxx - syy).powi(2)
-                        + (syy - szz).powi(2)
-                        + (szz - sxx).powi(2)
-                        + 6.0 * (txy * txy + tyz * tyz + txz * txz)))
-                    .sqrt();
-                vm as f32
-            })
-            .collect();
-
-        let peak_mpa = nodal_vm.iter().copied().fold(0.0_f32, f32::max);
-        let n_elems = tet_mesh.elements.len();
-        let elem_tag = match setup.element_order {
-            ElementOrder::Tet4 => "Tet4",
-            ElementOrder::Tet10Straight => "Tet10",
-            ElementOrder::Tet10Curved => "Tet10Curved",
-        };
-
-        for body in self.scene.bodies.values_mut() {
-            if !body.visible {
-                continue;
-            }
-            let mut v_scalars = Vec::with_capacity(body.mesh.welded_positions.len());
-            for &p in &body.mesh.welded_positions {
-                let mut best = [(f64::INFINITY, 0.0_f32); 3];
-                for (ni, &np) in tet_mesh.nodes.iter().enumerate() {
-                    let d2 =
-                        (p[0] - np[0]).powi(2) + (p[1] - np[1]).powi(2) + (p[2] - np[2]).powi(2);
-                    if d2 < best[2].0 {
-                        best[2] = (d2, nodal_vm[ni]);
-                        if best[2].0 < best[1].0 {
-                            best.swap(1, 2);
-                        }
-                        if best[1].0 < best[0].0 {
-                            best.swap(0, 1);
-                        }
-                    }
-                }
-                let mut w_sum = 0.0_f64;
-                let mut v_sum = 0.0_f64;
-                for &(d2, val) in &best {
-                    if d2.is_finite() {
-                        let w = 1.0 / (d2 + 1e-3);
-                        w_sum += w;
-                        v_sum += w * f64::from(val);
-                    }
-                }
-                let vm = if w_sum > 0.0 {
-                    (v_sum / w_sum) as f32
-                } else {
-                    0.0
-                };
-                v_scalars.push(vm);
-            }
-            body.vertex_scalars = Some(v_scalars);
-        }
-
-        let yield_mpa = (setup.yield_mpa as f32).max(1.0);
-        let safety_factor = (yield_mpa / peak_mpa.max(1e-3)).clamp(0.1, 99.9);
-        self.scene.scalar_legend = Some(ScalarColorbar {
-            title: "VON MISES".to_string(),
-            unit: "MPa".to_string(),
-            min_val: 0.0,
-            max_val: peak_mpa.max(1e-3),
-            safety_factor: Some(safety_factor),
-        });
         self.update_sim_overlay_arrows();
-        self.inspector = InspectorPanel::FeatureEdit {
-            title: format!("Live {study_title} FEA ({backend_label})"),
-            fields: vec![
-                ("Study".to_string(), study_title.to_string()),
-                ("Material".to_string(), setup.material_name.clone()),
-                ("Peak VM".to_string(), format!("{peak_mpa:.2} MPa")),
-                ("Yield".to_string(), format!("{yield_mpa:.1} MPa")),
-                ("Safety SF".to_string(), format!("{safety_factor:.2}")),
-                (
-                    "Max Disp".to_string(),
-                    format!("{max_displacement_mm:.4} mm"),
-                ),
-                (
-                    "Solver".to_string(),
-                    format!("{n_elems} {elem_tag} · {backend_label}"),
-                ),
-            ],
-            mode_chips: vec![(study_title.to_string(), true)],
+        self.inspector = InspectorPanel::SimSetup;
+        self.bump_scene_revision();
+        peak_metric
+    }
+
+    /// Synchronizes `self.scene.fea_post` and re-maps `SceneBody.vertex_scalars` and
+    /// `self.scene.scalar_legend` instantaneously from the cached FEA mesh and static result
+    /// without re-solving.
+    pub fn apply_fea_post_settings(&mut self) {
+        self.scene.fea_post.plot_mode = self.sim_setup.plot_mode;
+        self.scene.fea_post.fos_threshold = self.sim_setup.fos_threshold.max(0.1);
+        self.scene.fea_post.iso_clip_enabled = self.sim_setup.iso_clip_enabled;
+        self.scene.fea_post.iso_clip_min = self.sim_setup.iso_clip_min;
+
+        let (Some(mesh), Some(res)) = (
+            self.sim_setup.last_fea_mesh.clone(),
+            self.sim_setup.last_fea_result.clone(),
+        ) else {
+            self.bump_scene_revision();
+            return;
         };
-        self.sketch_dof_label = format!(
-            "FEA ({backend_label} · {}) · SF {safety_factor:.2}",
-            setup.material_name
+
+        let yield_mpa = self.sim_setup.yield_mpa.max(1.0);
+        let (nodal_fos, min_fos) = compute_nodal_fos(&res, yield_mpa);
+        self.sim_setup.min_fos = Some(min_fos);
+        let sf_badge = Some(min_fos.clamp(0.01, 99.9) as f32);
+
+        let (nodal_vals, colorbar): (Vec<f32>, ScalarColorbar) = match self.sim_setup.plot_mode {
+            FeaPlotMode::VonMises => {
+                let vals: Vec<f32> = res
+                    .nodal_stress_mpa
+                    .iter()
+                    .map(|&s| von_mises_stress_mpa(s) as f32)
+                    .collect();
+                let peak = vals.iter().copied().fold(0.0_f32, f32::max);
+                (
+                    vals,
+                    ScalarColorbar {
+                        title: "VON MISES".to_string(),
+                        unit: "MPa".to_string(),
+                        min_val: 0.0,
+                        max_val: peak.max(1e-3),
+                        safety_factor: sf_badge,
+                    },
+                )
+            }
+            FeaPlotMode::Displacement => {
+                let vals: Vec<f32> = res
+                    .displacements_mm
+                    .iter()
+                    .map(|&u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() as f32)
+                    .collect();
+                let peak = vals.iter().copied().fold(0.0_f32, f32::max);
+                (
+                    vals,
+                    ScalarColorbar {
+                        title: "DISPLACEMENT".to_string(),
+                        unit: "mm".to_string(),
+                        min_val: 0.0,
+                        max_val: peak.max(1e-6),
+                        safety_factor: sf_badge,
+                    },
+                )
+            }
+            FeaPlotMode::FactorOfSafety => {
+                let vals: Vec<f32> = nodal_fos.into_iter().map(|v| v as f32).collect();
+                let max_fos = (self.sim_setup.fos_threshold * 2.5).max(5.0) as f32;
+                (
+                    vals,
+                    ScalarColorbar {
+                        title: "FACTOR OF SAFETY".to_string(),
+                        unit: "FOS".to_string(),
+                        min_val: 0.0,
+                        max_val: max_fos,
+                        safety_factor: sf_badge,
+                    },
+                )
+            }
+            FeaPlotMode::PrincipalMax => {
+                let vals: Vec<f32> = res
+                    .nodal_stress_mpa
+                    .iter()
+                    .map(|&s| max_principal_stress_mpa(s) as f32)
+                    .collect();
+                let lo = vals.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
+                let hi = vals
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .max(lo + 1e-3);
+                (
+                    vals,
+                    ScalarColorbar {
+                        title: "MAX PRINCIPAL".to_string(),
+                        unit: "MPa".to_string(),
+                        min_val: lo,
+                        max_val: hi,
+                        safety_factor: sf_badge,
+                    },
+                )
+            }
+        };
+
+        map_nodal_scalars_to_scene_bodies(&mut self.scene, &mesh.nodes, &nodal_vals);
+        self.scene.scalar_legend = Some(colorbar);
+        self.bump_scene_revision();
+    }
+
+    /// Probes exact barycentric stress, displacement, and Factor of Safety at `point_mm` using the
+    /// cached tetrahedral FEA mesh and static result, storing the readout in `sim_setup.last_probe`.
+    pub fn probe_stress_at_point(&mut self, point_mm: [f64; 3]) -> Option<StressProbeResult> {
+        let mesh = self.sim_setup.last_fea_mesh.as_ref()?;
+        let result = self.sim_setup.last_fea_result.as_ref()?;
+        let yield_mpa = self.sim_setup.yield_mpa.max(1.0);
+        let probe = probe_point_stress(mesh, result, point_mm, Some(yield_mpa))?;
+        self.sim_setup.last_probe = Some(probe);
+        let fos_label = probe
+            .factor_of_safety
+            .map_or_else(|| "N/A".to_string(), |f| format!("{f:.2}"));
+        let msg = format!(
+            "Stress: {:.1} MPa · Disp: {:.3} mm · FOS: {fos_label}",
+            probe.von_mises_mpa, probe.displacement_mag_mm
         );
-        self.toast = Some((
-            false,
-            format!(
-                "FEA converged ({backend_label}): Peak VM {peak_mpa:.2} MPa · {n_elems} {elem_tag}"
-            ),
-        ));
+        self.sketch_dof_label = msg.clone();
+        self.toast = Some((false, msg));
         self.bump_sketch_revision();
-        Ok(peak_mpa)
+        Some(probe)
+    }
+
+    /// Runs live 3D structural FEA synchronously in FP64 (`CpuRuntime` `DType::F64`) on the active
+    /// evaluated `BRepSolid`, maps nodal scalars onto `SceneBody.vertex_scalars`, and populates
+    /// `CadScene.scalar_legend` and reaction/FOS diagnostics. Returns the peak Von Mises stress in `MPa`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no evaluated solid exists, tet meshing fails, or the FEA solver fails.
+    pub fn run_live_fea(&mut self) -> Result<f32, AppError> {
+        let input = self.prepare_fea_solve_input(None)?;
+        let output = execute_fea_solve(input)?;
+        Ok(self.apply_fea_solve_output(output))
     }
 
     /// Applies a real `CstPatch` to `self.history.doc`, syncs UI parameters, and triggers live regen
@@ -10228,74 +10280,650 @@ fn face_centroid_from_set_name(scene: &CadScene, set_name: &str) -> Option<[f64;
     Some([acc[0] * inv, acc[1] * inv, acc[2] * inv])
 }
 
-fn select_boundary_nodes(
+/// Self-contained `Send + 'static` input snapshot for synchronous or background FEA execution.
+#[derive(Debug, Clone)]
+pub(crate) struct FeaSolveInput {
+    pub(crate) eval: Arc<PartEvaluation>,
+    pub(crate) target_bid: BodyId,
+    pub(crate) scene_bbox: ([f64; 3], [f64; 3]),
+    pub(crate) fixed_face_box: Option<([f64; 3], [f64; 3])>,
+    pub(crate) load_face_box: Option<([f64; 3], [f64; 3])>,
+    pub(crate) setup: SimSetupState,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Pure solver output returned by [`execute_fea_solve`] and applied onto [`StudioState`].
+#[derive(Debug, Clone)]
+pub(crate) struct FeaSolveOutput {
+    pub(crate) study_title: &'static str,
+    pub(crate) backend_label: &'static str,
+    pub(crate) elem_tag: &'static str,
+    pub(crate) mesh: Arc<TetMesh>,
+    pub(crate) static_result: Option<Arc<StaticFeaResult>>,
+    pub(crate) nodal_displacement_mag_mm: Vec<f64>,
+    pub(crate) total_applied_load_n: Option<[f64; 3]>,
+    pub(crate) total_reaction_n: Option<[f64; 3]>,
+    pub(crate) reaction_balance_residual_n: Option<f64>,
+    pub(crate) buckling_load_factor: Option<f64>,
+    pub(crate) modal_frequencies_hz: Vec<f64>,
+    pub(crate) h_adaptive_steps: Vec<HAdaptiveStep>,
+    pub(crate) possible_singularity: bool,
+    pub(crate) setup_snapshot: SimSetupState,
+}
+
+fn build_bcs_and_loads_for_mesh(
     nodes: &[[f64; 3]],
-    set_name: &str,
-    is_fixed: bool,
-    scene: &CadScene,
-) -> BTreeSet<usize> {
-    // 1. Face-mapped boundary conditions: `"Face N (Body M)"` maps actual picked face triangles/bounds to mesh nodes.
-    if let Some((face_idx, bid)) = parse_face_set_name(set_name)
-        && let Some(body) = scene.bodies.get(&bid)
-    {
-        let mut face_pts: Vec<[f64; 3]> = Vec::new();
-        for (tri, fid) in body
-            .mesh
-            .welded_triangles
-            .iter()
-            .zip(body.mesh.triangle_faces.iter())
-        {
-            if fid.index() != face_idx {
-                continue;
+    setup: &SimSetupState,
+    fixed_face_box: Option<([f64; 3], [f64; 3])>,
+    load_face_box: Option<([f64; 3], [f64; 3])>,
+) -> (
+    BTreeSet<usize>,
+    BTreeSet<usize>,
+    DirichletBc,
+    Vec<NodalLoad>,
+) {
+    let fixed_nodes = select_boundary_nodes_with_box(nodes, &setup.fixed_set, true, fixed_face_box);
+    let mut load_nodes =
+        select_boundary_nodes_with_box(nodes, &setup.load_set, false, load_face_box);
+    load_nodes.retain(|ni| !fixed_nodes.contains(ni));
+    if load_nodes.is_empty() {
+        for ni in 0..nodes.len() {
+            if !fixed_nodes.contains(&ni) {
+                load_nodes.insert(ni);
             }
-            for &vi in tri {
-                if let Some(&p) = body.mesh.welded_positions.get(vi) {
-                    face_pts.push(p);
+        }
+    }
+    let bc = DirichletBc {
+        nodes: fixed_nodes.clone(),
+        fix_xyz: [true, true, true],
+        prescribed_mm: [0.0, 0.0, 0.0],
+    };
+    let n_load = load_nodes.len().max(1) as f64;
+    let per_node_force = [
+        setup.load_force_n[0] / n_load,
+        setup.load_force_n[1] / n_load,
+        setup.load_force_n[2] / n_load,
+    ];
+    let loads: Vec<NodalLoad> = load_nodes
+        .iter()
+        .copied()
+        .map(|node| NodalLoad {
+            node,
+            force_n: per_node_force,
+        })
+        .collect();
+    (fixed_nodes, load_nodes, bc, loads)
+}
+
+/// Pure FP64 (`CpuRuntime` `DType::F64`) FEA solver core shared by synchronous tests and
+/// non-blocking background UI dispatch (`tokio::runtime::Runtime::spawn_blocking`).
+///
+/// # Errors
+///
+/// Returns [`AppError`] if cancelled, meshing fails, or the structural solver fails.
+pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, AppError> {
+    if input
+        .cancel
+        .as_deref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(AppError::Render("FEA solve cancelled by user".to_string()));
+    }
+
+    let body_state = input
+        .eval
+        .bodies
+        .get(&input.target_bid)
+        .or_else(|| input.eval.bodies.values().next())
+        .ok_or_else(|| AppError::Render("no solid body in evaluation for FEA".to_string()))?;
+
+    let (bmin, bmax) = input.scene_bbox;
+    let max_ext = (bmax[0] - bmin[0])
+        .max(bmax[1] - bmin[1])
+        .max(bmax[2] - bmin[2])
+        .max(1.0);
+    let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+
+    let setup = input.setup;
+    let mat = IsotropicMaterial {
+        youngs_modulus_mpa: setup.youngs_modulus_mpa.max(1.0),
+        poisson_ratio: setup.poissons_ratio.clamp(0.01, 0.49),
+        density_kg_m3: setup.density_kg_m3.max(1.0),
+        thermal_conductivity_w_mk: setup.thermal_conductivity_w_mk.max(0.01),
+    };
+    let elem_tag = match setup.element_order {
+        ElementOrder::Tet4 => "Tet4",
+        ElementOrder::Tet10Straight => "Tet10",
+        ElementOrder::Tet10Curved => "Tet10Curved",
+    };
+    let solver_cfg = StaticSolverConfig {
+        cancel: input.cancel.clone(),
+        ..StaticSolverConfig::default()
+    };
+    let cpu = CpuClient::new(CpuDevice::new());
+    let backend_label = "CPU FP64";
+
+    if setup.study_kind == SimStudyKind::HAdaptive {
+        let h_cfg = HAdaptiveConfig {
+            initial_edge_mm: target_edge_mm,
+            max_passes: 3,
+            refinement_ratio: 0.72,
+            target_rel_change: 0.05,
+            cancel: input.cancel.clone(),
+        };
+        let model = &body_state.solid.model;
+        let solid = body_state.solid.solid;
+        let order = setup.element_order;
+        let setup_ref = &setup;
+        let fix_box = input.fixed_face_box;
+        let load_box = input.load_face_box;
+        let h_res = solve_h_adaptive_static::<CpuRuntime, _, _>(
+            &h_cfg,
+            &solver_cfg,
+            &mat,
+            |edge_mm| generate_tet_mesh_from_solid(model, solid, edge_mm, order),
+            |mesh| {
+                let (_, _, bc, loads) =
+                    build_bcs_and_loads_for_mesh(&mesh.nodes, setup_ref, fix_box, load_box);
+                Ok((vec![bc], loads, Vec::new()))
+            },
+            &cpu,
+            DType::F64,
+        )
+        .map_err(|e| AppError::Render(format!("FEA h-adaptive solve failed: {e}")))?;
+
+        let disp_mags = displacement_magnitudes_mm(&h_res.final_result.displacements_mm);
+        let total_applied_load_n = Some(h_res.final_result.total_applied_load_n);
+        let total_reaction_n = Some(h_res.final_result.total_reaction_n);
+        let reaction_balance_residual_n = Some(h_res.final_result.reaction_balance_residual_n);
+        return Ok(FeaSolveOutput {
+            study_title: "h-Adaptive",
+            backend_label,
+            elem_tag,
+            mesh: Arc::new(h_res.final_mesh),
+            static_result: Some(Arc::new(h_res.final_result)),
+            nodal_displacement_mag_mm: disp_mags,
+            total_applied_load_n,
+            total_reaction_n,
+            reaction_balance_residual_n,
+            buckling_load_factor: None,
+            modal_frequencies_hz: Vec::new(),
+            h_adaptive_steps: h_res.steps,
+            possible_singularity: h_res.possible_singularity,
+            setup_snapshot: setup,
+        });
+    }
+
+    let tet_mesh = generate_tet_mesh_from_solid(
+        &body_state.solid.model,
+        body_state.solid.solid,
+        target_edge_mm,
+        setup.element_order,
+    )
+    .map_err(|e| AppError::Render(format!("FEA tet mesh failed: {e}")))?;
+
+    let (fixed_nodes, load_nodes, bc, loads) = build_bcs_and_loads_for_mesh(
+        &tet_mesh.nodes,
+        &setup,
+        input.fixed_face_box,
+        input.load_face_box,
+    );
+
+    match setup.study_kind {
+        SimStudyKind::Static => {
+            let r = solve_tet_static_with_config::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                &[bc],
+                &loads,
+                &[],
+                &solver_cfg,
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA static solve failed: {e}")))?;
+            let disp_mags = displacement_magnitudes_mm(&r.displacements_mm);
+            let total_applied_load_n = Some(r.total_applied_load_n);
+            let total_reaction_n = Some(r.total_reaction_n);
+            let reaction_balance_residual_n = Some(r.reaction_balance_residual_n);
+            Ok(FeaSolveOutput {
+                study_title: "Static",
+                backend_label,
+                elem_tag,
+                mesh: Arc::new(tet_mesh),
+                static_result: Some(Arc::new(r)),
+                nodal_displacement_mag_mm: disp_mags,
+                total_applied_load_n,
+                total_reaction_n,
+                reaction_balance_residual_n,
+                buckling_load_factor: None,
+                modal_frequencies_hz: Vec::new(),
+                h_adaptive_steps: Vec::new(),
+                possible_singularity: false,
+                setup_snapshot: setup,
+            })
+        }
+        SimStudyKind::Modal => {
+            let r = solve_tet_modal_with_cancel::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                &[bc],
+                4,
+                input.cancel.as_deref(),
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA modal solve failed: {e}")))?;
+            let disp_mags: Vec<f64> = r.mode_shapes.first().map_or_else(
+                || vec![0.0; tet_mesh.nodes.len()],
+                |mode| displacement_magnitudes_mm(mode),
+            );
+            Ok(FeaSolveOutput {
+                study_title: "Modal",
+                backend_label,
+                elem_tag,
+                mesh: Arc::new(tet_mesh),
+                static_result: None,
+                nodal_displacement_mag_mm: disp_mags,
+                total_applied_load_n: None,
+                total_reaction_n: None,
+                reaction_balance_residual_n: None,
+                buckling_load_factor: None,
+                modal_frequencies_hz: r.frequencies_hz,
+                h_adaptive_steps: Vec::new(),
+                possible_singularity: false,
+                setup_snapshot: setup,
+            })
+        }
+        SimStudyKind::Buckling => {
+            let static_r = solve_tet_static_with_config::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                std::slice::from_ref(&bc),
+                &loads,
+                &[],
+                &solver_cfg,
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA pre-buckling static solve failed: {e}")))?;
+            let buck_r = solve_tet_buckling_with_cancel::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                &[bc],
+                &loads,
+                &[],
+                3,
+                input.cancel.as_deref(),
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA buckling solve failed: {e}")))?;
+            let disp_mags = displacement_magnitudes_mm(&static_r.displacements_mm);
+            let total_applied_load_n = Some(static_r.total_applied_load_n);
+            let total_reaction_n = Some(static_r.total_reaction_n);
+            let reaction_balance_residual_n = Some(static_r.reaction_balance_residual_n);
+            let blf = buck_r.critical_load_factors.first().copied();
+            Ok(FeaSolveOutput {
+                study_title: "Buckling",
+                backend_label,
+                elem_tag,
+                mesh: Arc::new(tet_mesh),
+                static_result: Some(Arc::new(static_r)),
+                nodal_displacement_mag_mm: disp_mags,
+                total_applied_load_n,
+                total_reaction_n,
+                reaction_balance_residual_n,
+                buckling_load_factor: blf,
+                modal_frequencies_hz: Vec::new(),
+                h_adaptive_steps: Vec::new(),
+                possible_singularity: false,
+                setup_snapshot: setup,
+            })
+        }
+        SimStudyKind::Orthotropic => {
+            let reg = MaterialRegistry::with_builtin_presets();
+            let (ex, ey, ez, nu_xy, nu_yz, nu_xz, g_xy, g_yz, g_xz) = if let Some(m) =
+                reg.solid_by_str(&setup.material_id)
+                && let ElasticLaw::Orthotropic {
+                    ex_pa,
+                    ey_pa,
+                    ez_pa,
+                    nu_xy,
+                    nu_yz,
+                    nu_xz,
+                    g_xy_pa,
+                    g_yz_pa,
+                    g_xz_pa,
+                } = m.elastic
+            {
+                (
+                    (ex_pa / 1e6).max(1.0),
+                    (ey_pa / 1e6).max(1.0),
+                    (ez_pa / 1e6).max(1.0),
+                    nu_xy,
+                    nu_yz,
+                    nu_xz,
+                    (g_xy_pa / 1e6).max(1.0),
+                    (g_yz_pa / 1e6).max(1.0),
+                    (g_xz_pa / 1e6).max(1.0),
+                )
+            } else {
+                let e = setup.youngs_modulus_mpa.max(1.0);
+                let nu = setup.poissons_ratio.clamp(0.05, 0.45);
+                let g = e / (2.0 * (1.0 + nu));
+                (
+                    e,
+                    e * 0.9,
+                    e * 0.65,
+                    nu,
+                    nu * 0.85,
+                    nu * 0.85,
+                    g,
+                    g * 0.75,
+                    g * 0.75,
+                )
+            };
+            let s = setup.yield_mpa.max(1.0);
+            let ortho = OrthotropicMaterial {
+                ex_mpa: ex,
+                ey_mpa: ey,
+                ez_mpa: ez,
+                nu_xy,
+                nu_yz,
+                nu_xz,
+                g_xy_mpa: g_xy,
+                g_yz_mpa: g_yz,
+                g_xz_mpa: g_xz,
+                orientation_q: OrthotropicMaterial::identity_orientation(),
+                xt_mpa: s,
+                xc_mpa: s * 1.2,
+                yt_mpa: s * 0.9,
+                yc_mpa: s * 1.1,
+                zt_mpa: s * 0.6,
+                zc_mpa: s * 0.9,
+                sxy_mpa: s * 0.55,
+                syz_mpa: s * 0.45,
+                sxz_mpa: s * 0.45,
+            };
+            let r = solve_tet_orthotropic_static::<CpuRuntime>(
+                &tet_mesh,
+                &ortho,
+                &[bc],
+                &loads,
+                &[],
+                None,
+                &solver_cfg,
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA orthotropic solve failed: {e}")))?;
+            let disp_mags = displacement_magnitudes_mm(&r.displacements_mm);
+            let static_equiv = StaticFeaResult {
+                displacements_mm: r.displacements_mm,
+                element_von_mises_mpa: r.element_von_mises_mpa,
+                nodal_stress_mpa: r.nodal_stress_mpa,
+                max_displacement_mm: r.max_displacement_mm,
+                max_von_mises_mpa: r.max_von_mises_mpa,
+                equilibrium_residual: r.equilibrium_residual,
+                reaction_forces_n: Vec::new(),
+                total_reaction_n: [0.0; 3],
+                total_applied_load_n: setup.load_force_n,
+                reaction_balance_residual_n: 0.0,
+            };
+            Ok(FeaSolveOutput {
+                study_title: "Orthotropic",
+                backend_label,
+                elem_tag,
+                mesh: Arc::new(tet_mesh),
+                static_result: Some(Arc::new(static_equiv)),
+                nodal_displacement_mag_mm: disp_mags,
+                total_applied_load_n: Some(setup.load_force_n),
+                total_reaction_n: None,
+                reaction_balance_residual_n: None,
+                buckling_load_factor: None,
+                modal_frequencies_hz: Vec::new(),
+                h_adaptive_steps: Vec::new(),
+                possible_singularity: false,
+                setup_snapshot: setup,
+            })
+        }
+        SimStudyKind::ThermoMech => {
+            let t_ref = 20.0;
+            let t_hot = t_ref + setup.delta_temp_c;
+            let fixed_temps = vec![
+                FixedTemperatureBc {
+                    nodes: fixed_nodes,
+                    temperature_c: t_ref,
+                },
+                FixedTemperatureBc {
+                    nodes: load_nodes,
+                    temperature_c: t_hot,
+                },
+            ];
+            let spec = ThermalMechanicalSpec {
+                cte_per_k: setup.cte_per_k,
+                ref_temp_c: t_ref,
+            };
+            let r = solve_tet_thermomechanical::<CpuRuntime>(
+                &tet_mesh,
+                &mat,
+                &spec,
+                &fixed_temps,
+                &[],
+                &[],
+                &[bc],
+                &loads,
+                &[],
+                &cpu,
+                DType::F64,
+            )
+            .map_err(|e| AppError::Render(format!("FEA thermomech solve failed: {e}")))?;
+            let disp_mags = displacement_magnitudes_mm(&r.displacements_mm);
+            let static_equiv = StaticFeaResult {
+                displacements_mm: r.displacements_mm,
+                element_von_mises_mpa: r.element_von_mises_mpa,
+                nodal_stress_mpa: r.nodal_stress_mpa,
+                max_displacement_mm: r.max_displacement_mm,
+                max_von_mises_mpa: r.max_von_mises_mpa,
+                equilibrium_residual: r.equilibrium_residual,
+                reaction_forces_n: Vec::new(),
+                total_reaction_n: [0.0; 3],
+                total_applied_load_n: setup.load_force_n,
+                reaction_balance_residual_n: 0.0,
+            };
+            Ok(FeaSolveOutput {
+                study_title: "Thermo-Mech",
+                backend_label,
+                elem_tag,
+                mesh: Arc::new(tet_mesh),
+                static_result: Some(Arc::new(static_equiv)),
+                nodal_displacement_mag_mm: disp_mags,
+                total_applied_load_n: Some(setup.load_force_n),
+                total_reaction_n: None,
+                reaction_balance_residual_n: None,
+                buckling_load_factor: None,
+                modal_frequencies_hz: Vec::new(),
+                h_adaptive_steps: Vec::new(),
+                possible_singularity: false,
+                setup_snapshot: setup,
+            })
+        }
+        SimStudyKind::HAdaptive => Err(AppError::Render(
+            "h-adaptive study handled before single-mesh branch".to_string(),
+        )),
+    }
+}
+
+#[inline]
+fn displacement_magnitudes_mm(displacements: &[[f64; 3]]) -> Vec<f64> {
+    displacements
+        .iter()
+        .map(|&u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+        .collect()
+}
+
+#[inline]
+fn von_mises_stress_mpa(s: [f64; 6]) -> f64 {
+    let [sxx, syy, szz, txy, tyz, txz] = s;
+    (0.5 * ((sxx - syy).powi(2)
+        + (syy - szz).powi(2)
+        + (szz - sxx).powi(2)
+        + 6.0 * (txy * txy + tyz * tyz + txz * txz)))
+        .max(0.0)
+        .sqrt()
+}
+
+#[inline]
+fn max_principal_stress_mpa(s: [f64; 6]) -> f64 {
+    let [sxx, syy, szz, sxy, syz, sxz] = s;
+    let p1 = sxy * sxy + sxz * sxz + syz * syz;
+    if p1 <= 1e-24 {
+        return sxx.max(syy).max(szz);
+    }
+    let q = (sxx + syy + szz) / 3.0;
+    let p2 = (sxx - q).powi(2) + (syy - q).powi(2) + (szz - q).powi(2) + 2.0 * p1;
+    let p = (p2 / 6.0).sqrt();
+    if !p.is_finite() || p <= 1e-18 {
+        return q;
+    }
+    let inv_p = p.recip();
+    let b00 = (sxx - q) * inv_p;
+    let b11 = (syy - q) * inv_p;
+    let b22 = (szz - q) * inv_p;
+    let b01 = sxy * inv_p;
+    let b02 = sxz * inv_p;
+    let b12 = syz * inv_p;
+    let det_b = b00 * (b11 * b22 - b12 * b12) - b01 * (b01 * b22 - b12 * b02)
+        + b02 * (b01 * b12 - b11 * b02);
+    let r = (0.5 * det_b).clamp(-1.0, 1.0);
+    let phi = r.acos() / 3.0;
+    q + 2.0 * p * phi.cos()
+}
+
+fn map_nodal_scalars_to_scene_bodies(
+    scene: &mut CadScene,
+    tet_nodes: &[[f64; 3]],
+    nodal_vals: &[f32],
+) {
+    if tet_nodes.is_empty() || nodal_vals.len() != tet_nodes.len() {
+        return;
+    }
+    for body in scene.bodies.values_mut() {
+        if !body.visible {
+            continue;
+        }
+        let mut v_scalars = Vec::with_capacity(body.mesh.welded_positions.len());
+        for &p in &body.mesh.welded_positions {
+            let mut best = [(f64::INFINITY, 0.0_f32); 3];
+            for (ni, &np) in tet_nodes.iter().enumerate() {
+                let d2 = (p[0] - np[0]).powi(2) + (p[1] - np[1]).powi(2) + (p[2] - np[2]).powi(2);
+                if d2 < best[2].0 {
+                    best[2] = (d2, nodal_vals[ni]);
+                    if best[2].0 < best[1].0 {
+                        best.swap(1, 2);
+                    }
+                    if best[1].0 < best[0].0 {
+                        best.swap(0, 1);
+                    }
+                }
+            }
+            let mut w_sum = 0.0_f64;
+            let mut v_sum = 0.0_f64;
+            for &(d2, val) in &best {
+                if d2.is_finite() {
+                    let w = 1.0 / (d2 + 1e-3);
+                    w_sum += w;
+                    v_sum += w * f64::from(val);
+                }
+            }
+            let mapped = if w_sum > 0.0 {
+                (v_sum / w_sum) as f32
+            } else {
+                0.0
+            };
+            v_scalars.push(mapped);
+        }
+        body.vertex_scalars = Some(v_scalars);
+    }
+}
+
+fn extract_face_boundary_box(scene: &CadScene, set_name: &str) -> Option<([f64; 3], [f64; 3])> {
+    let (face_idx, bid) = parse_face_set_name(set_name)?;
+    let body = scene.bodies.get(&bid)?;
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut has_pts = false;
+    for (tri, fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        if fid.index() != face_idx {
+            continue;
+        }
+        for &vi in tri {
+            if let Some(&p) = body.mesh.welded_positions.get(vi) {
+                has_pts = true;
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
                 }
             }
         }
-        if let Some((fmin, fmax)) = mesh_aabb(&face_pts) {
-            let max_span = (fmax[0] - fmin[0])
-                .max(fmax[1] - fmin[1])
-                .max(fmax[2] - fmin[2])
-                .max(1.0);
-            let tol = (max_span * 0.08).clamp(0.5, 4.0);
-            let mut selected = BTreeSet::new();
-            for (ni, &p) in nodes.iter().enumerate() {
-                if p[0] >= fmin[0] - tol
-                    && p[0] <= fmax[0] + tol
-                    && p[1] >= fmin[1] - tol
-                    && p[1] <= fmax[1] + tol
-                    && p[2] >= fmin[2] - tol
-                    && p[2] <= fmax[2] + tol
-                {
-                    selected.insert(ni);
-                }
+    }
+    has_pts.then_some((bmin, bmax))
+}
+
+fn select_boundary_nodes_with_box(
+    nodes: &[[f64; 3]],
+    set_name: &str,
+    is_fixed: bool,
+    face_box: Option<([f64; 3], [f64; 3])>,
+) -> BTreeSet<usize> {
+    // 1. Face-mapped boundary conditions: `"Face N (Body M)"` maps picked face bounds to mesh nodes.
+    if let Some((fmin, fmax)) = face_box {
+        let max_span = (fmax[0] - fmin[0])
+            .max(fmax[1] - fmin[1])
+            .max(fmax[2] - fmin[2])
+            .max(1.0);
+        let tol = (max_span * 0.08).clamp(0.5, 4.0);
+        let mut selected = BTreeSet::new();
+        for (ni, &p) in nodes.iter().enumerate() {
+            if p[0] >= fmin[0] - tol
+                && p[0] <= fmax[0] + tol
+                && p[1] >= fmin[1] - tol
+                && p[1] <= fmax[1] + tol
+                && p[2] >= fmin[2] - tol
+                && p[2] <= fmax[2] + tol
+            {
+                selected.insert(ni);
             }
-            if is_fixed && selected.len() < 3 {
-                let centroid = [
-                    0.5 * (fmin[0] + fmax[0]),
-                    0.5 * (fmin[1] + fmax[1]),
-                    0.5 * (fmin[2] + fmax[2]),
-                ];
-                let mut by_dist: Vec<(usize, f64)> = nodes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let d2 = (p[0] - centroid[0]).powi(2)
-                            + (p[1] - centroid[1]).powi(2)
-                            + (p[2] - centroid[2]).powi(2);
-                        (i, d2)
-                    })
-                    .collect();
-                by_dist.sort_by(|a, b| a.1.total_cmp(&b.1));
-                for (ni, _) in by_dist.into_iter().take(4) {
-                    selected.insert(ni);
-                }
+        }
+        if is_fixed && selected.len() < 3 {
+            let centroid = [
+                0.5 * (fmin[0] + fmax[0]),
+                0.5 * (fmin[1] + fmax[1]),
+                0.5 * (fmin[2] + fmax[2]),
+            ];
+            let mut by_dist: Vec<(usize, f64)> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let d2 = (p[0] - centroid[0]).powi(2)
+                        + (p[1] - centroid[1]).powi(2)
+                        + (p[2] - centroid[2]).powi(2);
+                    (i, d2)
+                })
+                .collect();
+            by_dist.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (ni, _) in by_dist.into_iter().take(4) {
+                selected.insert(ni);
             }
-            if !selected.is_empty() {
-                return selected;
-            }
+        }
+        if !selected.is_empty() {
+            return selected;
         }
     }
 
@@ -11527,7 +12155,12 @@ mod tests {
             [20.0, 30.0, 16.0], // Top face (Z=16)
         ];
         let set_name = format!("Face {face_idx} (Body 1)");
-        let mapped = select_boundary_nodes(&nodes, &set_name, true, &state.scene);
+        let mapped = select_boundary_nodes_with_box(
+            &nodes,
+            &set_name,
+            true,
+            extract_face_boundary_box(&state.scene, &set_name),
+        );
         assert!(mapped.contains(&2));
         assert!(mapped.contains(&3));
         assert!(mapped.contains(&4));
@@ -12266,6 +12899,95 @@ mod tests {
                 expected_cam.target[k]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fea_fp64_reactions_instant_fos_plot_switch_and_stress_probe() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+
+        let peak_vm = state.run_live_fea()?;
+        assert!(peak_vm.is_finite() && peak_vm > 0.0);
+
+        let reaction = state.sim_setup.total_reaction_n.ok_or_else(|| {
+            AppError::Render("missing total_reaction_n after run_live_fea".to_string())
+        })?;
+        assert!(reaction.iter().all(|v| v.is_finite()));
+
+        let balance_res = state.sim_setup.reaction_balance_residual_n.ok_or_else(|| {
+            AppError::Render("missing reaction_balance_residual_n after run_live_fea".to_string())
+        })?;
+        assert!(
+            balance_res.is_finite() && balance_res < 1e-4,
+            "expected reaction balance residual < 1e-4 N, got {balance_res}"
+        );
+
+        let min_fos = state
+            .sim_setup
+            .min_fos
+            .ok_or_else(|| AppError::Render("missing min_fos after run_live_fea".to_string()))?;
+        assert!(
+            min_fos.is_finite() && min_fos > 0.0,
+            "expected min_fos > 0.0, got {min_fos}"
+        );
+        assert!(state.sim_setup.last_fea_mesh.is_some());
+        assert!(state.sim_setup.last_fea_result.is_some());
+
+        let vm_scalars = state
+            .scene
+            .bodies
+            .values()
+            .find(|b| b.visible)
+            .and_then(|b| b.vertex_scalars.clone())
+            .ok_or_else(|| {
+                AppError::Render("missing initial Von Mises vertex_scalars".to_string())
+            })?;
+
+        // Switch plot mode to FactorOfSafety instantaneously without re-solving.
+        state.sim_setup.plot_mode = FeaPlotMode::FactorOfSafety;
+        state.apply_fea_post_settings();
+        assert_eq!(state.scene.fea_post.plot_mode, FeaPlotMode::FactorOfSafety);
+        let legend = state.scene.scalar_legend.as_ref().ok_or_else(|| {
+            AppError::Render("missing scalar_legend after FOS switch".to_string())
+        })?;
+        assert_eq!(legend.title, "FACTOR OF SAFETY");
+        assert_eq!(legend.unit, "FOS");
+
+        let fos_scalars = state
+            .scene
+            .bodies
+            .values()
+            .find(|b| b.visible)
+            .and_then(|b| b.vertex_scalars.clone())
+            .ok_or_else(|| AppError::Render("missing FOS vertex_scalars".to_string()))?;
+        assert_eq!(fos_scalars.len(), vm_scalars.len());
+        assert_ne!(
+            fos_scalars, vm_scalars,
+            "expected FactorOfSafety plot mode to remap body.vertex_scalars without re-solving"
+        );
+
+        // Probe exact barycentric stress at the mesh centroid.
+        let (bmin, bmax) = state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing scene bounding box for probe".to_string()))?;
+        let mid = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        let probe = state
+            .probe_stress_at_point(mid)
+            .ok_or_else(|| AppError::Render("probe_stress_at_point returned None".to_string()))?;
+        assert!(probe.von_mises_mpa.is_finite() && probe.von_mises_mpa >= 0.0);
+        assert!(probe.displacement_mag_mm.is_finite() && probe.displacement_mag_mm >= 0.0);
+        assert!(
+            probe
+                .factor_of_safety
+                .is_some_and(|f| f.is_finite() && f > 0.0)
+        );
+        assert_eq!(state.sim_setup.last_probe, Some(probe));
         Ok(())
     }
 }

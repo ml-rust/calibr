@@ -402,6 +402,12 @@ pub fn Viewport() -> Element {
                                 app.set_viewport_size(w, h);
                             }
                             app.pick_at(coords.x, coords.y);
+                            if app.sim_setup.probe_mode
+                                && app.sim_setup.last_fea_mesh.is_some()
+                                && let Some(hit) = app.last_pick_hits.first().copied()
+                            {
+                                let _ = app.probe_stress_at_point(hit.point);
+                            }
                             #[cfg(not(target_arch = "wasm32"))]
                             app.publish_activity(
                                 calibr_axp::ActorKind::Human,

@@ -37,7 +37,7 @@ cfdr = "0.1"
 clap = { workspace = true }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }
 kurbo = "0.13"
-matlr = "0.2"
+matlr = "0.3"
 numr = { workspace = true, features = ["wgpu", "wgpu-raw-interop"] }
 peniko = "0.6"
 png = { workspace = true }

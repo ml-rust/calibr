@@ -7,6 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+### Added
+
+- `calibr-sim`, `calibr-view`, `calibr-app`: add async FP64 structural FEA with cooperative cancellation, exact nodal reaction balance, Factor of Safety plot mode, ISO clipping, interactive 3D stress probe, h-adaptive convergence with singularity detection, and torque/bearing loads. Open Simulation Setup in the Sim workspace.
+- `calibr-features`, `calibr-app`: add direct B-Rep `ReplaceFace`, `KnifeImprint`, and tangential `MoveFace` ops, `WorkspaceProfile::Direct` with single-key shortcuts (`E/B/C/O/Q/X/K`), and face-selected move gizmos. Switch to the Direct profile from the top bar.
+- `calibr-study`, `calibr-app`: add parametric Design Study crate and panel with maximin Latin Hypercube DOE, constrained NSGA-II Pareto optimization, unit-normalized SLSQP, memoized CAD+FEA evaluation, and 1-click winning config apply. Click Design Study in the Sim workspace.
+- `calibr-view`, `calibr-app`: add `WorkspaceMode::Render`, progressive physically based BVH path tracer with smooth normals and thin-lens camera DOF, `matlr` 0.3 optical appearance bridge (`ior`, `transmission`, `clearcoat`, `anisotropy`), PNG export, and 360-degree turntable camera export. Switch to the Render tab.
+- `calibr-ergo`, `calibr-app`: add Ergonomic Analysis crate and panel with ANSUR II PCA manikins, 7-DOF coupled-limit arm IK, SAE J826 eyellipse and BVH sightline occlusion, RULA/REBA/NIOSH 1991 evaluators, Winter COM balance, exact `SceneBvh::closest_point` hand clearance, and 3D manikin overlays. Click Ergonomics in Inspect or Sim.
+
+### Changed
+
+- `workspace`: require `cadr 0.6.2`, `femr 0.4`, `solvr 0.6.2`, and `matlr 0.3`. Update local `.cargo/config.toml` or crates.io index before building.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

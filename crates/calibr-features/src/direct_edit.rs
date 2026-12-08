@@ -1,8 +1,10 @@
-//! Non-destructive direct-edit delta nodes (`MoveFace`, `OffsetFace`, `DeleteFace`) with PTN tracking.
+//! Non-destructive direct-edit delta nodes (`MoveFace`, `OffsetFace`, `DeleteFace`, `DraftFace`,
+//! `ReplaceFace`, `KnifeImprint`) with PTN tracking.
 
 use cadr::brep::{
-    BooleanOp, BrepError, EvolutionHistory, ExtrudeConfig, LocalRole, OriginFeature, Profile2d,
-    SurfaceKind,
+    BooleanOp, BrepError, BrepModel, EvolutionHistory, ExtrudeConfig, FaceId, LocalRole,
+    OriginFeature, Profile2d, SolidId, Surface, SurfaceKind, imprint_segment_on_face, move_faces,
+    replace_face,
 };
 use calibr_model::{EntityAnchor, FeatureId};
 use serde::{Deserialize, Serialize};
@@ -16,15 +18,16 @@ use crate::kernel::{
 use crate::spec::DraftSpec;
 
 const MIN_EDIT_MAG_MM: f64 = 1e-6;
+const DIRECT_EDIT_TOL_MM: f64 = 1e-6;
 
 /// Non-destructive direct-edit delta operation layered on top of a parametric solid body.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DirectEditOp {
-    /// Translate a resolved planar face along the face normal component of `delta_mm`.
+    /// Translate a resolved face by `delta_mm` (supporting both normal and tangential moves).
     MoveFace {
-        /// Persistent topological anchor resolving strictly to a planar face.
+        /// Persistent topological anchor resolving strictly to the face to move.
         target: EntityAnchor,
-        /// Desired 3D translation vector in millimeters; projected onto the face outward normal.
+        /// Desired 3D translation vector in millimeters.
         delta_mm: [f64; 3],
     },
     /// Offset a resolved face (`Plane`, `Cylinder`, `Sphere`, `Cone`, `Torus`, or `Nurbs`)
@@ -50,6 +53,25 @@ pub enum DirectEditOp {
         neutral_plane_origin: [f64; 3],
         /// Draft angle in degrees (`> 0` tapers inward along `pull_direction`).
         angle_deg: f64,
+    },
+    /// Replace a resolved face's supporting surface with a plane defined by
+    /// `plane_origin_mm` and `plane_normal`, re-solving incident vertices and edges.
+    ReplaceFace {
+        /// Persistent topological anchor resolving strictly to the face to replace.
+        target: EntityAnchor,
+        /// Point lying on the replacement plane in millimeters.
+        plane_origin_mm: [f64; 3],
+        /// Outward normal vector of the replacement plane (normalized before use).
+        plane_normal: [f64; 3],
+    },
+    /// Split a resolved planar face along the 3D line segment from `start_mm` to `end_mm`.
+    KnifeImprint {
+        /// Persistent topological anchor resolving strictly to a planar face.
+        target: EntityAnchor,
+        /// First 3D endpoint of the imprint line segment in millimeters.
+        start_mm: [f64; 3],
+        /// Second 3D endpoint of the imprint line segment in millimeters.
+        end_mm: [f64; 3],
     },
 }
 
@@ -102,22 +124,7 @@ pub fn apply_direct_edit(
             }
         }
         DirectEditOp::MoveFace { target, delta_mm } => {
-            if !delta_mm[0].is_finite() || !delta_mm[1].is_finite() || !delta_mm[2].is_finite() {
-                return Err(FeatureError::InvalidParameter(
-                    "MoveFace delta_mm contains non-finite coordinate".to_string(),
-                ));
-            }
-            let face_id = body.resolve_face_anchor(history_chain, target, feature)?;
-            let (profile, out_normal) = body.planar_face_profile(face_id)?;
-            let signed_dist = delta_mm[0] * out_normal[0]
-                + delta_mm[1] * out_normal[1]
-                + delta_mm[2] * out_normal[2];
-            if !signed_dist.is_finite() || signed_dist.abs() <= MIN_EDIT_MAG_MM {
-                return Err(FeatureError::InvalidParameter(format!(
-                    "MoveFace delta {delta_mm:?} has negligible component along face normal {out_normal:?}"
-                )));
-            }
-            apply_signed_face_offset(body, history_chain, face_id, &profile, signed_dist, origin)
+            apply_move_face(body, history_chain, target, *delta_mm, origin)
         }
         DirectEditOp::DeleteFace { target } => {
             let face_id = body.resolve_face_anchor(history_chain, target, feature)?;
@@ -131,17 +138,14 @@ pub fn apply_direct_edit(
                     origin,
                 );
             }
-            if let Some((out_solid, mut hist)) = body.delete_blend_face_and_heal(face_id, origin)? {
-                enrich_step_history(
-                    Some((body, history_chain)),
-                    None,
-                    &out_solid,
+            if let Some((out_solid, hist)) = body.delete_blend_face_and_heal(face_id, origin)? {
+                return enrich_and_validate_direct_edit(
+                    body,
+                    history_chain,
+                    out_solid,
+                    hist,
                     origin,
-                    HistoryRoleKind::DirectEdit,
-                    &mut hist,
-                )?;
-                out_solid.validate()?;
-                return Ok((out_solid, hist));
+                );
             }
             Err(FeatureError::UnsupportedFeature(format!(
                 "cannot heal surrounding geometry after deleting face {face_id:?}"
@@ -152,36 +156,244 @@ pub fn apply_direct_edit(
             pull_direction,
             neutral_plane_origin,
             angle_deg,
-        } => {
-            let face_id = body.resolve_face_anchor(history_chain, face_ref, feature)?;
-            let draft_spec = DraftSpec {
-                body: calibr_model::BodyId(0),
-                pull_direction: *pull_direction,
-                neutral_plane_origin_mm: *neutral_plane_origin,
-                neutral_face: None,
-                angle_deg: *angle_deg,
-                faces: Vec::new(),
-            };
-            let (out_solid, mut hist) = kernel_draft(
-                body,
-                &draft_spec,
-                *neutral_plane_origin,
-                *pull_direction,
-                &[face_id],
-                origin,
-            )?;
-            enrich_step_history(
-                Some((body, history_chain)),
-                None,
-                &out_solid,
-                origin,
-                HistoryRoleKind::DirectEdit,
-                &mut hist,
-            )?;
-            out_solid.validate()?;
-            Ok((out_solid, hist))
+        } => apply_draft_face(
+            body,
+            history_chain,
+            face_ref,
+            *pull_direction,
+            *neutral_plane_origin,
+            *angle_deg,
+            origin,
+        ),
+        DirectEditOp::ReplaceFace {
+            target,
+            plane_origin_mm,
+            plane_normal,
+        } => apply_replace_face(
+            body,
+            history_chain,
+            target,
+            *plane_origin_mm,
+            *plane_normal,
+            origin,
+        ),
+        DirectEditOp::KnifeImprint {
+            target,
+            start_mm,
+            end_mm,
+        } => apply_knife_imprint(body, history_chain, target, *start_mm, *end_mm, origin),
+    }
+}
+
+#[inline]
+fn is_finite_vec3(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn vec3_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn apply_move_face(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    target: &EntityAnchor,
+    delta_mm: [f64; 3],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !is_finite_vec3(delta_mm) {
+        return Err(FeatureError::InvalidParameter(
+            "MoveFace delta_mm contains non-finite coordinate".to_string(),
+        ));
+    }
+    let delta_norm = vec3_norm(delta_mm);
+    if !delta_norm.is_finite() || delta_norm <= MIN_EDIT_MAG_MM {
+        return Err(FeatureError::InvalidParameter(format!(
+            "MoveFace delta_mm must have norm > {MIN_EDIT_MAG_MM}, got {delta_mm:?}"
+        )));
+    }
+    let face_id = body.resolve_face_anchor(history_chain, target, FeatureId(origin.feature_id))?;
+    let mut model = body.model.clone();
+    match move_faces(
+        &mut model,
+        body.solid,
+        &[face_id],
+        delta_mm,
+        DIRECT_EDIT_TOL_MM,
+    ) {
+        Ok((new_solid, hist)) => {
+            finalize_direct_edit_solid(body, history_chain, model, new_solid, hist, origin)
+        }
+        Err(move_err) => {
+            if let Ok((profile, out_normal)) = body.planar_face_profile(face_id) {
+                let signed_dist = delta_mm[0] * out_normal[0]
+                    + delta_mm[1] * out_normal[1]
+                    + delta_mm[2] * out_normal[2];
+                if signed_dist.is_finite() && signed_dist.abs() > MIN_EDIT_MAG_MM {
+                    return apply_signed_face_offset(
+                        body,
+                        history_chain,
+                        face_id,
+                        &profile,
+                        signed_dist,
+                        origin,
+                    );
+                }
+            }
+            Err(FeatureError::Kernel(move_err))
         }
     }
+}
+
+fn apply_draft_face(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    face_ref: &EntityAnchor,
+    pull_direction: [f64; 3],
+    neutral_plane_origin: [f64; 3],
+    angle_deg: f64,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let face_id =
+        body.resolve_face_anchor(history_chain, face_ref, FeatureId(origin.feature_id))?;
+    let draft_spec = DraftSpec {
+        body: calibr_model::BodyId(0),
+        pull_direction,
+        neutral_plane_origin_mm: neutral_plane_origin,
+        neutral_face: None,
+        angle_deg,
+        faces: Vec::new(),
+    };
+    let (out_solid, hist) = kernel_draft(
+        body,
+        &draft_spec,
+        neutral_plane_origin,
+        pull_direction,
+        &[face_id],
+        origin,
+    )?;
+    enrich_and_validate_direct_edit(body, history_chain, out_solid, hist, origin)
+}
+
+fn apply_replace_face(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    target: &EntityAnchor,
+    plane_origin_mm: [f64; 3],
+    plane_normal: [f64; 3],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !is_finite_vec3(plane_origin_mm) {
+        return Err(FeatureError::InvalidParameter(
+            "ReplaceFace plane_origin_mm contains non-finite coordinate".to_string(),
+        ));
+    }
+    if !is_finite_vec3(plane_normal) {
+        return Err(FeatureError::InvalidParameter(
+            "ReplaceFace plane_normal contains non-finite coordinate".to_string(),
+        ));
+    }
+    let norm = vec3_norm(plane_normal);
+    if !norm.is_finite() || norm <= MIN_EDIT_MAG_MM {
+        return Err(FeatureError::InvalidParameter(format!(
+            "ReplaceFace plane_normal must be non-zero, got {plane_normal:?}"
+        )));
+    }
+    let unit_normal = [
+        plane_normal[0] / norm,
+        plane_normal[1] / norm,
+        plane_normal[2] / norm,
+    ];
+    let face_id = body.resolve_face_anchor(history_chain, target, FeatureId(origin.feature_id))?;
+    let face_sense = body
+        .model
+        .faces
+        .get(face_id)
+        .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {face_id:?}")))?
+        .sense;
+    let surf_normal = if face_sense {
+        unit_normal
+    } else {
+        [-unit_normal[0], -unit_normal[1], -unit_normal[2]]
+    };
+    let target_surface = Surface::plane(plane_origin_mm, surf_normal)?;
+    let mut model = body.model.clone();
+    let (new_solid, hist) = replace_face(
+        &mut model,
+        body.solid,
+        face_id,
+        target_surface,
+        DIRECT_EDIT_TOL_MM,
+    )?;
+    finalize_direct_edit_solid(body, history_chain, model, new_solid, hist, origin)
+}
+
+fn apply_knife_imprint(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    target: &EntityAnchor,
+    start_mm: [f64; 3],
+    end_mm: [f64; 3],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    if !is_finite_vec3(start_mm) || !is_finite_vec3(end_mm) {
+        return Err(FeatureError::InvalidParameter(
+            "KnifeImprint endpoints contain non-finite coordinates".to_string(),
+        ));
+    }
+    let seg_len = vec3_norm([
+        end_mm[0] - start_mm[0],
+        end_mm[1] - start_mm[1],
+        end_mm[2] - start_mm[2],
+    ]);
+    if !seg_len.is_finite() || seg_len <= MIN_EDIT_MAG_MM {
+        return Err(FeatureError::InvalidParameter(format!(
+            "KnifeImprint segment length must exceed {MIN_EDIT_MAG_MM}, got {seg_len}"
+        )));
+    }
+    let face_id = body.resolve_face_anchor(history_chain, target, FeatureId(origin.feature_id))?;
+    let mut model = body.model.clone();
+    let (new_solid, _split_faces, hist) = imprint_segment_on_face(
+        &mut model,
+        body.solid,
+        face_id,
+        start_mm,
+        end_mm,
+        DIRECT_EDIT_TOL_MM,
+    )?;
+    finalize_direct_edit_solid(body, history_chain, model, new_solid, hist, origin)
+}
+
+fn enrich_and_validate_direct_edit(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    out_solid: KernelSolid,
+    mut hist: EvolutionHistory,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    enrich_step_history(
+        Some((body, history_chain)),
+        None,
+        &out_solid,
+        origin,
+        HistoryRoleKind::DirectEdit,
+        &mut hist,
+    )?;
+    out_solid.validate()?;
+    Ok((out_solid, hist))
+}
+
+fn finalize_direct_edit_solid(
+    body: &KernelSolid,
+    history_chain: &[EvolutionHistory],
+    model: BrepModel,
+    new_solid: SolidId,
+    hist: EvolutionHistory,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let out_solid = KernelSolid::new(model, new_solid)?;
+    enrich_and_validate_direct_edit(body, history_chain, out_solid, hist, origin)
 }
 
 fn build_signed_delta_solid(
@@ -211,7 +423,7 @@ fn build_signed_delta_solid(
 fn apply_signed_face_offset(
     body: &KernelSolid,
     history_chain: &[EvolutionHistory],
-    face_id: cadr::brep::FaceId,
+    face_id: FaceId,
     profile: &Profile2d,
     signed_dist: f64,
     origin: OriginFeature,
@@ -228,28 +440,19 @@ fn apply_signed_face_offset(
 
     let (out_solid, mut bool_hist) = kernel_boolean(body, &delta_solid, op)?;
     retarget_direct_edit_history(&mut bool_hist, &out_solid, face_id, delta_cap_fid);
-    enrich_step_history(
-        Some((body, history_chain)),
-        None,
-        &out_solid,
-        origin,
-        HistoryRoleKind::DirectEdit,
-        &mut bool_hist,
-    )?;
-    out_solid.validate()?;
-    Ok((out_solid, bool_hist))
+    enrich_and_validate_direct_edit(body, history_chain, out_solid, bool_hist, origin)
 }
 
 fn apply_delete_face_heal(
     body: &KernelSolid,
     history_chain: &[EvolutionHistory],
-    face_id: cadr::brep::FaceId,
+    face_id: FaceId,
     profile: &Profile2d,
     signed_offset: f64,
     origin: OriginFeature,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
     let (delta_solid, _, op, _) = build_signed_delta_solid(profile, signed_offset, origin)?;
-    let (out_solid, mut bool_hist) = match kernel_boolean(body, &delta_solid, op) {
+    let (out_solid, bool_hist) = match kernel_boolean(body, &delta_solid, op) {
         Ok(res) => res,
         Err(FeatureError::NonManifold(_) | FeatureError::Kernel(_)) => {
             return Err(FeatureError::UnsupportedFeature(format!(
@@ -267,22 +470,13 @@ fn apply_delete_face_heal(
         )));
     }
 
-    enrich_step_history(
-        Some((body, history_chain)),
-        None,
-        &out_solid,
-        origin,
-        HistoryRoleKind::DirectEdit,
-        &mut bool_hist,
-    )?;
-    out_solid.validate()?;
-    Ok((out_solid, bool_hist))
+    enrich_and_validate_direct_edit(body, history_chain, out_solid, bool_hist, origin)
 }
 
 fn apply_cylindrical_face_offset(
     body: &KernelSolid,
     history_chain: &[EvolutionHistory],
-    face_id: cadr::brep::FaceId,
+    face_id: FaceId,
     delta_radius: f64,
     origin: OriginFeature,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
@@ -373,16 +567,7 @@ fn apply_cylindrical_face_offset(
 
     let (out_solid, mut bool_hist) = kernel_boolean(body, &delta_solid, bool_op)?;
     retarget_direct_edit_history(&mut bool_hist, &out_solid, face_id, delta_cyl_fid);
-    enrich_step_history(
-        Some((body, history_chain)),
-        None,
-        &out_solid,
-        origin,
-        HistoryRoleKind::DirectEdit,
-        &mut bool_hist,
-    )?;
-    out_solid.validate()?;
-    Ok((out_solid, bool_hist))
+    enrich_and_validate_direct_edit(body, history_chain, out_solid, bool_hist, origin)
 }
 
 #[cfg(test)]
@@ -659,6 +844,102 @@ mod tests {
             spindle_err,
             Err(FeatureError::Kernel(BrepError::SelfIntersectingOffset(_)))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn tangential_move_face_preserves_exact_volume() -> Result<(), Box<dyn std::error::Error>> {
+        let orig1 = OriginFeature::new(1, 0);
+        let (box_solid, hist1) = make_box_solid(orig1, [0.0, 0.0], [40.0, 20.0], 0.0, 10.0)?;
+        let cap_ref = PersistentRef::root(orig1, EntityKind::Face, LocalRole::CapEnd { index: 0 });
+        let anchor = EntityAnchor::from_persistent_ref(cap_ref);
+
+        let (sheared, hist2) = apply_direct_edit(
+            &box_solid,
+            std::slice::from_ref(&hist1),
+            &DirectEditOp::MoveFace {
+                target: anchor.clone(),
+                delta_mm: [5.0, 0.0, 0.0],
+            },
+            OriginFeature::new(2, 0),
+        )?;
+        sheared.validate()?;
+        assert_eq!(sheared.topology_counts(), (8, 12, 6));
+        let vol = sheared.mass_properties(1.0)?.volume;
+        assert!(
+            (vol - 8000.0).abs() < 1e-3,
+            "expected tangential move volume 8000.0, got {vol}"
+        );
+
+        let chain2 = [hist1, hist2];
+        let res =
+            PtnResolver::new().resolve_face_anchor_in_model(&sheared.model, &chain2, &anchor)?;
+        assert!(res.is_resolved());
+        Ok(())
+    }
+
+    #[test]
+    fn replace_face_tilted_plane_exact_trapezoid_volume() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let orig1 = OriginFeature::new(1, 0);
+        let (box_solid, hist1) = make_box_solid(orig1, [0.0, 0.0], [40.0, 20.0], 0.0, 10.0)?;
+        let cap_ref = PersistentRef::root(orig1, EntityKind::Face, LocalRole::CapEnd { index: 0 });
+        let anchor = EntityAnchor::from_persistent_ref(cap_ref);
+
+        // Plane z(x) = 10 + 0.1 * x => z(0) = 10, z(40) = 14.
+        // Exact trapezoidal prism volume = 40 * 20 * (10 + 14) / 2 = 9600.0 mm^3.
+        let expected_vol = 40.0 * 20.0 * 0.5 * (10.0 + 14.0);
+        let (replaced, hist2) = apply_direct_edit(
+            &box_solid,
+            std::slice::from_ref(&hist1),
+            &DirectEditOp::ReplaceFace {
+                target: anchor.clone(),
+                plane_origin_mm: [0.0, 0.0, 10.0],
+                plane_normal: [-0.1, 0.0, 1.0],
+            },
+            OriginFeature::new(2, 0),
+        )?;
+        replaced.validate()?;
+        assert_eq!(replaced.topology_counts(), (8, 12, 6));
+        let vol = replaced.mass_properties(1.0)?.volume;
+        assert!(
+            (vol - expected_vol).abs() < 1e-3,
+            "expected trapezoid volume {expected_vol}, got {vol}"
+        );
+
+        let chain2 = [hist1, hist2];
+        let res =
+            PtnResolver::new().resolve_face_anchor_in_model(&replaced.model, &chain2, &anchor)?;
+        assert!(res.is_resolved());
+        Ok(())
+    }
+
+    #[test]
+    fn knife_imprint_splits_face_into_two_manifold_regions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let orig1 = OriginFeature::new(1, 0);
+        let (box_solid, hist1) = make_box_solid(orig1, [0.0, 0.0], [40.0, 20.0], 0.0, 10.0)?;
+        assert_eq!(box_solid.face_ids().len(), 6);
+        let cap_ref = PersistentRef::root(orig1, EntityKind::Face, LocalRole::CapEnd { index: 0 });
+        let anchor = EntityAnchor::from_persistent_ref(cap_ref);
+
+        let (imprinted, _hist2) = apply_direct_edit(
+            &box_solid,
+            std::slice::from_ref(&hist1),
+            &DirectEditOp::KnifeImprint {
+                target: anchor,
+                start_mm: [20.0, 0.0, 10.0],
+                end_mm: [20.0, 20.0, 10.0],
+            },
+            OriginFeature::new(2, 0),
+        )?;
+        imprinted.validate()?;
+        assert_eq!(imprinted.face_ids().len(), 7);
+        let vol = imprinted.mass_properties(1.0)?.volume;
+        assert!(
+            (vol - 8000.0).abs() < 1e-3,
+            "expected imprinted box volume 8000.0, got {vol}"
+        );
         Ok(())
     }
 }

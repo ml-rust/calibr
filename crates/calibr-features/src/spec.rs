@@ -1595,6 +1595,34 @@ pub fn parse_feature_op(
                 },
             })
         }
+        "replace_face" => {
+            let target_str = req_string(decl, &["face", "target"])?;
+            let target = parse_entity_anchor(&target_str, EntityKindDto::Face)?;
+            let plane_origin_mm = req_len_vec3(decl, params, &["plane_origin", "origin"])?;
+            let plane_normal = req_dir_vec3(decl, params, &["plane_normal", "normal"])?;
+            Ok(FeatureOp::DirectEdit {
+                target_body: default_body,
+                op: DirectEditOp::ReplaceFace {
+                    target,
+                    plane_origin_mm,
+                    plane_normal,
+                },
+            })
+        }
+        "knife_imprint" | "imprint" => {
+            let target_str = req_string(decl, &["face", "target"])?;
+            let target = parse_entity_anchor(&target_str, EntityKindDto::Face)?;
+            let start_mm = req_len_vec3(decl, params, &["start", "p0"])?;
+            let end_mm = req_len_vec3(decl, params, &["end", "p1"])?;
+            Ok(FeatureOp::DirectEdit {
+                target_body: default_body,
+                op: DirectEditOp::KnifeImprint {
+                    target,
+                    start_mm,
+                    end_mm,
+                },
+            })
+        }
         "loft_surface" | "surface_loft" => parse_loft_surface_op(decl, params, default_body),
         "sweep_surface" | "surface_sweep" => parse_sweep_surface_op(decl, params, default_body),
         "boundary_surface" | "fill_surface" => {

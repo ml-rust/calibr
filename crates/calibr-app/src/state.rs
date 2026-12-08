@@ -4640,12 +4640,18 @@ impl StudioState {
 
     /// Saves the canonical `.calibr` CST document to `path`, clearing the dirty flag.
     ///
+    /// Uses crash-safe atomic temporary-file replacement on non-WASM targets so an
+    /// interrupted write never leaves a truncated `.calibr` file on disk.
+    ///
     /// # Errors
     ///
     /// Returns [`AppError::StdIo`] if writing to disk fails.
     pub fn save_document(&mut self, path: &Path) -> Result<usize, AppError> {
         self.ensure_history_seeded();
         let src = self.history.doc.to_text();
+        #[cfg(not(target_arch = "wasm32"))]
+        calibr::model::write_atomic_str(path, &src)?;
+        #[cfg(target_arch = "wasm32")]
         std::fs::write(path, src.as_bytes())?;
         self.history.mark_saved(Some(path.to_path_buf()));
         self.baseline_doc = self.history.doc.clone();

@@ -17,6 +17,7 @@ mod meta_tools;
 mod provider;
 #[cfg(not(target_arch = "wasm32"))]
 mod review;
+mod sanitize;
 #[cfg(not(target_arch = "wasm32"))]
 mod server;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -60,12 +61,16 @@ pub use llm::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use meta_tools::{ArtifactSlice, CalibrAxpHost};
 #[cfg(not(target_arch = "wasm32"))]
-pub use provider::{CALIBR_CAPABILITY_NAMES, all_calibr_capabilities, build_calibr_provider};
+pub use provider::{
+    CALIBR_CAPABILITY_NAMES, PathConfinement, all_calibr_capabilities, build_calibr_provider,
+    build_calibr_provider_with_roots, resolve_workspace_input_path, resolve_workspace_output_path,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use review::{
     DrawingFinding, DrawingFindingCategory, DrawingFindingSeverity, DrawingReviewReport,
     RebuildIssue, SketchIssue, ToolingReviewReport, TutorDiagnosisReport, audit_hygiene,
     diagnose_model, review_drawing, review_mold_tooling,
 };
+pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{build_automation_router, build_loopback_router};
+pub use server::{MAX_AXP_HTTP_BODY_BYTES, build_automation_router, build_loopback_router};

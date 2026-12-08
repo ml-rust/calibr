@@ -151,7 +151,75 @@ fn parse_pull_dir(params: &Value) -> Result<[f64; 3], AxpError> {
     Ok(out)
 }
 
-fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
+/// Optional separate filesystem confinement roots for read and write AXP capabilities.
+///
+/// When either root is `None`, the corresponding capability falls back to the active
+/// AXP session's workspace root.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathConfinement {
+    /// Optional root directory confining read capabilities (`calibr.io.import`, `calibr.fs.list_files`).
+    pub read_root: Option<PathBuf>,
+    /// Optional root directory confining write capabilities
+    /// (`calibr.io.export`, `calibr.drawing.generate`, `calibr.cam.generate`).
+    pub write_root: Option<PathBuf>,
+}
+
+/// Validates incoming JSON `params` against a capability's declared JSON Schema `input_schema`.
+///
+/// When `input_schema` is an object schema with `"additionalProperties": false` or omitted,
+/// rejects any unexpected key with [`AxpError::InvalidParams`] naming the unknown key(s).
+pub(crate) fn validate_params_against_schema(
+    capability_name: &str,
+    params: &Value,
+    input_schema: &Value,
+) -> Result<(), AxpError> {
+    if input_schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Ok(());
+    }
+    if params.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = params.as_object() else {
+        return Err(AxpError::InvalidParams {
+            reason: format!("capability `{capability_name}` expects a JSON object for params"),
+        });
+    };
+    let allow_additional = input_schema
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if allow_additional {
+        return Ok(());
+    }
+    let allowed = input_schema.get("properties").and_then(Value::as_object);
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .filter(|k| allowed.is_none_or(|props| !props.contains_key(*k)))
+        .map(String::as_str)
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(AxpError::InvalidParams {
+            reason: format!(
+                "capability `{capability_name}` received unknown parameter(s): {}",
+                unknown.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_confined_path(root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || raw.ends_with('/')
+        || (cfg!(windows) && raw.ends_with('\\'))
+    {
+        return Err(AxpError::WorkspaceViolation {
+            path: PathBuf::from(raw),
+        });
+    }
+
     let candidate = Path::new(raw);
     if candidate
         .components()
@@ -162,13 +230,26 @@ fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<Pat
         });
     }
 
-    let canonical_root =
-        std::fs::canonicalize(workspace_root).map_err(|_| AxpError::WorkspaceViolation {
-            path: workspace_root.to_path_buf(),
-        })?;
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| AxpError::WorkspaceViolation {
+        path: root.to_path_buf(),
+    })?;
 
     let resolved = if candidate.is_absolute() {
-        candidate.to_path_buf()
+        let mut out = PathBuf::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+                Component::RootDir => out.push(Component::RootDir.as_os_str()),
+                Component::CurDir => {}
+                Component::Normal(part) => out.push(part),
+                Component::ParentDir => {
+                    return Err(AxpError::WorkspaceViolation {
+                        path: candidate.to_path_buf(),
+                    });
+                }
+            }
+        }
+        out
     } else {
         let mut out = canonical_root.clone();
         for comp in candidate.components() {
@@ -177,7 +258,7 @@ fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<Pat
                 Component::Normal(part) => out.push(part),
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(AxpError::WorkspaceViolation {
-                        path: workspace_root.join(candidate),
+                        path: root.join(candidate),
                     });
                 }
             }
@@ -187,13 +268,22 @@ fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<Pat
 
     let mut ancestor = resolved.as_path();
     let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    while std::fs::symlink_metadata(ancestor).is_err() {
-        if let Some(name) = ancestor.file_name() {
-            tail.push(name);
-        }
-        match ancestor.parent() {
-            Some(parent) => ancestor = parent,
-            None => {
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(AxpError::WorkspaceViolation { path: resolved });
+                };
+                tail.push(name);
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => {
+                        return Err(AxpError::WorkspaceViolation { path: resolved });
+                    }
+                }
+            }
+            Err(_) => {
                 return Err(AxpError::WorkspaceViolation { path: resolved });
             }
         }
@@ -207,13 +297,25 @@ fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<Pat
         canonical_resolved.push(part);
     }
 
-    if !canonical_resolved.starts_with(&canonical_root) {
+    if !canonical_resolved.starts_with(&canonical_root) || canonical_resolved == canonical_root {
         return Err(AxpError::WorkspaceViolation {
             path: candidate.to_path_buf(),
         });
     }
 
     Ok(canonical_resolved)
+}
+
+/// Resolves a write target path confined inside `write_root`, rejecting `..` traversal,
+/// out-of-root absolute paths, and symlink escapes (including for not-yet-created files).
+pub fn resolve_workspace_output_path(write_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
+    resolve_confined_path(write_root, raw)
+}
+
+/// Resolves a read target path confined inside `read_root`, rejecting `..` traversal,
+/// out-of-root absolute paths, and symlink escapes.
+pub fn resolve_workspace_input_path(read_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
+    resolve_confined_path(read_root, raw)
 }
 
 fn extract_feature_params(params: &Value, ignored: &[&str]) -> BTreeMap<String, String> {
@@ -235,16 +337,65 @@ fn extract_feature_params(params: &Value, ignored: &[&str]) -> BTreeMap<String, 
     map
 }
 
-/// Builds the in-process `"calibr"` [`Provider`] wired to `engine`.
+macro_rules! register_cap {
+    (
+        $builder:ident,
+        $name:expr,
+        $desc:expr,
+        $sig:expr,
+        $in_schema:expr,
+        $out_schema:expr,
+        $ann:expr,
+        move |$params:pat_param, $ctx:pat_param| $body:block
+    ) => {{
+        let cap_name: &'static str = $name;
+        let schema: Value = $in_schema;
+        let schema_for_check = schema.clone();
+        $builder = $builder.capability_with_meta(
+            cap_name,
+            $desc,
+            $sig,
+            schema,
+            $out_schema,
+            $ann,
+            move |__params, __ctx| {
+                let fut: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<InProcessOutput, AxpError>> + Send>,
+                > = match validate_params_against_schema(cap_name, __params, &schema_for_check) {
+                    Err(err) => Box::pin(async move { Err(err) }),
+                    Ok(()) => {
+                        let $params = __params;
+                        let $ctx = __ctx;
+                        $body
+                    }
+                };
+                fut
+            },
+        );
+    }};
+}
+
+/// Builds the in-process `"calibr"` [`Provider`] wired to `engine` using the session
+/// workspace root for both read and write capabilities.
 pub fn build_calibr_provider(
     engine: CadSessionEngine,
+) -> Result<Arc<dyn Provider>, CalibrAxpError> {
+    build_calibr_provider_with_roots(engine, PathConfinement::default())
+}
+
+/// Builds the in-process `"calibr"` [`Provider`] wired to `engine` with optional separate
+/// `read_root` and `write_root` path confinement overrides.
+pub fn build_calibr_provider_with_roots(
+    engine: CadSessionEngine,
+    confinement: PathConfinement,
 ) -> Result<Arc<dyn Provider>, CalibrAxpError> {
     let mut builder = InProcessProvider::builder("calibr");
 
     // 1. calibr.review.drawing (Pro Wedge #1)
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.review.drawing",
             "Check active 2D drawing annotations, hole callouts, and title block against the 3D model",
             "calibr.review.drawing(): DrawingReviewReport",
@@ -265,14 +416,15 @@ pub fn build_calibr_provider(
                     let report = eng.review_drawing().await;
                     InProcessOutput::json(&report)
                 })
-            },
+            }
         );
     }
 
     // 1b. calibr.review.tooling
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.review.tooling",
             "Inspect surface continuity, mold draft angles, undercuts, parting lines, and optional STEP AP242 export",
             "calibr.review.tooling(pull_dir?: number[3], min_draft_deg?: number, export_step?: boolean): ToolingReviewReport",
@@ -360,14 +512,15 @@ pub fn build_calibr_provider(
                     eng.publish_tooling_review(&report);
                     InProcessOutput::json(&report)
                 })
-            },
+            }
         );
     }
 
     // 2. calibr.tutor.diagnose (Student Wedge #1)
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.tutor.diagnose",
             "Inspect sketch DOF, constraint conflicts, and feature rebuild errors with repair patch",
             "calibr.tutor.diagnose(): TutorDiagnosisReport",
@@ -394,14 +547,15 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&report)
                 })
-            },
+            }
         );
     }
 
     // 3. calibr.hygiene.audit
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.hygiene.audit",
             "Audit B-Rep manifold topology, DFM wall or draft warnings, and unnamed features",
             "calibr.hygiene.audit(): CadHygieneReport",
@@ -426,14 +580,15 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&report)
                 })
-            },
+            }
         );
     }
 
     // 4. calibr.view.screenshot
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.view.screenshot",
             "Capture a viewport PNG snapshot and store it as a content-addressed AXP artifact",
             "calibr.view.screenshot(width?: integer, height?: integer): ArtifactMeta",
@@ -479,14 +634,15 @@ pub fn build_calibr_provider(
                         "height": height,
                     }))
                 })
-            },
+            }
         );
     }
 
     // 4b. calibr.view.camera
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.view.camera",
             "Adjust the 3D viewport camera via standard view preset, relative orbit, zoom factor, or body focus",
             "calibr.view.camera(preset?: string, orbit_yaw_deg?: number, orbit_pitch_deg?: number, zoom_factor?: number, focus_body_id?: integer, reason?: string): CameraCommandResult",
@@ -537,14 +693,15 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
                 })
-            },
+            }
         );
     }
 
     // 5. calibr.param.set
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.param.set",
             "Set or update a named parametric expression with dry-run diff and revision check",
             "calibr.param.set(name: string, value: string): CommitOutcome",
@@ -585,14 +742,15 @@ pub fn build_calibr_provider(
                         .with_undo_token(outcome.undo_token);
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 6. calibr.doc.undo
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.doc.undo",
             "Revert the most recent committed parametric edit from the session history stack",
             "calibr.doc.undo(): UndoResult",
@@ -614,14 +772,15 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 7. calibr.doc.redo
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.doc.redo",
             "Reapply the last reverted parametric edit from the session redo stack",
             "calibr.doc.redo(): RedoResult",
@@ -643,14 +802,15 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 8. calibr.feature.extrude
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.feature.extrude",
             "Insert a linear solid extrusion feature from a profile and distance expression",
             "calibr.feature.extrude(name: string, distance: string, body_id?: integer): CommitOutcome",
@@ -691,14 +851,15 @@ pub fn build_calibr_provider(
                         .with_revision(outcome.revision_tag)
                         .with_undo_token(outcome.undo_token))
                 })
-            },
+            }
         );
     }
 
     // 9. calibr.feature.hole
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.feature.hole",
             "Insert a drilled, counterbored, or countersunk hole feature on a target body",
             "calibr.feature.hole(name: string, diameter: string, body_id?: integer): CommitOutcome",
@@ -739,14 +900,15 @@ pub fn build_calibr_provider(
                         .with_revision(outcome.revision_tag)
                         .with_undo_token(outcome.undo_token))
                 })
-            },
+            }
         );
     }
 
     // 10. calibr.feature.fillet
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.feature.fillet",
             "Insert a rolling-ball edge fillet feature with a target radius on a solid body",
             "calibr.feature.fillet(name: string, radius: string, body_id?: integer): CommitOutcome",
@@ -787,14 +949,15 @@ pub fn build_calibr_provider(
                         .with_revision(outcome.revision_tag)
                         .with_undo_token(outcome.undo_token))
                 })
-            },
+            }
         );
     }
 
     // 11. calibr.sim.fea
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.sim.fea",
             "Run linear static tetrahedral finite-element analysis with progress reporting",
             "calibr.sim.fea(body_id?: integer, target_edge_mm?: number, load_newtons?: number): FeaSummary",
@@ -827,14 +990,16 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&summary)
                 })
-            },
+            }
         );
     }
 
     // 12. calibr.io.export
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        let write_root_override = confinement.write_root.clone();
+        register_cap!(
+            builder,
             "calibr.io.export",
             "Export all evaluated solid bodies (or a specific body_id) to STL, OBJ, 3MF, or STEP inside workspace",
             "calibr.io.export(format: string, path: string, body_id?: integer): ExportResult",
@@ -852,13 +1017,16 @@ pub fn build_calibr_provider(
             read_only_annotations(),
             move |params, ctx| {
                 let eng = eng.clone();
+                let write_root_override = write_root_override.clone();
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let format = required_string(&params_owned, "format")?.to_owned();
                     let raw_path = required_string(&params_owned, "path")?.to_owned();
                     let body_id = optional_u64(&params_owned, "body_id");
-                    let output_path =
-                        resolve_workspace_output_path(ctx.workspace.root(), &raw_path)?;
+                    let write_root = write_root_override
+                        .as_deref()
+                        .unwrap_or_else(|| ctx.workspace.root());
+                    let output_path = resolve_workspace_output_path(write_root, &raw_path)?;
                     let summary = eng
                         .export_file(&format, &output_path, body_id)
                         .await
@@ -875,14 +1043,15 @@ pub fn build_calibr_provider(
                         "watertight": summary.watertight,
                     }))
                 })
-            },
+            }
         );
     }
 
     // 13. calibr.doc.reset (destructive — requires explicit approval)
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.doc.reset",
             "Clear all model features and history after explicit caller approval",
             "calibr.doc.reset(): ResetResult",
@@ -932,14 +1101,15 @@ pub fn build_calibr_provider(
                         })),
                     }
                 })
-            },
+            }
         );
     }
 
     // 14. calibr.doc.apply_cst
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.doc.apply_cst",
             "Parse and evaluate a full .calibr CST document with optional dry-run preview and undoable commit",
             "calibr.doc.apply_cst(cst: string, dry_run?: boolean): ApplyCstResult",
@@ -976,14 +1146,15 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 15. calibr.doc.history
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.doc.history",
             "Return the feature tree, parameter table, active item metadata, and undo/redo depth",
             "calibr.doc.history(): DocumentHistory",
@@ -996,14 +1167,15 @@ pub fn build_calibr_provider(
                     let history = eng.document_history().await;
                     InProcessOutput::json(&history)
                 })
-            },
+            }
         );
     }
 
     // 16. calibr.material.assign
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.material.assign",
             "List or assign a matlr engineering solid preset and recalculate body mass properties",
             "calibr.material.assign(preset: string, body_id?: integer): MaterialAssignResult",
@@ -1034,14 +1206,15 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 17. calibr.assembly.mate
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.assembly.mate",
             "Create and solve a 3D assembly mate (coincident, concentric, distance, parallel, perpendicular) and report DOF",
             "calibr.assembly.mate(part_a: string, part_b: string, mate_kind: string, offset_mm?: number): AssemblyMateResult",
@@ -1076,14 +1249,15 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 18. calibr.assembly.interference
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.assembly.interference",
             "Run exact B-Rep clearance and volumetric interference checks across active bodies",
             "calibr.assembly.interference(): InterferenceSummary",
@@ -1099,14 +1273,15 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
                 })
-            },
+            }
         );
     }
 
     // 19. calibr.sim.cfd
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.sim.cfd",
             "Run cfdr fluid analysis (pipe 1D network, aero VLM, or thermal LBM) on active model bounds",
             "calibr.sim.cfd(mode?: string, inlet_velocity_m_s?: number, fluid?: string): CfdSummary",
@@ -1134,14 +1309,15 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
                 })
-            },
+            }
         );
     }
 
     // 20. calibr.sim.mbd
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        register_cap!(
+            builder,
             "calibr.sim.mbd",
             "Run calibr-mbd rigid-body dynamics simulation on active evaluated bodies",
             "calibr.sim.mbd(duration_s?: number, gravity_m_s2?: number): MbdSummary",
@@ -1166,14 +1342,16 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
                 })
-            },
+            }
         );
     }
 
     // 21. calibr.drawing.generate
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        let write_root_override = confinement.write_root.clone();
+        register_cap!(
+            builder,
             "calibr.drawing.generate",
             "Project orthographic and isometric 2D views with title block and optional SVG/DXF/PDF export",
             "calibr.drawing.generate(title?: string, format?: string, path?: string): DrawingGenerateResult",
@@ -1190,12 +1368,16 @@ pub fn build_calibr_provider(
             mutating_annotations(true),
             move |params, ctx| {
                 let eng = eng.clone();
+                let write_root_override = write_root_override.clone();
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let title = optional_str(&params_owned, "title").map(str::to_owned);
                     let format = optional_str(&params_owned, "format").map(str::to_owned);
+                    let write_root = write_root_override
+                        .as_deref()
+                        .unwrap_or_else(|| ctx.workspace.root());
                     let output_path = match optional_str(&params_owned, "path") {
-                        Some(raw) => Some(resolve_workspace_output_path(ctx.workspace.root(), raw)?),
+                        Some(raw) => Some(resolve_workspace_output_path(write_root, raw)?),
                         None => None,
                     };
                     let res = eng
@@ -1212,14 +1394,16 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 22. calibr.cam.generate
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        let write_root_override = confinement.write_root.clone();
+        register_cap!(
+            builder,
             "calibr.cam.generate",
             "Generate 2.5D roughing and 3-axis finishing CNC toolpaths and optional Fanuc G-code .nc output",
             "calibr.cam.generate(tool_diameter_mm?: number, stepdown_mm?: number, feed_mm_min?: number, path?: string): CamGenerateResult",
@@ -1237,13 +1421,17 @@ pub fn build_calibr_provider(
             read_only_annotations(),
             move |params, ctx| {
                 let eng = eng.clone();
+                let write_root_override = write_root_override.clone();
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let tool_d = optional_f64(&params_owned, "tool_diameter_mm");
                     let stepdown = optional_f64(&params_owned, "stepdown_mm");
                     let feed = optional_f64(&params_owned, "feed_mm_min");
+                    let write_root = write_root_override
+                        .as_deref()
+                        .unwrap_or_else(|| ctx.workspace.root());
                     let output_path = match optional_str(&params_owned, "path") {
-                        Some(raw) => Some(resolve_workspace_output_path(ctx.workspace.root(), raw)?),
+                        Some(raw) => Some(resolve_workspace_output_path(write_root, raw)?),
                         None => None,
                     };
                     let res = eng
@@ -1252,14 +1440,16 @@ pub fn build_calibr_provider(
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
                 })
-            },
+            }
         );
     }
 
     // 23. calibr.io.import
     {
         let eng = engine.clone();
-        builder = builder.capability_with_meta(
+        let read_root_override = confinement.read_root.clone();
+        register_cap!(
+            builder,
             "calibr.io.import",
             "Import .calibr, .step/.stp, .fcstd, .3dm, .f3d/.f3z, .stl, .obj, or .3mf files into the document",
             "calibr.io.import(path: string): ImportResult",
@@ -1275,10 +1465,14 @@ pub fn build_calibr_provider(
             mutating_annotations(false),
             move |params, ctx| {
                 let eng = eng.clone();
+                let read_root_override = read_root_override.clone();
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let raw_path = required_string(&params_owned, "path")?;
-                    let input_path = resolve_workspace_output_path(ctx.workspace.root(), raw_path)?;
+                    let read_root = read_root_override
+                        .as_deref()
+                        .unwrap_or_else(|| ctx.workspace.root());
+                    let input_path = resolve_workspace_input_path(read_root, raw_path)?;
                     let res = eng
                         .import_file(&input_path)
                         .await
@@ -1289,14 +1483,16 @@ pub fn build_calibr_provider(
                     }
                     Ok(out)
                 })
-            },
+            }
         );
     }
 
     // 24. calibr.fs.list_files
     {
         let eng = engine;
-        builder = builder.capability_with_meta(
+        let read_root_override = confinement.read_root;
+        register_cap!(
+            builder,
             "calibr.fs.list_files",
             "List CAD and project files inside the session workspace directory in deterministic sorted order",
             "calibr.fs.list_files(subdir?: string): WorkspaceFileList",
@@ -1311,16 +1507,20 @@ pub fn build_calibr_provider(
             read_only_annotations(),
             move |params, ctx| {
                 let eng = eng.clone();
+                let read_root_override = read_root_override.clone();
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let subdir = optional_str(&params_owned, "subdir").map(str::to_owned);
+                    let read_root = read_root_override
+                        .as_deref()
+                        .unwrap_or_else(|| ctx.workspace.root());
                     let res = eng
-                        .list_files(ctx.workspace.root(), subdir.as_deref())
+                        .list_files(read_root, subdir.as_deref())
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
                 })
-            },
+            }
         );
     }
 

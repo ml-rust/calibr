@@ -11,7 +11,7 @@ use axp_core::AxpRuntime;
 use axp_transport::{AppState, ServerPolicy};
 use axum::Json;
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
@@ -24,8 +24,12 @@ use crate::activity::{
 };
 use crate::error::CalibrAxpError;
 
+/// Maximum allowed HTTP request body size for AXP loopback routers (`16 MiB`).
+pub const MAX_AXP_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Builds a security-hardened loopback [`axum::Router`] backed by `runtime`, enforcing
-/// bearer bootstrap token authentication and workspace root confinement.
+/// bearer bootstrap token authentication, workspace root confinement, and an explicit
+/// [`MAX_AXP_HTTP_BODY_BYTES`] body limit.
 pub fn build_loopback_router(
     runtime: AxpRuntime,
     token: &str,
@@ -34,9 +38,10 @@ pub fn build_loopback_router(
     let policy = ServerPolicy::default()
         .with_bootstrap_token(token)?
         .with_workspace_roots(vec![workspace_root])?;
-    Ok(axp_transport::build_router(
-        AppState::with_runtime(runtime).with_policy(policy),
-    ))
+    Ok(
+        axp_transport::build_router(AppState::with_runtime(runtime).with_policy(policy))
+            .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES)),
+    )
 }
 
 #[derive(Clone)]
@@ -106,7 +111,8 @@ pub fn build_automation_router(
         .route("/v1/events", get(handle_events))
         .route("/v1/ui-tree", get(handle_ui_tree))
         .route("/v1/state", get(handle_state))
-        .with_state(state))
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES)))
 }
 
 async fn handle_activity(

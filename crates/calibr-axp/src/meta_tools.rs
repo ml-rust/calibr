@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::engine::{ActiveViewSnapshot, CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
-use crate::provider::{all_calibr_capabilities, build_calibr_provider};
+use crate::provider::{PathConfinement, all_calibr_capabilities, build_calibr_provider_with_roots};
 
 /// Content-addressed artifact metadata paired with a zero-copy byte range slice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,9 +52,19 @@ impl CalibrAxpHost {
         doc: CstDocument,
         viewport: Option<Arc<dyn ViewportHost>>,
     ) -> Result<Self, CalibrAxpError> {
+        Self::with_path_confinement(doc, viewport, PathConfinement::default())
+    }
+
+    /// Creates a new in-process [`CalibrAxpHost`] for `doc` with explicit read/write root
+    /// confinement overrides for filesystem capabilities.
+    pub fn with_path_confinement(
+        doc: CstDocument,
+        viewport: Option<Arc<dyn ViewportHost>>,
+        confinement: PathConfinement,
+    ) -> Result<Self, CalibrAxpError> {
         let runtime = AxpRuntime::new();
         let engine = CadSessionEngine::new(doc, runtime.state().clone(), viewport)?;
-        let provider = build_calibr_provider(engine.clone())?;
+        let provider = build_calibr_provider_with_roots(engine.clone(), confinement)?;
         runtime.register_provider(provider)?;
         Ok(Self { runtime, engine })
     }

@@ -642,6 +642,8 @@ pub enum InspectorPanel {
     RenderStudio,
     /// Interactive Ergonomic Analysis inspector (ANSUR II manikin, 7-DOF arm IK, reach, sightline, RULA/REBA/NIOSH).
     Ergonomics,
+    /// Interactive 3D Print Pre-Flight inspector (floating parts, disconnected islands, overhangs, open edges, Drop to Build Plate).
+    PrintPreflight,
 }
 
 impl InspectorPanel {
@@ -2170,6 +2172,8 @@ pub struct StudioState {
     pub render_studio: crate::render_studio::RenderStudioState,
     /// Interactive Ergonomic Analysis state (ANSUR II manikin, arm IK, reach, sightline, RULA/REBA/NIOSH).
     pub ergo: crate::ergo::ErgoPanelState,
+    /// Interactive 3D Print Pre-Flight configuration and latest verification report.
+    pub print_preflight: crate::print_preflight::PrintPreflightState,
     /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
     /// Active pickable 3D direct-manipulation gizmo handles rendered in the viewport.
@@ -2328,6 +2332,7 @@ impl Default for StudioState {
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),
+            print_preflight: crate::print_preflight::PrintPreflightState::default(),
             overlay_3d_lines: Vec::new(),
             active_gizmo_handles: Vec::new(),
             active_gizmo_drag: None,
@@ -9489,6 +9494,7 @@ impl StudioState {
             InspectorPanel::ExplodedView => Some("ExplodedView".to_owned()),
             InspectorPanel::RenderStudio => Some("RenderStudio".to_owned()),
             InspectorPanel::Ergonomics => Some("Ergonomics".to_owned()),
+            InspectorPanel::PrintPreflight => Some("PrintPreflight".to_owned()),
         };
 
         let active_sketch_dof = if let Some((sk, _)) = self.active_sketch.as_ref() {

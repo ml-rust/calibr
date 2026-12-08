@@ -13,6 +13,7 @@ use dioxus_native::prelude::*;
 use crate::components::design_study_panel::DesignStudyPanel;
 use crate::components::ergo_panel::ErgoPanel;
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::state::{
     InspectorPanel, SimSetupState, SimStudyKind, StudioState, explode_axis_from_label,
@@ -80,6 +81,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::ExplodedView => "Exploded View".to_string(),
         InspectorPanel::RenderStudio => "Render Studio".to_string(),
         InspectorPanel::Ergonomics => "Ergonomic Analysis".to_string(),
+        InspectorPanel::PrintPreflight => "3D Print Pre-Flight".to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -802,6 +804,9 @@ pub fn Inspector() -> Element {
                     },
                     InspectorPanel::Ergonomics => rsx! {
                         ErgoPanel {}
+                    },
+                    InspectorPanel::PrintPreflight => rsx! {
+                        PrintPreflightPanel {}
                     },
                     InspectorPanel::MoldTooling(report) => {
                         let pull_opts: [(&str, [f32; 3]); 3] = [

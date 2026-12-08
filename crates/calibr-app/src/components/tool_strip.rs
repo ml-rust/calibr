@@ -729,6 +729,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     label: "Ergonomics",
                     flyout: false,
                 },
+                ToolSpec {
+                    icon: CadIcon::Check,
+                    label: "Print Check",
+                    flyout: false,
+                },
             ],
         ],
         WorkspaceMode::Render => &[
@@ -799,6 +804,9 @@ pub fn execute_toolbar_action(
         }
         "Ergonomics" => {
             app.open_ergonomic_analysis();
+        }
+        "Print Check" => {
+            app.open_print_preflight();
         }
 
         // --- Part & Maker ---

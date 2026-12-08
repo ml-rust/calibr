@@ -12,6 +12,7 @@ pub mod mesher;
 pub mod multiphysics;
 pub mod nonlinear;
 pub mod orthotropic;
+pub mod print_preflight;
 pub mod thermomech;
 pub mod tolerance;
 
@@ -53,6 +54,10 @@ pub use nonlinear::{
 pub use orthotropic::{
     FatigueSpec, OrthotropicFeaResult, OrthotropicMaterial, compute_goodman_safety_factor,
     solve_tet_orthotropic_static,
+};
+pub use print_preflight::{
+    BodyPreflightFinding, PrintBodyInput, PrintPreflightConfig, PrintPreflightReport,
+    analyze_print_preflight,
 };
 pub use thermomech::{
     ConvectionBc, ThermalMechanicalSpec, ThermoMechanicalResult, solve_tet_thermomechanical,

@@ -6,6 +6,7 @@ pub mod components;
 pub mod document;
 pub mod ergo;
 pub mod error;
+pub mod print_preflight;
 pub mod render_studio;
 pub mod scenes;
 pub mod screenshots;
@@ -31,6 +32,7 @@ pub use document::{
 };
 pub use ergo::{ErgoAnalysisReport, ErgoPanelState};
 pub use error::AppError;
+pub use print_preflight::PrintPreflightState;
 pub use render_studio::{
     RenderJobInput, RenderJobOutput, RenderQualityPreset, RenderStudioState, VIDEO_EXPORT_ENABLED,
     display_material_from_matlr, encode_rgba8_to_png, execute_path_trace_render,

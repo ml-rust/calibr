@@ -121,9 +121,8 @@ impl LlmProviderPreset {
     /// Returns the default context window size in tokens for this preset.
     pub const fn default_context_window_tokens(self) -> usize {
         match self {
-            Self::OllamaCloud | Self::Custom => 32_768,
+            Self::OllamaCloud | Self::OpenAi | Self::Custom => 128_000,
             Self::OllamaLocal | Self::BlazrLocal => 8_192,
-            Self::OpenAi => 128_000,
         }
     }
 
@@ -289,7 +288,7 @@ pub(crate) async fn read_bounded_body(
 }
 
 fn default_context_window_tokens() -> usize {
-    32_768
+    128_000
 }
 
 /// Configuration for a BYOK OpenAI-compatible LLM endpoint.
@@ -465,10 +464,53 @@ impl LlmConfig {
         let encoded = serde_json::to_string_pretty(&to_save).map_err(|err| {
             CalibrAxpError::Filesystem(format!("failed to serialize LLM config: {err}"))
         })?;
-        std::fs::write(path, encoded).map_err(|err| {
-            CalibrAxpError::Filesystem(format!("failed to write `{}`: {err}", path.display()))
-        })
+        write_private_config_file(path, encoded.as_bytes())
     }
+}
+
+fn write_private_config_file(path: &Path, bytes: &[u8]) -> Result<(), CalibrAxpError> {
+    use std::io::Write;
+
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|err| {
+                CalibrAxpError::Filesystem(format!("failed to write `{}`: {err}", path.display()))
+            })?
+    };
+
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|err| {
+            CalibrAxpError::Filesystem(format!("failed to write `{}`: {err}", path.display()))
+        })?;
+
+    file.write_all(bytes).map_err(|err| {
+        CalibrAxpError::Filesystem(format!("failed to write `{}`: {err}", path.display()))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
+            CalibrAxpError::Filesystem(format!(
+                "failed to set 0600 permissions on `{}`: {err}",
+                path.display()
+            ))
+        })?;
+    }
+
+    Ok(())
 }
 
 /// Real-time progress events emitted during a BYOK LLM copilot turn.
@@ -858,24 +900,35 @@ fn process_sse_line(
     usage: &mut Option<LlmUsage>,
     last_status: &mut Option<&'static str>,
     tx: Option<&UnboundedSender<CopilotStreamEvent>>,
-) -> bool {
+) -> Result<bool, CalibrAxpError> {
     let trimmed = line.trim_end_matches('\r').trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
-        return false;
+        return Ok(false);
     }
     let Some(raw_data) = trimmed.strip_prefix("data:") else {
-        return false;
+        return Ok(false);
     };
     let data = raw_data.trim();
     if data.is_empty() {
-        return false;
+        return Ok(false);
     }
     if data == "[DONE]" {
-        return true;
+        return Ok(true);
     }
     let Ok(val) = serde_json::from_str::<Value>(data) else {
-        return false;
+        return Ok(false);
     };
+    if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+        let detail = err_val
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| err_val.to_string());
+        return Err(CalibrAxpError::Llm(format!(
+            "LLM SSE stream error: {}",
+            truncate_preview(&detail, 512)
+        )));
+    }
     if let Some(usage_val) = val.get("usage").filter(|v| v.is_object())
         && let Ok(parsed_usage) = serde_json::from_value::<LlmUsage>(usage_val.clone())
     {
@@ -887,7 +940,7 @@ fn process_sse_line(
         .and_then(|arr| arr.first())
         .and_then(|c| c.get("delta"))
     else {
-        return false;
+        return Ok(false);
     };
 
     let has_reasoning = delta
@@ -908,7 +961,12 @@ fn process_sse_line(
                 .get("index")
                 .and_then(Value::as_u64)
                 .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    tool_calls
+                        .keys()
+                        .next_back()
+                        .map_or(0, |last| last.saturating_add(1))
+                });
             let entry = tool_calls.entry(idx).or_insert_with(|| SseToolCallAcc {
                 id: None,
                 kind: default_function_type(),
@@ -950,7 +1008,7 @@ fn process_sse_line(
         }
     }
 
-    false
+    Ok(false)
 }
 
 /// Reads an OpenAI-compatible `text/event-stream` SSE response incrementally,
@@ -1005,7 +1063,7 @@ async fn read_sse_chat_completion(
                     &mut usage,
                     &mut last_status,
                     tx,
-                );
+                )?;
                 line_buf.clear();
                 if finished {
                     done = true;
@@ -1020,7 +1078,7 @@ async fn read_sse_chat_completion(
 
     if !done && !line_buf.is_empty() {
         let line = String::from_utf8_lossy(&line_buf);
-        let _ = process_sse_line(
+        if process_sse_line(
             &line,
             &mut content_acc,
             &mut has_content,
@@ -1028,7 +1086,15 @@ async fn read_sse_chat_completion(
             &mut usage,
             &mut last_status,
             tx,
-        );
+        )? {
+            done = true;
+        }
+    }
+
+    if !done && !has_content && tool_calls.is_empty() {
+        return Err(CalibrAxpError::Llm(
+            "SSE stream ended prematurely before [DONE] with no content or tool calls".to_owned(),
+        ));
     }
 
     let assembled_calls = if tool_calls.is_empty() {
@@ -1093,6 +1159,10 @@ pub(crate) async fn send_chat_completion_request(
         }
         if tx.is_some() {
             obj.insert("stream".to_owned(), Value::Bool(true));
+            obj.insert(
+                "stream_options".to_owned(),
+                json!({ "include_usage": true }),
+            );
         }
     }
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axp_core::{CancellationToken, HostStateStore, JobEmitter};
-use cadr::brep::TessellationLod;
+use cadr::brep::{BrepModel, Curve2d, EdgeId, LoopId, ShellId, SolidId, TessellationLod, VertexId};
 use calibr::ai::{
     CadHygieneReport, HeadlessViewportHost, ModelDiff, ViewportHost, diff_documents,
     preview_patch_diff,
@@ -25,7 +25,10 @@ use calibr::sim::{
     solve_tet_static,
 };
 use calibr::sketch::{Sketch2d, analyze_sketch};
-use calibr::step::{StepExportConfig, export_solid_step};
+use calibr::step::{
+    StepBody, StepBodyKind, StepError, StepExportConfig, StepPlacement, export_solid_step,
+    export_step,
+};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,25 @@ pub(crate) const MAX_WORKSPACE_FILES: usize = 200;
 pub(crate) const CAD_FILE_EXTENSIONS: &[&str] = &[
     "calibr", "step", "stp", "fcstd", "3dm", "f3d", "f3z", "stl", "obj", "3mf",
 ];
+
+/// Verified metadata returned by [`CadSessionEngine::export_file`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportSummary {
+    /// Serialized output size in bytes.
+    pub byte_len: usize,
+    /// Unit system encoded in the exported file (`"mm"`).
+    pub units: String,
+    /// Number of solid bodies included in the export.
+    pub body_count: usize,
+    /// Total exported triangle count for tessellated formats (`stl`, `obj`, `3mf`).
+    pub triangle_count: Option<usize>,
+    /// Axis-aligned bounding-box dimensions `[dx, dy, dz]` in millimeters for tessellated exports.
+    pub bbox_mm: Option<[f64; 3]>,
+    /// Tessellation level used (`"fine"` for mesh formats, `"exact_brep"` for STEP).
+    pub lod: String,
+    /// Whether all exported solid bodies passed B-Rep manifold/watertight validation.
+    pub watertight: Option<bool>,
+}
 
 /// Active viewport or feature-tree selection snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1503,7 +1525,7 @@ impl CadSessionEngine {
         format: &str,
         output_path: &Path,
         body_id: Option<u64>,
-    ) -> Result<usize, CalibrAxpError> {
+    ) -> Result<ExportSummary, CalibrAxpError> {
         let body_states: Vec<_> = {
             let guard = self.inner.lock().await;
             let eval = guard.evaluation.as_ref().ok_or_else(|| {
@@ -1535,90 +1557,177 @@ impl CadSessionEngine {
         let fmt = format.trim().to_ascii_lowercase();
         let path_owned = output_path.to_path_buf();
 
-        let byte_len = tokio::task::spawn_blocking(move || -> Result<usize, CalibrAxpError> {
-            let tessellate_all = || -> Result<Vec<IoMesh>, CalibrAxpError> {
-                let mut meshes = Vec::with_capacity(body_states.len());
-                for bs in &body_states {
-                    meshes.push(IoMesh::from_solid(
-                        bs.name.clone(),
-                        &bs.solid.model,
-                        bs.solid.solid,
-                        TessellationLod::Fine,
-                        None,
-                    )?);
-                }
-                Ok(meshes)
-            };
+        let body_count = body_states.len();
+        let summary =
+            tokio::task::spawn_blocking(move || -> Result<ExportSummary, CalibrAxpError> {
+                let tessellate_all = || -> Result<Vec<IoMesh>, CalibrAxpError> {
+                    let mut meshes = Vec::with_capacity(body_states.len());
+                    for bs in &body_states {
+                        meshes.push(IoMesh::from_solid(
+                            bs.name.clone(),
+                            &bs.solid.model,
+                            bs.solid.solid,
+                            TessellationLod::Fine,
+                            None,
+                        )?);
+                    }
+                    Ok(meshes)
+                };
 
-            let bytes = match fmt.as_str() {
-                "stl" => {
-                    let meshes = tessellate_all()?;
-                    if meshes.len() == 1 {
-                        export_stl_binary(&meshes[0])?
-                    } else {
-                        let mut positions = Vec::new();
-                        let mut triangles = Vec::new();
-                        for mesh in meshes {
-                            let base = positions.len();
-                            positions.extend_from_slice(&mesh.positions);
-                            for tri in mesh.triangles {
-                                triangles.push([tri[0] + base, tri[1] + base, tri[2] + base]);
+                let compute_mesh_stats = |meshes: &[IoMesh]| -> (usize, Option<[f64; 3]>) {
+                    let tri_count: usize = meshes.iter().map(|m| m.triangles.len()).sum();
+                    let mut min = [f64::INFINITY; 3];
+                    let mut max = [f64::NEG_INFINITY; 3];
+                    let mut any = false;
+                    for m in meshes {
+                        for p in &m.positions {
+                            any = true;
+                            for k in 0..3 {
+                                min[k] = min[k].min(p[k]);
+                                max[k] = max[k].max(p[k]);
                             }
                         }
-                        let combined = IoMesh {
-                            name: "CalibrAssembly".to_string(),
-                            positions,
-                            normals: None,
-                            triangles,
-                            triangle_faces: Vec::new(),
-                            color: None,
-                            uvs: Vec::new(),
-                            material: None,
-                        };
-                        export_stl_binary(&combined)?
                     }
-                }
-                "obj" => {
-                    let meshes = tessellate_all()?;
-                    export_obj(&meshes)?.into_bytes()
-                }
-                "3mf" => {
-                    let meshes = tessellate_all()?;
-                    export_3mf(&meshes, &ThreeMfConfig::default())?
-                }
-                "step" | "stp" => {
-                    let primary = &body_states[0];
-                    let text = export_solid_step(
-                        &primary.solid.model,
-                        primary.solid.solid,
-                        &StepExportConfig::default(),
-                    )?;
-                    text.into_bytes()
-                }
-                other => {
-                    return Err(CalibrAxpError::InvalidInput(format!(
-                        "unsupported export format `{other}`; expected stl, obj, 3mf, or step"
-                    )));
-                }
-            };
+                    let bbox = if any {
+                        Some([
+                            ((max[0] - min[0]) * 100.0).round() / 100.0,
+                            ((max[1] - min[1]) * 100.0).round() / 100.0,
+                            ((max[2] - min[2]) * 100.0).round() / 100.0,
+                        ])
+                    } else {
+                        None
+                    };
+                    (tri_count, bbox)
+                };
 
-            std::fs::write(&path_owned, &bytes).map_err(|err| {
-                CalibrAxpError::Filesystem(format!(
-                    "failed to write `{}`: {err}",
-                    path_owned.display()
-                ))
-            })?;
-            Ok(bytes.len())
-        })
-        .await
-        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
+                let (bytes, triangle_count, bbox_mm, lod) = match fmt.as_str() {
+                    "stl" => {
+                        let meshes = tessellate_all()?;
+                        let (tris, bbox) = compute_mesh_stats(&meshes);
+                        let raw = if meshes.len() == 1 {
+                            export_stl_binary(&meshes[0])?
+                        } else {
+                            let mut positions = Vec::new();
+                            let mut triangles = Vec::new();
+                            for mesh in meshes {
+                                let base = positions.len();
+                                positions.extend_from_slice(&mesh.positions);
+                                for tri in mesh.triangles {
+                                    triangles.push([tri[0] + base, tri[1] + base, tri[2] + base]);
+                                }
+                            }
+                            let combined = IoMesh {
+                                name: "CalibrAssembly".to_string(),
+                                positions,
+                                normals: None,
+                                triangles,
+                                triangle_faces: Vec::new(),
+                                color: None,
+                                uvs: Vec::new(),
+                                material: None,
+                            };
+                            export_stl_binary(&combined)?
+                        };
+                        (raw, Some(tris), bbox, "fine".to_owned())
+                    }
+                    "obj" => {
+                        let meshes = tessellate_all()?;
+                        let (tris, bbox) = compute_mesh_stats(&meshes);
+                        (
+                            export_obj(&meshes)?.into_bytes(),
+                            Some(tris),
+                            bbox,
+                            "fine".to_owned(),
+                        )
+                    }
+                    "3mf" => {
+                        let meshes = tessellate_all()?;
+                        let (tris, bbox) = compute_mesh_stats(&meshes);
+                        (
+                            export_3mf(&meshes, &ThreeMfConfig::default())?,
+                            Some(tris),
+                            bbox,
+                            "fine".to_owned(),
+                        )
+                    }
+                    "step" | "stp" => {
+                        let text = if body_states.len() == 1 {
+                            let primary = &body_states[0];
+                            let step_cfg = StepExportConfig {
+                                name: primary.name.clone(),
+                                ..StepExportConfig::default()
+                            };
+                            export_solid_step(&primary.solid.model, primary.solid.solid, &step_cfg)?
+                        } else {
+                            let mut combined = BrepModel::new();
+                            let mut step_bodies = Vec::with_capacity(body_states.len());
+                            for bs in &body_states {
+                                let new_solid = copy_solid_into_model(
+                                    &bs.solid.model,
+                                    bs.solid.solid,
+                                    &mut combined,
+                                )?;
+                                step_bodies.push(StepBody {
+                                    name: bs.name.clone(),
+                                    kind: StepBodyKind::ClosedSolid(new_solid),
+                                    color: None,
+                                    face_colors: BTreeMap::new(),
+                                    placement: StepPlacement::identity(),
+                                });
+                            }
+                            export_step(&combined, &step_bodies, &StepExportConfig::default())?
+                        };
+                        (text.into_bytes(), None, None, "exact_brep".to_owned())
+                    }
+                    other => {
+                        return Err(CalibrAxpError::InvalidInput(format!(
+                            "unsupported export format `{other}`; expected stl, obj, 3mf, or step"
+                        )));
+                    }
+                };
+
+                let watertight = Some(body_states.iter().all(|bs| {
+                    bs.solid
+                        .model
+                        .check_manifold_and_euler(bs.solid.solid)
+                        .is_ok()
+                }));
+
+                if let Some(parent) = path_owned.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        CalibrAxpError::Filesystem(format!(
+                            "failed to create directory `{}`: {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                std::fs::write(&path_owned, &bytes).map_err(|err| {
+                    CalibrAxpError::Filesystem(format!(
+                        "failed to write `{}`: {err}",
+                        path_owned.display()
+                    ))
+                })?;
+                Ok(ExportSummary {
+                    byte_len: bytes.len(),
+                    units: "mm".to_owned(),
+                    body_count,
+                    triangle_count,
+                    bbox_mm,
+                    lod,
+                    watertight,
+                })
+            })
+            .await
+            .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
         let snapshots = {
             let guard = self.inner.lock().await;
             build_snapshots(&guard)
         };
         publish_snapshots(&self.state_store, snapshots);
-        Ok(byte_len)
+        Ok(summary)
     }
 }
 
@@ -1635,6 +1744,124 @@ pub(crate) fn check_expected_revision(
         });
     }
     Ok(())
+}
+
+fn copy_solid_into_model(
+    src: &BrepModel,
+    solid_id: SolidId,
+    dst: &mut BrepModel,
+) -> Result<SolidId, StepError> {
+    let solid = src
+        .solids
+        .get(solid_id)
+        .ok_or_else(|| StepError::Export(format!("missing solid {solid_id:?}")))?;
+
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+
+    let (new_solid, new_outer_shell) = dst.create_solid_shell();
+    copy_shell_faces(
+        src,
+        solid.outer_shell,
+        new_outer_shell,
+        dst,
+        &mut v_map,
+        &mut e_map,
+    )?;
+
+    for &void_sh in &solid.inner_shells {
+        let new_void_shell = dst.add_void_shell(new_solid)?;
+        copy_shell_faces(src, void_sh, new_void_shell, dst, &mut v_map, &mut e_map)?;
+    }
+
+    Ok(new_solid)
+}
+
+fn copy_shell_faces(
+    src: &BrepModel,
+    src_shell_id: ShellId,
+    dst_shell_id: ShellId,
+    dst: &mut BrepModel,
+    v_map: &mut BTreeMap<VertexId, VertexId>,
+    e_map: &mut BTreeMap<EdgeId, EdgeId>,
+) -> Result<(), StepError> {
+    let shell = src
+        .shells
+        .get(src_shell_id)
+        .ok_or_else(|| StepError::Export(format!("missing shell {src_shell_id:?}")))?;
+
+    for &fid in &shell.faces {
+        let face = src
+            .faces
+            .get(fid)
+            .ok_or_else(|| StepError::Export(format!("missing face {fid:?}")))?;
+        let outer_ces = copy_loop_coedges(src, face.outer_loop, dst, v_map, e_map)?;
+        let mut inner_loops = Vec::with_capacity(face.inner_loops.len());
+        for &in_lid in &face.inner_loops {
+            inner_loops.push(copy_loop_coedges(src, in_lid, dst, v_map, e_map)?);
+        }
+        let new_fid = dst.add_face_with_loops(
+            dst_shell_id,
+            face.surface.clone(),
+            face.sense,
+            &outer_ces,
+            &inner_loops,
+        )?;
+        if let Some(new_face) = dst.faces.get_mut(new_fid) {
+            new_face.exact_plane = face.exact_plane.clone();
+        }
+    }
+    Ok(())
+}
+
+fn copy_loop_coedges(
+    src: &BrepModel,
+    loop_id: LoopId,
+    dst: &mut BrepModel,
+    v_map: &mut BTreeMap<VertexId, VertexId>,
+    e_map: &mut BTreeMap<EdgeId, EdgeId>,
+) -> Result<Vec<(EdgeId, bool, Option<Curve2d>)>, StepError> {
+    let ces = src.loop_coedges(loop_id)?;
+    let mut out = Vec::with_capacity(ces.len());
+    for ce_id in ces {
+        let ce = src
+            .coedges
+            .get(ce_id)
+            .ok_or_else(|| StepError::Export(format!("missing coedge {ce_id:?}")))?;
+        let new_eid = if let Some(&eid) = e_map.get(&ce.edge) {
+            eid
+        } else {
+            let edge = src
+                .edges
+                .get(ce.edge)
+                .ok_or_else(|| StepError::Export(format!("missing edge {:?}", ce.edge)))?;
+            let new_start = copy_vertex(src, edge.start, dst, v_map)?;
+            let new_end = copy_vertex(src, edge.end, dst, v_map)?;
+            let eid = dst.add_edge(new_start, new_end, edge.curve.clone(), edge.t_range);
+            e_map.insert(ce.edge, eid);
+            eid
+        };
+        out.push((new_eid, ce.sense, ce.pcurve.clone()));
+    }
+    Ok(out)
+}
+
+fn copy_vertex(
+    src: &BrepModel,
+    vid: VertexId,
+    dst: &mut BrepModel,
+    v_map: &mut BTreeMap<VertexId, VertexId>,
+) -> Result<VertexId, StepError> {
+    if let Some(&new_vid) = v_map.get(&vid) {
+        return Ok(new_vid);
+    }
+    let v = src
+        .vertices
+        .get(vid)
+        .ok_or_else(|| StepError::Export(format!("missing vertex {vid:?}")))?;
+    let new_vid = dst.vertices.insert(v.clone());
+    v_map.insert(vid, new_vid);
+    Ok(new_vid)
 }
 
 pub(crate) fn diff_against_empty_base(

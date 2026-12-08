@@ -2,6 +2,8 @@
 //! thin LLM meta-tools, and optional loopback HTTP router for Calibr.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod activity;
+#[cfg(not(target_arch = "wasm32"))]
 mod engine;
 #[cfg(not(target_arch = "wasm32"))]
 mod error;
@@ -23,13 +25,19 @@ mod tests;
 mod workflows;
 
 #[cfg(not(target_arch = "wasm32"))]
+pub use activity::{
+    ACTIVITY_RING_CAPACITY, ActivityBus, ActivityEvent, ActivityPhase, ActivitySnapshot, ActorKind,
+    HUMAN_ACTIVE_TTL_MS, StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
+    now_unix_ms,
+};
+#[cfg(not(target_arch = "wasm32"))]
 pub use engine::{
     ActiveViewSnapshot, CadSessionEngine, CameraCommand, CommandHistory, CommitOutcome,
-    DryRunPreview, FeaSummary, HistoryEntry, STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY,
-    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
-    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
-    SelectionSummary, SolverStatus,
+    DryRunPreview, ExportSummary, FeaSummary, HistoryEntry, STATE_URI_DOCUMENT_CST,
+    STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
+    STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
+    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
+    STATE_URI_WORKSPACE_FILES, SelectionSummary, SolverStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use error::CalibrAxpError;
@@ -60,4 +68,4 @@ pub use review::{
     diagnose_model, review_drawing, review_mold_tooling,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::build_loopback_router;
+pub use server::{build_automation_router, build_loopback_router};

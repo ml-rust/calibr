@@ -3,14 +3,29 @@
 use std::sync::{Arc, OnceLock};
 
 use calibr_app::{DetachedAssistantRoot, InitialStudioState, StudioRoot, StudioState};
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_app::{is_automation_enabled, start_automation_server};
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_axp::ActivityBus;
 use dioxus_native::prelude::*;
 use dioxus_native::{LogicalSize, WindowAttributes, launch_cfg};
 
 static DETACHED_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static SHARED_ACTIVITY_BUS: OnceLock<Arc<ActivityBus>> = OnceLock::new();
 
 #[component]
 fn InteractiveLaunchApp() -> Element {
-    let initial = use_hook(|| InitialStudioState(Arc::new(StudioState::with_start_hub())));
+    let initial = use_hook(|| {
+        let mut s = StudioState::with_start_hub();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bus) = SHARED_ACTIVITY_BUS.get() {
+            s.activity_bus = Arc::clone(bus);
+            s.automation_enabled = true;
+            s.sync_automation();
+        }
+        InitialStudioState(Arc::new(s))
+    });
     rsx! {
         StudioRoot { initial_state: initial }
     }
@@ -24,26 +39,39 @@ fn DetachedAssistantApp() -> Element {
     }
 }
 
-fn parse_assistant_window_args() -> (bool, Option<String>) {
+struct LaunchArgs {
+    assistant_window: bool,
+    endpoint: Option<String>,
+    automation: bool,
+}
+
+fn parse_launch_args() -> LaunchArgs {
     let mut args = std::env::args().skip(1);
     let mut assistant_window = false;
     let mut endpoint = None;
+    let mut automation = false;
     while let Some(arg) = args.next() {
         if arg == "--assistant-window" {
             assistant_window = true;
+        } else if arg == "--automation" {
+            automation = true;
         } else if arg == "--endpoint" {
             endpoint = args.next();
         } else if let Some(val) = arg.strip_prefix("--endpoint=") {
             endpoint = Some(val.to_owned());
         }
     }
-    (assistant_window, endpoint)
+    LaunchArgs {
+        assistant_window,
+        endpoint,
+        automation,
+    }
 }
 
 fn main() {
-    let (assistant_window, endpoint) = parse_assistant_window_args();
-    if assistant_window {
-        let _ = DETACHED_ENDPOINT.set(endpoint);
+    let launch_args = parse_launch_args();
+    if launch_args.assistant_window {
+        let _ = DETACHED_ENDPOINT.set(launch_args.endpoint);
         let window_attrs = WindowAttributes::default()
             .with_title("Calibr Assistant")
             .with_surface_size(LogicalSize::new(440.0, 700.0))
@@ -56,6 +84,28 @@ fn main() {
         );
         return;
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let _automation_guard = if is_automation_enabled(launch_args.automation) {
+        let bus = Arc::new(ActivityBus::new());
+        let _ = SHARED_ACTIVITY_BUS.set(Arc::clone(&bus));
+        match start_automation_server(bus) {
+            Ok(guard) => {
+                eprintln!(
+                    "calibr-app: automation loopback server listening at {} (manifest: {})",
+                    guard.manifest().url,
+                    guard.pid_manifest_path().display()
+                );
+                Some(guard)
+            }
+            Err(err) => {
+                eprintln!("calibr-app: failed to start automation loopback server: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let window_attrs = WindowAttributes::default()
         .with_title("Calibr Studio — Parametric B-Rep CAD")

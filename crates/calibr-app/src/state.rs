@@ -47,9 +47,10 @@ use calibr::view::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
-    ActiveViewSnapshot, AssistantHarness, CalibrAxpHost, CameraCommand, ChatTurn,
-    STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
-    STATE_URI_TOOLING_REVIEW, SelectionSummary, build_loopback_router, validate_base_url,
+    ActiveViewSnapshot, ActivityBus, ActivityPhase, ActorKind, AssistantHarness, CalibrAxpHost,
+    CameraCommand, ChatTurn, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW, SelectionSummary,
+    build_loopback_router, validate_base_url,
 };
 use matlr::{ElasticLaw, FailureCriterion, MaterialRegistry, SolidMaterial};
 use numr::dtype::DType;
@@ -1860,6 +1861,10 @@ impl SimSetupState {
     }
 }
 
+/// Cached `(sketch_revision, remaining_dof)` for `build_axp_active_view_snapshot`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type SketchDofCache = Arc<std::sync::Mutex<Option<(u64, Option<usize>)>>>;
+
 /// Complete declarative state required to drive Calibr Studio UI and 3D viewport composition.
 #[derive(Debug, Clone)]
 pub struct StudioState {
@@ -2022,6 +2027,17 @@ pub struct StudioState {
     /// Persistent in-process `CalibrAxpHost` + `AssistantHarness` runtime shared across turns.
     #[cfg(not(target_arch = "wasm32"))]
     pub assistant_runtime: Arc<tokio::sync::Mutex<Option<PersistentAssistantRuntime>>>,
+    /// In-process real-time activity bus (exposed over loopback only when `--automation` / `CALIBR_AUTOMATION=1` is active).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub activity_bus: Arc<ActivityBus>,
+    /// `true` only when `--automation` or `CALIBR_AUTOMATION=1` is active.
+    pub automation_enabled: bool,
+    /// Cached desktop window geometry for zero-allocation automation snapshot updates.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub automation_window_geometry: Arc<std::sync::Mutex<Option<calibr_axp::WindowGeometry>>>,
+    /// Cached `(sketch_revision, remaining_dof)` for `build_axp_active_view_snapshot`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cached_sketch_dof: SketchDofCache,
     /// Active sidebar entity being dragged toward the Assistant chat drop zone, if any.
     pub sidebar_drag_item: Option<SidebarDragItem>,
     /// `true` while any text/URL/key `<input>` has keyboard focus (suppresses single-key CAD shortcuts).
@@ -2157,6 +2173,13 @@ impl Default for StudioState {
             copilot: CopilotState::default(),
             #[cfg(not(target_arch = "wasm32"))]
             assistant_runtime: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            activity_bus: Arc::new(ActivityBus::new()),
+            automation_enabled: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            automation_window_geometry: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            cached_sketch_dof: Arc::new(std::sync::Mutex::new(None)),
             sidebar_drag_item: None,
             text_input_focused: false,
             show_start_hub: false,
@@ -2193,6 +2216,21 @@ impl Default for StudioState {
 }
 
 impl StudioState {
+    /// Publishes an [`ActivityEvent`] onto the in-process [`ActivityBus`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn publish_activity(&self, actor: ActorKind, phase: ActivityPhase, detail: Option<String>) {
+        let _ = self.activity_bus.publish(actor, phase, detail);
+    }
+
+    /// Synchronizes the semantic UI tree and studio automation state onto `activity_bus`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_automation(&self) {
+        if !self.automation_enabled {
+            return;
+        }
+        crate::automation::sync_automation_snapshots(self, None);
+    }
+
     /// Creates an interactive launch [`StudioState`] with the Start Hub overlay visible.
     #[must_use]
     pub fn with_start_hub() -> Self {
@@ -4087,10 +4125,18 @@ impl StudioState {
     pub fn undo(&mut self) -> Result<bool, AppError> {
         match self.history.undo()? {
             Some(label) => {
+                self.sync_configs_from_doc();
                 self.sync_params_from_history();
                 if !self.history.doc.features().is_empty() {
                     let _ = self.evaluate_and_sync_scene()?;
                 } else {
+                    if self.last_eval.is_some() {
+                        self.features.clear();
+                        self.bodies.clear();
+                        self.scene.bodies.clear();
+                        self.last_eval = None;
+                        self.last_eval_digest = None;
+                    }
                     self.bump_geometry_revision();
                 }
                 self.toast = Some((
@@ -4119,10 +4165,18 @@ impl StudioState {
     pub fn redo(&mut self) -> Result<bool, AppError> {
         match self.history.redo()? {
             Some(label) => {
+                self.sync_configs_from_doc();
                 self.sync_params_from_history();
                 if !self.history.doc.features().is_empty() {
                     let _ = self.evaluate_and_sync_scene()?;
                 } else {
+                    if self.last_eval.is_some() {
+                        self.features.clear();
+                        self.bodies.clear();
+                        self.scene.bodies.clear();
+                        self.last_eval = None;
+                        self.last_eval_digest = None;
+                    }
                     self.bump_geometry_revision();
                 }
                 self.toast = Some((
@@ -8667,14 +8721,31 @@ impl StudioState {
         let prev_body_names: Vec<String> = self.bodies.iter().map(|b| b.label.clone()).collect();
 
         let parsed = CstDocument::parse(cst_source)?;
-        self.history.doc = parsed;
-        self.history.dirty = true;
+        let prev_history = self.history.clone();
+        let prev_params = self.params.clone();
+        let prev_last_eval = self.last_eval.clone();
+        let prev_last_eval_digest = self.last_eval_digest;
+        let prev_configs = self.configs.clone();
+        let prev_active_config = self.active_config.clone();
+        let prev_active_config_id = self.active_config_id;
+
+        self.history
+            .replace_document_undoable(parsed, "Assistant Edit");
         self.sync_configs_from_doc();
         self.last_eval = None;
         self.last_eval_digest = None;
         self.sync_params_from_history();
         if !self.history.doc.features().is_empty() {
-            let _ = self.evaluate_and_sync_scene()?;
+            if let Err(err) = self.evaluate_and_sync_scene() {
+                self.history = prev_history;
+                self.params = prev_params;
+                self.last_eval = prev_last_eval;
+                self.last_eval_digest = prev_last_eval_digest;
+                self.configs = prev_configs;
+                self.active_config = prev_active_config;
+                self.active_config_id = prev_active_config_id;
+                return Err(err);
+            }
             let new_diag = bbox_diag(self.scene.bounding_box());
             let new_body_names: Vec<String> = self.bodies.iter().map(|b| b.label.clone()).collect();
             let diag_shifted = match (prev_diag, new_diag) {
@@ -9245,10 +9316,22 @@ impl StudioState {
             InspectorPanel::ExplodedView => Some("ExplodedView".to_owned()),
         };
 
-        let active_sketch_dof = self
-            .active_sketch
-            .as_ref()
-            .and_then(|(sk, _)| analyze_sketch(sk, 1e-6).ok().map(|diag| diag.dof.remaining));
+        let active_sketch_dof = if let Some((sk, _)) = self.active_sketch.as_ref() {
+            let cached = self.cached_sketch_dof.lock().ok().and_then(|g| {
+                g.and_then(|(rev, dof)| (rev == self.sketch_revision).then_some(dof))
+            });
+            if let Some(dof) = cached {
+                dof
+            } else {
+                let computed = analyze_sketch(sk, 1e-6).ok().map(|diag| diag.dof.remaining);
+                if let Ok(mut guard) = self.cached_sketch_dof.lock() {
+                    *guard = Some((self.sketch_revision, computed));
+                }
+                computed
+            }
+        } else {
+            None
+        };
 
         let active_sim_study = if self.workspace == WorkspaceMode::Sim
             || matches!(self.inspector, InspectorPanel::SimSetup)
@@ -9337,27 +9420,41 @@ impl StudioState {
             }
         });
 
-        if let Some((bmin, bmax)) = focused_bbox {
-            self.scene.camera.fit_bounds(bmin, bmax, aspect);
-        }
+        let target_bbox = focused_bbox.or_else(|| self.scene.bounding_box());
+        let mut is_fit_preset = false;
 
         if let Some(ref preset) = cmd.preset {
-            let bbox = focused_bbox.or_else(|| self.scene.bounding_box());
             match preset.trim().to_ascii_lowercase().as_str() {
-                "iso" => self.scene.camera.snap_view(StandardView::Isometric, bbox),
-                "front" => self.scene.camera.snap_view(StandardView::Front, bbox),
-                "back" => self.scene.camera.snap_view(StandardView::Back, bbox),
-                "left" => self.scene.camera.snap_view(StandardView::Left, bbox),
-                "right" => self.scene.camera.snap_view(StandardView::Right, bbox),
-                "top" => self.scene.camera.snap_view(StandardView::Top, bbox),
-                "bottom" => self.scene.camera.snap_view(StandardView::Bottom, bbox),
+                "iso" => self
+                    .scene
+                    .camera
+                    .snap_view(StandardView::Isometric, target_bbox),
+                "front" => self
+                    .scene
+                    .camera
+                    .snap_view(StandardView::Front, target_bbox),
+                "back" => self.scene.camera.snap_view(StandardView::Back, target_bbox),
+                "left" => self.scene.camera.snap_view(StandardView::Left, target_bbox),
+                "right" => self
+                    .scene
+                    .camera
+                    .snap_view(StandardView::Right, target_bbox),
+                "top" => self.scene.camera.snap_view(StandardView::Top, target_bbox),
+                "bottom" => self
+                    .scene
+                    .camera
+                    .snap_view(StandardView::Bottom, target_bbox),
                 "fit" => {
-                    if let Some((bmin, bmax)) = bbox {
-                        self.scene.camera.fit_bounds(bmin, bmax, aspect);
-                    }
+                    is_fit_preset = true;
                 }
                 _ => {}
             }
+        }
+
+        if (focused_bbox.is_some() || is_fit_preset)
+            && let Some((bmin, bmax)) = target_bbox
+        {
+            self.scene.camera.fit_bounds(bmin, bmax, aspect);
         }
 
         if cmd.orbit_yaw_deg.is_some() || cmd.orbit_pitch_deg.is_some() {
@@ -9405,19 +9502,7 @@ impl StudioState {
     /// Returns [`AppError`] if the loopback listener or AXP host fails to initialize.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn assistant_start_detach_server(&mut self) -> Result<(String, String), AppError> {
-        use std::collections::hash_map::RandomState;
-        use std::hash::BuildHasher;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let h1 = RandomState::new().hash_one((std::process::id(), seq, nanos));
-        let h2 = RandomState::new().hash_one((nanos.wrapping_mul(31), seq.wrapping_add(7)));
-        let token = format!("{h1:016x}{h2:016x}");
+        let token = crate::automation::generate_random_hex_token();
 
         let doc = self.history.doc.clone();
         let selection = self.build_axp_selection_summary();
@@ -11598,7 +11683,7 @@ mod tests {
         let mut state = StudioState::default();
         let (endpoint, token) = state.assistant_start_detach_server()?;
         assert!(endpoint.starts_with("http://127.0.0.1:"));
-        assert_eq!(token.len(), 32);
+        assert_eq!(token.len(), 64);
         assert_eq!(
             state.copilot.detached_endpoint.as_deref(),
             Some(endpoint.as_str())
@@ -12088,6 +12173,99 @@ mod tests {
         assert!((collapsed_centroid[0] - base_centroid[0]).abs() < 1e-6);
         assert!((collapsed_centroid[1] - base_centroid[1]).abs() < 1e-6);
         assert!((collapsed_centroid[2] - base_centroid[2]).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_document_from_assistant_cst_supports_single_step_undo_and_atomic_rollback()
+    -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        state.sync_params_from_history();
+        let initial_cst = state.history.doc.to_canonical_text();
+        let initial_params = state.params.clone();
+        let initial_undo_len = state.history.undo_stack.undo_len();
+
+        // 1. Valid Assistant CST change is undoable in 1 step and redoable in 1 step.
+        let modified_cst = initial_cst.replace("80 mm", "120 mm");
+        assert_ne!(modified_cst, initial_cst);
+        assert!(state.sync_document_from_assistant_cst(&modified_cst)?);
+        assert_eq!(state.history.doc.to_canonical_text(), modified_cst);
+        assert_eq!(state.history.undo_stack.undo_len(), initial_undo_len + 1);
+
+        assert!(state.undo()?);
+        assert_eq!(state.history.doc.to_canonical_text(), initial_cst);
+        assert_eq!(state.params, initial_params);
+
+        assert!(state.redo()?);
+        assert_eq!(state.history.doc.to_canonical_text(), modified_cst);
+
+        // 2. Failing evaluation rolls back history, params, and last_eval atomically.
+        let before_err_cst = state.history.doc.to_canonical_text();
+        let before_err_params = state.params.clone();
+        let before_err_undo_len = state.history.undo_stack.undo_len();
+        let before_err_has_eval = state.last_eval.is_some();
+        let broken_eval_cst =
+            before_err_cst.replace("param width = 120 mm", "param width = nonexistent_var + 1");
+        assert_ne!(broken_eval_cst, before_err_cst);
+        assert!(
+            state
+                .sync_document_from_assistant_cst(&broken_eval_cst)
+                .is_err()
+        );
+        assert_eq!(state.history.doc.to_canonical_text(), before_err_cst);
+        assert_eq!(state.params, before_err_params);
+        assert_eq!(state.history.undo_stack.undo_len(), before_err_undo_len);
+        assert_eq!(state.last_eval.is_some(), before_err_has_eval);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn apply_assistant_camera_command_applies_preset_before_focus_fit_bounds()
+    -> Result<(), AppError> {
+        let mut state = StudioState {
+            viewport_size: (1200, 800),
+            ..Default::default()
+        };
+        let _ = state.evaluate_and_sync_scene()?;
+        let bid = *state
+            .scene
+            .bodies
+            .keys()
+            .next()
+            .ok_or_else(|| AppError::Render("missing CST body".to_string()))?;
+
+        let mut expected_cam = state.scene.camera;
+        let bbox = state.scene.bounding_box();
+        expected_cam.snap_view(StandardView::Front, bbox);
+        if let Some((bmin, bmax)) = bbox {
+            expected_cam.fit_bounds(bmin, bmax, 1200.0 / 800.0);
+        }
+
+        let cmd = CameraCommand {
+            preset: Some("front".to_owned()),
+            focus_body_id: Some(bid.0),
+            orbit_yaw_deg: None,
+            orbit_pitch_deg: None,
+            zoom_factor: None,
+            reason: None,
+        };
+        state.apply_assistant_camera_command(&cmd);
+        for k in 0..3 {
+            assert!(
+                (state.scene.camera.eye[k] - expected_cam.eye[k]).abs() < 1e-6,
+                "eye[{k}] mismatch: got {}, expected {}",
+                state.scene.camera.eye[k],
+                expected_cam.eye[k]
+            );
+            assert!(
+                (state.scene.camera.target[k] - expected_cam.target[k]).abs() < 1e-6,
+                "target[{k}] mismatch: got {}, expected {}",
+                state.scene.camera.target[k],
+                expected_cam.target[k]
+            );
+        }
         Ok(())
     }
 }

@@ -58,6 +58,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
 
     let (theme, zen_mode, left_open, right_open, show_start_hub, active_tutorial) = {
         let app = state.read();
+        #[cfg(not(target_arch = "wasm32"))]
+        app.sync_automation();
         (
             app.theme,
             app.zen_mode,
@@ -183,8 +185,54 @@ fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut modifiers = use_signal(ModifiersState::empty);
+    let window_ctx = try_consume_context::<Arc<dyn Window>>();
 
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let win_for_init = window_ctx.clone();
+        use_hook(move || {
+            let app = state.read();
+            if app.automation_enabled
+                && let Some(ref win) = win_for_init
+            {
+                let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
+                let sz = win.surface_size();
+                let geom = calibr_axp::WindowGeometry {
+                    x: pos.0,
+                    y: pos.1,
+                    w: sz.width.max(1),
+                    h: sz.height.max(1),
+                    scale: win.scale_factor() as f32,
+                };
+                crate::automation::sync_automation_snapshots(&app, Some(geom));
+            }
+        });
+    }
+
+    let win_for_events = window_ctx;
     dioxus_native::use_window_event(move |event, target| match event {
+        WindowEvent::Moved(_)
+        | WindowEvent::SurfaceResized(_)
+        | WindowEvent::ScaleFactorChanged { .. } => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let app = state.read();
+                if app.automation_enabled
+                    && let Some(ref win) = win_for_events
+                {
+                    let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
+                    let sz = win.surface_size();
+                    let geom = calibr_axp::WindowGeometry {
+                        x: pos.0,
+                        y: pos.1,
+                        w: sz.width.max(1),
+                        h: sz.height.max(1),
+                        scale: win.scale_factor() as f32,
+                    };
+                    crate::automation::sync_automation_snapshots(&app, Some(geom));
+                }
+            }
+        }
         WindowEvent::ModifiersChanged(mods) => {
             modifiers.set(mods.state());
         }

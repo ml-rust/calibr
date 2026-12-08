@@ -1,5 +1,7 @@
 //! Pure-Rust Dioxus Native desktop workbench and headless screenshot suite for Calibr Studio.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod automation;
 pub mod components;
 pub mod document;
 pub mod error;
@@ -10,6 +12,12 @@ pub mod state;
 pub mod vault;
 pub mod viewport_bridge;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use automation::{
+    AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
+    compute_ui_tree, is_automation_enabled, latest_manifest_path, start_automation_server,
+    start_automation_server_in, sync_automation_snapshots,
+};
 pub use components::{
     BrandMark, CadIcon, CadIconSvg, CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot,
     RootApp, StartHub, StudioRoot, StudioRootProps,

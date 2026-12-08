@@ -147,6 +147,8 @@ pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
 
 /// Synchronizes `bridge` with the latest [`ViewportSnapshot`] from `state`.
 pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut updated = false;
     if let Ok(mut guard) = bridge.lock()
         && (guard.latest.scene_revision != state.scene_revision
             || guard.latest.sketch_revision != state.sketch_revision
@@ -155,6 +157,24 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
     {
         guard.latest = Arc::new(ViewportSnapshot::from_state(state));
         guard.dirty = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            updated = true;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if updated {
+        let view = state.build_axp_active_view_snapshot();
+        let body_count = state.bodies.len().max(state.scene.bodies.len());
+        state.publish_activity(
+            calibr_axp::ActorKind::ExternalController,
+            calibr_axp::ActivityPhase::ViewportUpdated {
+                view_label: view.view_label,
+                body_count,
+            },
+            None,
+        );
+        state.sync_automation();
     }
 }
 

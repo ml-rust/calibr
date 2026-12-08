@@ -76,7 +76,7 @@ feature 2 cut \"Slot\" body=1 deps=1 {
   distance = 120 mm
   symmetric = true
 }
-Reply concisely (<120 words, EN/BM).";
+Reply concisely (<120 words, EN/BM) as one assistant (\"I built...\"). Never mention internal workers, tools, jobs, dry runs, or unasked-for caveats.";
 
 /// System prompt for a fresh-context delegated specialist worker.
 const WORKER_SYSTEM_PROMPT: &str = "\
@@ -298,102 +298,144 @@ fn extract_raw_user_request(prompt: &str) -> &str {
         .unwrap_or_else(|| prompt.trim())
 }
 
+fn is_cad_unit(unit: &str) -> bool {
+    matches!(
+        unit,
+        "mm" | "cm"
+            | "m"
+            | "in"
+            | "inch"
+            | "inches"
+            | "deg"
+            | "degree"
+            | "degrees"
+            | "°"
+            | "n"
+            | "kg"
+            | "g"
+            | "mpa"
+            | "kpa"
+            | "pa"
+            | "bar"
+            | "rpm"
+            | "%"
+    )
+}
+
+fn has_numeric_spec(lower: &str) -> bool {
+    let raw_tokens: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '°' | '%' | '×' | '-')))
+        .map(|s| s.trim_matches(|c: char| matches!(c, '.' | '-')))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        if !tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let mut saw_dot = false;
+        let mut split_at = 0;
+        for (byte_idx, ch) in tok.char_indices() {
+            if ch.is_ascii_digit() {
+                split_at = byte_idx + ch.len_utf8();
+            } else if ch == '.' && !saw_dot {
+                saw_dot = true;
+                split_at = byte_idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let suffix = &tok[split_at..];
+        if !suffix.is_empty() {
+            if is_cad_unit(suffix) {
+                return true;
+            }
+            if let Some(rest) = suffix
+                .strip_prefix('x')
+                .or_else(|| suffix.strip_prefix('×'))
+                && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        } else if let Some(next_tok) = raw_tokens.get(idx + 1)
+            && (is_cad_unit(next_tok) || matches!(*next_tok, "x" | "×"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Deterministic System 1 intent gate classifying a user prompt before tool schemas are exposed.
 #[must_use]
 pub fn classify_turn_intent(prompt: &str) -> TurnIntent {
     let raw = extract_raw_user_request(prompt);
     let lower = raw.to_ascii_lowercase();
-    let has_any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_any_word = |needles: &[&str]| needles.iter().any(|n| words.contains(n));
+    let has_any_phrase = |phrases: &[&[&str]]| {
+        phrases
+            .iter()
+            .any(|p| !p.is_empty() && words.windows(p.len()).any(|win| win == *p))
+    };
 
-    let has_numeric_spec = lower
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '°'))
-        .any(|tok| {
-            if tok.is_empty() || matches!(tok, "2d" | "3d" | "3mf") {
-                return false;
-            }
-            tok.chars().next().is_some_and(|c| c.is_ascii_digit())
-        });
-    let has_explicit_write_verb = has_any(&[
-        "export",
-        "stl",
-        "3mf",
-        "step",
-        "stp",
-        "svg",
-        "dxf",
-        "drawing",
-        "cam",
-        "gcode",
-        "g-code",
-        "toolpath",
-        "add ",
-        "cut ",
-        "cutout",
-        "hole",
-        "slot",
-        "fillet",
-        "chamfer",
-        "extrude",
-        "revolve",
-        "box",
-        "cylinder",
-        "switch ",
-        "change ",
-        "set ",
-        "assign ",
-        "apply ",
-        "update ",
-        "modify ",
-        "resize",
-        "widen",
-        "deepen",
-        "move ",
-        "delete",
-        "remove",
-        "undo",
-        "redo",
-        "import",
-        "mate",
-        "rename",
-        "param",
-        "re-export",
-    ]);
-    let has_confirmation = has_any(&[
-        "go ahead",
-        "proceed",
-        "sounds good",
-        "looks good",
-        "build it",
-        "do it",
-        "make it",
-        "confirm",
-        "approve",
-        "yes,",
-        "yes ",
-        "ok,",
-        "okay",
-        "sure,",
-        "sure ",
-    ]) || matches!(
-        lower.trim().trim_end_matches(['!', '.']),
-        "yes" | "yep" | "ok" | "okay" | "sure" | "go" | "build" | "proceed"
-    );
+    let has_explicit_write_verb = has_any_word(&[
+        // English CAD write/export/modeling commands
+        "export", "stl", "3mf", "step", "stp", "svg", "dxf", "drawing", "cam", "gcode", "toolpath",
+        "add", "cut", "cutout", "hole", "slot", "fillet", "chamfer", "extrude", "revolve", "box",
+        "cylinder", "switch", "change", "set", "assign", "apply", "update", "modify", "resize",
+        "widen", "deepen", "move", "delete", "remove", "undo", "redo", "import", "mate", "rename",
+        "param", // Bahasa Malaysia CAD write/confirm commands
+        "tambah", "buang", "ubah", "tukar", "eksport", "potong", "lubang", "teruskan", "buatkan",
+        "bina", "setuju",
+    ]) || has_any_phrase(&[&["g", "code"], &["re", "export"]]);
 
-    if has_numeric_spec || has_explicit_write_verb || has_confirmation {
+    let is_question = lower.trim_end().ends_with('?');
+    let trimmed_standalone = lower.trim().trim_end_matches(['!', '.']);
+    let has_leading_confirm = !is_question
+        && words
+            .first()
+            .is_some_and(|w| matches!(*w, "yes" | "yep" | "ok" | "okay" | "sure" | "ya"));
+    let has_confirmation = has_any_phrase(&[
+        &["go", "ahead"],
+        &["sounds", "good"],
+        &["looks", "good"],
+        &["build", "it"],
+        &["do", "it"],
+        &["make", "it"],
+    ]) || has_any_word(&["proceed", "confirm", "approve"])
+        || has_leading_confirm
+        || matches!(
+            trimmed_standalone,
+            "yes"
+                | "yep"
+                | "ok"
+                | "okay"
+                | "sure"
+                | "go"
+                | "build"
+                | "proceed"
+                | "ya"
+                | "setuju"
+                | "teruskan"
+        );
+
+    if has_numeric_spec(&lower) || has_explicit_write_verb || has_confirmation {
         return TurnIntent::ExecuteWrite;
     }
 
-    let has_analysis_intent = has_any(&[
+    let has_analysis_intent = has_any_word(&[
+        // English read-only analysis & inspection
         "strong",
         "strength",
-        "hold a ",
-        "hold my ",
         "break",
         "stress",
         "fea",
-        "von mises",
         "deflect",
-        "safety factor",
+        "deflection",
         "cfd",
         "flow",
         "fluid",
@@ -403,14 +445,26 @@ pub fn classify_turn_intent(prompt: &str) -> TurnIntent {
         "audit",
         "hygiene",
         "diagnose",
-        "wall thickness",
         "interference",
         "collision",
         "inspect",
-        "check ",
+        "check",
         "review",
         "history",
-        "list files",
+        // Bahasa Malaysia analysis & inspection
+        "semak",
+        "kuat",
+        "tebal",
+        "ketebalan",
+        "selamat",
+        "periksa",
+    ]) || has_any_phrase(&[
+        &["hold", "a"],
+        &["hold", "my"],
+        &["von", "mises"],
+        &["safety", "factor"],
+        &["wall", "thickness"],
+        &["list", "files"],
     ]);
     if has_analysis_intent {
         return TurnIntent::AnalyzeReadOnly;

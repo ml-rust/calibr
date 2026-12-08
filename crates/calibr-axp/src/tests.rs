@@ -1877,11 +1877,11 @@ async fn usage_parsing_token_estimator_and_compaction_hysteresis_preserve_pinned
     // 1. Default context window sizes by preset.
     assert_eq!(
         LlmConfig::from_preset(LlmProviderPreset::OllamaCloud).context_window_tokens,
-        32_768
+        128_000
     );
     assert_eq!(
         LlmConfig::from_preset(LlmProviderPreset::Custom).context_window_tokens,
-        32_768
+        128_000
     );
     assert_eq!(
         LlmConfig::from_preset(LlmProviderPreset::OllamaLocal).context_window_tokens,
@@ -2956,6 +2956,542 @@ async fn sse_streaming_emits_status_updates_and_accumulates_tool_calls_and_conte
             "adjacent duplicate StatusUpdate emitted: {statuses:?}"
         );
     }
+
+    server.abort();
+    Ok(())
+}
+
+#[test]
+fn activity_bus_ring_replay_and_human_ttl_expiry() {
+    use crate::activity::{
+        ACTIVITY_RING_CAPACITY, ActivityBus, ActivityPhase, ActorKind, HUMAN_ACTIVE_TTL_MS,
+        WindowGeometry,
+    };
+
+    let bus = ActivityBus::new();
+    for i in 0..(ACTIVITY_RING_CAPACITY + 20) {
+        let ev = bus.publish_at(
+            ActorKind::ExternalController,
+            ActivityPhase::ViewportUpdated {
+                view_label: "Isometric".to_owned(),
+                body_count: i,
+            },
+            None,
+            1_000 + i as u64,
+        );
+        assert_eq!(ev.seq, (i + 1) as u64);
+    }
+
+    let full_replay = bus.replay_since(0);
+    assert_eq!(full_replay.len(), ACTIVITY_RING_CAPACITY);
+    assert_eq!(full_replay.first().map(|e| e.seq), Some(21));
+    assert_eq!(
+        full_replay.last().map(|e| e.seq),
+        Some((ACTIVITY_RING_CAPACITY + 20) as u64)
+    );
+
+    let tail = bus.replay_since((ACTIVITY_RING_CAPACITY + 17) as u64);
+    assert_eq!(tail.len(), 3);
+    assert_eq!(
+        tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![
+            (ACTIVITY_RING_CAPACITY + 18) as u64,
+            (ACTIVITY_RING_CAPACITY + 19) as u64,
+            (ACTIVITY_RING_CAPACITY + 20) as u64,
+        ]
+    );
+
+    // Human typing becomes active and auto-expires after HUMAN_ACTIVE_TTL_MS (2000 ms).
+    let t0 = 10_000_u64;
+    bus.publish_at(
+        ActorKind::Human,
+        ActivityPhase::Typing {
+            target_id: "assistant.input".to_owned(),
+        },
+        None,
+        t0,
+    );
+    let snap_active = bus.snapshot_at(t0 + HUMAN_ACTIVE_TTL_MS - 1);
+    assert!(snap_active.human_active);
+    assert!(snap_active.any_active);
+    assert!(!snap_active.ai_active);
+
+    let snap_expired = bus.snapshot_at(t0 + HUMAN_ACTIVE_TTL_MS);
+    assert!(!snap_expired.human_active);
+    assert!(!snap_expired.any_active);
+
+    // Assistant + Worker presence, ViewportUpdated preservation, and Responded clearing.
+    bus.set_window_geometry(WindowGeometry {
+        x: 10,
+        y: 20,
+        w: 1440,
+        h: 900,
+        scale: 1.0,
+    });
+    bus.publish_at(
+        ActorKind::Assistant,
+        ActivityPhase::Thinking {
+            step: "Building 3D geometry...".to_owned(),
+            elapsed_s: 1,
+        },
+        None,
+        t0 + 2_100,
+    );
+    bus.publish_at(
+        ActorKind::WorkerModeler,
+        ActivityPhase::ToolRunning {
+            tool: "calibr.feature.extrude".to_owned(),
+            label: "Updating 3D model".to_owned(),
+        },
+        None,
+        t0 + 2_200,
+    );
+    // ViewportUpdated on Assistant must not prematurely clear ai_active.
+    bus.publish_at(
+        ActorKind::Assistant,
+        ActivityPhase::ViewportUpdated {
+            view_label: "Isometric".to_owned(),
+            body_count: 1,
+        },
+        None,
+        t0 + 2_250,
+    );
+    let snap_ai = bus.snapshot_at(t0 + 2_300);
+    assert!(snap_ai.ai_active);
+    assert!(snap_ai.any_active);
+    assert_eq!(snap_ai.active_workers, vec![ActorKind::WorkerModeler]);
+    assert_eq!(snap_ai.current_step.as_deref(), Some("Updating 3D model"));
+    assert_eq!(snap_ai.window_geometry.map(|g| g.w), Some(1440));
+
+    bus.publish_at(
+        ActorKind::WorkerModeler,
+        ActivityPhase::Idle,
+        None,
+        t0 + 2_400,
+    );
+    bus.publish_at(
+        ActorKind::Assistant,
+        ActivityPhase::Responded {
+            rev: "rev-2".to_owned(),
+            actions: 1,
+            elapsed_ms: 350,
+        },
+        None,
+        t0 + 2_450,
+    );
+    let snap_done = bus.snapshot_at(t0 + 2_500);
+    assert!(!snap_done.ai_active);
+    assert!(!snap_done.any_active);
+    assert!(snap_done.active_workers.is_empty());
+}
+
+#[tokio::test]
+async fn automation_router_auth_snapshots_and_sse_last_event_id_replay() -> TestResult {
+    use crate::activity::{
+        ActivityBus, ActivityEvent, ActivityPhase, ActivitySnapshot, ActorKind,
+        StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
+    };
+    use crate::server::build_automation_router;
+
+    let bus = Arc::new(ActivityBus::new());
+    let geom = WindowGeometry {
+        x: 50,
+        y: 60,
+        w: 1440,
+        h: 900,
+        scale: 1.0,
+    };
+    bus.set_ui_tree(UiTreeSnapshot {
+        window_geometry: geom,
+        safe_open_center: [500, 450],
+        elements: vec![UiElementRect {
+            id: "hud.iso".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: [1200, 90, 38, 26],
+        }],
+    });
+    bus.set_studio_state(StudioAutomationState {
+        doc_title: "bracket.calibr".to_owned(),
+        revision: 7,
+        body_count: 2,
+        active_view: ActiveViewSnapshot::default(),
+        nav_preset: "Calibr".to_owned(),
+        assistant_open: true,
+        last_assistant_reply: Some("Done.".to_owned()),
+        toast: None,
+    });
+
+    let ev1 = bus.publish(
+        ActorKind::Assistant,
+        ActivityPhase::Thinking {
+            step: "Step 1".to_owned(),
+            elapsed_s: 0,
+        },
+        None,
+    );
+    let ev2 = bus.publish(
+        ActorKind::Assistant,
+        ActivityPhase::ToolRunning {
+            tool: "calibr.feature.extrude".to_owned(),
+            label: "Updating 3D model".to_owned(),
+        },
+        None,
+    );
+    assert_eq!(ev1.seq, 1);
+    assert_eq!(ev2.seq, 2);
+
+    let token = "test-automation-bearer-token-0123456789";
+    let router = build_automation_router(Arc::clone(&bus), token)?;
+
+    // 1. All routes reject missing or wrong bearer token with 401 Unauthorized.
+    for path in ["/v1/activity", "/v1/events", "/v1/ui-tree", "/v1/state"] {
+        let resp = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path {path}");
+
+        let resp_bad = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resp_bad.status(), StatusCode::UNAUTHORIZED, "path {path}");
+    }
+
+    // 2. Authorized GET /v1/activity, /v1/ui-tree, /v1/state return valid JSON snapshots.
+    let auth = format!("Bearer {token}");
+    let act_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/activity")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(act_resp.status(), StatusCode::OK);
+    let act_bytes = axum::body::to_bytes(act_resp.into_body(), usize::MAX).await?;
+    let act: ActivitySnapshot = serde_json::from_slice(&act_bytes)?;
+    assert!(act.ai_active);
+    assert_eq!(act.last_seq, 2);
+
+    let tree_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/ui-tree")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(tree_resp.status(), StatusCode::OK);
+    let tree_bytes = axum::body::to_bytes(tree_resp.into_body(), usize::MAX).await?;
+    let tree: UiTreeSnapshot = serde_json::from_slice(&tree_bytes)?;
+    assert_eq!(tree.safe_open_center, [500, 450]);
+    assert_eq!(tree.elements.len(), 1);
+
+    let state_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/state")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_bytes = axum::body::to_bytes(state_resp.into_body(), usize::MAX).await?;
+    let st: StudioAutomationState = serde_json::from_slice(&state_bytes)?;
+    assert_eq!(st.doc_title, "bracket.calibr");
+    assert_eq!(st.revision, 7);
+    assert_eq!(st.body_count, 2);
+
+    // 3. End-to-end SSE streaming with Last-Event-ID replay + live event delivery.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = reqwest::Client::new();
+    let mut sse_resp = client
+        .get(format!("http://{addr}/v1/events"))
+        .header(reqwest::header::AUTHORIZATION, &auth)
+        .header("Last-Event-ID", "1")
+        .send()
+        .await?;
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+    // Publish a live event (seq 3) after SSE connection opens.
+    let bus_live = Arc::clone(&bus);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        bus_live.publish(
+            ActorKind::Assistant,
+            ActivityPhase::Responded {
+                rev: "rev-8".to_owned(),
+                actions: 1,
+                elapsed_ms: 120,
+            },
+            None,
+        );
+    });
+
+    let mut raw_buf = String::new();
+    let mut received: Vec<ActivityEvent> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while received.len() < 2 && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), sse_resp.chunk()).await
+        {
+            raw_buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(idx) = raw_buf.find("\n\n") {
+                let frame = raw_buf[..idx].to_owned();
+                raw_buf.drain(..idx + 2);
+                for line in frame.lines() {
+                    if let Some(data) = line.strip_prefix("data:")
+                        && let Ok(ev) = serde_json::from_str::<ActivityEvent>(data.trim())
+                    {
+                        received.push(ev);
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(received.len(), 2, "expected replayed seq=2 and live seq=3");
+    assert_eq!(received[0].seq, 2);
+    assert_eq!(received[1].seq, 3);
+    assert!(matches!(
+        received[1].phase,
+        ActivityPhase::Responded { actions: 1, .. }
+    ));
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn export_rejects_absolute_parent_traversal_creates_nested_dirs_and_exports_multi_body_step()
+-> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    // 1. Absolute path containing `..` traversal must be rejected.
+    let escape_path = format!("{}/../escape.stl", dir.path().display());
+    let escape_res = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "stl", "path": escape_path }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    let escape_rejected = match escape_res {
+        Err(_) => true,
+        Ok(resp) => matches!(resp.status, Some(JobStatusProto::Failed { .. })),
+    };
+    assert!(
+        escape_rejected,
+        "expected absolute path traversal `<workspace>/../escape.stl` to be rejected"
+    );
+
+    // 2. Nested non-existent parent directory is auto-created and watertight is reported.
+    let nested_resp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "stl", "path": "exports/nested/part.stl" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(nested_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let nested_out = nested_resp.result.ok_or("missing nested export result")?;
+    assert_eq!(nested_out["watertight"], json!(true));
+    assert!(dir.path().join("exports/nested/part.stl").is_file());
+
+    // 3. Multi-body STEP export includes all bodies and reports accurate body_count.
+    let multi_body_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Base\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    origin = (0 mm, 0 mm, 0 mm)\n",
+        "    width = 40 mm\n",
+        "    depth = 30 mm\n",
+        "    height = 6 mm\n",
+        "}\n",
+        "body 2 \"Post\"\n",
+        "feature 2 box \"Post\" body=2 {\n",
+        "    origin = (10 mm, 10 mm, 6 mm)\n",
+        "    width = 10 mm\n",
+        "    depth = 10 mm\n",
+        "    height = 20 mm\n",
+        "}\n",
+    );
+    let applied = host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": multi_body_cst, "dry_run": false }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(applied.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let step_resp = host
+        .run_tool(
+            &sid,
+            "calibr.io.export",
+            json!({ "format": "step", "path": "step_out/assembly.step" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(step_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let step_out = step_resp.result.ok_or("missing STEP export result")?;
+    assert_eq!(step_out["body_count"], json!(2));
+    assert_eq!(step_out["watertight"], json!(true));
+    let step_text = std::fs::read_to_string(dir.path().join("step_out/assembly.step"))?;
+    assert!(step_text.contains("MANIFOLD_SOLID_BREP"));
+    assert!(step_text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
+
+    Ok(())
+}
+
+#[test]
+fn system_one_intent_gate_word_boundaries_and_bahasa_malaysia() {
+    use crate::{TurnIntent, classify_turn_intent};
+
+    // False-positive regressions: substrings inside other words or non-CAD numbers.
+    assert_eq!(
+        classify_turn_intent("What material is best?"),
+        TurnIntent::ConsultOnly
+    );
+    assert_eq!(
+        classify_turn_intent("Is this okay?"),
+        TurnIntent::ConsultOnly
+    );
+    assert_eq!(
+        classify_turn_intent("Not sure if PLA works here"),
+        TurnIntent::ConsultOnly
+    );
+    assert_eq!(
+        classify_turn_intent("6061-T6 strength?"),
+        TurnIntent::AnalyzeReadOnly
+    );
+    assert_eq!(
+        classify_turn_intent("important gearbox steps"),
+        TurnIntent::ConsultOnly
+    );
+    assert_eq!(
+        classify_turn_intent("whole camera setup in 2026"),
+        TurnIntent::ConsultOnly
+    );
+
+    // Bahasa Malaysia write/confirm and analysis intents.
+    assert_eq!(
+        classify_turn_intent("Tambah lubang 8 mm"),
+        TurnIntent::ExecuteWrite
+    );
+    assert_eq!(
+        classify_turn_intent("Ya, teruskan"),
+        TurnIntent::ExecuteWrite
+    );
+    assert_eq!(
+        classify_turn_intent("Cukup kuat ke?"),
+        TurnIntent::AnalyzeReadOnly
+    );
+    assert_eq!(
+        classify_turn_intent("Semak ketebalan dinding"),
+        TurnIntent::AnalyzeReadOnly
+    );
+}
+
+#[tokio::test]
+async fn sse_mid_stream_error_and_premature_eof_return_llm_error() -> TestResult {
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    async fn mock_sse_error_frame(Json(payload): Json<Value>) -> impl IntoResponse {
+        assert_eq!(
+            payload.pointer("/stream_options/include_usage"),
+            Some(&json!(true))
+        );
+        let body = "data: {\"error\":{\"message\":\"upstream quota exceeded\"}}\n\n";
+        (
+            [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+            body,
+        )
+    }
+
+    async fn mock_sse_premature_eof() -> impl IntoResponse {
+        let body = ": keep-alive\n\n";
+        (
+            [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+            body,
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = Router::new()
+        .route("/err/chat/completions", post(mock_sse_error_frame))
+        .route("/eof/chat/completions", post(mock_sse_premature_eof));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+    let cancel = AtomicBool::new(false);
+
+    // 1. Mid-stream {"error": ...} frame fails cleanly with CalibrAxpError::Llm.
+    let mut cfg_err = LlmConfig::from_preset(LlmProviderPreset::Custom);
+    cfg_err.base_url = format!("http://{addr}/err");
+    let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel();
+    let res_err = host
+        .chat_with_byok_llm_stream(&sid, &cfg_err, &[], "Hello", &cancel, Some(&tx1))
+        .await;
+    assert!(
+        matches!(res_err, Err(CalibrAxpError::Llm(ref msg)) if msg.contains("upstream quota exceeded")),
+        "expected CalibrAxpError::Llm for mid-stream error, got {res_err:?}"
+    );
+
+    // 2. Premature EOF without [DONE], content, or tool_calls fails with CalibrAxpError::Llm.
+    let mut cfg_eof = LlmConfig::from_preset(LlmProviderPreset::Custom);
+    cfg_eof.base_url = format!("http://{addr}/eof");
+    let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+    let res_eof = host
+        .chat_with_byok_llm_stream(&sid, &cfg_eof, &[], "Hello", &cancel, Some(&tx2))
+        .await;
+    assert!(
+        matches!(res_eof, Err(CalibrAxpError::Llm(ref msg)) if msg.contains("prematurely")),
+        "expected premature EOF Llm error, got {res_eof:?}"
+    );
 
     server.abort();
     Ok(())

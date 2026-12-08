@@ -926,6 +926,14 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                 app.copilot.mention_picker_open = val.ends_with('@');
                                 app.copilot.prompt_input = val;
                                 app.copilot.prompt_history_idx = None;
+                                #[cfg(not(target_arch = "wasm32"))]
+                                app.publish_activity(
+                                    calibr_axp::ActorKind::Human,
+                                    calibr_axp::ActivityPhase::Typing {
+                                        target_id: "assistant.input".to_owned(),
+                                    },
+                                    None,
+                                );
                             },
                             onkeydown: move |evt: KeyboardEvent| {
                                 match evt.key() {
@@ -1157,6 +1165,16 @@ async fn ensure_persistent_runtime(
     Ok(rt_state)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_actor_kind(worker: &str) -> calibr_axp::ActorKind {
+    let lower = worker.to_ascii_lowercase();
+    if lower.contains("modeler") {
+        calibr_axp::ActorKind::WorkerModeler
+    } else {
+        calibr_axp::ActorKind::WorkerAnalystMfg
+    }
+}
+
 /// Spawns a non-blocking BYOK LLM turn onto `shared_axp_tokio_rt()` using the persistent
 /// `CalibrAxpHost` + `AssistantHarness`, drains [`calibr_axp::CopilotStreamEvent`] updates onto
 /// the Dioxus UI thread, persists `default.rkyv`, and performs bidirectional CAD sync.
@@ -1168,7 +1186,7 @@ fn dispatch_assistant_turn(
     mut elapsed_secs: Signal<u64>,
     prompt: String,
 ) {
-    use calibr_axp::CopilotStreamEvent;
+    use calibr_axp::{ActivityPhase, ActorKind, CopilotStreamEvent};
 
     let turn_started = std::time::Instant::now();
     elapsed_secs.set(0);
@@ -1207,6 +1225,15 @@ fn dispatch_assistant_turn(
         app.copilot.turn_started_at = Some(turn_started);
         app.copilot.live_status_label = Some("Thinking...".to_owned());
         app.copilot.active_tool_traces.clear();
+        app.publish_activity(
+            ActorKind::Assistant,
+            ActivityPhase::Thinking {
+                step: "Thinking...".to_owned(),
+                elapsed_s: 0,
+            },
+            None,
+        );
+        app.sync_automation();
         let (cfg, _) = app.copilot.settings.effective_llm_config();
         let sel = app.build_axp_selection_summary();
         let view = app.build_axp_active_view_snapshot();
@@ -1315,12 +1342,31 @@ fn dispatch_assistant_turn(
     });
 
     dioxus_native::prelude::spawn(async move {
+        let mut action_count: usize = 0;
+        let mut turn_had_reply = false;
+        let mut turn_errored = false;
+        let mut turn_cancelled = false;
         loop {
             let maybe_event = tokio::select! {
                 ev = rx.recv() => ev,
                 tick = tick_rx.recv() => {
                     if tick.is_some() {
-                        elapsed_secs.set(turn_started.elapsed().as_secs());
+                        let secs = turn_started.elapsed().as_secs();
+                        elapsed_secs.set(secs);
+                        let app = state.read();
+                        let step = app
+                            .copilot
+                            .live_status_label
+                            .clone()
+                            .unwrap_or_else(|| "Thinking...".to_owned());
+                        app.publish_activity(
+                            ActorKind::Assistant,
+                            ActivityPhase::Thinking {
+                                step,
+                                elapsed_s: secs,
+                            },
+                            None,
+                        );
                     }
                     continue;
                 }
@@ -1328,12 +1374,31 @@ fn dispatch_assistant_turn(
             let Some(event) = maybe_event else {
                 break;
             };
+            let elapsed_s = turn_started.elapsed().as_secs();
             let mut app = state.write();
             match event {
                 CopilotStreamEvent::StatusUpdate { label } => {
-                    app.copilot.live_status_label = Some(label);
+                    app.copilot.live_status_label = Some(label.clone());
+                    app.publish_activity(
+                        ActorKind::Assistant,
+                        ActivityPhase::Thinking {
+                            step: label,
+                            elapsed_s,
+                        },
+                        None,
+                    );
                 }
                 CopilotStreamEvent::ToolStarted { tool, detail } => {
+                    action_count = action_count.saturating_add(1);
+                    let friendly = friendly_tool_label(&tool).to_owned();
+                    app.publish_activity(
+                        ActorKind::Assistant,
+                        ActivityPhase::ToolRunning {
+                            tool: tool.clone(),
+                            label: friendly,
+                        },
+                        Some(detail.clone()),
+                    );
                     app.copilot.active_tool_traces.push(ToolTraceEntry {
                         tool,
                         detail,
@@ -1350,6 +1415,14 @@ fn dispatch_assistant_turn(
                     elapsed_ms,
                     summary,
                 } => {
+                    app.publish_activity(
+                        ActorKind::Assistant,
+                        ActivityPhase::Thinking {
+                            step: "Thinking...".to_owned(),
+                            elapsed_s,
+                        },
+                        Some(summary.clone()),
+                    );
                     if let Some(existing) = app
                         .copilot
                         .active_tool_traces
@@ -1374,6 +1447,8 @@ fn dispatch_assistant_turn(
                     }
                 }
                 CopilotStreamEvent::WorkerStarted { worker, task } => {
+                    action_count = action_count.saturating_add(1);
+                    let actor = worker_actor_kind(&worker);
                     let base = format_worker_label(&worker);
                     let preview = truncate_worker_task(&task, 42);
                     let label = if preview.is_empty() {
@@ -1381,6 +1456,14 @@ fn dispatch_assistant_turn(
                     } else {
                         format!("{base} · {preview}")
                     };
+                    app.publish_activity(
+                        actor,
+                        ActivityPhase::Thinking {
+                            step: label.clone(),
+                            elapsed_s: 0,
+                        },
+                        Some(task.clone()),
+                    );
                     app.copilot.active_tool_traces.push(ToolTraceEntry {
                         tool: label,
                         detail: task,
@@ -1396,6 +1479,15 @@ fn dispatch_assistant_turn(
                     ok,
                     summary,
                 } => {
+                    let actor = worker_actor_kind(&worker);
+                    let phase = if ok {
+                        ActivityPhase::Idle
+                    } else {
+                        ActivityPhase::Error {
+                            message: summary.clone(),
+                        }
+                    };
+                    app.publish_activity(actor, phase, Some(summary.clone()));
                     let base = format_worker_label(&worker);
                     let prefix = format!("{base} ·");
                     if let Some(existing) = app
@@ -1445,6 +1537,8 @@ fn dispatch_assistant_turn(
                     app.copilot.context_note = Some(note);
                 }
                 CopilotStreamEvent::AssistantReply { reply, .. } => {
+                    turn_had_reply = true;
+                    app.publish_activity(ActorKind::Assistant, ActivityPhase::StreamingReply, None);
                     let traces = std::mem::take(&mut app.copilot.active_tool_traces);
                     app.copilot.messages.push(CopilotMessage {
                         is_user: false,
@@ -1458,6 +1552,14 @@ fn dispatch_assistant_turn(
                     app.copilot.turn_started_at = None;
                 }
                 CopilotStreamEvent::Error(msg) => {
+                    turn_errored = true;
+                    app.publish_activity(
+                        ActorKind::Assistant,
+                        ActivityPhase::Error {
+                            message: msg.clone(),
+                        },
+                        None,
+                    );
                     let traces = std::mem::take(&mut app.copilot.active_tool_traces);
                     app.copilot.messages.push(CopilotMessage {
                         is_user: false,
@@ -1471,6 +1573,8 @@ fn dispatch_assistant_turn(
                     app.copilot.turn_started_at = None;
                 }
                 CopilotStreamEvent::Cancelled => {
+                    turn_cancelled = true;
+                    app.publish_activity(ActorKind::Assistant, ActivityPhase::Idle, None);
                     let traces = std::mem::take(&mut app.copilot.active_tool_traces);
                     app.copilot.messages.push(CopilotMessage {
                         is_user: false,
@@ -1520,6 +1624,22 @@ fn dispatch_assistant_turn(
         app.copilot.is_running = false;
         app.copilot.live_status_label = None;
         app.copilot.turn_started_at = None;
+        app.publish_activity(ActorKind::WorkerModeler, ActivityPhase::Idle, None);
+        app.publish_activity(ActorKind::WorkerAnalystMfg, ActivityPhase::Idle, None);
+        if turn_had_reply && !turn_errored && !turn_cancelled {
+            app.publish_activity(
+                ActorKind::Assistant,
+                ActivityPhase::Responded {
+                    rev: format!("rev-{}", app.scene_revision),
+                    actions: action_count,
+                    elapsed_ms: turn_started.elapsed().as_millis() as u64,
+                },
+                None,
+            );
+        } else if !turn_errored {
+            app.publish_activity(ActorKind::Assistant, ActivityPhase::Idle, None);
+        }
+        app.sync_automation();
         active_cancel.set(None);
     });
 }

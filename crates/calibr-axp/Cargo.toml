@@ -22,6 +22,7 @@ bytes = "1"
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon"] }
 cfdr = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 matlr = "0.1"
 numr = { workspace = true, default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

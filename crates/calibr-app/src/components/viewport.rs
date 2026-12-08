@@ -261,6 +261,14 @@ pub fn Viewport() -> Element {
                     let action = {
                         let mut app = state.write();
                         app.context_menu = None;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        app.publish_activity(
+                            calibr_axp::ActorKind::Human,
+                            calibr_axp::ActivityPhase::PointerActive {
+                                action: "press".to_owned(),
+                            },
+                            None,
+                        );
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
@@ -320,16 +328,31 @@ pub fn Viewport() -> Element {
                         });
 
                         let mut app = state.write();
-                        match action {
-                            NavAction::Orbit => app.orbit_by(dx, dy),
-                            NavAction::Pan => app.pan_by(dx, dy),
+                        let action_label = match action {
+                            NavAction::Orbit => {
+                                app.orbit_by(dx, dy);
+                                "orbit"
+                            }
+                            NavAction::Pan => {
+                                app.pan_by(dx, dy);
+                                "pan"
+                            }
                             NavAction::Zoom => {
                                 let (w, h) = app.viewport_size;
                                 let ndc_x = (coords.x / f64::from(w.max(1))) * 2.0 - 1.0;
                                 let ndc_y = 1.0 - (coords.y / f64::from(h.max(1))) * 2.0;
                                 app.zoom_by(dy, ndc_x, ndc_y);
+                                "zoom"
                             }
-                        }
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        app.publish_activity(
+                            calibr_axp::ActorKind::Human,
+                            calibr_axp::ActivityPhase::PointerActive {
+                                action: action_label.to_owned(),
+                            },
+                            None,
+                        );
                         sync_bridge(&bridge.read(), &app);
                     } else if cur.button.is_none() {
                         // Live cached-BVH hover picking (repaints only when hovered entity changes).
@@ -379,6 +402,14 @@ pub fn Viewport() -> Element {
                                 app.set_viewport_size(w, h);
                             }
                             app.pick_at(coords.x, coords.y);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            app.publish_activity(
+                                calibr_axp::ActorKind::Human,
+                                calibr_axp::ActivityPhase::PointerActive {
+                                    action: "pick".to_owned(),
+                                },
+                                None,
+                            );
                             sync_bridge(&bridge.read(), &app);
                         } else if cur.button == Some(MouseButton::Secondary) {
                             let mut app = state.write();

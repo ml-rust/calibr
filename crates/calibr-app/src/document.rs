@@ -55,6 +55,11 @@ pub struct CommandHistory {
     pub undo_labels: Vec<String>,
     /// Human-readable labels aligned with `undo_stack` redo entries.
     pub redo_labels: Vec<String>,
+    /// Optional full-document `(before, after)` snapshots aligned with `undo_stack` undo entries
+    /// for whole-document replacements (e.g. Assistant CST sync) that revert in a single undo step.
+    undo_snapshots: Vec<Option<(CstDocument, CstDocument)>>,
+    /// Optional full-document `(before, after)` snapshots aligned with `undo_stack` redo entries.
+    redo_snapshots: Vec<Option<(CstDocument, CstDocument)>>,
     /// Whether uncommitted edits exist since the last save.
     pub dirty: bool,
     /// Associated on-disk `.calibr` document path, if opened or saved.
@@ -78,6 +83,8 @@ impl CommandHistory {
             undo_stack: UndoStack::new(capacity),
             undo_labels: Vec::new(),
             redo_labels: Vec::new(),
+            undo_snapshots: Vec::new(),
+            redo_snapshots: Vec::new(),
             dirty: false,
             file_path: None,
             wal_recovery_patches: Vec::new(),
@@ -117,14 +124,39 @@ impl CommandHistory {
         let inverse = self.doc.apply_patch(&patch)?;
         self.undo_stack.push_undo(UndoEntry::new(inverse, patch));
         self.redo_labels.clear();
+        self.redo_snapshots.clear();
         if self.undo_stack.capacity() > 0 {
             while self.undo_labels.len() >= self.undo_stack.capacity() {
                 self.undo_labels.remove(0);
             }
+            while self.undo_snapshots.len() >= self.undo_stack.capacity() {
+                self.undo_snapshots.remove(0);
+            }
             self.undo_labels.push(label.into());
+            self.undo_snapshots.push(None);
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// Replaces `self.doc` with `next_doc` as a single undoable/redoable history entry.
+    pub fn replace_document_undoable(&mut self, next_doc: CstDocument, label: impl Into<String>) {
+        let prev_doc = std::mem::replace(&mut self.doc, next_doc.clone());
+        self.undo_stack
+            .push_undo(UndoEntry::new(CstPatch::default(), CstPatch::default()));
+        self.redo_labels.clear();
+        self.redo_snapshots.clear();
+        if self.undo_stack.capacity() > 0 {
+            while self.undo_labels.len() >= self.undo_stack.capacity() {
+                self.undo_labels.remove(0);
+            }
+            while self.undo_snapshots.len() >= self.undo_stack.capacity() {
+                self.undo_snapshots.remove(0);
+            }
+            self.undo_labels.push(label.into());
+            self.undo_snapshots.push(Some((prev_doc, next_doc)));
+        }
+        self.dirty = true;
     }
 
     /// Reverts the most recent patch on `self.doc` and returns its label if an entry was undone.
@@ -136,7 +168,14 @@ impl CommandHistory {
         let Some(entry) = self.undo_stack.undo() else {
             return Ok(None);
         };
-        let _ = self.doc.apply_patch(&entry.undo)?;
+        let snapshot = self.undo_snapshots.pop().flatten();
+        if let Some((prev_doc, next_doc)) = snapshot {
+            self.doc = prev_doc.clone();
+            self.redo_snapshots.push(Some((prev_doc, next_doc)));
+        } else {
+            let _ = self.doc.apply_patch(&entry.undo)?;
+            self.redo_snapshots.push(None);
+        }
         let label = self.undo_labels.pop().unwrap_or_else(|| "Edit".to_string());
         self.redo_labels.push(label.clone());
         self.dirty = true;
@@ -152,7 +191,14 @@ impl CommandHistory {
         let Some(entry) = self.undo_stack.redo() else {
             return Ok(None);
         };
-        let _ = self.doc.apply_patch(&entry.redo)?;
+        let snapshot = self.redo_snapshots.pop().flatten();
+        if let Some((prev_doc, next_doc)) = snapshot {
+            self.doc = next_doc.clone();
+            self.undo_snapshots.push(Some((prev_doc, next_doc)));
+        } else {
+            let _ = self.doc.apply_patch(&entry.redo)?;
+            self.undo_snapshots.push(None);
+        }
         let label = self.redo_labels.pop().unwrap_or_else(|| "Edit".to_string());
         self.undo_labels.push(label.clone());
         self.dirty = true;

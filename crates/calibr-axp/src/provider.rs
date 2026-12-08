@@ -153,28 +153,67 @@ fn parse_pull_dir(params: &Value) -> Result<[f64; 3], AxpError> {
 
 fn resolve_workspace_output_path(workspace_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
     let candidate = Path::new(raw);
-    if candidate.is_absolute() {
-        if !candidate.starts_with(workspace_root) {
-            return Err(AxpError::WorkspaceViolation {
-                path: candidate.to_path_buf(),
-            });
-        }
-        return Ok(candidate.to_path_buf());
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AxpError::WorkspaceViolation {
+            path: candidate.to_path_buf(),
+        });
     }
 
-    let mut resolved = workspace_root.to_path_buf();
-    for comp in candidate.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(part) => resolved.push(part),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(AxpError::WorkspaceViolation {
-                    path: workspace_root.join(candidate),
-                });
+    let canonical_root =
+        std::fs::canonicalize(workspace_root).map_err(|_| AxpError::WorkspaceViolation {
+            path: workspace_root.to_path_buf(),
+        })?;
+
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        let mut out = canonical_root.clone();
+        for comp in candidate.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(part) => out.push(part),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(AxpError::WorkspaceViolation {
+                        path: workspace_root.join(candidate),
+                    });
+                }
+            }
+        }
+        out
+    };
+
+    let mut ancestor = resolved.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while std::fs::symlink_metadata(ancestor).is_err() {
+        if let Some(name) = ancestor.file_name() {
+            tail.push(name);
+        }
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent,
+            None => {
+                return Err(AxpError::WorkspaceViolation { path: resolved });
             }
         }
     }
-    Ok(resolved)
+
+    let mut canonical_resolved =
+        std::fs::canonicalize(ancestor).map_err(|_| AxpError::WorkspaceViolation {
+            path: resolved.clone(),
+        })?;
+    for part in tail.into_iter().rev() {
+        canonical_resolved.push(part);
+    }
+
+    if !canonical_resolved.starts_with(&canonical_root) {
+        return Err(AxpError::WorkspaceViolation {
+            path: candidate.to_path_buf(),
+        });
+    }
+
+    Ok(canonical_resolved)
 }
 
 fn extract_feature_params(params: &Value, ignored: &[&str]) -> BTreeMap<String, String> {
@@ -820,14 +859,20 @@ pub fn build_calibr_provider(
                     let body_id = optional_u64(&params_owned, "body_id");
                     let output_path =
                         resolve_workspace_output_path(ctx.workspace.root(), &raw_path)?;
-                    let byte_len = eng
+                    let summary = eng
                         .export_file(&format, &output_path, body_id)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&json!({
                         "format": format,
                         "path": output_path.display().to_string(),
-                        "byte_len": byte_len,
+                        "byte_len": summary.byte_len,
+                        "units": summary.units,
+                        "body_count": summary.body_count,
+                        "triangle_count": summary.triangle_count,
+                        "bbox_mm": summary.bbox_mm,
+                        "lod": summary.lod,
+                        "watertight": summary.watertight,
                     }))
                 })
             },

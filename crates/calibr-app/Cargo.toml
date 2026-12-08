@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "calibr-screenshots"
 path = "src/bin/calibr_screenshots.rs"
 
+[[bin]]
+name = "calibr-cu"
+path = "src/bin/calibr_cu.rs"
+
 [dependencies]
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"
@@ -40,13 +44,14 @@ rkyv = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["net", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 wgpu_context = "0.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axp-proto = { version = "0.1", features = ["rkyv"] }
 axum = "0.8"
 calibr-axp = { path = "../calibr-axp" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 [lints]
 workspace = true

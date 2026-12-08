@@ -1,0 +1,45 @@
+[package]
+name = "calibr-study"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Parametric design studies, Design of Experiments, and constrained multi-objective optimization for Calibr"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+calibr-features = { workspace = true, default-features = false }
+calibr-model = { workspace = true }
+calibr-sim = { workspace = true, default-features = false }
+calibr-sketch = { workspace = true, default-features = false }
+numr = { workspace = true, default-features = false }
+serde = { workspace = true }
+solvr = { workspace = true, default-features = false }
+thiserror = { workspace = true }
+
+[features]
+default = ["rayon"]
+rayon = [
+    "calibr-features/rayon",
+    "calibr-sim/rayon",
+    "calibr-sketch/rayon",
+    "numr/rayon",
+]
+cuda = [
+    "calibr-features/cuda",
+    "calibr-sim/cuda",
+    "calibr-sketch/cuda",
+    "numr/cuda",
+    "solvr/cuda",
+]
+wgpu = [
+    "calibr-features/wgpu",
+    "calibr-sim/wgpu",
+    "calibr-sketch/wgpu",
+    "numr/wgpu",
+    "solvr/wgpu",
+]
+
+[lints]
+workspace = true

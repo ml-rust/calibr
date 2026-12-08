@@ -1,6 +1,7 @@
 //! Multi-body CAD scene state, engineering materials, shading modes, diff tags, and selection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cadr::brep::{
     BrepError, BrepModel, EdgeId, FaceId, RenderMeshF32, ShellId, SolidId, Surface,
@@ -14,6 +15,37 @@ use crate::error::ViewError;
 use crate::pbr::HdriEnvironment;
 use crate::section::SectionSet;
 use crate::theme::ThemeMode;
+
+static NEXT_GEOMETRY_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Returns the next strictly monotonic geometry revision identifier for [`SceneBody`].
+#[inline]
+#[must_use]
+pub fn next_geometry_revision() -> u64 {
+    NEXT_GEOMETRY_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Computes the finite axis-aligned bounding box `([min], [max])` of `mesh`.
+#[must_use]
+pub(crate) fn compute_mesh_aabb(mesh: &TessellatedMesh) -> Option<([f64; 3], [f64; 3])> {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for &p in &mesh.welded_positions {
+        if p.iter().all(|v| v.is_finite()) {
+            any = true;
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+    }
+    if any && bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
+        Some((bmin, bmax))
+    } else {
+        None
+    }
+}
 
 /// Visual shading modes supported by the CAD viewport.
 #[derive(
@@ -544,9 +576,69 @@ pub struct SceneBody {
     pub seam_edges: BTreeSet<EdgeId>,
     /// Optional per-vertex scalar field (parallel to `mesh.welded_positions`) for FEA contour shading.
     pub vertex_scalars: Option<Vec<f32>>,
+    /// Strictly monotonic revision bumped whenever mesh geometry, render buffers, or scalars change.
+    pub geometry_revision: u64,
+    /// Cached axis-aligned bounding box `([min], [max])` derived from `mesh`.
+    pub local_aabb: Option<([f64; 3], [f64; 3])>,
 }
 
 impl SceneBody {
+    /// Creates a [`SceneBody`] from an already-tessellated `mesh`, computing its cached
+    /// [`Self::local_aabb`] and assigning a fresh monotonic [`Self::geometry_revision`].
+    #[must_use]
+    pub fn from_mesh(
+        id: BodyId,
+        name: impl Into<String>,
+        mesh: TessellatedMesh,
+        origin_shift: [f64; 3],
+        material: DisplayMaterial,
+        is_fastener: bool,
+    ) -> Self {
+        let render_mesh = mesh.to_render_buffers(origin_shift);
+        let open_boundary_edges = detect_open_boundary_edges(&mesh);
+        let seam_edges = detect_seam_edges(&mesh);
+        let is_open_surface = !open_boundary_edges.is_empty();
+        let local_aabb = compute_mesh_aabb(&mesh);
+        Self {
+            id,
+            name: name.into(),
+            mesh,
+            render_mesh,
+            material,
+            diff_tag: DiffTag::Unchanged,
+            diff_highlight: DiffHighlight::None,
+            visible: true,
+            is_fastener,
+            is_open_surface,
+            open_boundary_edges,
+            seam_edges,
+            vertex_scalars: None,
+            geometry_revision: next_geometry_revision(),
+            local_aabb,
+        }
+    }
+
+    /// Bumps [`Self::geometry_revision`] monotonically and recomputes [`Self::local_aabb`] from [`Self::mesh`].
+    #[inline]
+    pub fn mark_geometry_dirty(&mut self) {
+        self.geometry_revision = next_geometry_revision();
+        self.local_aabb = compute_mesh_aabb(&self.mesh);
+    }
+
+    /// Replaces [`Self::vertex_scalars`] and bumps [`Self::geometry_revision`] monotonically.
+    #[inline]
+    pub fn set_vertex_scalars(&mut self, scalars: Option<Vec<f32>>) {
+        self.vertex_scalars = scalars;
+        self.geometry_revision = next_geometry_revision();
+    }
+
+    /// Replaces [`Self::render_mesh`] and bumps [`Self::geometry_revision`] monotonically.
+    #[inline]
+    pub fn replace_render_mesh(&mut self, render_mesh: RenderMeshF32) {
+        self.render_mesh = render_mesh;
+        self.geometry_revision = next_geometry_revision();
+    }
+
     /// Iterates over non-seam B-Rep edges suitable for viewport edge rendering.
     #[inline]
     pub fn display_edges(&self) -> impl Iterator<Item = &TessellatedEdge> {
@@ -694,27 +786,9 @@ impl CadScene {
         material: DisplayMaterial,
     ) -> Result<(), ViewError> {
         let mesh = tessellate_open_shell(model, shell_id, lod)?;
-        let render_mesh = mesh.to_render_buffers(self.camera.eye);
-        let open_boundary_edges = detect_open_boundary_edges(&mesh);
-        let seam_edges = detect_seam_edges(&mesh);
-        self.bodies.insert(
-            id,
-            SceneBody {
-                id,
-                name: name.into(),
-                mesh,
-                render_mesh,
-                material,
-                diff_tag: DiffTag::Unchanged,
-                diff_highlight: DiffHighlight::None,
-                visible: true,
-                is_fastener: false,
-                is_open_surface: true,
-                open_boundary_edges,
-                seam_edges,
-                vertex_scalars: None,
-            },
-        );
+        let mut body = SceneBody::from_mesh(id, name, mesh, self.camera.eye, material, false);
+        body.is_open_surface = true;
+        self.bodies.insert(id, body);
         Ok(())
     }
 
@@ -727,28 +801,8 @@ impl CadScene {
         material: DisplayMaterial,
         is_fastener: bool,
     ) -> Result<(), ViewError> {
-        let render_mesh = mesh.to_render_buffers(self.camera.eye);
-        let open_boundary_edges = detect_open_boundary_edges(&mesh);
-        let seam_edges = detect_seam_edges(&mesh);
-        let is_open_surface = !open_boundary_edges.is_empty();
-        self.bodies.insert(
-            id,
-            SceneBody {
-                id,
-                name: name.into(),
-                mesh,
-                render_mesh,
-                material,
-                diff_tag: DiffTag::Unchanged,
-                diff_highlight: DiffHighlight::None,
-                visible: true,
-                is_fastener,
-                is_open_surface,
-                open_boundary_edges,
-                seam_edges,
-                vertex_scalars: None,
-            },
-        );
+        let body = SceneBody::from_mesh(id, name, mesh, self.camera.eye, material, is_fastener);
+        self.bodies.insert(id, body);
         Ok(())
     }
 
@@ -763,7 +817,8 @@ impl CadScene {
         self.bodies.remove(&id)
     }
 
-    /// Computes the combined axis-aligned bounding box `([min], [max])` of all visible bodies.
+    /// Computes the combined axis-aligned bounding box `([min], [max])` of all visible bodies
+    /// using each body's cached [`SceneBody::local_aabb`].
     pub fn bounding_box(&self) -> Option<([f64; 3], [f64; 3])> {
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
@@ -773,16 +828,19 @@ impl CadScene {
             if !body.visible {
                 continue;
             }
-            for &p in &body.mesh.welded_positions {
+            if let Some((lo, hi)) = body.local_aabb
+                && lo.iter().all(|v| v.is_finite())
+                && hi.iter().all(|v| v.is_finite())
+            {
                 any = true;
                 for k in 0..3 {
-                    bmin[k] = bmin[k].min(p[k]);
-                    bmax[k] = bmax[k].max(p[k]);
+                    bmin[k] = bmin[k].min(lo[k]);
+                    bmax[k] = bmax[k].max(hi[k]);
                 }
             }
         }
 
-        if any && bmin[0].is_finite() && bmax[0].is_finite() {
+        if any && bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
             Some((bmin, bmax))
         } else {
             None
@@ -800,6 +858,7 @@ impl CadScene {
     pub fn rebuild_render_meshes(&mut self, origin_shift: [f64; 3]) {
         for body in self.bodies.values_mut() {
             body.render_mesh = body.mesh.to_render_buffers(origin_shift);
+            body.mark_geometry_dirty();
         }
     }
 
@@ -1384,5 +1443,157 @@ mod tests {
         assert!((high_safe[0] - 0.14).abs() < 1e-5);
         assert!((high_safe[1] - 0.58).abs() < 1e-5);
         assert!((high_safe[2] - 0.84).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scene_body_mark_geometry_dirty_bumps_revision_and_updates_cached_aabb()
+    -> Result<(), ViewError> {
+        let mut model = BrepModel::new();
+        let solid = model.make_box([0.0, 0.0, 0.0], [10.0, 20.0, 30.0])?;
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(1),
+            "Block",
+            &model,
+            solid,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+
+        let body = scene
+            .bodies
+            .get_mut(&BodyId(1))
+            .ok_or(ViewError::EmptyScene)?;
+        let rev0 = body.geometry_revision;
+        let tri_count = body.mesh.welded_triangles.len();
+        let vert_count = body.mesh.welded_positions.len();
+        let (lo0, hi0) = body.local_aabb.ok_or(ViewError::EmptyScene)?;
+        assert!((lo0[0] - 0.0).abs() < 1e-9 && (hi0[0] - 10.0).abs() < 1e-9);
+        assert!((lo0[1] - 0.0).abs() < 1e-9 && (hi0[1] - 20.0).abs() < 1e-9);
+        assert!((lo0[2] - 0.0).abs() < 1e-9 && (hi0[2] - 30.0).abs() < 1e-9);
+
+        // Translate all vertices in place without changing triangle or vertex counts.
+        for p in &mut body.mesh.welded_positions {
+            p[0] += 5.0;
+            p[1] -= 3.0;
+            p[2] += 2.0;
+        }
+        body.mark_geometry_dirty();
+
+        let rev1 = body.geometry_revision;
+        assert!(rev1 > rev0);
+        assert_eq!(body.mesh.welded_triangles.len(), tri_count);
+        assert_eq!(body.mesh.welded_positions.len(), vert_count);
+        let (lo1, hi1) = body.local_aabb.ok_or(ViewError::EmptyScene)?;
+        assert!((lo1[0] - 5.0).abs() < 1e-9 && (hi1[0] - 15.0).abs() < 1e-9);
+        assert!((lo1[1] + 3.0).abs() < 1e-9 && (hi1[1] - 17.0).abs() < 1e-9);
+        assert!((lo1[2] - 2.0).abs() < 1e-9 && (hi1[2] - 32.0).abs() < 1e-9);
+
+        body.mark_geometry_dirty();
+        let rev2 = body.geometry_revision;
+        assert!(rev2 > rev1);
+
+        body.set_vertex_scalars(Some(vec![1.0; vert_count]));
+        let rev3 = body.geometry_revision;
+        assert!(rev3 > rev2);
+        Ok(())
+    }
+
+    #[test]
+    fn cad_scene_bounding_box_uses_cached_local_aabb_without_vertex_rescan() -> Result<(), ViewError>
+    {
+        let mut model = BrepModel::new();
+        let s1 = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let s2 = model.make_box([20.0, 5.0, -4.0], [10.0, 10.0, 10.0])?;
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(1),
+            "BoxA",
+            &model,
+            s1,
+            TessellationLod::Drag,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene.add_solid(
+            BodyId(2),
+            "BoxB",
+            &model,
+            s2,
+            TessellationLod::Drag,
+            DisplayMaterial::steel(),
+        )?;
+
+        let (lo, hi) = scene.bounding_box().ok_or(ViewError::EmptyScene)?;
+        assert!((lo[0] - 0.0).abs() < 1e-9 && (hi[0] - 30.0).abs() < 1e-9);
+        assert!((lo[1] - 0.0).abs() < 1e-9 && (hi[1] - 15.0).abs() < 1e-9);
+        assert!((lo[2] + 4.0).abs() < 1e-9 && (hi[2] - 10.0).abs() < 1e-9);
+
+        // Overriding cached local_aabb directly proves bounding_box() reads the cache, not vertices.
+        if let Some(b1) = scene.bodies.get_mut(&BodyId(1)) {
+            b1.local_aabb = Some(([100.0, 100.0, 100.0], [110.0, 110.0, 110.0]));
+        }
+        let (lo_cached, hi_cached) = scene.bounding_box().ok_or(ViewError::EmptyScene)?;
+        assert!((lo_cached[0] - 20.0).abs() < 1e-9 && (hi_cached[0] - 110.0).abs() < 1e-9);
+        assert!((lo_cached[2] + 4.0).abs() < 1e-9 && (hi_cached[2] - 110.0).abs() < 1e-9);
+
+        // Hidden body is excluded from the combined bounding box.
+        if let Some(b1) = scene.bodies.get_mut(&BodyId(1)) {
+            b1.visible = false;
+        }
+        let (lo_vis, hi_vis) = scene.bounding_box().ok_or(ViewError::EmptyScene)?;
+        assert!((lo_vis[0] - 20.0).abs() < 1e-9 && (hi_vis[0] - 30.0).abs() < 1e-9);
+        assert!((lo_vis[1] - 5.0).abs() < 1e-9 && (hi_vis[1] - 15.0).abs() < 1e-9);
+        assert!((lo_vis[2] + 4.0).abs() < 1e-9 && (hi_vis[2] - 6.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_mesh_aabb_and_scene_bounding_box_ignore_non_finite_values() {
+        let empty = TessellatedMesh {
+            welded_positions: Vec::new(),
+            welded_triangles: Vec::new(),
+            face_normals: Vec::new(),
+            triangle_faces: Vec::new(),
+            edges: Vec::new(),
+            vertices: BTreeMap::new(),
+        };
+        assert_eq!(compute_mesh_aabb(&empty), None);
+
+        let all_bad = TessellatedMesh {
+            welded_positions: vec![
+                [f64::NAN, 0.0, 0.0],
+                [0.0, f64::INFINITY, 0.0],
+                [0.0, 0.0, f64::NEG_INFINITY],
+            ],
+            ..empty.clone()
+        };
+        assert_eq!(compute_mesh_aabb(&all_bad), None);
+
+        let mixed = TessellatedMesh {
+            welded_positions: vec![
+                [f64::NAN, 100.0, 100.0],
+                [1.0, -2.0, 3.0],
+                [4.0, 5.0, f64::INFINITY],
+                [-1.0, 6.0, 7.0],
+            ],
+            ..empty
+        };
+        assert_eq!(
+            compute_mesh_aabb(&mixed),
+            Some(([-1.0, -2.0, 3.0], [1.0, 6.0, 7.0]))
+        );
+
+        let mut scene = CadScene::new();
+        let mut body = SceneBody::from_mesh(
+            BodyId(1),
+            "Mixed",
+            mixed,
+            [0.0; 3],
+            DisplayMaterial::aluminum(),
+            false,
+        );
+        body.local_aabb = Some(([0.0, f64::NAN, 0.0], [1.0, 1.0, 1.0]));
+        scene.bodies.insert(BodyId(1), body);
+        assert_eq!(scene.bounding_box(), None);
     }
 }

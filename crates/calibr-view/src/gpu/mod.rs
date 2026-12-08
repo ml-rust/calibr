@@ -12,9 +12,11 @@ mod pipeline;
 pub mod types;
 
 pub use pipeline::{
-    CAD_WGSL_SHADER, GpuViewport, HIDDEN_EDGE_WGSL_SHADER, OVERLAY_WGSL_SHADER,
-    SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuViewportPipeline,
-    normalize_sample_count, partition_visible_bodies,
+    CAD_WGSL_SHADER, DynamicVertexBuffer, GpuViewport, HIDDEN_EDGE_WGSL_SHADER, MAX_UNIFORM_BODIES,
+    MAX_UNIFORM_SELECTED_FACES, OVERLAY_WGSL_SHADER, SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER,
+    SSAO_WGSL_SHADER, WgpuViewportPipeline, adapter_supports_storage_in_fragment,
+    cad_wgsl_shader_for_limits, next_dynamic_capacity, normalize_sample_count,
+    partition_visible_bodies,
 };
 pub use types::{
     GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d, GpuSectionCapVertex,

@@ -1,5 +1,6 @@
 //! Internal `wgpu` 30 render pipeline implementation, buffer management, and WGSL validation tests.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
@@ -47,6 +48,224 @@ pub const HIDDEN_EDGE_WGSL_SHADER: &str = include_str!("shaders/hidden_edge.wgsl
 /// Bright magenta (`#FF22DD`) highlight color for open-surface free boundary edges.
 const OPEN_BOUNDARY_MAGENTA: [f32; 4] = [1.0, 34.0 / 255.0, 221.0 / 255.0, 1.0];
 
+/// Maximum number of per-body styles supported by the GLES 3.0 / WebGL2 uniform fallback path.
+pub const MAX_UNIFORM_BODIES: usize = 256;
+
+/// Maximum number of multi-selected `(body_id, face_id)` pairs supported by the GLES 3.0 / WebGL2
+/// uniform fallback path (packed as `MAX_UNIFORM_SELECTED_FACES / 2` `vec4<u32>` entries).
+pub const MAX_UNIFORM_SELECTED_FACES: usize = 256;
+
+/// Byte size of the uniform fallback body-style block (`16 + 256 * 32 = 8208` bytes, `<= 16 KiB`).
+const BODY_STYLE_UNIFORM_BLOCK_BYTES: u64 =
+    16 + (MAX_UNIFORM_BODIES as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64);
+
+/// Byte size of the uniform fallback selected-face block (`128 * 16 = 2048` bytes, `<= 16 KiB`).
+const SELECTED_FACE_UNIFORM_BLOCK_BYTES: u64 =
+    (MAX_UNIFORM_SELECTED_FACES as u64) * (std::mem::size_of::<GpuSelectedFace>() as u64);
+
+/// Minimum allocation size in bytes for a resizable [`DynamicVertexBuffer`].
+const DYNAMIC_VERTEX_BUFFER_MIN_BYTES: u64 = 4096;
+
+const STORAGE_BINDINGS_WGSL: &str = "\
+@group(0) @binding(1)
+var<storage, read> body_styles: array<GpuBodyStyle>;
+
+@group(0) @binding(2)
+var<storage, read> selected_faces: array<GpuSelectedFace>;";
+
+const UNIFORM_BINDINGS_WGSL: &str = "\
+struct BodyStyleUniformBlock {
+    count_pad: vec4<u32>,
+    styles: array<GpuBodyStyle, 256>,
+};
+
+struct SelectedFaceUniformBlock {
+    pairs: array<vec4<u32>, 128>,
+};
+
+@group(0) @binding(1)
+var<uniform> body_styles_ubo: BodyStyleUniformBlock;
+
+@group(0) @binding(2)
+var<uniform> selected_faces_ubo: SelectedFaceUniformBlock;";
+
+const STORAGE_LOOKUPS_WGSL: &str = "\
+fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
+    let n = arrayLength(&body_styles);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        if (body_styles[i].body_meta.x == body_id) {
+            return body_styles[i];
+        }
+    }
+    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u));
+}
+
+fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
+    let n = arrayLength(&selected_faces);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        let sf = selected_faces[i];
+        if (sf.body_id == 4294967295u) {
+            break;
+        }
+        if (sf.body_id == body_id && sf.face_id == face_id) {
+            return true;
+        }
+    }
+    return false;
+}";
+
+const UNIFORM_LOOKUPS_WGSL: &str = "\
+fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
+    let n = min(body_styles_ubo.count_pad.x, 256u);
+    for (var i: u32 = 0u; i < n; i = i + 1u) {
+        if (body_styles_ubo.styles[i].body_meta.x == body_id) {
+            return body_styles_ubo.styles[i];
+        }
+    }
+    return GpuBodyStyle(frame.base_color, vec4<u32>(body_id, 0u, 0u, 0u));
+}
+
+fn is_face_multi_selected(body_id: u32, face_id: u32) -> bool {
+    for (var i: u32 = 0u; i < 128u; i = i + 1u) {
+        let pair = selected_faces_ubo.pairs[i];
+        if (pair.x == 4294967295u) {
+            break;
+        }
+        if (pair.x == body_id && pair.y == face_id) {
+            return true;
+        }
+        if (pair.z == 4294967295u) {
+            break;
+        }
+        if (pair.z == body_id && pair.w == face_id) {
+            return true;
+        }
+    }
+    return false;
+}";
+
+/// Returns `true` when `limits` allows binding the fragment-stage read-only storage buffers
+/// used for per-body styles and multi-face selection (`>= 2` storage buffers per shader stage).
+///
+/// Returns `false` on GLES 3.0 / WebGL2 downlevel adapters where fragment storage buffers are
+/// unavailable (`max_storage_buffers_per_shader_stage == 0`), selecting the fixed-size uniform
+/// buffer fallback path.
+#[inline]
+#[must_use]
+pub const fn adapter_supports_storage_in_fragment(limits: &wgpu::Limits) -> bool {
+    limits.max_storage_buffers_per_shader_stage >= 2 && limits.max_storage_buffer_binding_size >= 64
+}
+
+/// Returns the main CAD WGSL shader source compatible with `limits`.
+///
+/// Uses read-only storage buffers when [`adapter_supports_storage_in_fragment`] is `true`, and
+/// substitutes fixed-size `var<uniform>` blocks on GLES 3.0 / WebGL2 downlevel devices.
+#[must_use]
+pub fn cad_wgsl_shader_for_limits(limits: &wgpu::Limits) -> Cow<'static, str> {
+    if adapter_supports_storage_in_fragment(limits) {
+        Cow::Borrowed(CAD_WGSL_SHADER)
+    } else {
+        Cow::Owned(
+            CAD_WGSL_SHADER
+                .replacen(STORAGE_BINDINGS_WGSL, UNIFORM_BINDINGS_WGSL, 1)
+                .replacen(STORAGE_LOOKUPS_WGSL, UNIFORM_LOOKUPS_WGSL, 1),
+        )
+    }
+}
+
+/// Computes the next power-of-two capacity in bytes for a [`DynamicVertexBuffer`].
+///
+/// Returns `current_capacity` unchanged when `required_bytes <= current_capacity`
+/// (avoiding reallocation), otherwise grows monotonically to at least `4096` bytes.
+#[inline]
+#[must_use]
+pub const fn next_dynamic_capacity(required_bytes: u64, current_capacity: u64) -> u64 {
+    if required_bytes <= current_capacity {
+        return current_capacity;
+    }
+    let min_req = if required_bytes < DYNAMIC_VERTEX_BUFFER_MIN_BYTES {
+        DYNAMIC_VERTEX_BUFFER_MIN_BYTES
+    } else {
+        required_bytes
+    };
+    match min_req.checked_next_power_of_two() {
+        Some(cap) => cap,
+        None => min_req,
+    }
+}
+
+/// Persistent, monotonically growing GPU vertex buffer updated via `queue.write_buffer`
+/// to eliminate per-frame `mapped_at_creation` allocation churn.
+#[derive(Default)]
+pub struct DynamicVertexBuffer {
+    buffer: Option<wgpu::Buffer>,
+    capacity_bytes: u64,
+}
+
+impl DynamicVertexBuffer {
+    /// Creates an empty [`DynamicVertexBuffer`] with zero allocated GPU capacity.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buffer: None,
+            capacity_bytes: 0,
+        }
+    }
+
+    /// Returns the current allocated GPU buffer capacity in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
+    }
+
+    /// Returns a reference to the backing GPU buffer if allocated.
+    #[inline]
+    #[must_use]
+    pub fn buffer(&self) -> Option<&wgpu::Buffer> {
+        self.buffer.as_ref()
+    }
+
+    /// Uploads `data` into the persistent vertex buffer, reallocating only when
+    /// `self.capacity_bytes < data.len()` (rounded up to 4-byte copy alignment).
+    ///
+    /// Returns `None` when `data` is empty.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        data: &[u8],
+    ) -> Option<&wgpu::Buffer> {
+        if data.is_empty() {
+            return None;
+        }
+        let aligned_len = (data.len() as u64).div_ceil(4).saturating_mul(4);
+        if self.buffer.is_none() || self.capacity_bytes < aligned_len {
+            let next_cap = next_dynamic_capacity(aligned_len, self.capacity_bytes);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: next_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity_bytes = next_cap;
+        }
+        if let Some(buf) = self.buffer.as_ref() {
+            if data.len().is_multiple_of(4) {
+                queue.write_buffer(buf, 0, data);
+            } else if let Ok(padded_len) = usize::try_from(aligned_len) {
+                let mut padded = Vec::with_capacity(padded_len);
+                padded.extend_from_slice(data);
+                padded.resize(padded_len, 0);
+                queue.write_buffer(buf, 0, &padded);
+            }
+        }
+        self.buffer.as_ref()
+    }
+}
+
 /// Normalizes a requested MSAA `sample_count` to a supported WebGPU value (`1` or `4`).
 #[inline]
 #[must_use]
@@ -86,22 +305,111 @@ pub fn partition_visible_bodies(scene: &CadScene) -> (Vec<BodyId>, Vec<BodyId>) 
 }
 
 fn body_aabb_center(body: &SceneBody) -> [f64; 3] {
-    if body.mesh.welded_positions.is_empty() {
+    let Some((bmin, bmax)) = body.local_aabb else {
         return [0.0, 0.0, 0.0];
-    }
-    let mut bmin = [f64::INFINITY; 3];
-    let mut bmax = [f64::NEG_INFINITY; 3];
-    for &p in &body.mesh.welded_positions {
-        for k in 0..3 {
-            bmin[k] = bmin[k].min(p[k]);
-            bmax[k] = bmax[k].max(p[k]);
-        }
+    };
+    if !bmin.iter().all(|v| v.is_finite()) || !bmax.iter().all(|v| v.is_finite()) {
+        return [0.0, 0.0, 0.0];
     }
     [
         0.5 * (bmin[0] + bmax[0]),
         0.5 * (bmin[1] + bmax[1]),
         0.5 * (bmin[2] + bmax[2]),
     ]
+}
+
+fn pack_body_styles(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<GpuBodyStyle> {
+    let cap = uniform_limit
+        .map_or(scene.bodies.len(), |max| scene.bodies.len().min(max))
+        .max(1);
+    let mut styles = Vec::with_capacity(cap);
+    let take_count = uniform_limit.unwrap_or(usize::MAX);
+    for (&body_id, body) in scene.bodies.iter().take(take_count) {
+        let mut body_flags = 0_u32;
+        if scene.selection.selected_bodies.contains(&body_id) {
+            body_flags |= BODY_FLAG_SELECTED;
+        }
+        if scene.hover.body_id == Some(body_id) {
+            body_flags |= BODY_FLAG_HOVERED;
+        }
+        if body.is_fastener {
+            body_flags |= BODY_FLAG_FASTENER;
+        }
+        if scene.selection.xray_selected && (body_flags & BODY_FLAG_SELECTED) != 0 {
+            body_flags |= BODY_FLAG_XRAY;
+        }
+        if body.vertex_scalars.is_some() {
+            body_flags |= BODY_FLAG_HAS_SCALARS;
+        }
+        let (base_color, diff_u32) = match body.diff_highlight {
+            DiffHighlight::Added => ([0.18_f32, 0.82, 0.45, 0.42], 0_u32),
+            DiffHighlight::Removed => ([0.92_f32, 0.25, 0.25, 0.35], 0_u32),
+            DiffHighlight::None => {
+                let tag_u32 = match body.diff_tag {
+                    DiffTag::Unchanged => 0,
+                    DiffTag::Added => 1,
+                    DiffTag::Removed => 2,
+                    DiffTag::Modified => 3,
+                };
+                (
+                    [
+                        body.material.base_rgb[0],
+                        body.material.base_rgb[1],
+                        body.material.base_rgb[2],
+                        body.material.opacity,
+                    ],
+                    tag_u32,
+                )
+            }
+        };
+        let pbr_packed =
+            GpuBodyStyle::pack_pbr_u32(body.material.metallic, body.material.roughness);
+        styles.push(GpuBodyStyle {
+            base_color,
+            meta: [
+                u32::try_from(body_id.0).unwrap_or(NO_ENTITY_ID),
+                body_flags,
+                diff_u32,
+                pbr_packed,
+            ],
+        });
+    }
+    if styles.is_empty() {
+        styles.push(GpuBodyStyle {
+            base_color: [0.76, 0.78, 0.81, 1.0],
+            meta: [NO_ENTITY_ID, 0, 0, GpuBodyStyle::pack_pbr_u32(0.85, 0.32)],
+        });
+    }
+    styles
+}
+
+fn pack_selected_faces(scene: &CadScene, uniform_limit: Option<usize>) -> Vec<GpuSelectedFace> {
+    if let Some(0) = uniform_limit {
+        return Vec::new();
+    }
+    let max_faces = uniform_limit.map_or(usize::MAX, |max| max.saturating_sub(1));
+    let cap = scene.selection.selected_faces.len().min(max_faces) + 1;
+    let mut sel_faces = Vec::with_capacity(cap.max(2));
+    for &(bid, fid) in scene.selection.selected_faces.iter().take(max_faces) {
+        sel_faces.push(GpuSelectedFace {
+            body_id: u32::try_from(bid.0).unwrap_or(NO_ENTITY_ID),
+            face_id: fid.index(),
+        });
+    }
+    sel_faces.push(GpuSelectedFace {
+        body_id: NO_ENTITY_ID,
+        face_id: NO_ENTITY_ID,
+    });
+    if let Some(max) = uniform_limit
+        && !sel_faces.len().is_multiple_of(2)
+        && sel_faces.len() < max
+    {
+        sel_faces.push(GpuSelectedFace {
+            body_id: NO_ENTITY_ID,
+            face_id: NO_ENTITY_ID,
+        });
+    }
+    sel_faces
 }
 
 /// Alias for [`WgpuViewportPipeline`] matching interactive GPU viewport terminology.
@@ -139,6 +447,7 @@ struct BodyGpuBuffers {
     edge_vertex_count: u32,
     open_boundary_buffer: Option<wgpu::Buffer>,
     open_boundary_vertex_count: u32,
+    geometry_revision: u64,
     tri_count: usize,
     edge_count: usize,
     open_boundary_edge_count: usize,
@@ -224,8 +533,14 @@ pub struct WgpuViewportPipeline {
     depth_size: (u32, u32),
     body_style_capacity: usize,
     selected_face_capacity: usize,
+    use_storage_buffers: bool,
     rte_origin: [f64; 3],
     body_buffers: BTreeMap<BodyId, BodyGpuBuffers>,
+    cap_tri_vbo: DynamicVertexBuffer,
+    cap_outline_vbo: DynamicVertexBuffer,
+    overlay_3d_vbo: DynamicVertexBuffer,
+    hud_quad_vbo: DynamicVertexBuffer,
+    hud_line_vbo: DynamicVertexBuffer,
 }
 
 impl WgpuViewportPipeline {
@@ -238,9 +553,12 @@ impl WgpuViewportPipeline {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
+        let device_limits = device.limits();
+        let use_storage_buffers = adapter_supports_storage_in_fragment(&device_limits);
+        let cad_shader_src = cad_wgsl_shader_for_limits(&device_limits);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("calibr_cad_pbr_shader"),
-            source: wgpu::ShaderSource::Wgsl(CAD_WGSL_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(cad_shader_src),
         });
         let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("calibr_cad_ssao_shader"),
@@ -271,10 +589,8 @@ impl WgpuViewportPipeline {
         let ssao_uniform_size = std::mem::size_of::<SsaoUniforms>() as u64;
         let overlay_uniform_size = std::mem::size_of::<OverlayUniforms>() as u64;
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("calibr_cad_bgl"),
-            entries: &[
-                uniform_bgl_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, uniform_size),
+        let (body_style_bgl_entry, selected_face_bgl_entry) = if use_storage_buffers {
+            (
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -295,6 +611,28 @@ impl WgpuViewportPipeline {
                     },
                     count: None,
                 },
+            )
+        } else {
+            (
+                uniform_bgl_entry(
+                    1,
+                    wgpu::ShaderStages::FRAGMENT,
+                    BODY_STYLE_UNIFORM_BLOCK_BYTES,
+                ),
+                uniform_bgl_entry(
+                    2,
+                    wgpu::ShaderStages::FRAGMENT,
+                    SELECTED_FACE_UNIFORM_BLOCK_BYTES,
+                ),
+            )
+        };
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("calibr_cad_bgl"),
+            entries: &[
+                uniform_bgl_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, uniform_size),
+                body_style_bgl_entry,
+                selected_face_bgl_entry,
                 uniform_bgl_entry(3, wgpu::ShaderStages::VERTEX_FRAGMENT, grid_uniform_size),
             ],
         });
@@ -538,20 +876,41 @@ impl WgpuViewportPipeline {
 
         let uniform_buffer =
             create_uniform_buffer(device, "calibr_cad_frame_uniforms", uniform_size);
-        let body_style_capacity = 32;
-        let body_style_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("calibr_cad_body_styles"),
-            size: (body_style_capacity as u64) * body_style_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let selected_face_capacity = 64;
-        let selected_face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("calibr_cad_selected_faces"),
-            size: (selected_face_capacity as u64) * selected_face_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let (body_style_capacity, body_style_buffer, selected_face_capacity, selected_face_buffer) =
+            if use_storage_buffers {
+                let bs_cap = 32;
+                let bs_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("calibr_cad_body_styles"),
+                    size: (bs_cap as u64) * body_style_size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let sf_cap = 64;
+                let sf_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("calibr_cad_selected_faces"),
+                    size: (sf_cap as u64) * selected_face_size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (bs_cap, bs_buf, sf_cap, sf_buf)
+            } else {
+                let bs_buf = create_uniform_buffer(
+                    device,
+                    "calibr_cad_body_styles_ubo",
+                    BODY_STYLE_UNIFORM_BLOCK_BYTES,
+                );
+                let sf_buf = create_uniform_buffer(
+                    device,
+                    "calibr_cad_selected_faces_ubo",
+                    SELECTED_FACE_UNIFORM_BLOCK_BYTES,
+                );
+                (
+                    MAX_UNIFORM_BODIES,
+                    bs_buf,
+                    MAX_UNIFORM_SELECTED_FACES,
+                    sf_buf,
+                )
+            };
         let grid_uniform_buffer =
             create_uniform_buffer(device, "calibr_cad_grid_uniforms", grid_uniform_size);
         let shadow_uniform_buffer =
@@ -655,8 +1014,14 @@ impl WgpuViewportPipeline {
             depth_size: (0, 0),
             body_style_capacity,
             selected_face_capacity,
+            use_storage_buffers,
             rte_origin: [0.0, 0.0, 0.0],
             body_buffers: BTreeMap::new(),
+            cap_tri_vbo: DynamicVertexBuffer::new(),
+            cap_outline_vbo: DynamicVertexBuffer::new(),
+            overlay_3d_vbo: DynamicVertexBuffer::new(),
+            hud_quad_vbo: DynamicVertexBuffer::new(),
+            hud_line_vbo: DynamicVertexBuffer::new(),
         }
     }
 
@@ -753,6 +1118,14 @@ impl WgpuViewportPipeline {
     #[must_use]
     pub const fn sample_count(&self) -> u32 {
         self.sample_count
+    }
+
+    /// Returns `true` when this pipeline binds fragment storage buffers for body styles and
+    /// multi-face selection, or `false` when using the GLES 3.0 / WebGL2 uniform fallback.
+    #[inline]
+    #[must_use]
+    pub const fn uses_storage_buffers(&self) -> bool {
+        self.use_storage_buffers
     }
 
     /// Ensures the internal multisampled color attachment matches `width x height` when `sample_count == 4`.
@@ -857,7 +1230,8 @@ impl WgpuViewportPipeline {
         for (&body_id, body) in &scene.bodies {
             let has_scalars = body.vertex_scalars.is_some();
             let needs_upload = self.body_buffers.get(&body_id).is_none_or(|buf| {
-                buf.tri_count != body.mesh.welded_triangles.len()
+                buf.geometry_revision != body.geometry_revision
+                    || buf.tri_count != body.mesh.welded_triangles.len()
                     || buf.edge_count != body.mesh.edges.len()
                     || buf.open_boundary_edge_count != body.open_boundary_edges.len()
                     || buf.vertex_count != body.mesh.welded_positions.len()
@@ -880,119 +1254,80 @@ impl WgpuViewportPipeline {
             }
         }
 
-        // Pack per-body material, PBR metallic/roughness, FEA scalar flag, and selection flags.
-        let mut styles: Vec<GpuBodyStyle> = Vec::with_capacity(scene.bodies.len().max(1));
-        for (&body_id, body) in &scene.bodies {
-            let mut body_flags = 0_u32;
-            if scene.selection.selected_bodies.contains(&body_id) {
-                body_flags |= BODY_FLAG_SELECTED;
-            }
-            if scene.hover.body_id == Some(body_id) {
-                body_flags |= BODY_FLAG_HOVERED;
-            }
-            if body.is_fastener {
-                body_flags |= BODY_FLAG_FASTENER;
-            }
-            if scene.selection.xray_selected && (body_flags & BODY_FLAG_SELECTED) != 0 {
-                body_flags |= BODY_FLAG_XRAY;
-            }
-            if body.vertex_scalars.is_some() {
-                body_flags |= BODY_FLAG_HAS_SCALARS;
-            }
-            let (base_color, diff_u32) = match body.diff_highlight {
-                DiffHighlight::Added => ([0.18_f32, 0.82, 0.45, 0.42], 0_u32),
-                DiffHighlight::Removed => ([0.92_f32, 0.25, 0.25, 0.35], 0_u32),
-                DiffHighlight::None => {
-                    let tag_u32 = match body.diff_tag {
-                        DiffTag::Unchanged => 0,
-                        DiffTag::Added => 1,
-                        DiffTag::Removed => 2,
-                        DiffTag::Modified => 3,
-                    };
-                    (
-                        [
-                            body.material.base_rgb[0],
-                            body.material.base_rgb[1],
-                            body.material.base_rgb[2],
-                            body.material.opacity,
-                        ],
-                        tag_u32,
-                    )
-                }
-            };
-            let pbr_packed =
-                GpuBodyStyle::pack_pbr_u32(body.material.metallic, body.material.roughness);
-            styles.push(GpuBodyStyle {
-                base_color,
-                meta: [
-                    u32::try_from(body_id.0).unwrap_or(NO_ENTITY_ID),
-                    body_flags,
-                    diff_u32,
-                    pbr_packed,
-                ],
-            });
-        }
-        if styles.is_empty() {
-            styles.push(GpuBodyStyle {
-                base_color: [0.76, 0.78, 0.81, 1.0],
-                meta: [NO_ENTITY_ID, 0, 0, GpuBodyStyle::pack_pbr_u32(0.85, 0.32)],
-            });
-        }
+        // Pack per-body material, PBR metallic/roughness, FEA scalar flag, and selection flags,
+        // plus selected (body_id, face_id) pairs terminated by a sentinel entry.
+        let (style_limit, face_limit) = if self.use_storage_buffers {
+            (None, None)
+        } else {
+            (Some(MAX_UNIFORM_BODIES), Some(MAX_UNIFORM_SELECTED_FACES))
+        };
+        let styles = pack_body_styles(scene, style_limit);
+        let sel_faces = pack_selected_faces(scene, face_limit);
 
-        // Pack all selected (body_id, face_id) pairs terminated by a sentinel entry.
-        let mut sel_faces: Vec<GpuSelectedFace> =
-            Vec::with_capacity(scene.selection.selected_faces.len() + 1);
-        for &(bid, fid) in &scene.selection.selected_faces {
-            sel_faces.push(GpuSelectedFace {
-                body_id: u32::try_from(bid.0).unwrap_or(NO_ENTITY_ID),
-                face_id: fid.index(),
-            });
-        }
-        sel_faces.push(GpuSelectedFace {
-            body_id: NO_ENTITY_ID,
-            face_id: NO_ENTITY_ID,
-        });
+        if self.use_storage_buffers {
+            let mut rebuild_bg = false;
+            if styles.len() > self.body_style_capacity {
+                let next_cap = styles
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(styles.len())
+                    .max(32);
+                self.body_style_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("calibr_cad_body_styles"),
+                    size: (next_cap as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.body_style_capacity = next_cap;
+                rebuild_bg = true;
+            }
+            if sel_faces.len() > self.selected_face_capacity {
+                let next_cap = sel_faces
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(sel_faces.len())
+                    .max(64);
+                self.selected_face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("calibr_cad_selected_faces"),
+                    size: (next_cap as u64) * (std::mem::size_of::<GpuSelectedFace>() as u64),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.selected_face_capacity = next_cap;
+                rebuild_bg = true;
+            }
+            if rebuild_bg {
+                self.bind_group = Self::create_bind_group(
+                    device,
+                    &self.bind_group_layout,
+                    &self.uniform_buffer,
+                    &self.body_style_buffer,
+                    &self.selected_face_buffer,
+                    &self.grid_uniform_buffer,
+                );
+            }
 
-        let mut rebuild_bg = false;
-        if styles.len() > self.body_style_capacity {
-            let next_cap = styles.len().next_power_of_two().max(32);
-            self.body_style_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("calibr_cad_body_styles"),
-                size: (next_cap as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.body_style_capacity = next_cap;
-            rebuild_bg = true;
-        }
-        if sel_faces.len() > self.selected_face_capacity {
-            let next_cap = sel_faces.len().next_power_of_two().max(64);
-            self.selected_face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("calibr_cad_selected_faces"),
-                size: (next_cap as u64) * (std::mem::size_of::<GpuSelectedFace>() as u64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.selected_face_capacity = next_cap;
-            rebuild_bg = true;
-        }
-        if rebuild_bg {
-            self.bind_group = Self::create_bind_group(
-                device,
-                &self.bind_group_layout,
-                &self.uniform_buffer,
-                &self.body_style_buffer,
+            queue.write_buffer(&self.body_style_buffer, 0, bytemuck::cast_slice(&styles));
+            queue.write_buffer(
                 &self.selected_face_buffer,
-                &self.grid_uniform_buffer,
+                0,
+                bytemuck::cast_slice(&sel_faces),
+            );
+        } else {
+            let style_count = styles.len().min(MAX_UNIFORM_BODIES);
+            let count_pad = [u32::try_from(style_count).unwrap_or(0), 0, 0, 0];
+            queue.write_buffer(&self.body_style_buffer, 0, bytemuck::bytes_of(&count_pad));
+            queue.write_buffer(
+                &self.body_style_buffer,
+                16,
+                bytemuck::cast_slice(&styles[..style_count]),
+            );
+            queue.write_buffer(
+                &self.selected_face_buffer,
+                0,
+                bytemuck::cast_slice(&sel_faces),
             );
         }
-
-        queue.write_buffer(&self.body_style_buffer, 0, bytemuck::cast_slice(&styles));
-        queue.write_buffer(
-            &self.selected_face_buffer,
-            0,
-            bytemuck::cast_slice(&sel_faces),
-        );
     }
 
     /// Encodes and submits a full CAD render pass directly into `target_view` with zero CPU pixel readback.
@@ -1094,39 +1429,35 @@ impl WgpuViewportPipeline {
             bytemuck::bytes_of(&overlay_uniforms),
         );
 
-        // Build per-frame analytical section cap buffers when section planes are active.
+        // Upload per-frame analytical section cap buffers into persistent dynamic VBOs.
         let (cap_tris, cap_outlines) = build_section_cap_geometry(scene, self.rte_origin, theme);
-        let cap_tri_buf = if cap_tris.is_empty() {
-            None
+        let cap_tri_count = if cap_tris.is_empty() {
+            0
         } else {
-            Some((
-                create_buffer_with_data(
-                    device,
-                    "calibr_section_cap_tris",
-                    bytemuck::cast_slice(&cap_tris),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                u32::try_from(cap_tris.len()).unwrap_or(0),
-            ))
+            self.cap_tri_vbo.upload(
+                device,
+                queue,
+                "calibr_section_cap_tris",
+                bytemuck::cast_slice(&cap_tris),
+            );
+            u32::try_from(cap_tris.len()).unwrap_or(0)
         };
-        let cap_outline_buf = if cap_outlines.is_empty() {
-            None
+        let cap_outline_count = if cap_outlines.is_empty() {
+            0
         } else {
-            Some((
-                create_buffer_with_data(
-                    device,
-                    "calibr_section_cap_outlines",
-                    bytemuck::cast_slice(&cap_outlines),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                u32::try_from(cap_outlines.len()).unwrap_or(0),
-            ))
+            self.cap_outline_vbo.upload(
+                device,
+                queue,
+                "calibr_section_cap_outlines",
+                bytemuck::cast_slice(&cap_outlines),
+            );
+            u32::try_from(cap_outlines.len()).unwrap_or(0)
         };
 
-        // Build 3D overlay line buffer (scene.overlays + caller-supplied sketch/measure/load arrows).
+        // Upload 3D overlay line buffer (scene.overlays + caller-supplied sketch/measure/load arrows).
         let total_3d_lines = scene.overlays.len() + overlay_3d_lines.len();
-        let overlay_3d_buf = if total_3d_lines == 0 {
-            None
+        let overlay_3d_count = if total_3d_lines == 0 {
+            0
         } else {
             let mut verts = Vec::with_capacity(total_3d_lines * 2);
             for seg in scene.overlays.iter().chain(overlay_3d_lines.iter()) {
@@ -1147,45 +1478,39 @@ impl WgpuViewportPipeline {
                     color: seg.color,
                 });
             }
-            Some((
-                create_buffer_with_data(
-                    device,
-                    "calibr_overlay_3d_lines",
-                    bytemuck::cast_slice(&verts),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                u32::try_from(verts.len()).unwrap_or(0),
-            ))
+            self.overlay_3d_vbo.upload(
+                device,
+                queue,
+                "calibr_overlay_3d_lines",
+                bytemuck::cast_slice(&verts),
+            );
+            u32::try_from(verts.len()).unwrap_or(0)
         };
 
-        // Build 2D HUD scalar colorbar legend and overlay primitive buffers.
+        // Upload 2D HUD scalar colorbar legend and overlay primitive buffers.
         let (hud_quads, hud_lines) =
             build_overlay_2d_geometry(scene, overlay, width, height, theme);
-        let hud_quad_buf = if hud_quads.is_empty() {
-            None
+        let hud_quad_count = if hud_quads.is_empty() {
+            0
         } else {
-            Some((
-                create_buffer_with_data(
-                    device,
-                    "calibr_overlay_2d_quads",
-                    bytemuck::cast_slice(&hud_quads),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                u32::try_from(hud_quads.len()).unwrap_or(0),
-            ))
+            self.hud_quad_vbo.upload(
+                device,
+                queue,
+                "calibr_overlay_2d_quads",
+                bytemuck::cast_slice(&hud_quads),
+            );
+            u32::try_from(hud_quads.len()).unwrap_or(0)
         };
-        let hud_line_buf = if hud_lines.is_empty() {
-            None
+        let hud_line_count = if hud_lines.is_empty() {
+            0
         } else {
-            Some((
-                create_buffer_with_data(
-                    device,
-                    "calibr_overlay_2d_lines",
-                    bytemuck::cast_slice(&hud_lines),
-                    wgpu::BufferUsages::VERTEX,
-                ),
-                u32::try_from(hud_lines.len()).unwrap_or(0),
-            ))
+            self.hud_line_vbo.upload(
+                device,
+                queue,
+                "calibr_overlay_2d_lines",
+                bytemuck::cast_slice(&hud_lines),
+            );
+            u32::try_from(hud_lines.len()).unwrap_or(0)
         };
 
         let bg = palette.bg_bottom;
@@ -1201,7 +1526,7 @@ impl WgpuViewportPipeline {
         };
         let (opaque_bodies, translucent_bodies) = partition_visible_bodies(scene);
         let run_ssao = scene.enable_ssao && self.ssao_bind_group.is_some();
-        let run_hud = hud_quad_buf.is_some() || hud_line_buf.is_some();
+        let run_hud = hud_quad_count > 0 || hud_line_count > 0;
         let run_post = run_ssao || run_hud;
 
         let (pass1_color_view, pass1_resolve_target) = if self.sample_count > 1 {
@@ -1262,21 +1587,21 @@ impl WgpuViewportPipeline {
             }
 
             // 1b. Analytical hatched/colored section caps and crisp dark perimeter outlines.
-            if cap_tri_buf.is_some() || cap_outline_buf.is_some() {
+            if cap_tri_count > 0 || cap_outline_count > 0 {
                 pass.set_bind_group(0, &self.section_cap_bind_group, &[]);
-                if let Some((ref buf, count)) = cap_tri_buf
-                    && count > 0
+                if cap_tri_count > 0
+                    && let Some(buf) = self.cap_tri_vbo.buffer()
                 {
                     pass.set_pipeline(&self.section_cap_pipeline);
                     pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..count, 0..1);
+                    pass.draw(0..cap_tri_count, 0..1);
                 }
-                if let Some((ref buf, count)) = cap_outline_buf
-                    && count > 0
+                if cap_outline_count > 0
+                    && let Some(buf) = self.cap_outline_vbo.buffer()
                 {
                     pass.set_pipeline(&self.section_outline_pipeline);
                     pass.set_vertex_buffer(0, buf.slice(..));
-                    pass.draw(0..count, 0..1);
+                    pass.draw(0..cap_outline_count, 0..1);
                 }
                 pass.set_bind_group(0, &self.bind_group, &[]);
             }
@@ -1377,13 +1702,13 @@ impl WgpuViewportPipeline {
             }
 
             // 1g. 3D overlay lines (sketch/measure/load arrows).
-            if let Some((ref buf, count)) = overlay_3d_buf
-                && count > 0
+            if overlay_3d_count > 0
+                && let Some(buf) = self.overlay_3d_vbo.buffer()
             {
                 pass.set_bind_group(0, &self.overlay_bind_group, &[]);
                 pass.set_pipeline(&self.overlay_3d_pipeline);
                 pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..count, 0..1);
+                pass.draw(0..overlay_3d_count, 0..1);
             }
         }
 
@@ -1422,19 +1747,19 @@ impl WgpuViewportPipeline {
 
             if run_hud {
                 post_pass.set_bind_group(0, &self.overlay_bind_group, &[]);
-                if let Some((ref buf, count)) = hud_quad_buf
-                    && count > 0
+                if hud_quad_count > 0
+                    && let Some(buf) = self.hud_quad_vbo.buffer()
                 {
                     post_pass.set_pipeline(&self.overlay_2d_quad_pipeline);
                     post_pass.set_vertex_buffer(0, buf.slice(..));
-                    post_pass.draw(0..count, 0..1);
+                    post_pass.draw(0..hud_quad_count, 0..1);
                 }
-                if let Some((ref buf, count)) = hud_line_buf
-                    && count > 0
+                if hud_line_count > 0
+                    && let Some(buf) = self.hud_line_vbo.buffer()
                 {
                     post_pass.set_pipeline(&self.overlay_2d_line_pipeline);
                     post_pass.set_vertex_buffer(0, buf.slice(..));
-                    post_pass.draw(0..count, 0..1);
+                    post_pass.draw(0..hud_line_count, 0..1);
                 }
             }
         }
@@ -1720,6 +2045,7 @@ fn build_body_gpu_buffers(
         edge_vertex_count,
         open_boundary_buffer,
         open_boundary_vertex_count,
+        geometry_revision: body.geometry_revision,
         tri_count,
         edge_count: body.mesh.edges.len(),
         open_boundary_edge_count: body.open_boundary_edges.len(),
@@ -1761,13 +2087,15 @@ mod tests {
     use crate::scene::{DisplayMaterial, ScalarColorbar};
     use crate::section::SectionPlane;
 
-    fn validate_wgsl_module(name: &str, source: &str) -> Result<(), String> {
+    fn validate_wgsl_module_with_caps(
+        name: &str,
+        source: &str,
+        caps: wgpu::naga::valid::Capabilities,
+    ) -> Result<(), String> {
         let module = wgpu::naga::front::wgsl::parse_str(source)
             .map_err(|e| format!("{name} WGSL parse error: {}", e.emit_to_string(source)))?;
-        let mut validator = wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        );
+        let mut validator =
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), caps);
         validator
             .validate(&module)
             .map_err(|e| format!("{name} WGSL validation error: {e:?}"))?;
@@ -1785,8 +2113,145 @@ mod tests {
             ("hidden_edge.wgsl", HIDDEN_EDGE_WGSL_SHADER),
         ];
         for (name, src) in shaders {
-            validate_wgsl_module(name, src)?;
+            validate_wgsl_module_with_caps(name, src, wgpu::naga::valid::Capabilities::all())?;
         }
+        let webgl2_src = cad_wgsl_shader_for_limits(&wgpu::Limits::downlevel_webgl2_defaults());
+        assert!(
+            !webgl2_src.contains("var<storage"),
+            "WebGL2 fallback shader must not declare storage buffers"
+        );
+        assert!(webgl2_src.contains("var<uniform> body_styles_ubo"));
+        assert!(webgl2_src.contains("var<uniform> selected_faces_ubo"));
+        validate_wgsl_module_with_caps(
+            "pbr.wgsl (uniform fallback)",
+            &webgl2_src,
+            wgpu::naga::valid::Capabilities::empty(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_supports_storage_in_fragment_detects_downlevel_webgl2_limits() {
+        assert!(adapter_supports_storage_in_fragment(
+            &wgpu::Limits::default()
+        ));
+        assert!(adapter_supports_storage_in_fragment(
+            &wgpu::Limits::downlevel_defaults()
+        ));
+        assert!(!adapter_supports_storage_in_fragment(
+            &wgpu::Limits::downlevel_webgl2_defaults()
+        ));
+
+        let single_storage = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 1,
+            ..wgpu::Limits::default()
+        };
+        assert!(!adapter_supports_storage_in_fragment(&single_storage));
+
+        let two_storage = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 2,
+            ..wgpu::Limits::default()
+        };
+        assert!(adapter_supports_storage_in_fragment(&two_storage));
+
+        // Both uniform fallback blocks fit within the 16 KiB WebGL2 / GLES 3.0 UBO limit.
+        const { assert!(BODY_STYLE_UNIFORM_BLOCK_BYTES <= 16_384) };
+        const { assert!(SELECTED_FACE_UNIFORM_BLOCK_BYTES <= 16_384) };
+    }
+
+    #[test]
+    fn dynamic_vertex_buffer_capacity_growth_is_monotonic_power_of_two() {
+        assert_eq!(next_dynamic_capacity(0, 0), 0);
+        assert_eq!(next_dynamic_capacity(1, 0), 4096);
+        assert_eq!(next_dynamic_capacity(4096, 0), 4096);
+
+        // Requests within existing capacity avoid reallocation.
+        assert_eq!(next_dynamic_capacity(0, 4096), 4096);
+        assert_eq!(next_dynamic_capacity(1024, 4096), 4096);
+        assert_eq!(next_dynamic_capacity(4096, 4096), 4096);
+
+        // Overflow grows to the next power of two monotonically.
+        assert_eq!(next_dynamic_capacity(4097, 4096), 8192);
+        assert_eq!(next_dynamic_capacity(8192, 8192), 8192);
+        assert_eq!(next_dynamic_capacity(12_000, 8192), 16_384);
+
+        let mut cap = 0_u64;
+        for req in [64_u64, 512, 4096, 4097, 5000, 9000, 32_768, 32_769] {
+            let next = next_dynamic_capacity(req, cap);
+            assert!(next >= req);
+            assert!(next >= cap);
+            assert!(next.is_power_of_two());
+            cap = next;
+        }
+
+        // Huge requests above 2^63 must not overflow u64.
+        assert_eq!(next_dynamic_capacity(1_u64 << 63, 0), 1_u64 << 63);
+        assert_eq!(
+            next_dynamic_capacity((1_u64 << 63) + 1, 0),
+            (1_u64 << 63) + 1
+        );
+        assert_eq!(next_dynamic_capacity(u64::MAX, 0), u64::MAX);
+        assert_eq!(next_dynamic_capacity(u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn uniform_fallback_truncates_excess_bodies_and_selected_faces_safely() -> Result<(), ViewError>
+    {
+        let mut model = BrepModel::new();
+        let solid = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(0),
+            "Seed",
+            &model,
+            solid,
+            TessellationLod::Drag,
+            DisplayMaterial::aluminum(),
+        )?;
+        let template = scene
+            .bodies
+            .get(&BodyId(0))
+            .ok_or(ViewError::EmptyScene)?
+            .clone();
+        let fid = template
+            .mesh
+            .triangle_faces
+            .first()
+            .copied()
+            .ok_or(ViewError::EmptyScene)?;
+
+        for i in 1..(MAX_UNIFORM_BODIES + 20) {
+            let mut body = template.clone();
+            body.id = BodyId(i as u64);
+            scene.bodies.insert(body.id, body);
+        }
+        let styles = pack_body_styles(&scene, Some(MAX_UNIFORM_BODIES));
+        assert_eq!(styles.len(), MAX_UNIFORM_BODIES);
+        assert_eq!(
+            16 + (styles.len() as u64) * (std::mem::size_of::<GpuBodyStyle>() as u64),
+            BODY_STYLE_UNIFORM_BLOCK_BYTES
+        );
+
+        let empty_faces = pack_selected_faces(&scene, Some(MAX_UNIFORM_SELECTED_FACES));
+        assert_eq!(empty_faces.len(), 2);
+        assert_eq!(empty_faces[0].body_id, NO_ENTITY_ID);
+
+        for i in 0..(MAX_UNIFORM_SELECTED_FACES + 20) {
+            scene
+                .selection
+                .selected_faces
+                .insert((BodyId(i as u64), fid));
+        }
+        let capped_faces = pack_selected_faces(&scene, Some(MAX_UNIFORM_SELECTED_FACES));
+        assert_eq!(capped_faces.len(), MAX_UNIFORM_SELECTED_FACES);
+        assert!(capped_faces.len().is_multiple_of(2));
+        let last = capped_faces.last().ok_or(ViewError::EmptyScene)?;
+        assert_eq!(last.body_id, NO_ENTITY_ID);
+        assert_eq!(last.face_id, NO_ENTITY_ID);
+        assert_eq!(
+            (capped_faces.len() as u64) * (std::mem::size_of::<GpuSelectedFace>() as u64),
+            SELECTED_FACE_UNIFORM_BLOCK_BYTES
+        );
         Ok(())
     }
 

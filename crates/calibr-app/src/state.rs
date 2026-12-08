@@ -640,6 +640,8 @@ pub enum InspectorPanel {
     ExplodedView,
     /// Physically based Render Studio inspector (HDRI environment, camera lens DOF, `matlr` materials, path tracing).
     RenderStudio,
+    /// Interactive Ergonomic Analysis inspector (ANSUR II manikin, 7-DOF arm IK, reach, sightline, RULA/REBA/NIOSH).
+    Ergonomics,
 }
 
 impl InspectorPanel {
@@ -2166,6 +2168,8 @@ pub struct StudioState {
     pub design_study: crate::study::DesignStudyState,
     /// Interactive Render Studio state (HDRI lighting, lens DOF, materials, progressive path tracing).
     pub render_studio: crate::render_studio::RenderStudioState,
+    /// Interactive Ergonomic Analysis state (ANSUR II manikin, arm IK, reach, sightline, RULA/REBA/NIOSH).
+    pub ergo: crate::ergo::ErgoPanelState,
     /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
     /// Active pickable 3D direct-manipulation gizmo handles rendered in the viewport.
@@ -2323,6 +2327,7 @@ impl Default for StudioState {
             sim_setup: SimSetupState::default(),
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),
+            ergo: crate::ergo::ErgoPanelState::default(),
             overlay_3d_lines: Vec::new(),
             active_gizmo_handles: Vec::new(),
             active_gizmo_drag: None,
@@ -9477,6 +9482,7 @@ impl StudioState {
             InspectorPanel::MoldTooling(_) => Some("MoldTooling".to_owned()),
             InspectorPanel::ExplodedView => Some("ExplodedView".to_owned()),
             InspectorPanel::RenderStudio => Some("RenderStudio".to_owned()),
+            InspectorPanel::Ergonomics => Some("Ergonomics".to_owned()),
         };
 
         let active_sketch_dof = if let Some((sk, _)) = self.active_sketch.as_ref() {

@@ -4,6 +4,7 @@
 pub mod automation;
 pub mod components;
 pub mod document;
+pub mod ergo;
 pub mod error;
 pub mod render_studio;
 pub mod scenes;
@@ -28,6 +29,7 @@ pub use document::{
     CommandHistory, export_file_dialog, export_scene_with_eval_and_meshes, has_native_file_dialog,
     open_file_dialog, save_file_dialog,
 };
+pub use ergo::{ErgoAnalysisReport, ErgoPanelState};
 pub use error::AppError;
 pub use render_studio::{
     RenderJobInput, RenderJobOutput, RenderQualityPreset, RenderStudioState, VIDEO_EXPORT_ENABLED,

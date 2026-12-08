@@ -2,6 +2,7 @@
 
 pub mod assistant;
 pub mod design_study_panel;
+pub mod ergo_panel;
 pub mod icons;
 pub mod inspector;
 pub mod markdown;

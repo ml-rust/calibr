@@ -1,0 +1,374 @@
+//! Inspector panel component for Ergonomic Analysis: ANSUR II manikin controls,
+//! 7-DOF arm IK reach target, task loading, and live RULA/REBA/NIOSH/sightline/balance/clearance readouts.
+
+use calibr_ergo::{ArmSide, CouplingQuality, ManikinProfile, PostureMode, Sex};
+use dioxus_native::prelude::*;
+
+use crate::ergo::{ErgoAnalysisReport, ErgoPanelState};
+use crate::state::StudioState;
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+const SEX_OPTIONS: [(&str, Sex); 2] = [("Female", Sex::Female), ("Male", Sex::Male)];
+
+const PERCENTILE_OPTIONS: [(&str, ManikinProfile); 3] = [
+    ("5th", ManikinProfile::Percentile5),
+    ("50th", ManikinProfile::Percentile50),
+    ("95th", ManikinProfile::Percentile95),
+];
+
+const POSTURE_OPTIONS: [(&str, PostureMode); 2] = [
+    ("Standing", PostureMode::Standing),
+    ("Seated", PostureMode::Seated),
+];
+
+const ARM_OPTIONS: [(&str, ArmSide); 2] = [("Left", ArmSide::Left), ("Right", ArmSide::Right)];
+
+const COUPLING_OPTIONS: [(&str, CouplingQuality); 3] = [
+    ("Good", CouplingQuality::Good),
+    ("Fair", CouplingQuality::Fair),
+    ("Poor", CouplingQuality::Poor),
+];
+
+/// Renders the `InspectorPanel::Ergonomics` body inside the right docked inspector.
+#[component]
+pub fn ErgoPanel() -> Element {
+    let state = use_context::<Signal<StudioState>>();
+    let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+
+    let ergo = state.read().ergo.clone();
+
+    rsx! {
+        {manikin_card(state, bridge, &ergo)}
+        {reach_and_task_card(state, bridge, &ergo)}
+        if let Some(report) = ergo.report {
+            {readouts_card(&report)}
+        }
+    }
+}
+
+#[inline]
+fn chip_class(active: bool) -> &'static str {
+    if active {
+        "mode-chip active"
+    } else {
+        "mode-chip"
+    }
+}
+
+fn update_ergo(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    mut update: impl FnMut(&mut StudioState),
+) {
+    let mut app = state.write();
+    update(&mut app);
+    app.recompute_ergonomics();
+    sync_bridge(&bridge.read(), &app);
+}
+
+fn numeric_field_row(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    row_key: &str,
+    label: &str,
+    value: f64,
+    nonneg_only: bool,
+    mut apply: impl FnMut(&mut StudioState, f64) + 'static,
+) -> Element {
+    let display_val = if value.is_finite() && (!nonneg_only || value >= 0.0) {
+        value
+    } else {
+        0.0
+    };
+
+    rsx! {
+        div {
+            key: "{row_key}",
+            class: "field-row",
+            span { class: "field-label", "{label}" }
+            input {
+                class: "field-input",
+                r#type: "text",
+                value: "{display_val:.1}",
+                onfocus: move |_| {
+                    state.write().text_input_focused = true;
+                },
+                onblur: move |_| {
+                    state.write().text_input_focused = false;
+                },
+                oninput: move |evt: FormEvent| {
+                    if let Ok(v) = evt.value().trim().parse::<f64>()
+                        && v.is_finite()
+                        && (!nonneg_only || v >= 0.0)
+                    {
+                        update_ergo(state, bridge, |app| apply(app, v));
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn manikin_card(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    ergo: &ErgoPanelState,
+) -> Element {
+    rsx! {
+        div { class: "inspector-card",
+            div { class: "field-label", "Manikin (ANSUR II)" }
+            div { class: "chip-row",
+                for (label, sex) in SEX_OPTIONS {
+                    button {
+                        key: "ergo-sex-{label}",
+                        class: chip_class(ergo.sex == sex),
+                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.sex = sex),
+                        "{label}"
+                    }
+                }
+            }
+            div { class: "chip-row",
+                for (label, profile) in PERCENTILE_OPTIONS {
+                    button {
+                        key: "ergo-pct-{label}",
+                        class: chip_class(ergo.profile == profile),
+                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.profile = profile),
+                        "{label}"
+                    }
+                }
+            }
+            div { class: "chip-row",
+                for (label, posture) in POSTURE_OPTIONS {
+                    button {
+                        key: "ergo-posture-{label}",
+                        class: chip_class(ergo.posture == posture),
+                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.posture = posture),
+                        "{label}"
+                    }
+                }
+            }
+            div { class: "chip-row",
+                button {
+                    class: chip_class(ergo.enabled),
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if app.ergo.enabled {
+                            app.clear_ergonomic_overlay();
+                        } else {
+                            app.ergo.enabled = true;
+                            app.recompute_ergonomics();
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    if ergo.enabled { "Manikin: On" } else { "Manikin: Off" }
+                }
+                button {
+                    class: chip_class(ergo.show_reach_envelope),
+                    onclick: move |_| {
+                        update_ergo(state, bridge, |app| {
+                            app.ergo.show_reach_envelope = !app.ergo.show_reach_envelope;
+                        });
+                    },
+                    if ergo.show_reach_envelope {
+                        "Reach Envelope: On"
+                    } else {
+                        "Reach Envelope: Off"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reach_and_task_card(
+    state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    ergo: &ErgoPanelState,
+) -> Element {
+    let target = ergo.reach_target_mm;
+    let axis_rows: [(&str, &str, usize, f64); 3] = [
+        ("ergo-target-0", "Target X (mm)", 0, target[0]),
+        ("ergo-target-1", "Target Y (mm)", 1, target[1]),
+        ("ergo-target-2", "Target Z (mm)", 2, target[2]),
+    ];
+
+    rsx! {
+        div { class: "inspector-card",
+            div { class: "field-label", "Reach & Task Inputs" }
+            div { class: "chip-row",
+                for (label, side) in ARM_OPTIONS {
+                    button {
+                        key: "ergo-arm-{label}",
+                        class: chip_class(ergo.active_arm == side),
+                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.active_arm = side),
+                        "{label} Arm"
+                    }
+                }
+                button {
+                    class: chip_class(ergo.use_ik),
+                    onclick: move |_| {
+                        update_ergo(state, bridge, |app| app.ergo.use_ik = !app.ergo.use_ik);
+                    },
+                    if ergo.use_ik { "IK Reach: On" } else { "IK Reach: Off" }
+                }
+            }
+            for (row_key, label, axis_idx, val) in axis_rows {
+                {numeric_field_row(state, bridge, row_key, label, val, false, move |app, v| {
+                    app.ergo.reach_target_mm[axis_idx] = v;
+                })}
+            }
+            {numeric_field_row(
+                state,
+                bridge,
+                "ergo-held-load",
+                "Held Load (kg)",
+                ergo.held_load_kg,
+                true,
+                |app, v| app.ergo.held_load_kg = v,
+            )}
+            div { class: "chip-row",
+                button {
+                    class: chip_class(ergo.repeated_or_static),
+                    onclick: move |_| {
+                        update_ergo(state, bridge, |app| {
+                            app.ergo.repeated_or_static = !app.ergo.repeated_or_static;
+                        });
+                    },
+                    if ergo.repeated_or_static {
+                        "Static / Repeated: On"
+                    } else {
+                        "Static / Repeated: Off"
+                    }
+                }
+            }
+            div { class: "field-label", "Grip Coupling" }
+            div { class: "chip-row",
+                for (label, coupling) in COUPLING_OPTIONS {
+                    button {
+                        key: "ergo-coupling-{label}",
+                        class: chip_class(ergo.coupling == coupling),
+                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.coupling = coupling),
+                        "{label}"
+                    }
+                }
+            }
+            {numeric_field_row(
+                state,
+                bridge,
+                "ergo-hand-radius",
+                "Hand Radius (mm)",
+                ergo.hand_radius_mm,
+                true,
+                |app, v| app.ergo.hand_radius_mm = v,
+            )}
+        }
+    }
+}
+
+fn readouts_card(report: &ErgoAnalysisReport) -> Element {
+    let rula_color = match report.rula.action_level {
+        1 => "#2ecc71",
+        2 => "#f1c40f",
+        _ => "#e74c3c",
+    };
+    let reach_status = if report.reach.target_in_primary {
+        "Primary"
+    } else if report.reach.target_in_secondary {
+        "Secondary"
+    } else {
+        "Out of Reach"
+    };
+    let cone_label = if report.sightline.in_optimal_cone {
+        "Optimal"
+    } else if report.sightline.in_comfortable_cone {
+        "Comfortable"
+    } else {
+        "Outside"
+    };
+    let sightline_status = if report.sightline.visible {
+        "Visible"
+    } else {
+        "Occluded"
+    };
+    let balance_status = if report.balance.stable {
+        "Stable"
+    } else {
+        "Tip-Over"
+    };
+
+    rsx! {
+        div { class: "inspector-card",
+            div { class: "field-label", "Live Ergonomic Readouts" }
+            div { class: "field-row",
+                span { class: "field-label", "RULA" }
+                span {
+                    class: "field-value mono",
+                    style: "color: {rula_color}; font-weight: 600;",
+                    "{report.rula.grand_score} / 7 (AL {report.rula.action_level})"
+                }
+            }
+            div { class: "field-label", "{report.rula.summary}" }
+            div { class: "field-row",
+                span { class: "field-label", "REBA" }
+                span {
+                    class: "field-value mono",
+                    "{report.reba.grand_score} / 15 ({report.reba.risk_level})"
+                }
+            }
+            div { class: "field-row",
+                span { class: "field-label", "NIOSH" }
+                span {
+                    class: "field-value mono",
+                    if report.niosh.lifting_index.is_finite() {
+                        "RWL {report.niosh.rwl_kg:.1} kg · LI {report.niosh.lifting_index:.2} ({report.niosh.risk_level})"
+                    } else {
+                        "RWL {report.niosh.rwl_kg:.1} kg · LI INF ({report.niosh.risk_level})"
+                    }
+                }
+            }
+            div { class: "field-row",
+                span { class: "field-label", "Reach" }
+                span {
+                    class: "field-value mono",
+                    if let Some(ik) = report.ik {
+                        if ik.residual_mm.is_finite() {
+                            "{reach_status} · IK {ik.residual_mm:.2} mm"
+                        } else {
+                            "{reach_status} · IK Unreachable"
+                        }
+                    } else {
+                        "{reach_status} · IK Off"
+                    }
+                }
+            }
+            div { class: "field-row",
+                span { class: "field-label", "Sightline" }
+                span { class: "field-value mono", "{sightline_status} · {cone_label}" }
+            }
+            div { class: "field-row",
+                span { class: "field-label", "Balance" }
+                span {
+                    class: "field-value mono",
+                    if report.balance.support_margin_mm.is_finite() {
+                        "{balance_status} ({report.balance.support_margin_mm:+.1} mm)"
+                    } else {
+                        "{balance_status}"
+                    }
+                }
+            }
+            div { class: "field-row",
+                span { class: "field-label", "Hand Clearance" }
+                span {
+                    class: "field-value mono",
+                    if !report.clearance.clearance_mm.is_finite() {
+                        "No Geometry"
+                    } else if report.clearance.collision {
+                        "Collision ({report.clearance.clearance_mm:.1} mm)"
+                    } else {
+                        "Clear ({report.clearance.clearance_mm:.1} mm)"
+                    }
+                }
+            }
+        }
+    }
+}

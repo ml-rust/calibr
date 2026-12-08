@@ -673,6 +673,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     label: "Design Study",
                     flyout: false,
                 },
+                ToolSpec {
+                    icon: CadIcon::Inspect,
+                    label: "Ergonomics",
+                    flyout: false,
+                },
             ],
         ],
         WorkspaceMode::Inspect => &[
@@ -717,6 +722,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                 ToolSpec {
                     icon: CadIcon::Inspect,
                     label: "Mold Draft",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Inspect,
+                    label: "Ergonomics",
                     flyout: false,
                 },
             ],
@@ -786,6 +796,9 @@ pub fn execute_toolbar_action(
         }
         "Design Study" => {
             app.open_design_study();
+        }
+        "Ergonomics" => {
+            app.open_ergonomic_analysis();
         }
 
         // --- Part & Maker ---

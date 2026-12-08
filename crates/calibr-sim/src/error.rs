@@ -1,5 +1,7 @@
 //! Error types and shared numeric tensor helpers for simulation modules.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use numr::algorithm::iterative::{CgOptions, IterativeSolvers, PreconditionerType};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
@@ -59,6 +61,19 @@ pub enum SimError {
     /// Underlying tensor runtime error.
     #[error("tensor runtime error: {0}")]
     Numr(#[from] numr::error::Error),
+
+    /// Simulation study was cancelled via its cancellation token.
+    #[error("simulation cancelled")]
+    Cancelled,
+}
+
+pub(crate) fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), SimError> {
+    if let Some(flag) = cancel
+        && flag.load(Ordering::Relaxed)
+    {
+        return Err(SimError::Cancelled);
+    }
+    Ok(())
 }
 
 impl From<cadr::predicates::PredicateError> for SimError {
@@ -368,26 +383,8 @@ impl CsrMatrix {
             inv_sqrt_d.push(d.sqrt().recip());
         }
 
-        let mut values = Vec::with_capacity(self.values.len());
-        for i in 0..n {
-            let di = inv_sqrt_d[i];
-            let start = self.row_ptr[i];
-            let end = self.row_ptr[i + 1];
-            for idx in start..end {
-                values.push(di * self.values[idx] * inv_sqrt_d[self.col_idx[idx]]);
-            }
-        }
-
-        Ok((
-            Self {
-                n_rows: n,
-                n_cols: n,
-                row_ptr: self.row_ptr.clone(),
-                col_idx: self.col_idx.clone(),
-                values,
-            },
-            inv_sqrt_d,
-        ))
+        let scaled = self.scale_symmetric_with(&inv_sqrt_d)?;
+        Ok((scaled, inv_sqrt_d))
     }
 
     /// Returns a copy of this CSR matrix with all stored values multiplied by `factor`.
@@ -529,24 +526,15 @@ impl CsrBuilder {
     }
 }
 
-/// Solves a symmetric positive definite sparse CSR linear system `A x = b` via symmetric Jacobi
-/// equilibration (`D A D`), using direct factorization only for small systems (`n <= 600`) and
-/// device-resident `numr::IterativeSolvers::cg` on `CsrData<R>` (with `f64` defect-correction
-/// refinement for `DType::F32`) for all larger systems.
-pub(crate) fn solve_spd_csr_numr<R>(
-    client: &R::Client,
+type EquilibratedSpd = (CsrMatrix, Vec<f64>, Vec<f64>, f64);
+
+fn prepare_equilibrated_spd(
     a_csr: &CsrMatrix,
     rhs: &[f64],
-    dtype: DType,
-) -> Result<Vec<f64>, SimError>
-where
-    R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
-{
-    check_float_dtype::<R>(dtype)?;
+) -> Result<Option<EquilibratedSpd>, SimError> {
     let n = a_csr.n_rows;
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if a_csr.n_cols != n || rhs.len() != n {
         return Err(SimError::InvalidParameter(format!(
@@ -570,8 +558,63 @@ where
         ));
     }
     if b_norm == 0.0 {
-        return Ok(vec![0.0_f64; n]);
+        return Ok(None);
     }
+
+    Ok(Some((a_hat, inv_sqrt_d, b_hat, b_norm)))
+}
+
+fn residual_into(
+    a_hat: &CsrMatrix,
+    b_hat: &[f64],
+    y: &[f64],
+    ay: &mut [f64],
+    r_hat: &mut [f64],
+) -> Result<f64, SimError> {
+    a_hat.matvec(y, ay)?;
+    let mut r_sq = 0.0_f64;
+    for i in 0..b_hat.len() {
+        let diff = b_hat[i] - ay[i];
+        r_hat[i] = diff;
+        r_sq += diff * diff;
+    }
+    Ok(r_sq.sqrt())
+}
+
+/// Solves a symmetric positive definite sparse CSR linear system `A x = b` via symmetric Jacobi
+/// equilibration (`D A D`), using direct factorization only for small systems (`n <= 600`) and
+/// device-resident `numr::IterativeSolvers::cg` on `CsrData<R>` (with `f64` defect-correction
+/// refinement for `DType::F32`) for all larger systems.
+pub(crate) fn solve_spd_csr_numr<R>(
+    client: &R::Client,
+    a_csr: &CsrMatrix,
+    rhs: &[f64],
+    dtype: DType,
+) -> Result<Vec<f64>, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    solve_spd_csr_numr_cancellable::<R>(client, a_csr, rhs, dtype, None)
+}
+
+pub(crate) fn solve_spd_csr_numr_cancellable<R>(
+    client: &R::Client,
+    a_csr: &CsrMatrix,
+    rhs: &[f64],
+    dtype: DType,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<f64>, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_cancelled(cancel)?;
+    check_float_dtype::<R>(dtype)?;
+    let n = a_csr.n_rows;
+    let Some((a_hat, inv_sqrt_d, b_hat, b_norm)) = prepare_equilibrated_spd(a_csr, rhs)? else {
+        return Ok(vec![0.0_f64; n]);
+    };
 
     let device = client.device();
     let mut y = if n <= DIRECT_SOLVE_MAX_DOF {
@@ -595,14 +638,8 @@ where
             let mut ay = vec![0.0_f64; n];
             let mut r_hat = vec![0.0_f64; n];
             for _ in 0..10 {
-                a_hat.matvec(&y_init, &mut ay)?;
-                let mut r_sq = 0.0_f64;
-                for i in 0..n {
-                    let diff = b_hat[i] - ay[i];
-                    r_hat[i] = diff;
-                    r_sq += diff * diff;
-                }
-                let r_norm = r_sq.sqrt();
+                check_cancelled(cancel)?;
+                let r_norm = residual_into(&a_hat, &b_hat, &y_init, &mut ay, &mut r_hat)?;
                 if !r_norm.is_finite() || r_norm <= 1e-6 * b_norm {
                     break;
                 }
@@ -626,21 +663,15 @@ where
         y_init
     } else {
         let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
-        let mut y_pcg = solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, &b_hat, dtype)?;
+        let mut y_pcg = solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, &b_hat, dtype, cancel)?;
         if dtype != DType::F64 {
             let mut ay = vec![0.0_f64; n];
             let mut r_hat = vec![0.0_f64; n];
             let mut r_scaled = vec![0.0_f64; n];
             let mut prev_r_norm = f64::INFINITY;
             for _ in 0..16 {
-                a_hat.matvec(&y_pcg, &mut ay)?;
-                let mut r_sq = 0.0_f64;
-                for i in 0..n {
-                    let diff = b_hat[i] - ay[i];
-                    r_hat[i] = diff;
-                    r_sq += diff * diff;
-                }
-                let r_norm = r_sq.sqrt();
+                check_cancelled(cancel)?;
+                let r_norm = residual_into(&a_hat, &b_hat, &y_pcg, &mut ay, &mut r_hat)?;
                 if !r_norm.is_finite() || r_norm <= 1e-6 * b_norm {
                     break;
                 }
@@ -653,7 +684,7 @@ where
                     *dst = src * inv_r;
                 }
                 let dy_scaled =
-                    solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, &r_scaled, dtype)?;
+                    solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, &r_scaled, dtype, cancel)?;
                 if dy_scaled.iter().any(|v| !v.is_finite()) {
                     break;
                 }
@@ -679,11 +710,13 @@ fn solve_pcg_csr_numr<R>(
     a_hat_csr: &CsrData<R>,
     b_hat: &[f64],
     dtype: DType,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<f64>, SimError>
 where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    check_cancelled(cancel)?;
     let n = a_hat.n_rows;
     let b_sq: f64 = b_hat.iter().map(|v| v * v).sum();
     if b_sq == 0.0 {
@@ -708,6 +741,7 @@ where
     let mut ap_host = vec![0.0_f64; n];
 
     for preconditioner in [PreconditionerType::Ic0, PreconditionerType::Jacobi] {
+        check_cancelled(cancel)?;
         let opts = CgOptions {
             max_iter,
             rtol,
@@ -772,6 +806,36 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_spd_csr_with_preconditioner_cancellable::<R>(
+        client,
+        a_csr,
+        rhs,
+        preconditioner,
+        tolerance,
+        max_iterations,
+        dtype,
+        None,
+    )
+}
+
+/// Solves a symmetric positive definite sparse CSR linear system `A x = b` using `numr`
+/// preconditioned conjugate gradient with cancellation checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_spd_csr_with_preconditioner_cancellable<R>(
+    client: &R::Client,
+    a_csr: &CsrMatrix,
+    rhs: &[f64],
+    preconditioner: PreconditionerType,
+    tolerance: f64,
+    max_iterations: usize,
+    dtype: DType,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<f64>, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_cancelled(cancel)?;
     check_float_dtype::<R>(dtype)?;
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return Err(SimError::InvalidParameter(format!(
@@ -785,34 +849,11 @@ where
     }
 
     let n = a_csr.n_rows;
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    if a_csr.n_cols != n || rhs.len() != n {
-        return Err(SimError::InvalidParameter(format!(
-            "sparse linear system dimension mismatch: A={}x{}, b={}",
-            a_csr.n_rows,
-            a_csr.n_cols,
-            rhs.len()
-        )));
-    }
-
-    let (a_hat, inv_sqrt_d) = a_csr.equilibrate_symmetric()?;
-    let b_hat: Vec<f64> = rhs
-        .iter()
-        .zip(inv_sqrt_d.iter())
-        .map(|(&bi, &di)| bi * di)
-        .collect();
-    let b_norm = b_hat.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if !b_norm.is_finite() {
-        return Err(SimError::Solver(
-            "equilibrated right-hand side contains non-finite entries".to_string(),
-        ));
-    }
-    if b_norm == 0.0 {
+    let Some((a_hat, inv_sqrt_d, b_hat, b_norm)) = prepare_equilibrated_spd(a_csr, rhs)? else {
         return Ok(vec![0.0_f64; n]);
-    }
+    };
 
+    check_cancelled(cancel)?;
     let device = client.device();
     let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
     let b_t = tensor_from_f64::<R>(&b_hat, &[n], dtype, device)?;
@@ -827,7 +868,9 @@ where
         atol: cg_rtol * 1e-4,
         preconditioner,
     };
+    check_cancelled(cancel)?;
     let res = client.cg(&a_hat_csr, &b_t, None, opts.clone())?;
+    check_cancelled(cancel)?;
     let mut y = tensor_to_f64(&res.solution)?;
     check_finite_slice(&y, "preconditioned CG solution")?;
 
@@ -837,14 +880,8 @@ where
         let mut r_scaled = vec![0.0_f64; n];
         let mut prev_r_norm = f64::INFINITY;
         for _ in 0..16 {
-            a_hat.matvec(&y, &mut ay)?;
-            let mut r_sq = 0.0_f64;
-            for i in 0..n {
-                let diff = b_hat[i] - ay[i];
-                r_hat[i] = diff;
-                r_sq += diff * diff;
-            }
-            let r_norm = r_sq.sqrt();
+            check_cancelled(cancel)?;
+            let r_norm = residual_into(&a_hat, &b_hat, &y, &mut ay, &mut r_hat)?;
             if !r_norm.is_finite() || r_norm <= tolerance.max(1e-6) * b_norm {
                 break;
             }

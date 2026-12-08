@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use femr::core::{
     DofMask, Element as FemrElement, ElementId as FemrElementId, ElementKind, LoadCase, LoadCaseId,
@@ -20,9 +22,10 @@ use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    CsrBuilder, CsrMatrix, DIRECT_SOLVE_MAX_DOF, SimError, check_finite_slice, check_float_dtype,
-    cross3, dot3, invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr,
-    solve_spd_csr_with_preconditioner, sub3, tensor_from_f64, tensor_to_f64,
+    CsrBuilder, CsrMatrix, DIRECT_SOLVE_MAX_DOF, SimError, add3, check_cancelled,
+    check_finite_slice, check_float_dtype, cross3, dot3, invert_jac_3x3_t, norm3, scale3,
+    solve_spd_csr_numr_cancellable, solve_spd_csr_with_preconditioner_cancellable, sub3,
+    tensor_from_f64, tensor_to_f64,
 };
 use crate::mesher::{
     ElementOrder, TetMesh, sorted_edge_key, tet_det4, tet_gauss4, tet10_eval_jacobian,
@@ -185,7 +188,7 @@ impl SparsePreconditioner {
 }
 
 /// Configuration for [`solve_tet_static_with_config`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaticSolverConfig {
     /// Sparse preconditioner passed to `numr` conjugate gradient.
     pub preconditioner: SparsePreconditioner,
@@ -193,6 +196,17 @@ pub struct StaticSolverConfig {
     pub tolerance: f64,
     /// Maximum conjugate gradient iterations (`>= 1`).
     pub max_iterations: usize,
+    /// Optional cancellation flag checked during assembly and iterative solves.
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl PartialEq for StaticSolverConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.preconditioner == other.preconditioner
+            && self.tolerance == other.tolerance
+            && self.max_iterations == other.max_iterations
+    }
 }
 
 impl Default for StaticSolverConfig {
@@ -201,6 +215,7 @@ impl Default for StaticSolverConfig {
             preconditioner: SparsePreconditioner::Jacobi,
             tolerance: 1e-10,
             max_iterations: 4_000,
+            cancel: None,
         }
     }
 }
@@ -220,6 +235,97 @@ pub struct StaticFeaResult {
     pub max_von_mises_mpa: f64,
     /// Global free-DOF equilibrium residual Euclidean norm `||K_ff u_f - rhs||_2`.
     pub equilibrium_residual: f64,
+    /// Exact nodal reaction forces `[Rx, Ry, Rz]` in Newtons (`[0, 0, 0]` on unconstrained nodes).
+    #[serde(default)]
+    pub reaction_forces_n: Vec<[f64; 3]>,
+    /// Sum of nodal reaction forces across all constrained nodes in Newtons.
+    #[serde(default)]
+    pub total_reaction_n: [f64; 3],
+    /// Sum of applied nodal and surface-traction loads across all nodes in Newtons.
+    #[serde(default)]
+    pub total_applied_load_n: [f64; 3],
+    /// Global force-balance residual `||total_applied_load_n + total_reaction_n||_2` in Newtons.
+    #[serde(default)]
+    pub reaction_balance_residual_n: f64,
+}
+
+/// Interpolated stress, displacement, and optional safety factor probed at a 3D point.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StressProbeResult {
+    /// Queried 3D point `[x, y, z]` in millimeters.
+    pub point_mm: [f64; 3],
+    /// Index of the containing (or nearest fallback) tetrahedral element.
+    pub element_index: usize,
+    /// Interpolated Von Mises equivalent stress at `point_mm` in MPa.
+    pub von_mises_mpa: f64,
+    /// Interpolated displacement vector `[ux, uy, uz]` at `point_mm` in millimeters.
+    pub displacement_mm: [f64; 3],
+    /// Euclidean magnitude of `displacement_mm` in millimeters.
+    pub displacement_mag_mm: f64,
+    /// Optional Factor of Safety (`yield_strength_mpa / von_mises_mpa`, clamped to `99.9`).
+    pub factor_of_safety: Option<f64>,
+}
+
+/// Configuration for h-adaptive mesh convergence studies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HAdaptiveConfig {
+    /// Starting target element edge length in millimeters (`> 0`).
+    pub initial_edge_mm: f64,
+    /// Maximum number of refinement passes (`>= 2`).
+    pub max_passes: usize,
+    /// Multiplicative edge-length reduction factor per pass in `(0, 1)`.
+    pub refinement_ratio: f64,
+    /// Target relative change in peak Von Mises stress for convergence (`> 0`).
+    pub target_rel_change: f64,
+    /// Optional cancellation flag checked between refinement passes and during solves.
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Default for HAdaptiveConfig {
+    fn default() -> Self {
+        Self {
+            initial_edge_mm: 10.0,
+            max_passes: 4,
+            refinement_ratio: 0.7,
+            target_rel_change: 0.02,
+            cancel: None,
+        }
+    }
+}
+
+/// Metrics recorded for a single pass of an h-adaptive mesh convergence study.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HAdaptiveStep {
+    /// Zero-based refinement pass index.
+    pub pass: usize,
+    /// Target element edge length in millimeters for this pass.
+    pub edge_mm: f64,
+    /// Total structural degrees of freedom (`3 * node_count`).
+    pub dof_count: usize,
+    /// Total tetrahedral element count.
+    pub element_count: usize,
+    /// Maximum element Von Mises stress in MPa.
+    pub max_von_mises_mpa: f64,
+    /// Maximum nodal displacement magnitude in millimeters.
+    pub max_displacement_mm: f64,
+    /// Relative change in peak Von Mises stress from the previous pass (`None` on pass `0`).
+    pub rel_stress_change: Option<f64>,
+}
+
+/// Aggregate outputs of an h-adaptive mesh convergence study.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HAdaptiveResult {
+    /// Per-pass convergence history ordered from coarsest to finest mesh.
+    pub steps: Vec<HAdaptiveStep>,
+    /// `true` when `rel_stress_change <= target_rel_change` was reached within `max_passes`.
+    pub converged: bool,
+    /// `true` when peak stress increased monotonically without converging and jumped by `> 15%` on the final pass.
+    pub possible_singularity: bool,
+    /// Finest tetrahedral mesh solved in the final pass.
+    pub final_mesh: TetMesh,
+    /// Static FEA solution on `final_mesh`.
+    pub final_result: StaticFeaResult,
 }
 
 /// Undamped natural vibration modal results sorted ascending by frequency.
@@ -479,6 +585,8 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    let cancel = config.cancel.as_deref();
+    check_cancelled(cancel)?;
     if !config.tolerance.is_finite() || config.tolerance <= 0.0 {
         return Err(SimError::InvalidParameter(format!(
             "StaticSolverConfig tolerance must be finite and > 0, got {}",
@@ -497,7 +605,8 @@ where
 
     let n_nodes = mesh.nodes.len();
     let n_dof = n_nodes * 3;
-    let k_global = assemble_tet_stiffness(mesh, &d_mat, None)?;
+    let k_global = assemble_tet_stiffness_cancellable(mesh, &d_mat, None, cancel)?;
+    check_cancelled(cancel)?;
     let f_global = assemble_structural_loads(mesh, loads, tractions)?;
 
     let (fixed_mask, prescribed_vals) = collect_dirichlet_maps(n_nodes, bcs)?;
@@ -506,14 +615,12 @@ where
     let (full_u, equilibrium_residual) = solve_partitioned_static_with_config::<R>(
         client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, config, dtype,
     )?;
+    check_cancelled(cancel)?;
 
-    let mut displacements_mm = Vec::with_capacity(n_nodes);
-    let mut max_displacement_mm = 0.0_f64;
-    for ni in 0..n_nodes {
-        let disp = [full_u[3 * ni], full_u[3 * ni + 1], full_u[3 * ni + 2]];
-        max_displacement_mm = max_displacement_mm.max(norm3(disp));
-        displacements_mm.push(disp);
-    }
+    let (reaction_forces_n, total_reaction_n, total_applied_load_n, reaction_balance_residual_n) =
+        recover_nodal_reactions(&k_global, &f_global, &full_u, &cons_dofs, n_nodes);
+
+    let (displacements_mm, max_displacement_mm) = extract_displacements_mm(&full_u, n_nodes);
 
     let (element_von_mises_mpa, nodal_stress_mpa) = recover_tet_stresses(mesh, &d_mat, &full_u)?;
     let max_von_mises_mpa = element_von_mises_mpa
@@ -528,6 +635,10 @@ where
         max_displacement_mm,
         max_von_mises_mpa,
         equilibrium_residual,
+        reaction_forces_n,
+        total_reaction_n,
+        total_applied_load_n,
+        reaction_balance_residual_n,
     })
 }
 
@@ -546,6 +657,25 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_tet_modal_with_cancel::<R>(mesh, material, bcs, num_modes, None, client, dtype)
+}
+
+/// Solves undamped structural natural frequencies and mass-normalized mode shapes with an optional
+/// cancellation token checked during matrix assembly and eigensolver setup.
+pub fn solve_tet_modal_with_cancel<R>(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+    bcs: &[DirichletBc],
+    num_modes: usize,
+    cancel: Option<&AtomicBool>,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<ModalFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_cancelled(cancel)?;
     check_float_dtype::<R>(dtype)?;
     if num_modes == 0 {
         return Err(SimError::InvalidParameter(
@@ -563,9 +693,10 @@ where
 
     let n_nodes = mesh.nodes.len();
     let n_dof = n_nodes * 3;
-    let k_global = assemble_tet_stiffness(mesh, &d_mat, None)?;
+    let k_global = assemble_tet_stiffness_cancellable(mesh, &d_mat, None, cancel)?;
     let rho_tonne_mm3 = material.density_kg_m3 * KG_M3_TO_TONNE_MM3;
-    let m_global = assemble_tet_consistent_mass(mesh, rho_tonne_mm3)?;
+    let m_global = assemble_tet_consistent_mass_cancellable(mesh, rho_tonne_mm3, cancel)?;
+    check_cancelled(cancel)?;
 
     let (fixed_mask, prescribed_vals) = collect_dirichlet_maps(n_nodes, bcs)?;
     let (free_dofs, _, _) = partition_structural_dofs(&fixed_mask, &prescribed_vals);
@@ -658,8 +789,11 @@ where
     let mut mode_shapes = Vec::with_capacity(keep);
 
     let mut m_phi = vec![0.0_f64; nf];
+    let mut phi_f = vec![0.0_f64; nf];
     for &(col, lambda) in pairs.iter().take(keep) {
-        let mut phi_f: Vec<f64> = (0..nf).map(|row| phi_data[row * n_cols + col]).collect();
+        for (row, dst) in phi_f.iter_mut().enumerate() {
+            *dst = phi_data[row * n_cols + col];
+        }
         m_ff_csr.matvec(&phi_f, &mut m_phi)?;
         let m_norm: f64 = phi_f.iter().zip(m_phi.iter()).map(|(&a, &b)| a * b).sum();
         if m_norm.is_finite() && m_norm > 0.0 {
@@ -786,6 +920,30 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_tet_buckling_with_cancel::<R>(
+        mesh, material, bcs, loads, tractions, num_modes, None, client, dtype,
+    )
+}
+
+/// Solves linearized structural buckling `(K + lambda K_g) phi = 0` with an optional
+/// cancellation token checked during assembly, pre-buckling static solve, and shift estimation.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_tet_buckling_with_cancel<R>(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    num_modes: usize,
+    cancel: Option<&AtomicBool>,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<BucklingFeaResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_cancelled(cancel)?;
     check_float_dtype::<R>(dtype)?;
     if num_modes == 0 {
         return Err(SimError::InvalidParameter(
@@ -798,7 +956,8 @@ where
 
     let n_nodes = mesh.nodes.len();
     let n_dof = n_nodes * 3;
-    let k_global = assemble_tet_stiffness(mesh, &d_mat, None)?;
+    let k_global = assemble_tet_stiffness_cancellable(mesh, &d_mat, None, cancel)?;
+    check_cancelled(cancel)?;
     let f_global = assemble_structural_loads(mesh, loads, tractions)?;
 
     let (fixed_mask, prescribed_vals) = collect_dirichlet_maps(n_nodes, bcs)?;
@@ -810,10 +969,12 @@ where
         ));
     }
 
-    let (full_u, _) = solve_partitioned_static::<R>(
-        client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, dtype,
+    let (full_u, _) = solve_partitioned_static_cancellable::<R>(
+        client, &k_global, &f_global, &free_dofs, &cons_dofs, &u_c, n_dof, dtype, cancel,
     )?;
-    let k_g_global = assemble_tet_geometric_stiffness(mesh, &d_mat, &full_u)?;
+    check_cancelled(cancel)?;
+    let k_g_global = assemble_tet_geometric_stiffness_cancellable(mesh, &d_mat, &full_u, cancel)?;
+    check_cancelled(cancel)?;
 
     let global_to_free = build_global_to_free_map(n_dof, &free_dofs);
     let k_ff_csr = k_global.extract_principal_submatrix(&free_dofs, &global_to_free);
@@ -908,6 +1069,7 @@ where
             preconditioner: PreconditionerType::Ic0,
         };
         for _ in 0..5 {
+            check_cancelled(cancel)?;
             kg_scaled_host.matvec(&v, &mut w)?;
             for x in &mut w {
                 *x = -*x;
@@ -930,13 +1092,17 @@ where
                         },
                     )
                 })?;
-            let z = tensor_to_f64(&cg_res.solution)?;
+            let mut z = tensor_to_f64(&cg_res.solution)?;
             let z_norm = z.iter().map(|x| x * x).sum::<f64>().sqrt();
             if !z_norm.is_finite() || z_norm <= 1e-30 {
                 break;
             }
             mu_est = z_norm;
-            v = z.into_iter().map(|x| x / z_norm).collect();
+            let inv_z = z_norm.recip();
+            for x in &mut z {
+                *x *= inv_z;
+            }
+            v = z;
         }
 
         let sigma = -(1.5 * mu_est).max(1.0);
@@ -1045,38 +1211,23 @@ where
     let (free_dofs, cons_dofs, u_c) = partition_structural_dofs(&fixed_mask, &prescribed_vals);
 
     // Precompute sensitivity filter neighbor lists H_ij = max(0, r_min - ||c_i - c_j||).
-    let filter_weights: Vec<Vec<(usize, f64)>> = if cfg.filter_radius_mm > 0.0 {
-        let r_max = cfg.filter_radius_mm;
-        (0..n_elems)
-            .map(|i| {
-                let ci = elem_centroids[i];
-                let mut nbrs = Vec::new();
-                for (j, &cj) in elem_centroids.iter().enumerate() {
-                    let d = norm3(sub3(ci, cj));
-                    let w = r_max - d;
-                    if w > 0.0 {
-                        nbrs.push((j, w));
-                    }
-                }
-                nbrs
-            })
-            .collect()
-    } else {
-        (0..n_elems).map(|i| vec![(i, 1.0)]).collect()
-    };
+    let filter_weights = build_simp_filter_weights(&elem_centroids, cfg.filter_radius_mm);
 
     let rho_min = 1e-3_f64;
     let mut rho = vec![cfg.volume_fraction; n_elems];
+    let mut rho_new = rho.clone();
+    let mut scales = vec![0.0_f64; n_elems];
+    let mut dc = vec![0.0_f64; n_elems];
+    let mut dc_filtered = vec![0.0_f64; n_elems];
     let mut initial_compliance = 0.0_f64;
     let mut iterations = 0usize;
     let max_edof = mesh.elements.iter().map(|e| e.len() * 3).max().unwrap_or(0);
     let mut u_e = vec![0.0_f64; max_edof];
 
     for iter in 0..cfg.max_iterations {
-        let scales: Vec<f64> = rho
-            .iter()
-            .map(|&r| rho_min + (1.0 - rho_min) * r.powf(cfg.penalty))
-            .collect();
+        for (dst, &r) in scales.iter_mut().zip(rho.iter()) {
+            *dst = rho_min + (1.0 - rho_min) * r.powf(cfg.penalty);
+        }
         let k_global =
             assemble_tet_stiffness_from_precomputed(&mesh.elements, &elem_kes, &scales, n_dof);
         let (full_u, _) = solve_partitioned_static::<R>(
@@ -1084,7 +1235,6 @@ where
         )?;
 
         let mut comp = 0.0_f64;
-        let mut dc = vec![0.0_f64; n_elems];
         for ei in 0..n_elems {
             let elem = &mesh.elements[ei];
             let edof = elem.len() * 3;
@@ -1100,24 +1250,22 @@ where
         iterations = iter + 1;
 
         // Mesh-independent sensitivity filter.
-        let dc_filtered: Vec<f64> = (0..n_elems)
-            .map(|i| {
-                let mut num = 0.0_f64;
-                let mut den = 0.0_f64;
-                for &(j, w) in &filter_weights[i] {
-                    num += w * rho[j] * dc[j];
-                    den += w;
-                }
-                num / (rho[i].max(1e-9) * den.max(1e-30))
-            })
-            .collect();
+        for (i, dst) in dc_filtered.iter_mut().enumerate() {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for &(j, w) in &filter_weights[i] {
+                num += w * rho[j] * dc[j];
+                den += w;
+            }
+            *dst = num / (rho[i].max(1e-9) * den.max(1e-30));
+        }
 
         // Optimality Criteria (OC) update via bisection on volume constraint Lagrange multiplier.
         let move_lim = 0.2_f64;
         let eta = 0.5_f64;
         let mut l1 = 0.0_f64;
         let mut l2 = 1e12_f64;
-        let mut rho_new = rho.clone();
+        rho_new.copy_from_slice(&rho);
         let target_vol = cfg.volume_fraction * total_vol;
 
         for _ in 0..80 {
@@ -1147,7 +1295,7 @@ where
             .zip(rho_new.iter())
             .map(|(&a, &b)| (b - a).abs())
             .fold(0.0_f64, f64::max);
-        rho = rho_new;
+        std::mem::swap(&mut rho, &mut rho_new);
         if iter > 0 && max_change <= cfg.tol {
             break;
         }
@@ -1355,6 +1503,11 @@ where
         .copied()
         .fold(0.0_f64, f64::max);
 
+    let mut total_applied_load_n = [0.0_f64; 3];
+    for load in loads {
+        total_applied_load_n = add3(total_applied_load_n, load.force_n);
+    }
+
     Ok(StaticFeaResult {
         displacements_mm,
         element_von_mises_mpa,
@@ -1362,6 +1515,10 @@ where
         max_displacement_mm: sol.max_displacement_m * M_TO_MM,
         max_von_mises_mpa,
         equilibrium_residual: sol.equilibrium_residual,
+        reaction_forces_n: vec![[0.0; 3]; nodes_mm.len()],
+        total_reaction_n: [0.0; 3],
+        total_applied_load_n,
+        reaction_balance_residual_n: 0.0,
     })
 }
 
@@ -1450,7 +1607,7 @@ pub fn assemble_tet_stiffness_csr(
     assemble_tet_stiffness(mesh, &d_mat, None)
 }
 
-fn build_global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Option<usize>> {
+pub(crate) fn build_global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Option<usize>> {
     let mut map = vec![None; n_dof];
     for (f_idx, &g_dof) in free.iter().enumerate() {
         map[g_dof] = Some(f_idx);
@@ -1459,20 +1616,20 @@ fn build_global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Option<usize>> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_partitioned_static<R>(
-    client: &R::Client,
+fn solve_partitioned_with<F>(
     k_global: &CsrMatrix,
     f_global: &[f64],
     free: &[usize],
     cons: &[usize],
     u_c: &[f64],
     n_dof: usize,
-    dtype: DType,
+    cancel: Option<&AtomicBool>,
+    solve_reduced: F,
 ) -> Result<(Vec<f64>, f64), SimError>
 where
-    R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+    F: FnOnce(&CsrMatrix, &[f64]) -> Result<Vec<f64>, SimError>,
 {
+    check_cancelled(cancel)?;
     let nf = free.len();
     let mut full_u = vec![0.0_f64; n_dof];
     for (&g, &val) in cons.iter().zip(u_c.iter()) {
@@ -1490,7 +1647,7 @@ where
         k_global.subtract_constrained_rhs(free, &full_u, &mut rhs);
     }
 
-    let u_f = solve_spd_csr_numr::<R>(client, &k_ff, &rhs, dtype)?;
+    let u_f = solve_reduced(&k_ff, &rhs)?;
     for (&g, &val) in free.iter().zip(u_f.iter()) {
         full_u[g] = val;
     }
@@ -1504,6 +1661,96 @@ where
         .sum();
 
     Ok((full_u, res_sq.sqrt()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_partitioned_static<R>(
+    client: &R::Client,
+    k_global: &CsrMatrix,
+    f_global: &[f64],
+    free: &[usize],
+    cons: &[usize],
+    u_c: &[f64],
+    n_dof: usize,
+    dtype: DType,
+) -> Result<(Vec<f64>, f64), SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    solve_partitioned_static_cancellable::<R>(
+        client, k_global, f_global, free, cons, u_c, n_dof, dtype, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_partitioned_static_cancellable<R>(
+    client: &R::Client,
+    k_global: &CsrMatrix,
+    f_global: &[f64],
+    free: &[usize],
+    cons: &[usize],
+    u_c: &[f64],
+    n_dof: usize,
+    dtype: DType,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<f64>, f64), SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    solve_partitioned_with(
+        k_global,
+        f_global,
+        free,
+        cons,
+        u_c,
+        n_dof,
+        cancel,
+        |k_ff, rhs| solve_spd_csr_numr_cancellable::<R>(client, k_ff, rhs, dtype, cancel),
+    )
+}
+
+/// Computes exact nodal reaction forces `r_c = K_cc u_c + K_cf u_f - f_c` on all constrained DOFs,
+/// returning `(reaction_forces_n, total_reaction_n, total_applied_load_n, reaction_balance_residual_n)`.
+pub(crate) fn recover_nodal_reactions(
+    k_global: &CsrMatrix,
+    f_global: &[f64],
+    full_u: &[f64],
+    cons_dofs: &[usize],
+    n_nodes: usize,
+) -> (Vec<[f64; 3]>, [f64; 3], [f64; 3], f64) {
+    let mut reaction_forces_n = vec![[0.0_f64; 3]; n_nodes];
+    let mut total_reaction_n = [0.0_f64; 3];
+
+    for &g_row in cons_dofs {
+        let start = k_global.row_ptr[g_row];
+        let end = k_global.row_ptr[g_row + 1];
+        let mut ku_row = 0.0_f64;
+        for idx in start..end {
+            ku_row += k_global.values[idx] * full_u[k_global.col_idx[idx]];
+        }
+        let r_val = ku_row - f_global[g_row];
+        let node = g_row / 3;
+        let axis = g_row % 3;
+        reaction_forces_n[node][axis] = r_val;
+        total_reaction_n[axis] += r_val;
+    }
+
+    let mut total_applied_load_n = [0.0_f64; 3];
+    for ni in 0..n_nodes {
+        total_applied_load_n[0] += f_global[3 * ni];
+        total_applied_load_n[1] += f_global[3 * ni + 1];
+        total_applied_load_n[2] += f_global[3 * ni + 2];
+    }
+
+    let reaction_balance_residual_n = norm3(add3(total_applied_load_n, total_reaction_n));
+    (
+        reaction_forces_n,
+        total_reaction_n,
+        total_applied_load_n,
+        reaction_balance_residual_n,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1522,45 +1769,28 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
-    let nf = free.len();
-    let mut full_u = vec![0.0_f64; n_dof];
-    for (&g, &val) in cons.iter().zip(u_c.iter()) {
-        full_u[g] = val;
-    }
-    if nf == 0 {
-        return Ok((full_u, 0.0));
-    }
-
-    let global_to_free = build_global_to_free_map(n_dof, free);
-    let k_ff = k_global.extract_principal_submatrix(free, &global_to_free);
-    let mut rhs: Vec<f64> = free.iter().map(|&g| f_global[g]).collect();
-
-    if !cons.is_empty() && u_c.iter().any(|&v| v != 0.0) {
-        k_global.subtract_constrained_rhs(free, &full_u, &mut rhs);
-    }
-
-    let u_f = solve_spd_csr_with_preconditioner::<R>(
-        client,
-        &k_ff,
-        &rhs,
-        config.preconditioner.to_numr(),
-        config.tolerance,
-        config.max_iterations,
-        dtype,
-    )?;
-    for (&g, &val) in free.iter().zip(u_f.iter()) {
-        full_u[g] = val;
-    }
-
-    let mut ku = vec![0.0_f64; nf];
-    k_ff.matvec(&u_f, &mut ku)?;
-    let res_sq: f64 = ku
-        .iter()
-        .zip(rhs.iter())
-        .map(|(&kui, &rhsi)| (kui - rhsi) * (kui - rhsi))
-        .sum();
-
-    Ok((full_u, res_sq.sqrt()))
+    let cancel = config.cancel.as_deref();
+    solve_partitioned_with(
+        k_global,
+        f_global,
+        free,
+        cons,
+        u_c,
+        n_dof,
+        cancel,
+        |k_ff, rhs| {
+            solve_spd_csr_with_preconditioner_cancellable::<R>(
+                client,
+                k_ff,
+                rhs,
+                config.preconditioner.to_numr(),
+                config.tolerance,
+                config.max_iterations,
+                dtype,
+                cancel,
+            )
+        },
+    )
 }
 
 fn cholesky_reduce_symmetric<R>(
@@ -1581,6 +1811,25 @@ where
     let a_t = a.t()?.contiguous()?;
     let a_sym = client.mul_scalar(&client.add(&a, &a_t)?, 0.5)?;
     Ok((l, a_sym))
+}
+
+pub(crate) fn extract_displacements_mm(full_u: &[f64], n_nodes: usize) -> (Vec<[f64; 3]>, f64) {
+    let mut displacements_mm = Vec::with_capacity(n_nodes);
+    let mut max_displacement_mm = 0.0_f64;
+    for ni in 0..n_nodes {
+        let disp = [full_u[3 * ni], full_u[3 * ni + 1], full_u[3 * ni + 2]];
+        max_displacement_mm = max_displacement_mm.max(norm3(disp));
+        displacements_mm.push(disp);
+    }
+    (displacements_mm, max_displacement_mm)
+}
+
+pub(crate) fn gather_tet10_coords(nodes: &[[f64; 3]], elem: &[usize]) -> [[f64; 3]; 10] {
+    let mut coords = [[0.0_f64; 3]; 10];
+    for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
+        *slot = nodes[ni];
+    }
+    coords
 }
 
 pub(crate) fn gather_elem_u(elem: &[usize], full_u: &[f64], u_e: &mut [f64]) {
@@ -1657,7 +1906,14 @@ pub(crate) fn b_matrix_at_grads(grads: &[[f64; 3]], b_out: &mut [f64]) {
 }
 
 pub(crate) fn add_bt_d_b(b: &[f64], d_mat: &[[f64; 6]; 6], dv: f64, edof: usize, ke: &mut [f64]) {
-    let mut db = vec![0.0_f64; 6 * edof];
+    let mut db_stack = [0.0_f64; 6 * 30];
+    let mut db_heap;
+    let db: &mut [f64] = if edof <= 30 {
+        &mut db_stack[..6 * edof]
+    } else {
+        db_heap = vec![0.0_f64; 6 * edof];
+        &mut db_heap
+    };
     for (r, d_row) in d_mat.iter().enumerate() {
         let db_off = r * edof;
         for (m, &d_rm) in d_row.iter().enumerate() {
@@ -1687,7 +1943,7 @@ pub(crate) fn add_bt_d_b(b: &[f64], d_mat: &[[f64; 6]; 6], dv: f64, edof: usize,
     }
 }
 
-fn symmetrize_upper_to_lower(ke: &mut [f64], edof: usize) {
+pub(crate) fn symmetrize_upper_to_lower(ke: &mut [f64], edof: usize) {
     for i in 0..edof {
         for j in (i + 1)..edof {
             ke[j * edof + i] = ke[i * edof + j];
@@ -1695,11 +1951,13 @@ fn symmetrize_upper_to_lower(ke: &mut [f64], edof: usize) {
     }
 }
 
-fn tet_element_stiffness(
+fn tet_element_stiffness_into(
     mesh: &TetMesh,
     elem: &[usize],
     d_mat: &[[f64; 6]; 6],
-) -> Result<(Vec<f64>, f64, [f64; 3]), SimError> {
+    b_buf: &mut [f64],
+    ke_buf: &mut [f64],
+) -> Result<(usize, f64, [f64; 3]), SimError> {
     let c0 = mesh.nodes[elem[0]];
     let c1 = mesh.nodes[elem[1]];
     let c2 = mesh.nodes[elem[2]];
@@ -1714,21 +1972,20 @@ fn tet_element_stiffness(
         ElementOrder::Tet4 => {
             let (vol, grads) = tet4_linear_grads(&[c0, c1, c2, c3])?;
             let edof = 12;
-            let mut b = vec![0.0_f64; 6 * edof];
-            let mut ke = vec![0.0_f64; edof * edof];
-            b_matrix_at_grads(&grads, &mut b);
-            add_bt_d_b(&b, d_mat, vol, edof, &mut ke);
-            symmetrize_upper_to_lower(&mut ke, edof);
-            Ok((ke, vol, centroid))
+            let b = &mut b_buf[..6 * edof];
+            let ke = &mut ke_buf[..edof * edof];
+            ke.fill(0.0);
+            b_matrix_at_grads(&grads, b);
+            add_bt_d_b(b, d_mat, vol, edof, ke);
+            symmetrize_upper_to_lower(ke, edof);
+            Ok((edof, vol, centroid))
         }
         ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
-            let mut coords = [[0.0_f64; 3]; 10];
-            for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
-                *slot = mesh.nodes[ni];
-            }
+            let coords = gather_tet10_coords(&mesh.nodes, elem);
             let edof = 30;
-            let mut b = vec![0.0_f64; 6 * edof];
-            let mut ke = vec![0.0_f64; edof * edof];
+            let b = &mut b_buf[..6 * edof];
+            let ke = &mut ke_buf[..edof * edof];
+            ke.fill(0.0);
             let mut vol = 0.0_f64;
             for (l, w_ref) in tet_gauss4() {
                 let (det_j, _, grads) = tet10_eval_jacobian(&coords, l);
@@ -1739,13 +1996,25 @@ fn tet_element_stiffness(
                 }
                 let dv = det_j * w_ref;
                 vol += dv;
-                b_matrix_at_grads(&grads, &mut b);
-                add_bt_d_b(&b, d_mat, dv, edof, &mut ke);
+                b_matrix_at_grads(&grads, b);
+                add_bt_d_b(b, d_mat, dv, edof, ke);
             }
-            symmetrize_upper_to_lower(&mut ke, edof);
-            Ok((ke, vol, centroid))
+            symmetrize_upper_to_lower(ke, edof);
+            Ok((edof, vol, centroid))
         }
     }
+}
+
+fn tet_element_stiffness(
+    mesh: &TetMesh,
+    elem: &[usize],
+    d_mat: &[[f64; 6]; 6],
+) -> Result<(Vec<f64>, f64, [f64; 3]), SimError> {
+    let edof = elem.len() * 3;
+    let mut b = [0.0_f64; 6 * 30];
+    let mut ke = vec![0.0_f64; edof * edof];
+    let (_, vol, centroid) = tet_element_stiffness_into(mesh, elem, d_mat, &mut b, &mut ke)?;
+    Ok((ke, vol, centroid))
 }
 
 pub(crate) fn assemble_tet_stiffness(
@@ -1753,13 +2022,28 @@ pub(crate) fn assemble_tet_stiffness(
     d_mat: &[[f64; 6]; 6],
     scales: Option<&[f64]>,
 ) -> Result<CsrMatrix, SimError> {
+    assemble_tet_stiffness_cancellable(mesh, d_mat, scales, None)
+}
+
+pub(crate) fn assemble_tet_stiffness_cancellable(
+    mesh: &TetMesh,
+    d_mat: &[[f64; 6]; 6],
+    scales: Option<&[f64]>,
+    cancel: Option<&AtomicBool>,
+) -> Result<CsrMatrix, SimError> {
     let n_dof = mesh.nodes.len() * 3;
     let mut builder = CsrBuilder::new(n_dof, n_dof);
+    let mut b_buf = [0.0_f64; 6 * 30];
+    let mut ke_buf = [0.0_f64; 30 * 30];
     for (ei, elem) in mesh.elements.iter().enumerate() {
-        let (ke, _, _) = tet_element_stiffness(mesh, elem, d_mat)?;
+        if ei & 63 == 0 {
+            check_cancelled(cancel)?;
+        }
+        let (edof, _, _) = tet_element_stiffness_into(mesh, elem, d_mat, &mut b_buf, &mut ke_buf)?;
         let scale = scales.map_or(1.0, |s| s[ei]);
-        scatter_element_matrix_csr(elem, &ke, scale, 3, &mut builder);
+        scatter_element_matrix_csr(elem, &ke_buf[..edof * edof], scale, 3, &mut builder);
     }
+    check_cancelled(cancel)?;
     Ok(builder.build())
 }
 
@@ -1802,7 +2086,71 @@ fn assemble_tet_stiffness_from_precomputed(
     builder.build()
 }
 
-fn scatter_element_matrix_csr(
+fn build_simp_filter_weights(elem_centroids: &[[f64; 3]], r_max: f64) -> Vec<Vec<(usize, f64)>> {
+    let n_elems = elem_centroids.len();
+    if r_max <= 0.0 {
+        return (0..n_elems).map(|i| vec![(i, 1.0)]).collect();
+    }
+    let inv_r = r_max.recip();
+    let grid_safe = n_elems > 128
+        && inv_r.is_finite()
+        && elem_centroids
+            .iter()
+            .all(|c| c.iter().all(|&x| (x * inv_r).abs() <= 1e9));
+    if !grid_safe {
+        return (0..n_elems)
+            .map(|i| {
+                let ci = elem_centroids[i];
+                let mut nbrs = Vec::new();
+                for (j, &cj) in elem_centroids.iter().enumerate() {
+                    let w = r_max - norm3(sub3(ci, cj));
+                    if w > 0.0 {
+                        nbrs.push((j, w));
+                    }
+                }
+                nbrs
+            })
+            .collect();
+    }
+
+    let cell_of = |c: [f64; 3]| -> [i64; 3] {
+        [
+            (c[0] * inv_r).floor() as i64,
+            (c[1] * inv_r).floor() as i64,
+            (c[2] * inv_r).floor() as i64,
+        ]
+    };
+    let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    for (j, &cj) in elem_centroids.iter().enumerate() {
+        grid.entry(cell_of(cj)).or_default().push(j);
+    }
+
+    (0..n_elems)
+        .map(|i| {
+            let ci = elem_centroids[i];
+            let [gx, gy, gz] = cell_of(ci);
+            let mut nbrs = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&[gx + dx, gy + dy, gz + dz]) {
+                            for &j in bucket {
+                                let w = r_max - norm3(sub3(ci, elem_centroids[j]));
+                                if w > 0.0 {
+                                    nbrs.push((j, w));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            nbrs.sort_unstable_by_key(|&(j, _)| j);
+            nbrs
+        })
+        .collect()
+}
+
+pub(crate) fn scatter_element_matrix_csr(
     elem: &[usize],
     ke: &[f64],
     scale: f64,
@@ -1828,13 +2176,20 @@ fn scatter_element_matrix_csr(
     }
 }
 
-fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<CsrMatrix, SimError> {
+fn assemble_tet_consistent_mass_cancellable(
+    mesh: &TetMesh,
+    rho_tonne_mm3: f64,
+    cancel: Option<&AtomicBool>,
+) -> Result<CsrMatrix, SimError> {
     let n_dof = mesh.nodes.len() * 3;
     let mut builder = CsrBuilder::new(n_dof, n_dof);
 
     match mesh.order {
         ElementOrder::Tet4 => {
-            for elem in &mesh.elements {
+            for (ei, elem) in mesh.elements.iter().enumerate() {
+                if ei & 63 == 0 {
+                    check_cancelled(cancel)?;
+                }
                 let vol = tet_det4(
                     mesh.nodes[elem[0]],
                     mesh.nodes[elem[1]],
@@ -1863,11 +2218,11 @@ fn assemble_tet_consistent_mass(mesh: &TetMesh, rho_tonne_mm3: f64) -> Result<Cs
             // 4x3x3 = 36-point Duffy-Gauss-Legendre quadrature integrates degree-4 N_i * N_j * det(J)
             // cleanly with strictly positive weights on both straight and curved Tet10.
             let duffy_pts = tet_duffy_4x3x3_points();
-            for elem in &mesh.elements {
-                let mut coords = [[0.0_f64; 3]; 10];
-                for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
-                    *slot = mesh.nodes[ni];
+            for (ei, elem) in mesh.elements.iter().enumerate() {
+                if ei & 63 == 0 {
+                    check_cancelled(cancel)?;
                 }
+                let coords = gather_tet10_coords(&mesh.nodes, elem);
                 let mut m_scalar = [[0.0_f64; 10]; 10];
                 for &(l, w_ref) in &duffy_pts {
                     let (det_j, n, _) = tet10_eval_jacobian(&coords, l);
@@ -1927,10 +2282,7 @@ pub(crate) fn assemble_tet_thermal_conductivity(
                 }
             }
             ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
-                let mut coords = [[0.0_f64; 3]; 10];
-                for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
-                    *slot = mesh.nodes[ni];
-                }
+                let coords = gather_tet10_coords(&mesh.nodes, elem);
                 for (l, w_ref) in tet_gauss4() {
                     let (det_j, _, grads) = tet10_eval_jacobian(&coords, l);
                     if !det_j.is_finite() || det_j <= 0.0 {
@@ -1951,10 +2303,11 @@ pub(crate) fn assemble_tet_thermal_conductivity(
     Ok(builder.build())
 }
 
-fn assemble_tet_geometric_stiffness(
+fn assemble_tet_geometric_stiffness_cancellable(
     mesh: &TetMesh,
     d_mat: &[[f64; 6]; 6],
     full_u: &[f64],
+    cancel: Option<&AtomicBool>,
 ) -> Result<CsrMatrix, SimError> {
     let n_nodes = mesh.nodes.len();
     let n_dof = n_nodes * 3;
@@ -1964,7 +2317,10 @@ fn assemble_tet_geometric_stiffness(
     let mut kg_scalar = vec![0.0_f64; max_nen * max_nen];
     let mut b = vec![0.0_f64; 6 * max_nen * 3];
 
-    for elem in &mesh.elements {
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        if ei & 63 == 0 {
+            check_cancelled(cancel)?;
+        }
         let nen = elem.len();
         let edof = nen * 3;
         gather_elem_u(elem, full_u, &mut u_e[..edof]);
@@ -1985,10 +2341,7 @@ fn assemble_tet_geometric_stiffness(
                 accumulate_geom_stiff_gp(&grads, sigma, vol, nen, kg_slice);
             }
             ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
-                let mut coords = [[0.0_f64; 3]; 10];
-                for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
-                    *slot = mesh.nodes[ni];
-                }
+                let coords = gather_tet10_coords(&mesh.nodes, elem);
                 for (l, w_ref) in tet_gauss4() {
                     let (det_j, _, grads) = tet10_eval_jacobian(&coords, l);
                     if !det_j.is_finite() || det_j <= 0.0 {
@@ -2221,12 +2574,7 @@ fn integrate_surface_triangle_load(
     Ok(())
 }
 
-pub(crate) fn stress_from_b(
-    b: &[f64],
-    d_mat: &[[f64; 6]; 6],
-    u_e: &[f64],
-    edof: usize,
-) -> [f64; 6] {
+pub(crate) fn strain_from_b(b: &[f64], u_e: &[f64], edof: usize) -> [f64; 6] {
     let mut eps = [0.0_f64; 6];
     for (r, eps_slot) in eps.iter_mut().enumerate() {
         let off = r * edof;
@@ -2236,6 +2584,16 @@ pub(crate) fn stress_from_b(
         }
         *eps_slot = s;
     }
+    eps
+}
+
+pub(crate) fn stress_from_b(
+    b: &[f64],
+    d_mat: &[[f64; 6]; 6],
+    u_e: &[f64],
+    edof: usize,
+) -> [f64; 6] {
+    let eps = strain_from_b(b, u_e, edof);
     let mut sig = [0.0_f64; 6];
     for (d_row, sig_slot) in d_mat.iter().zip(sig.iter_mut()) {
         let mut s = 0.0_f64;
@@ -2289,10 +2647,7 @@ pub(crate) fn recover_tet_stresses(
                 }
             }
             ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
-                let mut coords = [[0.0_f64; 3]; 10];
-                for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
-                    *slot = mesh.nodes[ni];
-                }
+                let coords = gather_tet10_coords(&mesh.nodes, elem);
                 let mut gp_sig = [[0.0_f64; 6]; 4];
                 let mut max_gp_vm = 0.0_f64;
                 for (g, (l, _)) in tet_gauss4().iter().enumerate() {
@@ -2373,7 +2728,7 @@ pub(crate) fn min_max_slice(vals: &[f64]) -> (f64, f64) {
     (lo, hi)
 }
 
-fn tet_duffy_4x3x3_points() -> Vec<([f64; 4], f64)> {
+fn tet_duffy_4x3x3_points() -> [([f64; 4], f64); 36] {
     // 4-pt GL on [0, 1] for u (exact degree 7 >= 6), 3-pt GL on [0, 1] for v, w (exact degree 5).
     let xi4 = [
         -0.8611363115940526_f64,
@@ -2391,7 +2746,8 @@ fn tet_duffy_4x3x3_points() -> Vec<([f64; 4], f64)> {
     let x3 = [0.5 - 0.5 * s35, 0.5, 0.5 + 0.5 * s35];
     let w3 = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0];
 
-    let mut pts = Vec::with_capacity(36);
+    let mut pts = [([0.0_f64; 4], 0.0_f64); 36];
+    let mut idx = 0usize;
     for (&xq, &wq) in xi4.iter().zip(wi4.iter()) {
         let u = 0.5 * (1.0 + xq);
         let wu = 0.5 * wq;
@@ -2402,11 +2758,504 @@ fn tet_duffy_4x3x3_points() -> Vec<([f64; 4], f64)> {
                 let t = u * v * w;
                 let l0 = 1.0 - r - s - t;
                 let weight = wu * wv * ww * u * u * v;
-                pts.push(([l0, r, s, t], weight));
+                pts[idx] = ([l0, r, s, t], weight);
+                idx += 1;
             }
         }
     }
     pts
+}
+
+// =========================================================================
+// Post-Processing, h-Adaptive Convergence, and SolidWorks-Style Load Helpers
+// =========================================================================
+
+const MAX_FACTOR_OF_SAFETY: f64 = 99.9;
+
+#[inline]
+fn factor_of_safety_from_vm(vm_mpa: f64, yield_strength_mpa: f64) -> f64 {
+    if !yield_strength_mpa.is_finite() || yield_strength_mpa <= 0.0 || !vm_mpa.is_finite() {
+        return 0.0;
+    }
+    if vm_mpa <= 1e-12 {
+        return MAX_FACTOR_OF_SAFETY;
+    }
+    (yield_strength_mpa / vm_mpa).min(MAX_FACTOR_OF_SAFETY)
+}
+
+/// Computes per-node Von Mises Factor of Safety (`yield_strength_mpa / sigma_vm`, clamped to
+/// `99.9` at zero stress) and returns `(nodal_fos, min_fos)`.
+#[must_use]
+pub fn compute_nodal_fos(result: &StaticFeaResult, yield_strength_mpa: f64) -> (Vec<f64>, f64) {
+    if result.nodal_stress_mpa.is_empty() {
+        return (Vec::new(), MAX_FACTOR_OF_SAFETY);
+    }
+    let mut nodal_fos = Vec::with_capacity(result.nodal_stress_mpa.len());
+    let mut min_fos = f64::INFINITY;
+    for &sigma in &result.nodal_stress_mpa {
+        let fos = factor_of_safety_from_vm(von_mises_stress(sigma), yield_strength_mpa);
+        min_fos = min_fos.min(fos);
+        nodal_fos.push(fos);
+    }
+    (nodal_fos, min_fos)
+}
+
+fn interpolate_tet_probe(
+    mesh: &TetMesh,
+    result: &StaticFeaResult,
+    element_index: usize,
+    l: [f64; 4],
+    point_mm: [f64; 3],
+    yield_strength_mpa: Option<f64>,
+) -> StressProbeResult {
+    let elem = &mesh.elements[element_index];
+    let mut displacement_mm = [0.0_f64; 3];
+    if elem.len() == 10 {
+        let n10 = [
+            l[0] * (2.0 * l[0] - 1.0),
+            l[1] * (2.0 * l[1] - 1.0),
+            l[2] * (2.0 * l[2] - 1.0),
+            l[3] * (2.0 * l[3] - 1.0),
+            4.0 * l[0] * l[1],
+            4.0 * l[1] * l[2],
+            4.0 * l[2] * l[0],
+            4.0 * l[0] * l[3],
+            4.0 * l[1] * l[3],
+            4.0 * l[2] * l[3],
+        ];
+        for (a, &w) in n10.iter().enumerate() {
+            let u = result.displacements_mm[elem[a]];
+            displacement_mm[0] += w * u[0];
+            displacement_mm[1] += w * u[1];
+            displacement_mm[2] += w * u[2];
+        }
+    } else {
+        for (a, &w) in l.iter().enumerate() {
+            let u = result.displacements_mm[elem[a]];
+            displacement_mm[0] += w * u[0];
+            displacement_mm[1] += w * u[1];
+            displacement_mm[2] += w * u[2];
+        }
+    }
+
+    let mut stress = [0.0_f64; 6];
+    for (a, &w) in l.iter().enumerate() {
+        let s = result.nodal_stress_mpa[elem[a]];
+        for k in 0..6 {
+            stress[k] += w * s[k];
+        }
+    }
+    let von_mises_mpa = von_mises_stress(stress);
+    let displacement_mag_mm = norm3(displacement_mm);
+    let factor_of_safety = yield_strength_mpa.map(|sy| factor_of_safety_from_vm(von_mises_mpa, sy));
+
+    StressProbeResult {
+        point_mm,
+        element_index,
+        von_mises_mpa,
+        displacement_mm,
+        displacement_mag_mm,
+        factor_of_safety,
+    }
+}
+
+/// Probes interpolated stress, displacement, and optional Factor of Safety at a 3D point using
+/// exact tetrahedral barycentric coordinates (tolerance `1e-5`), falling back to the nearest
+/// tetrahedron centroid within the characteristic element edge length for tessellated surface picks.
+#[must_use]
+pub fn probe_point_stress(
+    mesh: &TetMesh,
+    result: &StaticFeaResult,
+    point_mm: [f64; 3],
+    yield_strength_mpa: Option<f64>,
+) -> Option<StressProbeResult> {
+    if mesh.elements.is_empty()
+        || mesh.nodes.is_empty()
+        || result.displacements_mm.len() != mesh.nodes.len()
+        || result.nodal_stress_mpa.len() != mesh.nodes.len()
+        || !point_mm.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+
+    const BARY_TOL: f64 = 1e-5;
+    let mut best_contained: Option<(usize, [f64; 4], f64)> = None;
+    let mut nearest_fallback: Option<(usize, [f64; 4], f64, f64)> = None;
+
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        if elem.len() < 4 || elem.iter().any(|&ni| ni >= mesh.nodes.len()) {
+            continue;
+        }
+        let v0 = mesh.nodes[elem[0]];
+        let v1 = mesh.nodes[elem[1]];
+        let v2 = mesh.nodes[elem[2]];
+        let v3 = mesh.nodes[elem[3]];
+        let det6 = tet_det4(v0, v1, v2, v3);
+        if !det6.is_finite() || det6.abs() <= 1e-30 {
+            continue;
+        }
+        let inv_det = det6.recip();
+        let l = [
+            tet_det4(point_mm, v1, v2, v3) * inv_det,
+            tet_det4(v0, point_mm, v2, v3) * inv_det,
+            tet_det4(v0, v1, point_mm, v3) * inv_det,
+            tet_det4(v0, v1, v2, point_mm) * inv_det,
+        ];
+        if !l.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+
+        let min_l = l[0].min(l[1]).min(l[2]).min(l[3]);
+        if min_l >= -BARY_TOL {
+            let replace = best_contained.is_none_or(|(_, _, prev_min)| min_l > prev_min);
+            if replace {
+                best_contained = Some((ei, l, min_l));
+            }
+            continue;
+        }
+
+        let centroid = [
+            0.25 * (v0[0] + v1[0] + v2[0] + v3[0]),
+            0.25 * (v0[1] + v1[1] + v2[1] + v3[1]),
+            0.25 * (v0[2] + v1[2] + v2[2] + v3[2]),
+        ];
+        let dist = norm3(sub3(point_mm, centroid));
+        let replace = nearest_fallback.is_none_or(|(_, _, prev_d, _)| dist < prev_d);
+        if replace {
+            let max_edge = norm3(sub3(v1, v0))
+                .max(norm3(sub3(v2, v0)))
+                .max(norm3(sub3(v3, v0)))
+                .max(norm3(sub3(v2, v1)))
+                .max(norm3(sub3(v3, v1)))
+                .max(norm3(sub3(v3, v2)));
+            nearest_fallback = Some((ei, l, dist, max_edge));
+        }
+    }
+
+    if let Some((ei, l, _)) = best_contained {
+        return Some(interpolate_tet_probe(
+            mesh,
+            result,
+            ei,
+            l,
+            point_mm,
+            yield_strength_mpa,
+        ));
+    }
+
+    let (ei, raw_l, dist, target_edge_mm) = nearest_fallback?;
+    if dist > target_edge_mm {
+        return None;
+    }
+
+    let mut clamped = [
+        raw_l[0].max(0.0),
+        raw_l[1].max(0.0),
+        raw_l[2].max(0.0),
+        raw_l[3].max(0.0),
+    ];
+    let sum: f64 = clamped.iter().sum();
+    if sum > 1e-12 {
+        let inv = sum.recip();
+        for c in &mut clamped {
+            *c *= inv;
+        }
+    } else {
+        clamped = [0.25, 0.25, 0.25, 0.25];
+    }
+
+    Some(interpolate_tet_probe(
+        mesh,
+        result,
+        ei,
+        clamped,
+        point_mm,
+        yield_strength_mpa,
+    ))
+}
+
+/// Runs an h-adaptive mesh convergence study over `2..=config.max_passes` progressively refined
+/// meshes (`edge_mm *= config.refinement_ratio`), stopping early when relative peak Von Mises
+/// stress change falls within `config.target_rel_change` and flagging potential stress
+/// singularities when peak stress increases monotonically by more than 15% on the final pass.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_h_adaptive_static<R, FM, FB>(
+    config: &HAdaptiveConfig,
+    solver_config: &StaticSolverConfig,
+    material: &IsotropicMaterial,
+    mut build_mesh: FM,
+    mut build_bcs_and_loads: FB,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<HAdaptiveResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+    FM: FnMut(f64) -> Result<TetMesh, SimError>,
+    FB: FnMut(
+        &TetMesh,
+    ) -> Result<(Vec<DirichletBc>, Vec<NodalLoad>, Vec<SurfaceTraction>), SimError>,
+{
+    if !config.initial_edge_mm.is_finite() || config.initial_edge_mm <= 0.0 {
+        return Err(SimError::InvalidParameter(format!(
+            "HAdaptiveConfig initial_edge_mm must be finite and > 0, got {}",
+            config.initial_edge_mm
+        )));
+    }
+    if config.max_passes < 2 {
+        return Err(SimError::InvalidParameter(format!(
+            "HAdaptiveConfig max_passes must be >= 2, got {}",
+            config.max_passes
+        )));
+    }
+    if !config.refinement_ratio.is_finite()
+        || config.refinement_ratio <= 0.0
+        || config.refinement_ratio >= 1.0
+    {
+        return Err(SimError::InvalidParameter(format!(
+            "HAdaptiveConfig refinement_ratio must lie in (0, 1), got {}",
+            config.refinement_ratio
+        )));
+    }
+    if !config.target_rel_change.is_finite() || config.target_rel_change <= 0.0 {
+        return Err(SimError::InvalidParameter(format!(
+            "HAdaptiveConfig target_rel_change must be finite and > 0, got {}",
+            config.target_rel_change
+        )));
+    }
+
+    let cancel_arc = config
+        .cancel
+        .clone()
+        .or_else(|| solver_config.cancel.clone());
+    let cancel_ref = cancel_arc.as_deref();
+    let pass_solver_cfg = StaticSolverConfig {
+        preconditioner: solver_config.preconditioner,
+        tolerance: solver_config.tolerance,
+        max_iterations: solver_config.max_iterations,
+        cancel: cancel_arc.clone(),
+    };
+
+    let mut steps = Vec::with_capacity(config.max_passes);
+    let mut converged = false;
+    let mut edge_mm = config.initial_edge_mm;
+    let mut last_mesh: Option<TetMesh> = None;
+    let mut last_result: Option<StaticFeaResult> = None;
+
+    for pass in 0..config.max_passes {
+        check_cancelled(cancel_ref)?;
+        let mesh = build_mesh(edge_mm)?;
+        check_cancelled(cancel_ref)?;
+        let (bcs, loads, tractions) = build_bcs_and_loads(&mesh)?;
+        check_cancelled(cancel_ref)?;
+
+        let res = solve_tet_static_with_config::<R>(
+            &mesh,
+            material,
+            &bcs,
+            &loads,
+            &tractions,
+            &pass_solver_cfg,
+            client,
+            dtype,
+        )?;
+
+        let rel_stress_change = steps.last().map(|prev: &HAdaptiveStep| {
+            let diff = (res.max_von_mises_mpa - prev.max_von_mises_mpa).abs();
+            let denom = prev.max_von_mises_mpa.abs();
+            if denom <= 1e-12 && diff <= 1e-12 {
+                0.0
+            } else {
+                diff / denom.max(1e-12)
+            }
+        });
+
+        steps.push(HAdaptiveStep {
+            pass,
+            edge_mm,
+            dof_count: mesh.nodes.len() * 3,
+            element_count: mesh.elements.len(),
+            max_von_mises_mpa: res.max_von_mises_mpa,
+            max_displacement_mm: res.max_displacement_mm,
+            rel_stress_change,
+        });
+
+        last_mesh = Some(mesh);
+        last_result = Some(res);
+
+        if let Some(rel) = rel_stress_change
+            && rel <= config.target_rel_change
+        {
+            converged = true;
+            break;
+        }
+
+        edge_mm *= config.refinement_ratio;
+    }
+
+    let possible_singularity = if !converged && steps.len() >= 2 {
+        let monotonic_increase = steps
+            .windows(2)
+            .all(|w| w[1].max_von_mises_mpa > w[0].max_von_mises_mpa);
+        let prev = steps[steps.len() - 2].max_von_mises_mpa;
+        let last = steps[steps.len() - 1].max_von_mises_mpa;
+        let final_rel_increase = (last - prev) / prev.abs().max(1e-12);
+        monotonic_increase && final_rel_increase > 0.15
+    } else {
+        false
+    };
+
+    let (Some(final_mesh), Some(final_result)) = (last_mesh, last_result) else {
+        return Err(SimError::Solver(
+            "h-adaptive loop completed without producing a solution".to_string(),
+        ));
+    };
+
+    Ok(HAdaptiveResult {
+        steps,
+        converged,
+        possible_singularity,
+        final_mesh,
+        final_result,
+    })
+}
+
+/// Builds statically equivalent tangential nodal forces about `(axis_origin_mm, axis_dir)`
+/// proportional to each node's lever arm so net torque equals `total_torque_nm` and net force is zero.
+#[must_use]
+pub fn build_torque_nodal_loads(
+    mesh: &TetMesh,
+    node_indices: &[usize],
+    axis_origin_mm: [f64; 3],
+    axis_dir: [f64; 3],
+    total_torque_nm: f64,
+) -> Vec<NodalLoad> {
+    let axis_norm = norm3(axis_dir);
+    if !axis_norm.is_finite()
+        || axis_norm <= 1e-15
+        || !total_torque_nm.is_finite()
+        || total_torque_nm == 0.0
+        || !axis_origin_mm.iter().all(|v| v.is_finite())
+    {
+        return Vec::new();
+    }
+    let u = scale3(axis_dir, axis_norm.recip());
+
+    let unique_nodes: BTreeSet<usize> = node_indices
+        .iter()
+        .copied()
+        .filter(|&ni| ni < mesh.nodes.len())
+        .collect();
+    if unique_nodes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut nodes = Vec::with_capacity(unique_nodes.len());
+    let mut r_vecs = Vec::with_capacity(unique_nodes.len());
+    let mut r_sum = [0.0_f64; 3];
+    for ni in unique_nodes {
+        let p = sub3(mesh.nodes[ni], axis_origin_mm);
+        let axial = scale3(u, dot3(p, u));
+        let r_vec = sub3(p, axial);
+        r_sum = add3(r_sum, r_vec);
+        nodes.push(ni);
+        r_vecs.push(r_vec);
+    }
+
+    let r_mean = scale3(r_sum, (nodes.len() as f64).recip());
+    let mut r_effs = Vec::with_capacity(nodes.len());
+    let mut denom = 0.0_f64;
+    for &r_vec in &r_vecs {
+        let r_eff = sub3(r_vec, r_mean);
+        denom += dot3(r_eff, r_eff);
+        r_effs.push(r_eff);
+    }
+    if !denom.is_finite() || denom <= 1e-18 {
+        return Vec::new();
+    }
+
+    // Torque in N*mm divided by sum(||r_eff||^2) in mm^2 yields force scale in N/mm.
+    let alpha = (total_torque_nm * M_TO_MM) / denom;
+    nodes
+        .into_iter()
+        .zip(r_effs)
+        .map(|(node, r_eff)| NodalLoad {
+            node,
+            force_n: scale3(cross3(u, r_eff), alpha),
+        })
+        .collect()
+}
+
+/// Builds a sinusoidal compressive half-cylinder bearing load distribution `p(theta) ~ cos(theta)`
+/// on nodes with `cos(theta) > 0` whose resultant along `load_dir` equals `total_force_n`.
+#[must_use]
+pub fn build_bearing_nodal_loads(
+    mesh: &TetMesh,
+    node_indices: &[usize],
+    axis_origin_mm: [f64; 3],
+    axis_dir: [f64; 3],
+    load_dir: [f64; 3],
+    total_force_n: f64,
+) -> Vec<NodalLoad> {
+    let axis_norm = norm3(axis_dir);
+    if !axis_norm.is_finite()
+        || axis_norm <= 1e-15
+        || !total_force_n.is_finite()
+        || total_force_n == 0.0
+        || !axis_origin_mm.iter().all(|v| v.is_finite())
+        || !load_dir.iter().all(|v| v.is_finite())
+    {
+        return Vec::new();
+    }
+    let u = scale3(axis_dir, axis_norm.recip());
+
+    // Project load_dir perpendicular to the bore axis and orient along the actual force sign.
+    let d_perp = sub3(load_dir, scale3(u, dot3(load_dir, u)));
+    let d_norm = norm3(d_perp);
+    if !d_norm.is_finite() || d_norm <= 1e-15 {
+        return Vec::new();
+    }
+    let sign = if total_force_n >= 0.0 { 1.0 } else { -1.0 };
+    let d = scale3(d_perp, sign / d_norm);
+    let mag = total_force_n.abs();
+
+    let unique_nodes: BTreeSet<usize> = node_indices
+        .iter()
+        .copied()
+        .filter(|&ni| ni < mesh.nodes.len())
+        .collect();
+    if unique_nodes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut weighted: Vec<(usize, [f64; 3], f64)> = Vec::new();
+    let mut sum_cos_sq = 0.0_f64;
+    for ni in unique_nodes {
+        let p = sub3(mesh.nodes[ni], axis_origin_mm);
+        let r_vec = sub3(p, scale3(u, dot3(p, u)));
+        let r_len = norm3(r_vec);
+        if r_len <= 1e-12 {
+            continue;
+        }
+        let r_hat = scale3(r_vec, r_len.recip());
+        let cos_theta = dot3(r_hat, d);
+        if cos_theta > 0.0 {
+            sum_cos_sq += cos_theta * cos_theta;
+            weighted.push((ni, r_hat, cos_theta));
+        }
+    }
+
+    if !sum_cos_sq.is_finite() || sum_cos_sq <= 1e-18 {
+        return Vec::new();
+    }
+    let scale = mag / sum_cos_sq;
+    weighted
+        .into_iter()
+        .map(|(node, r_hat, cos_theta)| NodalLoad {
+            node,
+            force_n: scale3(r_hat, scale * cos_theta),
+        })
+        .collect()
 }
 
 // =========================================================================
@@ -2466,7 +3315,7 @@ pub(crate) fn hex8_cartesian_stiffness_subbox(
     let sub_vol_factor = hr * hs * ht * det_j_cell;
 
     let mut ke = vec![0.0_f64; 24 * 24];
-    let mut b = vec![0.0_f64; 6 * 24];
+    let mut b = [0.0_f64; 6 * 24];
     let mut grads = [[0.0_f64; 3]; 8];
 
     for &gr in &gp2 {
@@ -2526,7 +3375,7 @@ pub(crate) fn hex8_element_stress(
                 + inv_jac_t[phys][2] * dnr[2];
         }
     }
-    let mut b = vec![0.0_f64; 6 * 24];
+    let mut b = [0.0_f64; 6 * 24];
     b_matrix_at_grads(&grads, &mut b);
     Ok(stress_from_b(&b, d_mat, u_elem, 24))
 }
@@ -2534,16 +3383,22 @@ pub(crate) fn hex8_element_stress(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::f64::consts::PI;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use numr::dtype::DType;
     use numr::runtime::Runtime;
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
     use super::{
-        DirichletBc, IsotropicMaterial, NodalLoad, SparsePreconditioner, StaticSolverConfig,
+        DirichletBc, HAdaptiveConfig, IsotropicMaterial, NodalLoad, SparsePreconditioner,
+        StaticSolverConfig, SurfaceTraction, build_bearing_nodal_loads, build_torque_nodal_loads,
+        compute_nodal_fos, probe_point_stress, solve_h_adaptive_static, solve_tet_buckling,
         solve_tet_static, solve_tet_static_with_config,
     };
-    use crate::mesher::{ElementOrder, generate_tet_mesh_from_box};
+    use crate::error::{SimError, add3, cross3, dot3, norm3, scale3, sub3};
+    use crate::mesher::{ElementOrder, TetMesh, generate_tet_mesh_from_box};
 
     #[test]
     fn sparse_preconditioners_match_cantilever_deflection() -> Result<(), Box<dyn std::error::Error>>
@@ -2616,6 +3471,7 @@ mod tests {
                 preconditioner: precond,
                 tolerance: 1e-9,
                 max_iterations: 6_000,
+                cancel: None,
             };
             let res = solve_tet_static_with_config::<CpuRuntime>(
                 &mesh,
@@ -2634,6 +3490,490 @@ mod tests {
                 "preconditioner {precond:?} differed from baseline by {rel_diff:.3e} (w={w}, base={base_w})"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cantilever_reaction_force_equilibrium() -> Result<(), Box<dyn std::error::Error>> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+
+        let length = 80.0;
+        let width = 10.0;
+        let height = 10.0;
+        let mesh = generate_tet_mesh_from_box(
+            [0.0, 0.0, 0.0],
+            [length, width, height],
+            6,
+            2,
+            2,
+            ElementOrder::Tet4,
+        )?;
+        let mat = IsotropicMaterial::steel();
+
+        let fixed_nodes: BTreeSet<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[0].abs() < 1e-6).then_some(i))
+            .collect();
+        let tip_nodes: Vec<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| ((p[0] - length).abs() < 1e-6).then_some(i))
+            .collect();
+
+        let bcs = vec![DirichletBc {
+            nodes: fixed_nodes.clone(),
+            fix_xyz: [true, true, true],
+            prescribed_mm: [0.0, 0.0, 0.0],
+        }];
+        let total_fx = 50.0;
+        let total_fz = -250.0;
+        let inv_n = (tip_nodes.len() as f64).recip();
+        let loads: Vec<NodalLoad> = tip_nodes
+            .iter()
+            .map(|&node| NodalLoad {
+                node,
+                force_n: [total_fx * inv_n, 0.0, total_fz * inv_n],
+            })
+            .collect();
+
+        let res =
+            solve_tet_static::<CpuRuntime>(&mesh, &mat, &bcs, &loads, &[], &client, DType::F64)?;
+
+        assert_eq!(res.reaction_forces_n.len(), mesh.nodes.len());
+        assert!(
+            res.reaction_balance_residual_n < 1e-6,
+            "reaction balance residual {} >= 1e-6",
+            res.reaction_balance_residual_n
+        );
+        assert!((res.total_applied_load_n[0] - total_fx).abs() < 1e-9);
+        assert!(res.total_applied_load_n[1].abs() < 1e-9);
+        assert!((res.total_applied_load_n[2] - total_fz).abs() < 1e-9);
+        assert!((res.total_reaction_n[0] + total_fx).abs() < 1e-6);
+        assert!(res.total_reaction_n[1].abs() < 1e-6);
+        assert!((res.total_reaction_n[2] + total_fz).abs() < 1e-6);
+
+        for (ni, &r) in res.reaction_forces_n.iter().enumerate() {
+            if !fixed_nodes.contains(&ni) {
+                assert_eq!(r, [0.0, 0.0, 0.0], "unconstrained node {ni} had reaction");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn torque_nodal_loads_exact_net_torque_and_zero_force() {
+        let n_ring = 24usize;
+        let radius = 15.0_f64;
+        let mut nodes = Vec::with_capacity(n_ring);
+        for i in 0..n_ring {
+            let theta = 2.0 * PI * (i as f64) / (n_ring as f64);
+            nodes.push([radius * theta.cos(), radius * theta.sin(), 5.0]);
+        }
+        let mesh = TetMesh {
+            nodes,
+            elements: Vec::new(),
+            order: ElementOrder::Tet4,
+            boundary_face_nodes: Default::default(),
+            named_sets: Default::default(),
+        };
+        let node_indices: Vec<usize> = (0..n_ring).collect();
+        let origin = [0.0, 0.0, 5.0];
+        let axis = [0.0, 0.0, 1.0];
+        let target_torque_nm = 42.5;
+
+        let loads = build_torque_nodal_loads(&mesh, &node_indices, origin, axis, target_torque_nm);
+        assert_eq!(loads.len(), n_ring);
+
+        let mut net_force = [0.0_f64; 3];
+        let mut net_torque_nmm = 0.0_f64;
+        for load in &loads {
+            net_force = add3(net_force, load.force_n);
+            let r = sub3(mesh.nodes[load.node], origin);
+            net_torque_nmm += dot3(cross3(r, load.force_n), axis);
+        }
+        let net_torque_nm = net_torque_nmm * 1e-3;
+        assert!(
+            (net_torque_nm - target_torque_nm).abs() < 1e-9,
+            "net torque {net_torque_nm} != {target_torque_nm}"
+        );
+        assert!(
+            norm3(net_force) < 1e-9,
+            "net force {net_force:?} should be ~0"
+        );
+    }
+
+    #[test]
+    fn bearing_nodal_loads_exact_net_force_along_load_dir() {
+        let n_ring = 36usize;
+        let radius = 20.0_f64;
+        let mut nodes = Vec::with_capacity(n_ring);
+        for i in 0..n_ring {
+            let theta = 2.0 * PI * (i as f64) / (n_ring as f64);
+            nodes.push([radius * theta.cos(), radius * theta.sin(), 0.0]);
+        }
+        let mesh = TetMesh {
+            nodes,
+            elements: Vec::new(),
+            order: ElementOrder::Tet4,
+            boundary_face_nodes: Default::default(),
+            named_sets: Default::default(),
+        };
+        let node_indices: Vec<usize> = (0..n_ring).collect();
+        let origin = [0.0, 0.0, 0.0];
+        let axis = [0.0, 0.0, 1.0];
+        let load_dir = [1.0, 0.0, 0.0];
+        let total_force_n = 1_250.0;
+
+        let loads =
+            build_bearing_nodal_loads(&mesh, &node_indices, origin, axis, load_dir, total_force_n);
+        assert!(!loads.is_empty());
+        assert!(
+            loads.len() < n_ring,
+            "only loaded half-cylinder should receive loads"
+        );
+
+        let mut net_force = [0.0_f64; 3];
+        let dir_unit = scale3(load_dir, norm3(load_dir).recip());
+        for load in &loads {
+            net_force = add3(net_force, load.force_n);
+            let p = mesh.nodes[load.node];
+            assert!(
+                dot3(p, dir_unit) > 0.0,
+                "loaded node must lie on cos(theta) > 0 half"
+            );
+        }
+        let along_dir = dot3(net_force, dir_unit);
+        assert!(
+            (along_dir - total_force_n).abs() < 1e-9,
+            "net bearing force along load_dir {along_dir} != {total_force_n}"
+        );
+        assert!(
+            net_force[1].abs() < 1e-9 && net_force[2].abs() < 1e-9,
+            "symmetric bearing transverse net force should vanish, got {net_force:?}"
+        );
+    }
+
+    #[test]
+    fn probe_point_stress_recovers_exact_interior_field() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+
+        // Uniaxial tension block: L = 40 mm, cross-section 10x10 mm, sigma_xx = 100 MPa.
+        let length = 40.0;
+        let width = 10.0;
+        let height = 10.0;
+        let mesh = generate_tet_mesh_from_box(
+            [0.0, 0.0, 0.0],
+            [length, width, height],
+            4,
+            2,
+            2,
+            ElementOrder::Tet4,
+        )?;
+        let mat = IsotropicMaterial::steel();
+        let sigma_xx = 100.0;
+
+        // Statically determinate roller supports allowing free Poisson contraction (nu = 0.3).
+        let x0_nodes: BTreeSet<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[0].abs() < 1e-6).then_some(i))
+            .collect();
+        let y0_nodes: BTreeSet<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[1].abs() < 1e-6).then_some(i))
+            .collect();
+        let z0_nodes: BTreeSet<usize> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[2].abs() < 1e-6).then_some(i))
+            .collect();
+        let bcs = vec![
+            DirichletBc {
+                nodes: x0_nodes,
+                fix_xyz: [true, false, false],
+                prescribed_mm: [0.0, 0.0, 0.0],
+            },
+            DirichletBc {
+                nodes: y0_nodes,
+                fix_xyz: [false, true, false],
+                prescribed_mm: [0.0, 0.0, 0.0],
+            },
+            DirichletBc {
+                nodes: z0_nodes,
+                fix_xyz: [false, false, true],
+                prescribed_mm: [0.0, 0.0, 0.0],
+            },
+        ];
+
+        let x_max_tris: Vec<[usize; 3]> = mesh
+            .boundary_triangles()
+            .into_iter()
+            .filter(|tri| {
+                tri.iter()
+                    .all(|&ni| (mesh.nodes[ni][0] - length).abs() < 1e-6)
+            })
+            .collect();
+        let tractions = vec![SurfaceTraction {
+            triangles: x_max_tris,
+            traction_mpa: [sigma_xx, 0.0, 0.0],
+        }];
+
+        let res = solve_tet_static::<CpuRuntime>(
+            &mesh,
+            &mat,
+            &bcs,
+            &[],
+            &tractions,
+            &client,
+            DType::F64,
+        )?;
+
+        let yield_mpa = 250.0;
+        let query = [23.5, 4.2, 6.1];
+        let probe = probe_point_stress(&mesh, &res, query, Some(yield_mpa))
+            .ok_or("probe_point_stress returned None for interior point")?;
+
+        let expected_ux = (sigma_xx / mat.youngs_modulus_mpa) * query[0];
+        let expected_uy = -mat.poisson_ratio * (sigma_xx / mat.youngs_modulus_mpa) * query[1];
+        let expected_uz = -mat.poisson_ratio * (sigma_xx / mat.youngs_modulus_mpa) * query[2];
+
+        assert!(
+            (probe.displacement_mm[0] - expected_ux).abs() < 1e-6,
+            "ux={} vs expected {}",
+            probe.displacement_mm[0],
+            expected_ux
+        );
+        assert!(
+            (probe.displacement_mm[1] - expected_uy).abs() < 1e-6,
+            "uy={} vs expected {}",
+            probe.displacement_mm[1],
+            expected_uy
+        );
+        assert!(
+            (probe.displacement_mm[2] - expected_uz).abs() < 1e-6,
+            "uz={} vs expected {}",
+            probe.displacement_mm[2],
+            expected_uz
+        );
+        assert!(
+            (probe.von_mises_mpa - sigma_xx).abs() < 1e-4,
+            "von_mises={} vs expected {sigma_xx}",
+            probe.von_mises_mpa
+        );
+        let expected_fos = yield_mpa / sigma_xx;
+        let fos = probe.factor_of_safety.ok_or("expected Some(fos)")?;
+        assert!((fos - expected_fos).abs() < 1e-4);
+
+        let (nodal_fos, min_fos) = compute_nodal_fos(&res, yield_mpa);
+        assert_eq!(nodal_fos.len(), mesh.nodes.len());
+        assert!((min_fos - expected_fos).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn h_adaptive_static_converges_and_respects_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        let mat = IsotropicMaterial::steel();
+        let dims = [20.0, 10.0, 10.0];
+
+        let build_mesh = |edge_mm: f64| {
+            let nx = (dims[0] / edge_mm).ceil().max(1.0) as usize;
+            let ny = (dims[1] / edge_mm).ceil().max(1.0) as usize;
+            let nz = (dims[2] / edge_mm).ceil().max(1.0) as usize;
+            generate_tet_mesh_from_box([0.0, 0.0, 0.0], dims, nx, ny, nz, ElementOrder::Tet4)
+        };
+        let build_bcs_and_loads = |mesh: &TetMesh| {
+            let x0: BTreeSet<usize> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p[0].abs() < 1e-6).then_some(i))
+                .collect();
+            let y0: BTreeSet<usize> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p[1].abs() < 1e-6).then_some(i))
+                .collect();
+            let z0: BTreeSet<usize> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p[2].abs() < 1e-6).then_some(i))
+                .collect();
+            let bcs = vec![
+                DirichletBc {
+                    nodes: x0,
+                    fix_xyz: [true, false, false],
+                    prescribed_mm: [0.0, 0.0, 0.0],
+                },
+                DirichletBc {
+                    nodes: y0,
+                    fix_xyz: [false, true, false],
+                    prescribed_mm: [0.0, 0.0, 0.0],
+                },
+                DirichletBc {
+                    nodes: z0,
+                    fix_xyz: [false, false, true],
+                    prescribed_mm: [0.0, 0.0, 0.0],
+                },
+            ];
+            let x_max_tris: Vec<[usize; 3]> = mesh
+                .boundary_triangles()
+                .into_iter()
+                .filter(|tri| {
+                    tri.iter()
+                        .all(|&ni| (mesh.nodes[ni][0] - dims[0]).abs() < 1e-6)
+                })
+                .collect();
+            let tractions = vec![SurfaceTraction {
+                triangles: x_max_tris,
+                traction_mpa: [50.0, 0.0, 0.0],
+            }];
+            Ok((bcs, Vec::new(), tractions))
+        };
+
+        let cfg = HAdaptiveConfig {
+            initial_edge_mm: 10.0,
+            max_passes: 3,
+            refinement_ratio: 0.6,
+            target_rel_change: 0.01,
+            cancel: None,
+        };
+        let solver_cfg = StaticSolverConfig::default();
+
+        let out = solve_h_adaptive_static::<CpuRuntime, _, _>(
+            &cfg,
+            &solver_cfg,
+            &mat,
+            build_mesh,
+            build_bcs_and_loads,
+            &client,
+            DType::F64,
+        )?;
+        assert!(out.converged, "uniform tension block should converge");
+        assert!(!out.possible_singularity);
+        assert_eq!(out.steps.len(), 2);
+        assert!((out.final_result.max_von_mises_mpa - 50.0).abs() < 1e-3);
+
+        // Verify AtomicBool cancellation returns SimError::Cancelled immediately.
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let cancelled_cfg = HAdaptiveConfig {
+            cancel: Some(cancel_flag),
+            ..cfg
+        };
+        let err = solve_h_adaptive_static::<CpuRuntime, _, _>(
+            &cancelled_cfg,
+            &solver_cfg,
+            &mat,
+            build_mesh,
+            build_bcs_and_loads,
+            &client,
+            DType::F64,
+        );
+        assert!(
+            matches!(err, Err(SimError::Cancelled)),
+            "expected Err(SimError::Cancelled), got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn euler_column_buckling_matches_euler_bernoulli_trend()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+        let mat = IsotropicMaterial::steel();
+        let b = 10.0;
+        let h = 10.0;
+        let ref_load_n = 1_000.0;
+
+        let solve_blf = |length: f64| -> Result<f64, Box<dyn std::error::Error>> {
+            let mesh = generate_tet_mesh_from_box(
+                [0.0, 0.0, 0.0],
+                [length, b, h],
+                8,
+                2,
+                2,
+                ElementOrder::Tet10Straight,
+            )?;
+            let fixed_nodes: BTreeSet<usize> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p[0].abs() < 1e-6).then_some(i))
+                .collect();
+            let bcs = vec![DirichletBc {
+                nodes: fixed_nodes,
+                fix_xyz: [true, true, true],
+                prescribed_mm: [0.0, 0.0, 0.0],
+            }];
+            let x_max_tris: Vec<[usize; 3]> = mesh
+                .boundary_triangles()
+                .into_iter()
+                .filter(|tri| {
+                    tri.iter()
+                        .all(|&ni| (mesh.nodes[ni][0] - length).abs() < 1e-6)
+                })
+                .collect();
+            let sigma_comp = -ref_load_n / (b * h);
+            let tractions = vec![SurfaceTraction {
+                triangles: x_max_tris,
+                traction_mpa: [sigma_comp, 0.0, 0.0],
+            }];
+            let buck = solve_tet_buckling::<CpuRuntime>(
+                &mesh,
+                &mat,
+                &bcs,
+                &[],
+                &tractions,
+                1,
+                &client,
+                DType::F64,
+            )?;
+            Ok(buck.critical_load_factors[0])
+        };
+
+        let l1 = 100.0;
+        let l2 = 150.0;
+        let blf1 = solve_blf(l1)?;
+        let blf2 = solve_blf(l2)?;
+
+        assert!(
+            blf1.is_finite() && blf1 > 0.0,
+            "BLF1 must be positive finite"
+        );
+        assert!(
+            blf2.is_finite() && blf2 > 0.0,
+            "BLF2 must be positive finite"
+        );
+        assert!(
+            blf1 > blf2,
+            "shorter column must have higher BLF: blf1={blf1}, blf2={blf2}"
+        );
+
+        // Fixed-free Euler critical load P_cr = pi^2 * E * I / (4 * L^2).
+        let i_min = b * h.powi(3) / 12.0;
+        let p_cr_1 = PI * PI * mat.youngs_modulus_mpa * i_min / (4.0 * l1 * l1);
+        let p_cr_2 = PI * PI * mat.youngs_modulus_mpa * i_min / (4.0 * l2 * l2);
+        let rel_err_1 = ((blf1 * ref_load_n - p_cr_1) / p_cr_1).abs();
+        let rel_err_2 = ((blf2 * ref_load_n - p_cr_2) / p_cr_2).abs();
+        assert!(
+            rel_err_1 < 0.10 && rel_err_2 < 0.10,
+            "buckling loads should match Euler-Bernoulli trend: rel_err_1={rel_err_1:.3}, rel_err_2={rel_err_2:.3}"
+        );
         Ok(())
     }
 }

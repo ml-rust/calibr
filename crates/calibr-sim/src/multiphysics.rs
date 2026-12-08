@@ -19,9 +19,10 @@ use crate::error::{
 use crate::fea::{
     DirichletBc, IsotropicMaterial, NodalLoad, StaticFeaResult, SurfaceTraction, add_bt_d_b,
     assemble_structural_loads, assemble_tet_stiffness_csr, b_matrix_at_grads,
-    check_boundary_conditions, collect_dirichlet_maps, gather_elem_u, partition_structural_dofs,
-    recover_tet_stresses, solve_partitioned_static, tet4_linear_grads, validate_mesh_for_fea,
-    von_mises_stress,
+    build_global_to_free_map, check_boundary_conditions, collect_dirichlet_maps,
+    extract_displacements_mm, gather_elem_u, gather_tet10_coords, partition_structural_dofs,
+    recover_tet_stresses, scatter_element_matrix_csr, solve_partitioned_static, strain_from_b,
+    symmetrize_upper_to_lower, tet4_linear_grads, validate_mesh_for_fea, von_mises_stress,
 };
 use crate::mesher::{ElementOrder, TetMesh, tet_gauss4, tet10_eval_jacobian};
 
@@ -303,6 +304,49 @@ fn contact_relative_disp(pair: &PreparedContactPair, full_u: &[f64]) -> [f64; 3]
     sub3(us, um)
 }
 
+fn add_active_normal_terms(
+    pair: &PreparedContactPair,
+    lambda_n_i: f64,
+    k_builder: &mut CsrBuilder,
+    f_eff: &mut [f64],
+) {
+    let c_n = contact_pair_dof_coeffs(pair, pair.normal);
+    add_rank1_to_builder(k_builder, &c_n, pair.k_n);
+    let rhs_n = lambda_n_i - pair.k_n * pair.initial_gap_mm;
+    for &(dof, coeff) in &c_n {
+        f_eff[dof] += coeff * rhs_n;
+    }
+}
+
+fn build_contact_pair_results(
+    prepared: &[PreparedContactPair],
+    full_u: &[f64],
+    lambda_n: &[f64],
+    lambda_t: Option<&[[f64; 2]]>,
+    status: &[ContactStatus],
+) -> Vec<ContactPairResult> {
+    let mut pair_results = Vec::with_capacity(prepared.len());
+    for (i, pair) in prepared.iter().enumerate() {
+        let u_rel = contact_relative_disp(pair, full_u);
+        let final_gap_mm = pair.initial_gap_mm + dot3(u_rel, pair.normal);
+        let u_t1 = dot3(u_rel, pair.tangent1);
+        let u_t2 = dot3(u_rel, pair.tangent2);
+        let slip_mm = (u_t1 * u_t1 + u_t2 * u_t2).sqrt();
+        let normal_force_n = lambda_n[i];
+        let tangential_force_n =
+            lambda_t.map_or(0.0, |lt| (lt[i][0] * lt[i][0] + lt[i][1] * lt[i][1]).sqrt());
+        pair_results.push(ContactPairResult {
+            normal_force_n,
+            contact_pressure_mpa: normal_force_n / pair.area_mm2,
+            tangential_force_n,
+            final_gap_mm,
+            slip_mm,
+            status: status[i],
+        });
+    }
+    pair_results
+}
+
 /// Solves a static multi-body contact problem with Coulomb friction using an
 /// augmented-Lagrangian active-set iteration on top of `numr`.
 #[allow(clippy::too_many_arguments)]
@@ -359,7 +403,8 @@ where
         })
         .collect();
 
-    let mut full_u = vec![0.0_f64; n_dof];
+    let mut full_u = Vec::new();
+    let mut f_eff = vec![0.0_f64; n_dof];
     let mut eq_res = 0.0_f64;
     let mut converged = false;
     let mut iterations = 0usize;
@@ -367,18 +412,13 @@ where
     for iter in 0..config.max_iterations {
         iterations = iter + 1;
         let mut k_builder = csr_to_builder(&k_base);
-        let mut f_eff = f_base.clone();
+        f_eff.copy_from_slice(&f_base);
 
         for (i, pair) in prepared.iter().enumerate() {
             if status[i] == ContactStatus::Separated {
                 continue;
             }
-            let c_n = contact_pair_dof_coeffs(pair, pair.normal);
-            add_rank1_to_builder(&mut k_builder, &c_n, pair.k_n);
-            let rhs_n = lambda_n[i] - pair.k_n * pair.initial_gap_mm;
-            for &(dof, coeff) in &c_n {
-                f_eff[dof] += coeff * rhs_n;
-            }
+            add_active_normal_terms(pair, lambda_n[i], &mut k_builder, &mut f_eff);
 
             if pair.mu > 0.0 {
                 let c_t1 = contact_pair_dof_coeffs(pair, pair.tangent1);
@@ -488,48 +528,12 @@ where
         }
     }
 
-    let (element_von_mises_mpa, nodal_stress_mpa) = recover_tet_stresses(mesh, &d_mat, &full_u)?;
-    let mut displacements_mm = Vec::with_capacity(mesh.nodes.len());
-    let mut max_displacement_mm = 0.0_f64;
-    for ni in 0..mesh.nodes.len() {
-        let u = [full_u[3 * ni], full_u[3 * ni + 1], full_u[3 * ni + 2]];
-        max_displacement_mm = max_displacement_mm.max(norm3(u));
-        displacements_mm.push(u);
-    }
-    let max_von_mises_mpa = element_von_mises_mpa
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max);
-
-    let mut pair_results = Vec::with_capacity(n_pairs);
-    for (i, pair) in prepared.iter().enumerate() {
-        let u_rel = contact_relative_disp(pair, &full_u);
-        let final_gap_mm = pair.initial_gap_mm + dot3(u_rel, pair.normal);
-        let u_t1 = dot3(u_rel, pair.tangent1);
-        let u_t2 = dot3(u_rel, pair.tangent2);
-        let slip_mm = (u_t1 * u_t1 + u_t2 * u_t2).sqrt();
-        let normal_force_n = lambda_n[i];
-        let tangential_force_n =
-            (lambda_t[i][0] * lambda_t[i][0] + lambda_t[i][1] * lambda_t[i][1]).sqrt();
-        pair_results.push(ContactPairResult {
-            normal_force_n,
-            contact_pressure_mpa: normal_force_n / pair.area_mm2,
-            tangential_force_n,
-            final_gap_mm,
-            slip_mm,
-            status: status[i],
-        });
-    }
+    let static_result = build_static_result_from_u(mesh, &d_mat, &full_u, eq_res)?;
+    let pair_results =
+        build_contact_pair_results(&prepared, &full_u, &lambda_n, Some(&lambda_t), &status);
 
     Ok(ContactStaticResult {
-        static_result: StaticFeaResult {
-            displacements_mm,
-            element_von_mises_mpa,
-            nodal_stress_mpa,
-            max_displacement_mm,
-            max_von_mises_mpa,
-            equilibrium_residual: eq_res,
-        },
+        static_result,
         pair_results,
         iterations,
         converged,
@@ -645,13 +649,8 @@ fn build_static_result_from_u(
     eq_res: f64,
 ) -> Result<StaticFeaResult, SimError> {
     let (element_von_mises_mpa, nodal_stress_mpa) = recover_tet_stresses(mesh, d_mat, full_u)?;
-    let mut displacements_mm = Vec::with_capacity(mesh.nodes.len());
-    let mut max_displacement_mm = 0.0_f64;
-    for ni in 0..mesh.nodes.len() {
-        let u = [full_u[3 * ni], full_u[3 * ni + 1], full_u[3 * ni + 2]];
-        max_displacement_mm = max_displacement_mm.max(norm3(u));
-        displacements_mm.push(u);
-    }
+    let (displacements_mm, max_displacement_mm) =
+        extract_displacements_mm(full_u, mesh.nodes.len());
     let max_von_mises_mpa = element_von_mises_mpa
         .iter()
         .copied()
@@ -663,6 +662,10 @@ fn build_static_result_from_u(
         max_displacement_mm,
         max_von_mises_mpa,
         equilibrium_residual: eq_res,
+        reaction_forces_n: vec![[0.0; 3]; mesh.nodes.len()],
+        total_reaction_n: [0.0; 3],
+        total_applied_load_n: [0.0; 3],
+        reaction_balance_residual_n: 0.0,
     })
 }
 
@@ -873,21 +876,17 @@ where
         .collect();
 
     let mut full_u = vec![0.0_f64; n_dof];
+    let mut f_eff = vec![0.0_f64; n_dof];
     let mut eq_res = 0.0_f64;
 
     for _ in 0..config.max_iterations {
         let mut k_builder = csr_to_builder(k_base);
-        let mut f_eff = f_base.to_vec();
+        f_eff.copy_from_slice(f_base);
         for (i, pair) in prepared.iter().enumerate() {
             if status[i] == ContactStatus::Separated {
                 continue;
             }
-            let c_n = contact_pair_dof_coeffs(pair, pair.normal);
-            add_rank1_to_builder(&mut k_builder, &c_n, pair.k_n);
-            let rhs_n = lambda_n[i] - pair.k_n * pair.initial_gap_mm;
-            for &(dof, coeff) in &c_n {
-                f_eff[dof] += coeff * rhs_n;
-            }
+            add_active_normal_terms(pair, lambda_n[i], &mut k_builder, &mut f_eff);
         }
         let k_iter = k_builder.build();
         let (u_iter, res_iter) =
@@ -928,21 +927,7 @@ where
         }
     }
 
-    let mut pair_results = Vec::with_capacity(n_pairs);
-    for (i, pair) in prepared.iter().enumerate() {
-        let u_rel = contact_relative_disp(pair, &full_u);
-        let final_gap_mm = pair.initial_gap_mm + dot3(u_rel, pair.normal);
-        let u_t1 = dot3(u_rel, pair.tangent1);
-        let u_t2 = dot3(u_rel, pair.tangent2);
-        pair_results.push(ContactPairResult {
-            normal_force_n: lambda_n[i],
-            contact_pressure_mpa: lambda_n[i] / pair.area_mm2,
-            tangential_force_n: 0.0,
-            final_gap_mm,
-            slip_mm: (u_t1 * u_t1 + u_t2 * u_t2).sqrt(),
-            status: status[i],
-        });
-    }
+    let pair_results = build_contact_pair_results(prepared, &full_u, &lambda_n, None, &status);
     Ok((full_u, eq_res, pair_results))
 }
 
@@ -1023,6 +1008,37 @@ pub struct BeamShellStaticResult {
     pub max_displacement_mm: f64,
     /// Global free-DOF equilibrium residual norm `||K_ff u_f - rhs||_2`.
     pub equilibrium_residual: f64,
+}
+
+fn transform_block_rot<const N: usize>(kl: &[[f64; N]; N], rot: &[[f64; 3]; 3]) -> [[f64; N]; N] {
+    let n_blk = N / 3;
+    let mut tmp = [[0.0_f64; N]; N];
+    for r in 0..N {
+        for blk in 0..n_blk {
+            let off = blk * 3;
+            for c_local in 0..3 {
+                let mut sum = 0.0_f64;
+                for k in 0..3 {
+                    sum += kl[r][off + k] * rot[k][c_local];
+                }
+                tmp[r][off + c_local] = sum;
+            }
+        }
+    }
+    let mut kg = [[0.0_f64; N]; N];
+    for blk in 0..n_blk {
+        let off = blk * 3;
+        for r_local in 0..3 {
+            for c in 0..N {
+                let mut sum = 0.0_f64;
+                for k in 0..3 {
+                    sum += rot[k][r_local] * tmp[off + k][c];
+                }
+                kg[off + r_local][c] = sum;
+            }
+        }
+    }
+    kg
 }
 
 fn beam3d_global_stiffness(
@@ -1141,33 +1157,7 @@ fn beam3d_global_stiffness(
     kl[10][10] = k4_y;
 
     // K_global = T^T * K_local * T, where T has 4 diagonal 3x3 blocks equal to rot.
-    let mut tmp = [[0.0_f64; 12]; 12];
-    for r in 0..12 {
-        for blk in 0..4 {
-            let off = blk * 3;
-            for c_local in 0..3 {
-                let mut sum = 0.0_f64;
-                for k in 0..3 {
-                    sum += kl[r][off + k] * rot[k][c_local];
-                }
-                tmp[r][off + c_local] = sum;
-            }
-        }
-    }
-    let mut kg = [[0.0_f64; 12]; 12];
-    for blk in 0..4 {
-        let off = blk * 3;
-        for r_local in 0..3 {
-            for c in 0..12 {
-                let mut sum = 0.0_f64;
-                for k in 0..3 {
-                    sum += rot[k][r_local] * tmp[off + k][c];
-                }
-                kg[off + r_local][c] = sum;
-            }
-        }
-    }
-    Ok(kg)
+    Ok(transform_block_rot(&kl, &rot))
 }
 
 fn dkt_beta_nodal_maps(xy: [[f64; 2]; 3]) -> ([[f64; 9]; 6], [[f64; 9]; 6]) {
@@ -1420,32 +1410,7 @@ fn shell_tri3_global_stiffness_and_normal(
     }
 
     // Transform 18x18 K_local to global K_global = T^T * K_local * T (6 diagonal 3x3 blocks of rot).
-    let mut tmp = [[0.0_f64; 18]; 18];
-    for r in 0..18 {
-        for blk in 0..6 {
-            let off = blk * 3;
-            for c_local in 0..3 {
-                let mut sum = 0.0_f64;
-                for k in 0..3 {
-                    sum += kl[r][off + k] * rot[k][c_local];
-                }
-                tmp[r][off + c_local] = sum;
-            }
-        }
-    }
-    let mut kg = [[0.0_f64; 18]; 18];
-    for blk in 0..6 {
-        let off = blk * 3;
-        for r_local in 0..3 {
-            for c in 0..18 {
-                let mut sum = 0.0_f64;
-                for k in 0..3 {
-                    sum += rot[k][r_local] * tmp[off + k][c];
-                }
-                kg[off + r_local][c] = sum;
-            }
-        }
-    }
+    let kg = transform_block_rot(&kl, &rot);
 
     Ok((kg, e3, area))
 }
@@ -1923,10 +1888,10 @@ where
     let mut u_e = vec![0.0_f64; max_edof];
     let mut b_buf = vec![0.0_f64; 6 * max_edof];
     let mut ke_buf = vec![0.0_f64; max_edof * max_edof];
-    let mut global_to_free = vec![None; n_dof];
-    for (f_idx, &g_dof) in free.iter().enumerate() {
-        global_to_free[g_dof] = Some(f_idx);
-    }
+    let global_to_free = build_global_to_free_map(n_dof, &free);
+    let mut f_target = vec![0.0_f64; n_dof];
+    let mut f_int = vec![0.0_f64; n_dof];
+    let mut rhs_f = vec![0.0_f64; free.len()];
 
     let mut history = Vec::with_capacity(config.num_load_steps);
     let mut all_converged = true;
@@ -1936,7 +1901,9 @@ where
         for (&g, &val) in cons.iter().zip(u_c_full.iter()) {
             full_u[g] = lambda * val;
         }
-        let f_target: Vec<f64> = f_ext_full.iter().map(|&f| lambda * f).collect();
+        for (dst, &f) in f_target.iter_mut().zip(f_ext_full.iter()) {
+            *dst = lambda * f;
+        }
         let f_free_norm = free
             .iter()
             .map(|&g| f_target[g] * f_target[g])
@@ -1951,7 +1918,7 @@ where
         for nr in 0..config.max_nr_iterations {
             nr_iters = nr + 1;
             let mut k_builder = CsrBuilder::new(n_dof, n_dof);
-            let mut f_int = vec![0.0_f64; n_dof];
+            f_int.fill(0.0);
 
             for (ei, elem) in mesh.elements.iter().enumerate() {
                 let nen = elem.len();
@@ -1989,10 +1956,7 @@ where
                         accumulate_internal_force(b_slice, &sig, vol, elem, &mut f_int);
                     }
                     ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
-                        let mut coords = [[0.0_f64; 3]; 10];
-                        for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
-                            *slot = mesh.nodes[ni];
-                        }
+                        let coords = gather_tet10_coords(&mesh.nodes, elem);
                         let mut max_vm = 0.0_f64;
                         let mut max_al = 0.0_f64;
                         let mut avg_sig = [0.0_f64; 6];
@@ -2027,27 +1991,13 @@ where
                 }
 
                 // Symmetrize ke_slice upper-to-lower and scatter into global CSR builder.
-                for r in 0..edof {
-                    for c in (r + 1)..edof {
-                        ke_slice[c * edof + r] = ke_slice[r * edof + c];
-                    }
-                }
-                for (a, &na) in elem.iter().enumerate() {
-                    for (b_i, &nb) in elem.iter().enumerate() {
-                        for da in 0..3 {
-                            let row = 3 * na + da;
-                            let lr = 3 * a + da;
-                            for db in 0..3 {
-                                let col = 3 * nb + db;
-                                let lc = 3 * b_i + db;
-                                k_builder.add(row, col, ke_slice[lr * edof + lc]);
-                            }
-                        }
-                    }
-                }
+                symmetrize_upper_to_lower(ke_slice, edof);
+                scatter_element_matrix_csr(elem, ke_slice, 1.0, 3, &mut k_builder);
             }
 
-            let rhs_f: Vec<f64> = free.iter().map(|&g| f_target[g] - f_int[g]).collect();
+            for (dst, &g) in rhs_f.iter_mut().zip(free.iter()) {
+                *dst = f_target[g] - f_int[g];
+            }
             final_res_norm = rhs_f.iter().map(|v| v * v).sum::<f64>().sqrt();
             if final_res_norm <= config.tol * res_scale {
                 step_converged = true;
@@ -2086,13 +2036,7 @@ where
         });
     }
 
-    let mut displacements_mm = Vec::with_capacity(n_nodes);
-    let mut max_displacement_mm = 0.0_f64;
-    for ni in 0..n_nodes {
-        let u = [full_u[3 * ni], full_u[3 * ni + 1], full_u[3 * ni + 2]];
-        max_displacement_mm = max_displacement_mm.max(norm3(u));
-        displacements_mm.push(u);
-    }
+    let (displacements_mm, max_displacement_mm) = extract_displacements_mm(&full_u, n_nodes);
 
     Ok(ElastoplasticFeaResult {
         displacements_mm,
@@ -2105,19 +2049,6 @@ where
         load_step_history: history,
         converged: all_converged,
     })
-}
-
-fn strain_from_b(b: &[f64], u_e: &[f64], edof: usize) -> [f64; 6] {
-    let mut eps = [0.0_f64; 6];
-    for (r, slot) in eps.iter_mut().enumerate() {
-        let off = r * edof;
-        let mut s = 0.0_f64;
-        for c in 0..edof {
-            s += b[off + c] * u_e[c];
-        }
-        *slot = s;
-    }
-    eps
 }
 
 fn accumulate_internal_force(

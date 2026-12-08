@@ -1,7 +1,7 @@
 //! Cluster-parallel `SE(3)` Lie-algebra assembly mate solver generic over `numr::Runtime` and `DType`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
@@ -16,7 +16,8 @@ use crate::error::AssemblyError;
 use crate::ids::{InstanceId, MateId};
 use crate::mate::{MateKind, MateSpec};
 use crate::math::{
-    add3, check_finite3, cross3, dot3, norm3, normalize3, orthonormal_complement, scale3, sub3,
+    add3, check_finite3, cross3, dot3, is_finite3, norm3, normalize3, orthonormal_complement,
+    scale3, sub3,
 };
 use crate::scene::{AssemblyScene, Se3};
 
@@ -74,6 +75,379 @@ pub struct SolvedAssembly {
     pub scene: AssemblyScene,
     /// Solver convergence report for this step.
     pub report: AssemblySolveReport,
+}
+
+/// Classification of an assembly mate's geometric satisfaction state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MateStatus {
+    /// Mate residuals lie within the configured translational and angular tolerances.
+    Satisfied,
+    /// Mate is satisfied within tolerance, but redundantly constrains a pair already constrained
+    /// by an identical mate kind.
+    OverConstrained,
+    /// Mate violates translational or angular tolerance under the evaluated poses.
+    Conflicting,
+}
+
+/// Per-mate geometric residual and conflict classification produced by [`diagnose_mates`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MateDiagnostic {
+    /// Identifier of the diagnosed mate.
+    pub mate_id: MateId,
+    /// First mated instance identifier.
+    pub instance_a: InstanceId,
+    /// Second mated instance identifier.
+    pub instance_b: InstanceId,
+    /// Geometric translation residual in millimetres (`>= 0.0`).
+    pub translation_err_mm: f64,
+    /// Geometric angular residual in degrees (`>= 0.0`).
+    pub angle_err_deg: f64,
+    /// World-space origin `[x, y, z]` of `frame_a` (mm).
+    pub world_frame_a: [f64; 3],
+    /// World-space origin `[x, y, z]` of `frame_b` (mm).
+    pub world_frame_b: [f64; 3],
+    /// Satisfaction or conflict status of this mate.
+    pub status: MateStatus,
+}
+
+/// Evaluates exact per-mate translational (`mm`) and angular (`deg`) residuals for every active
+/// mate in `scene` under `solved_poses` (falling back to identity for absent or grounded
+/// instances) and classifies each mate as [`MateStatus::Satisfied`],
+/// [`MateStatus::OverConstrained`], or [`MateStatus::Conflicting`].
+#[must_use]
+pub fn diagnose_mates(
+    scene: &AssemblyScene,
+    solved_poses: &BTreeMap<InstanceId, Se3>,
+    pos_tol_mm: f64,
+    angle_tol_deg: f64,
+) -> Vec<MateDiagnostic> {
+    let pos_tol = if pos_tol_mm.is_finite() && pos_tol_mm >= 0.0 {
+        pos_tol_mm
+    } else {
+        0.0
+    };
+    let ang_tol = if angle_tol_deg.is_finite() && angle_tol_deg >= 0.0 {
+        angle_tol_deg
+    } else {
+        0.0
+    };
+
+    let mut seen_satisfied: BTreeSet<(InstanceId, InstanceId, u8)> = BTreeSet::new();
+    let mut diagnostics = Vec::new();
+
+    for mate in scene.mates.values() {
+        if !mate.enabled {
+            continue;
+        }
+        let pose_a = solved_poses
+            .get(&mate.instance_a)
+            .copied()
+            .unwrap_or_else(Se3::identity);
+        let pose_b = solved_poses
+            .get(&mate.instance_b)
+            .copied()
+            .unwrap_or_else(Se3::identity);
+
+        let (world_frame_a, world_frame_b, translation_err_mm, angle_err_deg) =
+            evaluate_mate_diagnostic_residuals(mate, &pose_a, &pose_b);
+
+        let is_conflicting = !translation_err_mm.is_finite()
+            || !angle_err_deg.is_finite()
+            || translation_err_mm > pos_tol
+            || angle_err_deg > ang_tol;
+
+        let pair_key = (
+            mate.instance_a.min(mate.instance_b),
+            mate.instance_a.max(mate.instance_b),
+            mate_kind_tag(&mate.kind),
+        );
+
+        let status = if is_conflicting {
+            MateStatus::Conflicting
+        } else if !seen_satisfied.insert(pair_key) {
+            MateStatus::OverConstrained
+        } else {
+            MateStatus::Satisfied
+        };
+
+        diagnostics.push(MateDiagnostic {
+            mate_id: mate.id,
+            instance_a: mate.instance_a,
+            instance_b: mate.instance_b,
+            translation_err_mm,
+            angle_err_deg,
+            world_frame_a,
+            world_frame_b,
+            status,
+        });
+    }
+
+    diagnostics
+}
+
+const fn mate_kind_tag(kind: &MateKind) -> u8 {
+    match kind {
+        MateKind::Coincident { .. } => 0,
+        MateKind::Concentric { .. } => 1,
+        MateKind::Parallel => 2,
+        MateKind::Perpendicular => 3,
+        MateKind::Distance { .. } => 4,
+        MateKind::Angle { .. } => 5,
+        MateKind::Revolute => 6,
+        MateKind::Slider => 7,
+        MateKind::Cylindrical => 8,
+        MateKind::Ball => 9,
+        MateKind::Gear { .. } => 10,
+        MateKind::RackAndPinion { .. } => 11,
+        MateKind::Slot { .. } => 12,
+        MateKind::Cam { .. } => 13,
+        MateKind::Screw { .. } => 14,
+        MateKind::Width { .. } => 15,
+        MateKind::Symmetric { .. } => 16,
+    }
+}
+
+fn evaluate_mate_diagnostic_residuals(
+    mate: &MateSpec,
+    pose_a: &Se3,
+    pose_b: &Se3,
+) -> ([f64; 3], [f64; 3], f64, f64) {
+    let mut origin_a = mate.frame_a.origin;
+    let mut axis_a_raw = mate.frame_a.axis;
+    let mut origin_b = mate.frame_b.origin;
+    let mut axis_b_raw = mate.frame_b.axis;
+
+    match mate.kind {
+        MateKind::Slot {
+            axis_a,
+            origin_a: slot_origin,
+            point_b,
+            ..
+        } => {
+            origin_a = slot_origin;
+            axis_a_raw = axis_a;
+            origin_b = point_b;
+        }
+        MateKind::Cam {
+            center_a,
+            axis_a,
+            point_b,
+            ..
+        } => {
+            origin_a = center_a;
+            axis_a_raw = axis_a;
+            origin_b = point_b;
+        }
+        MateKind::Screw {
+            axis_a,
+            origin_a: screw_origin_a,
+            axis_b,
+            origin_b: screw_origin_b,
+            ..
+        } => {
+            origin_a = screw_origin_a;
+            axis_a_raw = axis_a;
+            origin_b = screw_origin_b;
+            axis_b_raw = axis_b;
+        }
+        MateKind::Width {
+            plane_a1,
+            plane_a2,
+            point_b,
+        } => {
+            origin_a = scale3(add3(plane_a1.origin, plane_a2.origin), 0.5);
+            axis_a_raw = plane_a1.axis;
+            origin_b = point_b;
+        }
+        MateKind::Symmetric {
+            point_a, point_b, ..
+        } => {
+            origin_a = point_a;
+            origin_b = point_b;
+        }
+        MateKind::Coincident { .. }
+        | MateKind::Concentric { .. }
+        | MateKind::Parallel
+        | MateKind::Perpendicular
+        | MateKind::Distance { .. }
+        | MateKind::Angle { .. }
+        | MateKind::Revolute
+        | MateKind::Slider
+        | MateKind::Cylindrical
+        | MateKind::Ball
+        | MateKind::Gear { .. }
+        | MateKind::RackAndPinion { .. } => {}
+    }
+
+    let p_a = pose_a.apply_point(origin_a);
+    let p_b = pose_b.apply_point(origin_b);
+    if !is_finite3(origin_a) || !is_finite3(origin_b) || !is_finite3(p_a) || !is_finite3(p_b) {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    }
+
+    let Ok(axis_a_loc) = normalize3(axis_a_raw, "diagnostic axis_a") else {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    };
+    let Ok(axis_b_loc) = normalize3(axis_b_raw, "diagnostic axis_b") else {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    };
+    let Ok(u_a) = normalize3(pose_a.apply_dir(axis_a_loc), "diagnostic world axis_a") else {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    };
+    let Ok(u_b) = normalize3(pose_b.apply_dir(axis_b_loc), "diagnostic world axis_b") else {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    };
+    let Ok((e1_a_loc, e2_a_loc)) = orthonormal_complement(axis_a_loc) else {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    };
+    let Ok((e1_b_loc, _)) = orthonormal_complement(axis_b_loc) else {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    };
+    let e1_a = pose_a.apply_dir(e1_a_loc);
+    let e2_a = pose_a.apply_dir(e2_a_loc);
+    let e1_b = pose_b.apply_dir(e1_b_loc);
+    if !is_finite3(e1_a) || !is_finite3(e2_a) || !is_finite3(e1_b) {
+        return (p_a, p_b, f64::NAN, f64::NAN);
+    }
+    let delta = sub3(p_b, p_a);
+
+    let (trans_err, angle_err_rad) = match mate.kind {
+        MateKind::Coincident { flipped } => {
+            let sign = if flipped { -1.0 } else { 1.0 };
+            let target_u = scale3(u_a, sign);
+            let plane_err = dot3(delta, u_a).abs();
+            let ang = dot3(u_b, target_u).clamp(-1.0, 1.0).acos();
+            (plane_err, ang)
+        }
+        MateKind::Concentric { aligned } => {
+            let sign = if aligned { 1.0 } else { -1.0 };
+            let target_u = scale3(u_a, sign);
+            let radial = norm3(sub3(delta, scale3(u_a, dot3(delta, u_a))));
+            let ang = dot3(u_b, target_u).clamp(-1.0, 1.0).acos();
+            (radial, ang)
+        }
+        MateKind::Parallel => {
+            let ang = dot3(u_a, u_b).abs().clamp(0.0, 1.0).acos();
+            (0.0, ang)
+        }
+        MateKind::Perpendicular => {
+            let actual = dot3(u_a, u_b).clamp(-1.0, 1.0).acos();
+            (0.0, (actual - FRAC_PI_2).abs())
+        }
+        MateKind::Distance {
+            distance_mm,
+            flipped,
+        } => {
+            let signed_d = if flipped { -distance_mm } else { distance_mm };
+            ((dot3(delta, u_a) - signed_d).abs(), 0.0)
+        }
+        MateKind::Angle { angle_rad } => {
+            let target = angle_rad.cos().acos();
+            let actual = dot3(u_a, u_b).clamp(-1.0, 1.0).acos();
+            (0.0, (actual - target).abs())
+        }
+        MateKind::Revolute => {
+            let pt_err = norm3(delta);
+            let ang = dot3(u_a, u_b).clamp(-1.0, 1.0).acos();
+            (pt_err, ang)
+        }
+        MateKind::Slider => {
+            let radial = norm3(sub3(delta, scale3(u_a, dot3(delta, u_a))));
+            let axis_ang = dot3(u_a, u_b).clamp(-1.0, 1.0).acos();
+            let roll_ang = dot3(e1_b, e2_a).atan2(dot3(e1_b, e1_a)).abs();
+            (radial, axis_ang.max(roll_ang))
+        }
+        MateKind::Cylindrical => {
+            let radial = norm3(sub3(delta, scale3(u_a, dot3(delta, u_a))));
+            let ang = dot3(u_a, u_b).clamp(-1.0, 1.0).acos();
+            (radial, ang)
+        }
+        MateKind::Ball => (norm3(delta), 0.0),
+        MateKind::Gear { ratio } => {
+            if !ratio.is_finite() || ratio == 0.0 {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            let Ok(theta_a) = spin_angle_around_axis(e1_a, u_a) else {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            };
+            let Ok(theta_b) = spin_angle_around_axis(e1_b, u_b) else {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            };
+            (0.0, (theta_b - ratio * theta_a).abs())
+        }
+        MateKind::RackAndPinion { pitch_radius_mm } => {
+            if !pitch_radius_mm.is_finite() || pitch_radius_mm <= 0.0 {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            let Ok(theta_a) = spin_angle_around_axis(e1_a, u_a) else {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            };
+            let disp = dot3(delta, u_b);
+            ((disp - pitch_radius_mm * theta_a).abs(), 0.0)
+        }
+        MateKind::Slot { length, .. } => {
+            if !length.is_finite() || length < 0.0 {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            let s_c = dot3(delta, u_a).clamp(0.0, length);
+            let closest = add3(p_a, scale3(u_a, s_c));
+            (norm3(sub3(p_b, closest)), 0.0)
+        }
+        MateKind::Cam { radius, .. } => {
+            if !radius.is_finite() || radius <= 0.0 {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            let s = dot3(delta, u_a);
+            let rho = norm3(sub3(delta, scale3(u_a, s)));
+            ((rho - radius).abs(), 0.0)
+        }
+        MateKind::Screw { pitch, .. } => {
+            if !pitch.is_finite() || pitch == 0.0 {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            let dz = dot3(delta, u_a);
+            let radial = norm3(sub3(delta, scale3(u_a, dz)));
+            let k_lead = pitch / TAU;
+            let theta_wrap = dot3(e1_b, e2_a).atan2(dot3(e1_b, e1_a));
+            let turns = if k_lead.abs() > 1e-12 {
+                ((dz / k_lead - theta_wrap) / TAU).round()
+            } else {
+                0.0
+            };
+            let theta = theta_wrap + TAU * turns;
+            let axial_err = (dz - k_lead * theta).abs();
+            let ang = dot3(u_a, u_b).clamp(-1.0, 1.0).acos();
+            (radial.hypot(axial_err), ang)
+        }
+        MateKind::Width {
+            plane_a1, plane_a2, ..
+        } => {
+            if !is_finite3(plane_a1.origin)
+                || !is_finite3(plane_a2.origin)
+                || normalize3(plane_a2.axis, "diagnostic width plane_a2").is_err()
+            {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            (dot3(delta, u_a).abs(), 0.0)
+        }
+        MateKind::Symmetric {
+            mirror_plane_origin,
+            mirror_plane_normal,
+            ..
+        } => {
+            if !is_finite3(mirror_plane_origin) {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            }
+            let Ok(n) = normalize3(mirror_plane_normal, "diagnostic mirror normal") else {
+                return (p_a, p_b, f64::NAN, f64::NAN);
+            };
+            let signed_a = dot3(sub3(p_a, mirror_plane_origin), n);
+            let reflected_a = sub3(p_a, scale3(n, 2.0 * signed_a));
+            (norm3(sub3(p_b, reflected_a)), 0.0)
+        }
+    };
+
+    (p_a, p_b, trans_err, angle_err_rad.to_degrees())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1640,8 +2014,6 @@ fn l2_norm(vals: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::FRAC_PI_2;
-
     use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 
     use super::*;
@@ -2055,6 +2427,166 @@ mod tests {
             assert!((pb[0] - x_off).abs() < 1e-6);
             assert!(pb[1].abs() < 1e-6 && pb[2].abs() < 1e-6);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnose_mates_flags_conflicting_and_overconstrained_mates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut scene = make_stub_scene(
+            Se3::identity(),
+            true,
+            Se3::translation([10.0, 0.0, 0.0]),
+            true,
+        )?;
+        let frame_x = MateFrame::new([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])?;
+        scene.add_mate(MateSpec {
+            id: MateId(1),
+            name: "Distance10".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: frame_x,
+            instance_b: InstanceId(2),
+            frame_b: frame_x,
+            kind: MateKind::Distance {
+                distance_mm: 10.0,
+                flipped: false,
+            },
+            enabled: true,
+        });
+        scene.add_mate(MateSpec {
+            id: MateId(2),
+            name: "Distance25Conflict".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: frame_x,
+            instance_b: InstanceId(2),
+            frame_b: frame_x,
+            kind: MateKind::Distance {
+                distance_mm: 25.0,
+                flipped: false,
+            },
+            enabled: true,
+        });
+        scene.add_mate(MateSpec {
+            id: MateId(3),
+            name: "Distance10Redundant".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: frame_x,
+            instance_b: InstanceId(2),
+            frame_b: frame_x,
+            kind: MateKind::Distance {
+                distance_mm: 10.0,
+                flipped: false,
+            },
+            enabled: true,
+        });
+
+        let poses = scene.world_transforms()?;
+        let diags = diagnose_mates(&scene, &poses, 0.05, 0.1);
+        assert_eq!(diags.len(), 3);
+
+        assert_eq!(diags[0].mate_id, MateId(1));
+        assert_eq!(diags[0].status, MateStatus::Satisfied);
+        assert!(diags[0].translation_err_mm < 1e-9);
+        assert_eq!(diags[0].world_frame_a, [0.0, 0.0, 0.0]);
+        assert_eq!(diags[0].world_frame_b, [10.0, 0.0, 0.0]);
+
+        assert_eq!(diags[1].mate_id, MateId(2));
+        assert_eq!(diags[1].status, MateStatus::Conflicting);
+        assert!(diags[1].translation_err_mm > 5.0);
+        assert!((diags[1].translation_err_mm - 15.0).abs() < 1e-9);
+
+        assert_eq!(diags[2].mate_id, MateId(3));
+        assert_eq!(diags[2].status, MateStatus::OverConstrained);
+        assert!(diags[2].translation_err_mm < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnose_mates_rejects_degenerate_frames_and_normalizes_pair_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut scene = make_stub_scene(
+            Se3::identity(),
+            true,
+            Se3::translation([0.0, 0.0, 0.0]),
+            true,
+        )?;
+        let valid_frame = MateFrame::new([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?;
+        let zero_axis_frame = MateFrame {
+            origin: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 0.0],
+        };
+        let nan_origin_frame = MateFrame {
+            origin: [f64::NAN, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+        };
+
+        scene.add_mate(MateSpec {
+            id: MateId(1),
+            name: "ParallelForward".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: valid_frame,
+            instance_b: InstanceId(2),
+            frame_b: valid_frame,
+            kind: MateKind::Parallel,
+            enabled: true,
+        });
+        scene.add_mate(MateSpec {
+            id: MateId(2),
+            name: "ParallelReversedOverConstrained".to_string(),
+            instance_a: InstanceId(2),
+            frame_a: valid_frame,
+            instance_b: InstanceId(1),
+            frame_b: valid_frame,
+            kind: MateKind::Parallel,
+            enabled: true,
+        });
+        scene.add_mate(MateSpec {
+            id: MateId(3),
+            name: "ZeroAxisConflict".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: zero_axis_frame,
+            instance_b: InstanceId(2),
+            frame_b: valid_frame,
+            kind: MateKind::Parallel,
+            enabled: true,
+        });
+        scene.add_mate(MateSpec {
+            id: MateId(4),
+            name: "NanOriginConflict".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: nan_origin_frame,
+            instance_b: InstanceId(2),
+            frame_b: valid_frame,
+            kind: MateKind::Parallel,
+            enabled: true,
+        });
+        scene.add_mate(MateSpec {
+            id: MateId(5),
+            name: "NanMirrorNormalConflict".to_string(),
+            instance_a: InstanceId(1),
+            frame_a: valid_frame,
+            instance_b: InstanceId(2),
+            frame_b: valid_frame,
+            kind: MateKind::Symmetric {
+                mirror_plane_origin: [0.0, 0.0, 0.0],
+                mirror_plane_normal: [f64::NAN, 0.0, 0.0],
+                point_a: [0.0, 0.0, 0.0],
+                point_b: [0.0, 0.0, 0.0],
+            },
+            enabled: true,
+        });
+
+        let poses = scene.world_transforms()?;
+        let diags = diagnose_mates(&scene, &poses, f64::NAN, f64::NEG_INFINITY);
+        assert_eq!(diags.len(), 5);
+        assert_eq!(diags[0].status, MateStatus::Satisfied);
+        assert_eq!(diags[1].status, MateStatus::OverConstrained);
+        assert_eq!(diags[2].status, MateStatus::Conflicting);
+        assert!(diags[2].translation_err_mm.is_nan());
+        assert_eq!(diags[3].status, MateStatus::Conflicting);
+        assert!(diags[3].translation_err_mm.is_nan());
+        assert_eq!(diags[4].status, MateStatus::Conflicting);
+        assert!(diags[4].translation_err_mm.is_nan());
         Ok(())
     }
 }

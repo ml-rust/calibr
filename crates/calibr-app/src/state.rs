@@ -15,8 +15,9 @@ use cadr::mesh::{FitConfig, HalfEdgeMesh, mesh_to_brep_analytic, qem_decimate};
 use calibr::ai::{CadCommand, all_command_metadata, diff_documents, preview_patch_diff};
 use calibr::assembly::{
     AssemblyScene, ComponentDef, ComponentId, InstanceId, InstanceNode, InterferenceConfig,
-    InterferenceReport, MateFrame, MateId, MateKind, MateSolverConfig, MateSpec,
-    PartMetadata as AsmPartMetadata, Se3, check_interference_and_clearance, solve_assembly,
+    InterferenceReport, MateDiagnostic, MateFrame, MateId, MateKind, MateSolverConfig, MateSpec,
+    MateStatus, PartMetadata as AsmPartMetadata, Se3, check_interference_and_clearance,
+    diagnose_mates, solve_assembly,
 };
 use calibr::features::{
     BodyRole, EvaluatorConfig, FlatPattern, PartEvaluation, RegenCacheStats,
@@ -2218,6 +2219,8 @@ pub struct StudioState {
     pub active_tutorial: Option<OnboardingTutorial>,
     /// Whether the Assembly exploded view offset transform is active.
     pub exploded_view: bool,
+    /// Active assembly mate specifications tracked for live residual and conflict diagnostics.
+    pub assembly_mates: Vec<MateSpec>,
     /// Applied per-body world translation offsets `[dx, dy, dz]` when `exploded_view` is active.
     pub exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
     /// Captured assembled vertex positions per body before applying exploded-view offsets (zero float drift).
@@ -2357,6 +2360,7 @@ impl Default for StudioState {
             wal_recovery_available: false,
             active_tutorial: None,
             exploded_view: false,
+            assembly_mates: Vec::new(),
             exploded_offsets: BTreeMap::new(),
             exploded_base_positions: BTreeMap::new(),
             explode_steps: Vec::new(),
@@ -5414,8 +5418,8 @@ impl StudioState {
             .map_err(|e| AppError::Render(format!("mate frame A failed: {e}")))?;
         let frame_b = MateFrame::new(anchor_b, [1.0, 0.0, 0.0])
             .map_err(|e| AppError::Render(format!("mate frame B failed: {e}")))?;
-        asm.add_mate(MateSpec {
-            id: MateId(1),
+        let mate_spec = MateSpec {
+            id: MateId((self.assembly_mates.len() as u64) + 1),
             name: "Coincident X-Face".to_string(),
             instance_a: ids[0],
             frame_a,
@@ -5423,7 +5427,9 @@ impl StudioState {
             frame_b,
             kind: MateKind::Coincident { flipped: false },
             enabled: true,
-        });
+        };
+        asm.add_mate(mate_spec.clone());
+        self.assembly_mates.push(mate_spec);
         let cpu = CpuClient::new(CpuDevice::new());
         let report =
             solve_assembly::<CpuRuntime>(&mut asm, &cpu, DType::F64, &MateSolverConfig::default())
@@ -5489,19 +5495,39 @@ impl StudioState {
         true
     }
 
-    /// Runs exact B-Rep interference and clearance analysis via `calibr::assembly::check_interference_and_clearance`.
+    /// Runs exact B-Rep interference and clearance analysis via `calibr::assembly::check_interference_and_clearance`,
+    /// populating `self.scene.overlays` with 3D diagnostic highlights for interferences and active mate conflicts.
     ///
     /// # Errors
     ///
     /// Returns [`AppError`] if building the assembly scene or running interference fails.
     pub fn assembly_check_interference(&mut self) -> Result<InterferenceReport, AppError> {
-        let asm = self.build_assembly_scene_from_eval()?;
+        let mut asm = self.build_assembly_scene_from_eval()?;
+        for mate in &self.assembly_mates {
+            asm.add_mate(mate.clone());
+        }
         let cfg = InterferenceConfig {
             min_clearance_mm: 1.0,
             ..InterferenceConfig::default()
         };
         let report = check_interference_and_clearance(&asm, &cfg)
             .map_err(|e| AppError::Render(format!("interference check failed: {e}")))?;
+
+        let solved_poses = asm.world_transforms().unwrap_or_default();
+        let mate_diags = diagnose_mates(&asm, &solved_poses, 0.05, 0.1);
+        let mut instance_bounds: BTreeMap<InstanceId, ([f64; 3], [f64; 3])> = BTreeMap::new();
+        for (&bid, body) in &self.scene.bodies {
+            if let Some(aabb) = body.local_aabb {
+                instance_bounds.insert(InstanceId(bid.0), aabb);
+            }
+        }
+        self.scene.overlays = crate::assembly_diag::build_assembly_diagnostic_overlays_with_bounds(
+            &mate_diags,
+            Some(&report),
+            &instance_bounds,
+        );
+        self.bump_sketch_revision();
+
         let summary = format!(
             "Interference: {} hits · {} clearance violations ({} pairs)",
             report.interferences.len(),
@@ -5511,6 +5537,38 @@ impl StudioState {
         self.sketch_dof_label = summary.clone();
         self.toast = Some((!report.interferences.is_empty(), summary));
         Ok(report)
+    }
+
+    /// Diagnoses all active assembly mates in `self.assembly_mates` via [`diagnose_mates`] and
+    /// populates `self.scene.overlays` with 3D red/amber viewport diagnostic markers.
+    pub fn assembly_diagnose_mates(&mut self) -> Vec<MateDiagnostic> {
+        let mut asm = self
+            .build_assembly_scene_from_eval()
+            .unwrap_or_else(|_| AssemblyScene::new());
+        for mate in &self.assembly_mates {
+            asm.add_mate(mate.clone());
+        }
+        let solved_poses = asm.world_transforms().unwrap_or_default();
+        let diags = diagnose_mates(&asm, &solved_poses, 0.05, 0.1);
+        self.scene.overlays =
+            crate::assembly_diag::build_assembly_diagnostic_overlays(&diags, None);
+        self.bump_sketch_revision();
+
+        let conflicting = diags
+            .iter()
+            .filter(|d| d.status == MateStatus::Conflicting)
+            .count();
+        let over_constrained = diags
+            .iter()
+            .filter(|d| d.status == MateStatus::OverConstrained)
+            .count();
+        let summary = format!(
+            "Mates: {} total · {conflicting} conflicting · {over_constrained} over-constrained",
+            diags.len()
+        );
+        self.sketch_dof_label = summary.clone();
+        self.toast = Some((conflicting > 0, summary));
+        diags
     }
 
     fn scene_body_centroid(&self, bid: BodyId) -> [f64; 3] {

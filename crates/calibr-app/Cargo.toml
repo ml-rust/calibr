@@ -31,6 +31,7 @@ blitz-traits = "=0.3.0-beta.6"
 bytemuck = { workspace = true }
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon", "store", "wgpu"] }
+calibr-study = { workspace = true }
 cfdr = "0.1"
 clap = { workspace = true }
 dioxus-native = { version = "0.8.0-alpha.4", features = ["prelude"] }

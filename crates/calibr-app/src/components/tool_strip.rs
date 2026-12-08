@@ -276,6 +276,11 @@ const SIM_CAM_TOOLS: &[&[ToolSpec]] = &[
             flyout: false,
         },
         ToolSpec {
+            icon: CadIcon::Layers,
+            label: "Design Study",
+            flyout: false,
+        },
+        ToolSpec {
             icon: CadIcon::Export,
             label: "Export",
             flyout: false,
@@ -663,6 +668,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     label: "Von Mises",
                     flyout: false,
                 },
+                ToolSpec {
+                    icon: CadIcon::Layers,
+                    label: "Design Study",
+                    flyout: false,
+                },
             ],
         ],
         WorkspaceMode::Inspect => &[
@@ -749,6 +759,9 @@ pub fn execute_toolbar_action(
         }
         "Probe" => {
             let _ = app.run_live_measure();
+        }
+        "Design Study" => {
+            app.open_design_study();
         }
 
         // --- Part & Maker ---

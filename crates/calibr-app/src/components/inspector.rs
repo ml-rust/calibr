@@ -10,6 +10,7 @@ use calibr::sim::ElementOrder;
 use calibr::view::FeaPlotMode;
 use dioxus_native::prelude::*;
 
+use crate::components::design_study_panel::DesignStudyPanel;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::state::{
     InspectorPanel, SimSetupState, SimStudyKind, StudioState, explode_axis_from_label,
@@ -71,6 +72,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::CstDiff { .. } => "CST Revision Diff".to_string(),
         InspectorPanel::ModelStoreDrawer { .. } => "Topology & Store".to_string(),
         InspectorPanel::SimSetup => "FEA Simulation Setup".to_string(),
+        InspectorPanel::DesignStudy => "Design Study & Optimization".to_string(),
         InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
         InspectorPanel::MoldTooling(_) => "Mold Tooling & Draft".to_string(),
         InspectorPanel::ExplodedView => "Exploded View".to_string(),
@@ -787,6 +789,9 @@ pub fn Inspector() -> Element {
                                 }
                             }
                         }
+                    },
+                    InspectorPanel::DesignStudy => rsx! {
+                        DesignStudyPanel {}
                     },
                     InspectorPanel::MoldTooling(report) => {
                         let pull_opts: [(&str, [f32; 3]); 3] = [

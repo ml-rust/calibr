@@ -617,6 +617,8 @@ pub enum InspectorPanel {
     },
     /// Configurable structural FEA setup drawer (material, element order, supports, and loads).
     SimSetup,
+    /// Parametric Design Study, DOE, and Multi-Objective Optimization inspector panel.
+    DesignStudy,
     /// Open-surface knit-to-solid and thicken inspector showing live free boundary edges.
     SurfaceKnit {
         /// Number of unmatched free boundary edges across open shells.
@@ -2152,6 +2154,8 @@ pub struct StudioState {
     pub last_pick_index: usize,
     /// Configurable structural FEA setup (element order, material, supports, and loads).
     pub sim_setup: SimSetupState,
+    /// Interactive parametric Design Study & Multi-Objective Optimization state.
+    pub design_study: crate::study::DesignStudyState,
     /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
     /// Active pickable 3D direct-manipulation gizmo handles rendered in the viewport.
@@ -2307,6 +2311,7 @@ impl Default for StudioState {
             last_pick_hits: Vec::new(),
             last_pick_index: 0,
             sim_setup: SimSetupState::default(),
+            design_study: crate::study::DesignStudyState::default(),
             overlay_3d_lines: Vec::new(),
             active_gizmo_handles: Vec::new(),
             active_gizmo_drag: None,
@@ -3644,7 +3649,7 @@ impl StudioState {
     }
 
     /// Ensures `self.history.doc` reflects `self.params` when starting from a showcase scene.
-    fn ensure_history_seeded(&mut self) {
+    pub(crate) fn ensure_history_seeded(&mut self) {
         if !self.params.is_empty() && self.history.undo_stack.undo_len() == 0 && !self.history.dirty
         {
             let doc_params = self.history.extract_param_rows();
@@ -3669,7 +3674,7 @@ impl StudioState {
         self.cache_store.as_ref().map(Arc::clone)
     }
 
-    fn active_sketches_map(&self) -> BTreeMap<String, Sketch2d> {
+    pub(crate) fn active_sketches_map(&self) -> BTreeMap<String, Sketch2d> {
         let mut map = BTreeMap::new();
         if let Some((ref sketch, _)) = self.active_sketch
             && !sketch.segments.is_empty()
@@ -9446,6 +9451,7 @@ impl StudioState {
             InspectorPanel::ModelStoreDrawer { .. } => Some("ModelStore".to_owned()),
             InspectorPanel::ExportModal { .. } => Some("ExportModal".to_owned()),
             InspectorPanel::SimSetup => Some("Simulation".to_owned()),
+            InspectorPanel::DesignStudy => Some("DesignStudy".to_owned()),
             InspectorPanel::SurfaceKnit { .. } => Some("SurfaceKnit".to_owned()),
             InspectorPanel::MoldTooling(_) => Some("MoldTooling".to_owned()),
             InspectorPanel::ExplodedView => Some("ExplodedView".to_owned()),
@@ -10394,7 +10400,7 @@ pub(crate) struct FeaSolveOutput {
     pub(crate) setup_snapshot: SimSetupState,
 }
 
-fn build_bcs_and_loads_for_mesh(
+pub(crate) fn build_bcs_and_loads_for_mesh(
     nodes: &[[f64; 3]],
     setup: &SimSetupState,
     fixed_face_box: Option<([f64; 3], [f64; 3])>,
@@ -10931,7 +10937,10 @@ fn map_nodal_scalars_to_scene_bodies(
     }
 }
 
-fn extract_face_boundary_box(scene: &CadScene, set_name: &str) -> Option<([f64; 3], [f64; 3])> {
+pub(crate) fn extract_face_boundary_box(
+    scene: &CadScene,
+    set_name: &str,
+) -> Option<([f64; 3], [f64; 3])> {
     let (face_idx, bid) = parse_face_set_name(set_name)?;
     let body = scene.bodies.get(&bid)?;
     let mut bmin = [f64::INFINITY; 3];

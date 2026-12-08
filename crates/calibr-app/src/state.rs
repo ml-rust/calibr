@@ -2216,7 +2216,7 @@ impl Default for StudioState {
 }
 
 impl StudioState {
-    /// Publishes an [`ActivityEvent`] onto the in-process [`ActivityBus`].
+    /// Publishes an `ActivityEvent` onto the in-process [`ActivityBus`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn publish_activity(&self, actor: ActorKind, phase: ActivityPhase, detail: Option<String>) {
         let _ = self.activity_bus.publish(actor, phase, detail);

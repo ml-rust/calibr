@@ -53,6 +53,25 @@ pub struct PickHit {
     pub distance: f64,
 }
 
+/// Closest surface triangle intersection returned by [`SceneBvh::closest_hit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    /// Owning scene body identifier.
+    pub body_id: BodyId,
+    /// Owning topological face identifier.
+    pub face_id: FaceId,
+    /// Ray parameter distance from ray origin along the input ray direction.
+    pub t: f64,
+    /// World-space intersection point (`origin + dir * t`).
+    pub point: [f64; 3],
+    /// Unit geometric triangle normal oriented to oppose the incoming ray.
+    pub geometric_normal: [f64; 3],
+    /// Unit smooth shading normal interpolated from triangle corner normals, oriented to oppose the incoming ray.
+    pub shading_normal: [f64; 3],
+    /// `true` when the ray strikes the outward front face (`dot(dir, tri.normal) < 0.0`).
+    pub front_face: bool,
+}
+
 /// Triangle primitive stored in [`SceneBvh`] with geometric and per-corner shading normals.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BvhTriangle {
@@ -142,6 +161,29 @@ impl Aabb3 {
         }
         Some(t_min)
     }
+
+    #[inline]
+    fn intersects_ray_interval(
+        &self,
+        origin: [f64; 3],
+        inv_dir: [f64; 3],
+        t_min_in: f64,
+        t_max_in: f64,
+    ) -> Option<f64> {
+        let mut t_min = t_min_in;
+        let mut t_max = t_max_in;
+        for k in 0..3 {
+            let t0 = (self.min[k] - origin[k]) * inv_dir[k];
+            let t1 = (self.max[k] - origin[k]) * inv_dir[k];
+            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            t_min = t_min.max(lo);
+            t_max = t_max.min(hi);
+            if t_max < t_min {
+                return None;
+            }
+        }
+        Some(t_min)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +253,9 @@ impl SceneBvh {
                 ) else {
                     continue;
                 };
+                if !is_finite3(p0) || !is_finite3(p1) || !is_finite3(p2) {
+                    continue;
+                }
                 tris_for_box.push([p0, p1, p2]);
 
                 let geo_normal = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 0.0, 1.0]);
@@ -247,6 +292,9 @@ impl SceneBvh {
                     ) else {
                         continue;
                     };
+                    if !is_finite3(a) || !is_finite3(b) {
+                        continue;
+                    }
                     edges_for_box.push((a, b));
                     let centroid = scale3(add3(a, b), 0.5);
                     primitives.push(BvhPrimitive {
@@ -266,6 +314,9 @@ impl SceneBvh {
                 let Some(&pos) = body.mesh.welded_positions.get(v_idx) else {
                     continue;
                 };
+                if !is_finite3(pos) {
+                    continue;
+                }
                 primitives.push(BvhPrimitive {
                     aabb: Aabb3::from_points(&[pos]),
                     centroid: pos,
@@ -306,6 +357,201 @@ impl SceneBvh {
         self.primitives.len()
     }
 
+    /// Finds the closest surface triangle intersection along ray `(origin, dir)` within `[t_min, t_max]`.
+    ///
+    /// Uses exact Möller-Trumbore intersection with ordered BVH pruning and barycentric interpolation
+    /// of [`BvhTriangle::corner_normals`] for smooth `shading_normal`.
+    pub fn closest_hit(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        t_min: f64,
+        t_max: f64,
+    ) -> Option<RayHit> {
+        if self.nodes.is_empty()
+            || !is_finite3(origin)
+            || !is_finite3(dir)
+            || !t_min.is_finite()
+            || t_max.is_nan()
+            || t_max < t_min
+            || dot3(dir, dir) <= 1e-24
+        {
+            return None;
+        }
+
+        let inv_dir = safe_inv_dir(dir);
+        let mut t_best = t_max;
+        let t_root = self.nodes[0]
+            .aabb
+            .intersects_ray_interval(origin, inv_dir, t_min, t_best)?;
+
+        let mut best: Option<(BvhTriangle, f64, f64, f64)> = None;
+        let mut stack = [(0usize, 0.0_f64); 128];
+        let mut sp = 1usize;
+        stack[0] = (0usize, t_root);
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, t_entry) = stack[sp];
+            if t_entry > t_best {
+                continue;
+            }
+            let node = self.nodes[node_idx];
+            if node.is_leaf {
+                let start = node.first_or_left as usize;
+                let end = start + node.right_or_count as usize;
+                for prim in &self.primitives[start..end] {
+                    if let PrimKind::Triangle(tri) = prim.kind
+                        && let Some((t, u, v_bary)) = ray_triangle_intersect(origin, dir, tri.v)
+                        && t >= t_min
+                        && t < t_best
+                    {
+                        t_best = t;
+                        best = Some((tri, t, u, v_bary));
+                    }
+                }
+            } else {
+                let left = node.first_or_left as usize;
+                let right = node.right_or_count as usize;
+                let hit_l = self.nodes[left]
+                    .aabb
+                    .intersects_ray_interval(origin, inv_dir, t_min, t_best);
+                let hit_r = self.nodes[right]
+                    .aabb
+                    .intersects_ray_interval(origin, inv_dir, t_min, t_best);
+                match (hit_l, hit_r) {
+                    (Some(tl), Some(tr)) => {
+                        if tl < tr {
+                            if sp < stack.len() {
+                                stack[sp] = (right, tr);
+                                sp += 1;
+                            }
+                            if sp < stack.len() {
+                                stack[sp] = (left, tl);
+                                sp += 1;
+                            }
+                        } else {
+                            if sp < stack.len() {
+                                stack[sp] = (left, tl);
+                                sp += 1;
+                            }
+                            if sp < stack.len() {
+                                stack[sp] = (right, tr);
+                                sp += 1;
+                            }
+                        }
+                    }
+                    (Some(tl), None) => {
+                        if sp < stack.len() {
+                            stack[sp] = (left, tl);
+                            sp += 1;
+                        }
+                    }
+                    (None, Some(tr)) => {
+                        if sp < stack.len() {
+                            stack[sp] = (right, tr);
+                            sp += 1;
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+
+        let (tri, t, u, v_bary) = best?;
+        let point = add3(origin, scale3(dir, t));
+        let raw_shading = interpolate_shading_normal(&tri, u, v_bary);
+        let front_face = dot3(dir, tri.normal) < 0.0;
+        let geometric_normal = if front_face {
+            tri.normal
+        } else {
+            scale3(tri.normal, -1.0)
+        };
+        let shading_normal = if front_face {
+            raw_shading
+        } else {
+            scale3(raw_shading, -1.0)
+        };
+        Some(RayHit {
+            body_id: tri.body_id,
+            face_id: tri.face_id,
+            t,
+            point,
+            geometric_normal,
+            shading_normal,
+            front_face,
+        })
+    }
+
+    /// Returns `true` if any surface triangle intersects ray `(origin, dir)` within `[t_min, t_max]`.
+    ///
+    /// Terminates immediately on the first hit for fast shadow and ambient-occlusion queries.
+    pub fn any_hit(&self, origin: [f64; 3], dir: [f64; 3], t_min: f64, t_max: f64) -> bool {
+        if self.nodes.is_empty()
+            || !is_finite3(origin)
+            || !is_finite3(dir)
+            || !t_min.is_finite()
+            || t_max.is_nan()
+            || t_max < t_min
+            || dot3(dir, dir) <= 1e-24
+        {
+            return false;
+        }
+
+        let inv_dir = safe_inv_dir(dir);
+        if self.nodes[0]
+            .aabb
+            .intersects_ray_interval(origin, inv_dir, t_min, t_max)
+            .is_none()
+        {
+            return false;
+        }
+
+        let mut stack = [0usize; 128];
+        let mut sp = 1usize;
+        stack[0] = 0usize;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp]];
+            if node.is_leaf {
+                let start = node.first_or_left as usize;
+                let end = start + node.right_or_count as usize;
+                for prim in &self.primitives[start..end] {
+                    if let PrimKind::Triangle(tri) = prim.kind
+                        && let Some((t, _, _)) = ray_triangle_intersect(origin, dir, tri.v)
+                        && t >= t_min
+                        && t <= t_max
+                    {
+                        return true;
+                    }
+                }
+            } else {
+                let left = node.first_or_left as usize;
+                let right = node.right_or_count as usize;
+                if self.nodes[right]
+                    .aabb
+                    .intersects_ray_interval(origin, inv_dir, t_min, t_max)
+                    .is_some()
+                    && sp < stack.len()
+                {
+                    stack[sp] = right;
+                    sp += 1;
+                }
+                if self.nodes[left]
+                    .aabb
+                    .intersects_ray_interval(origin, inv_dir, t_min, t_max)
+                    .is_some()
+                    && sp < stack.len()
+                {
+                    stack[sp] = left;
+                    sp += 1;
+                }
+            }
+        }
+        false
+    }
+
     /// Casts a ray `(origin, dir)` and returns all hits sorted for "Select Other" cycling,
     /// prioritizing `Vertex > Edge > Face` within screen tolerance `(edge_tol, vertex_tol)`.
     pub fn pick_ray(
@@ -335,23 +581,7 @@ impl SceneBvh {
         };
         let pad = edge_tol.max(vertex_tol);
 
-        let inv_dir = [
-            if unit_dir[0].abs() > 1e-30 {
-                1.0 / unit_dir[0]
-            } else {
-                f64::copysign(1e30, unit_dir[0])
-            },
-            if unit_dir[1].abs() > 1e-30 {
-                1.0 / unit_dir[1]
-            } else {
-                f64::copysign(1e30, unit_dir[1])
-            },
-            if unit_dir[2].abs() > 1e-30 {
-                1.0 / unit_dir[2]
-            } else {
-                f64::copysign(1e30, unit_dir[2])
-            },
-        ];
+        let inv_dir = safe_inv_dir(unit_dir);
 
         let mut raw_hits: Vec<(PickHit, f64)> = Vec::new();
         let mut stack = Vec::with_capacity(64);
@@ -376,15 +606,7 @@ impl SceneBvh {
                                 ray_triangle_intersect(origin, unit_dir, tri.v)
                             {
                                 let pt = add3(origin, scale3(unit_dir, t));
-                                let w = 1.0 - u - v_bary;
-                                let interp_n = add3(
-                                    add3(
-                                        scale3(tri.corner_normals[0], w),
-                                        scale3(tri.corner_normals[1], u),
-                                    ),
-                                    scale3(tri.corner_normals[2], v_bary),
-                                );
-                                let shading_normal = normalize_or(interp_n, tri.normal);
+                                let shading_normal = interpolate_shading_normal(&tri, u, v_bary);
                                 raw_hits.push((
                                     PickHit {
                                         body_id: tri.body_id,
@@ -624,6 +846,40 @@ where
         }
     }
     left
+}
+
+#[inline]
+fn interpolate_shading_normal(tri: &BvhTriangle, u: f64, v_bary: f64) -> [f64; 3] {
+    let w = 1.0 - u - v_bary;
+    let interp_n = add3(
+        add3(
+            scale3(tri.corner_normals[0], w),
+            scale3(tri.corner_normals[1], u),
+        ),
+        scale3(tri.corner_normals[2], v_bary),
+    );
+    normalize_or(interp_n, tri.normal)
+}
+
+#[inline]
+fn safe_inv_dir(dir: [f64; 3]) -> [f64; 3] {
+    [
+        if dir[0].abs() > 1e-30 {
+            1.0 / dir[0]
+        } else {
+            f64::copysign(1e30, dir[0])
+        },
+        if dir[1].abs() > 1e-30 {
+            1.0 / dir[1]
+        } else {
+            f64::copysign(1e30, dir[1])
+        },
+        if dir[2].abs() > 1e-30 {
+            1.0 / dir[2]
+        } else {
+            f64::copysign(1e30, dir[2])
+        },
+    ]
 }
 
 fn ray_triangle_intersect(
@@ -1091,6 +1347,49 @@ mod tests {
         );
         // Geometric normal remains a valid unit vector.
         assert!((norm3(hit_a.normal) - 1.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn bvh_closest_hit_and_any_hit_respect_intervals_and_orientation() -> Result<(), ViewError> {
+        let mut model = BrepModel::new();
+        let box_s = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(1),
+            "UnitBox",
+            &model,
+            box_s,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+        let bvh = SceneBvh::build(&scene);
+
+        // Outside ray hitting +Z top face at z = 10 from z = 25 (t = 15).
+        let hit = bvh
+            .closest_hit([5.0, 5.0, 25.0], [0.0, 0.0, -1.0], 1e-4, 100.0)
+            .ok_or(ViewError::EmptyScene)?;
+        assert_eq!(hit.body_id, BodyId(1));
+        assert!((hit.t - 15.0).abs() < 1e-6);
+        assert!(hit.front_face);
+        assert!((hit.geometric_normal[2] - 1.0).abs() < 1e-6);
+        assert!((hit.shading_normal[2] - 1.0).abs() < 1e-6);
+
+        // Interval excluding t = 15 returns None / false.
+        assert!(
+            bvh.closest_hit([5.0, 5.0, 25.0], [0.0, 0.0, -1.0], 1e-4, 10.0)
+                .is_none()
+        );
+        assert!(!bvh.any_hit([5.0, 5.0, 25.0], [0.0, 0.0, -1.0], 1e-4, 10.0));
+        assert!(bvh.any_hit([5.0, 5.0, 25.0], [0.0, 0.0, -1.0], 1e-4, 20.0));
+
+        // Inside ray hitting +Z top face from below: front_face == false, normal flipped inward (-Z).
+        let inside = bvh
+            .closest_hit([5.0, 5.0, 5.0], [0.0, 0.0, 1.0], 1e-4, 100.0)
+            .ok_or(ViewError::EmptyScene)?;
+        assert!(!inside.front_face);
+        assert!((inside.t - 5.0).abs() < 1e-6);
+        assert!((inside.geometric_normal[2] + 1.0).abs() < 1e-6);
         Ok(())
     }
 }

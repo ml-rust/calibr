@@ -343,6 +343,21 @@ pub struct SpaceMouseDelta {
     pub rz: f64,
 }
 
+#[inline]
+const fn default_focal_length_mm() -> f64 {
+    50.0
+}
+
+#[inline]
+const fn default_f_stop() -> f64 {
+    0.0
+}
+
+#[inline]
+const fn default_focus_distance_mm() -> f64 {
+    0.0
+}
+
 /// Double-precision 3D CAD orbit camera with Relative-To-Eye (RTE) `f32` matrix export.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OrbitCamera {
@@ -362,6 +377,15 @@ pub struct OrbitCamera {
     pub far: f64,
     /// Active projection mode (`Perspective` or `Orthographic`).
     pub projection: ProjectionMode,
+    /// Equivalent 35mm full-frame (36x24 mm sensor) focal length in millimeters.
+    #[serde(default = "default_focal_length_mm")]
+    pub focal_length_mm: f64,
+    /// Thin-lens aperture f-number (`0.0` = pinhole / infinite depth of field).
+    #[serde(default = "default_f_stop")]
+    pub f_stop: f64,
+    /// Focus plane distance from eye in millimeters (`<= 0.0` auto-focuses on `|target - eye|`).
+    #[serde(default = "default_focus_distance_mm")]
+    pub focus_distance_mm: f64,
 }
 
 impl Default for OrbitCamera {
@@ -376,6 +400,9 @@ impl Default for OrbitCamera {
             near: 0.1,
             far: 10_000.0,
             projection: ProjectionMode::Perspective,
+            focal_length_mm: default_focal_length_mm(),
+            f_stop: default_f_stop(),
+            focus_distance_mm: default_focus_distance_mm(),
         }
     }
 }
@@ -699,6 +726,71 @@ impl OrbitCamera {
         ]
     }
 
+    /// Sets the 35mm full-frame equivalent focal length in millimeters, clamping to `[12.0, 200.0]`,
+    /// and updates `fov_y` for a 24 mm vertical sensor height.
+    #[inline]
+    pub fn set_focal_length_mm(&mut self, focal_mm: f64) {
+        let clamped = if focal_mm.is_finite() {
+            focal_mm.clamp(12.0, 200.0)
+        } else {
+            default_focal_length_mm()
+        };
+        self.focal_length_mm = clamped;
+        self.fov_y = 2.0 * (12.0 / clamped).atan();
+    }
+
+    /// Computes a world-space thin-lens depth-of-field ray `(origin, unit_dir)` at normalized
+    /// device coordinates `(ndc_x, ndc_y)` using Shirley-Chiu concentric disk mapping on
+    /// `(lens_u, lens_v)` in `[0.0, 1.0]^2`.
+    ///
+    /// Falls back to [`OrbitCamera::screen_ray`] when `f_stop <= 0.0` or in orthographic mode.
+    pub fn thin_lens_ray(
+        &self,
+        ndc_x: f64,
+        ndc_y: f64,
+        aspect: f64,
+        lens_u: f64,
+        lens_v: f64,
+    ) -> ([f64; 3], [f64; 3]) {
+        let (pinhole_origin, pinhole_dir) = self.screen_ray(ndc_x, ndc_y, aspect);
+        if self.projection != ProjectionMode::Perspective
+            || !self.f_stop.is_finite()
+            || self.f_stop <= 0.0
+        {
+            return (pinhole_origin, pinhole_dir);
+        }
+
+        let focal_mm = if self.focal_length_mm.is_finite() && self.focal_length_mm > 0.0 {
+            self.focal_length_mm
+        } else {
+            default_focal_length_mm()
+        };
+        let aperture_radius = (focal_mm / self.f_stop) * 0.5;
+        if !aperture_radius.is_finite() {
+            return (pinhole_origin, pinhole_dir);
+        }
+        let focus_dist = if self.focus_distance_mm.is_finite() && self.focus_distance_mm > 0.0 {
+            self.focus_distance_mm
+        } else {
+            norm3(sub3(self.target, self.eye)).max(1e-3)
+        };
+
+        let (s, u, f) = self.basis();
+        let cos_view = dot3(pinhole_dir, f).max(1e-6);
+        let p_focus = add3(pinhole_origin, scale3(pinhole_dir, focus_dist / cos_view));
+
+        let (dx, dy) = concentric_sample_disk(lens_u, lens_v);
+        let lens_origin = add3(
+            pinhole_origin,
+            add3(
+                scale3(s, dx * aperture_radius),
+                scale3(u, dy * aperture_radius),
+            ),
+        );
+        let dir = normalize_or(sub3(p_focus, lens_origin), pinhole_dir);
+        (lens_origin, dir)
+    }
+
     /// Computes the world-space picking ray `(origin, unit_dir)` at normalized device
     /// coordinates `(ndc_x, ndc_y)` in `[-1.0, 1.0]^2` for viewport aspect `aspect`.
     pub fn screen_ray(&self, ndc_x: f64, ndc_y: f64, aspect: f64) -> ([f64; 3], [f64; 3]) {
@@ -800,6 +892,34 @@ impl OrbitCamera {
             ProjectionMode::Orthographic => self.ortho_half_height.max(1e-6),
         }
     }
+}
+
+#[inline]
+fn concentric_sample_disk(u: f64, v: f64) -> (f64, f64) {
+    let u_off =
+        2.0 * (if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }) - 1.0;
+    let v_off =
+        2.0 * (if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }) - 1.0;
+    if u_off == 0.0 && v_off == 0.0 {
+        return (0.0, 0.0);
+    }
+    let (r, theta) = if u_off.abs() > v_off.abs() {
+        (u_off, std::f64::consts::FRAC_PI_4 * (v_off / u_off))
+    } else {
+        (
+            v_off,
+            std::f64::consts::FRAC_PI_2 - std::f64::consts::FRAC_PI_4 * (u_off / v_off),
+        )
+    };
+    (r * theta.cos(), r * theta.sin())
 }
 
 #[inline]
@@ -1106,6 +1226,57 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn focal_length_and_thin_lens_ray_converge_on_focus_plane() -> Result<(), ViewError> {
+        let mut cam = OrbitCamera::default();
+        assert!((cam.focal_length_mm - 50.0).abs() < 1e-12);
+        assert_eq!(cam.f_stop, 0.0);
+        assert_eq!(cam.focus_distance_mm, 0.0);
+
+        cam.set_focal_length_mm(85.0);
+        assert!((cam.focal_length_mm - 85.0).abs() < 1e-12);
+        assert!((cam.fov_y - 2.0 * (12.0 / 85.0_f64).atan()).abs() < 1e-12);
+
+        cam.set_focal_length_mm(5.0);
+        assert!((cam.focal_length_mm - 12.0).abs() < 1e-12);
+        cam.set_focal_length_mm(500.0);
+        assert!((cam.focal_length_mm - 200.0).abs() < 1e-12);
+
+        // Pinhole fallback when f_stop == 0.0.
+        cam.set_focal_length_mm(50.0);
+        cam.f_stop = 0.0;
+        let pin = cam.screen_ray(0.25, -0.1, 1.5);
+        let thin_pin = cam.thin_lens_ray(0.25, -0.1, 1.5, 0.9, 0.1);
+        assert!(norm3(sub3(pin.0, thin_pin.0)) < 1e-12);
+        assert!(norm3(sub3(pin.1, thin_pin.1)) < 1e-12);
+
+        // With finite f-stop, all lens samples converge on the focus plane.
+        cam.eye = [0.0, -100.0, 0.0];
+        cam.target = [0.0, 0.0, 0.0];
+        cam.up = [0.0, 0.0, 1.0];
+        cam.f_stop = 2.0;
+        cam.focus_distance_mm = 0.0; // auto-focuses at 100 mm
+        cam.validate()?;
+
+        let (p_orig, p_dir) = cam.screen_ray(0.2, 0.15, 1.0);
+        let (_, _, fwd) = cam.basis();
+        let expected_focus = add3(p_orig, scale3(p_dir, 100.0 / dot3(p_dir, fwd)));
+
+        for &(u, v) in &[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.25, 0.75)] {
+            let (l_orig, l_dir) = cam.thin_lens_ray(0.2, 0.15, 1.0, u, v);
+            let offset = norm3(sub3(l_orig, cam.eye));
+            // Aperture radius = (50 / 2) * 0.5 = 12.5 mm.
+            assert!(offset > 0.0 && offset <= 12.5 + 1e-9);
+            let t = dot3(sub3(expected_focus, l_orig), fwd) / dot3(l_dir, fwd);
+            let hit_focus = add3(l_orig, scale3(l_dir, t));
+            assert!(
+                norm3(sub3(hit_focus, expected_focus)) < 1e-9,
+                "lens ray did not converge to focus point"
+            );
         }
         Ok(())
     }

@@ -67,6 +67,31 @@ pub enum DiffHighlight {
     Removed,
 }
 
+#[inline]
+const fn default_ior() -> f32 {
+    1.5
+}
+
+#[inline]
+const fn default_transmission() -> f32 {
+    0.0
+}
+
+#[inline]
+const fn default_clearcoat() -> f32 {
+    0.0
+}
+
+#[inline]
+const fn default_clearcoat_roughness() -> f32 {
+    0.1
+}
+
+#[inline]
+const fn default_anisotropy() -> f32 {
+    0.0
+}
+
 /// Physically based surface appearance parameters for engineering materials.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DisplayMaterial {
@@ -78,6 +103,21 @@ pub struct DisplayMaterial {
     pub roughness: f32,
     /// Surface opacity in `[0.0, 1.0]` (`< 1.0` enables translucent X-ray rendering).
     pub opacity: f32,
+    /// Index of refraction for dielectric Fresnel reflectance and transmission (default `1.5`).
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    /// Dielectric light transmission factor in `[0.0, 1.0]` (default `0.0`).
+    #[serde(default = "default_transmission")]
+    pub transmission: f32,
+    /// Clearcoat dielectric top-layer weight in `[0.0, 1.0]` (default `0.0`).
+    #[serde(default = "default_clearcoat")]
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat layer in `[0.0, 1.0]` (default `0.1`).
+    #[serde(default = "default_clearcoat_roughness")]
+    pub clearcoat_roughness: f32,
+    /// Surface specular anisotropy in `[-1.0, 1.0]` (default `0.0`).
+    #[serde(default = "default_anisotropy")]
+    pub anisotropy: f32,
 }
 
 impl DisplayMaterial {
@@ -89,6 +129,11 @@ impl DisplayMaterial {
             metallic: 0.85,
             roughness: 0.32,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -100,6 +145,11 @@ impl DisplayMaterial {
             metallic: 0.88,
             roughness: 0.38,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -111,6 +161,11 @@ impl DisplayMaterial {
             metallic: 0.90,
             roughness: 0.30,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -122,6 +177,11 @@ impl DisplayMaterial {
             metallic: 0.72,
             roughness: 0.34,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -133,6 +193,11 @@ impl DisplayMaterial {
             metallic: 0.60,
             roughness: 0.42,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -144,6 +209,11 @@ impl DisplayMaterial {
             metallic: 0.45,
             roughness: 0.68,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -155,6 +225,11 @@ impl DisplayMaterial {
             metallic: 0.0,
             roughness: 0.30,
             opacity: 1.0,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
         }
     }
 
@@ -166,6 +241,43 @@ impl DisplayMaterial {
             metallic: 0.05,
             roughness: 0.35,
             opacity: 0.28,
+            ior: default_ior(),
+            transmission: default_transmission(),
+            clearcoat: default_clearcoat(),
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
+        }
+    }
+
+    /// Optically clear crown glass preset (`ior = 1.52`, `transmission = 0.92`, `roughness = 0.02`).
+    #[inline]
+    pub const fn clear_glass() -> Self {
+        Self {
+            base_rgb: [0.98, 0.99, 1.0],
+            metallic: 0.0,
+            roughness: 0.02,
+            opacity: 1.0,
+            ior: 1.52,
+            transmission: 0.92,
+            clearcoat: 0.0,
+            clearcoat_roughness: default_clearcoat_roughness(),
+            anisotropy: default_anisotropy(),
+        }
+    }
+
+    /// Glossy metallic red automotive clearcoat paint preset (`clearcoat = 0.9`, `clearcoat_roughness = 0.04`).
+    #[inline]
+    pub const fn car_paint_red() -> Self {
+        Self {
+            base_rgb: [0.78, 0.06, 0.08],
+            metallic: 0.35,
+            roughness: 0.28,
+            opacity: 1.0,
+            ior: default_ior(),
+            transmission: 0.0,
+            clearcoat: 0.9,
+            clearcoat_roughness: 0.04,
+            anisotropy: default_anisotropy(),
         }
     }
 }

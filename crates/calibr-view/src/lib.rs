@@ -9,6 +9,7 @@ pub mod gizmo;
 pub mod gpu;
 pub mod measure;
 pub mod overlay;
+pub mod pathtrace;
 pub mod pbr;
 pub mod raster;
 pub mod scene;
@@ -16,7 +17,7 @@ pub mod section;
 pub mod theme;
 pub mod uniforms;
 
-pub use bvh::{BvhTriangle, PickEntity, PickHit, SceneBvh};
+pub use bvh::{BvhTriangle, PickEntity, PickHit, RayHit, SceneBvh};
 pub use camera::{
     NavAction, NavBindings, NavChord, NavModifiers, NavMouseButton, NavPreset, OrbitCamera,
     ProjectionMode, SpaceMouseDelta, StandardView,
@@ -35,6 +36,7 @@ pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
 };
 pub use overlay::{BadgeKind, OverlayPrimitive, OverlayScene, build_curvature_comb_lines};
+pub use pathtrace::{PathTraceConfig, PathTraceEnv, ProgressivePathTracer, dielectric_f0};
 pub use pbr::{
     HdriEnvironment, aces_tonemap, aces_tonemap_channel, apply_screen_space_ao,
     eval_cook_torrance_brdf, eval_cook_torrance_pbr, fresnel_schlick, fresnel_schlick_roughness,

@@ -8,11 +8,12 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::{Key, ModifiersState, NamedKey};
 use dioxus_native::winit::window::Window;
 
+use crate::components::icons::CadIcon;
 use crate::components::inspector::Inspector;
 use crate::components::sidebar::Sidebar;
 use crate::components::start_hub::StartHub;
 use crate::components::status_bar::StatusBar;
-use crate::components::tool_strip::ToolStrip;
+use crate::components::tool_strip::{ToolStrip, execute_toolbar_action};
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::Viewport;
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
@@ -286,6 +287,7 @@ fn GlobalShortcutsHost() -> Element {
             }
             let mods = *modifiers.read();
             let ctrl = mods.control_key() || mods.meta_key();
+            let alt = mods.alt_key();
             let shift = mods.shift_key();
             let input_focused = state.read().text_input_focused;
 
@@ -425,6 +427,48 @@ fn GlobalShortcutsHost() -> Element {
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("k") => {
                     state.write().toggle_command_palette();
                 }
+                Key::Character(ch)
+                    if !ctrl && !alt && !input_focused && ch.eq_ignore_ascii_case("o") =>
+                {
+                    let mut app = state.write();
+                    if app.active_profile == WorkspaceProfile::Direct {
+                        app.active_tool = Some(CadIcon::OffsetFace);
+                        app.start_direct_edit();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                }
+                Key::Character(ch)
+                    if !ctrl
+                        && !alt
+                        && !input_focused
+                        && matches!(
+                            ch.as_bytes(),
+                            [b'e'
+                                | b'E'
+                                | b'b'
+                                | b'B'
+                                | b'f'
+                                | b'F'
+                                | b'c'
+                                | b'C'
+                                | b'q'
+                                | b'Q'
+                                | b'x'
+                                | b'X'
+                                | b'k'
+                                | b'K']
+                        ) =>
+                {
+                    let mut app = state.write();
+                    if let Some((label, icon)) =
+                        match_toolbar_shortcut(ch.as_str(), app.active_profile)
+                    {
+                        if let Err(err) = execute_toolbar_action(&mut app, label, icon) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                }
                 Key::Character(ch) if !ctrl && !input_focused && ch.eq_ignore_ascii_case("h") => {
                     let mut app = state.write();
                     if app.active_profile == WorkspaceProfile::Maker {
@@ -470,4 +514,21 @@ fn GlobalShortcutsHost() -> Element {
     });
 
     rsx! {}
+}
+
+fn match_toolbar_shortcut(ch: &str, profile: WorkspaceProfile) -> Option<(&'static str, CadIcon)> {
+    match (ch.as_bytes(), profile) {
+        ([b'e' | b'E'], WorkspaceProfile::Direct | WorkspaceProfile::Mcad) => {
+            Some(("Extrude", CadIcon::Extrude))
+        }
+        ([b'b' | b'B'], WorkspaceProfile::Direct) => Some(("Bevel", CadIcon::Fillet)),
+        ([b'f' | b'F'], WorkspaceProfile::Mcad) => Some(("Fillet", CadIcon::Fillet)),
+        ([b'c' | b'C'], WorkspaceProfile::Direct | WorkspaceProfile::Mcad) => {
+            Some(("Chamfer", CadIcon::Chamfer))
+        }
+        ([b'q' | b'Q'], WorkspaceProfile::Direct) => Some(("Boolean", CadIcon::CutExtrude)),
+        ([b'x' | b'X'], WorkspaceProfile::Direct) => Some(("Delete + Heal", CadIcon::DeleteFace)),
+        ([b'k' | b'K'], WorkspaceProfile::Direct) => Some(("Knife", CadIcon::Trim)),
+        _ => None,
+    }
 }

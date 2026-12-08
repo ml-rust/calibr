@@ -92,7 +92,7 @@ pub fn TopBar() -> Element {
                     } else {
                         "profile-pill active"
                     },
-                    title: "Switch Workspace Profile (MCAD / Maker / Drafting 2D / Sim/CAM / Viz)",
+                    title: "Switch Workspace Profile (MCAD / Direct / Maker / Drafting 2D / Sim/CAM / Viz)",
                     onclick: move |_| {
                         let mut app = state.write();
                         app.cycle_profile();

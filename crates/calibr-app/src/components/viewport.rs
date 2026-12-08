@@ -63,6 +63,8 @@ fn mode_pill_label(
 ) -> String {
     if workspace == WorkspaceMode::Drawing {
         "Drawing · ISO A3".to_string()
+    } else if profile == WorkspaceProfile::Direct {
+        "Direct · B-Rep".to_string()
     } else if profile == WorkspaceProfile::Maker {
         "Maker · Shapes".to_string()
     } else if shading == ShadingMode::RealisticPbr {

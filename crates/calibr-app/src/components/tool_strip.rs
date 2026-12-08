@@ -17,6 +17,58 @@ pub struct ToolSpec {
     pub flyout: bool,
 }
 
+const DIRECT_TOOLS: &[&[ToolSpec]] = &[
+    &[
+        ToolSpec {
+            icon: CadIcon::Extrude,
+            label: "Extrude",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Fillet,
+            label: "Bevel",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::Chamfer,
+            label: "Chamfer",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::OffsetFace,
+            label: "Offset",
+            flyout: false,
+        },
+    ],
+    &[
+        ToolSpec {
+            icon: CadIcon::CutExtrude,
+            label: "Boolean",
+            flyout: true,
+        },
+        ToolSpec {
+            icon: CadIcon::Trim,
+            label: "Knife",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::MoveFace,
+            label: "Replace Face",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::DeleteFace,
+            label: "Delete + Heal",
+            flyout: false,
+        },
+        ToolSpec {
+            icon: CadIcon::MoveFace,
+            label: "Draft",
+            flyout: false,
+        },
+    ],
+];
+
 const MAKER_TOOLS: &[&[ToolSpec]] = &[
     &[
         ToolSpec {
@@ -271,6 +323,7 @@ pub fn tools_for_profile_and_workspace(
 ) -> &'static [&'static [ToolSpec]] {
     match profile {
         WorkspaceProfile::Mcad => tools_for_workspace(mode),
+        WorkspaceProfile::Direct => DIRECT_TOOLS,
         WorkspaceProfile::Maker => MAKER_TOOLS,
         WorkspaceProfile::Drafting2d => DRAFTING_2D_TOOLS,
         WorkspaceProfile::SimCam => SIM_CAM_TOOLS,
@@ -661,7 +714,7 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
     }
 }
 
-/// Dispatches any Row 2 toolbar button across all 5 profiles and 7 workspace modes into a real
+/// Dispatches any Row 2 toolbar button across all 6 profiles and 8 workspace modes into a real
 /// [`StudioState`] mutation or evaluation action.
 ///
 /// # Errors
@@ -715,7 +768,7 @@ pub fn execute_toolbar_action(
                 let _ = app.append_hole_feature(8.0)?;
             }
         }
-        "Fillet" | "Round" => {
+        "Fillet" | "Round" | "Bevel" => {
             if is_2d {
                 app.sketch_fillet_2d(3.0)?;
             } else {
@@ -734,8 +787,23 @@ pub fn execute_toolbar_action(
         "Mirror" => {
             let _ = app.append_mirror_feature()?;
         }
+        "Boolean" => {
+            let _ = app.group_maker_selection()?;
+        }
+        "Draft" => {
+            let _ = app.append_draft_feature(2.0)?;
+        }
         "Direct Edit" => {
             app.start_direct_edit();
+        }
+        "Knife" => {
+            app.start_direct_edit_op("KnifeImprint", "Sketch / Edge Imprint");
+        }
+        "Replace Face" => {
+            app.start_direct_edit_op("ReplaceFace", "Target Surface");
+        }
+        "Delete + Heal" => {
+            app.start_direct_edit_op("DeleteFace", "Remove + Heal");
         }
         "STEP" | "STEP Heal" => {
             app.file_prompt = Some(crate::state::FilePromptState {
@@ -834,7 +902,11 @@ pub fn execute_toolbar_action(
             }
         }
         "Offset" => {
-            app.sketch_offset(4.0)?;
+            if app.active_profile == WorkspaceProfile::Direct && !is_2d {
+                app.start_direct_edit_op("OffsetFace", "+2.00 mm (Normal)");
+            } else {
+                app.sketch_offset(4.0)?;
+            }
         }
         "Constraint" => {
             app.sketch_add_constraint()?;
@@ -1030,9 +1102,20 @@ mod tests {
 
         assert_eq!(
             seen_sets.len(),
-            5,
-            "all 5 profiles must produce distinct filtered tool strips"
+            6,
+            "all 6 profiles must produce distinct filtered tool strips"
         );
+
+        let direct = visible_tool_labels(WorkspaceProfile::Direct, WorkspaceMode::Part);
+        assert!(direct.contains(&"Extrude"));
+        assert!(direct.contains(&"Bevel"));
+        assert!(direct.contains(&"Chamfer"));
+        assert!(direct.contains(&"Offset"));
+        assert!(direct.contains(&"Boolean"));
+        assert!(direct.contains(&"Knife"));
+        assert!(direct.contains(&"Replace Face"));
+        assert!(direct.contains(&"Delete + Heal"));
+        assert!(direct.contains(&"Draft"));
 
         let maker = visible_tool_labels(WorkspaceProfile::Maker, WorkspaceMode::Part);
         assert!(maker.contains(&"Add"));

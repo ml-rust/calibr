@@ -177,6 +177,8 @@ pub enum WorkspaceProfile {
     /// Full parametric mechanical CAD workbench (default).
     #[default]
     Mcad,
+    /// Plasticity-style direct solid and face modeling with right-drag navigation and single-key shortcuts.
+    Direct,
     /// Direct solid/hole primitive assembly for fast maker modeling.
     Maker,
     /// Planar 2D drafting with command bar, OSNAP, Ortho, and paper-space sheets.
@@ -188,9 +190,10 @@ pub enum WorkspaceProfile {
 }
 
 impl WorkspaceProfile {
-    /// All 5 workspace profiles in canonical selector order.
-    pub const ALL: [Self; 5] = [
+    /// All 6 workspace profiles in canonical selector order.
+    pub const ALL: [Self; 6] = [
         Self::Mcad,
+        Self::Direct,
         Self::Maker,
         Self::Drafting2d,
         Self::SimCam,
@@ -202,6 +205,7 @@ impl WorkspaceProfile {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Mcad => "MCAD",
+            Self::Direct => "Direct",
             Self::Maker => "Maker",
             Self::Drafting2d => "Drafting 2D",
             Self::SimCam => "Sim/CAM",
@@ -213,7 +217,8 @@ impl WorkspaceProfile {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
-            Self::Mcad => Self::Maker,
+            Self::Mcad => Self::Direct,
+            Self::Direct => Self::Maker,
             Self::Maker => Self::Drafting2d,
             Self::Drafting2d => Self::SimCam,
             Self::SimCam => Self::Viz,
@@ -226,7 +231,7 @@ impl WorkspaceProfile {
     pub const fn default_nav_preset(self) -> NavPreset {
         match self {
             Self::Mcad => NavPreset::Calibr,
-            Self::Maker => NavPreset::RightDrag,
+            Self::Direct | Self::Maker => NavPreset::RightDrag,
             Self::Drafting2d => NavPreset::ShiftMiddleOrbit,
             Self::SimCam => NavPreset::ClassicCad,
             Self::Viz => NavPreset::AltLeftOrbit,
@@ -2021,7 +2026,7 @@ pub struct StudioState {
     pub baseline_doc: CstDocument,
     /// Active workspace tab (`Part`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`).
     pub workspace: WorkspaceMode,
-    /// Active workflow profile (`Mcad`, `Maker`, `Drafting2d`, `SimCam`, `Viz`).
+    /// Active workflow profile (`Mcad`, `Direct`, `Maker`, `Drafting2d`, `SimCam`, `Viz`).
     pub active_profile: WorkspaceProfile,
     /// Object snap toggle (`F3`) for 2D drafting and sketching.
     pub osnap_enabled: bool,
@@ -4815,6 +4820,32 @@ impl StudioState {
 
     /// Activates Direct Edit mode with a world-space triad anchor and `DirectEdit` inspector panel.
     pub fn start_direct_edit(&mut self) {
+        self.activate_direct_edit(
+            "Direct Face Edit".to_string(),
+            "OffsetFace",
+            "+2.00 mm (Normal)",
+            "Direct Edit triad active on top face".to_string(),
+        );
+    }
+
+    /// Activates Direct Edit mode for a named operation (`OffsetFace`, `KnifeImprint`,
+    /// `ReplaceFace`, `DeleteFace`, `MoveFace`) with a world-space triad anchor and inspector.
+    pub fn start_direct_edit_op(&mut self, op_name: &str, delta_label: &str) {
+        self.activate_direct_edit(
+            format!("Direct Edit · {op_name}"),
+            op_name,
+            delta_label,
+            format!("Direct Edit active: {op_name}"),
+        );
+    }
+
+    fn activate_direct_edit(
+        &mut self,
+        title: String,
+        op_name: &str,
+        delta_label: &str,
+        toast: String,
+    ) {
         let (bmin, bmax) = self
             .scene
             .bounding_box()
@@ -4825,12 +4856,12 @@ impl StudioState {
             bmax[2],
         ]);
         self.inspector = InspectorPanel::DirectEdit {
-            title: "Direct Face Edit".to_string(),
-            op_name: "OffsetFace".to_string(),
-            delta_label: "+2.00 mm (Normal)".to_string(),
+            title,
+            op_name: op_name.to_string(),
+            delta_label: delta_label.to_string(),
             ptn_status: "All downstream PTN anchors preserved".to_string(),
         };
-        self.toast = Some((false, "Direct Edit triad active on top face".to_string()));
+        self.toast = Some((false, toast));
         self.bump_sketch_revision();
     }
 
@@ -6768,13 +6799,37 @@ impl StudioState {
                 let _ = self.append_extrude_feature(true)?;
                 Ok("Cut Extrude".to_string())
             }
-            "fillet edges" | "fillet" => {
+            "fillet edges" | "fillet" | "bevel / fillet" | "bevel" => {
                 let _ = self.append_fillet_feature(2.0)?;
                 Ok("Fillet Edges".to_string())
             }
             "chamfer edges" | "chamfer" => {
                 let _ = self.append_chamfer_feature(1.5)?;
                 Ok("Chamfer Edges".to_string())
+            }
+            "offset face" | "offset_face" => {
+                self.start_direct_edit_op("OffsetFace", "+2.00 mm (Normal)");
+                Ok("Offset Face".to_string())
+            }
+            "boolean" => {
+                let _ = self.group_maker_selection()?;
+                Ok("Boolean".to_string())
+            }
+            "knife imprint" | "knife" => {
+                self.start_direct_edit_op("KnifeImprint", "Sketch / Edge Imprint");
+                Ok("Knife Imprint".to_string())
+            }
+            "replace face" | "replace_face" => {
+                self.start_direct_edit_op("ReplaceFace", "Target Surface");
+                Ok("Replace Face".to_string())
+            }
+            "delete face + heal" | "delete_face" | "delete + heal" => {
+                self.start_direct_edit_op("DeleteFace", "Remove + Heal");
+                Ok("Delete Face + Heal".to_string())
+            }
+            "move / draft face" | "draft" => {
+                let _ = self.append_draft_feature(2.0)?;
+                Ok("Move / Draft Face".to_string())
             }
             "measure distance" | "measure" => {
                 let _ = self.run_live_measure();
@@ -7458,6 +7513,34 @@ impl StudioState {
                 ))
             }
             GizmoKind::TranslateAxisX | GizmoKind::TranslateAxisY | GizmoKind::TranslateAxisZ => {
+                if let Some(target_face) = drag.target_face
+                    && let Some(anchor) =
+                        self.resolve_face_ptn_anchor(drag.target_body, target_face)
+                {
+                    let (dx, dy, dz) = match drag.kind {
+                        GizmoKind::TranslateAxisX => (delta, 0.0, 0.0),
+                        GizmoKind::TranslateAxisY => (0.0, delta, 0.0),
+                        _ => (0.0, 0.0, delta),
+                    };
+                    let mut params = BTreeMap::new();
+                    params.insert("target".to_string(), anchor);
+                    params.insert(
+                        "delta".to_string(),
+                        format!("[{dx:.2} mm, {dy:.2} mm, {dz:.2} mm]"),
+                    );
+                    let mut decl =
+                        FeatureDecl::new(fid, "move_face", format!("MoveFace {}", fid.0))
+                            .with_deps(deps)
+                            .with_params(params);
+                    decl.body = Some(drag.target_body);
+                    return Some((
+                        CstPatch::single(PatchOp::InsertFeature {
+                            before: None,
+                            feature: Box::new(decl),
+                        }),
+                        format!("MoveFace [{dx:+.2}, {dy:+.2}, {dz:+.2}] mm"),
+                    ));
+                }
                 let target_param = match drag.kind {
                     GizmoKind::TranslateAxisX => "width",
                     GizmoKind::TranslateAxisY => "depth",
@@ -11096,6 +11179,37 @@ pub fn palette_items_for_profile(profile: WorkspaceProfile) -> Vec<CommandPalett
                 CadIcon::Section,
             ),
         ],
+        WorkspaceProfile::Direct => vec![
+            ("Extrude".to_string(), "E".to_string(), CadIcon::Extrude),
+            (
+                "Bevel / Fillet".to_string(),
+                "B".to_string(),
+                CadIcon::Fillet,
+            ),
+            ("Chamfer".to_string(), "C".to_string(), CadIcon::Chamfer),
+            (
+                "Offset Face".to_string(),
+                "O".to_string(),
+                CadIcon::OffsetFace,
+            ),
+            ("Boolean".to_string(), "Q".to_string(), CadIcon::CutExtrude),
+            ("Knife Imprint".to_string(), "K".to_string(), CadIcon::Trim),
+            (
+                "Replace Face".to_string(),
+                "".to_string(),
+                CadIcon::MoveFace,
+            ),
+            (
+                "Delete Face + Heal".to_string(),
+                "X".to_string(),
+                CadIcon::DeleteFace,
+            ),
+            (
+                "Move / Draft Face".to_string(),
+                "".to_string(),
+                CadIcon::MoveFace,
+            ),
+        ],
         WorkspaceProfile::Maker => vec![
             (
                 "Add Box Primitive".to_string(),
@@ -12988,6 +13102,89 @@ mod tests {
                 .is_some_and(|f| f.is_finite() && f > 0.0)
         );
         assert_eq!(state.sim_setup.last_probe, Some(probe));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_workspace_profile_defaults_palette_and_move_face_gizmo_patch() -> Result<(), AppError>
+    {
+        assert_eq!(WorkspaceProfile::Direct.label(), "Direct");
+        assert_eq!(
+            WorkspaceProfile::Direct.default_nav_preset(),
+            NavPreset::RightDrag
+        );
+        assert_eq!(WorkspaceProfile::ALL.len(), 6);
+        assert!(WorkspaceProfile::ALL.contains(&WorkspaceProfile::Direct));
+
+        let palette = palette_items_for_profile(WorkspaceProfile::Direct);
+        assert!(!palette.is_empty());
+        assert!(palette.iter().any(|(l, k, _)| l == "Extrude" && k == "E"));
+        assert!(
+            palette
+                .iter()
+                .any(|(l, k, _)| l == "Bevel / Fillet" && k == "B")
+        );
+        assert!(
+            palette
+                .iter()
+                .any(|(l, k, _)| l == "Knife Imprint" && k == "K")
+        );
+        assert!(
+            palette
+                .iter()
+                .any(|(l, k, _)| l == "Delete Face + Heal" && k == "X")
+        );
+
+        let mut state = StudioState::default();
+        state.set_profile(WorkspaceProfile::Direct);
+        assert_eq!(state.active_profile, WorkspaceProfile::Direct);
+        assert_eq!(state.nav_preset, NavPreset::RightDrag);
+
+        let _ = state.evaluate_and_sync_scene()?;
+        let (bid, fid) = {
+            let (&bid, body) = state
+                .scene
+                .bodies
+                .iter()
+                .next()
+                .ok_or_else(|| AppError::Render("missing evaluated body".to_string()))?;
+            let fid = body
+                .mesh
+                .triangle_faces
+                .iter()
+                .copied()
+                .find(|&f| state.resolve_face_ptn_anchor(bid, f).is_some())
+                .ok_or_else(|| AppError::Render("missing PTN face anchor".to_string()))?;
+            (bid, fid)
+        };
+        state.scene.selection.selected_faces.insert((bid, fid));
+        state.start_gizmo_drag_for_handle(10, GizmoKind::TranslateAxisX, [200.0, 200.0]);
+        if let Some(ref mut drag) = state.active_gizmo_drag {
+            drag.current_delta_mm = 6.5;
+        }
+        let drag = state
+            .active_gizmo_drag
+            .clone()
+            .ok_or_else(|| AppError::Render("missing active gizmo drag".to_string()))?;
+        let (patch, label) = state
+            .build_gizmo_patch(&drag)
+            .ok_or_else(|| AppError::Render("build_gizmo_patch returned None".to_string()))?;
+        assert!(label.contains("MoveFace"));
+        match patch.ops.first() {
+            Some(PatchOp::InsertFeature { feature, .. }) => {
+                assert_eq!(feature.kind, "move_face");
+                assert!(feature.params.contains_key("target"));
+                assert_eq!(
+                    feature.params.get("delta").map(String::as_str),
+                    Some("[6.50 mm, 0.00 mm, 0.00 mm]")
+                );
+            }
+            other => {
+                return Err(AppError::Render(format!(
+                    "expected InsertFeature(move_face), got {other:?}"
+                )));
+            }
+        }
         Ok(())
     }
 }

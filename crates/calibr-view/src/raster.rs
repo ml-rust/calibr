@@ -17,9 +17,13 @@ use crate::pbr::{
 };
 use crate::scene::{
     CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
-    DrawingViewRender, ScalarColorbar, SceneBody, ShadingMode,
+    DrawingViewRender, FeaPlotMode, FeaPostConfig, ScalarColorbar, SceneBody, ShadingMode,
+    colormap_fos, eval_fea_scalar_srgb, fea_colormap_srgb,
 };
-use crate::section::{SectionPlane, clip_triangle_against_planes, compute_section_cap_segments};
+use crate::section::{
+    SectionPlane, clip_triangle_against_planes_with_scalars, collect_section_scalar_samples,
+    compute_section_cap_segments, sample_section_scalar_idw,
+};
 use crate::theme::{
     ThemeMode, ThemePalette, linear_to_srgb_chan, relative_luminance, rgba_hex, srgb_to_linear,
 };
@@ -414,6 +418,8 @@ struct ShadeContext<'a> {
     fill_dir: [f64; 3],
     rim_dir: [f64; 3],
     pull_dir: [f64; 3],
+    zebra_axis: [f64; 3],
+    hidden_line_lin: [f32; 3],
 }
 
 /// Renders `scene` and optional 2D `overlay` into a deterministic [`RenderedFrame`].
@@ -440,6 +446,12 @@ pub fn render_scene(
     let fill_dir = normalize_or([-0.60, 0.50, 0.35], [0.0, 0.0, 1.0]);
     let rim_dir = normalize_or([-0.20, 0.80, 0.40], [0.0, 0.0, 1.0]);
     let pull_dir = normalize_or(scene.effective_pull_direction(), [0.0, 0.0, 1.0]);
+    let zebra_axis = normalize_or([0.28, 0.48, 0.83], [0.0, 0.0, 1.0]);
+    let hidden_line_lin = srgb_to_linear([
+        palette.hidden_line_fill[0],
+        palette.hidden_line_fill[1],
+        palette.hidden_line_fill[2],
+    ]);
     let active_planes = scene.section.active_planes();
 
     // 1. Opaque and translucent solid shading passes.
@@ -469,6 +481,8 @@ pub fn render_scene(
                     fill_dir,
                     rim_dir,
                     pull_dir,
+                    zebra_axis,
+                    hidden_line_lin,
                 };
                 rasterize_body_triangles(&ctx, body_planes, is_translucent, &mut fb);
             }
@@ -494,6 +508,7 @@ pub fn render_scene(
                 if scene.section.show_caps {
                     rasterize_section_cap(
                         scene,
+                        body,
                         &palette,
                         plane,
                         &active_planes,
@@ -553,12 +568,17 @@ pub fn render_scene(
     } else {
         palette.cut
     };
+    let mut other_planes = Vec::with_capacity(active_planes.len());
+    let mut cached_p_idx = usize::MAX;
     for (p_idx, a, b) in all_cap_segments {
-        let mut other_planes = Vec::with_capacity(active_planes.len().saturating_sub(1));
-        for (idx, &pl) in active_planes.iter().enumerate() {
-            if idx != p_idx {
-                other_planes.push(pl);
+        if p_idx != cached_p_idx {
+            other_planes.clear();
+            for (idx, &pl) in active_planes.iter().enumerate() {
+                if idx != p_idx {
+                    other_planes.push(pl);
+                }
             }
+            cached_p_idx = p_idx;
         }
         let _ = draw_3d_clipped_edge(
             &a,
@@ -591,7 +611,13 @@ pub fn render_scene(
         draw_viewcube(scene, &palette, &mut fb);
     }
     if let Some(legend) = &scene.scalar_legend {
-        draw_scalar_colorbar(legend, scene.theme, scene.show_viewcube, &mut fb);
+        draw_scalar_colorbar(
+            legend,
+            &scene.fea_post,
+            scene.theme,
+            scene.show_viewcube,
+            &mut fb,
+        );
     }
 
     Ok(fb.downsample(config.width, config.height))
@@ -618,14 +644,18 @@ fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
     let mut counts = vec![0usize; n_verts];
 
     for (tri_idx, &[ia, ib, ic]) in body.mesh.welded_triangles.iter().enumerate() {
-        let ns = body.mesh.face_normals[tri_idx];
+        let Some(&ns) = body.mesh.face_normals.get(tri_idx) else {
+            continue;
+        };
         for (vi, n) in [ia, ib, ic].into_iter().zip(ns) {
-            normal_sum[vi] = add3(normal_sum[vi], n);
-            counts[vi] += 1;
+            if let (Some(nsum), Some(cnt)) = (normal_sum.get_mut(vi), counts.get_mut(vi)) {
+                *nsum = add3(*nsum, n);
+                *cnt += 1;
+            }
         }
     }
 
-    let mut avg_n = vec![[0.0_f64; 3]; n_verts];
+    let mut avg_n = vec![[0.0_f64, 0.0, 1.0]; n_verts];
     for ((avg, &sum), &cnt) in avg_n.iter_mut().zip(normal_sum.iter()).zip(counts.iter()) {
         if cnt > 0 {
             *avg = normalize_or(sum, [0.0, 0.0, 1.0]);
@@ -634,15 +664,20 @@ fn compute_vertex_curvature_proxy(body: &SceneBody) -> Vec<f32> {
 
     let mut tri_curv = vec![0.0_f32; body.mesh.welded_triangles.len()];
     for (tri_idx, &[ia, ib, ic]) in body.mesh.welded_triangles.iter().enumerate() {
-        let ns = body.mesh.face_normals[tri_idx];
-        let pa = body.mesh.welded_positions[ia];
-        let pb = body.mesh.welded_positions[ib];
-        let pc = body.mesh.welded_positions[ic];
+        let (Some(&ns), Some(&pa), Some(&pb), Some(&pc), Some(&na), Some(&nb), Some(&nc)) = (
+            body.mesh.face_normals.get(tri_idx),
+            body.mesh.welded_positions.get(ia),
+            body.mesh.welded_positions.get(ib),
+            body.mesh.welded_positions.get(ic),
+            avg_n.get(ia),
+            avg_n.get(ib),
+            avg_n.get(ic),
+        ) else {
+            continue;
+        };
         let perim = (norm3(sub3(pb, pa)) + norm3(sub3(pc, pb)) + norm3(sub3(pa, pc))).max(1e-6);
         let d_n = norm3(sub3(ns[1], ns[0])) + norm3(sub3(ns[2], ns[1])) + norm3(sub3(ns[0], ns[2]));
-        let d_avg = norm3(sub3(avg_n[ib], avg_n[ia]))
-            + norm3(sub3(avg_n[ic], avg_n[ib]))
-            + norm3(sub3(avg_n[ia], avg_n[ic]));
+        let d_avg = norm3(sub3(nb, na)) + norm3(sub3(nc, nb)) + norm3(sub3(na, nc));
         tri_curv[tri_idx] = ((d_n.max(0.5 * d_avg) * 3.0) / perim) as f32;
     }
     tri_curv
@@ -660,15 +695,21 @@ fn rasterize_body_triangles(
         Vec::new()
     };
 
+    let mut near_tris = Vec::with_capacity(4);
+    let mut clip_poly = Vec::with_capacity(8);
+    let mut clip_out = Vec::with_capacity(8);
     let scalars = ctx.body.vertex_scalars.as_deref();
     for (tri_idx, &[ia, ib, ic]) in ctx.body.mesh.welded_triangles.iter().enumerate() {
-        let tri = [
-            ctx.body.mesh.welded_positions[ia],
-            ctx.body.mesh.welded_positions[ib],
-            ctx.body.mesh.welded_positions[ic],
-        ];
-        let nrm = ctx.body.mesh.face_normals[tri_idx];
-        let face_id = ctx.body.mesh.triangle_faces[tri_idx];
+        let (Some(&pa), Some(&pb), Some(&pc), Some(&nrm), Some(&face_id)) = (
+            ctx.body.mesh.welded_positions.get(ia),
+            ctx.body.mesh.welded_positions.get(ib),
+            ctx.body.mesh.welded_positions.get(ic),
+            ctx.body.mesh.face_normals.get(tri_idx),
+            ctx.body.mesh.triangle_faces.get(tri_idx),
+        ) else {
+            continue;
+        };
+        let tri = [pa, pb, pc];
         let curv = tri_curv.get(tri_idx).copied().unwrap_or(0.0);
         let tri_s = scalars.map_or([0.0_f32; 3], |arr| {
             [
@@ -678,13 +719,40 @@ fn rasterize_body_triangles(
             ]
         });
 
+        if ctx.scene.fea_post.iso_clip_enabled && scalars.is_some() {
+            let avg_s = (f64::from(tri_s[0]) + f64::from(tri_s[1]) + f64::from(tri_s[2])) / 3.0;
+            if avg_s < ctx.scene.fea_post.iso_clip_min || avg_s > ctx.scene.fea_post.iso_clip_max {
+                continue;
+            }
+        }
+
         if planes.is_empty() {
-            for clipped in &clip_tri_near_plane(tri, nrm, tri_s, &ctx.vp) {
+            clip_tri_near_plane_into(
+                tri,
+                nrm,
+                tri_s,
+                &ctx.vp,
+                &mut clip_poly,
+                &mut clip_out,
+                &mut near_tris,
+            );
+            for clipped in &near_tris {
                 rasterize_screen_tri(ctx, face_id, curv, translucent, clipped, fb);
             }
         } else {
-            for (s_tri, s_nrm) in clip_triangle_against_planes(tri, nrm, planes) {
-                for clipped in &clip_tri_near_plane(s_tri, s_nrm, tri_s, &ctx.vp) {
+            for (s_tri, s_nrm, s_scalars) in
+                clip_triangle_against_planes_with_scalars(tri, nrm, tri_s, planes)
+            {
+                clip_tri_near_plane_into(
+                    s_tri,
+                    s_nrm,
+                    s_scalars,
+                    &ctx.vp,
+                    &mut clip_poly,
+                    &mut clip_out,
+                    &mut near_tris,
+                );
+                for clipped in &near_tris {
                     rasterize_screen_tri(ctx, face_id, curv, translucent, clipped, fb);
                 }
             }
@@ -707,40 +775,43 @@ struct NearClippedTri {
     clip: [[f64; 4]; 3],
 }
 
-fn clip_tri_near_plane(
+fn clip_tri_near_plane_into(
     tri: [[f64; 3]; 3],
     nrm: [[f64; 3]; 3],
     scalars: [f32; 3],
     vp: &[[f64; 4]; 4],
-) -> Vec<NearClippedTri> {
-    let mut poly = vec![
-        ClipVert {
-            p: tri[0],
-            n: nrm[0],
-            s: scalars[0],
-            clip: mul_mat4_vec4(vp, [tri[0][0], tri[0][1], tri[0][2], 1.0]),
-        },
-        ClipVert {
-            p: tri[1],
-            n: nrm[1],
-            s: scalars[1],
-            clip: mul_mat4_vec4(vp, [tri[1][0], tri[1][1], tri[1][2], 1.0]),
-        },
-        ClipVert {
-            p: tri[2],
-            n: nrm[2],
-            s: scalars[2],
-            clip: mul_mat4_vec4(vp, [tri[2][0], tri[2][1], tri[2][2], 1.0]),
-        },
-    ];
+    poly: &mut Vec<ClipVert>,
+    out: &mut Vec<ClipVert>,
+    tris: &mut Vec<NearClippedTri>,
+) {
+    tris.clear();
+    poly.clear();
+    poly.push(ClipVert {
+        p: tri[0],
+        n: nrm[0],
+        s: scalars[0],
+        clip: mul_mat4_vec4(vp, [tri[0][0], tri[0][1], tri[0][2], 1.0]),
+    });
+    poly.push(ClipVert {
+        p: tri[1],
+        n: nrm[1],
+        s: scalars[1],
+        clip: mul_mat4_vec4(vp, [tri[1][0], tri[1][1], tri[1][2], 1.0]),
+    });
+    poly.push(ClipVert {
+        p: tri[2],
+        n: nrm[2],
+        s: scalars[2],
+        clip: mul_mat4_vec4(vp, [tri[2][0], tri[2][1], tri[2][2], 1.0]),
+    });
 
     // Clip successively against w_clip >= 1e-5 and z_clip >= 0.0.
     for pass in 0..2 {
         let len = poly.len();
         if len < 3 {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::with_capacity(len + 2);
+        out.clear();
         for i in 0..len {
             let a = poly[i];
             let b = poly[(i + 1) % len];
@@ -771,13 +842,12 @@ fn clip_tri_near_plane(
                 (false, false) => {}
             }
         }
-        poly = out;
+        std::mem::swap(poly, out);
     }
     if poly.len() < 3 {
-        return Vec::new();
+        return;
     }
 
-    let mut tris = Vec::with_capacity(poly.len() - 2);
     let v0 = poly[0];
     for i in 1..(poly.len() - 1) {
         let v1 = poly[i];
@@ -789,7 +859,6 @@ fn clip_tri_near_plane(
             clip: [v0.clip, v1.clip, v2.clip],
         });
     }
-    tris
 }
 
 #[inline]
@@ -864,6 +933,20 @@ fn rasterize_screen_tri(
             .selection
             .selected_faces
             .contains(&(ctx.body.id, face_id));
+    let sel_lin = is_selected.then(|| {
+        srgb_to_linear([
+            ctx.palette.select[0],
+            ctx.palette.select[1],
+            ctx.palette.select[2],
+        ])
+    });
+    let hov_lin = (!is_selected && is_hovered).then(|| {
+        srgb_to_linear([
+            ctx.palette.hover[0],
+            ctx.palette.hover[1],
+            ctx.palette.hover[2],
+        ])
+    });
 
     for py in min_y..=max_y {
         let fy = (py as f64) + 0.5;
@@ -908,15 +991,18 @@ fn rasterize_screen_tri(
                 n = scale3(n, -1.0);
             }
 
-            let mut lit = if let (Some(_), Some(legend)) = (
-                ctx.body.vertex_scalars.as_ref(),
-                ctx.scene.scalar_legend.as_ref(),
-            ) {
+            let mut lit = if ctx.body.vertex_scalars.is_some()
+                && (ctx.scene.scalar_legend.is_some()
+                    || ctx.scene.fea_post.plot_mode == FeaPlotMode::FactorOfSafety)
+            {
                 let scalar_val =
                     (b0 as f32) * tri.s[0] + (b1 as f32) * tri.s[1] + (b2 as f32) * tri.s[2];
-                let denom_s = (legend.max_val - legend.min_val).max(1e-6);
-                let t_s = ((scalar_val - legend.min_val) / denom_s).clamp(0.0, 1.0);
-                let base_lin = srgb_to_linear(fea_colormap_srgb(t_s));
+                let srgb = eval_fea_scalar_srgb(
+                    scalar_val,
+                    &ctx.scene.fea_post,
+                    ctx.scene.scalar_legend.as_ref(),
+                );
+                let base_lin = srgb_to_linear(srgb);
                 let ndotl = dot3(n, ctx.key_dir).max(0.0) as f32;
                 let fill = dot3(n, ctx.fill_dir).max(0.0) as f32;
                 let hemi = (0.5 + 0.5 * n[2]) as f32;
@@ -934,20 +1020,10 @@ fn rasterize_screen_tri(
             if ctx.scene.shading != ShadingMode::HiddenLine {
                 lit = apply_diff_tint(lit, ctx.body.diff_tag, ctx.palette);
                 lit = apply_diff_highlight(lit, ctx.body.diff_highlight);
-                if is_selected {
-                    let sel_lin = srgb_to_linear([
-                        ctx.palette.select[0],
-                        ctx.palette.select[1],
-                        ctx.palette.select[2],
-                    ]);
-                    lit = mix_rgb(lit, sel_lin, 0.36);
-                } else if is_hovered {
-                    let hov_lin = srgb_to_linear([
-                        ctx.palette.hover[0],
-                        ctx.palette.hover[1],
-                        ctx.palette.hover[2],
-                    ]);
-                    lit = mix_rgb(lit, hov_lin, 0.24);
+                if let Some(sel) = sel_lin {
+                    lit = mix_rgb(lit, sel, 0.36);
+                } else if let Some(hov) = hov_lin {
+                    lit = mix_rgb(lit, hov, 0.24);
                 }
             }
 
@@ -979,11 +1055,7 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
             shade_matte_pbr(ctx, &ctx.body.material, n, view_dir)
         }
         ShadingMode::HiddenLine => {
-            let base = srgb_to_linear([
-                ctx.palette.hidden_line_fill[0],
-                ctx.palette.hidden_line_fill[1],
-                ctx.palette.hidden_line_fill[2],
-            ]);
+            let base = ctx.hidden_line_lin;
             let ndotl = dot3(n, ctx.key_dir).max(0.0) as f32;
             let k = 0.92 + 0.08 * ndotl;
             [base[0] * k, base[1] * k, base[2] * k]
@@ -992,8 +1064,7 @@ fn shade_fragment(ctx: &ShadeContext<'_>, n: [f64; 3], view_dir: [f64; 3], curv:
             // Reflect view vector across surface normal for high-contrast continuity stripes.
             let v_dot_n = dot3(view_dir, n);
             let refl = sub3(scale3(n, 2.0 * v_dot_n), view_dir);
-            let axis = normalize_or([0.28, 0.48, 0.83], [0.0, 0.0, 1.0]);
-            let coord = dot3(refl, axis);
+            let coord = dot3(refl, ctx.zebra_axis);
             let freq = f64::from(ctx.scene.zebra_freq.max(1));
             let s = (coord * freq * std::f64::consts::PI).sin();
             let band = smoothstep_f32(-0.14, 0.14, s as f32);
@@ -1169,6 +1240,7 @@ fn curvature_ramp_srgb(t: f32) -> [f32; 3] {
 #[allow(clippy::too_many_arguments)]
 fn rasterize_section_cap(
     scene: &CadScene,
+    body: &SceneBody,
     palette: &ThemePalette,
     plane: &SectionPlane,
     all_planes: &[SectionPlane],
@@ -1235,6 +1307,15 @@ fn rasterize_section_cap(
     let shade = (0.34 + 0.30 * hemi + 0.52 * ndotl + 0.16 * ndot_fill).clamp(0.32, 1.08);
     let lit_cap = [cap_lin[0] * shade, cap_lin[1] * shade, cap_lin[2] * shade];
     let hatch_pitch = ((max_u - min_u).abs() / 18.0).max(0.5);
+    let fea_cap_samples = if scene.scalar_legend.is_some()
+        || scene.fea_post.plot_mode == FeaPlotMode::FactorOfSafety
+    {
+        body.vertex_scalars
+            .as_deref()
+            .map(|scalars| collect_section_scalar_samples(&body.mesh, scalars, plane))
+    } else {
+        None
+    };
 
     for py in min_y..=max_y {
         let ndc_y = 1.0 - 2.0 * (((py as f64) + 0.5) / (fb.sh as f64));
@@ -1273,7 +1354,26 @@ fn rasterize_section_cap(
                 continue;
             }
 
-            let mut col = lit_cap;
+            let mut col = if let Some(samples) = fea_cap_samples.as_deref()
+                && let Some(scalar_val) = sample_section_scalar_idw(p_hit, samples)
+            {
+                if scene.fea_post.iso_clip_enabled
+                    && (f64::from(scalar_val) < scene.fea_post.iso_clip_min
+                        || f64::from(scalar_val) > scene.fea_post.iso_clip_max)
+                {
+                    continue;
+                }
+                let srgb =
+                    eval_fea_scalar_srgb(scalar_val, &scene.fea_post, scene.scalar_legend.as_ref());
+                let base_lin = srgb_to_linear(srgb);
+                [
+                    base_lin[0] * shade,
+                    base_lin[1] * shade,
+                    base_lin[2] * shade,
+                ]
+            } else {
+                lit_cap
+            };
             if scene.section.hatch_caps {
                 let hatch_coord = if plane_idx.is_multiple_of(2) {
                     uv[0] + uv[1]
@@ -1505,8 +1605,12 @@ fn draw_body_occluded_edges(
         }
         let mut dash_offset_px = 0.0_f32;
         for pair in edge.vertex_indices.windows(2) {
-            let a = body.mesh.welded_positions[pair[0]];
-            let b = body.mesh.welded_positions[pair[1]];
+            let (Some(&a), Some(&b)) = (
+                body.mesh.welded_positions.get(pair[0]),
+                body.mesh.welded_positions.get(pair[1]),
+            ) else {
+                continue;
+            };
             if let Some(len_px) = draw_3d_clipped_edge(
                 &a,
                 &b,
@@ -1553,8 +1657,12 @@ fn draw_body_edges(
         }
 
         for pair in edge.vertex_indices.windows(2) {
-            let a = body.mesh.welded_positions[pair[0]];
-            let b = body.mesh.welded_positions[pair[1]];
+            let (Some(&a), Some(&b)) = (
+                body.mesh.welded_positions.get(pair[0]),
+                body.mesh.welded_positions.get(pair[1]),
+            ) else {
+                continue;
+            };
             if is_sel {
                 let _ = draw_3d_clipped_edge(
                     &a,
@@ -2436,32 +2544,6 @@ pub(crate) const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// Engineering FEA contour colormap (Deep Blue -> Cyan -> Green -> Yellow -> Orange -> Red).
-fn fea_colormap_srgb(t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    let stops: [(f32, [f32; 3]); 6] = [
-        (0.00, [0.11, 0.30, 0.85]),
-        (0.22, [0.02, 0.72, 0.83]),
-        (0.46, [0.13, 0.78, 0.38]),
-        (0.68, [0.98, 0.82, 0.10]),
-        (0.85, [0.98, 0.45, 0.09]),
-        (1.00, [0.92, 0.16, 0.16]),
-    ];
-    for w in stops.windows(2) {
-        let (t0, c0) = w[0];
-        let (t1, c1) = w[1];
-        if t <= t1 {
-            let u = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
-            return [
-                c0[0] + u * (c1[0] - c0[0]),
-                c0[1] + u * (c1[1] - c0[1]),
-                c0[2] + u * (c1[2] - c0[2]),
-            ];
-        }
-    }
-    stops[5].1
-}
-
 fn fill_rect_px(fb: &mut FrameBuffer, x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]) {
     let ss = fb.ss;
     let ix0 = ((x0 * ss).floor() as isize).max(0) as usize;
@@ -2508,6 +2590,7 @@ fn stroke_rect_px(
 
 fn draw_scalar_colorbar(
     legend: &ScalarColorbar,
+    fea_post: &FeaPostConfig,
     theme: ThemeMode,
     has_viewcube: bool,
     fb: &mut FrameBuffer,
@@ -2573,7 +2656,13 @@ fn draw_scalar_colorbar(
     let span_y = (iy1.saturating_sub(iy0)).max(1) as f32;
     for py in iy0..iy1 {
         let t = 1.0 - ((py - iy0) as f32) / span_y;
-        let col_lin = srgb_to_linear(fea_colormap_srgb(t));
+        let srgb = if fea_post.plot_mode == FeaPlotMode::FactorOfSafety {
+            let val = legend.min_val + t * (legend.max_val - legend.min_val);
+            colormap_fos(f64::from(val), fea_post.fos_threshold)
+        } else {
+            fea_colormap_srgb(t)
+        };
+        let col_lin = srgb_to_linear(srgb);
         for px in ix0..ix1 {
             fb.blend_pixel(px, py, col_lin, 1.0);
         }
@@ -2993,19 +3082,9 @@ fn draw_engineering_dim_lines<F: Fn([f64; 2]) -> [f32; 2]>(
         return;
     }
 
-    let dx = pb[0] - pa[0];
-    let dy = pb[1] - pa[1];
-    let len = dx.hypot(dy);
-    if len < 2.0 {
+    let Some((da, db, ux, uy, nx, ny, offset)) = linear_dim_endpoints(pa, pb, pd) else {
         return;
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let nx = -uy;
-    let ny = ux;
-    let offset = (pd[0] - pa[0]) * nx + (pd[1] - pa[1]) * ny;
-    let da = [pa[0] + nx * offset, pa[1] + ny * offset];
-    let db = [pb[0] + nx * offset, pb[1] + ny * offset];
+    };
 
     // Extension lines with small gap from object and overshoot past dim line.
     let sign = if offset >= 0.0 { 1.0_f32 } else { -1.0_f32 };
@@ -3079,19 +3158,9 @@ fn draw_engineering_dim_label<F: Fn([f64; 2]) -> [f32; 2]>(
         return;
     }
 
-    let dx = pb[0] - pa[0];
-    let dy = pb[1] - pa[1];
-    let len = dx.hypot(dy);
-    if len < 2.0 {
+    let Some((da, db, _, _, _, _, _)) = linear_dim_endpoints(pa, pb, pd) else {
         return;
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let nx = -uy;
-    let ny = ux;
-    let offset = (pd[0] - pa[0]) * nx + (pd[1] - pa[1]) * ny;
-    let da = [pa[0] + nx * offset, pa[1] + ny * offset];
-    let db = [pb[0] + nx * offset, pb[1] + ny * offset];
+    };
 
     // Centered label with #FFFFFF paper knockout box so dim line never strikes through text.
     let mid = [0.5 * (da[0] + db[0]), 0.5 * (da[1] + db[1])];
@@ -3106,6 +3175,25 @@ fn draw_engineering_dim_label<F: Fn([f64; 2]) -> [f32; 2]>(
         [1.0, 1.0, 1.0, 1.0],
     );
     draw_bitmap_text(&dim.label, [tx, ty], color, txt_scale, fb);
+}
+
+type LinearDimGeometry = ([f32; 2], [f32; 2], f32, f32, f32, f32, f32);
+
+fn linear_dim_endpoints(pa: [f32; 2], pb: [f32; 2], pd: [f32; 2]) -> Option<LinearDimGeometry> {
+    let dx = pb[0] - pa[0];
+    let dy = pb[1] - pa[1];
+    let len = dx.hypot(dy);
+    if len < 2.0 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let nx = -uy;
+    let ny = ux;
+    let offset = (pd[0] - pa[0]) * nx + (pd[1] - pa[1]) * ny;
+    let da = [pa[0] + nx * offset, pa[1] + ny * offset];
+    let db = [pb[0] + nx * offset, pb[1] + ny * offset];
+    Some((da, db, ux, uy, nx, ny, offset))
 }
 
 fn draw_iso_title_block(
@@ -3960,6 +4048,105 @@ mod tests {
         assert!(
             bb > bg.saturating_add(40) && bb > br.saturating_add(80),
             "expected -Z cavity face blue, got [{br}, {bg}, {bb}]"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fea_post_iso_clip_hides_out_of_range_triangles_and_fos_mode_renders() -> Result<(), ViewError>
+    {
+        let mut model = BrepModel::new();
+        let box_low = model.make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let box_high = model.make_box([20.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+
+        let mut scene = CadScene::new();
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+        scene.add_solid(
+            BodyId(1),
+            "LowStress",
+            &model,
+            box_low,
+            TessellationLod::Drag,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene.add_solid(
+            BodyId(2),
+            "HighStress",
+            &model,
+            box_high,
+            TessellationLod::Drag,
+            DisplayMaterial::aluminum(),
+        )?;
+
+        if let Some(b1) = scene.bodies.get_mut(&BodyId(1)) {
+            b1.vertex_scalars = Some(vec![0.5_f32; b1.mesh.welded_positions.len()]);
+        }
+        if let Some(b2) = scene.bodies.get_mut(&BodyId(2)) {
+            b2.vertex_scalars = Some(vec![5.0_f32; b2.mesh.welded_positions.len()]);
+        }
+        scene.scalar_legend = Some(ScalarColorbar {
+            title: "FOS".to_string(),
+            unit: "".to_string(),
+            min_val: 0.0,
+            max_val: 6.0,
+            safety_factor: Some(0.5),
+        });
+        scene.fea_post.plot_mode = FeaPlotMode::FactorOfSafety;
+        scene.fea_post.fos_threshold = 2.0;
+        scene
+            .camera
+            .snap_view(StandardView::Top, scene.bounding_box());
+
+        let cfg = RenderConfig {
+            width: 160,
+            height: 120,
+            supersample: 1,
+        };
+
+        // Without ISO clipping: LowStress (FOS=0.5 < 2.0) renders red, HighStress (FOS=5.0 >= 4.0) renders blue.
+        let full_frame = render_scene(&scene, None, &cfg)?;
+        let p_low = scene
+            .camera
+            .project_point([5.0, 5.0, 10.0], cfg.width, cfg.height)
+            .ok_or(ViewError::EmptyScene)?;
+        let p_high = scene
+            .camera
+            .project_point([25.0, 5.0, 10.0], cfg.width, cfg.height)
+            .ok_or(ViewError::EmptyScene)?;
+        let px_at = |frame: &RenderedFrame, x: f32, y: f32| -> [u8; 3] {
+            let idx = ((y.round() as usize) * (cfg.width as usize) + (x.round() as usize)) * 4;
+            [frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]]
+        };
+
+        let low_rgb = px_at(&full_frame, p_low[0], p_low[1]);
+        let high_rgb = px_at(&full_frame, p_high[0], p_high[1]);
+        assert!(
+            low_rgb[0] > low_rgb[1].saturating_add(60)
+                && low_rgb[0] > low_rgb[2].saturating_add(60),
+            "expected FOS < threshold to render red, got {low_rgb:?}"
+        );
+        assert!(
+            high_rgb[2] > high_rgb[0].saturating_add(60),
+            "expected FOS >= 2*threshold to render blue, got {high_rgb:?}"
+        );
+
+        // With ISO clipping [3.0, 10.0]: LowStress triangles are skipped, HighStress remains visible.
+        scene.fea_post.iso_clip_enabled = true;
+        scene.fea_post.iso_clip_min = 3.0;
+        scene.fea_post.iso_clip_max = 10.0;
+        let clipped_frame = render_scene(&scene, None, &cfg)?;
+        let bg_rgb = px_at(&clipped_frame, 2.0, p_low[1]);
+        let clipped_low_rgb = px_at(&clipped_frame, p_low[0], p_low[1]);
+        let clipped_high_rgb = px_at(&clipped_frame, p_high[0], p_high[1]);
+        assert_eq!(
+            clipped_low_rgb, bg_rgb,
+            "expected out-of-range ISO-clipped body to match background {bg_rgb:?}, got {clipped_low_rgb:?}"
+        );
+        assert!(
+            clipped_high_rgb[2] > clipped_high_rgb[0].saturating_add(60),
+            "expected in-range body to remain blue after ISO clip, got {clipped_high_rgb:?}"
         );
         Ok(())
     }

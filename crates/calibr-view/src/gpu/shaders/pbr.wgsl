@@ -144,6 +144,17 @@ fn fea_colormap_srgb(t_in: f32) -> vec3<f32> {
     return mix(vec3<f32>(0.98, 0.45, 0.09), vec3<f32>(0.92, 0.16, 0.16), u);
 }
 
+// Factor-of-safety colormap matching scene::colormap_fos (ratio = fos / threshold).
+fn fea_colormap_fos_srgb(ratio_in: f32) -> vec3<f32> {
+    let r = max(ratio_in, 0.0);
+    if (r < 1.0) {
+        return mix(vec3<f32>(0.92, 0.16, 0.16), vec3<f32>(0.96, 0.55, 0.12), clamp(r, 0.0, 1.0));
+    } else if (r < 2.0) {
+        return mix(vec3<f32>(0.95, 0.78, 0.14), vec3<f32>(0.18, 0.72, 0.36), clamp(r - 1.0, 0.0, 1.0));
+    }
+    return vec3<f32>(0.14, 0.58, 0.84);
+}
+
 fn lookup_body_style(body_id: u32) -> GpuBodyStyle {
     let n = arrayLength(&body_styles);
     for (var i: u32 = 0u; i < n; i = i + 1u) {
@@ -456,8 +467,9 @@ fn fs_main(in: SurfaceVertexOut) -> @location(0) vec4<f32> {
         }
         rgb = ramp * (0.65 + 0.35 * max(dot(n, key_dir), 0.0));
     } else if (has_fea_scalar) {
-        // Per-vertex FEA Von Mises scalar contour colormap with matte engineering lighting.
-        let cmap = fea_colormap_srgb(in.scalar_t);
+        // Per-vertex FEA scalar contour colormap (Von Mises or Factor of Safety) with matte lighting.
+        let is_fos = (frame.render_params.z & 1024u) != 0u;
+        let cmap = select(fea_colormap_srgb(in.scalar_t), fea_colormap_fos_srgb(in.scalar_t), is_fos);
         let hemi = 0.5 + 0.5 * n.z;
         let n_dot_l = max(dot(n, key_dir), 0.0);
         let fill_dir = normalize(vec3<f32>(-0.60, 0.50, 0.35));

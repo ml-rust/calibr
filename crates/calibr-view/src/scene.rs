@@ -9,7 +9,7 @@ use cadr::brep::{
 use calibr_model::BodyId;
 use serde::{Deserialize, Serialize};
 
-use crate::camera::OrbitCamera;
+use crate::camera::{OrbitCamera, dot3};
 use crate::error::ViewError;
 use crate::pbr::HdriEnvironment;
 use crate::section::SectionSet;
@@ -203,6 +203,140 @@ pub struct ScalarColorbar {
     pub safety_factor: Option<f32>,
 }
 
+/// FEA post-processing scalar plot mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FeaPlotMode {
+    /// Von Mises equivalent stress contour plot.
+    #[default]
+    VonMises,
+    /// Total displacement magnitude contour plot.
+    Displacement,
+    /// Safety factor plot mapped through [`colormap_fos`].
+    FactorOfSafety,
+    /// Maximum principal stress contour plot.
+    PrincipalMax,
+}
+
+/// SolidWorks-grade FEA post-processing configuration attached to [`CadScene`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FeaPostConfig {
+    /// Active FEA scalar plot mode.
+    pub plot_mode: FeaPlotMode,
+    /// Factor-of-safety threshold separating unsafe (`< threshold`) from marginal/safe regions.
+    pub fos_threshold: f64,
+    /// When `true`, skips triangles whose mean vertex scalar falls outside `[iso_clip_min, iso_clip_max]`.
+    pub iso_clip_enabled: bool,
+    /// Inclusive lower bound for ISO clipping.
+    pub iso_clip_min: f64,
+    /// Inclusive upper bound for ISO clipping.
+    pub iso_clip_max: f64,
+    /// Deformation exaggeration scale factor (`0.0` disables deformation).
+    pub deform_scale: f64,
+    /// Deformation animation phase in `0.0..=1.0`.
+    pub deform_phase: f64,
+}
+
+impl Default for FeaPostConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            plot_mode: FeaPlotMode::VonMises,
+            fos_threshold: 2.0,
+            iso_clip_enabled: false,
+            iso_clip_min: 0.0,
+            iso_clip_max: f64::INFINITY,
+            deform_scale: 0.0,
+            deform_phase: 1.0,
+        }
+    }
+}
+
+/// Maps a Factor of Safety value `fos` relative to `threshold` into an sRGB `[r, g, b]` color.
+///
+/// - `fos < threshold`: vivid red (`[0.92, 0.16, 0.16]`) to orange (`[0.96, 0.55, 0.12]`)
+/// - `threshold <= fos < 2.0 * threshold`: amber (`[0.95, 0.78, 0.14]`) to green (`[0.18, 0.72, 0.36]`)
+/// - `fos >= 2.0 * threshold`: cool teal/blue (`[0.14, 0.58, 0.84]`)
+#[inline]
+#[must_use]
+pub fn colormap_fos(fos: f64, threshold: f64) -> [f32; 3] {
+    if !fos.is_finite() {
+        return if fos.is_sign_positive() {
+            [0.14, 0.58, 0.84]
+        } else {
+            [0.92, 0.16, 0.16]
+        };
+    }
+    let thresh = if threshold.is_finite() && threshold > 1e-6 {
+        threshold
+    } else {
+        1.0
+    };
+    if fos < thresh {
+        let t = (fos / thresh).clamp(0.0, 1.0) as f32;
+        [
+            0.92 + t * (0.96 - 0.92),
+            0.16 + t * (0.55 - 0.16),
+            0.16 + t * (0.12 - 0.16),
+        ]
+    } else if fos < 2.0 * thresh {
+        let t = ((fos - thresh) / thresh).clamp(0.0, 1.0) as f32;
+        [
+            0.95 + t * (0.18 - 0.95),
+            0.78 + t * (0.72 - 0.78),
+            0.14 + t * (0.36 - 0.14),
+        ]
+    } else {
+        [0.14, 0.58, 0.84]
+    }
+}
+
+/// Engineering FEA contour colormap (Deep Blue -> Cyan -> Green -> Yellow -> Orange -> Red).
+#[inline]
+#[must_use]
+pub(crate) fn fea_colormap_srgb(t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let stops: [(f32, [f32; 3]); 6] = [
+        (0.00, [0.11, 0.30, 0.85]),
+        (0.22, [0.02, 0.72, 0.83]),
+        (0.46, [0.13, 0.78, 0.38]),
+        (0.68, [0.98, 0.82, 0.10]),
+        (0.85, [0.98, 0.45, 0.09]),
+        (1.00, [0.92, 0.16, 0.16]),
+    ];
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let u = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
+            return [
+                c0[0] + u * (c1[0] - c0[0]),
+                c0[1] + u * (c1[1] - c0[1]),
+                c0[2] + u * (c1[2] - c0[2]),
+            ];
+        }
+    }
+    stops[5].1
+}
+
+/// Evaluates the sRGB color for an FEA scalar value using `fea_post` mode and optional `legend`.
+#[inline]
+#[must_use]
+pub(crate) fn eval_fea_scalar_srgb(
+    scalar_val: f32,
+    fea_post: &FeaPostConfig,
+    legend: Option<&ScalarColorbar>,
+) -> [f32; 3] {
+    if fea_post.plot_mode == FeaPlotMode::FactorOfSafety {
+        colormap_fos(f64::from(scalar_val), fea_post.fos_threshold)
+    } else if let Some(legend) = legend {
+        let denom_s = (legend.max_val - legend.min_val).max(1e-6);
+        let t_s = ((scalar_val - legend.min_val) / denom_s).clamp(0.0, 1.0);
+        fea_colormap_srgb(t_s)
+    } else {
+        fea_colormap_srgb(scalar_val.clamp(0.0, 1.0))
+    }
+}
+
 /// Linear, diameter, or radius dimension drawn inside a 2D orthographic drawing view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawingDim2d {
@@ -378,6 +512,8 @@ pub struct CadScene {
     pub enable_ground_shadow: bool,
     /// Optional FEA scalar contour colorbar legend.
     pub scalar_legend: Option<ScalarColorbar>,
+    /// SolidWorks-grade FEA post-processing configuration (plot mode, FOS threshold, ISO clip, deformation).
+    pub fea_post: FeaPostConfig,
     /// Optional 2D orthographic multi-view engineering drawing sheet rendered in paper space.
     pub drawing_sheet: Option<DrawingSheetRender>,
     /// Optional 3D world-space overlay line segments (sketch, measure, load arrows, supports).
@@ -414,6 +550,7 @@ impl CadScene {
             enable_ssao: false,
             enable_ground_shadow: false,
             scalar_legend: None,
+            fea_post: FeaPostConfig::default(),
             drawing_sheet: None,
             overlays: Vec::new(),
         }
@@ -588,8 +725,11 @@ fn detect_open_boundary_edges(mesh: &TessellatedMesh) -> Vec<([f64; 3], [f64; 3]
 
     let mut out = Vec::new();
     for &(cnt, (u, v)) in edge_counts.values() {
-        if cnt == 1 {
-            out.push((mesh.welded_positions[u], mesh.welded_positions[v]));
+        if cnt == 1
+            && let (Some(&pa), Some(&pb)) =
+                (mesh.welded_positions.get(u), mesh.welded_positions.get(v))
+        {
+            out.push((pa, pb));
         }
     }
     out
@@ -694,8 +834,9 @@ fn tessellate_open_shell(
                 let (v0, v1) = ns.domain_v();
                 let nu = grid_steps;
                 let nv = grid_steps;
-                let mut grid_idx = vec![vec![0usize; nv + 1]; nu + 1];
-                let mut grid_nrm = vec![vec![[0.0_f64, 0.0, 1.0]; nv + 1]; nu + 1];
+                let stride = nv + 1;
+                let mut grid_idx = vec![0usize; (nu + 1) * stride];
+                let mut grid_nrm = vec![[0.0_f64, 0.0, 1.0]; (nu + 1) * stride];
 
                 for i in 0..=nu {
                     let u = u0 + ((i as f64) / (nu as f64)) * (u1 - u0);
@@ -703,21 +844,26 @@ fn tessellate_open_shell(
                         let v = v0 + ((j as f64) / (nv as f64)) * (v1 - v0);
                         let p = ns.eval(u, v).map_err(BrepError::from)?;
                         let n = face.face_normal_at(u, v);
-                        grid_idx[i][j] = weld_point(p, &mut welded_positions, &mut weld_map);
-                        grid_nrm[i][j] = n;
+                        let slot = i * stride + j;
+                        grid_idx[slot] = weld_point(p, &mut welded_positions, &mut weld_map);
+                        grid_nrm[slot] = n;
                     }
                 }
 
                 for i in 0..nu {
                     for j in 0..nv {
-                        let i00 = grid_idx[i][j];
-                        let i10 = grid_idx[i + 1][j];
-                        let i11 = grid_idx[i + 1][j + 1];
-                        let i01 = grid_idx[i][j + 1];
-                        let n00 = grid_nrm[i][j];
-                        let n10 = grid_nrm[i + 1][j];
-                        let n11 = grid_nrm[i + 1][j + 1];
-                        let n01 = grid_nrm[i][j + 1];
+                        let s00 = i * stride + j;
+                        let s10 = (i + 1) * stride + j;
+                        let s11 = s10 + 1;
+                        let s01 = s00 + 1;
+                        let i00 = grid_idx[s00];
+                        let i10 = grid_idx[s10];
+                        let i11 = grid_idx[s11];
+                        let i01 = grid_idx[s01];
+                        let n00 = grid_nrm[s00];
+                        let n10 = grid_nrm[s10];
+                        let n11 = grid_nrm[s11];
+                        let n01 = grid_nrm[s01];
 
                         if i00 != i10 && i10 != i11 && i11 != i00 {
                             if face.sense {
@@ -783,8 +929,9 @@ fn tessellate_open_shell(
                 {
                     let nu = grid_steps;
                     let nv = grid_steps;
-                    let mut grid_idx = vec![vec![0usize; nv + 1]; nu + 1];
-                    let mut grid_nrm = vec![vec![[0.0_f64, 0.0, 1.0]; nv + 1]; nu + 1];
+                    let stride = nv + 1;
+                    let mut grid_idx = vec![0usize; (nu + 1) * stride];
+                    let mut grid_nrm = vec![[0.0_f64, 0.0, 1.0]; (nu + 1) * stride];
 
                     for i in 0..=nu {
                         let u = u_min + ((i as f64) / (nu as f64)) * (u_max - u_min);
@@ -792,21 +939,26 @@ fn tessellate_open_shell(
                             let v = v_min + ((j as f64) / (nv as f64)) * (v_max - v_min);
                             let p = other_surf.eval(u, v);
                             let n = face.face_normal_at(u, v);
-                            grid_idx[i][j] = weld_point(p, &mut welded_positions, &mut weld_map);
-                            grid_nrm[i][j] = n;
+                            let slot = i * stride + j;
+                            grid_idx[slot] = weld_point(p, &mut welded_positions, &mut weld_map);
+                            grid_nrm[slot] = n;
                         }
                     }
 
                     for i in 0..nu {
                         for j in 0..nv {
-                            let i00 = grid_idx[i][j];
-                            let i10 = grid_idx[i + 1][j];
-                            let i11 = grid_idx[i + 1][j + 1];
-                            let i01 = grid_idx[i][j + 1];
-                            let n00 = grid_nrm[i][j];
-                            let n10 = grid_nrm[i + 1][j];
-                            let n11 = grid_nrm[i + 1][j + 1];
-                            let n01 = grid_nrm[i][j + 1];
+                            let s00 = i * stride + j;
+                            let s10 = (i + 1) * stride + j;
+                            let s11 = s10 + 1;
+                            let s01 = s00 + 1;
+                            let i00 = grid_idx[s00];
+                            let i10 = grid_idx[s10];
+                            let i11 = grid_idx[s11];
+                            let i01 = grid_idx[s01];
+                            let n00 = grid_nrm[s00];
+                            let n10 = grid_nrm[s10];
+                            let n11 = grid_nrm[s11];
+                            let n01 = grid_nrm[s01];
 
                             if i00 != i10 && i10 != i11 && i11 != i00 {
                                 welded_triangles.push([i00, i10, i11]);
@@ -924,8 +1076,8 @@ fn detect_seam_edges(mesh: &TessellatedMesh) -> BTreeSet<EdgeId> {
                 all_seam_segments = false;
                 break;
             };
-            let dot_u = n0_u[0] * n1_u[0] + n0_u[1] * n1_u[1] + n0_u[2] * n1_u[2];
-            let dot_v = n0_v[0] * n1_v[0] + n0_v[1] * n1_v[1] + n0_v[2] * n1_v[2];
+            let dot_u = dot3(n0_u, n1_u);
+            let dot_v = dot3(n0_v, n1_v);
             if dot_u < 0.999 || dot_v < 0.999 {
                 all_seam_segments = false;
                 break;
@@ -1095,5 +1247,30 @@ mod tests {
         assert!((comb[0].end[2] - 0.5).abs() < 1e-9);
         assert!((comb[2].end[2] - 1.7).abs() < 1e-9);
         Ok(())
+    }
+
+    #[test]
+    fn colormap_fos_maps_below_threshold_red_and_above_2x_blue() {
+        let thresh = 2.0;
+
+        let unsafe_low = colormap_fos(0.0, thresh);
+        assert!((unsafe_low[0] - 0.92).abs() < 1e-5);
+        assert!((unsafe_low[1] - 0.16).abs() < 1e-5);
+        assert!((unsafe_low[2] - 0.16).abs() < 1e-5);
+
+        let unsafe_mid = colormap_fos(1.0, thresh);
+        assert!(unsafe_mid[0] > 0.90 && unsafe_mid[1] > 0.30 && unsafe_mid[2] < 0.20);
+
+        let marginal = colormap_fos(2.0, thresh);
+        assert!((marginal[0] - 0.95).abs() < 1e-5);
+        assert!((marginal[1] - 0.78).abs() < 1e-5);
+
+        let safe_green = colormap_fos(3.8, thresh);
+        assert!(safe_green[1] > safe_green[0] && safe_green[1] > safe_green[2]);
+
+        let high_safe = colormap_fos(4.5, thresh);
+        assert!((high_safe[0] - 0.14).abs() < 1e-5);
+        assert!((high_safe[1] - 0.58).abs() < 1e-5);
+        assert!((high_safe[2] - 0.84).abs() < 1e-5);
     }
 }

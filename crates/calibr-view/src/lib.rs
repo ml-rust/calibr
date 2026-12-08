@@ -16,7 +16,7 @@ pub mod section;
 pub mod theme;
 pub mod uniforms;
 
-pub use bvh::{PickEntity, PickHit, SceneBvh};
+pub use bvh::{BvhTriangle, PickEntity, PickHit, SceneBvh};
 pub use camera::{
     NavAction, NavBindings, NavChord, NavModifiers, NavMouseButton, NavPreset, OrbitCamera,
     ProjectionMode, SpaceMouseDelta, StandardView,
@@ -44,8 +44,8 @@ pub use pbr::{
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
     CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
-    DrawingTitleBlock, DrawingViewRender, HoverState, OverlayLine3d, ScalarColorbar, SceneBody,
-    SelectionState, ShadingMode,
+    DrawingTitleBlock, DrawingViewRender, FeaPlotMode, FeaPostConfig, HoverState, OverlayLine3d,
+    ScalarColorbar, SceneBody, SelectionState, ShadingMode, colormap_fos,
 };
 pub use section::{
     ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,

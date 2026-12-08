@@ -10,8 +10,12 @@ use crate::camera::{
     OrbitCamera, ProjectionMode, dot3, normalize_or, orthonormal_basis, scale3, sub3,
 };
 use crate::overlay::{OverlayPrimitive, OverlayScene};
-use crate::scene::{CadScene, OverlayLine3d, ScalarColorbar};
-use crate::section::compute_section_cap_segments;
+use crate::scene::{
+    CadScene, FeaPlotMode, FeaPostConfig, OverlayLine3d, ScalarColorbar, eval_fea_scalar_srgb,
+};
+use crate::section::{
+    collect_section_scalar_samples, compute_section_cap_segments, sample_section_scalar_idw,
+};
 use crate::theme::{ThemeMode, ThemePalette};
 
 /// GPU vertex record uploaded for shaded B-Rep triangle meshes (`48` bytes).
@@ -288,6 +292,16 @@ pub fn build_section_cap_geometry(
                 continue;
             }
 
+            let fea_cap_samples = if scene.scalar_legend.is_some()
+                || scene.fea_post.plot_mode == FeaPlotMode::FactorOfSafety
+            {
+                body.vertex_scalars
+                    .as_deref()
+                    .map(|scalars| collect_section_scalar_samples(&body.mesh, scalars, plane))
+            } else {
+                None
+            };
+
             // Chain directed boundary segments into closed loops and ear-clip triangulate.
             let loops = chain_directed_segments(&segs);
             for lp in loops {
@@ -300,6 +314,18 @@ pub fn build_section_cap_geometry(
                     for idx in [i0, i1, i2] {
                         let p = lp[idx];
                         let uv = uv_pts[idx];
+                        let v_color = if let Some(samples) = fea_cap_samples.as_deref()
+                            && let Some(scalar_val) = sample_section_scalar_idw(p, samples)
+                        {
+                            let srgb = eval_fea_scalar_srgb(
+                                scalar_val,
+                                &scene.fea_post,
+                                scene.scalar_legend.as_ref(),
+                            );
+                            [srgb[0], srgb[1], srgb[2], 1.0]
+                        } else {
+                            cap_color
+                        };
                         cap_tris.push(GpuSectionCapVertex {
                             position: [
                                 (p[0] - rte_origin[0]) as f32,
@@ -308,7 +334,7 @@ pub fn build_section_cap_geometry(
                             ],
                             normal: n_f32,
                             uv_plane: [uv[0] as f32, uv[1] as f32],
-                            color: cap_color,
+                            color: v_color,
                             plane_idx: p_idx_u32,
                             hatch_pitch,
                         });
@@ -449,22 +475,7 @@ pub fn build_overlay_2d_geometry(
     }
 
     // 2. Corner triad, ViewCube wireframe badge, and FEA Scalar Colorbar Legend with 5x7 text.
-    if scene.show_triad {
-        append_corner_triad_2d(&mut quads, &scene.camera, width, height, theme);
-    }
-    if scene.show_viewcube {
-        append_viewcube_2d(&mut quads, &scene.camera, width, height, theme);
-    }
-    if let Some(legend) = scene.scalar_legend.as_ref() {
-        append_scalar_colorbar_2d(
-            &mut quads,
-            legend,
-            scene.show_viewcube,
-            width,
-            height,
-            theme,
-        );
-    }
+    append_scene_hud_2d(&mut quads, scene, &scene.camera, width, height, theme);
 
     (quads, lines)
 }
@@ -513,25 +524,37 @@ pub fn build_scene_overlays_gpu_with_rte(
 
     let mut verts_2d = Vec::new();
     if width > 0 && height > 0 {
-        if scene.show_triad {
-            append_corner_triad_2d(&mut verts_2d, camera, width, height, scene.theme);
-        }
-        if scene.show_viewcube {
-            append_viewcube_2d(&mut verts_2d, camera, width, height, scene.theme);
-        }
-        if let Some(legend) = scene.scalar_legend.as_ref() {
-            append_scalar_colorbar_2d(
-                &mut verts_2d,
-                legend,
-                scene.show_viewcube,
-                width,
-                height,
-                scene.theme,
-            );
-        }
+        append_scene_hud_2d(&mut verts_2d, scene, camera, width, height, scene.theme);
     }
 
     (verts_3d, verts_2d)
+}
+
+fn append_scene_hud_2d(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    scene: &CadScene,
+    camera: &OrbitCamera,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+) {
+    if scene.show_triad {
+        append_corner_triad_2d(quads, camera, width, height, theme);
+    }
+    if scene.show_viewcube {
+        append_viewcube_2d(quads, camera, width, height, theme);
+    }
+    if let Some(legend) = scene.scalar_legend.as_ref() {
+        append_scalar_colorbar_2d(
+            quads,
+            legend,
+            &scene.fea_post,
+            scene.show_viewcube,
+            width,
+            height,
+            theme,
+        );
+    }
 }
 
 fn append_corner_triad_2d(
@@ -703,6 +726,7 @@ fn append_viewcube_2d(
 fn append_scalar_colorbar_2d(
     quads: &mut Vec<GpuOverlayVertex2d>,
     legend: &ScalarColorbar,
+    fea_post: &FeaPostConfig,
     has_viewcube: bool,
     width: u32,
     height: u32,
@@ -763,25 +787,38 @@ fn append_scalar_colorbar_2d(
         };
     let bar_h = (bar_y1 - bar_y0).max(40.0);
     let white = [1.0_f32, 1.0, 1.0, 1.0];
+    let (top_t, bot_t) = if fea_post.plot_mode == FeaPlotMode::FactorOfSafety {
+        let thresh = if fea_post.fos_threshold.is_finite() && fea_post.fos_threshold > 1e-6 {
+            fea_post.fos_threshold as f32
+        } else {
+            1.0_f32
+        };
+        (
+            (legend.max_val / thresh).max(0.0),
+            (legend.min_val / thresh).max(0.0),
+        )
+    } else {
+        (1.0_f32, 0.0_f32)
+    };
     let tl = GpuOverlayVertex2d {
         pos_px: [bar_x0, bar_y0],
         color: white,
-        scalar_t: 1.0,
+        scalar_t: top_t,
     };
     let tr = GpuOverlayVertex2d {
         pos_px: [bar_x1, bar_y0],
         color: white,
-        scalar_t: 1.0,
+        scalar_t: top_t,
     };
     let br = GpuOverlayVertex2d {
         pos_px: [bar_x1, bar_y1],
         color: white,
-        scalar_t: 0.0,
+        scalar_t: bot_t,
     };
     let bl = GpuOverlayVertex2d {
         pos_px: [bar_x0, bar_y1],
         color: white,
-        scalar_t: 0.0,
+        scalar_t: bot_t,
     };
     quads.extend_from_slice(&[tl, tr, br, tl, br, bl]);
     push_2d_quad_outline(quads, bar_x0, bar_y0, bar_x1, bar_y1, 1.0, border_col);
@@ -1043,7 +1080,7 @@ fn ear_clip_polygon_2d(pts: &[[f64; 2]]) -> Vec<[usize; 3]> {
 
     let mut rem: Vec<usize> = (0..n).collect();
     let mut tris = Vec::with_capacity(n.saturating_sub(2));
-    let mut guard = n * n + 4;
+    let mut guard = n.saturating_mul(n).saturating_add(4);
 
     while rem.len() > 3 && guard > 0 {
         guard -= 1;

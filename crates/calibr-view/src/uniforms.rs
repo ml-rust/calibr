@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::camera::normalize_or;
 use crate::pbr::HdriEnvironment;
-use crate::scene::{CadScene, ShadingMode};
+use crate::scene::{CadScene, FeaPlotMode, ShadingMode};
 use crate::theme::{ThemeMode, ThemePalette};
 
 /// Bitflag indicating light studio theme in `FrameUniforms::render_params[2]`.
@@ -23,6 +23,8 @@ pub const FLAG_ENABLE_SSAO: u32 = 1 << 5;
 pub const FLAG_ENABLE_GROUND_SHADOW: u32 = 1 << 6;
 /// Bit shift for the 2-bit [`HdriEnvironment`] preset ID inside `FrameUniforms::render_params[2]`.
 pub const FLAG_HDRI_ENV_SHIFT: u32 = 8;
+/// Bitflag indicating [`FeaPlotMode::FactorOfSafety`] colormap is active in `FrameUniforms::render_params[2]`.
+pub const FLAG_FEA_FOS_MODE: u32 = 1 << 10;
 
 /// Per-body style bitflag indicating the entire body is selected.
 pub const BODY_FLAG_SELECTED: u32 = 1 << 0;
@@ -434,6 +436,9 @@ impl FrameUniforms {
             HdriEnvironment::HighContrastLab => 3_u32,
         };
         flags |= (hdri_u32 & 0x3) << FLAG_HDRI_ENV_SHIFT;
+        if scene.fea_post.plot_mode == FeaPlotMode::FactorOfSafety {
+            flags |= FLAG_FEA_FOS_MODE;
+        }
 
         let hover_body = scene
             .hover

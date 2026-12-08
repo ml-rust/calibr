@@ -45,10 +45,27 @@ pub struct PickHit {
     pub entity: PickEntity,
     /// Closest 3D world-space hit position.
     pub point: [f64; 3],
-    /// Outward surface or radial hit normal in 3D world space.
+    /// Geometric face normal (or radial/view normal for edges and vertices) in 3D world space.
     pub normal: [f64; 3],
+    /// Smooth shading normal interpolated from triangle corner normals (equals `normal` for edges and vertices).
+    pub shading_normal: [f64; 3],
     /// Ray parameter distance from ray origin.
     pub distance: f64,
+}
+
+/// Triangle primitive stored in [`SceneBvh`] with geometric and per-corner shading normals.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BvhTriangle {
+    /// Owning scene body identifier.
+    pub body_id: BodyId,
+    /// Owning topological face identifier.
+    pub face_id: FaceId,
+    /// World-space triangle corner positions `[p0, p1, p2]`.
+    pub v: [[f64; 3]; 3],
+    /// Geometric unit triangle normal.
+    pub normal: [f64; 3],
+    /// Per-corner shading normals `[n0, n1, n2]` from tessellation (falling back to `[normal; 3]`).
+    pub corner_normals: [[f64; 3]; 3],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -129,12 +146,7 @@ impl Aabb3 {
 
 #[derive(Debug, Clone)]
 enum PrimKind {
-    Triangle {
-        body_id: BodyId,
-        face_id: FaceId,
-        v: [[f64; 3]; 3],
-        normal: [f64; 3],
-    },
+    Triangle(BvhTriangle),
     EdgeSegment {
         body_id: BodyId,
         edge_id: EdgeId,
@@ -191,17 +203,23 @@ impl SceneBvh {
 
             let mut tris_for_box = Vec::with_capacity(body.mesh.welded_triangles.len());
             for (tri_idx, &[ia, ib, ic]) in body.mesh.welded_triangles.iter().enumerate() {
-                let p0 = body.mesh.welded_positions[ia];
-                let p1 = body.mesh.welded_positions[ib];
-                let p2 = body.mesh.welded_positions[ic];
+                let (Some(&p0), Some(&p1), Some(&p2), Some(&face_id)) = (
+                    body.mesh.welded_positions.get(ia),
+                    body.mesh.welded_positions.get(ib),
+                    body.mesh.welded_positions.get(ic),
+                    body.mesh.triangle_faces.get(tri_idx),
+                ) else {
+                    continue;
+                };
                 tris_for_box.push([p0, p1, p2]);
 
-                let face_id = body.mesh.triangle_faces[tri_idx];
-                let n_tri = body.mesh.face_normals[tri_idx];
-                let avg_n = normalize_or(
-                    add3(add3(n_tri[0], n_tri[1]), n_tri[2]),
-                    normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 0.0, 1.0]),
-                );
+                let geo_normal = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 0.0, 1.0]);
+                let corner_normals = body
+                    .mesh
+                    .face_normals
+                    .get(tri_idx)
+                    .copied()
+                    .unwrap_or([geo_normal; 3]);
                 let centroid = [
                     (p0[0] + p1[0] + p2[0]) / 3.0,
                     (p0[1] + p1[1] + p2[1]) / 3.0,
@@ -210,20 +228,25 @@ impl SceneBvh {
                 primitives.push(BvhPrimitive {
                     aabb: Aabb3::from_points(&[p0, p1, p2]),
                     centroid,
-                    kind: PrimKind::Triangle {
+                    kind: PrimKind::Triangle(BvhTriangle {
                         body_id,
                         face_id,
                         v: [p0, p1, p2],
-                        normal: avg_n,
-                    },
+                        normal: geo_normal,
+                        corner_normals,
+                    }),
                 });
             }
 
             let mut edges_for_box = Vec::new();
             for edge in &body.mesh.edges {
                 for pair in edge.vertex_indices.windows(2) {
-                    let a = body.mesh.welded_positions[pair[0]];
-                    let b = body.mesh.welded_positions[pair[1]];
+                    let (Some(&a), Some(&b)) = (
+                        body.mesh.welded_positions.get(pair[0]),
+                        body.mesh.welded_positions.get(pair[1]),
+                    ) else {
+                        continue;
+                    };
                     edges_for_box.push((a, b));
                     let centroid = scale3(add3(a, b), 0.5);
                     primitives.push(BvhPrimitive {
@@ -240,7 +263,9 @@ impl SceneBvh {
             }
 
             for (&vertex_id, &v_idx) in &body.mesh.vertices {
-                let pos = body.mesh.welded_positions[v_idx];
+                let Some(&pos) = body.mesh.welded_positions.get(v_idx) else {
+                    continue;
+                };
                 primitives.push(BvhPrimitive {
                     aabb: Aabb3::from_points(&[pos]),
                     centroid: pos,
@@ -346,20 +371,27 @@ impl SceneBvh {
                 let end = start + node.right_or_count as usize;
                 for prim in &self.primitives[start..end] {
                     match prim.kind {
-                        PrimKind::Triangle {
-                            body_id,
-                            face_id,
-                            v,
-                            normal,
-                        } => {
-                            if let Some(t) = ray_triangle_intersect(origin, unit_dir, v) {
+                        PrimKind::Triangle(tri) => {
+                            if let Some((t, u, v_bary)) =
+                                ray_triangle_intersect(origin, unit_dir, tri.v)
+                            {
                                 let pt = add3(origin, scale3(unit_dir, t));
+                                let w = 1.0 - u - v_bary;
+                                let interp_n = add3(
+                                    add3(
+                                        scale3(tri.corner_normals[0], w),
+                                        scale3(tri.corner_normals[1], u),
+                                    ),
+                                    scale3(tri.corner_normals[2], v_bary),
+                                );
+                                let shading_normal = normalize_or(interp_n, tri.normal);
                                 raw_hits.push((
                                     PickHit {
-                                        body_id,
-                                        entity: PickEntity::Face(face_id),
+                                        body_id: tri.body_id,
+                                        entity: PickEntity::Face(tri.face_id),
                                         point: pt,
-                                        normal,
+                                        normal: tri.normal,
+                                        shading_normal,
                                         distance: t,
                                     },
                                     0.0,
@@ -386,6 +418,7 @@ impl SceneBvh {
                                         entity: PickEntity::Edge(edge_id),
                                         point: seg_pt,
                                         normal: nrm,
+                                        shading_normal: nrm,
                                         distance: t_ray,
                                     },
                                     perp,
@@ -402,12 +435,14 @@ impl SceneBvh {
                                 let closest = add3(origin, scale3(unit_dir, t_ray));
                                 let perp = norm3(sub3(pos, closest));
                                 if perp <= vertex_tol {
+                                    let nrm = scale3(unit_dir, -1.0);
                                     raw_hits.push((
                                         PickHit {
                                             body_id,
                                             entity: PickEntity::Vertex(vertex_id),
                                             point: pos,
-                                            normal: scale3(unit_dir, -1.0),
+                                            normal: nrm,
+                                            shading_normal: nrm,
                                             distance: t_ray,
                                         },
                                         perp,
@@ -591,7 +626,11 @@ where
     left
 }
 
-fn ray_triangle_intersect(origin: [f64; 3], dir: [f64; 3], v: [[f64; 3]; 3]) -> Option<f64> {
+fn ray_triangle_intersect(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    v: [[f64; 3]; 3],
+) -> Option<(f64, f64, f64)> {
     let e1 = sub3(v[1], v[0]);
     let e2 = sub3(v[2], v[0]);
     let pvec = cross3(dir, e2);
@@ -612,7 +651,7 @@ fn ray_triangle_intersect(origin: [f64; 3], dir: [f64; 3], v: [[f64; 3]; 3]) -> 
     }
     let t = dot3(e2, qvec) * inv_det;
     if t >= 0.0 && t.is_finite() {
-        Some(t)
+        Some((t, u, v_bary))
     } else {
         None
     }
@@ -678,7 +717,7 @@ fn dedup_and_sort_hits(raw: Vec<(PickHit, f64)>, cluster_tol: f64) -> Vec<PickHi
 
     let mut best_vertices: BTreeMap<(BodyId, VertexId), (PickHit, f64)> = BTreeMap::new();
     let mut best_edges: BTreeMap<(BodyId, EdgeId), (PickHit, f64)> = BTreeMap::new();
-    let mut face_hits: Vec<PickHit> = Vec::new();
+    let mut face_hits: BTreeMap<(BodyId, FaceId), Vec<PickHit>> = BTreeMap::new();
 
     for (hit, perp) in raw {
         match hit.entity {
@@ -703,13 +742,12 @@ fn dedup_and_sort_hits(raw: Vec<(PickHit, f64)>, cluster_tol: f64) -> Vec<PickHi
                     .or_insert((hit, perp));
             }
             PickEntity::Face(fid) => {
-                let is_dup = face_hits.iter().any(|existing| {
-                    existing.body_id == hit.body_id
-                        && existing.entity == PickEntity::Face(fid)
-                        && (existing.distance - hit.distance).abs() <= 1e-4
-                });
+                let bucket = face_hits.entry((hit.body_id, fid)).or_default();
+                let is_dup = bucket
+                    .iter()
+                    .any(|existing| (existing.distance - hit.distance).abs() <= 1e-4);
                 if !is_dup {
-                    face_hits.push(hit);
+                    bucket.push(hit);
                 }
             }
         }
@@ -719,7 +757,7 @@ fn dedup_and_sort_hits(raw: Vec<(PickHit, f64)>, cluster_tol: f64) -> Vec<PickHi
         .into_values()
         .map(|(h, _)| h)
         .chain(best_edges.into_values().map(|(h, _)| h))
-        .chain(face_hits)
+        .chain(face_hits.into_values().flatten())
         .collect();
 
     combined.sort_by(|a, b| {
@@ -730,11 +768,15 @@ fn dedup_and_sort_hits(raw: Vec<(PickHit, f64)>, cluster_tol: f64) -> Vec<PickHi
             .then_with(|| a.entity.cmp(&b.entity))
     });
 
+    let Some(first) = combined.first() else {
+        return Vec::new();
+    };
+
     // Assign monotonic depth clusters so Vertex > Edge > Face holds within `cluster_tol`
     // while strictly preserving strict weak ordering across occluded back hits.
     let mut clustered: Vec<(usize, PickHit)> = Vec::with_capacity(combined.len());
     let mut cluster_id = 0usize;
-    let mut cluster_anchor = combined[0].distance;
+    let mut cluster_anchor = first.distance;
     for hit in combined {
         if hit.distance - cluster_anchor > cluster_tol {
             cluster_id += 1;
@@ -993,6 +1035,62 @@ mod tests {
         assert_eq!(crossed.len(), 2);
         assert!(crossed.contains(&BodyId(1)));
         assert!(crossed.contains(&BodyId(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn bvh_smooth_corner_normal_interpolation_on_cylinder() -> Result<(), ViewError> {
+        let mut model = BrepModel::new();
+        let cyl = model.make_cylinder([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 10.0, 20.0)?;
+
+        let mut scene = CadScene::new();
+        scene.add_solid(
+            BodyId(1),
+            "Cylinder",
+            &model,
+            cyl,
+            TessellationLod::Drag,
+            DisplayMaterial::aluminum(),
+        )?;
+
+        let bvh = SceneBvh::build(&scene);
+
+        // Cast two slightly offset rays at mid-height hitting the same cylindrical triangle.
+        let hit_a = bvh
+            .pick_ray([20.0, 0.4, 10.0], [-1.0, 0.0, 0.0], 0.0, 0.0)
+            .into_iter()
+            .find(|h| matches!(h.entity, PickEntity::Face(_)))
+            .ok_or(ViewError::EmptyScene)?;
+        let hit_b = bvh
+            .pick_ray([20.0, 1.2, 10.0], [-1.0, 0.0, 0.0], 0.0, 0.0)
+            .into_iter()
+            .find(|h| matches!(h.entity, PickEntity::Face(_)))
+            .ok_or(ViewError::EmptyScene)?;
+
+        for hit in [hit_a, hit_b] {
+            let radial = normalize_or([hit.point[0], hit.point[1], 0.0], [1.0, 0.0, 0.0]);
+            let align = dot3(hit.shading_normal, radial);
+            assert!(
+                align > 0.995,
+                "expected shading_normal {:?} to match radial {:?}, dot={align}",
+                hit.shading_normal,
+                radial
+            );
+            assert!(
+                hit.shading_normal[2].abs() < 1e-4,
+                "expected near-zero Z on cylinder radial normal, got {:?}",
+                hit.shading_normal
+            );
+        }
+
+        // Smooth shading normal varies across the curved surface even within a single facet.
+        let delta_smooth = norm3(sub3(hit_a.shading_normal, hit_b.shading_normal));
+        assert!(
+            delta_smooth > 0.05,
+            "expected shading_normal to vary across curved cylinder, delta={delta_smooth}"
+        );
+        // Geometric normal remains a valid unit vector.
+        assert!((norm3(hit_a.normal) - 1.0).abs() < 1e-6);
         Ok(())
     }
 }

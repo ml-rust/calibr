@@ -57,6 +57,16 @@ fn fea_colormap_srgb(t_in: f32) -> vec3<f32> {
     return mix(vec3<f32>(0.98, 0.45, 0.09), vec3<f32>(0.92, 0.16, 0.16), u);
 }
 
+fn fea_colormap_fos_srgb(ratio_in: f32) -> vec3<f32> {
+    let r = max(ratio_in, 0.0);
+    if (r < 1.0) {
+        return mix(vec3<f32>(0.92, 0.16, 0.16), vec3<f32>(0.96, 0.55, 0.12), clamp(r, 0.0, 1.0));
+    } else if (r < 2.0) {
+        return mix(vec3<f32>(0.95, 0.78, 0.14), vec3<f32>(0.18, 0.72, 0.36), clamp(r - 1.0, 0.0, 1.0));
+    }
+    return vec3<f32>(0.14, 0.58, 0.84);
+}
+
 @vertex
 fn vs_overlay_3d(in: Overlay3dIn) -> OverlayOut {
     var pos = frame.view_proj * vec4<f32>(in.position, 1.0);
@@ -84,7 +94,9 @@ fn vs_overlay_2d(in: Overlay2dIn) -> OverlayOut {
 @fragment
 fn fs_overlay(in: OverlayOut) -> @location(0) vec4<f32> {
     if (in.scalar_t >= 0.0) {
-        return vec4<f32>(fea_colormap_srgb(in.scalar_t), in.color.a);
+        let is_fos = (frame.render_params.z & 1024u) != 0u;
+        let col = select(fea_colormap_srgb(in.scalar_t), fea_colormap_fos_srgb(in.scalar_t), is_fos);
+        return vec4<f32>(col, in.color.a);
     }
     return in.color;
 }

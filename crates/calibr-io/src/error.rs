@@ -31,4 +31,14 @@ pub enum IoError {
     /// Unsupported file format or extension.
     #[error("unsupported format: {0}")]
     UnsupportedFormat(String),
+    /// Parser allocation or structural limit exceeded (OOM or decompression-bomb guard).
+    #[error("allocation limit exceeded in {context}: requested {requested}, limit {limit}")]
+    AllocationLimitExceeded {
+        /// Parser or format context where the limit was exceeded.
+        context: String,
+        /// Requested item count, byte count, or nesting depth.
+        requested: usize,
+        /// Maximum permitted limit.
+        limit: usize,
+    },
 }

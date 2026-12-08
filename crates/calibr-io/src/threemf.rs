@@ -17,7 +17,11 @@ const DOS_TIME_FIXED: u16 = 0x0000;
 const DOS_DATE_FIXED: u16 = 0x0021; // 1980-01-01
 const ZIP_UTF8_FLAG: u16 = 0x0800;
 const ZIP_VERSION: u16 = 20;
+pub(crate) const MAX_ZIP_ENTRIES: usize = 4_096;
+pub(crate) const MAX_ZIP_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ZIP_ENTRY_BYTES: usize = 512 * 1024 * 1024;
+const MAX_XML_DEPTH: usize = 128;
+const MAX_XML_NODES: usize = 500_000;
 
 const SIG_LOCAL_FILE: u32 = 0x0403_4B50;
 const SIG_CENTRAL_DIR: u32 = 0x0201_4B50;
@@ -117,7 +121,7 @@ pub(crate) fn export_3mf_with_compression(
 /// Imports a 3MF OPC ZIP package (stored or deflated), returning `(unit, meshes)`.
 pub fn import_3mf(bytes: &[u8]) -> Result<(IoUnit, Vec<IoMesh>), IoError> {
     let entries = read_zip_entries(bytes)?;
-    let model_path = resolve_model_path_from_rels(&entries);
+    let model_path = resolve_model_path_from_rels(&entries)?;
     let model_bytes = entries
         .get(&model_path)
         .or_else(|| entries.get("3D/3dmodel.model"))
@@ -139,7 +143,8 @@ fn build_3dmodel_xml(meshes: &[IoMesh], cfg: &ThreeMfConfig) -> Result<String, I
         IoUnit::Inch => "inch",
     };
 
-    let mut out = String::with_capacity(1024 + meshes.len() * 2048);
+    let mut out =
+        String::with_capacity(1024usize.saturating_add(meshes.len().saturating_mul(2048)));
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str(&format!(
         "<model unit=\"{unit_str}\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n"
@@ -347,7 +352,7 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
     loop {
         if read_u32_le(bytes, pos)? == SIG_EOCD {
             let comment_len = read_u16_le(bytes, pos + 20)? as usize;
-            if pos + 22 + comment_len == bytes.len() {
+            if pos.checked_add(22).and_then(|n| n.checked_add(comment_len)) == Some(bytes.len()) {
                 eocd_pos = Some(pos);
                 break;
             }
@@ -373,6 +378,13 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
             message: "multi-disk ZIP archives are unsupported".to_string(),
         });
     }
+    if usize::from(total_entries) > MAX_ZIP_ENTRIES {
+        return Err(IoError::AllocationLimitExceeded {
+            context: "ZIP archive entry count".to_string(),
+            requested: usize::from(total_entries),
+            limit: MAX_ZIP_ENTRIES,
+        });
+    }
 
     let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
     let cd_offset = read_u32_le(bytes, eocd + 16)? as usize;
@@ -390,8 +402,16 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
     }
 
     let mut entries = BTreeMap::new();
+    let mut cumulative_bytes: usize = 0;
     let mut cur = cd_offset;
     for idx in 0..total_entries {
+        if entries.len() >= MAX_ZIP_ENTRIES {
+            return Err(IoError::AllocationLimitExceeded {
+                context: "ZIP archive entry count".to_string(),
+                requested: entries.len().saturating_add(1),
+                limit: MAX_ZIP_ENTRIES,
+            });
+        }
         if read_u32_le(bytes, cur)? != SIG_CENTRAL_DIR {
             return Err(IoError::Parse {
                 format: "3MF".to_string(),
@@ -448,9 +468,18 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
         cur = next_cur;
 
         if uncomp_size > MAX_ZIP_ENTRY_BYTES {
-            return Err(IoError::Parse {
-                format: "3MF".to_string(),
-                message: format!("ZIP entry '{norm_name}' exceeds maximum supported size"),
+            return Err(IoError::AllocationLimitExceeded {
+                context: format!("ZIP entry '{norm_name}' uncompressed size"),
+                requested: uncomp_size,
+                limit: MAX_ZIP_ENTRY_BYTES,
+            });
+        }
+        let projected_total = cumulative_bytes.saturating_add(uncomp_size);
+        if projected_total > MAX_ZIP_TOTAL_BYTES {
+            return Err(IoError::AllocationLimitExceeded {
+                context: format!("ZIP archive cumulative decompressed bytes at '{norm_name}'"),
+                requested: projected_total,
+                limit: MAX_ZIP_TOTAL_BYTES,
             });
         }
 
@@ -496,13 +525,40 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
                 comp_bytes.to_vec()
             }
             METHOD_DEFLATED => {
-                let mut decoder =
-                    DeflateDecoder::new(comp_bytes).take((uncomp_size as u64).saturating_add(1));
-                let mut out = Vec::with_capacity(uncomp_size.min(16 * 1024 * 1024));
-                decoder.read_to_end(&mut out).map_err(|e| IoError::Parse {
-                    format: "3MF".to_string(),
-                    message: format!("DEFLATE error in '{norm_name}': {e}"),
-                })?;
+                let remaining_budget = MAX_ZIP_TOTAL_BYTES.saturating_sub(cumulative_bytes);
+                let entry_limit = remaining_budget.min(MAX_ZIP_ENTRY_BYTES);
+                let mut decoder = DeflateDecoder::new(comp_bytes);
+                let mut out =
+                    Vec::with_capacity(uncomp_size.min(entry_limit).min(16 * 1024 * 1024));
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = decoder.read(&mut buf).map_err(|e| IoError::Parse {
+                        format: "3MF".to_string(),
+                        message: format!("DEFLATE error in '{norm_name}': {e}"),
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    let next_entry_len = out.len().saturating_add(n);
+                    let next_total = cumulative_bytes.saturating_add(next_entry_len);
+                    if next_total > MAX_ZIP_TOTAL_BYTES {
+                        return Err(IoError::AllocationLimitExceeded {
+                            context: format!(
+                                "ZIP archive cumulative decompressed bytes in '{norm_name}'"
+                            ),
+                            requested: next_total,
+                            limit: MAX_ZIP_TOTAL_BYTES,
+                        });
+                    }
+                    if next_entry_len > MAX_ZIP_ENTRY_BYTES {
+                        return Err(IoError::AllocationLimitExceeded {
+                            context: format!("ZIP entry '{norm_name}' decompressed size"),
+                            requested: next_entry_len,
+                            limit: MAX_ZIP_ENTRY_BYTES,
+                        });
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
                 if out.len() != uncomp_size {
                     return Err(IoError::Parse {
                         format: "3MF".to_string(),
@@ -533,6 +589,7 @@ pub(crate) fn read_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>
                 ),
             });
         }
+        cumulative_bytes = cumulative_bytes.saturating_add(decoded.len());
         entries.insert(norm_name, decoded);
     }
 
@@ -567,27 +624,32 @@ fn normalize_zip_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn resolve_model_path_from_rels(entries: &BTreeMap<String, Vec<u8>>) -> String {
+fn resolve_model_path_from_rels(entries: &BTreeMap<String, Vec<u8>>) -> Result<String, IoError> {
     if let Some(rels_bytes) = entries.get("_rels/.rels")
         && let Ok(rels_str) = std::str::from_utf8(rels_bytes)
-        && let Ok(root) = parse_xml_root(rels_str)
     {
-        for child in &root.children {
-            if child.name == "Relationship"
-                && child
-                    .attrs
-                    .get("Type")
-                    .is_some_and(|t| t.ends_with("/3dmodel"))
-                && let Some(target) = child.attrs.get("Target")
-            {
-                let norm = normalize_zip_path(target);
-                if !norm.is_empty() {
-                    return norm;
+        match parse_xml_root(rels_str) {
+            Ok(root) => {
+                for child in &root.children {
+                    if child.name == "Relationship"
+                        && child
+                            .attrs
+                            .get("Type")
+                            .is_some_and(|t| t.ends_with("/3dmodel"))
+                        && let Some(target) = child.attrs.get("Target")
+                    {
+                        let norm = normalize_zip_path(target);
+                        if !norm.is_empty() {
+                            return Ok(norm);
+                        }
+                    }
                 }
             }
+            Err(err @ IoError::AllocationLimitExceeded { .. }) => return Err(err),
+            Err(_) => {}
         }
     }
-    "3D/3dmodel.model".to_string()
+    Ok("3D/3dmodel.model".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -601,6 +663,7 @@ pub(crate) fn parse_xml_root(input: &str) -> Result<XmlNode, IoError> {
     let mut rest = input.trim_start_matches('\u{FEFF}');
     let mut stack: Vec<XmlNode> = Vec::new();
     let mut root: Option<XmlNode> = None;
+    let mut node_count: usize = 0;
 
     while let Some(lt_idx) = rest.find('<') {
         rest = &rest[lt_idx + 1..];
@@ -671,6 +734,24 @@ pub(crate) fn parse_xml_root(input: &str) -> Result<XmlNode, IoError> {
         let (tag_body, after_tag, self_closing) = split_xml_open_tag(rest)?;
         rest = after_tag;
         let (local_name, attrs) = parse_tag_header(tag_body)?;
+
+        node_count = node_count.saturating_add(1);
+        if node_count > MAX_XML_NODES {
+            return Err(IoError::AllocationLimitExceeded {
+                context: "XML node count".to_string(),
+                requested: node_count,
+                limit: MAX_XML_NODES,
+            });
+        }
+        let depth = stack.len().saturating_add(1);
+        if depth > MAX_XML_DEPTH {
+            return Err(IoError::AllocationLimitExceeded {
+                context: "XML nesting depth".to_string(),
+                requested: depth,
+                limit: MAX_XML_DEPTH,
+            });
+        }
+
         let node = XmlNode {
             name: local_name,
             attrs,
@@ -1316,5 +1397,61 @@ mod tests {
             assert!((imported[1].signed_volume() - 125.0).abs() < 1e-6);
         }
         Ok(())
+    }
+
+    #[test]
+    fn zip_rejects_excessive_entry_count() {
+        let mut eocd = Vec::with_capacity(22);
+        eocd.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        eocd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        eocd.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        let too_many = (MAX_ZIP_ENTRIES + 1) as u16;
+        eocd.extend_from_slice(&too_many.to_le_bytes());
+        eocd.extend_from_slice(&too_many.to_le_bytes());
+        eocd.extend_from_slice(&0u32.to_le_bytes()); // cd size
+        eocd.extend_from_slice(&0u32.to_le_bytes()); // cd offset
+        eocd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+        let err = read_zip_entries(&eocd);
+        assert!(matches!(err, Err(IoError::AllocationLimitExceeded { .. })));
+    }
+
+    #[test]
+    fn zip_rejects_excessive_cumulative_bytes() -> Result<(), IoError> {
+        // Build a valid 2-entry stored ZIP, then patch entry 2's central-directory
+        // uncompressed size to MAX_ZIP_TOTAL_BYTES so cumulative (entry1 + entry2) exceeds the cap.
+        let mut map = BTreeMap::new();
+        map.insert("a.txt".to_string(), b"0123456789".to_vec());
+        map.insert("b.txt".to_string(), b"x".to_vec());
+        let mut zip_bytes = write_zip_entries(&map, false)?;
+
+        // Locate EOCD at the end (no comment).
+        let eocd = zip_bytes.len() - 22;
+        let cd_offset = read_u32_le(&zip_bytes, eocd + 16)? as usize;
+        // Skip first central directory header to reach second entry.
+        let first_name_len = read_u16_le(&zip_bytes, cd_offset + 28)? as usize;
+        let first_extra_len = read_u16_le(&zip_bytes, cd_offset + 30)? as usize;
+        let first_comment_len = read_u16_le(&zip_bytes, cd_offset + 32)? as usize;
+        let second_cd = cd_offset + 46 + first_name_len + first_extra_len + first_comment_len;
+        let claimed = MAX_ZIP_TOTAL_BYTES as u32;
+        zip_bytes[second_cd + 24..second_cd + 28].copy_from_slice(&claimed.to_le_bytes());
+
+        let err = read_zip_entries(&zip_bytes);
+        assert!(matches!(err, Err(IoError::AllocationLimitExceeded { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn xml_rejects_excessive_nesting_depth() {
+        let depth = MAX_XML_DEPTH + 2;
+        let mut xml = String::with_capacity(depth * 7);
+        for _ in 0..depth {
+            xml.push_str("<x>");
+        }
+        for _ in 0..depth {
+            xml.push_str("</x>");
+        }
+        let err = parse_xml_root(&xml);
+        assert!(matches!(err, Err(IoError::AllocationLimitExceeded { .. })));
     }
 }

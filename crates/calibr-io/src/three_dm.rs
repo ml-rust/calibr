@@ -53,6 +53,7 @@ const UUID_ON_LAYER: [u8; 16] = [
 ];
 
 const MAX_3DM_ITEMS: usize = 10_000_000;
+const MAX_3DM_TOTAL_ITEMS: usize = 10_000_000;
 
 /// Layer definition extracted from an OpenNURBS `.3dm` `TCODE_LAYER_TABLE`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +122,7 @@ pub fn import_3dm_bytes(bytes: &[u8]) -> Result<ThreeDmDocument, IoError> {
     };
 
     let mut cur = HEADER_LEN;
+    let mut total_items = 0usize;
     while cur < bytes.len() {
         let chunk = read_chunk(bytes, &mut cur)?;
         if chunk.tcode == TCODE_ENDOFFILE || chunk.tcode == TCODE_ENDOFTABLE {
@@ -139,7 +141,7 @@ pub fn import_3dm_bytes(bytes: &[u8]) -> Result<ThreeDmDocument, IoError> {
             }
             TCODE_OBJECT_TABLE => {
                 if let Some(body) = chunk.body {
-                    parse_object_table(body, &mut doc)?;
+                    parse_object_table(body, &mut doc, &mut total_items)?;
                 }
             }
             other => {
@@ -358,7 +360,11 @@ fn parse_layer_record(
     Ok(None)
 }
 
-fn parse_object_table(body: &[u8], doc: &mut ThreeDmDocument) -> Result<(), IoError> {
+fn parse_object_table(
+    body: &[u8],
+    doc: &mut ThreeDmDocument,
+    total_items: &mut usize,
+) -> Result<(), IoError> {
     let mut cur = 0usize;
     while cur < body.len() {
         let chunk = read_chunk(body, &mut cur)?;
@@ -367,7 +373,7 @@ fn parse_object_table(body: &[u8], doc: &mut ThreeDmDocument) -> Result<(), IoEr
         }
         if chunk.tcode == TCODE_OBJECT_RECORD {
             if let Some(rec_body) = chunk.body {
-                parse_object_record(rec_body, doc)?;
+                parse_object_record(rec_body, doc, total_items)?;
             }
         } else {
             doc.warnings.push(format!(
@@ -379,7 +385,11 @@ fn parse_object_table(body: &[u8], doc: &mut ThreeDmDocument) -> Result<(), IoEr
     Ok(())
 }
 
-fn parse_object_record(rec_body: &[u8], doc: &mut ThreeDmDocument) -> Result<(), IoError> {
+fn parse_object_record(
+    rec_body: &[u8],
+    doc: &mut ThreeDmDocument,
+    total_items: &mut usize,
+) -> Result<(), IoError> {
     let mut cur = 0usize;
     while cur < rec_body.len() {
         let chunk = read_chunk(rec_body, &mut cur)?;
@@ -388,11 +398,11 @@ fn parse_object_record(rec_body: &[u8], doc: &mut ThreeDmDocument) -> Result<(),
             && let Some((uuid, data)) = unwrap_opennurbs_class(class_body)?
         {
             if uuid == UUID_ON_NURBS_CURVE {
-                doc.curves.push(decode_nurbs_curve(data)?);
+                doc.curves.push(decode_nurbs_curve(data, total_items)?);
             } else if uuid == UUID_ON_NURBS_SURFACE {
-                doc.surfaces.push(decode_nurbs_surface(data)?);
+                doc.surfaces.push(decode_nurbs_surface(data, total_items)?);
             } else if uuid == UUID_ON_MESH {
-                doc.meshes.push(decode_mesh(data)?);
+                doc.meshes.push(decode_mesh(data, total_items)?);
             } else {
                 doc.warnings
                     .push("skipped unsupported OpenNURBS object class UUID".to_string());
@@ -525,7 +535,7 @@ fn encode_nurbs_curve(curve: &NurbsCurve) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
-fn decode_nurbs_curve(data: &[u8]) -> Result<NurbsCurve, IoError> {
+fn decode_nurbs_curve(data: &[u8], total_items: &mut usize) -> Result<NurbsCurve, IoError> {
     let mut r = ByteReader::new(data);
     let _major = r.read_u8()?;
     let _minor = r.read_u8()?;
@@ -544,23 +554,20 @@ fn decode_nurbs_curve(data: &[u8]) -> Result<NurbsCurve, IoError> {
     }
     let degree = order - 1;
     let cv_count = read_positive_usize(r.read_i32()?, "ON_NurbsCurve cv_count")?;
-    if cv_count > MAX_3DM_ITEMS {
-        return Err(parse_err(
-            "ON_NurbsCurve cv_count exceeds limit".to_string(),
-        ));
-    }
+    let cv_stride = if is_rat { 32 } else { 24 };
+    check_3dm_alloc("ON_NurbsCurve cv_count", cv_count, cv_stride, r.remaining())?;
+
     let knot_count = r.read_u32()? as usize;
-    if knot_count > MAX_3DM_ITEMS {
-        return Err(parse_err(
-            "ON_NurbsCurve knot_count exceeds limit".to_string(),
-        ));
-    }
+    check_3dm_alloc("ON_NurbsCurve knot_count", knot_count, 8, r.remaining())?;
+    check_3dm_total_items("ON_NurbsCurve knot_count", total_items, knot_count)?;
     let mut raw_knots = Vec::with_capacity(knot_count);
     for _ in 0..knot_count {
         raw_knots.push(r.read_f64()?);
     }
     let clamped_knots = normalize_opennurbs_knots(&raw_knots, degree, cv_count)?;
 
+    check_3dm_alloc("ON_NurbsCurve cv_count", cv_count, cv_stride, r.remaining())?;
+    check_3dm_total_items("ON_NurbsCurve cv_count", total_items, cv_count)?;
     let mut ctrl_pts = Vec::with_capacity(cv_count);
     for _ in 0..cv_count {
         if is_rat {
@@ -630,7 +637,7 @@ fn encode_nurbs_surface(surface: &NurbsSurface) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
-fn decode_nurbs_surface(data: &[u8]) -> Result<NurbsSurface, IoError> {
+fn decode_nurbs_surface(data: &[u8], total_items: &mut usize) -> Result<NurbsSurface, IoError> {
     let mut r = ByteReader::new(data);
     let _major = r.read_u8()?;
     let _minor = r.read_u8()?;
@@ -654,30 +661,30 @@ fn decode_nurbs_surface(data: &[u8]) -> Result<NurbsSurface, IoError> {
     let num_v = read_positive_usize(r.read_i32()?, "ON_NurbsSurface num_v")?;
     let total_cvs = num_u
         .checked_mul(num_v)
-        .ok_or_else(|| parse_err("ON_NurbsSurface control-point count overflow".to_string()))?;
-    if total_cvs > MAX_3DM_ITEMS {
-        return Err(parse_err(
-            "ON_NurbsSurface control-point count exceeds limit".to_string(),
-        ));
-    }
+        .ok_or_else(|| IoError::AllocationLimitExceeded {
+            context: "ON_NurbsSurface control-point count overflow".to_string(),
+            requested: usize::MAX,
+            limit: MAX_3DM_ITEMS,
+        })?;
+    let cv_stride = if is_rat { 32 } else { 24 };
+    check_3dm_alloc(
+        "ON_NurbsSurface control points",
+        total_cvs,
+        cv_stride,
+        r.remaining(),
+    )?;
 
     let ku_count = r.read_u32()? as usize;
-    if ku_count > MAX_3DM_ITEMS {
-        return Err(parse_err(
-            "ON_NurbsSurface ku_count exceeds limit".to_string(),
-        ));
-    }
+    check_3dm_alloc("ON_NurbsSurface ku_count", ku_count, 8, r.remaining())?;
+    check_3dm_total_items("ON_NurbsSurface ku_count", total_items, ku_count)?;
     let mut raw_ku = Vec::with_capacity(ku_count);
     for _ in 0..ku_count {
         raw_ku.push(r.read_f64()?);
     }
 
     let kv_count = r.read_u32()? as usize;
-    if kv_count > MAX_3DM_ITEMS {
-        return Err(parse_err(
-            "ON_NurbsSurface kv_count exceeds limit".to_string(),
-        ));
-    }
+    check_3dm_alloc("ON_NurbsSurface kv_count", kv_count, 8, r.remaining())?;
+    check_3dm_total_items("ON_NurbsSurface kv_count", total_items, kv_count)?;
     let mut raw_kv = Vec::with_capacity(kv_count);
     for _ in 0..kv_count {
         raw_kv.push(r.read_f64()?);
@@ -686,6 +693,13 @@ fn decode_nurbs_surface(data: &[u8]) -> Result<NurbsSurface, IoError> {
     let clamped_u = normalize_opennurbs_knots(&raw_ku, deg_u, num_u)?;
     let clamped_v = normalize_opennurbs_knots(&raw_kv, deg_v, num_v)?;
 
+    check_3dm_alloc(
+        "ON_NurbsSurface control points",
+        total_cvs,
+        cv_stride,
+        r.remaining(),
+    )?;
+    check_3dm_total_items("ON_NurbsSurface control points", total_items, total_cvs)?;
     let mut ctrl_pts = Vec::with_capacity(total_cvs);
     for _ in 0..total_cvs {
         if is_rat {
@@ -745,15 +759,15 @@ fn encode_mesh(mesh: &TessellatedMesh) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
-fn decode_mesh(data: &[u8]) -> Result<TessellatedMesh, IoError> {
+fn decode_mesh(data: &[u8], total_items: &mut usize) -> Result<TessellatedMesh, IoError> {
     let mut r = ByteReader::new(data);
     let _major = r.read_u8()?;
     let _minor = r.read_u8()?;
     let is_double = r.read_u8()? != 0;
     let v_count = r.read_u32()? as usize;
-    if v_count > MAX_3DM_ITEMS {
-        return Err(parse_err("ON_Mesh vertex count exceeds limit".to_string()));
-    }
+    let v_stride = if is_double { 24 } else { 12 };
+    check_3dm_alloc("ON_Mesh vertices", v_count, v_stride, r.remaining())?;
+    check_3dm_total_items("ON_Mesh vertices", total_items, v_count)?;
 
     let mut positions = Vec::with_capacity(v_count);
     for _ in 0..v_count {
@@ -773,9 +787,8 @@ fn decode_mesh(data: &[u8]) -> Result<TessellatedMesh, IoError> {
     }
 
     let f_count = r.read_u32()? as usize;
-    if f_count > MAX_3DM_ITEMS {
-        return Err(parse_err("ON_Mesh face count exceeds limit".to_string()));
-    }
+    check_3dm_alloc("ON_Mesh faces", f_count, 16, r.remaining())?;
+    check_3dm_total_items("ON_Mesh faces", total_items, f_count)?;
 
     let mut triangles = Vec::with_capacity(f_count);
     let mut face_normals = Vec::with_capacity(f_count);
@@ -814,13 +827,52 @@ fn decode_mesh(data: &[u8]) -> Result<TessellatedMesh, IoError> {
     })
 }
 
+fn check_3dm_alloc(
+    context: &str,
+    count: usize,
+    min_bytes_per_item: usize,
+    remaining_bytes: usize,
+) -> Result<(), IoError> {
+    if count > MAX_3DM_ITEMS {
+        return Err(IoError::AllocationLimitExceeded {
+            context: context.to_string(),
+            requested: count,
+            limit: MAX_3DM_ITEMS,
+        });
+    }
+    if min_bytes_per_item > 0 && count.saturating_mul(min_bytes_per_item) > remaining_bytes {
+        return Err(IoError::AllocationLimitExceeded {
+            context: format!("{context} (exceeds remaining payload bytes)"),
+            requested: count,
+            limit: remaining_bytes / min_bytes_per_item,
+        });
+    }
+    Ok(())
+}
+
+fn check_3dm_total_items(context: &str, cumulative: &mut usize, add: usize) -> Result<(), IoError> {
+    let next = cumulative.saturating_add(add);
+    if next > MAX_3DM_TOTAL_ITEMS {
+        return Err(IoError::AllocationLimitExceeded {
+            context: format!("{context} (cumulative .3dm items)"),
+            requested: next,
+            limit: MAX_3DM_TOTAL_ITEMS,
+        });
+    }
+    *cumulative = next;
+    Ok(())
+}
+
 fn normalize_opennurbs_knots(
     raw: &[f64],
     degree: usize,
     cv_count: usize,
 ) -> Result<Vec<f64>, IoError> {
-    let full_len = cv_count + degree + 1;
-    let on_len = cv_count + degree - 1;
+    let full_len = cv_count
+        .checked_add(degree)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| parse_err("NURBS knot vector length overflow".to_string()))?;
+    let on_len = full_len.saturating_sub(2);
     if raw.len() == full_len {
         return Ok(raw.to_vec());
     }
@@ -859,6 +911,10 @@ struct ByteReader<'a> {
 impl<'a> ByteReader<'a> {
     const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], IoError> {
@@ -902,6 +958,7 @@ impl<'a> ByteReader<'a> {
 
     fn read_len_prefixed_utf8(&mut self) -> Result<String, IoError> {
         let len = self.read_u32()? as usize;
+        check_3dm_alloc("3DM UTF-8 string length", len, 1, self.remaining())?;
         let raw = self.take(len)?;
         std::str::from_utf8(raw)
             .map(str::to_string)
@@ -1031,5 +1088,58 @@ mod tests {
         // Unknown chunk was skipped cleanly with a non-fatal warning.
         assert_eq!(doc.warnings.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn three_dm_rejects_oversized_cv_count_without_allocating() {
+        let mut curve_data = Vec::new();
+        curve_data.push(1u8); // major
+        curve_data.push(0u8); // minor
+        curve_data.extend_from_slice(&3i32.to_le_bytes()); // dim = 3
+        curve_data.extend_from_slice(&0i32.to_le_bytes()); // non-rational
+        curve_data.extend_from_slice(&4i32.to_le_bytes()); // order = 4
+        curve_data.extend_from_slice(&9_000_000i32.to_le_bytes()); // cv_count = 9_000_000
+        curve_data.extend_from_slice(&0u32.to_le_bytes()); // knot_count = 0
+
+        let class_body = wrap_opennurbs_class(&UUID_ON_NURBS_CURVE, &curve_data);
+        let mut obj_table = Vec::new();
+        write_long_chunk(&mut obj_table, TCODE_OBJECT_RECORD, &class_body);
+        write_short_chunk(&mut obj_table, TCODE_ENDOFTABLE, 0);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC_PREFIX);
+        bytes.push(b' ');
+        bytes.extend_from_slice(b"      70");
+        write_long_chunk(&mut bytes, TCODE_OBJECT_TABLE, &obj_table);
+        write_short_chunk(&mut bytes, TCODE_ENDOFFILE, 0);
+
+        assert!(bytes.len() < 1024);
+        let err = import_3dm_bytes(&bytes);
+        assert!(matches!(err, Err(IoError::AllocationLimitExceeded { .. })));
+    }
+
+    #[test]
+    fn three_dm_rejects_oversized_mesh_vertex_count_without_allocating() {
+        let mut mesh_data = Vec::new();
+        mesh_data.push(1u8); // major
+        mesh_data.push(0u8); // minor
+        mesh_data.push(1u8); // double-precision vertices
+        mesh_data.extend_from_slice(&9_000_000u32.to_le_bytes()); // v_count = 9_000_000
+
+        let class_body = wrap_opennurbs_class(&UUID_ON_MESH, &mesh_data);
+        let mut obj_table = Vec::new();
+        write_long_chunk(&mut obj_table, TCODE_OBJECT_RECORD, &class_body);
+        write_short_chunk(&mut obj_table, TCODE_ENDOFTABLE, 0);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC_PREFIX);
+        bytes.push(b' ');
+        bytes.extend_from_slice(b"      70");
+        write_long_chunk(&mut bytes, TCODE_OBJECT_TABLE, &obj_table);
+        write_short_chunk(&mut bytes, TCODE_ENDOFFILE, 0);
+
+        assert!(bytes.len() < 1024);
+        let err = import_3dm_bytes(&bytes);
+        assert!(matches!(err, Err(IoError::AllocationLimitExceeded { .. })));
     }
 }

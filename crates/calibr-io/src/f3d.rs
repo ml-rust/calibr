@@ -15,7 +15,9 @@ use serde_json::Value as JsonValue;
 use crate::error::IoError;
 use crate::math::{canon_f64, fmt_f64};
 use crate::step::import_step;
-use crate::threemf::{XmlNode, parse_xml_root, read_zip_entries};
+use crate::threemf::{
+    MAX_ZIP_ENTRIES, MAX_ZIP_TOTAL_BYTES, XmlNode, parse_xml_root, read_zip_entries,
+};
 
 const MAX_NESTED_ARCHIVE_DEPTH: usize = 4;
 const TRANSLATE_EPS: f64 = 1e-12;
@@ -77,7 +79,8 @@ impl F3dDocument {
     /// Emits a deterministic, valid `.calibr` CST document preserving parameters and timeline.
     #[must_use]
     pub fn to_calibr_cst(&self) -> String {
-        let mut out = String::with_capacity(512 + self.timeline.len() * 160);
+        let mut out =
+            String::with_capacity(512usize.saturating_add(self.timeline.len().saturating_mul(160)));
         out.push_str("calibr 1\nunits mm\nlifecycle in_work\n");
 
         if !self.parameters.is_empty() {
@@ -171,7 +174,8 @@ impl F3dDocument {
 pub fn import_f3d_bytes(bytes: &[u8]) -> Result<F3dDocument, IoError> {
     let mut entries = BTreeMap::new();
     let mut warnings = Vec::new();
-    unpack_f3d_archive_entries(bytes, "", 0, &mut entries, &mut warnings)?;
+    let mut total_bytes = 0usize;
+    unpack_f3d_archive_entries(bytes, "", 0, &mut total_bytes, &mut entries, &mut warnings)?;
 
     if entries.is_empty() {
         return Err(IoError::Parse {
@@ -233,7 +237,7 @@ pub fn import_f3d_bytes(bytes: &[u8]) -> Result<F3dDocument, IoError> {
             &mut parameters,
             &mut timeline,
             &mut warnings,
-        );
+        )?;
     }
 
     let base_scale = manifest_unit_scale.unwrap_or(1.0);
@@ -320,7 +324,15 @@ pub fn f3d_to_brep(
     {
         let mut entries = BTreeMap::new();
         let mut unpack_warnings = Vec::new();
-        unpack_f3d_archive_entries(bytes, "", 0, &mut entries, &mut unpack_warnings)?;
+        let mut total_bytes = 0usize;
+        unpack_f3d_archive_entries(
+            bytes,
+            "",
+            0,
+            &mut total_bytes,
+            &mut entries,
+            &mut unpack_warnings,
+        )?;
 
         let mut combined = BrepModel::new();
         let mut solids = Vec::new();
@@ -567,6 +579,7 @@ fn unpack_f3d_archive_entries(
     bytes: &[u8],
     prefix: &str,
     depth: usize,
+    total_bytes: &mut usize,
     out: &mut BTreeMap<String, Vec<u8>>,
     warnings: &mut Vec<String>,
 ) -> Result<(), IoError> {
@@ -580,13 +593,39 @@ fn unpack_f3d_archive_entries(
         let lower = path.to_ascii_lowercase();
         if (lower.ends_with(".f3d") || lower.ends_with(".f3z")) && depth < MAX_NESTED_ARCHIVE_DEPTH
         {
-            if let Err(err) = unpack_f3d_archive_entries(&data, &full_key, depth + 1, out, warnings)
-            {
-                warnings.push(format!(
-                    "failed to unpack nested archive '{full_key}': {err}"
-                ));
+            match unpack_f3d_archive_entries(
+                &data,
+                &full_key,
+                depth + 1,
+                total_bytes,
+                out,
+                warnings,
+            ) {
+                Ok(()) => {}
+                Err(err @ IoError::AllocationLimitExceeded { .. }) => return Err(err),
+                Err(err) => {
+                    warnings.push(format!(
+                        "failed to unpack nested archive '{full_key}': {err}"
+                    ));
+                }
             }
         } else {
+            if out.len() >= MAX_ZIP_ENTRIES {
+                return Err(IoError::AllocationLimitExceeded {
+                    context: "F3D archive cumulative entry count".to_string(),
+                    requested: out.len().saturating_add(1),
+                    limit: MAX_ZIP_ENTRIES,
+                });
+            }
+            let next_total = total_bytes.saturating_add(data.len());
+            if next_total > MAX_ZIP_TOTAL_BYTES {
+                return Err(IoError::AllocationLimitExceeded {
+                    context: format!("F3D archive cumulative unpacked bytes at '{full_key}'"),
+                    requested: next_total,
+                    limit: MAX_ZIP_TOTAL_BYTES,
+                });
+            }
+            *total_bytes = next_total;
             out.insert(full_key, data);
         }
     }
@@ -635,10 +674,10 @@ fn parse_manifest_text(
     parameters: &mut BTreeMap<String, f64>,
     timeline: &mut Vec<F3dFeatureEntry>,
     warnings: &mut Vec<String>,
-) {
+) -> Result<(), IoError> {
     let trimmed = raw_text.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
-        return;
+        return Ok(());
     }
 
     if trimmed.starts_with('{') {
@@ -658,7 +697,7 @@ fn parse_manifest_text(
                 warnings.push(format!("failed to parse JSON manifest '{path}': {err}"));
             }
         }
-        return;
+        return Ok(());
     }
 
     if trimmed.starts_with('<') {
@@ -697,11 +736,12 @@ fn parse_manifest_text(
                     }
                 }
             }
+            Err(err @ IoError::AllocationLimitExceeded { .. }) => return Err(remap_f3d_error(err)),
             Err(err) => {
                 warnings.push(format!("failed to parse XML manifest '{path}': {err}"));
             }
         }
-        return;
+        return Ok(());
     }
 
     for line in trimmed.lines() {
@@ -734,6 +774,7 @@ fn parse_manifest_text(
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn parse_design_xml_node(

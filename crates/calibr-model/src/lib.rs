@@ -7,6 +7,8 @@ pub mod dag;
 pub mod error;
 pub mod expr;
 pub mod ids;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod io;
 pub mod lifecycle;
 pub mod patch;
 pub mod ptn;
@@ -26,6 +28,8 @@ pub use expr::{
     BinaryOp, BuiltinFn, Expr, MathConst, ParameterTable, UnaryOp, is_valid_param_name,
 };
 pub use ids::{BodyId, ConfigId, ContentHash, FeatureId, RevisionId};
+#[cfg(not(target_arch = "wasm32"))]
+pub use io::{write_atomic, write_atomic_str};
 pub use lifecycle::LifecycleState;
 pub use patch::{CstPatch, PatchOp};
 pub use ptn::{

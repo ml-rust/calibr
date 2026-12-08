@@ -13,6 +13,8 @@ use crate::model::IoMesh;
 const QUANT_SCALE: f64 = 1e11;
 const QUANT_LIMIT: f64 = 4e7;
 const DEGEN_AREA_X2_TOL: f64 = 1e-24;
+const MAX_STL_TRIANGLES: usize = 10_000_000;
+const MAX_STL_VERTICES: usize = 10_000_000;
 
 /// Result returned by [`import_stl_with_report`] including skipped-degenerate diagnostics.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,8 +46,11 @@ pub fn export_stl_binary(mesh: &IoMesh) -> Result<Vec<u8>, IoError> {
         ))
     })?;
 
-    let total_len = 84usize
-        .checked_add(mesh.triangles.len().saturating_mul(50))
+    let total_len = mesh
+        .triangles
+        .len()
+        .checked_mul(50)
+        .and_then(|n| n.checked_add(84))
         .ok_or_else(|| IoError::InvalidInput("binary STL byte size overflows usize".to_string()))?;
     let mut out = Vec::with_capacity(total_len);
 
@@ -89,7 +94,8 @@ pub fn export_stl_binary(mesh: &IoMesh) -> Result<Vec<u8>, IoError> {
 pub fn export_stl_ascii(mesh: &IoMesh) -> Result<String, IoError> {
     mesh.validate()?;
     let solid_name = sanitize_token(&mesh.name, "calibr_mesh");
-    let mut out = String::with_capacity(64 + mesh.triangles.len() * 192);
+    let mut out =
+        String::with_capacity(64usize.saturating_add(mesh.triangles.len().saturating_mul(192)));
     out.push_str("solid ");
     out.push_str(&solid_name);
     out.push('\n');
@@ -156,6 +162,16 @@ pub fn import_stl_with_report(bytes: &[u8]) -> Result<StlImportReport, IoError> 
         return parse_ascii_stl(bytes);
     }
 
+    if bytes.len() >= 84 {
+        let tri_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        let remaining = bytes.len() - 84;
+        if tri_count > MAX_STL_TRIANGLES
+            || tri_count.saturating_mul(50) > remaining.saturating_add(4096)
+        {
+            check_binary_stl_bounds(tri_count, remaining)?;
+        }
+    }
+
     Err(IoError::Parse {
         format: "STL".to_string(),
         message: "truncated or malformed binary STL (length does not match 84 + 50 * count)"
@@ -163,7 +179,26 @@ pub fn import_stl_with_report(bytes: &[u8]) -> Result<StlImportReport, IoError> 
     })
 }
 
+fn check_binary_stl_bounds(tri_count: usize, remaining_bytes: usize) -> Result<(), IoError> {
+    if tri_count > MAX_STL_TRIANGLES {
+        return Err(IoError::AllocationLimitExceeded {
+            context: "binary STL triangle count".to_string(),
+            requested: tri_count,
+            limit: MAX_STL_TRIANGLES,
+        });
+    }
+    if tri_count.saturating_mul(50) > remaining_bytes {
+        return Err(IoError::AllocationLimitExceeded {
+            context: "binary STL triangle count exceeds payload size".to_string(),
+            requested: tri_count,
+            limit: remaining_bytes / 50,
+        });
+    }
+    Ok(())
+}
+
 fn parse_binary_stl(bytes: &[u8], tri_count: usize) -> Result<StlImportReport, IoError> {
+    check_binary_stl_bounds(tri_count, bytes.len().saturating_sub(84))?;
     let header_slice = bytes.get(0..80).ok_or_else(|| IoError::Parse {
         format: "STL".to_string(),
         message: "truncated binary STL header".to_string(),
@@ -193,7 +228,7 @@ fn parse_binary_stl(bytes: &[u8], tri_count: usize) -> Result<StlImportReport, I
         let p0 = read_f32_3(&rec[12..24], "vertex 0", t_idx)?;
         let p1 = read_f32_3(&rec[24..36], "vertex 1", t_idx)?;
         let p2 = read_f32_3(&rec[36..48], "vertex 2", t_idx)?;
-        builder.push_triangle(p0, p1, p2);
+        builder.push_triangle(p0, p1, p2)?;
         offset += 50;
     }
 
@@ -236,6 +271,7 @@ fn parse_ascii_stl(bytes: &[u8]) -> Result<StlImportReport, IoError> {
 
     let mut builder = WeldedMeshBuilder::new(solid_name);
     let mut found_endsolid = false;
+    let mut facet_count: usize = 0;
 
     while let Some((line_idx, raw)) = lines.next() {
         let line = raw.trim();
@@ -263,13 +299,22 @@ fn parse_ascii_stl(bytes: &[u8]) -> Result<StlImportReport, IoError> {
         };
         let _n = parse_vec3_str(normal_coords, line_idx + 1)?;
 
+        facet_count = facet_count.saturating_add(1);
+        if facet_count > MAX_STL_TRIANGLES {
+            return Err(IoError::AllocationLimitExceeded {
+                context: "ASCII STL triangle count".to_string(),
+                requested: facet_count,
+                limit: MAX_STL_TRIANGLES,
+            });
+        }
+
         expect_keyword_line(&mut lines, "outer", Some("loop"), line_idx + 1)?;
         let v0 = expect_vertex_line(&mut lines, line_idx + 1)?;
         let v1 = expect_vertex_line(&mut lines, line_idx + 1)?;
         let v2 = expect_vertex_line(&mut lines, line_idx + 1)?;
         expect_keyword_line(&mut lines, "endloop", None, line_idx + 1)?;
         expect_keyword_line(&mut lines, "endfacet", None, line_idx + 1)?;
-        builder.push_triangle(v0, v1, v2);
+        builder.push_triangle(v0, v1, v2)?;
     }
 
     if !found_endsolid {
@@ -313,19 +358,26 @@ impl WeldedMeshBuilder {
         }
     }
 
-    fn intern(&mut self, p: [f64; 3]) -> usize {
+    fn intern(&mut self, p: [f64; 3]) -> Result<usize, IoError> {
         let key = quantized_bit_key(p);
         if let Some(&idx) = self.vertex_map.get(&key) {
-            return idx;
+            return Ok(idx);
+        }
+        if self.positions.len() >= MAX_STL_VERTICES {
+            return Err(IoError::AllocationLimitExceeded {
+                context: "STL vertex count".to_string(),
+                requested: self.positions.len().saturating_add(1),
+                limit: MAX_STL_VERTICES,
+            });
         }
         let idx = self.positions.len();
         self.positions
             .push([canon_f64(p[0]), canon_f64(p[1]), canon_f64(p[2])]);
         self.vertex_map.insert(key, idx);
-        idx
+        Ok(idx)
     }
 
-    fn push_triangle(&mut self, p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) {
+    fn push_triangle(&mut self, p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> Result<(), IoError> {
         let k0 = quantized_bit_key(p0);
         let k1 = quantized_bit_key(p1);
         let k2 = quantized_bit_key(p2);
@@ -333,12 +385,20 @@ impl WeldedMeshBuilder {
         if k0 == k1 || k1 == k2 || k2 == k0 || !area_x2.is_finite() || area_x2 <= DEGEN_AREA_X2_TOL
         {
             self.skipped_degenerate += 1;
-            return;
+            return Ok(());
         }
-        let i0 = self.intern(p0);
-        let i1 = self.intern(p1);
-        let i2 = self.intern(p2);
+        if self.triangles.len() >= MAX_STL_TRIANGLES {
+            return Err(IoError::AllocationLimitExceeded {
+                context: "STL triangle count".to_string(),
+                requested: self.triangles.len().saturating_add(1),
+                limit: MAX_STL_TRIANGLES,
+            });
+        }
+        let i0 = self.intern(p0)?;
+        let i1 = self.intern(p1)?;
+        let i2 = self.intern(p2)?;
         self.triangles.push([i0, i1, i2]);
+        Ok(())
     }
 
     fn finish(self) -> Result<StlImportReport, IoError> {
@@ -619,5 +679,15 @@ mod tests {
         assert_eq!(bin_report.skipped_degenerate_triangles, 1);
         assert_eq!(bin_report.warnings.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn stl_rejects_oversized_binary_triangle_count() {
+        let mut buf = vec![0u8; 84];
+        buf[..8].copy_from_slice(b"oom_test");
+        buf[80..84].copy_from_slice(&9_000_000u32.to_le_bytes());
+
+        let err = import_stl(&buf);
+        assert!(matches!(err, Err(IoError::AllocationLimitExceeded { .. })));
     }
 }

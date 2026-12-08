@@ -93,10 +93,11 @@ pub struct UndoStack {
 impl UndoStack {
     /// Creates an empty [`UndoStack`] bounded to `capacity` entries (`0` disables history).
     pub fn new(capacity: usize) -> Self {
+        let initial = capacity.min(1024);
         Self {
             capacity,
-            undo_buf: VecDeque::with_capacity(capacity),
-            redo_buf: VecDeque::with_capacity(capacity),
+            undo_buf: VecDeque::with_capacity(initial),
+            redo_buf: VecDeque::with_capacity(initial),
         }
     }
 
@@ -129,6 +130,11 @@ impl UndoStack {
             self.undo_buf.pop_front();
         }
         self.undo_buf.push_back(entry.into());
+    }
+
+    /// Removes and returns the oldest entry from the front of the undo buffer in `O(1)` time.
+    pub fn pop_oldest_undo(&mut self) -> Option<UndoEntry> {
+        self.undo_buf.pop_front()
     }
 
     /// Pops the most recent undo entry, pushes it onto the redo stack, and returns it.
@@ -614,7 +620,7 @@ impl ModelStore {
         let tx = self.db.begin_read().map_err(store_err)?;
         let table = tx.open_table(CHECKPOINTS).map_err(store_err)?;
         let len = table.len().map_err(store_err)?;
-        Ok(len as usize)
+        Ok(usize::try_from(len).unwrap_or(usize::MAX))
     }
 
     /// Returns the total payload byte size currently occupied by cached checkpoints.
@@ -635,7 +641,7 @@ fn evict_lru_in_tx(
     max_entries: usize,
     max_bytes: u64,
 ) -> Result<usize, ModelError> {
-    let mut count = cp_table.len().map_err(store_err)? as usize;
+    let mut count = usize::try_from(cp_table.len().map_err(store_err)?).unwrap_or(usize::MAX);
     let mut evicted = 0usize;
     while count > max_entries || *total_bytes > max_bytes {
         let Some((seq_guard, key_guard)) = lru_table.pop_first().map_err(store_err)? else {

@@ -1,6 +1,6 @@
 //! Parametric `CstDocument` command history, WAL crash recovery, and real disk I/O / export helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +42,22 @@ use calibr::view::{
 use crate::error::AppError;
 use crate::state::ParamRow;
 
-const DEFAULT_UNDO_CAPACITY: usize = 128;
+/// Default maximum number of undo entries retained in [`CommandHistory`].
+pub const DEFAULT_UNDO_CAPACITY: usize = 128;
+
+/// Default maximum total byte budget for full-document undo/redo snapshots (`64 MiB`).
+pub const DEFAULT_UNDO_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct DocumentSnapshot {
+    before: CstDocument,
+    after: CstDocument,
+    estimated_bytes: usize,
+}
+
+fn estimate_document_bytes(doc: &CstDocument) -> usize {
+    doc.items().iter().map(|item| item.raw_text().len()).sum()
+}
 
 /// Real `CstDocument` undo/redo patch stack, dirty state, file path, and WAL crash recovery buffer.
 #[derive(Debug, Clone)]
@@ -52,14 +67,18 @@ pub struct CommandHistory {
     /// Bounded invertible patch undo/redo stack.
     pub undo_stack: UndoStack,
     /// Human-readable labels aligned with `undo_stack` undo entries.
-    pub undo_labels: Vec<String>,
+    pub undo_labels: VecDeque<String>,
     /// Human-readable labels aligned with `undo_stack` redo entries.
-    pub redo_labels: Vec<String>,
+    pub redo_labels: VecDeque<String>,
     /// Optional full-document `(before, after)` snapshots aligned with `undo_stack` undo entries
     /// for whole-document replacements (e.g. Assistant CST sync) that revert in a single undo step.
-    undo_snapshots: Vec<Option<(CstDocument, CstDocument)>>,
+    undo_snapshots: VecDeque<Option<DocumentSnapshot>>,
     /// Optional full-document `(before, after)` snapshots aligned with `undo_stack` redo entries.
-    redo_snapshots: Vec<Option<(CstDocument, CstDocument)>>,
+    redo_snapshots: VecDeque<Option<DocumentSnapshot>>,
+    /// Maximum total estimated byte budget across retained full-document snapshots.
+    max_snapshot_bytes: usize,
+    /// Current total estimated bytes across retained full-document snapshots.
+    total_snapshot_bytes: usize,
     /// Whether uncommitted edits exist since the last save.
     pub dirty: bool,
     /// Associated on-disk `.calibr` document path, if opened or saved.
@@ -75,19 +94,67 @@ impl Default for CommandHistory {
 }
 
 impl CommandHistory {
-    /// Creates a new [`CommandHistory`] wrapping `doc` with bounded `capacity`.
+    /// Creates a new [`CommandHistory`] wrapping `doc` with bounded `capacity` and the default
+    /// [`DEFAULT_UNDO_MAX_BYTES`] snapshot byte budget.
     #[must_use]
     pub fn new(doc: CstDocument, capacity: usize) -> Self {
+        Self::with_capacity_and_budget(doc, capacity, DEFAULT_UNDO_MAX_BYTES)
+    }
+
+    /// Creates a new [`CommandHistory`] wrapping `doc` bounded by both `max_entries` and
+    /// `max_snapshot_bytes`.
+    #[must_use]
+    pub fn with_capacity_and_budget(
+        doc: CstDocument,
+        max_entries: usize,
+        max_snapshot_bytes: usize,
+    ) -> Self {
         Self {
             doc,
-            undo_stack: UndoStack::new(capacity),
-            undo_labels: Vec::new(),
-            redo_labels: Vec::new(),
-            undo_snapshots: Vec::new(),
-            redo_snapshots: Vec::new(),
+            undo_stack: UndoStack::new(max_entries),
+            undo_labels: VecDeque::new(),
+            redo_labels: VecDeque::new(),
+            undo_snapshots: VecDeque::new(),
+            redo_snapshots: VecDeque::new(),
+            max_snapshot_bytes,
+            total_snapshot_bytes: 0,
             dirty: false,
             file_path: None,
             wal_recovery_patches: Vec::new(),
+        }
+    }
+
+    /// Returns the configured maximum snapshot byte budget.
+    #[must_use]
+    pub const fn max_snapshot_bytes(&self) -> usize {
+        self.max_snapshot_bytes
+    }
+
+    /// Returns the current estimated total bytes held by full-document undo/redo snapshots.
+    #[must_use]
+    pub const fn total_snapshot_bytes(&self) -> usize {
+        self.total_snapshot_bytes
+    }
+
+    fn clear_redo_history(&mut self) {
+        self.redo_labels.clear();
+        for s in self.redo_snapshots.drain(..).flatten() {
+            self.total_snapshot_bytes = self.total_snapshot_bytes.saturating_sub(s.estimated_bytes);
+        }
+    }
+
+    fn evict_oldest_undo(&mut self) {
+        let _ = self.undo_stack.pop_oldest_undo();
+        let _ = self.undo_labels.pop_front();
+        if let Some(Some(s)) = self.undo_snapshots.pop_front() {
+            self.total_snapshot_bytes = self.total_snapshot_bytes.saturating_sub(s.estimated_bytes);
+        }
+    }
+
+    fn evict_for_byte_budget(&mut self) {
+        while self.total_snapshot_bytes > self.max_snapshot_bytes && self.undo_stack.undo_len() > 1
+        {
+            self.evict_oldest_undo();
         }
     }
 
@@ -122,18 +189,17 @@ impl CommandHistory {
             return Ok(());
         }
         let inverse = self.doc.apply_patch(&patch)?;
-        self.undo_stack.push_undo(UndoEntry::new(inverse, patch));
-        self.redo_labels.clear();
-        self.redo_snapshots.clear();
+        self.clear_redo_history();
         if self.undo_stack.capacity() > 0 {
-            while self.undo_labels.len() >= self.undo_stack.capacity() {
-                self.undo_labels.remove(0);
+            while self.undo_stack.undo_len() >= self.undo_stack.capacity() {
+                self.evict_oldest_undo();
             }
-            while self.undo_snapshots.len() >= self.undo_stack.capacity() {
-                self.undo_snapshots.remove(0);
-            }
-            self.undo_labels.push(label.into());
-            self.undo_snapshots.push(None);
+        }
+        self.undo_stack.push_undo(UndoEntry::new(inverse, patch));
+        if self.undo_stack.capacity() > 0 {
+            self.undo_labels.push_back(label.into());
+            self.undo_snapshots.push_back(None);
+            self.evict_for_byte_budget();
         }
         self.dirty = true;
         Ok(())
@@ -142,19 +208,25 @@ impl CommandHistory {
     /// Replaces `self.doc` with `next_doc` as a single undoable/redoable history entry.
     pub fn replace_document_undoable(&mut self, next_doc: CstDocument, label: impl Into<String>) {
         let prev_doc = std::mem::replace(&mut self.doc, next_doc.clone());
+        self.clear_redo_history();
+        if self.undo_stack.capacity() > 0 {
+            while self.undo_stack.undo_len() >= self.undo_stack.capacity() {
+                self.evict_oldest_undo();
+            }
+        }
         self.undo_stack
             .push_undo(UndoEntry::new(CstPatch::default(), CstPatch::default()));
-        self.redo_labels.clear();
-        self.redo_snapshots.clear();
         if self.undo_stack.capacity() > 0 {
-            while self.undo_labels.len() >= self.undo_stack.capacity() {
-                self.undo_labels.remove(0);
-            }
-            while self.undo_snapshots.len() >= self.undo_stack.capacity() {
-                self.undo_snapshots.remove(0);
-            }
-            self.undo_labels.push(label.into());
-            self.undo_snapshots.push(Some((prev_doc, next_doc)));
+            let estimated_bytes = estimate_document_bytes(&prev_doc)
+                .saturating_add(estimate_document_bytes(&next_doc));
+            self.total_snapshot_bytes = self.total_snapshot_bytes.saturating_add(estimated_bytes);
+            self.undo_labels.push_back(label.into());
+            self.undo_snapshots.push_back(Some(DocumentSnapshot {
+                before: prev_doc,
+                after: next_doc,
+                estimated_bytes,
+            }));
+            self.evict_for_byte_budget();
         }
         self.dirty = true;
     }
@@ -168,16 +240,34 @@ impl CommandHistory {
         let Some(entry) = self.undo_stack.undo() else {
             return Ok(None);
         };
-        let snapshot = self.undo_snapshots.pop().flatten();
-        if let Some((prev_doc, next_doc)) = snapshot {
-            self.doc = prev_doc.clone();
-            self.redo_snapshots.push(Some((prev_doc, next_doc)));
+        let popped_snap = self.undo_snapshots.pop_back();
+        if let Some(Some(snap)) = popped_snap {
+            self.doc = snap.before.clone();
+            self.redo_snapshots.push_back(Some(snap));
         } else {
-            let _ = self.doc.apply_patch(&entry.undo)?;
-            self.redo_snapshots.push(None);
+            if let Err(err) = self.doc.apply_patch(&entry.undo) {
+                let _ = self.undo_stack.redo();
+                if let Some(snap_entry) = popped_snap {
+                    self.undo_snapshots.push_back(snap_entry);
+                }
+                return Err(err.into());
+            }
+            self.redo_snapshots.push_back(None);
         }
-        let label = self.undo_labels.pop().unwrap_or_else(|| "Edit".to_string());
-        self.redo_labels.push(label.clone());
+        while self.redo_snapshots.len() > self.undo_stack.redo_len() {
+            if let Some(Some(s)) = self.redo_snapshots.pop_front() {
+                self.total_snapshot_bytes =
+                    self.total_snapshot_bytes.saturating_sub(s.estimated_bytes);
+            }
+        }
+        let label = self
+            .undo_labels
+            .pop_back()
+            .unwrap_or_else(|| "Edit".to_string());
+        self.redo_labels.push_back(label.clone());
+        while self.redo_labels.len() > self.undo_stack.redo_len() {
+            let _ = self.redo_labels.pop_front();
+        }
         self.dirty = true;
         Ok(Some(label))
     }
@@ -191,16 +281,34 @@ impl CommandHistory {
         let Some(entry) = self.undo_stack.redo() else {
             return Ok(None);
         };
-        let snapshot = self.redo_snapshots.pop().flatten();
-        if let Some((prev_doc, next_doc)) = snapshot {
-            self.doc = next_doc.clone();
-            self.undo_snapshots.push(Some((prev_doc, next_doc)));
+        let popped_snap = self.redo_snapshots.pop_back();
+        if let Some(Some(snap)) = popped_snap {
+            self.doc = snap.after.clone();
+            self.undo_snapshots.push_back(Some(snap));
         } else {
-            let _ = self.doc.apply_patch(&entry.redo)?;
-            self.undo_snapshots.push(None);
+            if let Err(err) = self.doc.apply_patch(&entry.redo) {
+                let _ = self.undo_stack.undo();
+                if let Some(snap_entry) = popped_snap {
+                    self.redo_snapshots.push_back(snap_entry);
+                }
+                return Err(err.into());
+            }
+            self.undo_snapshots.push_back(None);
         }
-        let label = self.redo_labels.pop().unwrap_or_else(|| "Edit".to_string());
-        self.undo_labels.push(label.clone());
+        while self.undo_snapshots.len() > self.undo_stack.undo_len() {
+            if let Some(Some(s)) = self.undo_snapshots.pop_front() {
+                self.total_snapshot_bytes =
+                    self.total_snapshot_bytes.saturating_sub(s.estimated_bytes);
+            }
+        }
+        let label = self
+            .redo_labels
+            .pop_back()
+            .unwrap_or_else(|| "Edit".to_string());
+        self.undo_labels.push_back(label.clone());
+        while self.undo_labels.len() > self.undo_stack.undo_len() {
+            let _ = self.undo_labels.pop_front();
+        }
         self.dirty = true;
         Ok(Some(label))
     }
@@ -1869,6 +1977,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn command_history_byte_budget_evicts_oldest_and_preserves_latest_undo_redo()
+    -> Result<(), AppError> {
+        let make_doc = |w: u32, pad_len: usize| -> Result<CstDocument, AppError> {
+            let pad = "x".repeat(pad_len);
+            let src =
+                format!("calibr 1\nunits mm\nlifecycle in_work\n# {pad}\nparam width = {w} mm\n");
+            Ok(CstDocument::parse(&src)?)
+        };
+
+        let doc0 = make_doc(10, 120)?;
+        let doc1 = make_doc(20, 120)?;
+        let doc2 = make_doc(30, 120)?;
+        let doc3 = make_doc(40, 120)?;
+
+        // Each snapshot pair (before + after) is ~360 bytes.
+        // Budget of 500 bytes fits 1 snapshot pair but not 2, so oldest entries must evict
+        // while always retaining at least the most recent undo step.
+        let mut history = CommandHistory::with_capacity_and_budget(doc0, 16, 500);
+        assert_eq!(history.max_snapshot_bytes(), 500);
+        assert_eq!(history.total_snapshot_bytes(), 0);
+
+        history.replace_document_undoable(doc1.clone(), "Replace #1");
+        assert_eq!(history.undo_stack.undo_len(), 1);
+        assert_eq!(history.undo_labels.len(), 1);
+        let single_bytes = history.total_snapshot_bytes();
+        assert!(single_bytes > 200);
+
+        history.replace_document_undoable(doc2.clone(), "Replace #2");
+        assert_eq!(history.undo_stack.undo_len(), 1);
+        assert_eq!(history.undo_labels.len(), 1);
+        assert_eq!(
+            history.undo_labels.back().map(String::as_str),
+            Some("Replace #2")
+        );
+        assert!(history.total_snapshot_bytes() <= 500);
+
+        history.replace_document_undoable(doc3.clone(), "Replace #3");
+        assert_eq!(history.undo_stack.undo_len(), 1);
+        assert_eq!(history.undo_labels.len(), 1);
+        assert_eq!(
+            history.undo_labels.back().map(String::as_str),
+            Some("Replace #3")
+        );
+        assert_eq!(history.doc.content_hash(), doc3.content_hash());
+
+        // Undo restores doc2 and exhausts the undo stack (oldest entries were evicted).
+        assert_eq!(history.undo()?.as_deref(), Some("Replace #3"));
+        assert_eq!(history.doc.content_hash(), doc2.content_hash());
+        assert!(!history.can_undo());
+        assert!(history.can_redo());
+        assert_eq!(history.undo()?, None);
+
+        // Redo restores doc3 cleanly.
+        assert_eq!(history.redo()?.as_deref(), Some("Replace #3"));
+        assert_eq!(history.doc.content_hash(), doc3.content_hash());
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+
+        // Even with a tiny budget smaller than a single snapshot, the latest undo step survives.
+        let mut tiny = CommandHistory::with_capacity_and_budget(doc1, 16, 16);
+        tiny.replace_document_undoable(doc2.clone(), "Oversize #1");
+        tiny.replace_document_undoable(doc3.clone(), "Oversize #2");
+        assert_eq!(tiny.undo_stack.undo_len(), 1);
+        assert_eq!(tiny.undo()?.as_deref(), Some("Oversize #2"));
+        assert_eq!(tiny.doc.content_hash(), doc2.content_hash());
+        assert!(!tiny.can_undo());
         Ok(())
     }
 }

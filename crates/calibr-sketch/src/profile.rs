@@ -273,19 +273,91 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
     let mut direct_parent: Vec<Option<usize>> = vec![None; count];
     let mut depth: Vec<usize> = vec![0; count];
 
-    for i in 0..count {
-        let probe = loop_interior_probe(&ccw_loops[i].1)?;
-        let mut enclosing = Vec::new();
-        for j in 0..i {
-            if ccw_loops[j].0 <= ccw_loops[i].0 + MIN_FACE_AREA {
+    let loop_aabbs: Vec<[f64; 4]> = ccw_loops
+        .iter()
+        .map(|(_, lp)| profile_loop_aabb(lp))
+        .collect();
+    let mut probes: Vec<[f64; 2]> = Vec::with_capacity(count);
+    for (_, lp) in &ccw_loops {
+        probes.push(loop_interior_probe(lp)?);
+    }
+
+    // Sweep along X: sort candidate parent loops by min_x and query probes by probe.x.
+    let mut by_min_x: Vec<usize> = (0..count).collect();
+    by_min_x.sort_by(|&a, &b| {
+        loop_aabbs[a][0]
+            .total_cmp(&loop_aabbs[b][0])
+            .then_with(|| a.cmp(&b))
+    });
+    let mut by_probe_x: Vec<usize> = (0..count).collect();
+    by_probe_x.sort_by(|&a, &b| {
+        probes[a][0]
+            .total_cmp(&probes[b][0])
+            .then_with(|| a.cmp(&b))
+    });
+
+    // Active set of candidate loops whose X interval overlaps the current probe X,
+    // ordered by max_x so expired loops leave in O(log L) amortized time.
+    let mut active_by_max_x: BTreeSet<(u64, usize)> = BTreeSet::new();
+    let mut insert_cursor = 0usize;
+
+    for i in by_probe_x {
+        let probe = probes[i];
+        let px = probe[0];
+        let py = probe[1];
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
+
+        while insert_cursor < count {
+            let j = by_min_x[insert_cursor];
+            let min_x = loop_aabbs[j][0];
+            let max_x = loop_aabbs[j][2];
+            if min_x.is_nan() || max_x.is_nan() {
+                insert_cursor += 1;
+                continue;
+            }
+            if min_x > px + SNAP_TOL {
+                break;
+            }
+            if max_x >= px - SNAP_TOL {
+                active_by_max_x.insert((f64_order_key(max_x), j));
+            }
+            insert_cursor += 1;
+        }
+
+        while let Some(&(_, j)) = active_by_max_x.first() {
+            let max_x = loop_aabbs[j][2];
+            if max_x.is_nan() || max_x < px - SNAP_TOL {
+                let _ = active_by_max_x.pop_first();
+            } else {
+                break;
+            }
+        }
+
+        let area_i = ccw_loops[i].0;
+        let mut enclosing_count = 0usize;
+        let mut best_parent: Option<usize> = None;
+
+        for &(_, j) in &active_by_max_x {
+            if j >= i {
+                continue;
+            }
+            if ccw_loops[j].0 <= area_i + MIN_FACE_AREA {
+                continue;
+            }
+            let b = loop_aabbs[j];
+            if py < b[1] - SNAP_TOL || py > b[3] + SNAP_TOL {
                 continue;
             }
             if point_in_loop_strict(probe, &ccw_loops[j].1)? {
-                enclosing.push(j);
+                enclosing_count += 1;
+                best_parent = Some(best_parent.map_or(j, |prev| prev.max(j)));
             }
         }
-        depth[i] = enclosing.len();
-        direct_parent[i] = enclosing.last().copied();
+
+        depth[i] = enclosing_count;
+        direct_parent[i] = best_parent;
     }
 
     let mut children_holes: BTreeMap<usize, Vec<ProfileLoop2d>> = BTreeMap::new();
@@ -407,72 +479,97 @@ impl VertexSpatialGrid {
     }
 }
 
+fn arc_aabb(center: [f64; 2], radius: f64, start_angle: f64, sweep: f64) -> [f64; 4] {
+    let (s0, c0) = start_angle.sin_cos();
+    let end_angle = start_angle + sweep;
+    let (s1, c1) = end_angle.sin_cos();
+    let p0 = [center[0] + radius * c0, center[1] + radius * s0];
+    let p1 = [center[0] + radius * c1, center[1] + radius * s1];
+    let mut min_x = p0[0].min(p1[0]);
+    let mut min_y = p0[1].min(p1[1]);
+    let mut max_x = p0[0].max(p1[0]);
+    let mut max_y = p0[1].max(p1[1]);
+    let abs_sw = sweep.abs();
+    const CARDINALS: [(f64, f64, f64); 4] = [
+        (0.0, 1.0, 0.0),
+        (std::f64::consts::FRAC_PI_2, 0.0, 1.0),
+        (PI, -1.0, 0.0),
+        (1.5 * PI, 0.0, -1.0),
+    ];
+    for (cardinal, cs, sn) in CARDINALS {
+        let delta = if sweep >= 0.0 {
+            (cardinal - start_angle).rem_euclid(TAU)
+        } else {
+            (start_angle - cardinal).rem_euclid(TAU)
+        };
+        if delta <= abs_sw + 1e-9 {
+            let x = center[0] + radius * cs;
+            let y = center[1] + radius * sn;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+fn nurbs_aabb(nc: &NurbsCurve2d) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[wx, wy, w] in nc.control_points() {
+        if w.is_finite() && w.abs() > 1e-15 {
+            let x = wx / w;
+            let y = wy / w;
+            if x.is_finite() && y.is_finite() {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [min_x, min_y, max_x, max_y]
+    }
+}
+
 fn segment_aabb(kind: &SketchSegmentKind) -> ([f64; 2], [f64; 2]) {
     match kind {
         SketchSegmentKind::Line { start, end } => (
             [start[0].min(end[0]), start[1].min(end[1])],
             [start[0].max(end[0]), start[1].max(end[1])],
         ),
-        SketchSegmentKind::Circle { center, radius } => (
-            [center[0] - radius, center[1] - radius],
-            [center[0] + radius, center[1] + radius],
-        ),
+        SketchSegmentKind::Circle { center, radius } => {
+            let r = radius.abs();
+            (
+                [center[0] - r, center[1] - r],
+                [center[0] + r, center[1] + r],
+            )
+        }
         SketchSegmentKind::Arc {
             center,
             radius,
             start_angle,
             sweep,
         } => {
-            let (s0, c0) = start_angle.sin_cos();
-            let end_angle = start_angle + sweep;
-            let (s1, c1) = end_angle.sin_cos();
-            let p0 = [center[0] + radius * c0, center[1] + radius * s0];
-            let p1 = [center[0] + radius * c1, center[1] + radius * s1];
-            let mut mn = [p0[0].min(p1[0]), p0[1].min(p1[1])];
-            let mut mx = [p0[0].max(p1[0]), p0[1].max(p1[1])];
-            let abs_sw = sweep.abs();
-            for cardinal in [0.0, std::f64::consts::FRAC_PI_2, PI, 1.5 * PI] {
-                let delta = if *sweep >= 0.0 {
-                    (cardinal - start_angle).rem_euclid(TAU)
-                } else {
-                    (start_angle - cardinal).rem_euclid(TAU)
-                };
-                if delta <= abs_sw + 1e-9 {
-                    let (sn, cs) = cardinal.sin_cos();
-                    let pt = [center[0] + radius * cs, center[1] + radius * sn];
-                    mn[0] = mn[0].min(pt[0]);
-                    mn[1] = mn[1].min(pt[1]);
-                    mx[0] = mx[0].max(pt[0]);
-                    mx[1] = mx[1].max(pt[1]);
-                }
-            }
-            (mn, mx)
+            let b = arc_aabb(*center, *radius, *start_angle, *sweep);
+            ([b[0], b[1]], [b[2], b[3]])
         }
         SketchSegmentKind::Nurbs(nc) => {
-            let mut mn = [f64::INFINITY, f64::INFINITY];
-            let mut mx = [f64::NEG_INFINITY, f64::NEG_INFINITY];
-            for &[wx, wy, w] in nc.control_points() {
-                if w.abs() > 1e-15 {
-                    let x = wx / w;
-                    let y = wy / w;
-                    mn[0] = mn[0].min(x);
-                    mn[1] = mn[1].min(y);
-                    mx[0] = mx[0].max(x);
-                    mx[1] = mx[1].max(y);
-                }
-            }
-            if !mn[0].is_finite() {
-                ([0.0, 0.0], [0.0, 0.0])
-            } else {
-                (mn, mx)
-            }
+            let b = nurbs_aabb(nc);
+            ([b[0], b[1]], [b[2], b[3]])
         }
         SketchSegmentKind::Ellipse {
             center,
             major_end,
             minor_radius,
         } => {
-            let r = dist2(*center, *major_end).max(*minor_radius);
+            let r = dist2(*center, *major_end).max(minor_radius.abs());
             (
                 [center[0] - r, center[1] - r],
                 [center[0] + r, center[1] + r],
@@ -482,20 +579,81 @@ fn segment_aabb(kind: &SketchSegmentKind) -> ([f64; 2], [f64; 2]) {
             center_a,
             center_b,
             radius,
-        } => (
-            [
-                center_a[0].min(center_b[0]) - radius,
-                center_a[1].min(center_b[1]) - radius,
-            ],
-            [
-                center_a[0].max(center_b[0]) + radius,
-                center_a[1].max(center_b[1]) + radius,
-            ],
-        ),
-        SketchSegmentKind::Polygon { center, radius, .. } => (
-            [center[0] - radius, center[1] - radius],
-            [center[0] + radius, center[1] + radius],
-        ),
+        } => {
+            let r = radius.abs();
+            (
+                [
+                    center_a[0].min(center_b[0]) - r,
+                    center_a[1].min(center_b[1]) - r,
+                ],
+                [
+                    center_a[0].max(center_b[0]) + r,
+                    center_a[1].max(center_b[1]) + r,
+                ],
+            )
+        }
+        SketchSegmentKind::Polygon { center, radius, .. } => {
+            let r = radius.abs();
+            (
+                [center[0] - r, center[1] - r],
+                [center[0] + r, center[1] + r],
+            )
+        }
+    }
+}
+
+#[inline]
+fn f64_order_key(v: f64) -> u64 {
+    if v.is_nan() {
+        return u64::MAX;
+    }
+    let normalized = if v == 0.0 { 0.0 } else { v };
+    let bits = normalized.to_bits();
+    if (bits >> 63) != 0 {
+        !bits
+    } else {
+        bits ^ (1_u64 << 63)
+    }
+}
+
+fn profile_segment_aabb(seg: &ProfileSegment2d) -> [f64; 4] {
+    match seg {
+        ProfileSegment2d::Line { start, end } => [
+            start[0].min(end[0]),
+            start[1].min(end[1]),
+            start[0].max(end[0]),
+            start[1].max(end[1]),
+        ],
+        ProfileSegment2d::Circle { center, radius, .. } => {
+            let r = radius.abs();
+            [center[0] - r, center[1] - r, center[0] + r, center[1] + r]
+        }
+        ProfileSegment2d::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => arc_aabb(*center, *radius, *start_angle, *sweep),
+        ProfileSegment2d::Nurbs(nc) => nurbs_aabb(nc),
+    }
+}
+
+fn profile_loop_aabb(lp: &ProfileLoop2d) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for seg in &lp.segments {
+        let b = profile_segment_aabb(seg);
+        min_x = min_x.min(b[0]);
+        min_y = min_y.min(b[1]);
+        max_x = max_x.max(b[2]);
+        max_y = max_y.max(b[3]);
+    }
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [min_x, min_y, max_x, max_y]
     }
 }
 
@@ -1651,6 +1809,64 @@ mod tests {
         assert_eq!(regions.len(), grid_n * grid_n);
         let total_area: f64 = regions.iter().map(|r| r.area).sum();
         assert!((total_area - (grid_n * grid_n) as f64).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn extract_profiles_1000_disjoint_and_nested_loops_aabb_indexed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut sk = Sketch2d::xy();
+        let cols = 40usize;
+        let rows = 20usize;
+        let outer_count = cols * rows; // 800 outer rectangles
+        let nested_count = 200usize; // 200 nested hole rectangles -> 1,000 loops total
+        let spacing = 10.0_f64;
+
+        let mut add_rect = |x0: f64, y0: f64, w: f64, h: f64| -> Result<(), SketchError> {
+            sk.add_line([x0, y0], [x0 + w, y0], false, false)?;
+            sk.add_line([x0 + w, y0], [x0 + w, y0 + h], false, false)?;
+            sk.add_line([x0 + w, y0 + h], [x0, y0 + h], false, false)?;
+            sk.add_line([x0, y0 + h], [x0, y0], false, false)?;
+            Ok(())
+        };
+
+        for idx in 0..outer_count {
+            let col = idx % cols;
+            let row = idx / cols;
+            let x0 = (col as f64) * spacing;
+            let y0 = (row as f64) * spacing;
+            add_rect(x0, y0, 6.0, 6.0)?;
+            if idx < nested_count {
+                add_rect(x0 + 1.5, y0 + 1.5, 3.0, 3.0)?;
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let regions = extract_profiles(&sk)?;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(regions.len(), outer_count);
+        let total_holes: usize = regions.iter().map(|r| r.profile.holes.len()).sum();
+        assert_eq!(total_holes, nested_count);
+        let with_hole_count = regions
+            .iter()
+            .filter(|r| r.profile.holes.len() == 1)
+            .count();
+        assert_eq!(with_hole_count, nested_count);
+        let without_hole_count = regions
+            .iter()
+            .filter(|r| r.profile.holes.is_empty())
+            .count();
+        assert_eq!(without_hole_count, outer_count - nested_count);
+
+        let total_area: f64 = regions.iter().map(|r| r.area).sum();
+        let expected_area =
+            ((outer_count - nested_count) as f64) * 36.0 + (nested_count as f64) * 27.0;
+        assert!((total_area - expected_area).abs() < 1e-6);
+        assert!(
+            elapsed.as_secs_f64() < 10.0,
+            "1,000-loop AABB-indexed nesting took too long: {elapsed:?}"
+        );
         Ok(())
     }
 }

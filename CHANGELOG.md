@@ -7,6 +7,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Added
+
+- `calibr-io`, `calibr-cli`, `calibr-app`: add pure-Rust `.f3d` and `.f3z` import alongside `.FCStd` and `.3dm` support. Open or import native CAD archives directly from CLI or Studio.
+- `calibr-studio-core`, `calibr-web`: add `wasm32`-clean shared studio core and browser workbench crate. Build with `--target wasm32-unknown-unknown`.
+- `calibr-axp`, `calibr-app`: add floating and detachable AI Assistant with encrypted `vault.rkyv` key storage, `rkyv` session persistence, System 1 intent gating, SSE streaming with live step status, 26 AXP capabilities including `calibr.view.camera`, multi-viewer `ActiveViewSnapshot`, and `ExportSummary` metadata. Configure a provider in Assistant Settings.
+- `calibr-axp`, `calibr-app`: add opt-in `--automation` loopback `ActivityBus` SSE stream (`GET /v1/events`, `GET /v1/activity`, `GET /v1/ui-tree`, `GET /v1/state`) and `calibr-cu` closed-loop computer-use CLI. Launch with `calibr-app --automation` to connect `calibr-cu`.
+- `calibr-app`: add Exploded View inspector panel with transverse-corridor Auto Explode, manual multi-axis steps, 3D gizmo drag, and 0-100% slider. Click Explode in Assembly workspace.
+- `calibr-app`: add expandable per-body feature tree and bundled Geist typography across light and dark themes.
+
+### Changed
+
+- `calibr-view`, `calibr-app`: widen `OrbitCamera::fit_bounds` framing margin to 1.35x, auto-fit viewport on Assistant part replacement, dock Assistant flush right by default, and set default cloud compaction budget to 128k tokens.
+
+### Fixed
+
+- `calibr-axp`: reject absolute `..` path traversal and symlink escapes in `calibr.io.export`, auto-create parent directories, export all bodies in multi-body STEP/STL/3MF, enforce atomic `ActivityBus` sequencing with SSE lag replay, and harden LLM SSE error handling.
+- `calibr-app`: make Assistant document sync single-step undoable with atomic rollback on evaluation errors, use OS CSPRNG tokens for detached Assistant loopback auth, and gate automation snapshot syncing to `--automation` mode.
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

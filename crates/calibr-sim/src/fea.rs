@@ -17,7 +17,7 @@ use femr::solver::{
     MassFormulation, SolveOptions, SolverConfig, TetMaterials, TetThermalProblem, solve_static,
     solve_static_with_prescribed,
 };
-use numr::algorithm::iterative::{IterativeSolvers, PreconditionerType};
+use numr::algorithm::iterative::IterativeSolvers;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{ScalarOps, TensorOps};
@@ -26,16 +26,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{
     CsrBuilder, CsrMatrix, SimError, add3, check_cancelled, check_finite_slice, check_float_dtype,
-    cross3, invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr,
-    solve_spd_csr_with_preconditioner_cancellable, sub3,
+    cross3, invert_jac_3x3_t, norm3, scale3, solve_spd_csr_numr, sub3,
 };
 use crate::femr_bridge::{self, FemrStructural, M_TO_MM, MM_TO_M, MPA_TO_PA, sim_error};
 use crate::mesher::{
     ElementOrder, TetMesh, sorted_edge_key, tet_det4, tet_gauss4, tet10_eval_jacobian,
 };
-
-pub(crate) const W_MK_TO_W_MMK: f64 = 1e-3;
-pub(crate) const W_M2_TO_W_MM2: f64 = 1e-6;
 
 /// Linear elastic isotropic material properties in engineering CAD units (`MPa`, `kg/m^3`, `W/(m*K)`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -176,17 +172,6 @@ pub enum SparsePreconditioner {
     Chebyshev,
     /// Algebraic multigrid (AMG) preconditioner.
     Amg,
-}
-
-impl SparsePreconditioner {
-    pub(crate) const fn to_numr(self) -> PreconditionerType {
-        match self {
-            Self::Jacobi => PreconditionerType::Jacobi,
-            Self::Ic0 => PreconditionerType::Ic0,
-            Self::Chebyshev => PreconditionerType::Chebyshev,
-            Self::Amg => PreconditionerType::Amg,
-        }
-    }
 }
 
 /// Configuration for [`solve_tet_static_with_config`].
@@ -1535,46 +1520,6 @@ pub(crate) fn recover_nodal_reactions(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_partitioned_static_with_config<R>(
-    client: &R::Client,
-    k_global: &CsrMatrix,
-    f_global: &[f64],
-    free: &[usize],
-    cons: &[usize],
-    u_c: &[f64],
-    n_dof: usize,
-    config: &StaticSolverConfig,
-    dtype: DType,
-) -> Result<(Vec<f64>, f64), SimError>
-where
-    R: Runtime<DType = DType>,
-    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
-{
-    let cancel = config.cancel.as_deref();
-    solve_partitioned_with(
-        k_global,
-        f_global,
-        free,
-        cons,
-        u_c,
-        n_dof,
-        cancel,
-        |k_ff, rhs| {
-            solve_spd_csr_with_preconditioner_cancellable::<R>(
-                client,
-                k_ff,
-                rhs,
-                config.preconditioner.to_numr(),
-                config.tolerance,
-                config.max_iterations,
-                dtype,
-                cancel,
-            )
-        },
-    )
-}
-
 pub(crate) fn extract_displacements_mm(full_u: &[f64], n_nodes: usize) -> (Vec<[f64; 3]>, f64) {
     let mut displacements_mm = Vec::with_capacity(n_nodes);
     let mut max_displacement_mm = 0.0_f64;
@@ -1852,14 +1797,6 @@ fn resolve_element_d_mat<'a>(
     }
 }
 
-pub(crate) fn assemble_tet_stiffness(
-    mesh: &TetMesh,
-    d_mat: &[[f64; 6]; 6],
-    scales: Option<&[f64]>,
-) -> Result<CsrMatrix, SimError> {
-    assemble_tet_stiffness_slice_cancellable(mesh, std::slice::from_ref(d_mat), None, scales, None)
-}
-
 pub(crate) fn assemble_tet_stiffness_slice_cancellable(
     mesh: &TetMesh,
     d_mats: &[[[f64; 6]; 6]],
@@ -2077,33 +2014,6 @@ pub(crate) fn assemble_structural_loads(
     Ok(f_global)
 }
 
-pub(crate) fn assemble_thermal_fluxes(
-    mesh: &TetMesh,
-    heat_fluxes: &[SurfaceHeatFlux],
-) -> Result<Vec<f64>, SimError> {
-    let n_nodes = mesh.nodes.len();
-    let mut q_global = vec![0.0_f64; n_nodes];
-    let mids = mesh.edge_midside_lookup();
-
-    for flux in heat_fluxes {
-        if !flux.flux_w_m2.is_finite() {
-            return Err(SimError::InvalidParameter(
-                "SurfaceHeatFlux contains non-finite flux_w_m2".to_string(),
-            ));
-        }
-        let q_mm2 = flux.flux_w_m2 * W_M2_TO_W_MM2;
-        for &tri in &flux.triangles {
-            if tri.iter().any(|&n| n >= n_nodes) {
-                return Err(SimError::InvalidParameter(
-                    "SurfaceHeatFlux triangle references out-of-range node".to_string(),
-                ));
-            }
-            integrate_surface_triangle_load(mesh, &mids, tri, [q_mm2, 0.0, 0.0], 1, &mut q_global)?;
-        }
-    }
-    Ok(q_global)
-}
-
 fn integrate_surface_triangle_load(
     mesh: &TetMesh,
     mids: &BTreeMap<(usize, usize), usize>,
@@ -2236,14 +2146,6 @@ pub(crate) fn stress_from_b(
     sig
 }
 
-pub(crate) fn recover_tet_stresses(
-    mesh: &TetMesh,
-    d_mat: &[[f64; 6]; 6],
-    full_u: &[f64],
-) -> Result<(Vec<f64>, Vec<[f64; 6]>), SimError> {
-    recover_tet_stresses_multimaterial(mesh, std::slice::from_ref(d_mat), None, full_u)
-}
-
 pub(crate) fn recover_tet_stresses_multimaterial(
     mesh: &TetMesh,
     d_mats: &[[[f64; 6]; 6]],
@@ -2365,16 +2267,6 @@ fn quadratic_form_slice(mat: &[f64], vec: &[f64], n: usize) -> f64 {
         sum += vi * rdot;
     }
     sum
-}
-
-pub(crate) fn min_max_slice(vals: &[f64]) -> (f64, f64) {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &v in vals {
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    (lo, hi)
 }
 
 // =========================================================================

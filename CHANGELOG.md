@@ -33,7 +33,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `simulation`: static, modal, buckling, and thermal analyses now run on the femr 0.6 solvers. Results are unchanged. No action needed.
+- `simulation`: static, modal, buckling, thermal, orthotropic, thermo-mechanical, nonlinear plasticity, and contact analyses now run on the femr 0.6 solvers. Results are unchanged. No action needed.
 
 ## [0.9.0] - 2026-12-09
 

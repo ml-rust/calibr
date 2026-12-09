@@ -1,5 +1,6 @@
 //! Three-tier CAD-to-FEA simulation suite for Calibr: immersed GPU Finite Cell Method (FCM),
-//! body-fitted `Tet4`/`Tet10` static, modal, thermal, and buckling solvers on the `femr` kernel,
+//! body-fitted `Tet4`/`Tet10` static, modal, thermal, buckling, orthotropic, thermo-mechanical,
+//! elastoplastic, and plane-contact solvers on the `femr` kernel,
 //! SIMP topology optimization on `numr`,
 //! `femr` Hex8 bridge, Gmsh/Inp analyst handoff, live GPU DFM linter, and Monte Carlo tolerance stack-up.
 

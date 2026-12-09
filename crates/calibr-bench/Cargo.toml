@@ -1,0 +1,25 @@
+[package]
+name = "calibr-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Reusable end-to-end CAD/CAE/CAM/Drawing benchmark harness and reference projects for Calibr"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "calibr-bench"
+path = "src/bin/calibr_bench.rs"
+
+[dependencies]
+calibr = { path = "../..", default-features = false, features = ["rayon"] }
+cadr = { workspace = true, default-features = false }
+numr = { workspace = true, default-features = false }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

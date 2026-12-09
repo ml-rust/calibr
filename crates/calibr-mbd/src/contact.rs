@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cadr::brep::collision::closest_point_on_triangle;
 use cadr::brep::{BvhAabb, TriangleBvh};
 use calibr_assembly::Se3;
 use serde::{Deserialize, Serialize};
@@ -845,10 +846,9 @@ fn estimate_ccd_substep(
                             );
                             let q = closest_point_on_triangle(
                                 pred_pos,
-                                v0,
-                                mesh.positions_m[i1],
-                                mesh.positions_m[i2],
-                            );
+                                &[v0, mesh.positions_m[i1], mesh.positions_m[i2]],
+                            )
+                            .point;
                             if norm3(sub3(pred_pos, q)) <= body.geom.bounding_radius() + 1e-3 {
                                 best_dt = tau;
                                 hit_toi = true;
@@ -993,54 +993,6 @@ fn generate_cylinder_plane_candidates(
         let p_s2 = add3(face_center, scale3(side_dir, -radius_m));
         vec![(20, p_low), (21, p_opp), (22, p_s1), (23, p_s2)]
     }
-}
-
-fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return add3(a, scale3(ab, v));
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return add3(a, scale3(ac, w));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return add3(b, scale3(sub3(c, b), w));
-    }
-
-    let denom = (va + vb + vc).recip();
-    let v = vb * denom;
-    let w = vc * denom;
-    add3(a, add3(scale3(ab, v), scale3(ac, w)))
 }
 
 fn detect_static_contacts(
@@ -1327,7 +1279,7 @@ fn detect_static_contacts(
                     let tri_n = mesh.normals[tri_idx];
                     match body.geom {
                         DynamicGeom::Sphere { radius_m } => {
-                            let q = closest_point_on_triangle(body.pos, v0, v1, v2);
+                            let q = closest_point_on_triangle(body.pos, &[v0, v1, v2]).point;
                             let diff = sub3(body.pos, q);
                             let dist = norm3(diff);
                             let pen = radius_m - dist;
@@ -1380,7 +1332,7 @@ fn detect_static_contacts(
                                 continue;
                             }
                             let p_plane = add3(p_support, scale3(tri_n, pen));
-                            let q = closest_point_on_triangle(p_plane, v0, v1, v2);
+                            let q = closest_point_on_triangle(p_plane, &[v0, v1, v2]).point;
                             if norm3(sub3(q, p_plane)) <= radius_m * 0.25 + 1e-4 {
                                 push_contact(
                                     out,

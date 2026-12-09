@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
+use cadr::brep::collision::closest_point_on_triangle;
 use cadr::brep::{BvhAabb, TriangleBvh};
 use calibr_assembly::Se3;
 use calibr_sim::NodalLoad;
@@ -490,54 +491,6 @@ fn cylinder_local_rim_samples(radius_m: f64, half_h_m: f64) -> Vec<[f64; 3]> {
     pts
 }
 
-fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        return add3(a, scale3(ab, v));
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        return add3(a, scale3(ac, w));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return add3(b, scale3(sub3(c, b), w));
-    }
-
-    let denom = (va + vb + vc).recip();
-    let v = vb * denom;
-    let w = vc * denom;
-    add3(a, add3(scale3(ab, v), scale3(ac, w)))
-}
-
 fn closest_point_on_cylinder_world(
     pos: [f64; 3],
     rot: &[[f64; 3]; 3],
@@ -658,12 +611,12 @@ fn min_distance_to_mesh_candidates(
         DynShape::Sphere { radius_m } => {
             for &ti in tri_indices {
                 let [i0, i1, i2] = mesh.triangles[ti];
-                let q = closest_point_on_triangle(
-                    pos,
+                let tri = [
                     mesh.positions_m[i0],
                     mesh.positions_m[i1],
                     mesh.positions_m[i2],
-                );
+                ];
+                let q = closest_point_on_triangle(pos, &tri).point;
                 let diff = sub3(pos, q);
                 let dist = norm3(diff);
                 let d = dist - radius_m;
@@ -693,7 +646,7 @@ fn min_distance_to_mesh_candidates(
 
                 // Check all rim sample points against triangle.
                 for &p in &rim_world {
-                    let q = closest_point_on_triangle(p, v0, v1, v2);
+                    let q = closest_point_on_triangle(p, &[v0, v1, v2]).point;
                     let diff = sub3(p, q);
                     let d = norm3(diff);
                     if d < best_d {
@@ -707,9 +660,9 @@ fn min_distance_to_mesh_candidates(
                 }
 
                 // Also check closest point on triangle to body center projected onto cylinder.
-                let q_c = closest_point_on_triangle(pos, v0, v1, v2);
+                let q_c = closest_point_on_triangle(pos, &[v0, v1, v2]).point;
                 let p_cyl = closest_point_on_cylinder_world(pos, rot, radius_m, half_h_m, q_c);
-                let q_tri = closest_point_on_triangle(p_cyl, v0, v1, v2);
+                let q_tri = closest_point_on_triangle(p_cyl, &[v0, v1, v2]).point;
                 let diff = sub3(p_cyl, q_tri);
                 let d = norm3(diff);
                 if d < best_d {
@@ -1311,12 +1264,12 @@ fn build_candidate_contacts(
                             let mut best: Option<(f64, [f64; 3], [f64; 3])> = None;
                             for &ti in &tris {
                                 let [i0, i1, i2] = mesh.triangles[ti];
-                                let q = closest_point_on_triangle(
-                                    p_b,
+                                let tri = [
                                     mesh.positions_m[i0],
                                     mesh.positions_m[i1],
                                     mesh.positions_m[i2],
-                                );
+                                ];
+                                let q = closest_point_on_triangle(p_b, &tri).point;
                                 let diff = sub3(p_b, q);
                                 let dist = norm3(diff);
                                 let d = dist - radius_m;
@@ -1364,12 +1317,12 @@ fn build_candidate_contacts(
                                 let mut best: Option<(f64, [f64; 3], [f64; 3])> = None;
                                 for &ti in &tris {
                                     let [i0, i1, i2] = mesh.triangles[ti];
-                                    let q = closest_point_on_triangle(
-                                        pt,
+                                    let tri = [
                                         mesh.positions_m[i0],
                                         mesh.positions_m[i1],
                                         mesh.positions_m[i2],
-                                    );
+                                    ];
+                                    let q = closest_point_on_triangle(pt, &tri).point;
                                     let diff = sub3(pt, q);
                                     let d = norm3(diff);
                                     if d <= envelope_m && best.is_none_or(|(bd, _, _)| d < bd) {

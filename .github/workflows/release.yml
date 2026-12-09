@@ -1,6 +1,20 @@
 # Manual distribution workflow for Calibr desktop installers and GitHub Release.
 # Push a v* tag first; `Release Prepare` validates the tag, checks CHANGELOG.md,
 # and runs the full test suite. Then dispatch this workflow with that tag.
+#
+# Signing is configured per platform with secrets/variables in the `release`
+# environment (see scripts/ci/signing_gate.sh). Missing configuration ships
+# that platform unsigned with a warning, unless the repository variable
+# CALIBR_REQUIRE_SIGNING_<MACOS|WINDOWS|LINUX> is 'true', which makes real
+# releases (github_release) fail instead.
+#   macOS:   APPLE_CERTIFICATE_B64, APPLE_CERTIFICATE_PASSWORD, APPLE_TEAM_ID, and
+#            APPLE_API_KEY_B64 + APPLE_API_KEY_ID + APPLE_API_ISSUER
+#            or APPLE_ID + APPLE_APP_PASSWORD
+#   Windows: variable WINDOWS_SIGN_METHOD = pfx (default) | azure
+#            pfx:   WINDOWS_CERT_PFX_B64, WINDOWS_CERT_PASSWORD
+#            azure: secrets AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID;
+#                   variables AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE
+#   Linux:   LINUX_GPG_PRIVATE_KEY, LINUX_GPG_PASSPHRASE (detached .asc signatures)
 
 name: Release
 run-name: Release ${{ inputs.tag }}
@@ -17,8 +31,7 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: release-${{ inputs.tag }}
@@ -29,35 +42,168 @@ env:
 
 jobs:
   validate-version:
+    permissions:
+      contents: read
     uses: ./.github/workflows/release-validate.yml
     with:
       ref: ${{ inputs.tag }}
 
+  preflight:
+    name: Signing preflight
+    needs: validate-version
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      sign_macos: ${{ steps.macos.outputs.sign }}
+      sign_windows: ${{ steps.windows.outputs.sign }}
+      sign_linux: ${{ steps.linux.outputs.sign }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: macOS signing gate
+        id: macos
+        env:
+          REQUIRE_SIGNING: ${{ inputs.github_release && vars.CALIBR_REQUIRE_SIGNING_MACOS == 'true' }}
+          APPLE_CERTIFICATE_B64: ${{ secrets.APPLE_CERTIFICATE_B64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY_B64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: >-
+          bash scripts/ci/signing_gate.sh macos
+          APPLE_CERTIFICATE_B64 APPLE_CERTIFICATE_PASSWORD APPLE_TEAM_ID
+          'APPLE_API_KEY_B64+APPLE_API_KEY_ID+APPLE_API_ISSUER|APPLE_ID+APPLE_APP_PASSWORD'
+
+      - name: Windows signing gate
+        id: windows
+        if: ${{ !cancelled() }}
+        env:
+          REQUIRE_SIGNING: ${{ inputs.github_release && vars.CALIBR_REQUIRE_SIGNING_WINDOWS == 'true' }}
+          WINDOWS_SIGN_METHOD: ${{ vars.WINDOWS_SIGN_METHOD || 'pfx' }}
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_CERT_PROFILE: ${{ vars.AZURE_CERT_PROFILE }}
+        run: |
+          case "$WINDOWS_SIGN_METHOD" in
+            pfx) bash scripts/ci/signing_gate.sh windows WINDOWS_CERT_PFX_B64 WINDOWS_CERT_PASSWORD ;;
+            azure) bash scripts/ci/signing_gate.sh windows AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_SIGNING_ENDPOINT AZURE_SIGNING_ACCOUNT AZURE_CERT_PROFILE ;;
+            *) echo "::error::WINDOWS_SIGN_METHOD must be 'pfx' or 'azure'"; exit 1 ;;
+          esac
+
+      - name: Linux signing gate
+        id: linux
+        if: ${{ !cancelled() }}
+        env:
+          REQUIRE_SIGNING: ${{ inputs.github_release && vars.CALIBR_REQUIRE_SIGNING_LINUX == 'true' }}
+          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+        run: bash scripts/ci/signing_gate.sh linux LINUX_GPG_PRIVATE_KEY LINUX_GPG_PASSPHRASE
+
+  prepare:
+    name: Prepare build inputs
+    needs: validate-version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      # One lockfile for every platform build and the Flatpak, so all of them
+      # compile identical dependency versions with --locked.
+      - name: Resolve Cargo.lock
+        run: |
+          if [ -f Cargo.lock ]; then
+            echo "Using committed Cargo.lock"
+          else
+            cargo generate-lockfile
+          fi
+
+      - name: Render Windows icon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends librsvg2-bin imagemagick
+          bash scripts/ci/make_icons.sh ico
+
+      - name: Upload build inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prepare-inputs
+          path: |
+            Cargo.lock
+            packaging/icons/calibr.ico
+          retention-days: 7
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.artifact_suffix }})
-    needs: validate-version
+    needs: [validate-version, preflight, prepare]
     runs-on: ${{ matrix.os }}
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # Azure OIDC login for Windows signing
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
+            platform: linux
             target: x86_64-unknown-linux-gnu
             artifact_suffix: linux-x86_64
           - os: macos-latest
+            platform: macos
             target: aarch64-apple-darwin
             artifact_suffix: macos-arm64
           - os: macos-latest
+            platform: macos
             target: x86_64-apple-darwin
             artifact_suffix: macos-x86_64
           - os: windows-latest
+            platform: windows
             target: x86_64-pc-windows-msvc
             artifact_suffix: windows-x86_64
+    env:
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ needs.validate-version.outputs.version }}
+      BASE_VERSION: ${{ needs.validate-version.outputs.base_version }}
+      TARGET: ${{ matrix.target }}
+      ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+      SIGN: ${{ needs.preflight.outputs[format('sign_{0}', matrix.platform)] }}
+      WINDOWS_SIGN_METHOD: ${{ vars.WINDOWS_SIGN_METHOD || 'pfx' }}
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Download build inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prepare-inputs
+          path: .
 
       - name: Install Linux GUI dev libs
         if: runner.os == 'Linux'
@@ -72,218 +218,301 @@ jobs:
         with:
           prefix-key: release-${{ matrix.target }}
 
-      - name: Resolve release version
-        shell: bash
-        env:
-          VALIDATED_VERSION: ${{ needs.validate-version.outputs.version }}
-        run: echo "VERSION=${VALIDATED_VERSION}" >> "${GITHUB_ENV}"
-
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} -p calibr-cli --bin calibr -p calibr-app --bin calibr-app --features calibr-cli/wgpu
+        run: cargo build --release --locked --target "$TARGET" -p calibr-cli --bin calibr -p calibr-app --bin calibr-app --features calibr-cli/wgpu
 
-      - name: Package Unix archive
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          ARCHIVE_NAME: calibr-${{ inputs.tag }}-${{ matrix.artifact_suffix }}.tar.gz
+      # ---------------------------------------------------------------- Linux
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
         run: |
           mkdir -p staging dist
           cp "target/${TARGET}/release/calibr" "target/${TARGET}/release/calibr-app" LICENSE README.md staging/
-          tar -czf "dist/${ARCHIVE_NAME}" -C staging calibr calibr-app LICENSE README.md
+          tar -czf "dist/calibr-${TAG}-${ARTIFACT_SUFFIX}.tar.gz" -C staging calibr calibr-app LICENSE README.md
 
       - name: Package Linux .deb
         if: runner.os == 'Linux'
-        shell: bash
+        run: bash scripts/ci/package_linux_deb.sh
+
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        run: bash scripts/ci/package_appimage.sh
+
+      - name: Sign Linux packages (GPG)
+        if: runner.os == 'Linux' && env.SIGN == 'true'
         env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          mkdir -p dist \
-            deb_root/DEBIAN \
-            deb_root/usr/bin \
-            deb_root/usr/share/applications \
-            deb_root/usr/share/mime/packages \
-            deb_root/usr/share/icons/hicolor/scalable/apps \
-            deb_root/usr/share/doc/calibr
+          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+        run: bash scripts/ci/sign_linux_gpg.sh dist/*.deb dist/*.AppImage
 
-          install -m 0755 "target/${TARGET}/release/calibr-app" deb_root/usr/bin/calibr-app
-          install -m 0755 "target/${TARGET}/release/calibr" deb_root/usr/bin/calibr
-          install -m 0644 packaging/linux/calibr.desktop deb_root/usr/share/applications/calibr.desktop
-          install -m 0644 packaging/linux/calibr-mime.xml deb_root/usr/share/mime/packages/calibr-mime.xml
-          install -m 0644 packaging/icons/calibr.svg deb_root/usr/share/icons/hicolor/scalable/apps/calibr.svg
-          install -m 0644 LICENSE deb_root/usr/share/doc/calibr/LICENSE
-
-          cat > deb_root/DEBIAN/control <<EOF
-          Package: calibr
-          Version: ${VERSION}
-          Section: graphics
-          Priority: optional
-          Architecture: amd64
-          Maintainer: ml-rust <https://github.com/ml-rust/calibr>
-          Homepage: https://github.com/ml-rust/calibr
-          Depends: libc6, libfontconfig1, libxkbcommon0
-          Description: Pure-Rust parametric 3D CAD, assembly, drawing, and FEA studio
-           Calibr Studio (calibr-app) and headless CLI (calibr) built on cadr, femr,
-           solvr, and numr with WGPU hardware acceleration.
-          EOF
-
-          cat > deb_root/DEBIAN/postinst <<'EOF'
-          #!/bin/sh
-          set -e
-          if command -v update-desktop-database >/dev/null 2>&1; then
-            update-desktop-database -q /usr/share/applications || true
-          fi
-          if command -v update-mime-database >/dev/null 2>&1; then
-            update-mime-database /usr/share/mime || true
-          fi
-          EOF
-
-          cat > deb_root/DEBIAN/postrm <<'EOF'
-          #!/bin/sh
-          set -e
-          if command -v update-desktop-database >/dev/null 2>&1; then
-            update-desktop-database -q /usr/share/applications || true
-          fi
-          if command -v update-mime-database >/dev/null 2>&1; then
-            update-mime-database /usr/share/mime || true
-          fi
-          EOF
-
-          chmod 0755 deb_root/DEBIAN/postinst deb_root/DEBIAN/postrm
-          dpkg-deb --root-owner-group --build deb_root "dist/calibr-${VERSION}-linux-x86_64.deb"
-
-      - name: Package macOS .dmg
+      # ---------------------------------------------------------------- macOS
+      - name: Render macOS icon
         if: runner.os == 'macOS'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
-          mkdir -p dist dmg_root/Calibr.app/Contents/MacOS dmg_root/Calibr.app/Contents/Resources
-          install -m 0755 "target/${TARGET}/release/calibr-app" dmg_root/Calibr.app/Contents/MacOS/calibr-app
-          install -m 0755 "target/${TARGET}/release/calibr" dmg_root/Calibr.app/Contents/MacOS/calibr
-          install -m 0644 packaging/icons/calibr.svg dmg_root/Calibr.app/Contents/Resources/calibr.svg
+          brew install librsvg
+          bash scripts/ci/make_icons.sh icns
 
-          cat > dmg_root/Calibr.app/Contents/Info.plist <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key>
-            <string>Calibr</string>
-            <key>CFBundleDisplayName</key>
-            <string>Calibr Studio</string>
-            <key>CFBundleIdentifier</key>
-            <string>org.ml-rust.calibr</string>
-            <key>CFBundleVersion</key>
-            <string>${VERSION}</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${VERSION}</string>
-            <key>CFBundleExecutable</key>
-            <string>calibr-app</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>LSMinimumSystemVersion</key>
-            <string>12.0</string>
-            <key>CFBundleDocumentTypes</key>
-            <array>
-              <dict>
-                <key>CFBundleTypeName</key>
-                <string>Calibr 3D CAD Document</string>
-                <key>CFBundleTypeRole</key>
-                <string>Editor</string>
-                <key>CFBundleTypeExtensions</key>
-                <array>
-                  <string>calibr</string>
-                </array>
-              </dict>
-            </array>
-          </dict>
-          </plist>
-          EOF
+      - name: Package macOS app, archive, and .dmg
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_B64: ${{ secrets.APPLE_CERTIFICATE_B64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY_B64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: bash scripts/ci/package_macos.sh
 
-          ln -s /Applications dmg_root/Applications
-          for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname Calibr -srcfolder dmg_root -ov -format UDZO "dist/calibr-${VERSION}-${TARGET}.dmg"; then
-              break
-            fi
-            if [ "${attempt}" -eq 5 ]; then
-              exit 1
-            fi
-            sleep 5
-          done
+      - name: Verify macOS signatures
+        if: runner.os == 'macOS' && env.SIGN == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/ci/verify_signatures.sh dist/*.dmg dist/*.tar.gz
 
-      - name: Package Windows archive
+      # -------------------------------------------------------------- Windows
+      - name: Stage Windows executables
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          TARGET: ${{ matrix.target }}
-          ARCHIVE_NAME: calibr-${{ inputs.tag }}-${{ matrix.artifact_suffix }}.zip
-        run: |
-          New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
-          Copy-Item "target/$env:TARGET/release/calibr.exe", "target/$env:TARGET/release/calibr-app.exe", LICENSE, README.md -Destination staging/
-          Compress-Archive -Path staging/* -DestinationPath "dist/$env:ARCHIVE_NAME" -Force
+        run: scripts/ci/package_windows.ps1 -Step stage
 
-      - name: Package Windows installer
-        if: runner.os == 'Windows'
+      - name: Sign executables (PFX)
+        if: runner.os == 'Windows' && env.SIGN == 'true' && env.WINDOWS_SIGN_METHOD == 'pfx'
         shell: pwsh
         env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
-            choco install nsis -y --no-progress
-          }
-          $makensis = if (Get-Command makensis -ErrorAction SilentlyContinue) {
-            "makensis"
-          } else {
-            "C:\Program Files (x86)\NSIS\makensis.exe"
-          }
-          $repoRoot = (Get-Location).Path
-          $binDir = (Resolve-Path "target/$env:TARGET/release").Path
-          $outFile = Join-Path $repoRoot "dist\calibr-$env:VERSION-x86_64-setup.exe"
-          & $makensis "/DVERSION=$env:VERSION" "/DBIN_DIR=$binDir" "/DREPO_ROOT=$repoRoot" "/DOUT_FILE=$outFile" packaging/windows/calibr.nsi
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: scripts/ci/sign_windows_pfx.ps1 -Path staging\calibr.exe, staging\calibr-app.exe
+
+      - name: Azure login (Artifact Signing)
+        if: runner.os == 'Windows' && env.SIGN == 'true' && env.WINDOWS_SIGN_METHOD == 'azure'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign executables (Azure Artifact Signing)
+        if: runner.os == 'Windows' && env.SIGN == 'true' && env.WINDOWS_SIGN_METHOD == 'azure'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files: |
+            ${{ github.workspace }}\staging\calibr.exe
+            ${{ github.workspace }}\staging\calibr-app.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Package Windows archive and installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/ci/package_windows.ps1 -Step package
+
+      - name: Sign installer (PFX)
+        if: runner.os == 'Windows' && env.SIGN == 'true' && env.WINDOWS_SIGN_METHOD == 'pfx'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: scripts/ci/sign_windows_pfx.ps1 -Path $env:SETUP_EXE
+
+      - name: Sign installer (Azure Artifact Signing)
+        if: runner.os == 'Windows' && env.SIGN == 'true' && env.WINDOWS_SIGN_METHOD == 'azure'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files: ${{ env.SETUP_EXE }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify Windows signatures and installer
+        if: runner.os == 'Windows' && env.SIGN == 'true'
+        shell: pwsh
+        run: scripts/ci/verify_signatures.ps1 -Installer $env:SETUP_EXE -Zip (Get-Item dist\*.zip).FullName
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.artifact_suffix }}
           path: dist/*
           retention-days: 30
           if-no-files-found: error
 
+  flatpak:
+    name: Build (flatpak)
+    needs: [validate-version, prepare]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    container:
+      # freedesktop-26.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions@sha256:4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60
+      options: --privileged
+    env:
+      BUNDLE: calibr-${{ needs.validate-version.outputs.version }}-linux-x86_64.flatpak
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Download build inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prepare-inputs
+          path: .
+
+      - name: Generate offline cargo sources
+        run: bash scripts/ci/flatpak_cargo_sources.sh
+
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          manifest-path: packaging/flatpak/io.github.ml_rust.Calibr.yml
+          bundle: ${{ env.BUNDLE }}
+          cache-key: flatpak-builder-${{ inputs.tag }}
+          upload-artifact: false
+
+      - name: Collect bundle
+        run: |
+          mkdir -p dist
+          mv "$BUNDLE" dist/
+
+      - name: Upload Flatpak artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-flatpak
+          path: dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+  verify-signed:
+    name: Verify signed (${{ matrix.artifact_suffix }})
+    needs: [validate-version, preflight, build]
+    if: inputs.github_release
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+            artifact_suffix: linux-x86_64
+          - os: macos-latest
+            platform: macos
+            artifact_suffix: macos-arm64
+          - os: macos-latest
+            platform: macos
+            artifact_suffix: macos-x86_64
+          - os: windows-latest
+            platform: windows
+            artifact_suffix: windows-x86_64
+    env:
+      SIGN: ${{ needs.preflight.outputs[format('sign_{0}', matrix.platform)] }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.artifact_suffix }}
+          path: dist
+
+      - name: Unsigned platform
+        if: env.SIGN != 'true'
+        run: echo "::notice title=Not signed::${{ matrix.artifact_suffix }} artifacts are unsigned; nothing to verify."
+
+      - name: Verify GPG signatures
+        if: matrix.platform == 'linux' && env.SIGN == 'true'
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 0700 -p "$GNUPGHOME"
+          gpg --batch --import dist/calibr-linux-signing-key.asc
+          for sig in dist/*.deb.asc dist/*.AppImage.asc; do
+            gpg --batch --verify "$sig" "${sig%.asc}"
+          done
+
+      - name: Verify macOS signatures
+        if: matrix.platform == 'macos' && env.SIGN == 'true'
+        run: bash scripts/ci/verify_signatures.sh dist/*.dmg dist/*.tar.gz
+
+      - name: Verify Windows signatures and installer
+        if: matrix.platform == 'windows' && env.SIGN == 'true'
+        shell: pwsh
+        run: scripts/ci/verify_signatures.ps1 -Installer (Get-Item dist\*-setup.exe).FullName -Zip (Get-Item dist\*.zip).FullName
+
   release:
     name: Publish GitHub Release
-    needs: [validate-version, build]
+    needs: [validate-version, build, flatpak, verify-signed]
     if: inputs.github_release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
+          persist-credentials: false
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           merge-multiple: true
           path: dist
 
+      # Every artifact is final here: signed, notarized, and stapled where configured.
       - name: Generate SHA256SUMS.txt
-        shell: bash
         run: |
           cd dist
           LC_ALL=C sha256sum calibr-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS.txt
+
       - name: Upload checksums artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-checksums
           path: dist/SHA256SUMS.txt
@@ -291,11 +520,11 @@ jobs:
           if-no-files-found: error
 
       - name: Extract release notes from CHANGELOG.md
-        shell: bash
-        run: bash scripts/ci/changelog_section.sh "${{ needs.validate-version.outputs.base_version }}" release_notes.md
+        env:
+          BASE_VERSION: ${{ needs.validate-version.outputs.base_version }}
+        run: bash scripts/ci/changelog_section.sh "$BASE_VERSION" release_notes.md
 
       - name: Create or update GitHub Release
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}

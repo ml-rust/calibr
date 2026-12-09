@@ -1,8 +1,9 @@
 //! Pure-Rust deterministic ISO 19005-2 (PDF/A-2b) vector drawing sheet exporter.
 //!
-//! Renders curves with exact cubic Bezier circular arcs (`kappa = 4/3 * tan(sweep/4)`) and draws
+//! Renders curves with exact cubic Bezier circular arcs (`kappa = 4/3 * tan(sweep/4)`), draws
 //! all dimension, table, GD&T, and title-block text via self-contained geometric vector glyph
-//! strokes so zero unembedded font references exist.
+//! strokes, and embeds an aligned invisible Type3 `/F1` font layer (`3 Tr`) with `/ToUnicode`
+//! CMap so PDF viewers and `pdftotext` can search and select every callout.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt::Write as _;
@@ -18,6 +19,9 @@ use crate::util::{canon_f64, group_sheet_curves_by_layer, sample_nurbs2d, xml_es
 use crate::view::{DrawingLayer, ViewCurve2d};
 
 const MM_TO_PT: f64 = 72.0 / 25.4;
+const TYPE3_FIRST_CHAR: u32 = 32;
+const TYPE3_LAST_CHAR: u32 = 130;
+const TYPE3_ADVANCE_UNITS: u32 = 680;
 
 const LAYER_ORDER: [DrawingLayer; 10] = [
     DrawingLayer::Border,
@@ -71,7 +75,9 @@ pub fn export_sheets_pdfa2b(sheets: &[DrawingSheet]) -> Result<Vec<u8>, DrawErro
     let xmp = build_xmp_metadata(&sheets[0]);
     let icc_raw = build_minimal_srgb_icc_profile();
     let icc_compressed = zlib_compress(&icc_raw)?;
+    let cmap_str = build_type3_tounicode_cmap();
 
+    id_hasher.update(cmap_str.as_bytes());
     id_hasher.update(xmp.as_bytes());
     id_hasher.update(&icc_compressed);
     let digest = id_hasher.finalize();
@@ -81,12 +87,17 @@ pub fn export_sheets_pdfa2b(sheets: &[DrawingSheet]) -> Result<Vec<u8>, DrawErro
     }
 
     let page_count = page_data.len();
-    let meta_id = 3 + 2 * page_count;
-    let intent_id = meta_id + 1;
-    let icc_id = meta_id + 2;
+    let font_id = 3 + 2 * page_count;
+    let enc_id = font_id + 1;
+    let charprocs_id = font_id + 2;
+    let glyph_id = font_id + 3;
+    let cmap_id = font_id + 4;
+    let meta_id = font_id + 5;
+    let intent_id = font_id + 6;
+    let icc_id = font_id + 7;
     let total_objects = icc_id;
 
-    let mut pdf = Vec::with_capacity(4096 + total_stream_bytes + icc_compressed.len());
+    let mut pdf = Vec::with_capacity(6144 + total_stream_bytes + icc_compressed.len());
     pdf.extend_from_slice(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n");
 
     let mut offsets = vec![0usize; total_objects + 1];
@@ -119,7 +130,7 @@ pub fn export_sheets_pdfa2b(sheets: &[DrawingSheet]) -> Result<Vec<u8>, DrawErro
 
         offsets[page_obj_id] = pdf.len();
         let page_obj = format!(
-            "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << >> /Contents {content_obj_id} 0 R >>\nendobj\n",
+            "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_obj_id} 0 R >>\nendobj\n",
             fmt_pdf_f64(width_pt),
             fmt_pdf_f64(height_pt),
         );
@@ -134,6 +145,54 @@ pub fn export_sheets_pdfa2b(sheets: &[DrawingSheet]) -> Result<Vec<u8>, DrawErro
         pdf.extend_from_slice(&compressed_stream);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
     }
+
+    // Object font_id: Embedded Type3 searchable invisible-text font (/F1)
+    let mut widths_str = String::with_capacity(4 * 99);
+    let mut diff_str = String::with_capacity(6 * 99);
+    let mut charprocs_entries = String::with_capacity(14 * 99);
+    for code in TYPE3_FIRST_CHAR..=TYPE3_LAST_CHAR {
+        if code > TYPE3_FIRST_CHAR {
+            widths_str.push(' ');
+        }
+        let _ = write!(widths_str, "{TYPE3_ADVANCE_UNITS}");
+        let _ = write!(diff_str, " /g{code:02x}");
+        let _ = write!(charprocs_entries, " /g{code:02x} {glyph_id} 0 R");
+    }
+
+    offsets[font_id] = pdf.len();
+    let font_obj = format!(
+        "{font_id} 0 obj\n<< /Type /Font /Subtype /Type3 /Name /F1 /FontBBox [0 -200 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /Resources << >> /Encoding {enc_id} 0 R /FirstChar {TYPE3_FIRST_CHAR} /LastChar {TYPE3_LAST_CHAR} /Widths [{widths_str}] /CharProcs {charprocs_id} 0 R /ToUnicode {cmap_id} 0 R >>\nendobj\n"
+    );
+    pdf.extend_from_slice(font_obj.as_bytes());
+
+    offsets[enc_id] = pdf.len();
+    let enc_obj = format!(
+        "{enc_id} 0 obj\n<< /Type /Encoding /Differences [{TYPE3_FIRST_CHAR}{diff_str}] >>\nendobj\n"
+    );
+    pdf.extend_from_slice(enc_obj.as_bytes());
+
+    offsets[charprocs_id] = pdf.len();
+    let charprocs_obj = format!("{charprocs_id} 0 obj\n<<{charprocs_entries} >>\nendobj\n");
+    pdf.extend_from_slice(charprocs_obj.as_bytes());
+
+    offsets[glyph_id] = pdf.len();
+    let glyph_stream = b"680 0 d0";
+    let glyph_hdr = format!(
+        "{glyph_id} 0 obj\n<< /Length {} >>\nstream\n",
+        glyph_stream.len()
+    );
+    pdf.extend_from_slice(glyph_hdr.as_bytes());
+    pdf.extend_from_slice(glyph_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    offsets[cmap_id] = pdf.len();
+    let cmap_hdr = format!(
+        "{cmap_id} 0 obj\n<< /Length {} >>\nstream\n",
+        cmap_str.len()
+    );
+    pdf.extend_from_slice(cmap_hdr.as_bytes());
+    pdf.extend_from_slice(cmap_str.as_bytes());
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
     // Object meta_id: Uncompressed PDF/A-2b XMP metadata stream
     offsets[meta_id] = pdf.len();
@@ -339,8 +398,56 @@ fn write_pdf_arc(
     }
 }
 
+fn build_type3_tounicode_cmap() -> &'static str {
+    concat!(
+        "/CIDInit /ProcSet findresource begin\n",
+        "12 dict begin\n",
+        "begincmap\n",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+        "/CMapName /Adobe-Identity-UCS def\n",
+        "/CMapType 2 def\n",
+        "1 begincodespacerange\n",
+        "<20> <82>\n",
+        "endcodespacerange\n",
+        "1 beginbfrange\n",
+        "<20> <7E> <0020>\n",
+        "endbfrange\n",
+        "4 beginbfchar\n",
+        "<7F> <0020>\n",
+        "<80> <00D8>\n",
+        "<81> <00B1>\n",
+        "<82> <00B0>\n",
+        "endbfchar\n",
+        "endcmap\n",
+        "CMapName currentdict /CMap defineresource pop\n",
+        "end\n",
+        "end\n",
+    )
+}
+
+fn encode_pdf_text_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            ' '..='~' => out.push(ch),
+            'Ø' => out.push_str("\\200"),
+            '±' => out.push_str("\\201"),
+            '°' => out.push_str("\\202"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
 fn write_stroked_text(out: &mut String, t: &SheetText) {
     let h = t.height_mm;
+    if !h.is_finite() || h <= 0.0 || !t.pos[0].is_finite() || !t.pos[1].is_finite() {
+        return;
+    }
     let advance = 0.68 * h;
     let glyph_w = 0.52 * h;
     let char_count = t.text.chars().count();
@@ -355,6 +462,17 @@ fn write_stroked_text(out: &mut String, t: &SheetText) {
         t.pos[0]
     };
     let base_y = t.pos[1];
+
+    let encoded = encode_pdf_text_literal(&t.text);
+    if !encoded.is_empty() {
+        let _ = writeln!(
+            out,
+            "BT /F1 {} Tf 3 Tr 1 0 0 1 {} {} Tm ({encoded}) Tj ET",
+            fmt_pdf_f64(h),
+            fmt_pdf_f64(cursor_x),
+            fmt_pdf_f64(base_y),
+        );
+    }
 
     let _ = writeln!(out, "{} w", fmt_pdf_f64((0.08 * h).clamp(0.10, 0.35)));
     for ch in t.text.chars() {
@@ -384,6 +502,14 @@ fn write_stroked_text(out: &mut String, t: &SheetText) {
 
 fn write_stroked_styled_text(out: &mut String, t: &StyledSheetText) {
     let h = t.height_mm;
+    if !h.is_finite()
+        || h <= 0.0
+        || !t.pos[0].is_finite()
+        || !t.pos[1].is_finite()
+        || !t.rotation_deg.is_finite()
+    {
+        return;
+    }
     let advance = 0.68 * h;
     let glyph_w = 0.52 * h;
     let char_count = t.text.chars().count();
@@ -404,6 +530,22 @@ fn write_stroked_styled_text(out: &mut String, t: &StyledSheetText) {
             t.pos[1] + lx * sin_r + ly * cos_r,
         ]
     };
+
+    let encoded = encode_pdf_text_literal(&t.text);
+    if !encoded.is_empty() {
+        let origin = map_pt(start_local_x, 0.0);
+        let _ = writeln!(
+            out,
+            "BT /F1 {} Tf 3 Tr {} {} {} {} {} {} Tm ({encoded}) Tj ET",
+            fmt_pdf_f64(h),
+            fmt_pdf_f64(cos_r),
+            fmt_pdf_f64(sin_r),
+            fmt_pdf_f64(-sin_r),
+            fmt_pdf_f64(cos_r),
+            fmt_pdf_f64(origin[0]),
+            fmt_pdf_f64(origin[1]),
+        );
+    }
 
     let _ = writeln!(out, "{} w", fmt_pdf_f64((0.08 * h).clamp(0.10, 0.35)));
     let mut local_x = start_local_x;
@@ -1291,8 +1433,39 @@ mod tests {
         assert!(txt.contains("pdfaid:part>2</pdfaid:part"));
         assert!(txt.contains("pdfaid:conformance>B</pdfaid:conformance"));
         assert!(txt.contains("/GTS_PDFA2"));
-        assert!(txt.contains("/DestOutputProfile 7 0 R"));
-        assert!(!txt.contains("/Font"));
+        assert!(txt.contains("/DestOutputProfile 12 0 R"));
+        assert!(txt.contains("/Font"));
+        assert!(txt.contains("/Subtype /Type3"));
+        assert!(txt.contains("/ToUnicode 9 0 R"));
+
+        use flate2::read::ZlibDecoder;
+        use std::io::Read as _;
+        let stream_marker = b"4 0 obj\n";
+        let obj_start = a
+            .windows(stream_marker.len())
+            .position(|w| w == stream_marker)
+            .ok_or_else(|| DrawError::Export("missing object 4".to_string()))?;
+        let after_obj = &a[obj_start..];
+        let s_marker = b"stream\n";
+        let s_rel = after_obj
+            .windows(s_marker.len())
+            .position(|w| w == s_marker)
+            .ok_or_else(|| DrawError::Export("missing stream start".to_string()))?
+            + s_marker.len();
+        let e_marker = b"\nendstream";
+        let e_rel = after_obj[s_rel..]
+            .windows(e_marker.len())
+            .position(|w| w == e_marker)
+            .ok_or_else(|| DrawError::Export("missing stream end".to_string()))?;
+        let mut decoder = ZlibDecoder::new(&after_obj[s_rel..s_rel + e_rel]);
+        let mut content = String::new();
+        decoder
+            .read_to_string(&mut content)
+            .map_err(|e| DrawError::Export(format!("failed decompressing PDF stream: {e}")))?;
+        assert!(content.contains("BT /F1 "));
+        assert!(content.contains(" 3 Tr "));
+        assert!(content.contains(") Tj ET"));
+        assert!(content.contains("(INITIAL RELEASE) Tj ET"));
         Ok(())
     }
 
@@ -1385,10 +1558,11 @@ mod tests {
         assert!(txt.contains("/Kids [3 0 R 5 0 R] /Count 2"));
         assert!(txt.contains("3 0 obj\n<< /Type /Page /Parent 2 0 R"));
         assert!(txt.contains("5 0 obj\n<< /Type /Page /Parent 2 0 R"));
-        assert!(txt.contains("xref\n0 10\n"));
-        assert!(txt.contains("/Size 10 /Root 1 0 R"));
-        assert!(txt.contains("/DestOutputProfile 9 0 R"));
-        assert!(!txt.contains("/Font"));
+        assert!(txt.contains("xref\n0 15\n"));
+        assert!(txt.contains("/Size 15 /Root 1 0 R"));
+        assert!(txt.contains("/DestOutputProfile 14 0 R"));
+        assert!(txt.contains("/Font"));
+        assert!(txt.contains("/ToUnicode 11 0 R"));
 
         // Empty slice must error cleanly.
         assert!(export_sheets_pdfa2b(&[]).is_err());
@@ -1558,6 +1732,41 @@ mod tests {
         );
         // Ø has 2 polylines, ± has 3 polylines, ° has 1 polyline -> total strokes > 10.
         assert!(sym_buf.matches(" S\n").count() >= 12);
+        assert!(sym_buf.contains("BT /F1 "));
+        assert!(sym_buf.contains(" 3 Tr "));
+        assert!(sym_buf.contains("(\\20020 \\2010.05\\202) Tj ET"));
+        assert!(content.contains("BT /F1 "));
+        assert!(content.contains(" 3 Tr "));
+        assert!(content.contains(") Tj ET"));
+        assert!(content.contains("(Shaft \\20020 \\2010.05 mm 45\\202) Tj ET"));
+        let full_txt = String::from_utf8_lossy(&pdf);
+        assert!(full_txt.contains("<80> <00D8>"));
+        assert!(full_txt.contains("<81> <00B1>"));
+        assert!(full_txt.contains("<82> <00B0>"));
+
+        let mut bad_buf = String::new();
+        write_stroked_text(
+            &mut bad_buf,
+            &SheetText {
+                layer: DrawingLayer::Text,
+                pos: [f64::NAN, 10.0],
+                height_mm: 3.0,
+                align_center: false,
+                text: "BAD".to_string(),
+            },
+        );
+        write_stroked_styled_text(
+            &mut bad_buf,
+            &StyledSheetText {
+                layer: DrawingLayer::Text,
+                pos: [10.0, 20.0],
+                height_mm: 0.0,
+                rotation_deg: 0.0,
+                alignment: TextAlignment::Left,
+                text: "ZERO".to_string(),
+            },
+        );
+        assert!(bad_buf.is_empty());
         Ok(())
     }
 }

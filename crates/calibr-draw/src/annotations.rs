@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_4, PI};
 
 use cadr::brep::{BrepModel, EvolutionHistory};
+use calibr_model::EntityAnchor;
 use serde::{Deserialize, Serialize};
 
 use crate::anchor::{DrawingAnchor, ResolvedAnchor2d, resolve_anchor};
@@ -679,6 +680,9 @@ pub struct GdtAnnotation {
     pub box_origin_mm: [f64; 2],
     /// Validated semantic feature control frame.
     pub frame: FeatureControlFrame,
+    /// Optional persistent topological anchor binding this annotation to a 3D B-Rep entity.
+    #[serde(default)]
+    pub topo_anchor: Option<EntityAnchor>,
 }
 
 /// Standard ISO and ASME drafting sheet sizes.
@@ -949,7 +953,12 @@ impl DrawingSheet {
         for gdt in &self.gdt_frames {
             gdt.frame.validate()?;
             let view = find_view(&self.views, gdt.view_id)?;
-            let d_anchor = DrawingAnchor::new(gdt.view_id, gdt.frame.target.clone());
+            let target_anchor = gdt
+                .topo_anchor
+                .as_ref()
+                .unwrap_or(&gdt.frame.target)
+                .clone();
+            let d_anchor = DrawingAnchor::new(gdt.view_id, target_anchor);
             let resolved = resolve_anchor(&d_anchor, model, history, view)?;
             new_cache.gdt_targets.push(resolved.point_2d);
         }

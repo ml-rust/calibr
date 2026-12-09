@@ -8,7 +8,7 @@ use crate::error::IoError;
 use crate::math::{
     canon_f32, canon_f64, compute_smooth_vertex_normals, cross3, dot3, normalize_or_default,
 };
-use crate::model::{IoColorRgba, IoMesh, PbrMaterial};
+use crate::model::{ForeignMetadata, IoColorRgba, IoMesh, PbrMaterial};
 
 const GLB_MAGIC: [u8; 4] = *b"glTF";
 const GLB_VERSION: u32 = 2;
@@ -44,6 +44,8 @@ struct GltfRoot {
     buffer_views: Vec<GltfBufferView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     buffers: Vec<GltfBuffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extras: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,6 +188,7 @@ struct GlbBuilder {
     materials: Vec<GltfMaterial>,
     meshes: Vec<GltfMesh>,
     nodes: Vec<GltfNode>,
+    root_extras: Option<serde_json::Value>,
 }
 
 impl GlbBuilder {
@@ -197,6 +200,7 @@ impl GlbBuilder {
             materials: Vec::new(),
             meshes: Vec::new(),
             nodes: Vec::new(),
+            root_extras: None,
         }
     }
 
@@ -214,6 +218,9 @@ impl GlbBuilder {
                 "GLB mesh '{}' must contain at least one position and one triangle",
                 mesh.name
             )));
+        }
+        if self.root_extras.is_none() {
+            self.root_extras = extract_gltf_extras(mesh)?;
         }
 
         // POSITION bufferView + accessor (4-byte aligned, with min/max bounds).
@@ -543,6 +550,7 @@ impl GlbBuilder {
             buffers: vec![GltfBuffer {
                 byte_length: self.bin_buf.len(),
             }],
+            extras: self.root_extras,
         };
 
         let mut json_buf = serde_json::to_vec(&root)?;
@@ -1001,6 +1009,17 @@ fn decode_gltf_mesh(
     };
 
     let uvs = if any_has_uvs { uvs_acc } else { Vec::new() };
+    let foreign_metadata = match &root.extras {
+        Some(extras_val) => {
+            let mut entries = BTreeMap::new();
+            entries.insert("extras".to_string(), serde_json::to_string(extras_val)?);
+            Some(ForeignMetadata {
+                format: "gltf".to_string(),
+                entries,
+            })
+        }
+        None => None,
+    };
 
     let mesh = IoMesh {
         name,
@@ -1011,9 +1030,24 @@ fn decode_gltf_mesh(
         color,
         uvs,
         material,
+        foreign_metadata,
     };
     mesh.validate()?;
     Ok(mesh)
+}
+
+fn extract_gltf_extras(mesh: &IoMesh) -> Result<Option<serde_json::Value>, IoError> {
+    let Some(meta) = &mesh.foreign_metadata else {
+        return Ok(None);
+    };
+    if !meta.format.eq_ignore_ascii_case("gltf") {
+        return Ok(None);
+    }
+    let Some(raw_extras) = meta.entries.get("extras") else {
+        return Ok(None);
+    };
+    let parsed: serde_json::Value = serde_json::from_str(raw_extras)?;
+    Ok(Some(parsed))
 }
 
 struct AccessorSlice<'a> {
@@ -1410,6 +1444,7 @@ mod tests {
             color: None,
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             material: Some(mat),
+            foreign_metadata: None,
         }
     }
 
@@ -1562,6 +1597,55 @@ mod tests {
         assert_eq!(m0.name, "steel");
         assert_eq!(m1.name, "brass");
         assert!((m1.base_color_factor[0] - 0.85).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn glb_root_extras_foreign_metadata_roundtrip() -> Result<(), IoError> {
+        let mut entries = BTreeMap::new();
+        let extras_json = r#"{"author":"Klammer Ø12","revision":4,"tags":["ap242","calibr"]}"#;
+        entries.insert("extras".to_string(), extras_json.to_string());
+
+        let mut mesh = unit_quad_mesh("bracket_plate", PbrMaterial::default());
+        mesh.foreign_metadata = Some(ForeignMetadata {
+            format: "gltf".to_string(),
+            entries,
+        });
+
+        let glb = export_glb(std::slice::from_ref(&mesh))?;
+        let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let json_val: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len])?;
+        assert_eq!(json_val["extras"]["author"], "Klammer Ø12");
+        assert_eq!(json_val["extras"]["revision"], 4);
+
+        let imported = import_glb(&glb)?;
+        assert_eq!(imported.len(), 1);
+        let imported_meta = imported[0].foreign_metadata.as_ref().ok_or_else(|| {
+            IoError::InvalidInput("expected ForeignMetadata after GLB import".to_string())
+        })?;
+        assert_eq!(imported_meta.format, "gltf");
+        let imported_raw = imported_meta.entries.get("extras").ok_or_else(|| {
+            IoError::InvalidInput("expected extras entry in ForeignMetadata".to_string())
+        })?;
+        let imported_val: serde_json::Value = serde_json::from_str(imported_raw)?;
+        let expected_val: serde_json::Value = serde_json::from_str(extras_json)?;
+        assert_eq!(imported_val, expected_val);
+
+        // Re-export the imported mesh and confirm root extras survives untouched.
+        let glb_second = export_glb(&imported)?;
+        let json_len_second = u32::from_le_bytes([
+            glb_second[12],
+            glb_second[13],
+            glb_second[14],
+            glb_second[15],
+        ]) as usize;
+        let json_val_second: serde_json::Value =
+            serde_json::from_slice(&glb_second[20..20 + json_len_second])?;
+        assert_eq!(json_val_second["extras"], expected_val);
+
+        let reimported = import_glb(&glb_second)?;
+        assert_eq!(reimported.len(), 1);
+        assert_eq!(reimported[0].foreign_metadata, imported[0].foreign_metadata);
         Ok(())
     }
 }

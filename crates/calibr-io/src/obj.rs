@@ -399,6 +399,7 @@ fn build_obj_group(
         color: None,
         uvs: Vec::new(),
         material: None,
+        foreign_metadata: None,
     };
     mesh.validate()?;
     Ok(mesh)

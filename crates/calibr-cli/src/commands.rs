@@ -1939,6 +1939,7 @@ fn three_dm_to_meshes(doc: &ThreeDmDocument) -> Result<Vec<IoMesh>, CliError> {
             triangle_faces: Vec::new(),
             color: None,
             material: None,
+            foreign_metadata: None,
         });
     }
 
@@ -1980,6 +1981,7 @@ fn three_dm_to_meshes(doc: &ThreeDmDocument) -> Result<Vec<IoMesh>, CliError> {
                 triangle_faces: Vec::new(),
                 color: None,
                 material: None,
+                foreign_metadata: None,
             });
         }
     }
@@ -2169,6 +2171,7 @@ fn merge_io_meshes(meshes: &[IoMesh]) -> Result<IoMesh, CliError> {
         triangle_faces: Vec::new(),
         color: None,
         material: None,
+        foreign_metadata: None,
     })
 }
 
@@ -2498,6 +2501,7 @@ mod tests {
             triangle_faces: Vec::new(),
             color: None,
             material: None,
+            foreign_metadata: None,
         };
         let stl_bytes = export_stl_binary(&cyl_mesh)?;
         fs::write(&stl_path, stl_bytes)?;

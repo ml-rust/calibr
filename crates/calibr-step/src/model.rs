@@ -311,6 +311,21 @@ pub struct StepPmiAnnotation {
     pub value: Option<f64>,
     /// Referenced datum letters or identifiers (for example `["A", "B"]`).
     pub datum_refs: Vec<String>,
+    /// Zero-based indices into the exported `ADVANCED_FACE` list referencing anchor faces.
+    #[serde(default)]
+    pub face_indices: Vec<usize>,
+    /// Optional material condition modifier (`"MMC"`, `"LMC"`, or `"RFS"`).
+    #[serde(default)]
+    pub modifier: Option<String>,
+}
+
+/// Opaque non-geometric STEP metadata chunk preserved across Part-21 import and export.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub struct StepOpaqueMetadata {
+    /// Metadata classification (`"comment"`, `"header_record"`, or custom key).
+    pub kind: String,
+    /// Raw or decoded Part-21 metadata payload text.
+    pub content: String,
 }
 
 /// Complete imported STEP document containing geometry, topology, assembly tree, PMI, and report.
@@ -328,6 +343,8 @@ pub struct StepDocument {
     pub assembly: Vec<StepAssemblyNode>,
     /// Preserved AP242 semantic PMI / GD&T annotations decoded from the STEP file.
     pub pmi_annotations: Vec<StepPmiAnnotation>,
+    /// Opaque non-geometric metadata preserved across Part-21 import and export.
+    pub opaque_metadata: Vec<StepOpaqueMetadata>,
     /// Summary of entity counts, healing repairs, and non-fatal warnings.
     pub report: StepImportReport,
 }
@@ -406,6 +423,9 @@ pub struct StepExportConfig {
     pub organization: String,
     /// Optional AP242 semantic PMI / GD&T annotations emitted when `protocol == StepProtocol::Ap242`.
     pub pmi_annotations: Vec<StepPmiAnnotation>,
+    /// Opaque metadata chunks re-emitted deterministically during STEP export.
+    #[serde(default)]
+    pub opaque_metadata: Vec<StepOpaqueMetadata>,
 }
 
 impl Default for StepExportConfig {
@@ -418,6 +438,7 @@ impl Default for StepExportConfig {
             author: "calibr".to_string(),
             organization: "calibr".to_string(),
             pmi_annotations: Vec::new(),
+            opaque_metadata: Vec::new(),
         }
     }
 }

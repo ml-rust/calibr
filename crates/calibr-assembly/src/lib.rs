@@ -36,7 +36,8 @@ pub use scene::{
 };
 pub use simplify::{SimplifyConfig, SimplifyReport, SimplifyStrategy, simplify_solid_shrinkwrap};
 pub use solver::{
-    AssemblySolveReport, MateDiagnostic, MateSolverConfig, MateStatus, SolvedAssembly,
-    diagnose_mates, solve_assembly, solve_kinematic_motion,
+    AssemblySolveReport, KinematicMotionResult, MateDiagnostic, MateSolverConfig, MateStatus,
+    SolvedAssembly, diagnose_mates, solve_assembly, solve_kinematic_joint_driver,
+    solve_kinematic_motion,
 };
 pub use urdf_export::export_assembly_urdf;

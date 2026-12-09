@@ -6,6 +6,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{BinaryOps, MatmulOps, ScalarOps, TensorOps, UtilityOps};
+use numr::runtime::cpu::{CpuDevice, CpuRuntime};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 #[cfg(feature = "rayon")]
@@ -13,8 +14,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::AssemblyError;
-use crate::ids::{InstanceId, MateId};
-use crate::mate::{MateKind, MateSpec};
+use crate::ids::{InstanceId, JointId, MateId};
+use crate::mate::{KinematicJointKind, MateFrame, MateKind, MateSpec};
 use crate::math::{
     add3, check_finite3, cross3, dot3, is_finite3, norm3, normalize3, orthonormal_complement,
     scale3, sub3,
@@ -75,6 +76,17 @@ pub struct SolvedAssembly {
     pub scene: AssemblyScene,
     /// Solver convergence report for this step.
     pub report: AssemblySolveReport,
+}
+
+/// Converged motion sequence returned by [`solve_kinematic_joint_driver`].
+#[derive(Debug, Clone)]
+pub struct KinematicMotionResult {
+    /// Driven kinematic joint identifier.
+    pub joint_id: JointId,
+    /// Target joint value passed to the driver (`rad` for revolute/continuous, `m` for prismatic).
+    pub target_value: f64,
+    /// Ordered sequence of converged assembly snapshots from start toward `target_value`.
+    pub steps: Vec<SolvedAssembly>,
 }
 
 /// Classification of an assembly mate's geometric satisfaction state.
@@ -643,6 +655,161 @@ where
     }
 
     Ok(results)
+}
+
+/// Drives [`KinematicJoint`](crate::mate::KinematicJoint) `joint_id` (`Revolute`, `Continuous`,
+/// or `Prismatic`) from `0.0` to `target_value` over `steps` equal increments and delegates to
+/// [`solve_kinematic_motion`] on [`CpuRuntime`].
+///
+/// `target_value` is specified in radians for `Revolute`/`Continuous` joints and in metres for
+/// `Prismatic` joints (converted internally to millimetres for `SE(3)` solving).
+pub fn solve_kinematic_joint_driver(
+    scene: &AssemblyScene,
+    joint_id: JointId,
+    target_value: f64,
+    steps: usize,
+) -> Result<KinematicMotionResult, AssemblyError> {
+    if steps == 0 {
+        return Err(AssemblyError::InvalidParameter(
+            "kinematic joint driver requires steps >= 1".to_string(),
+        ));
+    }
+    if !target_value.is_finite() {
+        return Err(AssemblyError::InvalidParameter(format!(
+            "kinematic joint driver target_value must be finite, got {target_value}"
+        )));
+    }
+
+    let Some(joint) = scene.joints.get(&joint_id) else {
+        return Err(AssemblyError::InvalidParameter(format!(
+            "unknown joint id {}",
+            joint_id.0
+        )));
+    };
+    if joint.parent == joint.child {
+        return Err(AssemblyError::CyclicHierarchy(vec![joint.parent.0]));
+    }
+    check_finite3(joint.origin_local_mm, "joint origin_local_mm")?;
+    let axis_b = normalize3(joint.axis_local, "joint axis_local")?;
+
+    let (mate_kind, scale_to_driver, is_rotary) = match joint.kind {
+        KinematicJointKind::Fixed => {
+            return Err(AssemblyError::InvalidParameter(format!(
+                "fixed joint {} ('{}') has zero degrees of freedom and cannot be driven",
+                joint_id.0, joint.name
+            )));
+        }
+        KinematicJointKind::Revolute { lower, upper, .. } => {
+            if !lower.is_finite() || !upper.is_finite() || lower > upper {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "revolute joint {} ('{}') has invalid limits [{lower}, {upper}]",
+                    joint_id.0, joint.name
+                )));
+            }
+            if target_value < lower - 1e-12 || target_value > upper + 1e-12 {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "revolute joint {} ('{}') target_value {target_value} lies outside [{lower}, {upper}] rad",
+                    joint_id.0, joint.name
+                )));
+            }
+            (MateKind::Revolute, 1.0_f64, true)
+        }
+        KinematicJointKind::Continuous { .. } => (MateKind::Revolute, 1.0_f64, true),
+        KinematicJointKind::Prismatic { lower, upper, .. } => {
+            if !lower.is_finite() || !upper.is_finite() || lower > upper {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "prismatic joint {} ('{}') has invalid limits [{lower}, {upper}]",
+                    joint_id.0, joint.name
+                )));
+            }
+            if target_value < lower - 1e-12 || target_value > upper + 1e-12 {
+                return Err(AssemblyError::InvalidParameter(format!(
+                    "prismatic joint {} ('{}') target_value {target_value} lies outside [{lower}, {upper}] m",
+                    joint_id.0, joint.name
+                )));
+            }
+            (MateKind::Slider, 1000.0_f64, false)
+        }
+    };
+
+    let worlds = scene.world_transforms()?;
+    let parent_world = worlds
+        .get(&joint.parent)
+        .copied()
+        .ok_or(AssemblyError::UnknownInstance(joint.parent.0))?;
+    let child_world = worlds
+        .get(&joint.child)
+        .copied()
+        .ok_or(AssemblyError::UnknownInstance(joint.child.0))?;
+
+    let p_world = child_world.apply_point(joint.origin_local_mm);
+    let u_world = normalize3(child_world.apply_dir(axis_b), "joint world axis")?;
+    let parent_inv = parent_world.inverse();
+    let origin_a = parent_inv.apply_point(p_world);
+    let axis_a = normalize3(parent_inv.apply_dir(u_world), "joint parent local axis")?;
+
+    let base_driver = if is_rotary {
+        let (e1_a_loc, e2_a_loc) = orthonormal_complement(axis_a)?;
+        let (e1_b_loc, _) = orthonormal_complement(axis_b)?;
+        let e1_a = parent_world.apply_dir(e1_a_loc);
+        let e2_a = parent_world.apply_dir(e2_a_loc);
+        let e1_b = child_world.apply_dir(e1_b_loc);
+        dot3(e1_b, e2_a).atan2(dot3(e1_b, e1_a))
+    } else {
+        0.0
+    };
+
+    let mut working = scene.clone();
+    if !working
+        .instances
+        .values()
+        .any(|n| !n.suppressed && n.grounded)
+        && let Some(parent_node) = working.instances.get_mut(&joint.parent)
+    {
+        parent_node.grounded = true;
+    }
+
+    let driver_mate_id = MateId(
+        working
+            .mates
+            .keys()
+            .next_back()
+            .map_or(1, |id| id.0.saturating_add(1)),
+    );
+    working.add_mate(MateSpec {
+        id: driver_mate_id,
+        name: format!("__joint_driver_{}", joint_id.0),
+        instance_a: joint.parent,
+        frame_a: MateFrame::new(origin_a, axis_a)?,
+        instance_b: joint.child,
+        frame_b: MateFrame::new(joint.origin_local_mm, axis_b)?,
+        kind: mate_kind,
+        enabled: true,
+    });
+
+    let target_driver = target_value * scale_to_driver;
+    let mut step_values = Vec::with_capacity(steps);
+    for idx in 1..=steps {
+        let frac = (idx as f64) / (steps as f64);
+        step_values.push(base_driver + frac * target_driver);
+    }
+
+    let client = CpuRuntime::default_client(&CpuDevice::new());
+    let cfg = MateSolverConfig::default();
+    let solved_steps = solve_kinematic_motion::<CpuRuntime>(
+        &working,
+        driver_mate_id,
+        &step_values,
+        &client,
+        DType::F64,
+        &cfg,
+    )?;
+
+    Ok(KinematicMotionResult {
+        joint_id,
+        target_value,
+        steps: solved_steps,
+    })
 }
 
 fn solve_assembly_with_driver<R>(
@@ -2051,6 +2218,7 @@ mod tests {
             name: "A".to_string(),
             component: ComponentId(1),
             parent: None,
+            config_id: None,
             local_se3: pose_a,
             grounded: grounded_a,
             suppressed: false,
@@ -2060,6 +2228,7 @@ mod tests {
             name: "B".to_string(),
             component: ComponentId(1),
             parent: None,
+            config_id: None,
             local_se3: pose_b,
             grounded: grounded_b,
             suppressed: false,
@@ -2587,6 +2756,100 @@ mod tests {
         assert!(diags[3].translation_err_mm.is_nan());
         assert_eq!(diags[4].status, MateStatus::Conflicting);
         assert!(diags[4].translation_err_mm.is_nan());
+        Ok(())
+    }
+
+    #[test]
+    fn kinematic_joint_driver_revolute_prismatic_and_per_instance_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use calibr_model::ConfigId;
+
+        use crate::ids::JointId;
+        use crate::mate::KinematicJoint;
+
+        // 1. Revolute joint around off-center Z pivot [10, 0, 0] + distinct per-instance config_id.
+        let mut rev_scene = make_stub_scene(Se3::identity(), true, Se3::identity(), false)?;
+        if let Some(a) = rev_scene.instances.get_mut(&InstanceId(1)) {
+            a.config_id = Some(ConfigId(101));
+        }
+        if let Some(b) = rev_scene.instances.get_mut(&InstanceId(2)) {
+            b.config_id = Some(ConfigId(202));
+        }
+        rev_scene.add_joint(KinematicJoint {
+            id: JointId(1),
+            name: "HingeZ".to_string(),
+            parent: InstanceId(1),
+            child: InstanceId(2),
+            origin_local_mm: [10.0, 0.0, 0.0],
+            axis_local: [0.0, 0.0, 1.0],
+            kind: KinematicJointKind::Revolute {
+                lower: -PI,
+                upper: PI,
+                effort: 20.0,
+                velocity: 5.0,
+            },
+        });
+
+        let rev_out = solve_kinematic_joint_driver(&rev_scene, JointId(1), FRAC_PI_2, 4)?;
+        assert_eq!(rev_out.joint_id, JointId(1));
+        assert!((rev_out.target_value - FRAC_PI_2).abs() < 1e-12);
+        assert_eq!(rev_out.steps.len(), 4);
+        let final_rev = &rev_out.steps[3];
+        assert!(final_rev.report.converged);
+        assert!(final_rev.report.residual_norm < 1e-7);
+        assert_eq!(
+            final_rev.scene.instances[&InstanceId(1)].config_id,
+            Some(ConfigId(101))
+        );
+        assert_eq!(
+            final_rev.scene.instances[&InstanceId(2)].config_id,
+            Some(ConfigId(202))
+        );
+
+        let child_rev_pose = final_rev.scene.instances[&InstanceId(2)].local_se3;
+        let pivot_world = child_rev_pose.apply_point([10.0, 0.0, 0.0]);
+        assert!((pivot_world[0] - 10.0).abs() < 1e-6);
+        assert!(pivot_world[1].abs() < 1e-6);
+        assert!(pivot_world[2].abs() < 1e-6);
+        let tip_world = child_rev_pose.apply_point([20.0, 0.0, 0.0]);
+        assert!((tip_world[0] - 10.0).abs() < 1e-6);
+        assert!((tip_world[1] - 10.0).abs() < 1e-6);
+        assert!(tip_world[2].abs() < 1e-6);
+
+        // Out-of-limits revolute target must error.
+        assert!(solve_kinematic_joint_driver(&rev_scene, JointId(1), 4.0, 2).is_err());
+
+        // Verify InstanceNode config_id JSON serialization round-trip.
+        let inst_json = serde_json::to_string(&final_rev.scene.instances[&InstanceId(2)])?;
+        let decoded_inst: InstanceNode = serde_json::from_str(&inst_json)?;
+        assert_eq!(decoded_inst.config_id, Some(ConfigId(202)));
+
+        // 2. Prismatic joint translating +25 mm (0.025 m) along +X.
+        let mut pris_scene = make_stub_scene(Se3::identity(), true, Se3::identity(), false)?;
+        pris_scene.add_joint(KinematicJoint {
+            id: JointId(2),
+            name: "SlideX".to_string(),
+            parent: InstanceId(1),
+            child: InstanceId(2),
+            origin_local_mm: [0.0, 0.0, 0.0],
+            axis_local: [1.0, 0.0, 0.0],
+            kind: KinematicJointKind::Prismatic {
+                lower: 0.0,
+                upper: 0.05,
+                effort: 50.0,
+                velocity: 1.0,
+            },
+        });
+        let pris_out = solve_kinematic_joint_driver(&pris_scene, JointId(2), 0.025, 5)?;
+        assert_eq!(pris_out.steps.len(), 5);
+        let final_pris = &pris_out.steps[4];
+        assert!(final_pris.report.converged);
+        assert!(final_pris.report.residual_norm < 1e-7);
+        let pb = final_pris.scene.instances[&InstanceId(2)]
+            .local_se3
+            .apply_point([0.0, 0.0, 0.0]);
+        assert!((pb[0] - 25.0).abs() < 1e-6);
+        assert!(pb[1].abs() < 1e-6 && pb[2].abs() < 1e-6);
         Ok(())
     }
 }

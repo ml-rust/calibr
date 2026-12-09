@@ -964,6 +964,7 @@ pub fn half_edge_to_tessellated(mesh: &HalfEdgeMesh) -> TessellatedMesh {
         triangle_faces: Vec::new(),
         color: None,
         material: None,
+        foreign_metadata: None,
     };
     io_mesh_to_tessellated(&io_mesh)
 }
@@ -987,6 +988,7 @@ fn merge_io_meshes(meshes: &[IoMesh]) -> IoMesh {
         triangle_faces: Vec::new(),
         color: None,
         material: None,
+        foreign_metadata: None,
     }
 }
 
@@ -1057,6 +1059,7 @@ pub fn io_mesh_to_tessellated(mesh: &IoMesh) -> TessellatedMesh {
 }
 
 /// Outcome of importing a CAD, mesh, or 2D profile file from disk.
+#[derive(Debug)]
 pub enum ImportedFileResult {
     /// Loaded `.calibr` CST document and optional evaluated bodies.
     CalibrDoc {

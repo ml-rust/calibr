@@ -11,7 +11,7 @@ use crate::heal::heal_imported_faces;
 use crate::math::{cross3, norm3, scale3, sub3};
 use crate::model::{
     StepAssemblyNode, StepBody, StepBodyKind, StepDocument, StepImportConfig, StepImportReport,
-    StepLengthUnit, StepPlacement, StepPmiAnnotation, StepPmiKind, StepRgb,
+    StepLengthUnit, StepOpaqueMetadata, StepPlacement, StepPmiAnnotation, StepPmiKind, StepRgb,
 };
 use crate::nurbs_norm::{
     StepKnotSpec, StepNurbsCurveSpec, StepNurbsSurfaceSpec, normalize_step_nurbs_curve,
@@ -39,6 +39,7 @@ pub fn import_step(input: &str, cfg: &StepImportConfig) -> Result<StepDocument, 
         bodies: ctx.bodies,
         assembly: ctx.assembly,
         pmi_annotations: ctx.pmi_annotations,
+        opaque_metadata: ctx.opaque_metadata,
         report: ctx.report,
     })
 }
@@ -91,6 +92,8 @@ struct Importer<'a> {
     bodies: Vec<StepBody>,
     assembly: Vec<StepAssemblyNode>,
     pmi_annotations: Vec<StepPmiAnnotation>,
+    opaque_metadata: Vec<StepOpaqueMetadata>,
+    step_face_to_index: BTreeMap<u64, usize>,
     report: StepImportReport,
 }
 
@@ -114,6 +117,8 @@ impl<'a> Importer<'a> {
             bodies: Vec::new(),
             assembly: Vec::new(),
             pmi_annotations: Vec::new(),
+            opaque_metadata: Vec::new(),
+            step_face_to_index: BTreeMap::new(),
             report: StepImportReport {
                 entity_count: p21.entities.len(),
                 ..StepImportReport::default()
@@ -364,6 +369,7 @@ impl<'a> Importer<'a> {
 
         self.decode_assemblies(&step_body_to_indices)?;
         self.decode_pmi_annotations();
+        self.decode_opaque_metadata();
         Ok(())
     }
 
@@ -862,6 +868,10 @@ impl<'a> Importer<'a> {
     ) -> Result<Vec<FaceId>, StepError> {
         let mut out = Vec::with_capacity(step_faces.len());
         for &face_step_id in step_faces {
+            if !self.step_face_to_index.contains_key(&face_step_id) {
+                let next_idx = self.step_face_to_index.len();
+                self.step_face_to_index.insert(face_step_id, next_idx);
+            }
             let fid = self.decode_advanced_face(face_step_id, shell)?;
             if let Some(&rgb) = styles.item_colors.get(&face_step_id) {
                 body_face_colors.insert(fid, rgb);
@@ -2572,6 +2582,26 @@ impl<'a> Importer<'a> {
     }
 
     fn decode_pmi_annotations(&mut self) {
+        // Pre-index GEOMETRIC_ITEM_SPECIFIC_USAGE (identified_item -> zero-based face indices).
+        let mut item_face_indices: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for ent in self.p21.entities.values() {
+            let Some(gisu) = ent.find_record("GEOMETRIC_ITEM_SPECIFIC_USAGE") else {
+                continue;
+            };
+            let Some(ident_id) = gisu.args.get(2).and_then(P21Value::as_entity_ref) else {
+                continue;
+            };
+            let Some(face_step_id) = gisu.args.get(4).and_then(P21Value::as_entity_ref) else {
+                continue;
+            };
+            if let Some(&face_idx) = self.step_face_to_index.get(&face_step_id) {
+                let list = item_face_indices.entry(ident_id).or_default();
+                if !list.contains(&face_idx) {
+                    list.push(face_idx);
+                }
+            }
+        }
+
         // Pre-index DIMENSIONAL_CHARACTERISTIC_REPRESENTATION -> numeric length value.
         let mut dim_values: BTreeMap<u64, f64> = BTreeMap::new();
         for ent in self.p21.entities.values() {
@@ -2650,6 +2680,21 @@ impl<'a> Importer<'a> {
                         );
                     }
                 }
+                let sa_id = gt_rec.args.get(3).and_then(P21Value::as_entity_ref);
+                let face_indices = sa_id
+                    .and_then(|sid| item_face_indices.get(&sid))
+                    .cloned()
+                    .unwrap_or_default();
+                let modifier = ent
+                    .find_record("MODIFIED_GEOMETRIC_TOLERANCE")
+                    .and_then(|m| m.args.first())
+                    .and_then(P21Value::as_enum)
+                    .map(|kw| match kw {
+                        "MAXIMUM_MATERIAL_REQUIREMENT" => "MMC".to_string(),
+                        "LEAST_MATERIAL_REQUIREMENT" => "LMC".to_string(),
+                        "REGARDLESS_OF_FEATURE_SIZE" => "RFS".to_string(),
+                        other => other.to_string(),
+                    });
                 self.pmi_annotations.push(StepPmiAnnotation {
                     kind: StepPmiKind::GeometricTolerance,
                     entity_type,
@@ -2657,6 +2702,8 @@ impl<'a> Importer<'a> {
                     description,
                     value,
                     datum_refs,
+                    face_indices,
+                    modifier,
                 });
             } else if let Some(df) = ent.find_record("DATUM_FEATURE") {
                 let name = df
@@ -2671,6 +2718,7 @@ impl<'a> Importer<'a> {
                     .and_then(P21Value::as_string)
                     .unwrap_or("")
                     .to_string();
+                let face_indices = item_face_indices.get(&id).cloned().unwrap_or_default();
                 self.pmi_annotations.push(StepPmiAnnotation {
                     kind: StepPmiKind::DatumFeature,
                     entity_type: "DATUM_FEATURE".to_string(),
@@ -2678,6 +2726,8 @@ impl<'a> Importer<'a> {
                     description,
                     value: None,
                     datum_refs: Vec::new(),
+                    face_indices,
+                    modifier: None,
                 });
             } else if let Some(ds) = ent
                 .find_record("DIMENSIONAL_SIZE")
@@ -2692,11 +2742,9 @@ impl<'a> Importer<'a> {
                     .or_else(|| ds.args.first().and_then(P21Value::as_string))
                     .unwrap_or("")
                     .to_string();
-                let description = ds
-                    .args
-                    .first()
-                    .and_then(P21Value::as_entity_ref)
-                    .and_then(|sa_id| self.entity(sa_id).ok())
+                let sa_id = ds.args.first().and_then(P21Value::as_entity_ref);
+                let description = sa_id
+                    .and_then(|sa| self.entity(sa).ok())
                     .and_then(|sa_ent| sa_ent.find_record("SHAPE_ASPECT"))
                     .and_then(|sa| sa.args.get(1))
                     .and_then(P21Value::as_string)
@@ -2707,6 +2755,10 @@ impl<'a> Importer<'a> {
                         .get(2)
                         .and_then(|v| self.extract_length_measure_value(v))
                 });
+                let face_indices = sa_id
+                    .and_then(|sid| item_face_indices.get(&sid))
+                    .cloned()
+                    .unwrap_or_default();
                 self.pmi_annotations.push(StepPmiAnnotation {
                     kind: StepPmiKind::DimensionalSize,
                     entity_type,
@@ -2714,6 +2766,8 @@ impl<'a> Importer<'a> {
                     description,
                     value,
                     datum_refs: Vec::new(),
+                    face_indices,
+                    modifier: None,
                 });
             } else if let Some(dc) = ent.find_record("DRAUGHTING_CALLOUT") {
                 let name = dc
@@ -2735,8 +2789,34 @@ impl<'a> Importer<'a> {
                     description,
                     value: None,
                     datum_refs: Vec::new(),
+                    face_indices: Vec::new(),
+                    modifier: None,
                 });
             }
+        }
+    }
+
+    fn decode_opaque_metadata(&mut self) {
+        for comment in &self.p21.comments {
+            if let Some(rest) = comment.strip_prefix("calibr-meta:")
+                && let Some((kind, content)) = rest.split_once(':')
+            {
+                self.opaque_metadata.push(StepOpaqueMetadata {
+                    kind: kind.to_string(),
+                    content: content.to_string(),
+                });
+            } else {
+                self.opaque_metadata.push(StepOpaqueMetadata {
+                    kind: "comment".to_string(),
+                    content: comment.clone(),
+                });
+            }
+        }
+        for extra in &self.p21.header.extra_records {
+            self.opaque_metadata.push(StepOpaqueMetadata {
+                kind: "header_record".to_string(),
+                content: crate::p21::format_p21_record(extra),
+            });
         }
     }
 
@@ -3256,7 +3336,11 @@ fn find_geometric_tolerance_record(ent: &P21Entity) -> Option<&crate::p21::P21Re
 
 fn geometric_tolerance_type_name(ent: &P21Entity, fallback: &crate::p21::P21Record) -> String {
     for rec in ent.records() {
-        if rec.name.ends_with("_TOLERANCE") && rec.name != "GEOMETRIC_TOLERANCE" {
+        if rec.name.ends_with("_TOLERANCE")
+            && rec.name != "GEOMETRIC_TOLERANCE"
+            && rec.name != "MODIFIED_GEOMETRIC_TOLERANCE"
+            && rec.name != "UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE"
+        {
             return rec.name.clone();
         }
     }

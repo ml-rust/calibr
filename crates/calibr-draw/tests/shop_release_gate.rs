@@ -287,6 +287,7 @@ fn machined_bracket_associative_drawing_survives_fillet_edit_and_exports_cleanly
     sheet.gdt_frames.push(GdtAnnotation {
         view_id: 2,
         box_origin_mm: [140.0, 260.0],
+        topo_anchor: None,
         frame: FeatureControlFrame {
             characteristic: GdtCharacteristic::Position,
             diameter_zone: true,
@@ -481,7 +482,8 @@ fn machined_bracket_associative_drawing_survives_fillet_edit_and_exports_cleanly
     assert!(pdf_str.contains("/S /GTS_PDFA2"));
     assert!(pdf_str.contains("pdfaid:part>2</pdfaid:part"));
     assert!(pdf_str.contains("pdfaid:conformance>B</pdfaid:conformance"));
-    assert!(!pdf_str.contains("/Font"));
+    assert!(pdf_str.contains("/Font"));
+    assert!(pdf_str.contains("/ToUnicode"));
     Ok(())
 }
 

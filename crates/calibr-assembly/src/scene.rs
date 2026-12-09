@@ -470,6 +470,9 @@ pub struct InstanceNode {
     pub component: ComponentId,
     /// Optional parent instance identifier forming the scene DAG.
     pub parent: Option<InstanceId>,
+    /// Optional `FamilyTable` configuration identifier overriding this instance's variant.
+    #[serde(default)]
+    pub config_id: Option<calibr_model::ConfigId>,
     /// Transform relative to [`Self::parent`] (or world origin when `parent` is `None`).
     pub local_se3: Se3,
     /// When `true`, anchors this instance rigidly as a boundary condition during mate solving.

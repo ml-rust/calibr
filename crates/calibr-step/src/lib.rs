@@ -21,8 +21,8 @@ pub use heal::{HealResult, heal_imported_faces};
 pub use import::import_step;
 pub use model::{
     StepAssemblyNode, StepBody, StepBodyKind, StepDocument, StepExportConfig, StepImportConfig,
-    StepImportReport, StepImportResult, StepLengthUnit, StepPlacement, StepPmiAnnotation,
-    StepPmiKind, StepProtocol, StepRgb,
+    StepImportReport, StepImportResult, StepLengthUnit, StepOpaqueMetadata, StepPlacement,
+    StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb,
 };
 pub use nurbs_norm::{
     StepKnotSpec, StepNurbsCurveSpec, StepNurbsSurfaceSpec, compress_knots_to_step,

@@ -2,7 +2,7 @@
 //! hover picking, `Select Other` scroll cycling, RMB context menu, floating numeric HUD,
 //! WAL crash recovery banner, file/export modals, dirty-close guard, and toasts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use calibr::view::{
@@ -40,6 +40,90 @@ fn map_mouse_button(btn: Option<MouseButton>) -> Option<NavMouseButton> {
         Some(MouseButton::Secondary) => Some(NavMouseButton::Right),
         _ => None,
     }
+}
+
+/// Dispatches a non-blocking background file import via [`crate::state::shared_axp_tokio_rt`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn dispatch_open_file(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    path: PathBuf,
+    dismiss_start_hub: bool,
+    error_prefix: &'static str,
+) {
+    {
+        let mut app = state.write();
+        if app.import_in_progress {
+            app.toast = Some((true, "File import already in progress".to_string()));
+            sync_bridge(&bridge.read(), &app);
+            return;
+        }
+        if dismiss_start_hub {
+            app.dismiss_start_hub();
+        }
+        app.import_in_progress = true;
+        app.toast = Some((false, format!("Importing {}...", path.display())));
+        sync_bridge(&bridge.read(), &app);
+    }
+
+    let rt = match crate::state::shared_axp_tokio_rt() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut app = state.write();
+            app.import_in_progress = false;
+            app.toast = Some((true, format!("{error_prefix}{err}")));
+            sync_bridge(&bridge.read(), &app);
+            return;
+        }
+    };
+
+    let worker_path = path.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn_blocking(move || {
+        let _ = tx.send(crate::document::import_file_from_disk(&worker_path));
+    });
+
+    dioxus_native::prelude::spawn(async move {
+        let res = rx.await;
+        let mut app = state.write();
+        app.import_in_progress = false;
+        match res {
+            Ok(Ok(outcome)) => {
+                if let Err(err) = app.apply_imported_file_result(&path, outcome) {
+                    app.toast = Some((true, format!("{error_prefix}{err}")));
+                }
+            }
+            Ok(Err(err)) => {
+                app.toast = Some((true, format!("{error_prefix}{err}")));
+            }
+            Err(_) => {
+                app.toast = Some((
+                    true,
+                    format!("{error_prefix}file import worker terminated unexpectedly"),
+                ));
+            }
+        }
+        sync_bridge(&bridge.read(), &app);
+    });
+}
+
+/// Dispatches synchronous file import on `wasm32` where `tokio::spawn_blocking` is unavailable.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn dispatch_open_file(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    path: PathBuf,
+    dismiss_start_hub: bool,
+    error_prefix: &'static str,
+) {
+    let mut app = state.write();
+    if dismiss_start_hub {
+        app.dismiss_start_hub();
+    }
+    if let Err(err) = app.open_file(&path) {
+        app.toast = Some((true, format!("{error_prefix}{err}")));
+    }
+    sync_bridge(&bridge.read(), &app);
 }
 
 fn export_ext_for_format(fmt: &str) -> &'static str {
@@ -958,20 +1042,22 @@ pub fn Viewport() -> Element {
                                 button {
                                     class: "template-card",
                                     onclick: move |_| {
-                                        let mut app = state.write();
-                                        app.startup_modal = false;
-                                        if has_window && has_native_file_dialog() {
-                                            if let Some(path) = open_file_dialog(None) {
-                                                if let Err(err) = app.open_file(&path) {
-                                                    app.toast = Some((true, format!("{err}")));
-                                                }
+                                        let use_native = has_window && has_native_file_dialog();
+                                        {
+                                            let mut app = state.write();
+                                            app.startup_modal = false;
+                                            if !use_native {
+                                                app.file_prompt = Some(FilePromptState {
+                                                    mode: FilePromptMode::Open,
+                                                    path_input: app.doc_title.clone(),
+                                                });
                                                 sync_bridge(&bridge.read(), &app);
                                             }
-                                        } else {
-                                            app.file_prompt = Some(FilePromptState {
-                                                mode: FilePromptMode::Open,
-                                                path_input: app.doc_title.clone(),
-                                            });
+                                        }
+                                        if use_native
+                                            && let Some(path) = open_file_dialog(None)
+                                        {
+                                            dispatch_open_file(state, bridge, path, false, "");
                                         }
                                     },
                                     CadIconSvg { icon: CadIcon::Heal, size: 18 }
@@ -1029,19 +1115,28 @@ pub fn Viewport() -> Element {
                                 button {
                                     class: "primary-btn",
                                     onclick: move |_| {
-                                        let mut app = state.write();
-                                        if let Some(fp) = app.file_prompt.clone() {
-                                            let path = Path::new(&fp.path_input);
-                                            let res = match fp.mode {
-                                                FilePromptMode::Open => app.open_file(path),
-                                                FilePromptMode::Save => {
-                                                    app.save_document(path).map(|_| ())
+                                        let prompt = state.read().file_prompt.clone();
+                                        if let Some(fp) = prompt {
+                                            match fp.mode {
+                                                FilePromptMode::Open => {
+                                                    state.write().file_prompt = None;
+                                                    dispatch_open_file(
+                                                        state,
+                                                        bridge,
+                                                        PathBuf::from(&fp.path_input),
+                                                        false,
+                                                        "",
+                                                    );
                                                 }
-                                            };
-                                            if let Err(err) = res {
-                                                app.toast = Some((true, format!("{err}")));
+                                                FilePromptMode::Save => {
+                                                    let mut app = state.write();
+                                                    let path = Path::new(&fp.path_input);
+                                                    if let Err(err) = app.save_document(path) {
+                                                        app.toast = Some((true, format!("{err}")));
+                                                    }
+                                                    sync_bridge(&bridge.read(), &app);
+                                                }
                                             }
-                                            sync_bridge(&bridge.read(), &app);
                                         }
                                     },
                                     match prompt.mode {

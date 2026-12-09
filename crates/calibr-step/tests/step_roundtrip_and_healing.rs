@@ -11,8 +11,9 @@ use cadr::brep::{
 use cadr::nurbs::NurbsCurve2d;
 use calibr_step::{
     StepBody, StepBodyKind, StepError, StepExportConfig, StepImportConfig, StepLengthUnit,
-    StepPlacement, StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb, export_solid_step,
-    export_step, extract_solid_face_signatures, import_step, rebind_external_step_solids,
+    StepOpaqueMetadata, StepPlacement, StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb,
+    export_solid_step, export_step, extract_solid_face_signatures, import_step,
+    rebind_external_step_solids,
 };
 
 fn assert_roundtrip_solid(
@@ -946,6 +947,8 @@ fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
             description: "PRIMARY BOTTOM DATUM".to_string(),
             value: None,
             datum_refs: Vec::new(),
+            face_indices: Vec::new(),
+            modifier: None,
         },
         StepPmiAnnotation {
             kind: StepPmiKind::GeometricTolerance,
@@ -954,6 +957,8 @@ fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
             description: "TOP FACE FLATNESS".to_string(),
             value: Some(0.05),
             datum_refs: Vec::new(),
+            face_indices: Vec::new(),
+            modifier: None,
         },
         StepPmiAnnotation {
             kind: StepPmiKind::GeometricTolerance,
@@ -962,6 +967,8 @@ fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
             description: "SIDE WALL PERPENDICULARITY".to_string(),
             value: Some(0.02),
             datum_refs: vec!["A".to_string()],
+            face_indices: Vec::new(),
+            modifier: None,
         },
         StepPmiAnnotation {
             kind: StepPmiKind::DimensionalSize,
@@ -970,6 +977,8 @@ fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
             description: "X SPAN".to_string(),
             value: Some(40.0),
             datum_refs: Vec::new(),
+            face_indices: Vec::new(),
+            modifier: None,
         },
         StepPmiAnnotation {
             kind: StepPmiKind::DraughtingCallout,
@@ -978,6 +987,8 @@ fn ap242_semantic_pmi_roundtrip() -> Result<(), StepError> {
             description: "BREAK ALL SHARP EDGES 0.5 MAX".to_string(),
             value: None,
             datum_refs: Vec::new(),
+            face_indices: Vec::new(),
+            modifier: None,
         },
     ];
 
@@ -1120,6 +1131,175 @@ fn anycad_step_rebind_15_percent_revision_and_zero_silent_flips() -> Result<(), 
             .rebind_map
             .values()
             .any(|&fid| fid == target_fid)
+    );
+    Ok(())
+}
+
+#[test]
+fn ap242_unicode_multibody_assembly_pmi_anchors_and_opaque_metadata_roundtrip()
+-> Result<(), StepError> {
+    let mut model = BrepModel::new();
+    let solid_a = model.make_box([0.0, 0.0, 0.0], [40.0, 25.0, 12.0])?;
+    let solid_b = model.make_box([0.0, 0.0, 0.0], [18.0, 14.0, 10.0])?;
+    let expected_vol_a = 40.0 * 25.0 * 12.0;
+    let expected_vol_b = 18.0 * 14.0 * 10.0;
+
+    let place_a = StepPlacement::from_axis2([120.0, -35.0, 15.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    let place_b = StepPlacement::from_axis2([-25.0, 40.0, 8.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+
+    let name_a = "Klammer Ø12 — 日本語".to_string();
+    let name_b = "Bolzen ±0.05°".to_string();
+    let asm_name = "Baugruppe Ø12 — 日本語".to_string();
+
+    let bodies = vec![
+        StepBody {
+            name: name_a.clone(),
+            kind: StepBodyKind::ClosedSolid(solid_a),
+            color: Some(StepRgb::new(0.75, 0.78, 0.82)),
+            face_colors: BTreeMap::new(),
+            placement: place_a,
+        },
+        StepBody {
+            name: name_b.clone(),
+            kind: StepBodyKind::ClosedSolid(solid_b),
+            color: Some(StepRgb::new(0.85, 0.65, 0.25)),
+            face_colors: BTreeMap::new(),
+            placement: place_b,
+        },
+    ];
+
+    let pmi = vec![
+        StepPmiAnnotation {
+            kind: StepPmiKind::DatumFeature,
+            entity_type: "DATUM_FEATURE".to_string(),
+            name: "A".to_string(),
+            description: "PRIMARY DATUM Ø12 — 基準面".to_string(),
+            value: None,
+            datum_refs: Vec::new(),
+            face_indices: vec![0],
+            modifier: None,
+        },
+        StepPmiAnnotation {
+            kind: StepPmiKind::GeometricTolerance,
+            entity_type: "POSITION_TOLERANCE".to_string(),
+            name: "POS_CLAMP".to_string(),
+            description: "TRUE POSITION MMC".to_string(),
+            value: Some(0.05),
+            datum_refs: vec!["A".to_string()],
+            face_indices: vec![7],
+            modifier: Some("MMC".to_string()),
+        },
+    ];
+
+    let opaque = vec![
+        StepOpaqueMetadata {
+            kind: "comment".to_string(),
+            content: "FOREIGN PDM REV-B 日本語".to_string(),
+        },
+        StepOpaqueMetadata {
+            kind: "vendor_attr".to_string(),
+            content: "MAT=EN-AW-6061".to_string(),
+        },
+    ];
+
+    let cfg = StepExportConfig {
+        protocol: StepProtocol::Ap242,
+        unit: StepLengthUnit::Millimetre,
+        name: asm_name,
+        pmi_annotations: pmi,
+        opaque_metadata: opaque,
+        ..StepExportConfig::default()
+    };
+
+    let step_text = export_step(&model, &bodies, &cfg)?;
+    assert!(
+        step_text.contains("\\X2\\"),
+        "expected Part-21 \\X2\\ Unicode escapes for non-ASCII names"
+    );
+    assert!(step_text.contains("GEOMETRIC_ITEM_SPECIFIC_USAGE"));
+    assert!(step_text.contains("MODIFIED_GEOMETRIC_TOLERANCE(.MAXIMUM_MATERIAL_REQUIREMENT.)"));
+
+    let doc = import_step(&step_text, &StepImportConfig::default())?;
+    assert_eq!(doc.protocol, StepProtocol::Ap242);
+    assert_eq!(doc.bodies.len(), 2);
+
+    // Count leaf instances in decoded assembly tree.
+    fn count_leaf_instances(nodes: &[calibr_step::StepAssemblyNode]) -> usize {
+        nodes
+            .iter()
+            .map(|n| usize::from(n.body_index.is_some()) + count_leaf_instances(&n.children))
+            .sum()
+    }
+    assert_eq!(count_leaf_instances(&doc.assembly), 2);
+
+    let imp_a = doc
+        .bodies
+        .iter()
+        .find(|b| b.name == name_a)
+        .ok_or_else(|| StepError::Healing("missing imported Unicode body A".to_string()))?;
+    let imp_b = doc
+        .bodies
+        .iter()
+        .find(|b| b.name == name_b)
+        .ok_or_else(|| StepError::Healing("missing imported Unicode body B".to_string()))?;
+
+    for (got, expected) in [(&imp_a.placement, &place_a), (&imp_b.placement, &place_b)] {
+        for r in 0..4 {
+            for c in 0..4 {
+                assert!(
+                    (got.matrix[r][c] - expected.matrix[r][c]).abs() < 1e-6,
+                    "transform mismatch at [{r}][{c}]: got {}, expected {}",
+                    got.matrix[r][c],
+                    expected.matrix[r][c]
+                );
+            }
+        }
+    }
+
+    let check_vol = |kind: StepBodyKind, target: f64| -> Result<(), StepError> {
+        let StepBodyKind::ClosedSolid(sid) = kind else {
+            return Err(StepError::Healing("expected ClosedSolid".to_string()));
+        };
+        let props = doc.model.mass_properties(sid, 1.0)?;
+        let rel_err_pct = ((props.volume - target).abs() / target) * 100.0;
+        assert!(
+            rel_err_pct < 1e-4,
+            "volume error {rel_err_pct}% >= 1e-4% (got {}, expected {target})",
+            props.volume
+        );
+        Ok(())
+    };
+    check_vol(imp_a.kind, expected_vol_a)?;
+    check_vol(imp_b.kind, expected_vol_b)?;
+
+    let datum = doc
+        .pmi_annotations
+        .iter()
+        .find(|a| a.kind == StepPmiKind::DatumFeature && a.name == "A")
+        .ok_or_else(|| StepError::Healing("missing datum A".to_string()))?;
+    assert_eq!(datum.face_indices, vec![0]);
+    assert_eq!(datum.modifier, None);
+    assert_eq!(datum.description, "PRIMARY DATUM Ø12 — 基準面");
+
+    let tol = doc
+        .pmi_annotations
+        .iter()
+        .find(|a| a.kind == StepPmiKind::GeometricTolerance && a.name == "POS_CLAMP")
+        .ok_or_else(|| StepError::Healing("missing POS_CLAMP tolerance".to_string()))?;
+    assert_eq!(tol.face_indices, vec![7]);
+    assert_eq!(tol.modifier.as_deref(), Some("MMC"));
+    assert_eq!(tol.datum_refs, vec!["A".to_string()]);
+    assert!(tol.value.is_some_and(|v| (v - 0.05).abs() < 1e-6));
+
+    assert!(
+        doc.opaque_metadata
+            .iter()
+            .any(|m| { m.kind == "comment" && m.content == "FOREIGN PDM REV-B 日本語" })
+    );
+    assert!(
+        doc.opaque_metadata
+            .iter()
+            .any(|m| { m.kind == "vendor_attr" && m.content == "MAT=EN-AW-6061" })
     );
     Ok(())
 }

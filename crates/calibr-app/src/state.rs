@@ -16,9 +16,9 @@ use cadr::mesh::{FitConfig, HalfEdgeMesh, mesh_to_brep_analytic, qem_decimate};
 use calibr::ai::{CadCommand, all_command_metadata, diff_documents, preview_patch_diff};
 use calibr::assembly::{
     AssemblyScene, ComponentDef, ComponentId, InstanceId, InstanceNode, InterferenceConfig,
-    InterferenceReport, MateDiagnostic, MateFrame, MateId, MateKind, MateSolverConfig, MateSpec,
-    MateStatus, PartMetadata as AsmPartMetadata, Se3, check_interference_and_clearance,
-    diagnose_mates, solve_assembly,
+    InterferenceReport, JointId, KinematicJoint, MateDiagnostic, MateFrame, MateId, MateKind,
+    MateSolverConfig, MateSpec, MateStatus, PartMetadata as AsmPartMetadata, Se3,
+    check_interference_and_clearance, diagnose_mates, solve_assembly, solve_kinematic_joint_driver,
 };
 use calibr::features::{
     BodyRole, EvaluatorConfig, FlatPattern, PartEvaluation, RegenCacheStats,
@@ -2161,6 +2161,17 @@ pub struct StudioState {
     pub dirty_close_prompt: bool,
     /// Currently isolated body identifier (all other bodies hidden), if any.
     pub isolated_body: Option<BodyId>,
+    /// Captured per-body visibility flags saved before entering isolate mode so un-isolating restores prior hidden states.
+    pub pre_isolation_visibility: BTreeMap<BodyId, bool>,
+    /// Currently isolated assembly instance identifier mapped to an isolated body, if any.
+    pub isolated_instance: Option<InstanceId>,
+    /// `true` while a non-blocking background file import task is running.
+    pub import_in_progress: bool,
+    /// Staged result completed by [`Self::spawn_background_import`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) pending_import_result:
+        Arc<std::sync::Mutex<Option<(PathBuf, Result<ImportedFileResult, AppError>)>>>,
     /// Editable output filesystem path used by `InspectorPanel::ExportModal`.
     pub export_path: String,
     /// Most recent ray-pick hit stack ordered for `Select Other` scroll cycling.
@@ -2223,6 +2234,10 @@ pub struct StudioState {
     pub exploded_view: bool,
     /// Active assembly mate specifications tracked for live residual and conflict diagnostics.
     pub assembly_mates: Vec<MateSpec>,
+    /// Explicit parent-child kinematic joints tracked for assembly motion driving and URDF export.
+    pub assembly_joints: Vec<KinematicJoint>,
+    /// Captured initial scene body meshes before kinematic joint stepping to prevent cumulative drift.
+    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, cadr::brep::TessellatedMesh>,
     /// Applied per-body world translation offsets `[dx, dy, dz]` when `exploded_view` is active.
     pub exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
     /// Captured assembled vertex positions per body before applying exploded-view offsets (zero float drift).
@@ -2330,6 +2345,11 @@ impl Default for StudioState {
             hovered_file: None,
             dirty_close_prompt: false,
             isolated_body: None,
+            pre_isolation_visibility: BTreeMap::new(),
+            isolated_instance: None,
+            import_in_progress: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_import_result: Arc::new(std::sync::Mutex::new(None)),
             export_path: "calibr_export.step".to_string(),
             last_pick_hits: Vec::new(),
             last_pick_index: 0,
@@ -2363,6 +2383,8 @@ impl Default for StudioState {
             active_tutorial: None,
             exploded_view: false,
             assembly_mates: Vec::new(),
+            assembly_joints: Vec::new(),
+            kinematic_base_meshes: BTreeMap::new(),
             exploded_offsets: BTreeMap::new(),
             exploded_base_positions: BTreeMap::new(),
             explode_steps: Vec::new(),
@@ -2448,6 +2470,11 @@ impl StudioState {
     pub fn create_new_document_for_mode(&mut self, mode: WorkspaceMode) {
         self.close_explode_panel();
         self.explode_steps.clear();
+        self.assembly_joints.clear();
+        self.kinematic_base_meshes.clear();
+        self.isolated_body = None;
+        self.isolated_instance = None;
+        self.pre_isolation_visibility.clear();
         self.workspace = mode;
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
@@ -2528,6 +2555,11 @@ impl StudioState {
     pub fn open_sample(&mut self, sample_id: &str) -> Result<(), AppError> {
         self.close_explode_panel();
         self.explode_steps.clear();
+        self.assembly_joints.clear();
+        self.kinematic_base_meshes.clear();
+        self.isolated_body = None;
+        self.isolated_instance = None;
+        self.pre_isolation_visibility.clear();
         let sample = start_hub_samples()
             .into_iter()
             .find(|s| s.id == sample_id)
@@ -3782,6 +3814,7 @@ impl StudioState {
         self.scene.bodies.clear();
         self.exploded_offsets.clear();
         self.exploded_base_positions.clear();
+        self.kinematic_base_meshes.clear();
         self.bodies.clear();
         self.hole_bodies.clear();
 
@@ -4571,27 +4604,81 @@ impl StudioState {
         trimmed.to_string()
     }
 
-    /// Toggles isolating `body_id` (hiding all other bodies) or restores all bodies if already isolated.
+    /// Toggles isolating `body_id` (hiding all other bodies) or restores pre-isolation visibility
+    /// for all bodies without clobbering previously hidden bodies.
     pub fn toggle_isolate_body(&mut self, body_id: BodyId) {
         if self.isolated_body == Some(body_id) {
             self.isolated_body = None;
-            for b in self.scene.bodies.values_mut() {
-                b.visible = true;
-            }
-            for row in &mut self.bodies {
-                row.visible = true;
-            }
-            self.toast = Some((false, "Exited isolate mode".to_string()));
-        } else {
-            self.isolated_body = Some(body_id);
+            self.isolated_instance = None;
             for (&bid, b) in &mut self.scene.bodies {
-                b.visible = bid == body_id;
+                b.visible = self
+                    .pre_isolation_visibility
+                    .get(&bid)
+                    .copied()
+                    .unwrap_or(true);
             }
             for row in &mut self.bodies {
-                row.visible = BodyId(row.id) == body_id;
+                let bid = BodyId(row.id);
+                row.visible = self
+                    .pre_isolation_visibility
+                    .get(&bid)
+                    .copied()
+                    .unwrap_or(true);
             }
-            self.toast = Some((false, format!("Isolated Body {}", body_id.0)));
+            self.pre_isolation_visibility.clear();
+            self.toast = Some((false, "Exited isolate mode".to_string()));
+            self.bump_geometry_revision();
+        } else {
+            self.set_isolated_body_internal(body_id, None, format!("Isolated Body {}", body_id.0));
         }
+    }
+
+    /// Isolates assembly `instance_id` (`BodyId(instance_id.0)`), preserving prior per-body
+    /// visibility flags for restoration when exiting isolate mode.
+    pub fn isolate_assembly_instance(&mut self, instance_id: InstanceId) {
+        let body_id = BodyId(instance_id.0);
+        if !self.scene.bodies.contains_key(&body_id)
+            && !self.bodies.iter().any(|row| BodyId(row.id) == body_id)
+        {
+            self.toast = Some((
+                true,
+                format!("Assembly instance {} not found in scene", instance_id.0),
+            ));
+            return;
+        }
+        self.set_isolated_body_internal(
+            body_id,
+            Some(instance_id),
+            format!("Isolated Instance {}", instance_id.0),
+        );
+    }
+
+    fn set_isolated_body_internal(
+        &mut self,
+        body_id: BodyId,
+        instance_id: Option<InstanceId>,
+        toast_msg: String,
+    ) {
+        if self.isolated_body.is_none() {
+            self.pre_isolation_visibility.clear();
+            for (&bid, body) in &self.scene.bodies {
+                self.pre_isolation_visibility.insert(bid, body.visible);
+            }
+            for row in &self.bodies {
+                self.pre_isolation_visibility
+                    .entry(BodyId(row.id))
+                    .or_insert(row.visible);
+            }
+        }
+        self.isolated_body = Some(body_id);
+        self.isolated_instance = instance_id;
+        for (&bid, b) in &mut self.scene.bodies {
+            b.visible = bid == body_id;
+        }
+        for row in &mut self.bodies {
+            row.visible = BodyId(row.id) == body_id;
+        }
+        self.toast = Some((false, toast_msg));
         self.bump_geometry_revision();
     }
 
@@ -4652,9 +4739,111 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if reading or parsing fails.
     pub fn open_file(&mut self, path: &Path) -> Result<(), AppError> {
+        let res = import_file_from_disk(path)?;
+        self.apply_imported_file_result(path, res)
+    }
+
+    /// Starts a non-blocking background file import on native desktop targets, falling back to
+    /// synchronous import on `wasm32`.
+    pub fn open_file_async(&mut self, path: PathBuf) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.import_in_progress {
+                self.toast = Some((true, "File import already in progress".to_string()));
+                return;
+            }
+            if let Err(err) = self.spawn_background_import(path) {
+                self.import_in_progress = false;
+                self.toast = Some((true, format!("Import start failed: {err}")));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Err(err) = self.open_file(&path) {
+                self.toast = Some((true, format!("Import failed: {err}")));
+            }
+        }
+    }
+
+    /// Spawns disk reading and CAD parsing for `path` on `shared_axp_tokio_rt()?.spawn_blocking`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if an import is already active or starting the shared Tokio runtime fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn_background_import(&mut self, path: PathBuf) -> Result<(), AppError> {
+        if self.import_in_progress {
+            return Err(AppError::Render(
+                "a file import is already in progress".to_string(),
+            ));
+        }
+        let rt = shared_axp_tokio_rt()?;
+        self.import_in_progress = true;
+        self.toast = Some((false, format!("Importing {}...", path.display())));
+        let slot = Arc::clone(&self.pending_import_result);
+        let _handle = rt.spawn_blocking(move || {
+            let res = import_file_from_disk(&path);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((path, res));
+            }
+        });
+        Ok(())
+    }
+
+    /// Polls and applies any completed background file import staged by [`Self::spawn_background_import`].
+    ///
+    /// Returns `Ok(true)` when a completed import was applied, or `Ok(false)` when none is ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the background import or scene update fails.
+    pub fn poll_background_import(&mut self) -> Result<bool, AppError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(false)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ready = {
+                let Ok(mut guard) = self.pending_import_result.lock() else {
+                    return Ok(false);
+                };
+                guard.take()
+            };
+            let Some((path, outcome)) = ready else {
+                return Ok(false);
+            };
+            self.import_in_progress = false;
+            match outcome {
+                Ok(res) => {
+                    self.apply_imported_file_result(&path, res)?;
+                    Ok(true)
+                }
+                Err(err) => {
+                    self.toast = Some((true, format!("Import failed: {err}")));
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Applies an already-parsed [`ImportedFileResult`] loaded from `path` into `self.scene`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if scene population or evaluation fails.
+    pub fn apply_imported_file_result(
+        &mut self,
+        path: &Path,
+        res: ImportedFileResult,
+    ) -> Result<(), AppError> {
         self.close_explode_panel();
         self.explode_steps.clear();
-        let res = import_file_from_disk(path)?;
+        self.kinematic_base_meshes.clear();
+        self.isolated_body = None;
+        self.isolated_instance = None;
+        self.pre_isolation_visibility.clear();
+        self.import_in_progress = false;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -5550,41 +5739,137 @@ impl StudioState {
         if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
             let _ = self.evaluate_and_sync_scene()?;
         }
-        let eval = self
-            .last_eval
-            .as_ref()
-            .ok_or_else(|| AppError::Render("no evaluated bodies for assembly".to_string()))?;
-
         let mut asm = AssemblyScene::new();
-        for (idx, (&bid, body_state)) in eval.bodies.iter().enumerate() {
-            let cid = ComponentId(bid.0);
-            let iid = InstanceId(bid.0);
-            let meta = AsmPartMetadata {
-                part_number: format!("PN-{:03}", bid.0),
-                name: body_state.name.clone(),
-                revision: "A".to_string(),
-                material: "Al 6061-T6".to_string(),
-                is_buy_cots: false,
-                vendor_sku: None,
-                bom_excluded: false,
-            };
-            let comp =
-                ComponentDef::from_solid(cid, meta, body_state.solid.clone(), 2_700.0, false)
-                    .map_err(|e| {
+        if let Some(eval) = self.last_eval.as_ref() {
+            for (idx, (&bid, body_state)) in eval.bodies.iter().enumerate() {
+                let cid = ComponentId(bid.0);
+                let iid = InstanceId(bid.0);
+                let meta = AsmPartMetadata {
+                    part_number: format!("PN-{:03}", bid.0),
+                    name: body_state.name.clone(),
+                    revision: "A".to_string(),
+                    material: "Al 6061-T6".to_string(),
+                    is_buy_cots: false,
+                    vendor_sku: None,
+                    bom_excluded: false,
+                };
+                let comp =
+                    ComponentDef::from_solid(cid, meta, body_state.solid.clone(), 2_700.0, false)
+                        .map_err(|e| {
                         AppError::Render(format!("assembly component build failed: {e}"))
                     })?;
-            asm.add_component(comp);
-            asm.add_instance(InstanceNode {
-                id: iid,
-                name: body_state.name.clone(),
-                component: cid,
-                parent: None,
-                local_se3: Se3::identity(),
-                grounded: idx == 0,
-                suppressed: false,
-            });
+                asm.add_component(comp);
+                asm.add_instance(InstanceNode {
+                    id: iid,
+                    name: body_state.name.clone(),
+                    component: cid,
+                    parent: None,
+                    config_id: None,
+                    local_se3: Se3::identity(),
+                    grounded: idx == 0,
+                    suppressed: false,
+                });
+            }
+        } else if !self.scene.bodies.is_empty() {
+            for (idx, (&bid, body)) in self.scene.bodies.iter().enumerate() {
+                let cid = ComponentId(bid.0);
+                let iid = InstanceId(bid.0);
+                let local_bbox = body.local_aabb.unwrap_or(([0.0; 3], [10.0, 10.0, 10.0]));
+                let comp = ComponentDef {
+                    id: cid,
+                    meta: AsmPartMetadata {
+                        part_number: format!("PN-{:03}", bid.0),
+                        name: body.name.clone(),
+                        revision: "A".to_string(),
+                        material: "Al 6061-T6".to_string(),
+                        is_buy_cots: false,
+                        vendor_sku: None,
+                        bom_excluded: false,
+                    },
+                    solid: None,
+                    local_bbox,
+                    density_kg_m3: 2_700.0,
+                    cots_mass_override: None,
+                    is_fastener: body.is_fastener,
+                };
+                asm.add_component(comp);
+                asm.add_instance(InstanceNode {
+                    id: iid,
+                    name: body.name.clone(),
+                    component: cid,
+                    parent: None,
+                    config_id: None,
+                    local_se3: Se3::identity(),
+                    grounded: idx == 0,
+                    suppressed: false,
+                });
+            }
+        } else {
+            return Err(AppError::Render(
+                "no evaluated bodies for assembly".to_string(),
+            ));
+        }
+        for joint in &self.assembly_joints {
+            asm.add_joint(joint.clone());
         }
         Ok(asm)
+    }
+
+    /// Drives kinematic joint `joint_id` to `target_value` (`rad` for revolute/continuous, `m` for
+    /// prismatic) via [`solve_kinematic_joint_driver`] and applies the solved `Se3` poses to `self.scene`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if building the assembly scene, solving the joint driver, or resolving
+    /// world transforms fails.
+    pub fn step_kinematic_joint(
+        &mut self,
+        joint_id: JointId,
+        target_value: f64,
+    ) -> Result<(), AppError> {
+        for (&bid, body) in &self.scene.bodies {
+            self.kinematic_base_meshes
+                .entry(bid)
+                .or_insert_with(|| body.mesh.clone());
+        }
+        let asm = self.build_assembly_scene_from_eval()?;
+        let motion = solve_kinematic_joint_driver(&asm, joint_id, target_value, 4)
+            .map_err(|e| AppError::Render(format!("kinematic joint drive failed: {e}")))?;
+        let final_step = motion.steps.last().ok_or_else(|| {
+            AppError::Render("kinematic joint solve produced no steps".to_string())
+        })?;
+        let worlds = final_step
+            .scene
+            .world_transforms()
+            .map_err(|e| AppError::Render(format!("kinematic world transforms failed: {e}")))?;
+
+        let base_snapshot = self.kinematic_base_meshes.clone();
+        for (&bid, base_mesh) in &base_snapshot {
+            if let Some(body) = self.scene.bodies.get_mut(&bid) {
+                body.mesh = base_mesh.clone();
+            }
+            let pose = worlds
+                .get(&InstanceId(bid.0))
+                .copied()
+                .unwrap_or_else(Se3::identity);
+            let _ = self.transform_scene_body_se3(bid, pose);
+        }
+
+        self.sketch_dof_label = format!(
+            "Joint {} solved @ {:.3} (residual {:.2e})",
+            joint_id.0, target_value, final_step.report.residual_norm
+        );
+        self.toast = Some((
+            false,
+            format!(
+                "Joint {} stepped to {:.3} ({} steps)",
+                joint_id.0,
+                target_value,
+                motion.steps.len()
+            ),
+        ));
+        self.bump_geometry_revision();
+        Ok(())
     }
 
     /// Adds a coincident mate between the first two assembly instances, solves via `solve_assembly`,
@@ -5665,6 +5950,7 @@ impl StudioState {
             "Mate solved · residual {:.2e} ({} iters, {moved_bodies} moved)",
             report.residual_norm, report.iterations
         );
+        self.kinematic_base_meshes.clear();
         self.toast = Some((
             false,
             format!(
@@ -13641,6 +13927,188 @@ mod tests {
                 .sketch_dof_label
                 .contains("Sketch Region Intersect: 0 profile(s)")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn toggle_isolate_body_preserves_hidden_bodies_and_isolates_instance() -> Result<(), AppError> {
+        let mut state = StudioState::default();
+        let mut model = BrepModel::new();
+        let make_box_mesh = |m: &mut BrepModel,
+                             min: [f64; 3],
+                             size: [f64; 3]|
+         -> Result<cadr::brep::TessellatedMesh, AppError> {
+            let s = m.make_box(min, size)?;
+            Ok(m.tessellate_solid(s, TessellationLod::Fine)?)
+        };
+        let m1 = make_box_mesh(&mut model, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let m2 = make_box_mesh(&mut model, [20.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+        let m3 = make_box_mesh(&mut model, [40.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+
+        state
+            .scene
+            .add_mesh(BodyId(1), "Frame", m1, DisplayMaterial::aluminum(), false)?;
+        state.scene.add_mesh(
+            BodyId(2),
+            "Arm",
+            m2,
+            DisplayMaterial::anodized_blue(),
+            false,
+        )?;
+        state
+            .scene
+            .add_mesh(BodyId(3), "Cover", m3, DisplayMaterial::brass(), false)?;
+        if let Some(cover) = state.scene.bodies.get_mut(&BodyId(3)) {
+            cover.visible = false;
+        }
+        state.bodies = vec![
+            BodyTreeRow {
+                id: 1,
+                label: "Frame".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: [180, 180, 180],
+            },
+            BodyTreeRow {
+                id: 2,
+                label: "Arm".to_string(),
+                is_open_surface: false,
+                visible: true,
+                color_hex: [80, 120, 220],
+            },
+            BodyTreeRow {
+                id: 3,
+                label: "Cover".to_string(),
+                is_open_surface: false,
+                visible: false,
+                color_hex: [200, 160, 60],
+            },
+        ];
+
+        // Isolate Body 1 -> only Body 1 is visible.
+        state.toggle_isolate_body(BodyId(1));
+        assert_eq!(state.isolated_body, Some(BodyId(1)));
+        assert!(state.scene.bodies[&BodyId(1)].visible);
+        assert!(!state.scene.bodies[&BodyId(2)].visible);
+        assert!(!state.scene.bodies[&BodyId(3)].visible);
+
+        // Switch directly to isolating Instance 2 without losing pre-isolation hidden state of Body 3.
+        state.isolate_assembly_instance(InstanceId(2));
+        assert_eq!(state.isolated_body, Some(BodyId(2)));
+        assert_eq!(state.isolated_instance, Some(InstanceId(2)));
+        assert!(!state.scene.bodies[&BodyId(1)].visible);
+        assert!(state.scene.bodies[&BodyId(2)].visible);
+        assert!(!state.scene.bodies[&BodyId(3)].visible);
+
+        // Exiting isolate restores Body 1 & 2 to visible and leaves Body 3 hidden.
+        state.toggle_isolate_body(BodyId(2));
+        assert_eq!(state.isolated_body, None);
+        assert_eq!(state.isolated_instance, None);
+        assert!(state.scene.bodies[&BodyId(1)].visible);
+        assert!(state.scene.bodies[&BodyId(2)].visible);
+        assert!(!state.scene.bodies[&BodyId(3)].visible);
+        assert!(state.bodies[0].visible);
+        assert!(state.bodies[1].visible);
+        assert!(!state.bodies[2].visible);
+        Ok(())
+    }
+
+    #[test]
+    fn step_kinematic_joint_rotates_and_resets_child_scene_body() -> Result<(), AppError> {
+        use calibr::assembly::KinematicJointKind;
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        let _ = state.assembly_insert_part()?;
+
+        let body_ids: Vec<BodyId> = state.scene.bodies.keys().copied().collect();
+        assert_eq!(body_ids.len(), 2);
+        let parent_id = InstanceId(body_ids[0].0);
+        let child_id = InstanceId(body_ids[1].0);
+
+        state.assembly_joints.push(KinematicJoint {
+            id: JointId(1),
+            name: "PivotZ".to_string(),
+            parent: parent_id,
+            child: child_id,
+            origin_local_mm: [0.0, 0.0, 0.0],
+            axis_local: [0.0, 0.0, 1.0],
+            kind: KinematicJointKind::Revolute {
+                lower: -PI,
+                upper: PI,
+                effort: 25.0,
+                velocity: 4.0,
+            },
+        });
+
+        let initial_centroid = state.scene_body_centroid(body_ids[1]);
+        state.step_kinematic_joint(JointId(1), FRAC_PI_2)?;
+        let rotated_centroid = state.scene_body_centroid(body_ids[1]);
+        assert!(
+            (rotated_centroid[0] + initial_centroid[1]).abs() < 1e-4
+                && (rotated_centroid[1] - initial_centroid[0]).abs() < 1e-4
+                && (rotated_centroid[2] - initial_centroid[2]).abs() < 1e-4,
+            "expected +90 deg Z rotation: initial={initial_centroid:?}, rotated={rotated_centroid:?}"
+        );
+
+        // Stepping to 0.0 must restore the exact baseline centroid without drift.
+        state.step_kinematic_joint(JointId(1), 0.0)?;
+        let reset_centroid = state.scene_body_centroid(body_ids[1]);
+        assert!(
+            (reset_centroid[0] - initial_centroid[0]).abs() < 1e-4
+                && (reset_centroid[1] - initial_centroid[1]).abs() < 1e-4
+                && (reset_centroid[2] - initial_centroid[2]).abs() < 1e-4
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_file_async_imports_stl_in_background_and_guards_reentrancy() -> Result<(), AppError> {
+        use calibr::io::{IoMesh, export_stl_binary};
+
+        let mut model = BrepModel::new();
+        let solid = model.make_box([0.0, 0.0, 0.0], [12.0, 8.0, 6.0])?;
+        let tess = model.tessellate_solid(solid, TessellationLod::Fine)?;
+        let io_mesh = IoMesh::from_tessellated("AsyncBox".to_string(), &tess, None);
+        let stl_bytes = export_stl_binary(&io_mesh)?;
+
+        let dir =
+            std::env::temp_dir().join(format!("calibr-app-b3-async-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let stl_path = dir.join("async_box.stl");
+        std::fs::write(&stl_path, &stl_bytes)?;
+
+        let mut state = StudioState::default();
+        state.open_file_async(stl_path.clone());
+        assert!(state.import_in_progress);
+        assert!(state.spawn_background_import(stl_path).is_err());
+
+        let mut completed = false;
+        let mut poll_err: Option<AppError> = None;
+        for _ in 0..300 {
+            match state.poll_background_import() {
+                Ok(true) => {
+                    completed = true;
+                    break;
+                }
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(err) => {
+                    poll_err = Some(err);
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Some(err) = poll_err {
+            return Err(err);
+        }
+
+        assert!(completed, "background STL import did not finish in time");
+        assert!(!state.import_in_progress);
+        assert_eq!(state.mesh_bodies.len(), 1);
+        assert_eq!(state.doc_title, "async_box.stl");
         Ok(())
     }
 }

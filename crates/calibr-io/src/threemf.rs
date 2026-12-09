@@ -981,6 +981,7 @@ fn parse_3dmodel_xml(xml: &str) -> Result<(IoUnit, Vec<IoMesh>), IoError> {
                     color: first_color,
                     uvs: Vec::new(),
                     material: None,
+                    foreign_metadata: None,
                 };
                 mesh.validate()?;
                 out_meshes.push(mesh);
@@ -1019,6 +1020,7 @@ fn parse_3dmodel_xml(xml: &str) -> Result<(IoUnit, Vec<IoMesh>), IoError> {
                 color: first_color,
                 uvs: Vec::new(),
                 material: None,
+                foreign_metadata: None,
             };
             mesh.validate()?;
             out_meshes.push(mesh);

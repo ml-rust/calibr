@@ -191,6 +191,8 @@ pub struct P21File {
     pub header: P21Header,
     /// Data section entities keyed deterministically by `#id`.
     pub entities: BTreeMap<u64, P21Entity>,
+    /// Preserved Part-21 `/* ... */` comments extracted in input order.
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,6 +221,7 @@ struct Lexer<'a> {
     pos: usize,
     line: usize,
     peeked: Option<(Token, usize)>,
+    comments: Vec<String>,
 }
 
 impl<'a> Lexer<'a> {
@@ -229,6 +232,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             peeked: None,
+            comments: Vec::new(),
         }
     }
 
@@ -280,12 +284,15 @@ impl<'a> Lexer<'a> {
             if b == b'/' && self.bytes.get(self.pos + 1) == Some(&b'*') {
                 let start_line = self.line;
                 self.pos += 2;
+                let comment_start = self.pos;
+                let mut comment_end = self.pos;
                 let mut closed = false;
                 while self.pos < self.bytes.len() {
                     if self.bytes[self.pos] == b'\n' {
                         self.line += 1;
                     }
                     if self.bytes[self.pos] == b'*' && self.bytes.get(self.pos + 1) == Some(&b'/') {
+                        comment_end = self.pos;
                         self.pos += 2;
                         closed = true;
                         break;
@@ -297,6 +304,12 @@ impl<'a> Lexer<'a> {
                         line: start_line,
                         message: "unterminated /* ... */ comment".to_string(),
                     });
+                }
+                if let Some(raw) = self.input.get(comment_start..comment_end) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        self.comments.push(trimmed.to_string());
+                    }
                 }
                 continue;
             }
@@ -783,7 +796,11 @@ pub fn parse_p21(input: &str) -> Result<P21File, StepError> {
         });
     }
 
-    Ok(P21File { header, entities })
+    Ok(P21File {
+        header,
+        entities,
+        comments: lex.comments,
+    })
 }
 
 fn parse_data_section(
@@ -1173,6 +1190,15 @@ pub fn write_p21(file: &P21File) -> String {
     out.push_str("ENDSEC;\n");
     out.push_str("DATA;\n");
 
+    for comment in &file.comments {
+        let trimmed = comment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sanitized = trimmed.replace("*/", "* /").replace("/*", "/ *");
+        let _ = writeln!(out, "/* {sanitized} */");
+    }
+
     for (&id, ent) in &file.entities {
         let _ = write!(out, "#{id} = ");
         match ent {
@@ -1196,6 +1222,24 @@ pub fn write_p21(file: &P21File) -> String {
     out.push_str("ENDSEC;\n");
     out.push_str("END-ISO-10303-21;\n");
     out
+}
+
+pub(crate) fn format_p21_record(rec: &P21Record) -> String {
+    let mut out = String::new();
+    write_record(&mut out, rec);
+    out
+}
+
+pub(crate) fn parse_p21_record(input: &str) -> Result<P21Record, StepError> {
+    let mut lex = Lexer::new(input);
+    let rec = parse_record(&mut lex, 0)?;
+    if lex.peek()? != &Token::Eof {
+        return Err(StepError::Parse {
+            line: lex.line,
+            message: "unexpected trailing tokens in Part-21 record".to_string(),
+        });
+    }
+    Ok(rec)
 }
 
 fn write_record(out: &mut String, rec: &P21Record) {

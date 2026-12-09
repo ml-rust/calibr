@@ -42,7 +42,7 @@ pub use kicad::{
     KicadBoard, KicadComponent, KicadCopperPad, KicadDrillHole, KicadKeepoutZone,
     KicadOutlineEntity, import_kicad_pcb, kicad_board_to_brep,
 };
-pub use model::{ExportFormat, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
+pub use model::{ExportFormat, ForeignMetadata, IoColorRgba, IoMesh, IoUnit, PbrMaterial};
 pub use obj::{export_obj, import_obj};
 pub use step::{
     PmiAnnotationSet, PmiDatum, PmiDatumRef, PmiFaceTarget, PmiMaterialModifier, PmiTolerance,

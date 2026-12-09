@@ -418,6 +418,7 @@ impl WeldedMeshBuilder {
             color: None,
             uvs: Vec::new(),
             material: None,
+            foreign_metadata: None,
         };
         mesh.validate()?;
         Ok(StlImportReport {

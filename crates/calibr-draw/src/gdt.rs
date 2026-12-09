@@ -138,6 +138,9 @@ pub struct DatumTargetCallout {
     pub target_point_mm: [f64; 2],
     /// Radius of the callout circle in millimetres (typically `4.5 mm`).
     pub radius_mm: f64,
+    /// Optional persistent topological anchor binding this callout to a 3D B-Rep entity.
+    #[serde(default)]
+    pub topo_anchor: Option<EntityAnchor>,
 }
 
 impl DatumTargetCallout {
@@ -1016,6 +1019,7 @@ mod tests {
             origin_mm: [80.0, 90.0],
             target_point_mm: [65.0, 75.0],
             radius_mm: 4.5,
+            topo_anchor: None,
         };
         let dt_svg = render_datum_target_svg(&target, 297.0)?;
         assert!(dt_svg.contains("class=\"gdt-datum-target\""));
@@ -1035,9 +1039,10 @@ mod tests {
         sheet.gdt_frames.push(GdtAnnotation {
             view_id: 1,
             box_origin_mm: [50.0, 140.0],
-            frame,
+            frame: frame.clone(),
+            topo_anchor: None,
         });
-        sheet.datum_targets.push(target);
+        sheet.datum_targets.push(target.clone());
 
         let sheet_svg = export_sheet_svg(&sheet)?;
         assert!(sheet_svg.contains(">⌖</text>"));
@@ -1052,6 +1057,29 @@ mod tests {
         assert!(sheet_dxf.contains("1\n⌖\n"));
         assert!(sheet_dxf.contains("1\nØ0.05Ⓜ\n"));
         assert!(sheet_dxf.contains("1\nA1\n"));
+
+        // Verify optional persistent topological anchor survives JSON round-trip.
+        let mut anchored_target = target;
+        anchored_target.topo_anchor = Some(EntityAnchor::new(EntityKindDto::Face));
+        let dt_json = serde_json::to_string(&anchored_target).map_err(|e| {
+            DrawError::Export(format!("failed serializing DatumTargetCallout: {e}"))
+        })?;
+        let decoded_dt: DatumTargetCallout = serde_json::from_str(&dt_json).map_err(|e| {
+            DrawError::Export(format!("failed deserializing DatumTargetCallout: {e}"))
+        })?;
+        assert_eq!(decoded_dt.topo_anchor, anchored_target.topo_anchor);
+
+        let anchored_gdt = GdtAnnotation {
+            view_id: 1,
+            box_origin_mm: [50.0, 140.0],
+            frame,
+            topo_anchor: Some(EntityAnchor::new(EntityKindDto::Face)),
+        };
+        let gdt_json = serde_json::to_string(&anchored_gdt)
+            .map_err(|e| DrawError::Export(format!("failed serializing GdtAnnotation: {e}")))?;
+        let decoded_gdt: GdtAnnotation = serde_json::from_str(&gdt_json)
+            .map_err(|e| DrawError::Export(format!("failed deserializing GdtAnnotation: {e}")))?;
+        assert_eq!(decoded_gdt.topo_anchor, anchored_gdt.topo_anchor);
 
         Ok(())
     }

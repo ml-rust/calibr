@@ -15,7 +15,7 @@ use crate::components::start_hub::StartHub;
 use crate::components::status_bar::StatusBar;
 use crate::components::tool_strip::{ToolStrip, execute_toolbar_action};
 use crate::components::top_bar::TopBar;
-use crate::components::viewport::Viewport;
+use crate::components::viewport::{Viewport, dispatch_open_file};
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
 use crate::state::{
@@ -248,26 +248,21 @@ fn GlobalShortcutsHost() -> Element {
             state.write().hovered_file = None;
         }
         WindowEvent::DragDropped { .. } => {
-            let mut app = state.write();
-            let dropped = app.hovered_file.take();
+            let dropped = state.write().hovered_file.take();
             if let Some(path) = dropped
                 && path.is_file()
             {
-                if let Err(err) = app.open_file(&path) {
-                    app.toast = Some((true, format!("Drop import failed: {err}")));
-                }
-                sync_bridge(&bridge.read(), &app);
+                dispatch_open_file(state, bridge, path, false, "Drop import failed: ");
             } else if has_native_file_dialog() {
                 if let Some(path) = open_file_dialog(None) {
-                    if let Err(err) = app.open_file(&path) {
-                        app.toast = Some((true, format!("Drop import failed: {err}")));
-                    }
-                    sync_bridge(&bridge.read(), &app);
+                    dispatch_open_file(state, bridge, path, false, "Drop import failed: ");
                 }
             } else {
+                let mut app = state.write();
+                let default_path = app.doc_title.clone();
                 app.file_prompt = Some(FilePromptState {
                     mode: FilePromptMode::Open,
-                    path_input: app.doc_title.clone(),
+                    path_input: default_path,
                 });
             }
         }
@@ -355,8 +350,8 @@ fn GlobalShortcutsHost() -> Element {
                     sync_bridge(&bridge.read(), &app);
                 }
                 Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("o") => {
-                    let mut app = state.write();
-                    let default_dir = app
+                    let default_dir = state
+                        .read()
                         .history
                         .file_path
                         .as_deref()
@@ -364,12 +359,10 @@ fn GlobalShortcutsHost() -> Element {
                         .map(std::path::Path::to_path_buf);
                     if has_native_file_dialog() {
                         if let Some(path) = open_file_dialog(default_dir.as_deref()) {
-                            if let Err(err) = app.open_file(&path) {
-                                app.toast = Some((true, format!("{err}")));
-                            }
-                            sync_bridge(&bridge.read(), &app);
+                            dispatch_open_file(state, bridge, path, false, "");
                         }
                     } else {
+                        let mut app = state.write();
                         let default_path = app
                             .history
                             .file_path

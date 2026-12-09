@@ -117,6 +117,7 @@ fn scale_1500_part_instanced_assembly_and_bom() -> Result<(), Box<dyn std::error
                     ]),
                     grounded: next_id == 2,
                     suppressed: false,
+                    config_id: None,
                     name: format!("str_{ix}_{iy}_{iz}"),
                 });
             }
@@ -139,6 +140,7 @@ fn scale_1500_part_instanced_assembly_and_bom() -> Result<(), Box<dyn std::error
                     ]),
                     grounded: false,
                     suppressed: false,
+                    config_id: None,
                     name: format!("fast_{ix}_{iy}_{iz}"),
                 });
             }
@@ -250,6 +252,7 @@ fn se3_mate_solver_f64_and_f32_multi_part_assembly() -> Result<(), Box<dyn std::
         local_se3: bracket_pose,
         grounded: true,
         suppressed: false,
+        config_id: None,
         name: "bracket".to_string(),
     });
     base_scene.add_instance(InstanceNode {
@@ -262,6 +265,7 @@ fn se3_mate_solver_f64_and_f32_multi_part_assembly() -> Result<(), Box<dyn std::
         },
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "bearing".to_string(),
     });
     base_scene.add_instance(InstanceNode {
@@ -274,6 +278,7 @@ fn se3_mate_solver_f64_and_f32_multi_part_assembly() -> Result<(), Box<dyn std::
         },
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "shaft".to_string(),
     });
     base_scene.add_instance(InstanceNode {
@@ -286,6 +291,7 @@ fn se3_mate_solver_f64_and_f32_multi_part_assembly() -> Result<(), Box<dyn std::
         },
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "cover".to_string(),
     });
 
@@ -468,6 +474,7 @@ fn exact_interference_and_clearance_analytical() -> Result<(), Box<dyn std::erro
         local_se3: Se3::identity(),
         grounded: true,
         suppressed: false,
+        config_id: None,
         name: "box_a".to_string(),
     });
     overlap_scene.add_instance(InstanceNode {
@@ -477,6 +484,7 @@ fn exact_interference_and_clearance_analytical() -> Result<(), Box<dyn std::erro
         local_se3: Se3::translation([8.0, 0.0, 0.0]),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "box_b".to_string(),
     });
 
@@ -498,6 +506,7 @@ fn exact_interference_and_clearance_analytical() -> Result<(), Box<dyn std::erro
         local_se3: Se3::identity(),
         grounded: true,
         suppressed: false,
+        config_id: None,
         name: "box_c".to_string(),
     });
     clearance_scene.add_instance(InstanceNode {
@@ -507,6 +516,7 @@ fn exact_interference_and_clearance_analytical() -> Result<(), Box<dyn std::erro
         local_se3: Se3::translation([11.5, 0.0, 0.0]),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "box_d".to_string(),
     });
 
@@ -679,6 +689,7 @@ fn standard_hardware_cots_mass_exploded_and_urdf_export() -> Result<(), Box<dyn 
         local_se3: motor_pose,
         grounded: true,
         suppressed: false,
+        config_id: None,
         name: "motor".to_string(),
     });
     scene.add_instance(InstanceNode {
@@ -688,6 +699,7 @@ fn standard_hardware_cots_mass_exploded_and_urdf_export() -> Result<(), Box<dyn 
         local_se3: Se3::translation([20.0, 20.0, 60.0]),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "arm".to_string(),
     });
     scene.add_instance(InstanceNode {
@@ -697,6 +709,7 @@ fn standard_hardware_cots_mass_exploded_and_urdf_export() -> Result<(), Box<dyn 
         local_se3: Se3::translation([0.0, 0.0, 10.0]),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "mount_bolt".to_string(),
     });
 
@@ -960,6 +973,7 @@ fn auto_drop_fastener_stack_on_drilled_m6_plate_and_se3_mate_convergence()
         local_se3: Se3::identity(),
         grounded: true,
         suppressed: false,
+        config_id: None,
         name: "plate".to_string(),
     });
     // Perturb initial poses away from the exact solution to verify solver convergence.
@@ -972,6 +986,7 @@ fn auto_drop_fastener_stack_on_drilled_m6_plate_and_se3_mate_convergence()
         local_se3: perturb.compose(&stack.bolt_se3),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "bolt".to_string(),
     });
     scene.add_instance(InstanceNode {
@@ -981,6 +996,7 @@ fn auto_drop_fastener_stack_on_drilled_m6_plate_and_se3_mate_convergence()
         local_se3: perturb.compose(&stack.washer_se3),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "washer".to_string(),
     });
     scene.add_instance(InstanceNode {
@@ -990,6 +1006,7 @@ fn auto_drop_fastener_stack_on_drilled_m6_plate_and_se3_mate_convergence()
         local_se3: perturb.compose(&stack.nut_se3),
         grounded: false,
         suppressed: false,
+        config_id: None,
         name: "nut".to_string(),
     });
     for mate in stack.mates {

@@ -334,5 +334,6 @@ fn box_io_mesh(name: &str, bbox: ([f64; 3], [f64; 3])) -> Result<IoMesh, Assembl
         triangle_faces: Vec::new(),
         color: None,
         material: None,
+        foreign_metadata: None,
     })
 }

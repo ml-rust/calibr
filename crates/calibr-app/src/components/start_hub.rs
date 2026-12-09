@@ -1,10 +1,11 @@
 //! Full-overlay Start / Home Hub & Interactive Onboarding component.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
+use crate::components::viewport::dispatch_open_file;
 use crate::state::{
     FilePromptMode, FilePromptState, StudioState, WorkspaceMode, start_hub_samples,
     start_hub_tutorials,
@@ -275,27 +276,32 @@ pub fn StartHub() -> Element {
                                                     key: "recent-{entry}",
                                                     class: "start-hub-recent-row",
                                                     onclick: move |_| {
-                                                        let mut app = state.write();
-                                                        let stem = entry_clone
-                                                            .strip_suffix(".calibr")
-                                                            .unwrap_or(&entry_clone);
-                                                        if app.open_sample(stem).is_err() {
-                                                            let p = Path::new(&entry_clone);
-                                                            if p.is_file() {
-                                                                if let Err(err) = app.open_file(p) {
-                                                                    app.toast = Some((true, format!("{err}")));
+                                                        let pending_file = {
+                                                            let mut app = state.write();
+                                                            let stem = entry_clone
+                                                                .strip_suffix(".calibr")
+                                                                .unwrap_or(&entry_clone);
+                                                            let next_file = if app.open_sample(stem).is_err() {
+                                                                let p = Path::new(&entry_clone);
+                                                                if p.is_file() {
+                                                                    Some(PathBuf::from(p))
                                                                 } else {
                                                                     app.dismiss_start_hub();
+                                                                    app.file_prompt = Some(FilePromptState {
+                                                                        mode: FilePromptMode::Open,
+                                                                        path_input: entry_clone.clone(),
+                                                                    });
+                                                                    None
                                                                 }
                                                             } else {
-                                                                app.dismiss_start_hub();
-                                                                app.file_prompt = Some(FilePromptState {
-                                                                    mode: FilePromptMode::Open,
-                                                                    path_input: entry_clone.clone(),
-                                                                });
-                                                            }
+                                                                None
+                                                            };
+                                                            sync_bridge(&bridge.read(), &app);
+                                                            next_file
+                                                        };
+                                                        if let Some(path) = pending_file {
+                                                            dispatch_open_file(state, bridge, path, true, "");
                                                         }
-                                                        sync_bridge(&bridge.read(), &app);
                                                     },
                                                     CadIconSvg { icon: CadIcon::Folder, size: 13 }
                                                     span { class: "start-hub-recent-name", "{entry}" }

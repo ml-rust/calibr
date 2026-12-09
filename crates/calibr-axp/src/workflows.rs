@@ -140,6 +140,7 @@ fn build_assembly_scene_from_eval(
                 grounded: idx == 0,
                 suppressed: false,
                 name: body.name.clone(),
+                config_id: None,
             });
             name_to_inst.insert(body.name.to_ascii_lowercase(), iid);
             name_to_inst.insert(body.id.0.to_string(), iid);
@@ -183,6 +184,7 @@ fn build_assembly_scene_from_eval(
             grounded,
             suppressed: false,
             name: label.trim().to_owned(),
+            config_id: None,
         });
         name_to_inst.insert(key, iid);
         iid

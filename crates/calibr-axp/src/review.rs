@@ -260,7 +260,12 @@ fn check_dangling_annotations(
 
     for (idx, gdt) in sheet.gdt_frames.iter().enumerate() {
         let ann_id = format!("gdt:{idx}");
-        let anchor = DrawingAnchor::new(gdt.view_id, gdt.frame.target.clone());
+        let target = gdt
+            .topo_anchor
+            .as_ref()
+            .unwrap_or(&gdt.frame.target)
+            .clone();
+        let anchor = DrawingAnchor::new(gdt.view_id, target);
         check_single_anchor(&ann_id, &anchor, evaluation, sheet, findings);
     }
 
@@ -1138,5 +1143,111 @@ fn normalize_or_fallback(v: [f64; 3]) -> [f64; 3] {
         [v[0] / len, v[1] / len, v[2] / len]
     } else {
         [0.0, 0.0, 1.0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cadr::brep::{EntityKind, LocalRole, OriginFeature, PersistentRef};
+    use cadr::hlr::HlrConfig;
+    use calibr::draw::{
+        FeatureControlFrame, GdtAnnotation, GdtSymbol, HlrFilter, MaterialCondition,
+        OrthoDirection, PartMetadata, ProjectionStandard, RevisionRow, SheetSize, ViewSpec,
+        project_view,
+    };
+    use calibr::model::EntityAnchor;
+
+    #[test]
+    fn review_drawing_honors_gdt_topo_anchor_override() -> Result<(), Box<dyn std::error::Error>> {
+        let doc = CstDocument::parse(concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Bracket\"\n",
+            "feature 1 box \"Base\" body=1 {\n",
+            "    width = 40 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 10 mm\n",
+            "}\n",
+        ))?;
+        let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+        let body = eval
+            .bodies
+            .values()
+            .next()
+            .ok_or("missing evaluated body")?;
+        let view = project_view(
+            1,
+            "TOP",
+            &body.solid.model,
+            &[body.solid.solid],
+            ViewSpec::Orthographic {
+                dir: OrthoDirection::Top,
+                standard: ProjectionStandard::AsmeThirdAngle,
+            },
+            &HlrFilter::default(),
+            [120.0, 120.0],
+            1.0,
+            &HlrConfig::default(),
+        )?;
+
+        let mut sheet = DrawingSheet::new(
+            SheetSize::A3,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata {
+                title: "Bracket".to_string(),
+                ..PartMetadata::default()
+            },
+        );
+        sheet.add_view(view);
+        sheet.revisions.push(RevisionRow {
+            rev: "A".to_string(),
+            description: "Initial".to_string(),
+            author: "ENG".to_string(),
+            date: "2026-01-01".to_string(),
+        });
+
+        let stale_target = EntityAnchor::from_persistent_ref(PersistentRef::root(
+            OriginFeature::new(999, 0),
+            EntityKind::Face,
+            LocalRole::CapEnd { index: 0 },
+        ));
+        let valid_target = EntityAnchor::from_persistent_ref(PersistentRef::root(
+            OriginFeature::new(1, 0),
+            EntityKind::Face,
+            LocalRole::CapEnd { index: 0 },
+        ));
+
+        sheet.gdt_frames.push(GdtAnnotation {
+            view_id: 1,
+            box_origin_mm: [40.0, 140.0],
+            frame: FeatureControlFrame::from_symbol(
+                GdtSymbol::Flatness,
+                false,
+                0.05,
+                MaterialCondition::Rfs,
+                Vec::new(),
+                stale_target,
+            ),
+            topo_anchor: None,
+        });
+        let bad = review_drawing(&doc, Some(&eval), Some(&sheet));
+        assert!(!bad.passed);
+        assert!(
+            bad.findings
+                .iter()
+                .any(|f| f.id == "dangling:gdt:0:broken_ptn")
+        );
+
+        sheet.gdt_frames[0].topo_anchor = Some(valid_target);
+        let good = review_drawing(&doc, Some(&eval), Some(&sheet));
+        assert!(
+            good.passed,
+            "expected clean drawing review when topo_anchor overrides frame.target, got {:?}",
+            good.findings
+        );
+        assert!(good.findings.is_empty());
+        Ok(())
     }
 }

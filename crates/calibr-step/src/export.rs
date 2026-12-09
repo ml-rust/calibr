@@ -7,11 +7,13 @@ use cadr::nurbs::{NurbsCurve, NurbsSurface};
 
 use crate::error::StepError;
 use crate::model::{
-    StepAssemblyNode, StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepPlacement,
-    StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb,
+    StepAssemblyNode, StepBody, StepBodyKind, StepExportConfig, StepLengthUnit, StepOpaqueMetadata,
+    StepPlacement, StepPmiAnnotation, StepPmiKind, StepProtocol, StepRgb,
 };
 use crate::nurbs_norm::{compress_knots_to_step, slice_nurbs_curve_to_range};
-use crate::p21::{P21Entity, P21File, P21Header, P21Record, P21Value, write_p21};
+use crate::p21::{P21Entity, P21File, P21Header, P21Record, P21Value, parse_p21_record, write_p21};
+
+type EmittedBody = (u64, bool, BTreeMap<FaceId, u64>, Vec<u64>);
 
 /// Exports a single closed `solid` from `model` as an ISO 10303-21 STEP AP214/AP242 string.
 pub fn export_solid_step(
@@ -51,10 +53,11 @@ pub fn export_step(
 
     let needs_assembly = bodies.len() > 1 || bodies.iter().any(|b| !b.placement.is_identity(1e-12));
     let mut styled_items: Vec<u64> = Vec::new();
-    let mut child_entries: Vec<(u64, u64, &StepBody, bool)> = Vec::with_capacity(bodies.len());
+    let mut child_entries: Vec<(u64, u64, &StepBody, bool, Vec<u64>)> =
+        Vec::with_capacity(bodies.len());
 
     for body in bodies {
-        let (shape_item_id, is_solid, face_step_map) = exp.emit_body(body)?;
+        let (shape_item_id, is_solid, face_step_map, body_faces) = exp.emit_body(body)?;
         if let Some(rgb) = body.color {
             let si = exp.emit_styled_item(shape_item_id, rgb);
             styled_items.push(si);
@@ -65,7 +68,7 @@ pub fn export_step(
                 styled_items.push(si);
             }
         }
-        child_entries.push((shape_item_id, geom_ctx_id, body, is_solid));
+        child_entries.push((shape_item_id, geom_ctx_id, body, is_solid, body_faces));
     }
 
     if !styled_items.is_empty() {
@@ -81,11 +84,13 @@ pub fn export_step(
         );
     }
 
+    let mut ordered_faces: Vec<(u64, u64)> = Vec::new();
     let pmi_pds_id = if !needs_assembly {
-        let Some(&(shape_id, ctx_id, body, is_solid)) = child_entries.first() else {
+        let Some((shape_id, ctx_id, body, is_solid, body_faces)) = child_entries.into_iter().next()
+        else {
             return Err(StepError::Export("missing exported body entry".to_string()));
         };
-        let (_, body_pds_id, _) = exp.emit_body_shape_representation(
+        let (_, body_pds_id, body_rep_id) = exp.emit_body_shape_representation(
             body,
             shape_id,
             ctx_id,
@@ -93,6 +98,7 @@ pub fn export_step(
             pd_ctx_id,
             is_solid,
         )?;
+        ordered_faces.extend(body_faces.into_iter().map(|fid| (fid, body_rep_id)));
         body_pds_id
     } else {
         let root_pd = exp.emit_product_chain(&cfg.name, prod_ctx_id, pd_ctx_id);
@@ -109,7 +115,7 @@ pub fn export_step(
 
         let mut placed_records: Vec<(u64, u64, &StepBody, u64)> =
             Vec::with_capacity(child_entries.len());
-        for (shape_id, ctx_id, body, is_solid) in child_entries {
+        for (shape_id, ctx_id, body, is_solid, body_faces) in child_entries {
             let (child_pd, _, child_rep) = exp.emit_body_shape_representation(
                 body,
                 shape_id,
@@ -118,6 +124,7 @@ pub fn export_step(
                 pd_ctx_id,
                 is_solid,
             )?;
+            ordered_faces.extend(body_faces.into_iter().map(|fid| (fid, child_rep)));
 
             let (p_origin, p_z, p_x) = body.placement.to_axis2();
             let s_origin = [
@@ -205,7 +212,13 @@ pub fn export_step(
     };
 
     if cfg.protocol == StepProtocol::Ap242 && !cfg.pmi_annotations.is_empty() {
-        exp.emit_pmi_annotations(&cfg.pmi_annotations, pmi_pds_id, len_unit_id, geom_ctx_id)?;
+        exp.emit_pmi_annotations(
+            &cfg.pmi_annotations,
+            pmi_pds_id,
+            len_unit_id,
+            geom_ctx_id,
+            &ordered_faces,
+        )?;
     }
 
     Ok(write_p21(&exp.file))
@@ -233,9 +246,10 @@ pub fn export_step_assembly(
 
     let mut styled_items: Vec<u64> = Vec::new();
     let mut body_reps: Vec<(u64, u64, u64)> = Vec::with_capacity(bodies.len());
+    let mut ordered_faces: Vec<(u64, u64)> = Vec::new();
 
     for body in bodies {
-        let (shape_item_id, is_solid, face_step_map) = exp.emit_body(body)?;
+        let (shape_item_id, is_solid, face_step_map, body_faces) = exp.emit_body(body)?;
         if let Some(rgb) = body.color {
             let si = exp.emit_styled_item(shape_item_id, rgb);
             styled_items.push(si);
@@ -254,6 +268,7 @@ pub fn export_step_assembly(
             pd_ctx_id,
             is_solid,
         )?;
+        ordered_faces.extend(body_faces.into_iter().map(|fid| (fid, rep.2)));
         body_reps.push(rep);
     }
 
@@ -298,7 +313,13 @@ pub fn export_step_assembly(
     };
 
     if cfg.protocol == StepProtocol::Ap242 && !cfg.pmi_annotations.is_empty() {
-        exp.emit_pmi_annotations(&cfg.pmi_annotations, root_pds, len_unit_id, geom_ctx_id)?;
+        exp.emit_pmi_annotations(
+            &cfg.pmi_annotations,
+            root_pds,
+            len_unit_id,
+            geom_ctx_id,
+            &ordered_faces,
+        )?;
     }
 
     Ok(write_p21(&exp.file))
@@ -325,6 +346,30 @@ impl<'a> Exporter<'a> {
                 "STEP AP242",
             ),
         };
+        let mut extra_records = Vec::new();
+        let mut comments = Vec::new();
+        for StepOpaqueMetadata { kind, content } in &cfg.opaque_metadata {
+            if kind == "comment" {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    comments.push(trimmed.to_string());
+                }
+            } else if kind == "header_record" {
+                if let Ok(rec) = parse_p21_record(content.trim())
+                    && !matches!(
+                        rec.name.as_str(),
+                        "FILE_DESCRIPTION" | "FILE_NAME" | "FILE_SCHEMA"
+                    )
+                {
+                    extra_records.push(rec);
+                } else {
+                    comments.push(format!("calibr-meta:header_record:{content}"));
+                }
+            } else if !kind.is_empty() || !content.is_empty() {
+                comments.push(format!("calibr-meta:{kind}:{content}"));
+            }
+        }
+
         let header = P21Header {
             descriptions: vec![desc.to_string()],
             implementation_level: "2;1".to_string(),
@@ -336,7 +381,7 @@ impl<'a> Exporter<'a> {
             originating_system: "Calibr".to_string(),
             authorization: String::new(),
             schemas: vec![schema.to_string()],
-            extra_records: Vec::new(),
+            extra_records,
         };
         Self {
             model,
@@ -346,6 +391,7 @@ impl<'a> Exporter<'a> {
             file: P21File {
                 header,
                 entities: BTreeMap::new(),
+                comments,
             },
             point_cache: BTreeMap::new(),
             dir_cache: BTreeMap::new(),
@@ -725,12 +771,42 @@ impl<'a> Exporter<'a> {
         Ok((pd_id, pds_id, rep_id))
     }
 
+    fn emit_pmi_face_anchors(
+        &mut self,
+        tag_prefix: &str,
+        desc: &str,
+        identified_item_id: u64,
+        face_indices: &[usize],
+        ordered_faces: &[(u64, u64)],
+    ) -> Result<(), StepError> {
+        for &face_idx in face_indices {
+            let &(face_step_id, rep_id) = ordered_faces.get(face_idx).ok_or_else(|| {
+                StepError::Export(format!(
+                    "PMI annotation '{tag_prefix}' references face index {face_idx}, but {} exported faces exist",
+                    ordered_faces.len()
+                ))
+            })?;
+            self.push_simple(
+                "GEOMETRIC_ITEM_SPECIFIC_USAGE",
+                vec![
+                    P21Value::String(format!("{tag_prefix}_FACE_{face_idx}")),
+                    P21Value::String(desc.to_string()),
+                    P21Value::EntityRef(identified_item_id),
+                    P21Value::EntityRef(rep_id),
+                    P21Value::EntityRef(face_step_id),
+                ],
+            );
+        }
+        Ok(())
+    }
+
     fn emit_pmi_annotations(
         &mut self,
         annotations: &[StepPmiAnnotation],
         pds_id: u64,
         len_unit_id: u64,
         geom_ctx_id: u64,
+        ordered_faces: &[(u64, u64)],
     ) -> Result<(), StepError> {
         let mut datum_entity_map: BTreeMap<String, u64> = BTreeMap::new();
         for ann in annotations {
@@ -744,6 +820,18 @@ impl<'a> Exporter<'a> {
                         P21Value::Enum("T".to_string()),
                     ],
                 );
+                let tag = if ann.name.trim().is_empty() {
+                    "DATUM".to_string()
+                } else {
+                    format!("DATUM_{}", ann.name.trim())
+                };
+                self.emit_pmi_face_anchors(
+                    &tag,
+                    &ann.description,
+                    df_id,
+                    &ann.face_indices,
+                    ordered_faces,
+                )?;
                 if !ann.name.is_empty() {
                     datum_entity_map.entry(ann.name.clone()).or_insert(df_id);
                 }
@@ -754,6 +842,7 @@ impl<'a> Exporter<'a> {
             match ann.kind {
                 StepPmiKind::DatumFeature => {}
                 StepPmiKind::GeometricTolerance => {
+                    let mod_enum = pmi_modifier_to_step_enum(ann.modifier.as_deref())?;
                     let mag_val = if let Some(v) = ann.value {
                         if !v.is_finite() {
                             return Err(StepError::Export(format!(
@@ -784,12 +873,24 @@ impl<'a> Exporter<'a> {
                             P21Value::Enum("T".to_string()),
                         ],
                     );
+                    let tag = if ann.name.trim().is_empty() {
+                        "TOL".to_string()
+                    } else {
+                        ann.name.trim().to_string()
+                    };
+                    self.emit_pmi_face_anchors(
+                        &tag,
+                        &ann.description,
+                        sa_id,
+                        &ann.face_indices,
+                        ordered_faces,
+                    )?;
                     let entity_name = if ann.entity_type.is_empty() {
                         "GEOMETRIC_TOLERANCE"
                     } else {
                         ann.entity_type.as_str()
                     };
-                    if ann.datum_refs.is_empty() {
+                    if ann.datum_refs.is_empty() && mod_enum.is_none() {
                         self.push_simple(
                             entity_name,
                             vec![
@@ -800,26 +901,6 @@ impl<'a> Exporter<'a> {
                             ],
                         );
                     } else {
-                        let mut dref_ids = Vec::with_capacity(ann.datum_refs.len());
-                        for dlabel in &ann.datum_refs {
-                            let d_id = if let Some(&existing) = datum_entity_map.get(dlabel) {
-                                existing
-                            } else {
-                                let created = self.push_simple(
-                                    "DATUM",
-                                    vec![
-                                        P21Value::String(dlabel.clone()),
-                                        P21Value::String(String::new()),
-                                        P21Value::EntityRef(pds_id),
-                                        P21Value::Enum("T".to_string()),
-                                        P21Value::String(dlabel.clone()),
-                                    ],
-                                );
-                                datum_entity_map.insert(dlabel.clone(), created);
-                                created
-                            };
-                            dref_ids.push(P21Value::EntityRef(d_id));
-                        }
                         let mut recs = vec![P21Record {
                             name: "GEOMETRIC_TOLERANCE".to_string(),
                             args: vec![
@@ -835,10 +916,38 @@ impl<'a> Exporter<'a> {
                                 args: Vec::new(),
                             });
                         }
-                        recs.push(P21Record {
-                            name: "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE".to_string(),
-                            args: vec![P21Value::List(dref_ids)],
-                        });
+                        if !ann.datum_refs.is_empty() {
+                            let mut dref_ids = Vec::with_capacity(ann.datum_refs.len());
+                            for dlabel in &ann.datum_refs {
+                                let d_id = if let Some(&existing) = datum_entity_map.get(dlabel) {
+                                    existing
+                                } else {
+                                    let created = self.push_simple(
+                                        "DATUM",
+                                        vec![
+                                            P21Value::String(dlabel.clone()),
+                                            P21Value::String(String::new()),
+                                            P21Value::EntityRef(pds_id),
+                                            P21Value::Enum("T".to_string()),
+                                            P21Value::String(dlabel.clone()),
+                                        ],
+                                    );
+                                    datum_entity_map.insert(dlabel.clone(), created);
+                                    created
+                                };
+                                dref_ids.push(P21Value::EntityRef(d_id));
+                            }
+                            recs.push(P21Record {
+                                name: "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE".to_string(),
+                                args: vec![P21Value::List(dref_ids)],
+                            });
+                        }
+                        if let Some(mod_kw) = mod_enum {
+                            recs.push(P21Record {
+                                name: "MODIFIED_GEOMETRIC_TOLERANCE".to_string(),
+                                args: vec![P21Value::Enum(mod_kw.to_string())],
+                            });
+                        }
                         self.push_complex(recs);
                     }
                 }
@@ -852,6 +961,18 @@ impl<'a> Exporter<'a> {
                             P21Value::Enum("T".to_string()),
                         ],
                     );
+                    let tag = if ann.name.trim().is_empty() {
+                        "DIM".to_string()
+                    } else {
+                        ann.name.trim().to_string()
+                    };
+                    self.emit_pmi_face_anchors(
+                        &tag,
+                        &ann.description,
+                        sa_id,
+                        &ann.face_indices,
+                        ordered_faces,
+                    )?;
                     let dim_type = if ann.entity_type == "DIMENSIONAL_LOCATION" {
                         "DIMENSIONAL_LOCATION"
                     } else {
@@ -1002,11 +1123,9 @@ impl<'a> Exporter<'a> {
         )
     }
 
-    fn emit_body(
-        &mut self,
-        body: &StepBody,
-    ) -> Result<(u64, bool, BTreeMap<FaceId, u64>), StepError> {
+    fn emit_body(&mut self, body: &StepBody) -> Result<EmittedBody, StepError> {
         let mut face_step_map = BTreeMap::new();
+        let mut ordered_faces = Vec::new();
         match body.kind {
             StepBodyKind::ClosedSolid(solid_id) => {
                 let solid = self
@@ -1014,8 +1133,12 @@ impl<'a> Exporter<'a> {
                     .solids
                     .get(solid_id)
                     .ok_or_else(|| StepError::Export(format!("missing solid {solid_id:?}")))?;
-                let outer_sh_step =
-                    self.emit_shell(solid.outer_shell, "CLOSED_SHELL", &mut face_step_map)?;
+                let outer_sh_step = self.emit_shell(
+                    solid.outer_shell,
+                    "CLOSED_SHELL",
+                    &mut face_step_map,
+                    &mut ordered_faces,
+                )?;
                 if solid.inner_shells.is_empty() {
                     let msb = self.push_simple(
                         "MANIFOLD_SOLID_BREP",
@@ -1024,12 +1147,16 @@ impl<'a> Exporter<'a> {
                             P21Value::EntityRef(outer_sh_step),
                         ],
                     );
-                    Ok((msb, true, face_step_map))
+                    Ok((msb, true, face_step_map, ordered_faces))
                 } else {
                     let mut void_ids = Vec::with_capacity(solid.inner_shells.len());
                     for &void_sh in &solid.inner_shells {
-                        let sh_step =
-                            self.emit_shell(void_sh, "CLOSED_SHELL", &mut face_step_map)?;
+                        let sh_step = self.emit_shell(
+                            void_sh,
+                            "CLOSED_SHELL",
+                            &mut face_step_map,
+                            &mut ordered_faces,
+                        )?;
                         let ocs = self.push_simple(
                             "ORIENTED_CLOSED_SHELL",
                             vec![
@@ -1049,11 +1176,16 @@ impl<'a> Exporter<'a> {
                             P21Value::List(void_ids),
                         ],
                     );
-                    Ok((bwv, true, face_step_map))
+                    Ok((bwv, true, face_step_map, ordered_faces))
                 }
             }
             StepBodyKind::OpenSurface(shell_id) => {
-                let open_sh_step = self.emit_shell(shell_id, "OPEN_SHELL", &mut face_step_map)?;
+                let open_sh_step = self.emit_shell(
+                    shell_id,
+                    "OPEN_SHELL",
+                    &mut face_step_map,
+                    &mut ordered_faces,
+                )?;
                 let sbsm = self.push_simple(
                     "SHELL_BASED_SURFACE_MODEL",
                     vec![
@@ -1061,7 +1193,7 @@ impl<'a> Exporter<'a> {
                         P21Value::List(vec![P21Value::EntityRef(open_sh_step)]),
                     ],
                 );
-                Ok((sbsm, false, face_step_map))
+                Ok((sbsm, false, face_step_map, ordered_faces))
             }
         }
     }
@@ -1071,6 +1203,7 @@ impl<'a> Exporter<'a> {
         shell_id: ShellId,
         kind: &str,
         face_step_map: &mut BTreeMap<FaceId, u64>,
+        ordered_faces: &mut Vec<u64>,
     ) -> Result<u64, StepError> {
         let shell = self
             .model
@@ -1081,6 +1214,7 @@ impl<'a> Exporter<'a> {
         for &fid in &shell.faces {
             let f_step = self.emit_face(fid)?;
             face_step_map.insert(fid, f_step);
+            ordered_faces.push(f_step);
             face_refs.push(P21Value::EntityRef(f_step));
         }
         Ok(self.push_simple(
@@ -1671,6 +1805,24 @@ impl<'a> Exporter<'a> {
                 },
             ]))
         }
+    }
+}
+
+fn pmi_modifier_to_step_enum(modifier: Option<&str>) -> Result<Option<&'static str>, StepError> {
+    let Some(raw) = modifier else {
+        return Ok(None);
+    };
+    let norm = raw.trim().to_ascii_uppercase();
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    match norm.as_str() {
+        "MMC" | "MAXIMUM_MATERIAL_REQUIREMENT" => Ok(Some("MAXIMUM_MATERIAL_REQUIREMENT")),
+        "LMC" | "LEAST_MATERIAL_REQUIREMENT" => Ok(Some("LEAST_MATERIAL_REQUIREMENT")),
+        "RFS" | "REGARDLESS_OF_FEATURE_SIZE" => Ok(Some("REGARDLESS_OF_FEATURE_SIZE")),
+        other => Err(StepError::Export(format!(
+            "unsupported PMI material condition modifier '{other}' (expected MMC, LMC, or RFS)"
+        ))),
     }
 }
 

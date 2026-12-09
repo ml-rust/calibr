@@ -1625,6 +1625,7 @@ impl CadSessionEngine {
                                 color: None,
                                 uvs: Vec::new(),
                                 material: None,
+                                foreign_metadata: None,
                             };
                             export_stl_binary(&combined)?
                         };

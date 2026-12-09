@@ -1,5 +1,7 @@
 //! Shared data model types for mesh, vector, and URDF interchange.
 
+use std::collections::BTreeMap;
+
 use cadr::brep::{BrepModel, FaceId, SolidId, TessellatedMesh, TessellationLod, tessellate_solid};
 use serde::{Deserialize, Serialize};
 
@@ -148,6 +150,15 @@ pub struct PbrMaterial {
     pub double_sided: bool,
 }
 
+/// Preserved foreign format metadata entries across import and export.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForeignMetadata {
+    /// Source interchange format identifier (for example `"gltf"`).
+    pub format: String,
+    /// Preserved metadata key-value entries keyed deterministically by name.
+    pub entries: BTreeMap<String, String>,
+}
+
 impl Default for PbrMaterial {
     #[inline]
     fn default() -> Self {
@@ -224,6 +235,9 @@ pub struct IoMesh {
     /// Optional full PBR metallic-roughness material definition.
     #[serde(default)]
     pub material: Option<PbrMaterial>,
+    /// Optional opaque foreign metadata preserved across format round-trips.
+    #[serde(default)]
+    pub foreign_metadata: Option<ForeignMetadata>,
 }
 
 impl IoMesh {
@@ -270,6 +284,7 @@ impl IoMesh {
             color,
             uvs: Vec::new(),
             material: None,
+            foreign_metadata: None,
         }
     }
 

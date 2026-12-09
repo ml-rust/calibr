@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
+use cadr::brep::collision::triangle_triangle_distance;
 use cadr::brep::{
     BooleanOp, BvhAabb, OriginFeature, TessellatedMesh, TessellationLod, TriangleBvh,
     boolean_solids, tessellate_solid,
@@ -16,17 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::AssemblyError;
 use crate::ids::{ComponentId, InstanceId};
 use crate::math::{
-    aabb_distance_sq, add3, bboxes_overlap_pad, cross3, dot3, norm_sq3, norm3, scale3, sub3,
-    transform_bbox,
+    aabb_distance_sq, bboxes_overlap_pad, cross3, dot3, norm3, sub3, transform_bbox,
 };
 use crate::scene::{AssemblyScene, Se3};
 
-const DEGEN_SEG_TOL: f64 = 1e-24;
 const PREFILTER_SEPARATION_MM: f64 = 0.05;
 const WINDING_VERTEX_EPS: f64 = 1e-12;
 const WINDING_INSIDE_THRESHOLD: f64 = 0.5;
-const INTERSECT_EPS: f64 = 1e-12;
-const COPLANAR_DET_TOL: f64 = 1e-12;
 
 /// Configuration parameters for [`check_interference_and_clearance`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -587,7 +584,8 @@ fn min_mesh_distance(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh, cutoff: f64) 
         }
     }
 
-    // Phase 2: BVH-pruned edge-to-edge refinement for exact skew-edge clearance.
+    // Phase 2: BVH-pruned exact triangle-to-triangle distance (edge-edge pairs for skew-edge
+    // clearance; edges piercing a face report 0).
     if let Some(root_b) = mesh_b.bvh.root_aabb() {
         for (idx_a, &tri_a) in mesh_a.triangles.iter().enumerate() {
             let box_a = mesh_a.tri_aabbs[idx_a];
@@ -616,10 +614,7 @@ fn min_mesh_distance(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh, cutoff: f64) 
                     mesh_b.positions[tri_b[1]],
                     mesh_b.positions[tri_b[2]],
                 ];
-                if lb_sq <= DEGEN_SEG_TOL && triangles_intersect(pa, pb) {
-                    return 0.0;
-                }
-                let d2 = dist_sq_tri_edges(pa, pb);
+                let d2 = triangle_triangle_distance(&pa, &pb).distance_sq;
                 if d2 < best_sq {
                     best_sq = d2;
                     if best_sq == 0.0 {
@@ -635,99 +630,6 @@ fn min_mesh_distance(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh, cutoff: f64) 
     } else {
         cutoff + 1.0
     }
-}
-
-fn dist_sq_tri_edges(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> f64 {
-    let mut best = f64::INFINITY;
-    for i in 0..3 {
-        let a0 = t1[i];
-        let a1 = t1[(i + 1) % 3];
-        for j in 0..3 {
-            let b0 = t2[j];
-            let b1 = t2[(j + 1) % 3];
-            best = best.min(dist_sq_seg_seg(a0, a1, b0, b1));
-        }
-    }
-    best
-}
-
-fn dist_sq_seg_seg(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> f64 {
-    let d1 = sub3(q1, p1);
-    let d2 = sub3(q2, p2);
-    let r = sub3(p1, p2);
-    let a = dot3(d1, d1);
-    let e = dot3(d2, d2);
-    let f = dot3(d2, r);
-
-    let (s, t) = if a <= DEGEN_SEG_TOL && e <= DEGEN_SEG_TOL {
-        (0.0, 0.0)
-    } else if a <= DEGEN_SEG_TOL {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = dot3(d1, r);
-        if e <= DEGEN_SEG_TOL {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = dot3(d1, d2);
-            let denom = a * e - b * b;
-            let mut s = if denom.abs() > DEGEN_SEG_TOL {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
-
-    let c1 = add3(p1, scale3(d1, s));
-    let c2 = add3(p2, scale3(d2, t));
-    norm_sq3(sub3(c1, c2))
-}
-
-fn triangles_intersect(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> bool {
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        if seg_intersects_triangle(t1[i], t1[j], t2) || seg_intersects_triangle(t2[i], t2[j], t1) {
-            return true;
-        }
-    }
-    false
-}
-
-fn seg_intersects_triangle(p0: [f64; 3], p1: [f64; 3], tri: [[f64; 3]; 3]) -> bool {
-    let dir = sub3(p1, p0);
-    let e1 = sub3(tri[1], tri[0]);
-    let e2 = sub3(tri[2], tri[0]);
-    let len_prod = (norm_sq3(e1) * norm_sq3(e2)).sqrt() * norm3(dir);
-    if len_prod <= DEGEN_SEG_TOL {
-        return false;
-    }
-    let pvec = cross3(dir, e2);
-    let det = dot3(e1, pvec);
-    if det.abs() <= COPLANAR_DET_TOL * len_prod {
-        return false;
-    }
-    let inv_det = 1.0 / det;
-    let tvec = sub3(p0, tri[0]);
-    let u = dot3(tvec, pvec) * inv_det;
-    if u < -INTERSECT_EPS || u > 1.0 + INTERSECT_EPS {
-        return false;
-    }
-    let qvec = cross3(tvec, e1);
-    let v = dot3(dir, qvec) * inv_det;
-    if v < -INTERSECT_EPS || u + v > 1.0 + INTERSECT_EPS {
-        return false;
-    }
-    let t = dot3(e2, qvec) * inv_det;
-    (-INTERSECT_EPS..=1.0 + INTERSECT_EPS).contains(&t)
 }
 
 #[cfg(test)]

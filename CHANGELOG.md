@@ -23,6 +23,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `installers`: Linux downloads run on Ubuntu 22.04 and other distributions of the same age, not only the newest ones. Use the `.deb`, `.tar.gz`, or AppImage on those systems.
 - `installers`: the Linux `.deb` package now also suggests the Vulkan drivers Calibr needs for graphics. Nothing to do if your graphics already work.
 
+### Changed
+
+- `deps`: upgrade `cadr` to `0.6.5`; viewer picking, assembly clearance and multibody contact share its collision and spatial-index queries. No action needed.
+
+### Fixed
+
+- `assembly`: clearance between parts whose meshes pass through each other now reads 0. No action needed.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added

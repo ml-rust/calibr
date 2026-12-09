@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.ml_rust.Calibr</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <name>Calibr Studio</name>
+  <summary>Parametric 3D CAD, simulation, drawings, and CNC CAM</summary>
+  <developer id="io.github.ml_rust">
+    <name>ml-rust</name>
+  </developer>
+
+  <description>
+    <p>
+      Calibr is a free, open-source CAD studio. Design parts and assemblies,
+      check strength before you build, prepare 3D prints, generate shop
+      drawings, and export G-code, locally on your machine.
+    </p>
+    <ul>
+      <li>Model parts and assemblies with constrained sketches and parametric features</li>
+      <li>Run stress, thermal, vibration, and contact checks with real materials</li>
+      <li>Repair 3D scans and export watertight STL and 3MF files</li>
+      <li>Create dimensioned 2D drawings as PDF and DXF</li>
+      <li>Generate and check CNC toolpaths</li>
+      <li>Open and save STEP, IGES, and STL files</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.ml_rust.Calibr.desktop</launchable>
+  <provides>
+    <binary>calibr-app</binary>
+    <binary>calibr</binary>
+    <mediatype>application/x-calibr</mediatype>
+  </provides>
+
+  <categories>
+    <category>Graphics</category>
+    <category>3DGraphics</category>
+    <category>Engineering</category>
+  </categories>
+  <keywords>
+    <keyword>CAD</keyword>
+    <keyword>3D</keyword>
+    <keyword>STEP</keyword>
+    <keyword>STL</keyword>
+    <keyword>FEA</keyword>
+    <keyword>CNC</keyword>
+  </keywords>
+
+  <url type="homepage">https://github.com/ml-rust/calibr</url>
+  <url type="bugtracker">https://github.com/ml-rust/calibr/issues</url>
+  <url type="vcs-browser">https://github.com/ml-rust/calibr</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Parametric 3D CAD workspace</caption>
+      <image>https://raw.githubusercontent.com/ml-rust/calibr/screenshots/light/bracket-hero.png</image>
+    </screenshot>
+  </screenshots>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#38bdf8</color>
+    <color type="primary" scheme_preference="dark">#141b26</color>
+  </branding>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.9.0" date="2026-12-09">
+      <url type="details">https://github.com/ml-rust/calibr/releases/tag/v0.9.0</url>
+    </release>
+  </releases>
+</component>

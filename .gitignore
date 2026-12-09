@@ -33,3 +33,6 @@ __pycache__/
 *.key
 .DS_Store
 *~
+
+# Generated Flatpak offline sources
+/packaging/flatpak/cargo-sources.json

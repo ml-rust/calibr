@@ -31,6 +31,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `assembly`: clearance between parts whose meshes pass through each other now reads 0. No action needed.
 
+### Changed
+
+- `simulation`: static, modal, buckling, and thermal analyses now run on the femr 0.6 solvers. Results are unchanged. No action needed.
+
 ## [0.9.0] - 2026-12-09
 
 ### Added

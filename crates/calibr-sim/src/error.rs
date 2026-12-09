@@ -387,17 +387,6 @@ impl CsrMatrix {
         Ok((scaled, inv_sqrt_d))
     }
 
-    /// Returns a copy of this CSR matrix with all stored values multiplied by `factor`.
-    pub(crate) fn scaled(&self, factor: f64) -> Self {
-        Self {
-            n_rows: self.n_rows,
-            n_cols: self.n_cols,
-            row_ptr: self.row_ptr.clone(),
-            col_idx: self.col_idx.clone(),
-            values: self.values.iter().map(|&v| v * factor).collect(),
-        }
-    }
-
     /// Applies symmetric diagonal scaling `D * self * D` using precomputed `inv_sqrt_d`.
     pub(crate) fn scale_symmetric_with(&self, inv_sqrt_d: &[f64]) -> Result<Self, SimError> {
         if inv_sqrt_d.len() != self.n_rows || self.n_rows != self.n_cols {

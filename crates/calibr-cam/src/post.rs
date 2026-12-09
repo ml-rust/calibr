@@ -5,9 +5,9 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::CamError;
+use crate::error::{CamError, check_finite};
 use crate::indexed::IndexedOperation;
-use crate::toolpath::{CamProgram, MachiningPlane, ToolMove};
+use crate::toolpath::{CamProgram, MachiningPlane, ToolMove, ToolpathOperation};
 use crate::tools::WorkCoordinateSystem;
 
 /// Supported CNC controller G-code post-processor dialects.
@@ -42,6 +42,42 @@ pub struct GcodeSummary {
     pub has_safe_retract: bool,
 }
 
+/// Safety lint report produced by [`lint_gcode_safety`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GcodeLintReport {
+    /// Lexical and modal syntax summary from [`validate_gcode`].
+    pub summary: GcodeSummary,
+    /// Lowest work-coordinate Z elevation observed on non-home `G00` rapid moves, if any.
+    pub min_observed_rapid_z_mm: Option<f64>,
+    /// Number of non-home `G00` rapid moves violating `min_rapid_z_mm`.
+    pub low_rapid_count: usize,
+    /// Number of cutting moves (`G01`/`G02`/`G03`/`G81`/`G83`) executed with the spindle off.
+    pub spindle_off_cut_count: usize,
+    /// Number of indexing blocks (`G68.2`, `CYCLE800(...)`, or rotary `G00 A/B/C`) missing a
+    /// preceding machine-home retract (`G28`, `G53`, or `SUPA`).
+    pub missing_safe_retract_before_index_count: usize,
+    /// Number of unbalanced tilted-workplane activations or cancellations (`G68.2`/`G69` or
+    /// `CYCLE800(...)`/`CYCLE800()`).
+    pub unbalanced_workplane_count: usize,
+    /// `true` when spindle start (`M03`/`M04`) remained active at program end without `M05`.
+    pub missing_spindle_stop: bool,
+    /// `true` when coolant start (`M08`/`M07`) remained active at program end without `M09`.
+    pub missing_coolant_off: bool,
+    /// Human-readable descriptions of every detected safety violation.
+    pub warnings: Vec<String>,
+    /// `true` when zero safety violations were detected.
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LintMotion {
+    Rapid,
+    Linear,
+    ArcCw,
+    ArcCcw,
+    Drill,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModalMotion {
     Rapid,
@@ -67,49 +103,13 @@ pub fn post_process_gcode(program: &CamProgram, dialect: PostDialect) -> Result<
     program.validate()?;
 
     let mut out = String::with_capacity(4096);
-    let safe_name = sanitize_comment(&program.name);
-
-    // Program framing and header.
-    writeln!(out, "%").map_err(fmt_err)?;
-    match dialect {
-        PostDialect::Fanuc => {
-            writeln!(out, "O{:04} ({safe_name})", program.program_number % 10_000)
-                .map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", program.wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
-            writeln!(out, "G90").map_err(fmt_err)?;
-        }
-        PostDialect::Haas => {
-            writeln!(
-                out,
-                "O{:05} ({safe_name})",
-                program.program_number % 100_000
-            )
-            .map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", program.wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-        PostDialect::Siemens => {
-            writeln!(out, "; PROGRAM O{:04} {safe_name}", program.program_number)
-                .map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", program.wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
-        }
-        PostDialect::Grbl => {
-            writeln!(out, "({safe_name})").map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 {}", program.wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-        PostDialect::LinuxCnc => {
-            writeln!(out, "({safe_name})").map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", program.wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-    }
+    emit_program_header(
+        &mut out,
+        program.program_number,
+        &program.name,
+        &program.wcs,
+        dialect,
+    )?;
 
     let mut active_plane = MachiningPlane::Xy;
 
@@ -125,181 +125,11 @@ pub fn post_process_gcode(program: &CamProgram, dialect: PostDialect) -> Result<
             active_plane = op.plane;
         }
 
-        // Tool change and length offset.
-        match dialect {
-            PostDialect::Fanuc | PostDialect::Haas | PostDialect::LinuxCnc => {
-                writeln!(out, "T{:02} M06", op.tool.id).map_err(fmt_err)?;
-                if op.plane == MachiningPlane::Xy {
-                    writeln!(out, "G43 H{:02}", op.tool.id).map_err(fmt_err)?;
-                }
-            }
-            PostDialect::Siemens => {
-                writeln!(out, "T{} D1", op.tool.id).map_err(fmt_err)?;
-                writeln!(out, "M06").map_err(fmt_err)?;
-            }
-            PostDialect::Grbl => {
-                writeln!(out, "T{} M06", op.tool.id).map_err(fmt_err)?;
-            }
-        }
-
-        // Spindle and coolant start.
-        writeln!(out, "S{} M03", fmt_finite(op.tool.rpm.round(), 0)?).map_err(fmt_err)?;
-        if op.coolant {
-            writeln!(out, "M08").map_err(fmt_err)?;
-        }
-
-        let mut in_drill_cycle = false;
-        let mut active_motion: Option<ModalMotion> = None;
-        let mut active_feed: Option<f64> = None;
-
-        for mv in &op.moves {
-            let is_drill = matches!(mv, ToolMove::DrillCycle { .. });
-            if in_drill_cycle && !is_drill {
-                writeln!(out, "G80").map_err(fmt_err)?;
-                in_drill_cycle = false;
-                active_motion = None;
-            }
-
-            match *mv {
-                ToolMove::Rapid { target, axis } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::Rapid,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        None,
-                        None,
-                        axis,
-                    )?;
-                }
-                ToolMove::Linear {
-                    target,
-                    feed_mm_min,
-                    axis,
-                } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::Linear,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        None,
-                        Some(feed_mm_min),
-                        axis,
-                    )?;
-                }
-                ToolMove::ArcCw {
-                    target,
-                    center_offset,
-                    feed_mm_min,
-                    axis,
-                } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::ArcCw,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        Some(center_offset),
-                        Some(feed_mm_min),
-                        axis,
-                    )?;
-                }
-                ToolMove::ArcCcw {
-                    target,
-                    center_offset,
-                    feed_mm_min,
-                    axis,
-                } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::ArcCcw,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        Some(center_offset),
-                        Some(feed_mm_min),
-                        axis,
-                    )?;
-                }
-                ToolMove::DrillCycle {
-                    x,
-                    y,
-                    z_bottom,
-                    retract_z,
-                    peck_depth_mm,
-                    feed_mm_min,
-                    ..
-                } => {
-                    if dialect == PostDialect::Grbl {
-                        // Grbl does not implement G81/G83 canned cycles: expand to G00/G01.
-                        emit_expanded_drill(
-                            &mut out,
-                            x,
-                            y,
-                            z_bottom,
-                            retract_z,
-                            peck_depth_mm,
-                            feed_mm_min,
-                            &mut active_motion,
-                            &mut active_feed,
-                        )?;
-                    } else {
-                        let cycle_code = if peck_depth_mm.is_some() {
-                            "G83"
-                        } else {
-                            "G81"
-                        };
-                        write!(
-                            out,
-                            "{cycle_code} G98 X{} Y{} Z{} R{}",
-                            fmt_finite(x, 3)?,
-                            fmt_finite(y, 3)?,
-                            fmt_finite(z_bottom, 3)?,
-                            fmt_finite(retract_z, 3)?
-                        )
-                        .map_err(fmt_err)?;
-                        if let Some(q) = peck_depth_mm {
-                            write!(out, " Q{}", fmt_finite(q, 3)?).map_err(fmt_err)?;
-                        }
-                        writeln!(out, " F{}", fmt_finite(feed_mm_min, 1)?).map_err(fmt_err)?;
-                        in_drill_cycle = true;
-                        active_motion = None;
-                        active_feed = Some(feed_mm_min);
-                    }
-                }
-            }
-        }
-
-        if in_drill_cycle {
-            writeln!(out, "G80").map_err(fmt_err)?;
-        }
-        if op.coolant {
-            writeln!(out, "M09").map_err(fmt_err)?;
-        }
-        writeln!(out, "M05").map_err(fmt_err)?;
+        emit_tool_change(&mut out, op, dialect)?;
+        emit_operation_body(&mut out, op, dialect)?;
     }
 
-    // Program safe retract and end.
-    match dialect {
-        PostDialect::Fanuc => {
-            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
-            writeln!(out, "G90").map_err(fmt_err)?;
-        }
-        PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-        PostDialect::Siemens => {
-            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
-        }
-    }
-    writeln!(out, "M30").map_err(fmt_err)?;
-    writeln!(out, "%").map_err(fmt_err)?;
+    emit_program_footer(&mut out, dialect)?;
 
     Ok(out)
 }
@@ -325,41 +155,7 @@ pub fn post_process_indexed_gcode(
     }
 
     let mut out = String::with_capacity(4096);
-    let safe_name = sanitize_comment(name);
-
-    writeln!(out, "%").map_err(fmt_err)?;
-    match dialect {
-        PostDialect::Fanuc => {
-            writeln!(out, "O{:04} ({safe_name})", program_number % 10_000).map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
-            writeln!(out, "G90").map_err(fmt_err)?;
-        }
-        PostDialect::Haas => {
-            writeln!(out, "O{:05} ({safe_name})", program_number % 100_000).map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-        PostDialect::Siemens => {
-            writeln!(out, "; PROGRAM O{:04} {safe_name}", program_number).map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
-        }
-        PostDialect::Grbl => {
-            writeln!(out, "({safe_name})").map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 {}", wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-        PostDialect::LinuxCnc => {
-            writeln!(out, "({safe_name})").map_err(fmt_err)?;
-            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
-            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-    }
+    emit_program_header(&mut out, program_number, name, wcs, dialect)?;
 
     for indexed_op in operations {
         let wp = &indexed_op.workplane;
@@ -375,34 +171,8 @@ pub fn post_process_indexed_gcode(
             }
         }
 
-        // Safe machine retract before rotary indexing.
-        match dialect {
-            PostDialect::Fanuc => {
-                writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
-                writeln!(out, "G90").map_err(fmt_err)?;
-            }
-            PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
-                writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-            }
-            PostDialect::Siemens => {
-                writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
-            }
-        }
-
-        // Tool change and length offset.
-        match dialect {
-            PostDialect::Fanuc | PostDialect::Haas | PostDialect::LinuxCnc => {
-                writeln!(out, "T{:02} M06", op.tool.id).map_err(fmt_err)?;
-                writeln!(out, "G43 H{:02}", op.tool.id).map_err(fmt_err)?;
-            }
-            PostDialect::Siemens => {
-                writeln!(out, "T{} D1", op.tool.id).map_err(fmt_err)?;
-                writeln!(out, "M06").map_err(fmt_err)?;
-            }
-            PostDialect::Grbl => {
-                writeln!(out, "T{} M06", op.tool.id).map_err(fmt_err)?;
-            }
-        }
+        emit_safe_retract(&mut out, dialect)?;
+        emit_tool_change(&mut out, op, dialect)?;
 
         // Indexed 3+2 tilted working plane activation and rotary positioning.
         let tilted = wp.is_tilted();
@@ -496,146 +266,7 @@ pub fn post_process_indexed_gcode(
             }
         }
 
-        // Spindle and coolant start.
-        writeln!(out, "S{} M03", fmt_finite(op.tool.rpm.round(), 0)?).map_err(fmt_err)?;
-        if op.coolant {
-            writeln!(out, "M08").map_err(fmt_err)?;
-        }
-
-        let mut in_drill_cycle = false;
-        let mut active_motion: Option<ModalMotion> = None;
-        let mut active_feed: Option<f64> = None;
-
-        for mv in &op.moves {
-            let is_drill = matches!(mv, ToolMove::DrillCycle { .. });
-            if in_drill_cycle && !is_drill {
-                writeln!(out, "G80").map_err(fmt_err)?;
-                in_drill_cycle = false;
-                active_motion = None;
-            }
-
-            match *mv {
-                ToolMove::Rapid { target, axis } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::Rapid,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        None,
-                        None,
-                        axis,
-                    )?;
-                }
-                ToolMove::Linear {
-                    target,
-                    feed_mm_min,
-                    axis,
-                } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::Linear,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        None,
-                        Some(feed_mm_min),
-                        axis,
-                    )?;
-                }
-                ToolMove::ArcCw {
-                    target,
-                    center_offset,
-                    feed_mm_min,
-                    axis,
-                } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::ArcCw,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        Some(center_offset),
-                        Some(feed_mm_min),
-                        axis,
-                    )?;
-                }
-                ToolMove::ArcCcw {
-                    target,
-                    center_offset,
-                    feed_mm_min,
-                    axis,
-                } => {
-                    emit_motion_line(
-                        &mut out,
-                        ModalMotion::ArcCcw,
-                        &mut active_motion,
-                        &mut active_feed,
-                        op.plane,
-                        target,
-                        Some(center_offset),
-                        Some(feed_mm_min),
-                        axis,
-                    )?;
-                }
-                ToolMove::DrillCycle {
-                    x,
-                    y,
-                    z_bottom,
-                    retract_z,
-                    peck_depth_mm,
-                    feed_mm_min,
-                    ..
-                } => {
-                    if dialect == PostDialect::Grbl {
-                        emit_expanded_drill(
-                            &mut out,
-                            x,
-                            y,
-                            z_bottom,
-                            retract_z,
-                            peck_depth_mm,
-                            feed_mm_min,
-                            &mut active_motion,
-                            &mut active_feed,
-                        )?;
-                    } else {
-                        let cycle_code = if peck_depth_mm.is_some() {
-                            "G83"
-                        } else {
-                            "G81"
-                        };
-                        write!(
-                            out,
-                            "{cycle_code} G98 X{} Y{} Z{} R{}",
-                            fmt_finite(x, 3)?,
-                            fmt_finite(y, 3)?,
-                            fmt_finite(z_bottom, 3)?,
-                            fmt_finite(retract_z, 3)?
-                        )
-                        .map_err(fmt_err)?;
-                        if let Some(q) = peck_depth_mm {
-                            write!(out, " Q{}", fmt_finite(q, 3)?).map_err(fmt_err)?;
-                        }
-                        writeln!(out, " F{}", fmt_finite(feed_mm_min, 1)?).map_err(fmt_err)?;
-                        in_drill_cycle = true;
-                        active_motion = None;
-                        active_feed = Some(feed_mm_min);
-                    }
-                }
-            }
-        }
-
-        if in_drill_cycle {
-            writeln!(out, "G80").map_err(fmt_err)?;
-        }
-        if op.coolant {
-            writeln!(out, "M09").map_err(fmt_err)?;
-        }
-        writeln!(out, "M05").map_err(fmt_err)?;
+        emit_operation_body(&mut out, op, dialect)?;
 
         if tilted {
             match dialect {
@@ -654,20 +285,7 @@ pub fn post_process_indexed_gcode(
         }
     }
 
-    match dialect {
-        PostDialect::Fanuc => {
-            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
-            writeln!(out, "G90").map_err(fmt_err)?;
-        }
-        PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
-            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
-        }
-        PostDialect::Siemens => {
-            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
-        }
-    }
-    writeln!(out, "M30").map_err(fmt_err)?;
-    writeln!(out, "%").map_err(fmt_err)?;
+    emit_program_footer(&mut out, dialect)?;
 
     Ok(out)
 }
@@ -762,6 +380,564 @@ pub fn validate_gcode(gcode: &str) -> Result<GcodeSummary, CamError> {
         has_program_end,
         has_safe_retract,
     })
+}
+
+/// Validates G-code syntax via [`validate_gcode`] and audits modal safety rules across rapid
+/// heights (`min_rapid_z_mm`, exempting `G28`/`G53`/`SUPA`), spindle-on cutting, safe retracts
+/// prior to 3+2 indexing, balanced `G68.2`/`G69` and `CYCLE800(...)`/`CYCLE800()` blocks, and
+/// `M05`/`M09` shutdown before program end.
+pub fn lint_gcode_safety(
+    gcode: &str,
+    min_rapid_z_mm: f64,
+    expect_indexed_planes: bool,
+) -> Result<GcodeLintReport, CamError> {
+    check_finite(min_rapid_z_mm, "lint.min_rapid_z_mm")?;
+    let summary = validate_gcode(gcode)?;
+
+    let mut min_observed_rapid_z_mm: Option<f64> = None;
+    let mut low_rapid_count = 0_usize;
+    let mut spindle_off_cut_count = 0_usize;
+    let mut missing_safe_retract_before_index_count = 0_usize;
+    let mut unbalanced_workplane_count = 0_usize;
+    let mut missing_spindle_stop = false;
+    let mut missing_coolant_off = false;
+    let mut warnings = Vec::new();
+
+    let mut spindle_on = false;
+    let mut coolant_on = false;
+    let mut modal_motion: Option<LintMotion> = None;
+    let mut incremental_mode = false;
+    let mut canned_retract_to_r = false;
+    let mut current_z: Option<f64> = None;
+    let mut safe_retract_armed = false;
+    let mut g68_depth = 0_usize;
+    let mut cycle800_depth = 0_usize;
+    let mut ended_with_program_end = false;
+
+    for (line_idx, raw_line) in gcode.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line == "%" || line.starts_with(';') || line.starts_with('(') {
+            continue;
+        }
+
+        // Inspect raw line BEFORE strip_comments to distinguish CYCLE800(...) from CYCLE800().
+        let raw_no_semicolon = strip_semicolon_outside_quotes_and_parens(line);
+        if let Some(is_activate) = detect_cycle800(raw_no_semicolon) {
+            if is_activate {
+                if !safe_retract_armed {
+                    missing_safe_retract_before_index_count += 1;
+                    warnings.push(format!(
+                        "line {line_no}: CYCLE800 activation without preceding safe machine retract (G28/G53/SUPA)"
+                    ));
+                }
+                if cycle800_depth > 0 {
+                    unbalanced_workplane_count += 1;
+                    warnings.push(format!(
+                        "line {line_no}: duplicate CYCLE800(...) activation without prior CYCLE800()"
+                    ));
+                } else {
+                    cycle800_depth = 1;
+                }
+            } else if cycle800_depth == 0 {
+                unbalanced_workplane_count += 1;
+                warnings.push(format!(
+                    "line {line_no}: CYCLE800() cancel without active CYCLE800(...)"
+                ));
+            } else {
+                cycle800_depth -= 1;
+            }
+        }
+
+        let code_part = strip_comments(line);
+        let mut has_safe_retract_cmd = false;
+        let mut has_non_motion_g = false;
+        let mut has_g68_2 = false;
+        let mut has_g69 = false;
+        let mut has_g80 = false;
+        let mut has_program_end_cmd = false;
+        let mut has_x = false;
+        let mut has_y = false;
+        let mut has_z = false;
+        let mut z_val: Option<f64> = None;
+        let mut r_val: Option<f64> = None;
+        let mut has_rotary = false;
+        let mut has_arc_ijk = false;
+
+        for token in code_part.split_whitespace() {
+            if token == "SUPA" {
+                has_safe_retract_cmd = true;
+                continue;
+            }
+            if token == "CYCLE800" {
+                has_non_motion_g = true;
+                continue;
+            }
+            let Some(letter) = token.chars().next() else {
+                continue;
+            };
+            let Ok(val) = token[letter.len_utf8()..].parse::<f64>() else {
+                continue;
+            };
+            match letter {
+                'G' => {
+                    if (val - 0.0).abs() < 1.0e-6 {
+                        modal_motion = Some(LintMotion::Rapid);
+                    } else if (val - 1.0).abs() < 1.0e-6 {
+                        modal_motion = Some(LintMotion::Linear);
+                    } else if (val - 2.0).abs() < 1.0e-6 {
+                        modal_motion = Some(LintMotion::ArcCw);
+                    } else if (val - 3.0).abs() < 1.0e-6 {
+                        modal_motion = Some(LintMotion::ArcCcw);
+                    } else if (val - 81.0).abs() < 1.0e-6 || (val - 83.0).abs() < 1.0e-6 {
+                        modal_motion = Some(LintMotion::Drill);
+                    } else if (val - 80.0).abs() < 1.0e-6 {
+                        modal_motion = None;
+                        has_g80 = true;
+                    } else if (val - 28.0).abs() < 1.0e-6 || (val - 53.0).abs() < 1.0e-6 {
+                        has_safe_retract_cmd = true;
+                    } else if (val - 68.2).abs() < 1.0e-6 {
+                        has_g68_2 = true;
+                        has_non_motion_g = true;
+                    } else if (val - 69.0).abs() < 1.0e-6 {
+                        has_g69 = true;
+                        has_non_motion_g = true;
+                    } else if (val - 10.0).abs() < 1.0e-6
+                        || (val - 43.0).abs() < 1.0e-6
+                        || (val - 92.0).abs() < 1.0e-6
+                        || (val - 4.0).abs() < 1.0e-6
+                        || (val - 53.1).abs() < 1.0e-6
+                    {
+                        has_non_motion_g = true;
+                    } else if (val - 90.0).abs() < 1.0e-6 {
+                        incremental_mode = false;
+                    } else if (val - 91.0).abs() < 1.0e-6 {
+                        incremental_mode = true;
+                    } else if (val - 98.0).abs() < 1.0e-6 {
+                        canned_retract_to_r = false;
+                    } else if (val - 99.0).abs() < 1.0e-6 {
+                        canned_retract_to_r = true;
+                    }
+                }
+                'M' => {
+                    if (val - 3.0).abs() < 1.0e-6 || (val - 4.0).abs() < 1.0e-6 {
+                        spindle_on = true;
+                    } else if (val - 5.0).abs() < 1.0e-6 {
+                        spindle_on = false;
+                    } else if (val - 7.0).abs() < 1.0e-6 || (val - 8.0).abs() < 1.0e-6 {
+                        coolant_on = true;
+                    } else if (val - 9.0).abs() < 1.0e-6 {
+                        coolant_on = false;
+                    } else if (val - 30.0).abs() < 1.0e-6 || (val - 2.0).abs() < 1.0e-6 {
+                        has_program_end_cmd = true;
+                    }
+                }
+                'X' => has_x = true,
+                'Y' => has_y = true,
+                'Z' => {
+                    has_z = true;
+                    z_val = Some(val);
+                }
+                'R' => r_val = Some(val),
+                'A' | 'B' | 'C' => has_rotary = true,
+                'I' | 'J' | 'K' => has_arc_ijk = true,
+                _ => {}
+            }
+        }
+
+        if has_safe_retract_cmd {
+            safe_retract_armed = true;
+            current_z = None;
+        }
+
+        if has_g68_2 {
+            if !safe_retract_armed {
+                missing_safe_retract_before_index_count += 1;
+                warnings.push(format!(
+                    "line {line_no}: G68.2 activation without preceding safe machine retract (G28/G53/SUPA)"
+                ));
+            }
+            if g68_depth > 0 {
+                unbalanced_workplane_count += 1;
+                warnings.push(format!(
+                    "line {line_no}: duplicate G68.2 activation without prior G69"
+                ));
+            } else {
+                g68_depth = 1;
+            }
+        }
+
+        if has_g69 {
+            if g68_depth == 0 {
+                unbalanced_workplane_count += 1;
+                warnings.push(format!("line {line_no}: G69 cancel without active G68.2"));
+            } else {
+                g68_depth -= 1;
+            }
+        }
+
+        let has_xyz = has_x || has_y || has_z;
+        let has_motion_coords = has_xyz || has_rotary || has_arc_ijk;
+        if !has_safe_retract_cmd && !has_non_motion_g && !has_g80 && has_motion_coords {
+            match modal_motion {
+                Some(LintMotion::Rapid) => {
+                    if has_rotary && expect_indexed_planes && !safe_retract_armed {
+                        missing_safe_retract_before_index_count += 1;
+                        warnings.push(format!(
+                            "line {line_no}: rotary G00 index without preceding safe machine retract (G28/G53/SUPA)"
+                        ));
+                    }
+                    if has_xyz && !incremental_mode {
+                        safe_retract_armed = false;
+                        if let Some(z) = z_val {
+                            min_observed_rapid_z_mm =
+                                Some(min_observed_rapid_z_mm.map_or(z, |m| m.min(z)));
+                            if z < min_rapid_z_mm - 1.0e-9 {
+                                low_rapid_count += 1;
+                                warnings.push(format!(
+                                    "line {line_no}: rapid G00 Z{z:.3} below min_rapid_z_mm ({min_rapid_z_mm:.3})"
+                                ));
+                            }
+                            current_z = Some(z);
+                        } else if let Some(cur_z) = current_z {
+                            min_observed_rapid_z_mm =
+                                Some(min_observed_rapid_z_mm.map_or(cur_z, |m| m.min(cur_z)));
+                            if cur_z < min_rapid_z_mm - 1.0e-9 {
+                                low_rapid_count += 1;
+                                warnings.push(format!(
+                                    "line {line_no}: lateral G00 XY rapid at modal Z{cur_z:.3} below min_rapid_z_mm ({min_rapid_z_mm:.3})"
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(LintMotion::Linear | LintMotion::ArcCw | LintMotion::ArcCcw) => {
+                    safe_retract_armed = false;
+                    if !spindle_on {
+                        spindle_off_cut_count += 1;
+                        warnings.push(format!(
+                            "line {line_no}: cutting move executed with spindle off"
+                        ));
+                    }
+                    if !incremental_mode && let Some(z) = z_val {
+                        current_z = Some(z);
+                    }
+                }
+                Some(LintMotion::Drill) => {
+                    safe_retract_armed = false;
+                    if !spindle_on {
+                        spindle_off_cut_count += 1;
+                        warnings.push(format!(
+                            "line {line_no}: canned drill cycle executed with spindle off"
+                        ));
+                    }
+                    if !incremental_mode {
+                        if canned_retract_to_r {
+                            if let Some(r) = r_val {
+                                current_z = Some(r);
+                            }
+                        } else {
+                            current_z = match (current_z, r_val) {
+                                (Some(iz), Some(r)) => Some(iz.max(r)),
+                                (Some(iz), None) => Some(iz),
+                                (None, Some(r)) => Some(r),
+                                (None, None) => None,
+                            };
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if has_program_end_cmd {
+            ended_with_program_end = true;
+            if spindle_on {
+                missing_spindle_stop = true;
+                warnings.push(format!(
+                    "line {line_no}: program end reached with spindle still on (missing M05)"
+                ));
+            }
+            if coolant_on {
+                missing_coolant_off = true;
+                warnings.push(format!(
+                    "line {line_no}: program end reached with coolant still on (missing M09)"
+                ));
+            }
+            break;
+        }
+    }
+
+    if !ended_with_program_end {
+        if spindle_on {
+            missing_spindle_stop = true;
+            warnings.push("program ended with spindle still on (missing M05)".to_string());
+        }
+        if coolant_on {
+            missing_coolant_off = true;
+            warnings.push("program ended with coolant still on (missing M09)".to_string());
+        }
+    }
+    if g68_depth > 0 {
+        unbalanced_workplane_count += g68_depth;
+        warnings.push("unbalanced G68.2 without matching G69 cancel".to_string());
+    }
+    if cycle800_depth > 0 {
+        unbalanced_workplane_count += cycle800_depth;
+        warnings.push("unbalanced CYCLE800(...) without matching CYCLE800() cancel".to_string());
+    }
+
+    let passed = low_rapid_count == 0
+        && spindle_off_cut_count == 0
+        && missing_safe_retract_before_index_count == 0
+        && unbalanced_workplane_count == 0
+        && !missing_spindle_stop
+        && !missing_coolant_off;
+
+    Ok(GcodeLintReport {
+        summary,
+        min_observed_rapid_z_mm,
+        low_rapid_count,
+        spindle_off_cut_count,
+        missing_safe_retract_before_index_count,
+        unbalanced_workplane_count,
+        missing_spindle_stop,
+        missing_coolant_off,
+        warnings,
+        passed,
+    })
+}
+
+fn emit_safe_retract(out: &mut String, dialect: PostDialect) -> Result<(), CamError> {
+    match dialect {
+        PostDialect::Fanuc => {
+            writeln!(out, "G28 G91 Z0.000").map_err(fmt_err)?;
+            writeln!(out, "G90").map_err(fmt_err)?;
+        }
+        PostDialect::Haas | PostDialect::Grbl | PostDialect::LinuxCnc => {
+            writeln!(out, "G53 G00 Z0.000").map_err(fmt_err)?;
+        }
+        PostDialect::Siemens => {
+            writeln!(out, "SUPA G00 Z0.000 D0").map_err(fmt_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_program_header(
+    out: &mut String,
+    program_number: u32,
+    name: &str,
+    wcs: &WorkCoordinateSystem,
+    dialect: PostDialect,
+) -> Result<(), CamError> {
+    let safe_name = sanitize_comment(name);
+    writeln!(out, "%").map_err(fmt_err)?;
+    match dialect {
+        PostDialect::Fanuc => {
+            writeln!(out, "O{:04} ({safe_name})", program_number % 10_000).map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+        }
+        PostDialect::Haas => {
+            writeln!(out, "O{:05} ({safe_name})", program_number % 100_000).map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+        }
+        PostDialect::Siemens => {
+            writeln!(out, "; PROGRAM O{program_number:04} {safe_name}").map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+        }
+        PostDialect::Grbl => {
+            writeln!(out, "({safe_name})").map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 {}", wcs.offset.gcode()).map_err(fmt_err)?;
+        }
+        PostDialect::LinuxCnc => {
+            writeln!(out, "({safe_name})").map_err(fmt_err)?;
+            writeln!(out, "G90 G21 G17 G40 G49 G80").map_err(fmt_err)?;
+            writeln!(out, "{}", wcs.offset.gcode()).map_err(fmt_err)?;
+        }
+    }
+    emit_safe_retract(out, dialect)
+}
+
+fn emit_program_footer(out: &mut String, dialect: PostDialect) -> Result<(), CamError> {
+    emit_safe_retract(out, dialect)?;
+    writeln!(out, "M30").map_err(fmt_err)?;
+    writeln!(out, "%").map_err(fmt_err)?;
+    Ok(())
+}
+
+fn emit_tool_change(
+    out: &mut String,
+    op: &ToolpathOperation,
+    dialect: PostDialect,
+) -> Result<(), CamError> {
+    match dialect {
+        PostDialect::Fanuc | PostDialect::Haas | PostDialect::LinuxCnc => {
+            writeln!(out, "T{:02} M06", op.tool.id).map_err(fmt_err)?;
+            if op.plane == MachiningPlane::Xy {
+                writeln!(out, "G43 H{:02}", op.tool.id).map_err(fmt_err)?;
+            }
+        }
+        PostDialect::Siemens => {
+            writeln!(out, "T{} D1", op.tool.id).map_err(fmt_err)?;
+            writeln!(out, "M06").map_err(fmt_err)?;
+        }
+        PostDialect::Grbl => {
+            writeln!(out, "T{} M06", op.tool.id).map_err(fmt_err)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_operation_body(
+    out: &mut String,
+    op: &ToolpathOperation,
+    dialect: PostDialect,
+) -> Result<(), CamError> {
+    writeln!(out, "S{} M03", fmt_finite(op.tool.rpm.round(), 0)?).map_err(fmt_err)?;
+    if op.coolant {
+        writeln!(out, "M08").map_err(fmt_err)?;
+    }
+
+    let mut in_drill_cycle = false;
+    let mut active_motion: Option<ModalMotion> = None;
+    let mut active_feed: Option<f64> = None;
+
+    for mv in &op.moves {
+        let is_drill = matches!(mv, ToolMove::DrillCycle { .. });
+        if in_drill_cycle && !is_drill {
+            writeln!(out, "G80").map_err(fmt_err)?;
+            in_drill_cycle = false;
+            active_motion = None;
+        }
+
+        match *mv {
+            ToolMove::Rapid { target, axis } => {
+                emit_motion_line(
+                    out,
+                    ModalMotion::Rapid,
+                    &mut active_motion,
+                    &mut active_feed,
+                    op.plane,
+                    target,
+                    None,
+                    None,
+                    axis,
+                )?;
+            }
+            ToolMove::Linear {
+                target,
+                feed_mm_min,
+                axis,
+            } => {
+                emit_motion_line(
+                    out,
+                    ModalMotion::Linear,
+                    &mut active_motion,
+                    &mut active_feed,
+                    op.plane,
+                    target,
+                    None,
+                    Some(feed_mm_min),
+                    axis,
+                )?;
+            }
+            ToolMove::ArcCw {
+                target,
+                center_offset,
+                feed_mm_min,
+                axis,
+            } => {
+                emit_motion_line(
+                    out,
+                    ModalMotion::ArcCw,
+                    &mut active_motion,
+                    &mut active_feed,
+                    op.plane,
+                    target,
+                    Some(center_offset),
+                    Some(feed_mm_min),
+                    axis,
+                )?;
+            }
+            ToolMove::ArcCcw {
+                target,
+                center_offset,
+                feed_mm_min,
+                axis,
+            } => {
+                emit_motion_line(
+                    out,
+                    ModalMotion::ArcCcw,
+                    &mut active_motion,
+                    &mut active_feed,
+                    op.plane,
+                    target,
+                    Some(center_offset),
+                    Some(feed_mm_min),
+                    axis,
+                )?;
+            }
+            ToolMove::DrillCycle {
+                x,
+                y,
+                z_bottom,
+                retract_z,
+                peck_depth_mm,
+                feed_mm_min,
+                ..
+            } => {
+                if dialect == PostDialect::Grbl {
+                    // Grbl does not implement G81/G83 canned cycles: expand to G00/G01.
+                    emit_expanded_drill(
+                        out,
+                        x,
+                        y,
+                        z_bottom,
+                        retract_z,
+                        peck_depth_mm,
+                        feed_mm_min,
+                        &mut active_motion,
+                        &mut active_feed,
+                    )?;
+                } else {
+                    let cycle_code = if peck_depth_mm.is_some() {
+                        "G83"
+                    } else {
+                        "G81"
+                    };
+                    write!(
+                        out,
+                        "{cycle_code} G98 X{} Y{} Z{} R{}",
+                        fmt_finite(x, 3)?,
+                        fmt_finite(y, 3)?,
+                        fmt_finite(z_bottom, 3)?,
+                        fmt_finite(retract_z, 3)?
+                    )
+                    .map_err(fmt_err)?;
+                    if let Some(q) = peck_depth_mm {
+                        write!(out, " Q{}", fmt_finite(q, 3)?).map_err(fmt_err)?;
+                    }
+                    writeln!(out, " F{}", fmt_finite(feed_mm_min, 1)?).map_err(fmt_err)?;
+                    in_drill_cycle = true;
+                    active_motion = None;
+                    active_feed = Some(feed_mm_min);
+                }
+            }
+        }
+    }
+
+    if in_drill_cycle {
+        writeln!(out, "G80").map_err(fmt_err)?;
+    }
+    if op.coolant {
+        writeln!(out, "M09").map_err(fmt_err)?;
+    }
+    writeln!(out, "M05").map_err(fmt_err)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -941,6 +1117,62 @@ fn sanitize_comment(s: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+fn strip_semicolon_outside_quotes_and_parens(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut paren_depth = 0_usize;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' if paren_depth == 0 => in_quotes = !in_quotes,
+            '(' if !in_quotes => paren_depth += 1,
+            ')' if !in_quotes && paren_depth > 0 => paren_depth -= 1,
+            ';' if !in_quotes && paren_depth == 0 => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn detect_cycle800(line: &str) -> Option<bool> {
+    let bytes = line.as_bytes();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut depth = 1_usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if !line.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        if line[i..].starts_with("CYCLE800(") {
+            let start = i + "CYCLE800(".len();
+            let mut j = start;
+            let mut in_quotes = false;
+            while j < bytes.len() {
+                if bytes[j] == b'"' {
+                    in_quotes = !in_quotes;
+                } else if bytes[j] == b')' && !in_quotes {
+                    let inner = line[start..j].trim();
+                    return Some(!inner.is_empty());
+                }
+                j += 1;
+            }
+            return Some(true);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn strip_comments(line: &str) -> String {

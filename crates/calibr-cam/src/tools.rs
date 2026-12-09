@@ -39,6 +39,12 @@ pub struct ToolSpec {
     pub flute_length_mm: f64,
     /// Corner or nose radius in millimeters (`>= 0`).
     pub corner_radius_mm: f64,
+    /// Non-cutting cylindrical shank diameter above the flutes in millimeters (`> 0`).
+    #[serde(default)]
+    pub shank_diameter_mm: f64,
+    /// Total tool stickout length from tip to holder nose in millimeters (`>= flute_length_mm`).
+    #[serde(default)]
+    pub stickout_mm: f64,
     /// Tool holder body outer diameter in millimeters (`>= diameter_mm`).
     pub holder_diameter_mm: f64,
     /// Nominal spindle speed in revolutions per minute (`> 0`).
@@ -65,6 +71,8 @@ impl ToolSpec {
             diameter_mm,
             flute_length_mm,
             corner_radius_mm: 0.0,
+            shank_diameter_mm: diameter_mm,
+            stickout_mm: (flute_length_mm * 1.5).max(flute_length_mm + 10.0),
             holder_diameter_mm: (diameter_mm * 2.5).max(20.0),
             rpm,
             feed_mm_min,
@@ -87,6 +95,8 @@ impl ToolSpec {
             diameter_mm,
             flute_length_mm,
             corner_radius_mm: 0.5 * diameter_mm,
+            shank_diameter_mm: diameter_mm,
+            stickout_mm: (flute_length_mm * 1.5).max(flute_length_mm + 10.0),
             holder_diameter_mm: (diameter_mm * 2.5).max(20.0),
             rpm,
             feed_mm_min,
@@ -110,6 +120,8 @@ impl ToolSpec {
             diameter_mm,
             flute_length_mm,
             corner_radius_mm,
+            shank_diameter_mm: diameter_mm,
+            stickout_mm: (flute_length_mm * 1.5).max(flute_length_mm + 10.0),
             holder_diameter_mm: (diameter_mm * 2.5).max(20.0),
             rpm,
             feed_mm_min,
@@ -131,6 +143,8 @@ impl ToolSpec {
             diameter_mm,
             flute_length_mm,
             corner_radius_mm: 0.0,
+            shank_diameter_mm: diameter_mm,
+            stickout_mm: (flute_length_mm * 1.5).max(flute_length_mm + 10.0),
             holder_diameter_mm: (diameter_mm * 2.5).max(16.0),
             rpm,
             feed_mm_min: plunge_mm_min,
@@ -146,11 +160,28 @@ impl ToolSpec {
             diameter_mm: 2.0 * nose_radius_mm,
             flute_length_mm: 12.0,
             corner_radius_mm: nose_radius_mm,
+            shank_diameter_mm: 2.0 * nose_radius_mm,
+            stickout_mm: 22.0,
             holder_diameter_mm: 20.0,
             rpm,
             feed_mm_min,
             plunge_mm_min: feed_mm_min,
         }
+    }
+
+    /// Sets the non-cutting shank diameter and total tool stickout length in millimeters.
+    #[must_use]
+    pub fn with_shank_and_stickout(mut self, shank_diameter_mm: f64, stickout_mm: f64) -> Self {
+        self.shank_diameter_mm = shank_diameter_mm;
+        self.stickout_mm = stickout_mm;
+        self
+    }
+
+    /// Sets the tool holder body outer diameter in millimeters.
+    #[must_use]
+    pub fn with_holder_diameter(mut self, holder_diameter_mm: f64) -> Self {
+        self.holder_diameter_mm = holder_diameter_mm;
+        self
     }
 
     /// Cutting radius in millimeters (`0.5 * diameter_mm`).
@@ -168,12 +199,20 @@ impl ToolSpec {
         check_positive(self.diameter_mm, "diameter_mm")?;
         check_positive(self.flute_length_mm, "flute_length_mm")?;
         check_non_negative(self.corner_radius_mm, "corner_radius_mm")?;
+        check_positive(self.shank_diameter_mm, "shank_diameter_mm")?;
+        check_positive(self.stickout_mm, "stickout_mm")?;
         check_positive(self.holder_diameter_mm, "holder_diameter_mm")?;
         check_positive(self.rpm, "rpm")?;
         check_positive(self.feed_mm_min, "feed_mm_min")?;
         check_positive(self.plunge_mm_min, "plunge_mm_min")?;
 
         let r = self.radius_mm();
+        if self.stickout_mm + 1.0e-9 < self.flute_length_mm {
+            return Err(CamError::InvalidParameter(format!(
+                "stickout_mm ({}) must be >= flute_length_mm ({})",
+                self.stickout_mm, self.flute_length_mm
+            )));
+        }
         if self.holder_diameter_mm + 1.0e-9 < self.diameter_mm {
             return Err(CamError::InvalidParameter(format!(
                 "holder_diameter_mm ({}) must be >= diameter_mm ({})",

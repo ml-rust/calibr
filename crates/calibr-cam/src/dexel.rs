@@ -8,8 +8,10 @@ use numr::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    CamError, add3, check_non_negative, check_positive, cross3, dot3, norm3, scale3, sub3,
+    CamError, add3, check_non_negative, check_positive, cross3, dot3, norm3, normalize3, scale3,
+    sub3,
 };
+use crate::indexed::{IndexedOperation, IndexedWorkPlane};
 use crate::toolpath::{
     CamProgram, MachiningPlane, ToolMove, ToolpathOperation, TriangleSurface, arc_sweep_rad,
 };
@@ -114,6 +116,132 @@ impl DexelGrid {
         })
     }
 
+    /// Allocates a uniform dexel grid in the local coordinates of `workplane`, analytically
+    /// intersecting each local vertical ray against `stock`.
+    pub fn from_stock_in_workplane(
+        stock: &StockSpec,
+        workplane: &IndexedWorkPlane,
+        resolution_mm: f64,
+    ) -> Result<Self, CamError> {
+        stock.validate()?;
+        workplane.validate()?;
+        check_positive(resolution_mm, "dexel.resolution_mm")?;
+
+        let (lmin, lmax, local_geom) = match *stock {
+            StockSpec::BoxStock { min_mm, max_mm } => {
+                let mut lmin = [f64::INFINITY; 3];
+                let mut lmax = [f64::NEG_INFINITY; 3];
+                for sx in [min_mm[0], max_mm[0]] {
+                    for sy in [min_mm[1], max_mm[1]] {
+                        for sz in [min_mm[2], max_mm[2]] {
+                            let p = workplane.world_to_local_point([sx, sy, sz]);
+                            for k in 0..3 {
+                                lmin[k] = lmin[k].min(p[k]);
+                                lmax[k] = lmax[k].max(p[k]);
+                            }
+                        }
+                    }
+                }
+                (lmin, lmax, LocalStockGeom::Box { min_mm, max_mm })
+            }
+            StockSpec::CylinderStock {
+                center_mm,
+                radius_mm,
+                height_mm,
+                axis,
+            } => {
+                let c_local = workplane.world_to_local_point(center_mm);
+                let a_world = normalize3(axis, "stock.axis")?;
+                let a_local = normalize3(workplane.world_to_local_vector(a_world), "stock.axis")?;
+                let top_local = add3(c_local, scale3(a_local, height_mm));
+                let mut lmin = [0.0_f64; 3];
+                let mut lmax = [0.0_f64; 3];
+                for k in 0..3 {
+                    let radial_ext = radius_mm * (1.0 - a_local[k] * a_local[k]).max(0.0).sqrt();
+                    lmin[k] = c_local[k].min(top_local[k]) - radial_ext;
+                    lmax[k] = c_local[k].max(top_local[k]) + radial_ext;
+                }
+                (
+                    lmin,
+                    lmax,
+                    LocalStockGeom::Cylinder {
+                        c_local,
+                        a_local,
+                        radius_mm,
+                        height_mm,
+                    },
+                )
+            }
+        };
+
+        let span_x = lmax[0] - lmin[0];
+        let span_y = lmax[1] - lmin[1];
+        let nx = ((span_x / resolution_mm).ceil() as usize).max(2);
+        let ny = ((span_y / resolution_mm).ceil() as usize).max(2);
+        let dx_mm = span_x / nx as f64;
+        let dy_mm = span_y / ny as f64;
+        let total = nx * ny;
+
+        let mut z_bottom = vec![lmin[2]; total];
+        let mut initial_z_top = vec![lmin[2]; total];
+        let mut active_mask = vec![0.0_f64; total];
+
+        match local_geom {
+            LocalStockGeom::Box { min_mm, max_mm } => {
+                let ray_dir_world = workplane.tool_axis_world();
+                for iy in 0..ny {
+                    let cy = lmin[1] + (iy as f64 + 0.5) * dy_mm;
+                    for ix in 0..nx {
+                        let cx = lmin[0] + (ix as f64 + 0.5) * dx_mm;
+                        let p0_world = workplane.local_to_world_point([cx, cy, 0.0]);
+                        if let Some((z_lo, z_hi)) =
+                            ray_aabb_z_interval(p0_world, ray_dir_world, min_mm, max_mm)
+                        {
+                            let idx = iy * nx + ix;
+                            z_bottom[idx] = z_lo;
+                            initial_z_top[idx] = z_hi;
+                            active_mask[idx] = 1.0;
+                        }
+                    }
+                }
+            }
+            LocalStockGeom::Cylinder {
+                c_local,
+                a_local,
+                radius_mm,
+                height_mm,
+            } => {
+                for iy in 0..ny {
+                    let cy = lmin[1] + (iy as f64 + 0.5) * dy_mm;
+                    for ix in 0..nx {
+                        let cx = lmin[0] + (ix as f64 + 0.5) * dx_mm;
+                        if let Some((u_lo, u_hi)) = vertical_ray_tilted_cylinder_u_interval(
+                            cx, cy, c_local, a_local, radius_mm, 0.0, height_mm,
+                        ) {
+                            let idx = iy * nx + ix;
+                            z_bottom[idx] = c_local[2] + u_lo;
+                            initial_z_top[idx] = c_local[2] + u_hi;
+                            active_mask[idx] = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        let z_top = initial_z_top.clone();
+        Ok(Self {
+            origin_xy: [lmin[0], lmin[1]],
+            nx,
+            ny,
+            dx_mm,
+            dy_mm,
+            z_bottom,
+            initial_z_top,
+            z_top,
+            active_mask,
+        })
+    }
+
     /// Cell XY center coordinate in millimeters.
     pub fn cell_center_xy(&self, ix: usize, iy: usize) -> [f64; 2] {
         [
@@ -158,20 +286,24 @@ impl DexelGrid {
                     center_offset,
                     axis,
                     ..
-                } => {
-                    let start = prev_pos.unwrap_or(target);
-                    self.sweep_arc(&op.tool, start, target, center_offset, true, axis, step);
-                    prev_pos = Some(target);
-                    prev_axis = Some(axis);
                 }
-                ToolMove::ArcCcw {
+                | ToolMove::ArcCcw {
                     target,
                     center_offset,
                     axis,
                     ..
                 } => {
+                    let clockwise = matches!(mv, ToolMove::ArcCw { .. });
                     let start = prev_pos.unwrap_or(target);
-                    self.sweep_arc(&op.tool, start, target, center_offset, false, axis, step);
+                    self.sweep_arc(
+                        &op.tool,
+                        start,
+                        target,
+                        center_offset,
+                        clockwise,
+                        axis,
+                        step,
+                    );
                     prev_pos = Some(target);
                     prev_axis = Some(axis);
                 }
@@ -355,22 +487,43 @@ impl DexelGrid {
         let r = tool.radius_mm();
         let r_guard = r - 1.0e-9;
 
-        // Exact 5-axis spherical envelope for BallEndMill: pivot about ball center C = tip + R*axis.
+        let is_tilted =
+            axis[0].abs() > 1.0e-9 || axis[1].abs() > 1.0e-9 || (axis[2] - 1.0).abs() > 1.0e-9;
+
+        // Exact 5-axis spherical envelope for BallEndMill: pivot about ball center C = tip + R*axis,
+        // plus tilted cylindrical flute above the hemisphere when tilted and flute_length_mm > r.
         if tool.kind == ToolKind::BallEndMill {
             let c = add3(tip, scale3(axis, r));
             let (ix_min, ix_max, iy_min, iy_max) = self.cell_window(c[0], c[1], r);
             for iy in iy_min..=iy_max {
-                let cy = self.origin_xy[1] + (iy as f64 + 0.5) * self.dy_mm;
-                let dy = cy - c[1];
                 for ix in ix_min..=ix_max {
-                    let cx = self.origin_xy[0] + (ix as f64 + 0.5) * self.dx_mm;
+                    let [cx, cy] = self.cell_center_xy(ix, iy);
                     let dx = cx - c[0];
+                    let dy = cy - c[1];
                     let d2 = dx * dx + dy * dy;
                     if d2 <= r_guard * r_guard {
-                        let idx = iy * self.nx + ix;
                         let z_cut = c[2] - (r * r - d2).max(0.0).sqrt();
-                        if z_cut < self.z_top[idx] {
-                            self.z_top[idx] = z_cut.max(self.z_bottom[idx]);
+                        self.cut_cell(ix, iy, z_cut);
+                    }
+                }
+            }
+            if is_tilted && tool.flute_length_mm > r {
+                let flute_cyl_len = tool.flute_length_mm - r;
+                let top = add3(c, scale3(axis, flute_cyl_len));
+                let (cx_min, cx_max, cy_min, cy_max) = self.cell_window_segment(c, top, r);
+                for iy in cy_min..=cy_max {
+                    for ix in cx_min..=cx_max {
+                        let [cx, cy] = self.cell_center_xy(ix, iy);
+                        if let Some(z_cut) = vertical_ray_tilted_cylinder_z(
+                            cx,
+                            cy,
+                            c,
+                            axis,
+                            r_guard,
+                            0.0,
+                            flute_cyl_len,
+                        ) {
+                            self.cut_cell(ix, iy, z_cut);
                         }
                     }
                 }
@@ -379,25 +532,18 @@ impl DexelGrid {
         }
 
         // Exact 5-axis tilted envelope for FlatEndMill and BullNoseEndMill.
-        let is_tilted =
-            axis[0].abs() > 1.0e-9 || axis[1].abs() > 1.0e-9 || (axis[2] - 1.0).abs() > 1.0e-9;
         if is_tilted && matches!(tool.kind, ToolKind::FlatEndMill | ToolKind::BullNoseEndMill) {
             let flute_len = tool.flute_length_mm;
             let top = add3(tip, scale3(axis, flute_len));
-            let xmin = tip[0].min(top[0]) - r;
-            let xmax = tip[0].max(top[0]) + r;
-            let ymin = tip[1].min(top[1]) - r;
-            let ymax = tip[1].max(top[1]) + r;
-            let (ix_min, ix_max, iy_min, iy_max) = self.cell_window_box(xmin, xmax, ymin, ymax);
+            let (ix_min, ix_max, iy_min, iy_max) = self.cell_window_segment(tip, top, r);
 
             let rc = tool.corner_radius_mm;
             let r_flat = (r_guard - rc).max(0.0);
             let torus_center = add3(tip, scale3(axis, rc));
 
             for iy in iy_min..=iy_max {
-                let cy = self.origin_xy[1] + (iy as f64 + 0.5) * self.dy_mm;
                 for ix in ix_min..=ix_max {
-                    let cx = self.origin_xy[0] + (ix as f64 + 0.5) * self.dx_mm;
+                    let [cx, cy] = self.cell_center_xy(ix, iy);
                     let z_hit = match tool.kind {
                         ToolKind::FlatEndMill => vertical_ray_tilted_cylinder_z(
                             cx, cy, tip, axis, r_guard, 0.0, flute_len,
@@ -418,10 +564,7 @@ impl DexelGrid {
                         _ => None,
                     };
                     if let Some(z_cut) = z_hit {
-                        let idx = iy * self.nx + ix;
-                        if z_cut < self.z_top[idx] {
-                            self.z_top[idx] = z_cut.max(self.z_bottom[idx]);
-                        }
+                        self.cut_cell(ix, iy, z_cut);
                     }
                 }
             }
@@ -431,27 +574,42 @@ impl DexelGrid {
         // Standard 3-axis cutter envelope for Flat, BullNose, TwistDrill.
         let (ix_min, ix_max, iy_min, iy_max) = self.cell_window(tip[0], tip[1], r);
         for iy in iy_min..=iy_max {
-            let cy = self.origin_xy[1] + (iy as f64 + 0.5) * self.dy_mm;
-            let dy = cy - tip[1];
             for ix in ix_min..=ix_max {
-                let cx = self.origin_xy[0] + (ix as f64 + 0.5) * self.dx_mm;
-                let dx = cx - tip[0];
-                let radial = dx.hypot(dy);
+                let [cx, cy] = self.cell_center_xy(ix, iy);
+                let radial = (cx - tip[0]).hypot(cy - tip[1]);
                 if radial <= r_guard
                     && let Some(dz) = tool.tip_z_offset(radial)
                 {
-                    let idx = iy * self.nx + ix;
-                    let z_cut = tip[2] + dz;
-                    if z_cut < self.z_top[idx] {
-                        self.z_top[idx] = z_cut.max(self.z_bottom[idx]);
-                    }
+                    self.cut_cell(ix, iy, tip[2] + dz);
                 }
             }
         }
     }
 
+    #[inline]
+    fn cut_cell(&mut self, ix: usize, iy: usize, z_cut: f64) {
+        let idx = iy * self.nx + ix;
+        if z_cut < self.z_top[idx] {
+            self.z_top[idx] = z_cut.max(self.z_bottom[idx]);
+        }
+    }
+
     fn cell_window(&self, cx: f64, cy: f64, radius: f64) -> (usize, usize, usize, usize) {
         self.cell_window_box(cx - radius, cx + radius, cy - radius, cy + radius)
+    }
+
+    fn cell_window_segment(
+        &self,
+        p0: [f64; 3],
+        p1: [f64; 3],
+        radius: f64,
+    ) -> (usize, usize, usize, usize) {
+        self.cell_window_box(
+            p0[0].min(p1[0]) - radius,
+            p0[0].max(p1[0]) + radius,
+            p0[1].min(p1[1]) - radius,
+            p0[1].max(p1[1]) + radius,
+        )
     }
 
     fn cell_window_box(
@@ -539,19 +697,11 @@ where
     }
 
     for &(v0, v1, v2, xmin, xmax, ymin, ymax) in &up_tris {
-        let ix_min = (((xmin - dexel.origin_xy[0]) / dexel.dx_mm).floor() as isize)
-            .clamp(0, (dexel.nx - 1) as isize) as usize;
-        let ix_max = (((xmax - dexel.origin_xy[0]) / dexel.dx_mm).ceil() as isize)
-            .clamp(0, (dexel.nx - 1) as isize) as usize;
-        let iy_min = (((ymin - dexel.origin_xy[1]) / dexel.dy_mm).floor() as isize)
-            .clamp(0, (dexel.ny - 1) as isize) as usize;
-        let iy_max = (((ymax - dexel.origin_xy[1]) / dexel.dy_mm).ceil() as isize)
-            .clamp(0, (dexel.ny - 1) as isize) as usize;
+        let (ix_min, ix_max, iy_min, iy_max) = dexel.cell_window_box(xmin, xmax, ymin, ymax);
 
         for iy in iy_min..=iy_max {
-            let cy = dexel.origin_xy[1] + (iy as f64 + 0.5) * dexel.dy_mm;
             for ix in ix_min..=ix_max {
-                let cx = dexel.origin_xy[0] + (ix as f64 + 0.5) * dexel.dx_mm;
+                let [cx, cy] = dexel.cell_center_xy(ix, iy);
                 if let Some(z_hit) = vertical_ray_triangle_z(cx, cy, v0, v1, v2) {
                     let idx = iy * dexel.nx + ix;
                     if target_mask[idx] == 0.0 || z_hit > target_z[idx] {
@@ -609,6 +759,60 @@ where
         remaining_volume_mm3,
         passed: max_gouge_mm <= tol_mm,
     })
+}
+
+/// Verifies a 3+2 [`IndexedOperation`] against `stock` and `target_mesh` by transforming
+/// `target_mesh` into the local workplane frame and running dexel simulation on `CpuRuntime`
+/// (`DType::F64`).
+pub fn verify_indexed_operation_gouges(
+    indexed_op: &IndexedOperation,
+    stock: &StockSpec,
+    target_mesh: &TriangleSurface,
+    resolution_mm: f64,
+    tol_mm: f64,
+) -> Result<GougeReport, CamError> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+    verify_indexed_operation_gouges_with_runtime::<CpuRuntime>(
+        indexed_op,
+        stock,
+        target_mesh,
+        resolution_mm,
+        tol_mm,
+        &client,
+        DType::F64,
+    )
+}
+
+/// Verifies a 3+2 [`IndexedOperation`] against `stock` and `target_mesh` by transforming
+/// `target_mesh` into the local workplane frame and running vectorized `numr` gouge verification
+/// on an explicitly supplied `numr::Runtime` without any silent CPU fallback.
+pub fn verify_indexed_operation_gouges_with_runtime<R>(
+    indexed_op: &IndexedOperation,
+    stock: &StockSpec,
+    target_mesh: &TriangleSurface,
+    resolution_mm: f64,
+    tol_mm: f64,
+    client: &R::Client,
+    dtype: DType,
+) -> Result<GougeReport, CamError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: BinaryOps<R> + ReduceOps<R> + ScalarOps<R>,
+{
+    check_float_dtype::<R>(dtype)?;
+    indexed_op.validate()?;
+    let mut dexel =
+        DexelGrid::from_stock_in_workplane(stock, &indexed_op.workplane, resolution_mm)?;
+    dexel.simulate_operation(&indexed_op.local_operation)?;
+
+    let local_positions: Vec<[f64; 3]> = target_mesh
+        .positions
+        .iter()
+        .map(|&p| indexed_op.workplane.world_to_local_point(p))
+        .collect();
+    let local_mesh = TriangleSurface::new(local_positions, target_mesh.triangles.clone())?;
+    verify_toolpath_gouges_with_runtime::<R>(&dexel, &local_mesh, tol_mm, client, dtype)
 }
 
 fn tensor_column_volume_with_runtime<R>(
@@ -721,6 +925,53 @@ fn min_option_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
         (Some(x), None) => Some(x),
         (None, Some(y)) => Some(y),
         (None, None) => None,
+    }
+}
+
+enum LocalStockGeom {
+    Box {
+        min_mm: [f64; 3],
+        max_mm: [f64; 3],
+    },
+    Cylinder {
+        c_local: [f64; 3],
+        a_local: [f64; 3],
+        radius_mm: f64,
+        height_mm: f64,
+    },
+}
+
+fn ray_aabb_z_interval(
+    p0: [f64; 3],
+    d: [f64; 3],
+    bmin: [f64; 3],
+    bmax: [f64; 3],
+) -> Option<(f64, f64)> {
+    let mut t_min = f64::NEG_INFINITY;
+    let mut t_max = f64::INFINITY;
+    for k in 0..3 {
+        if d[k].abs() <= 1.0e-12 {
+            if p0[k] < bmin[k] - 1.0e-9 || p0[k] > bmax[k] + 1.0e-9 {
+                return None;
+            }
+        } else {
+            let inv_d = d[k].recip();
+            let mut t0 = (bmin[k] - p0[k]) * inv_d;
+            let mut t1 = (bmax[k] - p0[k]) * inv_d;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_min > t_max + 1.0e-9 {
+                return None;
+            }
+        }
+    }
+    if t_min.is_finite() && t_max.is_finite() && t_max >= t_min - 1.0e-9 {
+        Some((t_min, t_max.max(t_min)))
+    } else {
+        None
     }
 }
 

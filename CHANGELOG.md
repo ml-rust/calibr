@@ -7,6 +7,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-09
+
+### Added
+
+- `calibr-sim`, `calibr-app`: add 3D Print Pre-Flight Check detecting floating bodies, grounded disconnected islands, overhang angles excluding bed contact, and open boundary edges, with red/amber/magenta 3D overlays and 1-click Drop to Build Plate. Click Print Check in the Inspect workspace.
+- `calibr-assembly`, `calibr-app`: add per-mate conflict and residual diagnostics (`diagnose_mates`, `MateStatus`) and 3D red/amber viewport overlays for conflicting mates and interfering body pairs. Run Interference or mate diagnostics in Assembly.
+- `calibr-model`, `calibr-app`: add atomic `.calibr` file saves (`write_atomic_str`) and 64 MiB byte-bounded `VecDeque` undo history (`CommandHistory::with_capacity_and_budget`).
+
+### Changed
+
+- `calibr-view`: replace per-frame `mapped_at_creation` dynamic vertex buffers with persistent `DynamicVertexBuffer`, key GPU uploads on monotonic `geometry_revision`, cache `SceneBody::local_aabb`, and add 16 KiB uniform fallback for WebGL2/GLES fragment styles.
+- `calibr-sketch`: replace `O(L^2)` hole-nesting loop in `extract_profiles` with an `O(L log L)` X-axis sweep-line indexed by loop AABBs.
+- `workspace`: require `cadr 0.6.3` for typed `BrepError::BallDoesNotFit` fillet/chamfer clearance diagnostics.
+
+### Fixed
+
+- `calibr-io`: enforce pre-allocation byte/count caps (`IoError::AllocationLimitExceeded`) across `.3dm`, `.3mf`, `.FCStd`, `.f3d`/`.f3z` ZIP/XML archives, and binary/ASCII STL parsers.
+- `calibr-axp`: reject unknown JSON parameter keys at runtime across all 26 capabilities, enforce symlink-safe `--read-root`/`--write-root` path confinement, cap HTTP request bodies at 16 MiB (`MAX_AXP_HTTP_BODY_BYTES`), and add `wrap_untrusted_cad_text`.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added

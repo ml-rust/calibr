@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::PI;
 
 use cadr::brep::{
     BooleanOp, BvhAabb, OriginFeature, TessellatedMesh, TessellationLod, TriangleBvh,
@@ -15,11 +16,17 @@ use serde::{Deserialize, Serialize};
 use crate::error::AssemblyError;
 use crate::ids::{ComponentId, InstanceId};
 use crate::math::{
-    aabb_distance_sq, add3, bboxes_overlap_pad, dot3, norm_sq3, scale3, sub3, transform_bbox,
+    aabb_distance_sq, add3, bboxes_overlap_pad, cross3, dot3, norm_sq3, norm3, scale3, sub3,
+    transform_bbox,
 };
 use crate::scene::{AssemblyScene, Se3};
 
 const DEGEN_SEG_TOL: f64 = 1e-24;
+const PREFILTER_SEPARATION_MM: f64 = 0.05;
+const WINDING_VERTEX_EPS: f64 = 1e-12;
+const WINDING_INSIDE_THRESHOLD: f64 = 0.5;
+const INTERSECT_EPS: f64 = 1e-12;
+const COPLANAR_DET_TOL: f64 = 1e-12;
 
 /// Configuration parameters for [`check_interference_and_clearance`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -91,6 +98,22 @@ struct WorldTriMesh {
     triangles: Vec<[usize; 3]>,
     tri_aabbs: Vec<([f64; 3], [f64; 3])>,
     bvh: TriangleBvh,
+    shell_seeds: Vec<usize>,
+}
+
+impl WorldTriMesh {
+    fn from_parts(positions: Vec<[f64; 3]>, triangles: Vec<[usize; 3]>) -> Self {
+        let tri_aabbs = compute_tri_aabbs(&positions, &triangles);
+        let bvh = TriangleBvh::from_mesh(&positions, &triangles);
+        let shell_seeds = compute_shell_seeds(positions.len(), &triangles);
+        Self {
+            positions,
+            triangles,
+            tri_aabbs,
+            bvh,
+            shell_seeds,
+        }
+    }
 }
 
 struct PreparedInstance {
@@ -209,14 +232,12 @@ pub fn check_interference_and_clearance(
     }
 
     let mut local_meshes: BTreeMap<ComponentId, TessellatedMesh> = BTreeMap::new();
-    if cfg.min_clearance_mm > 0.0 {
-        for comp_id in needed_comp_ids {
-            if let Some(comp) = scene.components.get(&comp_id)
-                && let Some(ref solid) = comp.solid
-            {
-                let tess = tessellate_solid(&solid.model, solid.solid, TessellationLod::Fine)?;
-                local_meshes.insert(comp_id, tess);
-            }
+    for comp_id in needed_comp_ids {
+        if let Some(comp) = scene.components.get(&comp_id)
+            && let Some(ref solid) = comp.solid
+        {
+            let tess = tessellate_solid(&solid.model, solid.solid, TessellationLod::Fine)?;
+            local_meshes.insert(comp_id, tess);
         }
     }
 
@@ -240,18 +261,14 @@ pub fn check_interference_and_clearance(
             None
         };
 
-        let mesh = if cfg.min_clearance_mm > 0.0 {
-            if let Some(local_tess) = local_meshes.get(&comp.id) {
-                Some(transform_tessellated_mesh(local_tess, &item.world_se3))
-            } else {
-                let bbox = local_bboxes
-                    .get(&comp.id)
-                    .copied()
-                    .ok_or(AssemblyError::UnknownComponent(comp.id.0))?;
-                Some(build_world_box_mesh(bbox, &item.world_se3))
-            }
+        let mesh = if let Some(local_tess) = local_meshes.get(&comp.id) {
+            Some(transform_tessellated_mesh(local_tess, &item.world_se3))
         } else {
-            None
+            let bbox = local_bboxes
+                .get(&comp.id)
+                .copied()
+                .ok_or(AssemblyError::UnknownComponent(comp.id.0))?;
+            Some(build_world_box_mesh(bbox, &item.world_se3))
         };
 
         Ok((idx, PreparedInstance { world_solid, mesh }))
@@ -289,31 +306,37 @@ pub fn check_interference_and_clearance(
         if bboxes_overlap_pad(item_a.world_bbox, item_b.world_bbox, 0.0)
             && let (Some(src_a), Some(src_b)) = (&comp_a.solid, &comp_b.solid)
         {
-            let solid_a: Cow<'_, KernelSolid> = match &prep_a.world_solid {
-                Some(s) => Cow::Borrowed(s),
-                None => Cow::Borrowed(src_a),
+            let disjoint = match (&prep_a.mesh, &prep_b.mesh) {
+                (Some(mesh_a), Some(mesh_b)) => meshes_strictly_disjoint(mesh_a, mesh_b),
+                _ => false,
             };
-            let solid_b: Cow<'_, KernelSolid> = match &prep_b.world_solid {
-                Some(s) => Cow::Borrowed(s),
-                None => Cow::Borrowed(src_b),
-            };
-            let (inter_model, _) = boolean_solids(
-                &solid_a.model,
-                solid_a.solid,
-                &solid_b.model,
-                solid_b.solid,
-                BooleanOp::Intersection,
-            )?;
-            let mut overlap_vol = 0.0_f64;
-            for (sid, _) in inter_model.solids.iter() {
-                overlap_vol += inter_model.mass_properties(sid, 1.0)?.volume;
-            }
-            if overlap_vol > cfg.volume_tol_mm3 {
-                return Ok(PairEval::Interference(InterferenceHit {
-                    instance_a: item_a.id,
-                    instance_b: item_b.id,
-                    overlap_volume_mm3: overlap_vol,
-                }));
+            if !disjoint {
+                let solid_a: Cow<'_, KernelSolid> = match &prep_a.world_solid {
+                    Some(s) => Cow::Borrowed(s),
+                    None => Cow::Borrowed(src_a),
+                };
+                let solid_b: Cow<'_, KernelSolid> = match &prep_b.world_solid {
+                    Some(s) => Cow::Borrowed(s),
+                    None => Cow::Borrowed(src_b),
+                };
+                let (inter_model, _) = boolean_solids(
+                    &solid_a.model,
+                    solid_a.solid,
+                    &solid_b.model,
+                    solid_b.solid,
+                    BooleanOp::Intersection,
+                )?;
+                let mut overlap_vol = 0.0_f64;
+                for (sid, _) in inter_model.solids.iter() {
+                    overlap_vol += inter_model.mass_properties(sid, 1.0)?.volume;
+                }
+                if overlap_vol > cfg.volume_tol_mm3 {
+                    return Ok(PairEval::Interference(InterferenceHit {
+                        instance_a: item_a.id,
+                        instance_b: item_b.id,
+                        overlap_volume_mm3: overlap_vol,
+                    }));
+                }
             }
         }
 
@@ -375,14 +398,7 @@ fn transform_tessellated_mesh(local: &TessellatedMesh, world: &Se3) -> WorldTriM
         .map(|&p| world.apply_point(p))
         .collect();
     let triangles = local.welded_triangles.clone();
-    let tri_aabbs = compute_tri_aabbs(&positions, &triangles);
-    let bvh = TriangleBvh::from_mesh(&positions, &triangles);
-    WorldTriMesh {
-        positions,
-        triangles,
-        tri_aabbs,
-        bvh,
-    }
+    WorldTriMesh::from_parts(positions, triangles)
 }
 
 fn build_world_box_mesh(local_bbox: ([f64; 3], [f64; 3]), world: &Se3) -> WorldTriMesh {
@@ -412,14 +428,108 @@ fn build_world_box_mesh(local_bbox: ([f64; 3], [f64; 3]), world: &Se3) -> WorldT
         [3, 0, 4],
         [3, 4, 7],
     ];
-    let tri_aabbs = compute_tri_aabbs(&positions, &triangles);
-    let bvh = TriangleBvh::from_mesh(&positions, &triangles);
-    WorldTriMesh {
-        positions,
-        triangles,
-        tri_aabbs,
-        bvh,
+    WorldTriMesh::from_parts(positions, triangles)
+}
+
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        let p = parent[x];
+        parent[x] = parent[p];
+        x = p;
     }
+    x
+}
+
+fn union_roots(parent: &mut [usize], a: usize, b: usize) {
+    let ra = find_root(parent, a);
+    let rb = find_root(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+fn compute_shell_seeds(num_positions: usize, triangles: &[[usize; 3]]) -> Vec<usize> {
+    if num_positions == 0 || triangles.is_empty() {
+        return Vec::new();
+    }
+    let mut parent: Vec<usize> = (0..num_positions).collect();
+    let mut in_tri = vec![false; num_positions];
+    for &[ia, ib, ic] in triangles {
+        if ia < num_positions && ib < num_positions && ic < num_positions {
+            in_tri[ia] = true;
+            in_tri[ib] = true;
+            in_tri[ic] = true;
+            union_roots(&mut parent, ia, ib);
+            union_roots(&mut parent, ia, ic);
+        }
+    }
+    let mut seen = vec![false; num_positions];
+    let mut seeds = Vec::new();
+    for (idx, &used) in in_tri.iter().enumerate() {
+        if used {
+            let root = find_root(&mut parent, idx);
+            if !seen[root] {
+                seen[root] = true;
+                seeds.push(idx);
+            }
+        }
+    }
+    seeds
+}
+
+fn solid_angle_winding(p: [f64; 3], pts: &[[f64; 3]], tris: &[[usize; 3]]) -> f64 {
+    let mut omega_sum = 0.0_f64;
+    for &[i0, i1, i2] in tris {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (pts.get(i0), pts.get(i1), pts.get(i2)) else {
+            return 1.0;
+        };
+        let a = sub3(p0, p);
+        let b = sub3(p1, p);
+        let c = sub3(p2, p);
+        let la = norm3(a);
+        let lb = norm3(b);
+        let lc = norm3(c);
+        if la <= WINDING_VERTEX_EPS || lb <= WINDING_VERTEX_EPS || lc <= WINDING_VERTEX_EPS {
+            return 1.0;
+        }
+        let num = dot3(a, cross3(b, c));
+        let den = la * lb * lc + dot3(a, b) * lc + dot3(b, c) * la + dot3(c, a) * lb;
+        omega_sum += 2.0 * num.atan2(den);
+    }
+    omega_sum / (4.0 * PI)
+}
+
+fn any_shell_inside(mesh_inner: &WorldTriMesh, mesh_outer: &WorldTriMesh) -> bool {
+    if mesh_inner.shell_seeds.is_empty() || mesh_outer.triangles.is_empty() {
+        return false;
+    }
+    mesh_inner.shell_seeds.iter().any(|&idx| {
+        mesh_inner.positions.get(idx).is_some_and(|&p| {
+            solid_angle_winding(p, &mesh_outer.positions, &mesh_outer.triangles).abs()
+                > WINDING_INSIDE_THRESHOLD
+        })
+    })
+}
+
+/// Returns `true` only when closed meshes are separated by at least `PREFILTER_SEPARATION_MM`
+/// (above `TessellationLod::Fine` chordal sag) and neither solid encloses a shell of the other.
+fn meshes_strictly_disjoint(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh) -> bool {
+    if mesh_a.positions.is_empty()
+        || mesh_a.triangles.is_empty()
+        || mesh_b.positions.is_empty()
+        || mesh_b.triangles.is_empty()
+    {
+        return false;
+    }
+    let min_dist = min_mesh_distance(mesh_a, mesh_b, PREFILTER_SEPARATION_MM);
+    if min_dist < PREFILTER_SEPARATION_MM {
+        return false;
+    }
+    !any_shell_inside(mesh_a, mesh_b) && !any_shell_inside(mesh_b, mesh_a)
 }
 
 fn compute_tri_aabbs(
@@ -506,6 +616,9 @@ fn min_mesh_distance(mesh_a: &WorldTriMesh, mesh_b: &WorldTriMesh, cutoff: f64) 
                     mesh_b.positions[tri_b[1]],
                     mesh_b.positions[tri_b[2]],
                 ];
+                if lb_sq <= DEGEN_SEG_TOL && triangles_intersect(pa, pb) {
+                    return 0.0;
+                }
                 let d2 = dist_sq_tri_edges(pa, pb);
                 if d2 < best_sq {
                     best_sq = d2;
@@ -577,4 +690,214 @@ fn dist_sq_seg_seg(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> f6
     let c1 = add3(p1, scale3(d1, s));
     let c2 = add3(p2, scale3(d2, t));
     norm_sq3(sub3(c1, c2))
+}
+
+fn triangles_intersect(t1: [[f64; 3]; 3], t2: [[f64; 3]; 3]) -> bool {
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if seg_intersects_triangle(t1[i], t1[j], t2) || seg_intersects_triangle(t2[i], t2[j], t1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn seg_intersects_triangle(p0: [f64; 3], p1: [f64; 3], tri: [[f64; 3]; 3]) -> bool {
+    let dir = sub3(p1, p0);
+    let e1 = sub3(tri[1], tri[0]);
+    let e2 = sub3(tri[2], tri[0]);
+    let len_prod = (norm_sq3(e1) * norm_sq3(e2)).sqrt() * norm3(dir);
+    if len_prod <= DEGEN_SEG_TOL {
+        return false;
+    }
+    let pvec = cross3(dir, e2);
+    let det = dot3(e1, pvec);
+    if det.abs() <= COPLANAR_DET_TOL * len_prod {
+        return false;
+    }
+    let inv_det = 1.0 / det;
+    let tvec = sub3(p0, tri[0]);
+    let u = dot3(tvec, pvec) * inv_det;
+    if u < -INTERSECT_EPS || u > 1.0 + INTERSECT_EPS {
+        return false;
+    }
+    let qvec = cross3(tvec, e1);
+    let v = dot3(dir, qvec) * inv_det;
+    if v < -INTERSECT_EPS || u + v > 1.0 + INTERSECT_EPS {
+        return false;
+    }
+    let t = dot3(e2, qvec) * inv_det;
+    (-INTERSECT_EPS..=1.0 + INTERSECT_EPS).contains(&t)
+}
+
+#[cfg(test)]
+mod tests {
+    use cadr::brep::{ExtrudeConfig, Profile2d, ProfileLoop2d};
+    use calibr_features::{kernel_extrude, kernel_extrude_cylinder_or_ring};
+
+    use super::*;
+    use crate::scene::{ComponentDef, InstanceNode, PartMetadata};
+
+    fn make_box_solid(
+        dx: f64,
+        dy: f64,
+        dz: f64,
+        feat_id: u64,
+    ) -> Result<KernelSolid, Box<dyn std::error::Error>> {
+        let loop2 = ProfileLoop2d::polygon(&[[0.0, 0.0], [dx, 0.0], [dx, dy], [0.0, dy]])?;
+        let prof = Profile2d::xy(loop2, Vec::new())?;
+        let (solid, _) = kernel_extrude(
+            &prof,
+            ExtrudeConfig::new(dz, false, OriginFeature::new(feat_id, 0)),
+        )?;
+        Ok(solid)
+    }
+
+    fn make_comp(id: u64, pn: &str, solid: KernelSolid) -> Result<ComponentDef, AssemblyError> {
+        ComponentDef::from_solid(
+            ComponentId(id),
+            PartMetadata {
+                part_number: pn.to_string(),
+                name: pn.to_string(),
+                revision: "A".to_string(),
+                material: "Steel".to_string(),
+                is_buy_cots: false,
+                vendor_sku: None,
+                bom_excluded: false,
+            },
+            solid,
+            7850.0,
+            false,
+        )
+    }
+
+    fn make_inst(id: u64, comp_id: u64, local_se3: Se3, name: &str) -> InstanceNode {
+        InstanceNode {
+            id: InstanceId(id),
+            component: ComponentId(comp_id),
+            parent: None,
+            config_id: None,
+            local_se3,
+            grounded: id == 1,
+            suppressed: false,
+            name: name.to_string(),
+        }
+    }
+
+    fn world_mesh(solid: &KernelSolid, world: &Se3) -> Result<WorldTriMesh, AssemblyError> {
+        let tess = tessellate_solid(&solid.model, solid.solid, TessellationLod::Fine)?;
+        Ok(transform_tessellated_mesh(&tess, world))
+    }
+
+    #[test]
+    fn bvh_prefilter_disjoint_ring_nested_box_and_overlapping_boxes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Concentric hollow ring (ID 10 mm / OD 20 mm) + inner cylinder (R = 4 mm):
+        // overlapping AABBs, 1.0 mm radial gap, zero interference.
+        let (ring, _) = kernel_extrude_cylinder_or_ring(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            10.0,
+            10.0,
+            Some(5.0),
+            OriginFeature::new(1, 0),
+        )?;
+        let (cyl, _) = kernel_extrude_cylinder_or_ring(
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            10.0,
+            4.0,
+            None,
+            OriginFeature::new(2, 0),
+        )?;
+        let ring_mesh = world_mesh(&ring, &Se3::identity())?;
+        let cyl_mesh = world_mesh(&cyl, &Se3::identity())?;
+        assert!(
+            min_mesh_distance(&ring_mesh, &cyl_mesh, PREFILTER_SEPARATION_MM)
+                >= PREFILTER_SEPARATION_MM
+        );
+        assert!(!any_shell_inside(&ring_mesh, &cyl_mesh));
+        assert!(!any_shell_inside(&cyl_mesh, &ring_mesh));
+        assert!(meshes_strictly_disjoint(&ring_mesh, &cyl_mesh));
+
+        let mut ring_scene = AssemblyScene::new();
+        ring_scene.add_component(make_comp(1, "RING", ring)?);
+        ring_scene.add_component(make_comp(2, "PIN", cyl)?);
+        ring_scene.add_instance(make_inst(1, 1, Se3::identity(), "ring"));
+        ring_scene.add_instance(make_inst(2, 2, Se3::identity(), "pin"));
+
+        let ring_rep =
+            check_interference_and_clearance(&ring_scene, &InterferenceConfig::default())?;
+        assert_eq!(ring_rep.broad_phase_pairs, 1);
+        assert!(ring_rep.interferences.is_empty());
+
+        // 2. Nested small box [3..7]^3 inside large box [0..10]^3 (min_dist = 3.0 >= 0.05):
+        // must still detect interference with exact 64.0 mm^3 volume.
+        let big_box = make_box_solid(10.0, 10.0, 10.0, 3)?;
+        let small_box = make_box_solid(4.0, 4.0, 4.0, 4)?;
+        let small_pose = Se3::translation([3.0, 3.0, 3.0]);
+        let big_mesh = world_mesh(&big_box, &Se3::identity())?;
+        let small_mesh = world_mesh(&small_box, &small_pose)?;
+        assert!(
+            min_mesh_distance(&small_mesh, &big_mesh, PREFILTER_SEPARATION_MM)
+                >= PREFILTER_SEPARATION_MM
+        );
+        assert!(any_shell_inside(&small_mesh, &big_mesh));
+        assert!(!any_shell_inside(&big_mesh, &small_mesh));
+        assert!(!meshes_strictly_disjoint(&small_mesh, &big_mesh));
+        assert!(!meshes_strictly_disjoint(&big_mesh, &small_mesh));
+
+        let mut nested_scene = AssemblyScene::new();
+        nested_scene.add_component(make_comp(1, "BIG", big_box.clone())?);
+        nested_scene.add_component(make_comp(2, "SMALL", small_box)?);
+        nested_scene.add_instance(make_inst(1, 1, Se3::identity(), "big"));
+        nested_scene.add_instance(make_inst(2, 2, small_pose, "small"));
+
+        let nested_rep =
+            check_interference_and_clearance(&nested_scene, &InterferenceConfig::default())?;
+        assert_eq!(nested_rep.broad_phase_pairs, 1);
+        assert_eq!(nested_rep.interferences.len(), 1);
+        assert!((nested_rep.interferences[0].overlap_volume_mm3 - 64.0).abs() < 1e-6);
+
+        // 3. Overlapping boxes: partial overlap [8..10] x [0..10]^2 (200 mm^3)
+        // and crossed bars with no vertex inside the other [4..6] x [4..6] x [3..7] (16 mm^3).
+        let overlap_pose = Se3::translation([8.0, 0.0, 0.0]);
+        let overlap_mesh = world_mesh(&big_box, &overlap_pose)?;
+        assert!(!meshes_strictly_disjoint(&big_mesh, &overlap_mesh));
+
+        let mut overlap_scene = AssemblyScene::new();
+        overlap_scene.add_component(make_comp(1, "BOX", big_box)?);
+        overlap_scene.add_instance(make_inst(1, 1, Se3::identity(), "box_a"));
+        overlap_scene.add_instance(make_inst(2, 1, overlap_pose, "box_b"));
+
+        let overlap_rep =
+            check_interference_and_clearance(&overlap_scene, &InterferenceConfig::default())?;
+        assert_eq!(overlap_rep.broad_phase_pairs, 1);
+        assert_eq!(overlap_rep.interferences.len(), 1);
+        assert!((overlap_rep.interferences[0].overlap_volume_mm3 - 200.0).abs() < 1e-6);
+
+        let bar_x = make_box_solid(10.0, 2.0, 4.0, 5)?;
+        let bar_y = make_box_solid(2.0, 10.0, 6.0, 6)?;
+        let bar_x_pose = Se3::translation([0.0, 4.0, 3.0]);
+        let bar_y_pose = Se3::translation([4.0, 0.0, 2.0]);
+        let bar_x_mesh = world_mesh(&bar_x, &bar_x_pose)?;
+        let bar_y_mesh = world_mesh(&bar_y, &bar_y_pose)?;
+        assert!(!meshes_strictly_disjoint(&bar_x_mesh, &bar_y_mesh));
+
+        let mut cross_scene = AssemblyScene::new();
+        cross_scene.add_component(make_comp(1, "BAR_X", bar_x)?);
+        cross_scene.add_component(make_comp(2, "BAR_Y", bar_y)?);
+        cross_scene.add_instance(make_inst(1, 1, bar_x_pose, "bar_x"));
+        cross_scene.add_instance(make_inst(2, 2, bar_y_pose, "bar_y"));
+
+        let cross_rep =
+            check_interference_and_clearance(&cross_scene, &InterferenceConfig::default())?;
+        assert_eq!(cross_rep.broad_phase_pairs, 1);
+        assert_eq!(cross_rep.interferences.len(), 1);
+        assert!((cross_rep.interferences[0].overlap_volume_mm3 - 16.0).abs() < 1e-6);
+
+        Ok(())
+    }
 }

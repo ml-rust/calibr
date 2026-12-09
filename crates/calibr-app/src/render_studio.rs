@@ -642,7 +642,7 @@ pub mod video_export {
         use vidr::encode::rav1r::Rav1rEncoder;
         use vidr::encode::{EncodeCodec, EncodeConfig, EncodeFrame, Encoder, PixelFormat, Preset};
         use vidr::frame::from_rgb;
-        use vidr::media::{CopyPlan, OutputKind, OutputMux, VideoOutput};
+        use vidr::media::{OutputKind, OutputMux, VideoOutput};
         use vidr::time::Rational;
 
         if frames == 0 {
@@ -748,10 +748,9 @@ pub mod video_export {
                         .create(true)
                         .truncate(true)
                         .open(output_path)?;
-                    let started = OutputMux::start(file, CopyPlan::video_only(kind), video_out)
-                        .map_err(|err| {
-                            AppError::Render(format!("failed to start {kind} muxer: {err}"))
-                        })?;
+                    let started = OutputMux::start_video(file, kind, video_out).map_err(|err| {
+                        AppError::Render(format!("failed to start {kind} muxer: {err}"))
+                    })?;
                     *mux_slot = Some(started);
                 }
                 if let Some(writer) = mux_slot.as_mut() {

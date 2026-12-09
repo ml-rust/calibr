@@ -1,23 +1,41 @@
+# Manual distribution workflow for Calibr desktop installers and GitHub Release.
+# Push a v* tag first; `Release Prepare` validates the tag, checks CHANGELOG.md,
+# and runs the full test suite. Then dispatch this workflow with that tag.
+
 name: Release
+run-name: Release ${{ inputs.tag }}
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v0.9.0"
+        required: true
+        type: string
+      github_release:
+        description: "Create or update the GitHub Release"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate-version:
+    uses: ./.github/workflows/release-validate.yml
+    with:
+      ref: ${{ inputs.tag }}
+
   build:
     name: Build (${{ matrix.artifact_suffix }})
+    needs: validate-version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -38,6 +56,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Install Linux GUI dev libs
         if: runner.os == 'Linux'
@@ -54,13 +74,9 @@ jobs:
 
       - name: Resolve release version
         shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          fi
-          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+        env:
+          VALIDATED_VERSION: ${{ needs.validate-version.outputs.version }}
+        run: echo "VERSION=${VALIDATED_VERSION}" >> "${GITHUB_ENV}"
 
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p calibr-cli --bin calibr -p calibr-app --bin calibr-app --features calibr-cli/wgpu
@@ -70,7 +86,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          ARCHIVE_NAME: calibr-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.tar.gz
+          ARCHIVE_NAME: calibr-${{ inputs.tag }}-${{ matrix.artifact_suffix }}.tar.gz
         run: |
           mkdir -p staging dist
           cp "target/${TARGET}/release/calibr" "target/${TARGET}/release/calibr-app" LICENSE README.md staging/
@@ -203,7 +219,7 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
-          ARCHIVE_NAME: calibr-${{ github.ref_name }}-${{ matrix.artifact_suffix }}.zip
+          ARCHIVE_NAME: calibr-${{ inputs.tag }}-${{ matrix.artifact_suffix }}.zip
         run: |
           New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
           Copy-Item "target/$env:TARGET/release/calibr.exe", "target/$env:TARGET/release/calibr-app.exe", LICENSE, README.md -Destination staging/
@@ -240,7 +256,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [validate-version, build]
+    if: inputs.github_release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -248,6 +265,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
 
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -272,27 +291,20 @@ jobs:
           if-no-files-found: error
 
       - name: Extract release notes from CHANGELOG.md
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          VERSION="${TAG#v}"
-          awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" { in_sec = 1; next }
-            in_sec && ($0 ~ "^## \\[" || $0 ~ "^\\[.*\\]: http") { exit }
-            in_sec { print }
-          ' CHANGELOG.md | sed -e '1{/^$/d;}' -e '${/^$/d;}' > release_notes.md
-          test -s release_notes.md
-          cat release_notes.md
+        run: bash scripts/ci/changelog_section.sh "${{ needs.validate-version.outputs.base_version }}" release_notes.md
 
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
+          IS_FULL_RELEASE: ${{ needs.validate-version.outputs.is_full_release }}
         run: |
+          PRERELEASE_FLAG=()
+          if [[ "$IS_FULL_RELEASE" != "true" ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release_notes.md
@@ -300,5 +312,6 @@ jobs:
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "Calibr $TAG" \
-              --notes-file release_notes.md
+              --notes-file release_notes.md \
+              "${PRERELEASE_FLAG[@]}"
           fi

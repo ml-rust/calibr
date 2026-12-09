@@ -8,9 +8,15 @@
 //! - 16-tap dual-ring depth-buffer Screen-Space Ambient Occlusion (SSAO) post-pass
 //! - 3D overlay lines (sketch/measure/load arrows) and 2D HUD scalar colorbar legend quads
 
+pub mod pathtrace_compute;
 mod pipeline;
 pub mod types;
 
+pub use pathtrace_compute::{
+    ComputeTilePlan, GpuBvhNode, GpuBvhTri, GpuPtCameraUniform, GpuPtMaterial,
+    PATHTRACE_COMPUTE_WGSL_SHADER, WgpuPathTracer, adapter_supports_compute_pathtrace,
+    build_gpu_bvh, plan_tdr_safe_tiles,
+};
 pub use pipeline::{
     CAD_WGSL_SHADER, DynamicVertexBuffer, GpuViewport, HIDDEN_EDGE_WGSL_SHADER, MAX_UNIFORM_BODIES,
     MAX_UNIFORM_SELECTED_FACES, OVERLAY_WGSL_SHADER, SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER,

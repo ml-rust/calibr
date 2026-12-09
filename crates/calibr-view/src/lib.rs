@@ -26,13 +26,15 @@ pub use error::ViewError;
 pub use gizmo::{GizmoHandle, GizmoKind, gizmo_handles_to_overlay_lines, pick_gizmo_handle};
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    CAD_WGSL_SHADER, DynamicVertexBuffer, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d,
-    GpuOverlayVertex3d, GpuSectionCapVertex, GpuVertex, GpuViewport, HIDDEN_EDGE_WGSL_SHADER,
-    MAX_UNIFORM_BODIES, MAX_UNIFORM_SELECTED_FACES, OVERLAY_WGSL_SHADER, SECTION_CAP_WGSL_SHADER,
-    SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuViewportPipeline,
-    adapter_supports_storage_in_fragment, build_scene_overlays_gpu,
-    build_scene_overlays_gpu_with_rte, cad_wgsl_shader_for_limits, next_dynamic_capacity,
-    normalize_sample_count, partition_visible_bodies,
+    CAD_WGSL_SHADER, ComputeTilePlan, DynamicVertexBuffer, GpuBvhNode, GpuBvhTri, GpuEdgeVertex,
+    GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d, GpuPtCameraUniform, GpuPtMaterial,
+    GpuSectionCapVertex, GpuVertex, GpuViewport, HIDDEN_EDGE_WGSL_SHADER, MAX_UNIFORM_BODIES,
+    MAX_UNIFORM_SELECTED_FACES, OVERLAY_WGSL_SHADER, PATHTRACE_COMPUTE_WGSL_SHADER,
+    SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuPathTracer,
+    WgpuViewportPipeline, adapter_supports_compute_pathtrace, adapter_supports_storage_in_fragment,
+    build_gpu_bvh, build_scene_overlays_gpu, build_scene_overlays_gpu_with_rte,
+    cad_wgsl_shader_for_limits, next_dynamic_capacity, normalize_sample_count,
+    partition_visible_bodies, plan_tdr_safe_tiles,
 };
 pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,

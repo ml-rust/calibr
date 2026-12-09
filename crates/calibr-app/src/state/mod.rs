@@ -1,0 +1,60 @@
+//! Declarative Studio workbench state driving layout, inspectors, overlays, and 3D scene composition.
+
+mod analysis;
+mod assembly;
+mod assistant;
+mod configs;
+mod copilot;
+mod copilot_types;
+mod core;
+mod document_io;
+mod drafting;
+mod evaluate;
+mod explode;
+mod fea;
+mod fea_solve;
+mod features;
+mod gizmo;
+mod history;
+mod inspector;
+mod mesh_surface;
+mod palette;
+mod part_types;
+mod picking;
+mod sheet_metal;
+mod sim_types;
+mod sketch;
+mod start_hub;
+mod studio_state;
+#[cfg(test)]
+mod tests;
+mod workspace;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use copilot::shared_axp_tokio_rt;
+#[cfg(not(target_arch = "wasm32"))]
+pub use copilot_types::PersistentAssistantRuntime;
+pub use copilot_types::{
+    ConnectionStatus, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
+    CopilotTab, ToolTraceEntry, format_token_count,
+};
+pub(crate) use fea_solve::{
+    FeaSolveInput, FeaSolveOutput, build_bcs_and_loads_for_mesh, execute_fea_solve,
+    extract_face_boundary_box,
+};
+pub use palette::{default_palette_items, palette_items_for_profile};
+pub use part_types::{
+    ActiveGizmoDrag, ContextMenuState, DimHudState, DraftingCommand, ExplodeStepEntry,
+    MakerShapeKind, explode_axis_from_label, explode_axis_label,
+};
+pub(crate) use sim_types::MassPropsCache;
+pub use sim_types::{SimSetupState, SimStudyKind};
+pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
+pub use studio_state::StudioState;
+pub use workspace::{
+    BodyTreeRow, CommandPaletteItem, CommandPaletteState, FeatureTreeRow, FilePromptMode,
+    FilePromptState, InitialStudioState, InspectorPanel, LEFT_DOCK_WIDTH_PX, LayoutMetrics,
+    ParamRow, PopupDragMode, PopupDragState, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX,
+    SidebarDragItem, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, WorkspaceProfile,
+    WorldCallout, compute_layout,
+};

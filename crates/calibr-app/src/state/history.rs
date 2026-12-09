@@ -1,0 +1,212 @@
+//! `StudioState` undo/redo history and CST patch application.
+
+use std::sync::Arc;
+
+use calibr::model::{CstPatch, FeatureId, ModelStore, PatchOp};
+
+use super::{InspectorPanel, StudioState};
+use crate::document::{CommandHistory, open_session_model_store, upsert_param_patch};
+use crate::error::AppError;
+
+impl StudioState {
+    /// Ensures `self.history.doc` reflects `self.params` when starting from a showcase scene.
+    pub(crate) fn ensure_history_seeded(&mut self) {
+        if !self.params.is_empty() && self.history.undo_stack.undo_len() == 0 && !self.history.dirty
+        {
+            let doc_params = self.history.extract_param_rows();
+            if doc_params
+                .iter()
+                .all(|dp| self.params.iter().all(|sp| sp.name != dp.name))
+            {
+                self.history = CommandHistory::from_params(&self.params);
+            }
+        }
+    }
+
+    /// Attaches an explicit [`ModelStore`] checkpoint cache used by `evaluate_document_with_store`.
+    pub fn set_cache_store(&mut self, store: Arc<ModelStore>) {
+        self.cache_store = Some(store);
+    }
+
+    pub(super) fn ensure_cache_store(&mut self) -> Option<Arc<ModelStore>> {
+        if self.cache_store.is_none() {
+            self.cache_store = open_session_model_store();
+        }
+        self.cache_store.as_ref().map(Arc::clone)
+    }
+
+    /// Applies a real `CstPatch` to `self.history.doc`, syncs UI parameters, and triggers live regen
+    /// through `evaluate_document_with_store` when features are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the patch or live parametric evaluation fails.
+    pub fn apply_cst_patch(
+        &mut self,
+        patch: CstPatch,
+        label: impl Into<String>,
+    ) -> Result<(), AppError> {
+        self.ensure_history_seeded();
+        self.history.apply_patch(patch, label)?;
+        self.sync_params_from_history();
+        if !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        } else {
+            self.bump_geometry_revision();
+        }
+        Ok(())
+    }
+
+    /// Applies an editable parameter expression update via [`CommandHistory`] and triggers live regen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Model`] if the parameter name or expression is invalid.
+    pub fn apply_param_edit(&mut self, name: &str, expr: &str) -> Result<(), AppError> {
+        let trimmed_name = name.trim();
+        let trimmed_expr = expr.trim();
+        if trimmed_name.is_empty() || trimmed_expr.is_empty() {
+            return Err(AppError::Cli(
+                "parameter name and expression must be non-empty".to_string(),
+            ));
+        }
+        let patch = upsert_param_patch(trimmed_name, trimmed_expr);
+        self.apply_cst_patch(patch, format!("Set {trimmed_name} = {trimmed_expr}"))?;
+
+        if let InspectorPanel::FeatureEdit { ref mut fields, .. } = self.inspector {
+            for (k, v) in fields.iter_mut() {
+                if k == trimmed_name {
+                    *v = trimmed_expr.to_string();
+                }
+            }
+        }
+        self.toast = Some((false, format!("Updated {trimmed_name} = {trimmed_expr}")));
+        Ok(())
+    }
+
+    /// Executes real [`CommandHistory`] Undo, mutating `CstDocument`, re-evaluating through
+    /// `evaluate_document_with_store` (hitting `ModelStore` cache), and syncing UI state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if reverting the inverse patch or re-evaluating fails.
+    pub fn undo(&mut self) -> Result<bool, AppError> {
+        match self.history.undo()? {
+            Some(label) => {
+                self.sync_configs_from_doc();
+                self.sync_params_from_history();
+                if !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                } else {
+                    if self.last_eval.is_some() {
+                        self.features.clear();
+                        self.bodies.clear();
+                        self.scene.bodies.clear();
+                        self.last_eval = None;
+                        self.last_eval_digest = None;
+                    }
+                    self.bump_geometry_revision();
+                }
+                self.toast = Some((
+                    false,
+                    format!(
+                        "Undo: {label} ({} left)",
+                        self.history.undo_stack.undo_len()
+                    ),
+                ));
+                Ok(true)
+            }
+            None => {
+                self.toast = Some((false, "Nothing to undo".to_string()));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Executes real [`CommandHistory`] Redo, re-applying the patch to `CstDocument`,
+    /// re-evaluating through `evaluate_document_with_store` (hitting `ModelStore` cache),
+    /// and syncing UI state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if re-applying the forward patch or re-evaluating fails.
+    pub fn redo(&mut self) -> Result<bool, AppError> {
+        match self.history.redo()? {
+            Some(label) => {
+                self.sync_configs_from_doc();
+                self.sync_params_from_history();
+                if !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                } else {
+                    if self.last_eval.is_some() {
+                        self.features.clear();
+                        self.bodies.clear();
+                        self.scene.bodies.clear();
+                        self.last_eval = None;
+                        self.last_eval_digest = None;
+                    }
+                    self.bump_geometry_revision();
+                }
+                self.toast = Some((
+                    false,
+                    format!(
+                        "Redo: {label} ({} left)",
+                        self.history.undo_stack.redo_len()
+                    ),
+                ));
+                Ok(true)
+            }
+            None => {
+                self.toast = Some((false, "Nothing to redo".to_string()));
+                Ok(false)
+            }
+        }
+    }
+
+    pub(super) fn sync_params_from_history(&mut self) {
+        let extracted = self.history.extract_param_rows();
+        if !extracted.is_empty() {
+            self.params = extracted;
+        }
+        if let InspectorPanel::FeatureEdit { ref mut fields, .. } = self.inspector {
+            for (k, v) in fields.iter_mut() {
+                if let Some(p) = self.params.iter().find(|row| &row.name == k) {
+                    *v = p.expr.clone();
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rollback Bar, 3D Gizmo Dragging & Interactive Canvas Sketching
+    // -------------------------------------------------------------------------
+
+    /// Moves or clears the parametric rollback cursor via [`PatchOp::SetRollbackCursor`]
+    /// and re-evaluates the feature tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if patching or re-evaluation fails.
+    pub fn set_rollback_cursor(&mut self, feature_id: Option<FeatureId>) -> Result<(), AppError> {
+        let patch = CstPatch::single(PatchOp::SetRollbackCursor(feature_id));
+        let label = match feature_id {
+            Some(fid) => format!("Rollback to Feature {}", fid.0),
+            None => "Clear Rollback Cursor".to_string(),
+        };
+        self.apply_cst_patch(patch, label)?;
+        if feature_id.is_none() {
+            self.rollback_index = None;
+            for f in &mut self.features {
+                f.rolled_back = false;
+            }
+        }
+        self.toast = Some((
+            false,
+            match feature_id {
+                Some(fid) => format!("Rolled back to Feature {}", fid.0),
+                None => "Rollback cursor cleared (all features active)".to_string(),
+            },
+        ));
+        Ok(())
+    }
+}

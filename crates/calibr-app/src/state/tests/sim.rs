@@ -1,0 +1,245 @@
+//! Simulation and FEA state tests.
+
+use calibr::model::BodyId;
+use calibr::view::{FeaPlotMode, ShadingMode};
+
+use crate::error::AppError;
+use crate::state::fea_solve::select_boundary_nodes_with_box;
+use crate::state::{SimSetupState, StudioState, extract_face_boundary_box};
+
+#[test]
+fn live_fea_populates_vertex_scalars_and_positive_von_mises_legend() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    let peak_mpa = state.run_live_fea()?;
+    assert!(
+        peak_mpa.is_finite() && peak_mpa > 0.0,
+        "expected positive peak Von Mises stress, got {peak_mpa}"
+    );
+
+    let legend =
+        state.scene.scalar_legend.as_ref().ok_or_else(|| {
+            AppError::Render("missing scalar_legend after run_live_fea".to_string())
+        })?;
+    assert_eq!(legend.title, "VON MISES");
+    assert_eq!(legend.unit, "MPa");
+    assert!(legend.max_val > 0.0);
+    assert!(legend.safety_factor.is_some());
+
+    for body in state.scene.bodies.values().filter(|b| b.visible) {
+        let scalars = body.vertex_scalars.as_ref().ok_or_else(|| {
+            AppError::Render("missing vertex_scalars after run_live_fea".to_string())
+        })?;
+        assert_eq!(scalars.len(), body.mesh.welded_positions.len());
+        assert!(scalars.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(scalars.iter().copied().fold(0.0_f32, f32::max) > 0.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn configurable_sim_setup_scales_fea_stress_and_populates_gpu_overlay_arrows()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // Run FEA with default Al 6061, -1000 N
+    let peak_1x = state.run_live_fea()?;
+    assert!(peak_1x > 0.0);
+    assert!(!state.overlay_3d_lines.is_empty());
+
+    // Double the load and switch to Steel 1045 -> linear elastic peak VM stress doubles (~2x)
+    state.sim_setup = SimSetupState::steel_1045();
+    state.sim_setup.load_force_n = [0.0, 0.0, -2000.0];
+    let (nodes, elems) = state.sim_generate_mesh()?;
+    assert!(nodes >= 4 && elems >= 1);
+
+    let peak_2x = state.run_live_fea()?;
+    assert!(
+        peak_2x > peak_1x * 1.5,
+        "expected doubling load to increase peak VM stress (1x={peak_1x}, 2x={peak_2x})"
+    );
+    assert!(state.sketch_dof_label.contains("Steel 1045"));
+    Ok(())
+}
+
+#[test]
+fn select_boundary_nodes_maps_picked_face_instead_of_x_fallback() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let body = state
+        .scene
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing Body 1".to_string()))?;
+
+    // Find the top Z-max face index on the 80x40x16 box (centroid z ~= 16 mm, x ~= 40 mm).
+    let mut top_face_idx = None;
+    for (tri, fid) in body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+    {
+        let z_avg = (body.mesh.welded_positions[tri[0]][2]
+            + body.mesh.welded_positions[tri[1]][2]
+            + body.mesh.welded_positions[tri[2]][2])
+            / 3.0;
+        if (z_avg - 16.0).abs() < 0.1 {
+            top_face_idx = Some(fid.index());
+            break;
+        }
+    }
+    let face_idx =
+        top_face_idx.ok_or_else(|| AppError::Render("missing top Z face".to_string()))?;
+    let nodes = vec![
+        [0.0, 20.0, 0.0],   // X-min, Z=0 (would be selected by X-min fallback)
+        [0.0, 20.0, 8.0],   // X-min, Z=8
+        [40.0, 20.0, 16.0], // Top face center (Z=16)
+        [60.0, 10.0, 16.0], // Top face (Z=16)
+        [20.0, 30.0, 16.0], // Top face (Z=16)
+    ];
+    let set_name = format!("Face {face_idx} (Body 1)");
+    let mapped = select_boundary_nodes_with_box(
+        &nodes,
+        &set_name,
+        true,
+        extract_face_boundary_box(&state.scene, &set_name),
+    );
+    assert!(mapped.contains(&2));
+    assert!(mapped.contains(&3));
+    assert!(mapped.contains(&4));
+    assert!(
+        !mapped.contains(&0),
+        "picked Z-max face must not silently fall back to X-min node 0"
+    );
+    Ok(())
+}
+
+#[test]
+fn matlr_builtin_presets_populate_sim_setup_state_and_studies() {
+    let presets = SimSetupState::available_presets();
+    assert_eq!(
+        presets.len(),
+        20,
+        "expected all 20 built-in matlr solid presets"
+    );
+    for slug in [
+        "al_6061_t6",
+        "steel_1045",
+        "pla_fdm",
+        "petg_fdm",
+        "ti_6al_4v",
+        "silicone_60a",
+    ] {
+        let mut setup = SimSetupState::default();
+        assert!(
+            setup.apply_matlr_preset(slug),
+            "expected matlr preset '{slug}' to apply cleanly"
+        );
+        assert_eq!(setup.material_id, slug);
+        assert!(setup.youngs_modulus_mpa > 0.0);
+        assert!(setup.yield_mpa > 0.0);
+    }
+}
+
+#[test]
+fn side_mirror_housing_sample_evaluates_and_analyzes_mold_draft_cleanly() -> Result<(), AppError> {
+    let mut state = StudioState::with_start_hub();
+    state.open_sample("side-mirror-housing")?;
+    let report = state.run_mold_tooling_analysis()?;
+    assert!(report.core_area_mm2 > 0.0);
+    assert!(report.cavity_area_mm2 > 0.0);
+    assert!(!state.overlay_3d_lines.is_empty());
+    assert_eq!(state.scene.shading, ShadingMode::DraftAngle);
+    Ok(())
+}
+
+#[test]
+fn fea_fp64_reactions_instant_fos_plot_switch_and_stress_probe() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    let peak_vm = state.run_live_fea()?;
+    assert!(peak_vm.is_finite() && peak_vm > 0.0);
+
+    let reaction = state.sim_setup.total_reaction_n.ok_or_else(|| {
+        AppError::Render("missing total_reaction_n after run_live_fea".to_string())
+    })?;
+    assert!(reaction.iter().all(|v| v.is_finite()));
+
+    let balance_res = state.sim_setup.reaction_balance_residual_n.ok_or_else(|| {
+        AppError::Render("missing reaction_balance_residual_n after run_live_fea".to_string())
+    })?;
+    assert!(
+        balance_res.is_finite() && balance_res < 1e-4,
+        "expected reaction balance residual < 1e-4 N, got {balance_res}"
+    );
+
+    let min_fos = state
+        .sim_setup
+        .min_fos
+        .ok_or_else(|| AppError::Render("missing min_fos after run_live_fea".to_string()))?;
+    assert!(
+        min_fos.is_finite() && min_fos > 0.0,
+        "expected min_fos > 0.0, got {min_fos}"
+    );
+    assert!(state.sim_setup.last_fea_mesh.is_some());
+    assert!(state.sim_setup.last_fea_result.is_some());
+
+    let vm_scalars = state
+        .scene
+        .bodies
+        .values()
+        .find(|b| b.visible)
+        .and_then(|b| b.vertex_scalars.clone())
+        .ok_or_else(|| AppError::Render("missing initial Von Mises vertex_scalars".to_string()))?;
+
+    // Switch plot mode to FactorOfSafety instantaneously without re-solving.
+    state.sim_setup.plot_mode = FeaPlotMode::FactorOfSafety;
+    state.apply_fea_post_settings();
+    assert_eq!(state.scene.fea_post.plot_mode, FeaPlotMode::FactorOfSafety);
+    let legend =
+        state.scene.scalar_legend.as_ref().ok_or_else(|| {
+            AppError::Render("missing scalar_legend after FOS switch".to_string())
+        })?;
+    assert_eq!(legend.title, "FACTOR OF SAFETY");
+    assert_eq!(legend.unit, "FOS");
+
+    let fos_scalars = state
+        .scene
+        .bodies
+        .values()
+        .find(|b| b.visible)
+        .and_then(|b| b.vertex_scalars.clone())
+        .ok_or_else(|| AppError::Render("missing FOS vertex_scalars".to_string()))?;
+    assert_eq!(fos_scalars.len(), vm_scalars.len());
+    assert_ne!(
+        fos_scalars, vm_scalars,
+        "expected FactorOfSafety plot mode to remap body.vertex_scalars without re-solving"
+    );
+
+    // Probe exact barycentric stress at the mesh centroid.
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing scene bounding box for probe".to_string()))?;
+    let mid = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+    let probe = state
+        .probe_stress_at_point(mid)
+        .ok_or_else(|| AppError::Render("probe_stress_at_point returned None".to_string()))?;
+    assert!(probe.von_mises_mpa.is_finite() && probe.von_mises_mpa >= 0.0);
+    assert!(probe.displacement_mag_mm.is_finite() && probe.displacement_mag_mm >= 0.0);
+    assert!(
+        probe
+            .factor_of_safety
+            .is_some_and(|f| f.is_finite() && f > 0.0)
+    );
+    assert_eq!(state.sim_setup.last_probe, Some(probe));
+    Ok(())
+}

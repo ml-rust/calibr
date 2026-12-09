@@ -1,0 +1,419 @@
+//! The `StudioState` struct and its default construction.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cadr::brep::{BrepModel, SolidId};
+use cadr::mesh::HalfEdgeMesh;
+use calibr::assembly::{InstanceId, KinematicJoint, MateSpec};
+use calibr::features::{PartEvaluation, RegenCacheStats};
+use calibr::model::{BodyId, ConfigId, ContentHash, CstDocument, LifecycleState, ModelStore};
+use calibr::sketch::{IconCullConfig, Sketch2d};
+use calibr::view::{
+    CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset,
+    OverlayScene, PickHit, SceneBvh, ThemeMode,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_axp::ActivityBus;
+
+use super::{
+    ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
+    ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel, MassPropsCache,
+    OnboardingTutorial, ParamRow, PersistentAssistantRuntime, SidebarDragItem, SimSetupState,
+    WorkspaceMode, WorkspaceProfile, WorldCallout,
+};
+use crate::components::icons::CadIcon;
+use crate::document::{CommandHistory, ImportedFileResult};
+use crate::error::AppError;
+
+/// Cached `(sketch_revision, remaining_dof)` for `build_axp_active_view_snapshot`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type SketchDofCache = Arc<std::sync::Mutex<Option<(u64, Option<usize>)>>>;
+
+/// Complete declarative state required to drive Calibr Studio UI and 3D viewport composition.
+#[derive(Debug, Clone)]
+pub struct StudioState {
+    /// Document filename or title displayed in Row 1.
+    pub doc_title: String,
+    /// Engineering release lifecycle state (`InWork`, `InReview`, `Released`, `Obsolete`).
+    pub lifecycle: LifecycleState,
+    /// Available `FamilyTable` configuration names.
+    pub configs: Vec<String>,
+    /// Active selected configuration name.
+    pub active_config: String,
+    /// Active resolved `FamilyTable` configuration identifier, if any.
+    pub active_config_id: Option<ConfigId>,
+    /// Baseline CST document snapshot used for real `calibr::ai::diff_documents` comparisons.
+    pub baseline_doc: CstDocument,
+    /// Active workspace tab (`Part`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`).
+    pub workspace: WorkspaceMode,
+    /// Active workflow profile (`Mcad`, `Direct`, `Maker`, `Drafting2d`, `SimCam`, `Viz`).
+    pub active_profile: WorkspaceProfile,
+    /// Object snap toggle (`F3`) for 2D drafting and sketching.
+    pub osnap_enabled: bool,
+    /// Orthogonal cursor lock toggle (`F8`) for 2D drafting and sketching.
+    pub ortho_enabled: bool,
+    /// Current text inside the compact bottom 2D command bar.
+    pub drafting_command_input: String,
+    /// Ordered history of dispatched 2D drafting commands.
+    pub drafting_command_log: Vec<String>,
+    /// Paper-space drawing sheet tab names (`Sheet 1`, `Sheet 2`, ...).
+    pub paper_sheets: Vec<String>,
+    /// Active zero-based index into `paper_sheets`.
+    pub active_sheet_index: usize,
+    /// Body IDs currently marked with the subtractive Hole role in Maker mode.
+    pub hole_bodies: BTreeSet<u64>,
+    /// Active tool button highlighted in Row 2.
+    pub active_tool: Option<CadIcon>,
+    /// UI and viewport color theme (`Dark` or `Light`).
+    pub theme: ThemeMode,
+    /// Collapses docks and secondary toolbars so canvas occupies `>= 94%` (`Z` toggle).
+    pub zen_mode: bool,
+    /// Left dock visibility flag (`244 px` when open, `0 px` when closed or zen).
+    pub left_dock_open: bool,
+    /// Contextual right inspector state (`Hidden` when idle = `0 px`).
+    pub inspector: InspectorPanel,
+    /// Active `Ctrl+K` fuzzy command palette `(query, results)` overlay.
+    pub command_palette: Option<CommandPaletteState>,
+    /// Active hover tooltip `(icon, title, shortcut, description)` overlay.
+    pub tooltip: Option<(CadIcon, String, String, String)>,
+    /// Empty startup hub & new-document template modal toggle.
+    pub startup_modal: bool,
+    /// Suppression cascade warning dialog `(blocked_feature, dependent_features)`.
+    pub cascade_dialog: Option<(String, Vec<String>)>,
+    /// Bottom notification pill `(is_error, message)`.
+    pub toast: Option<(bool, String)>,
+    /// Zero-based index inside `features` after which the orange `RollbackCursor` bar is drawn.
+    pub rollback_index: Option<usize>,
+    /// Ordered feature rows shown in the Left Dock and bottom timeline.
+    pub features: Vec<FeatureTreeRow>,
+    /// Solid and open-surface bodies listed in the Left Dock.
+    pub bodies: Vec<BodyTreeRow>,
+    /// Body IDs currently collapsed in the Left Dock per-body feature tree (empty = all expanded).
+    pub collapsed_bodies: BTreeSet<u64>,
+    /// Parametric variables listed in the Left Dock.
+    pub params: Vec<ParamRow>,
+    /// Compact sketch DOF or conflict status string rendered in the status strip.
+    pub sketch_dof_label: String,
+    /// Active mouse/trackpad viewport navigation binding preset.
+    pub nav_preset: NavPreset,
+    /// Measured viewport render timing readout rendered in the status strip.
+    pub fps_label: String,
+    /// Active selection summary rendered on the right of the status strip.
+    pub selection_label: String,
+    /// Document default display unit (`mm`, `in`, `m`).
+    pub unit_label: String,
+    /// Complete 3D scene graph, camera, shading mode, section planes, and B-Rep highlights.
+    pub scene: CadScene,
+    /// Pre-populated custom 2D viewport overlay primitives.
+    pub overlay: OverlayScene,
+    /// Opens the top-right Shading Mode dropdown list when `true`.
+    pub active_mode_pill_open: bool,
+    /// Opens the bottom Nav Preset selector popup when `true`.
+    pub nav_menu_open: bool,
+    /// Logical UI DPI scale factor (`1.0` for 100%, `1.5` for 150%).
+    pub dpi_scale: f32,
+    /// Optional live `Sketch2d` automatically projected onto `viewport_rect` during compositing.
+    pub active_sketch: Option<(Sketch2d, IconCullConfig)>,
+    /// Optional 3D measurement probes projected onto `viewport_rect` during compositing.
+    pub active_measures: Vec<(MeasureResult, MeasurePrecision)>,
+    /// Optional 3D world coordinate where an RGB direct-edit triad gizmo should be projected.
+    pub world_triad_anchor: Option<[f64; 3]>,
+    /// World-anchored dimension callouts `(world_a, world_b, world_text_pos, label)` projected at render time.
+    pub world_callouts: Vec<WorldCallout>,
+    /// World-anchored dimension callouts with explicit normalized sRGB RGBA colors.
+    pub colored_callouts: Vec<(WorldCallout, [f32; 4])>,
+    /// World-space dashed witness/extension line segments `(world_a, world_b, color)`.
+    pub witness_lines: Vec<([f64; 3], [f64; 3], [f32; 4])>,
+    /// Optional formatted mass/volume/area summary displayed alongside Measure/Inspect views.
+    pub mass_summary: Option<String>,
+    /// Highlights the top-right ViewCube frame to visualize pointer hover focus.
+    pub viewcube_hovered: bool,
+    /// Displays calibrated contrast & DPI calibration swatches inside the viewport.
+    pub show_contrast_matrix: bool,
+    /// Monotonic revision counter bumped on every viewport visual change.
+    pub scene_revision: u64,
+    /// Monotonic revision counter bumped only when 3D geometry changes (gates `SceneBvh` & mass-props cache).
+    pub geometry_revision: u64,
+    /// Monotonic revision counter bumped when 2D sketch or overlay geometry changes.
+    pub sketch_revision: u64,
+    /// Last reported physical viewport pixel dimensions `(width, height)`.
+    pub viewport_size: (u32, u32),
+    /// Real measured duration of the most recent viewport render in milliseconds.
+    pub last_render_ms: Option<f64>,
+    /// Real `CstDocument` undo/redo patch history, dirty flag, file path, and WAL recovery buffer.
+    pub history: CommandHistory,
+    /// Session-scoped `redb`-backed [`ModelStore`] used by `evaluate_document_with_store` for cached regen & undo/redo.
+    pub cache_store: Option<Arc<ModelStore>>,
+    /// Most recent live parametric B-Rep [`PartEvaluation`] synchronized into `scene`.
+    pub last_eval: Option<Arc<PartEvaluation>>,
+    /// BLAKE3 digest of the last applied [`PartEvaluation`] (gates scene mesh & BVH rebuilds).
+    pub last_eval_digest: Option<ContentHash>,
+    /// Real measured parametric rebuild duration in milliseconds from `evaluate_document_with_store`.
+    pub last_regen_ms: Option<f64>,
+    /// Cache hit/miss statistics recorded by the most recent `evaluate_document_with_store` call.
+    pub last_cache_stats: Option<RegenCacheStats>,
+    /// Floating viewport numeric/expression HUD (`Tab` between dims, `Enter` commit).
+    pub dim_hud: Option<DimHudState>,
+    /// Floating viewport right-click context menu state.
+    pub context_menu: Option<ContextMenuState>,
+    /// Active pure-Rust Open / Save file path prompt dialog.
+    pub file_prompt: Option<FilePromptState>,
+    /// File path currently hovered over the window during drag-and-drop.
+    pub hovered_file: Option<PathBuf>,
+    /// Dirty-close confirmation guard modal shown when closing with unsaved edits.
+    pub dirty_close_prompt: bool,
+    /// Currently isolated body identifier (all other bodies hidden), if any.
+    pub isolated_body: Option<BodyId>,
+    /// Captured per-body visibility flags saved before entering isolate mode so un-isolating restores prior hidden states.
+    pub pre_isolation_visibility: BTreeMap<BodyId, bool>,
+    /// Currently isolated assembly instance identifier mapped to an isolated body, if any.
+    pub isolated_instance: Option<InstanceId>,
+    /// `true` while a non-blocking background file import task is running.
+    pub import_in_progress: bool,
+    /// Staged result completed by [`Self::spawn_background_import`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) pending_import_result:
+        Arc<std::sync::Mutex<Option<(PathBuf, Result<ImportedFileResult, AppError>)>>>,
+    /// Editable output filesystem path used by `InspectorPanel::ExportModal`.
+    pub export_path: String,
+    /// Most recent ray-pick hit stack ordered for `Select Other` scroll cycling.
+    pub last_pick_hits: Vec<PickHit>,
+    /// Active index into `last_pick_hits` for `Select Other` cycling.
+    pub last_pick_index: usize,
+    /// Configurable structural FEA setup (element order, material, supports, and loads).
+    pub sim_setup: SimSetupState,
+    /// Interactive parametric Design Study & Multi-Objective Optimization state.
+    pub design_study: crate::study::DesignStudyState,
+    /// Interactive Render Studio state (HDRI lighting, lens DOF, materials, progressive path tracing).
+    pub render_studio: crate::render_studio::RenderStudioState,
+    /// Interactive Ergonomic Analysis state (ANSUR II manikin, arm IK, reach, sightline, RULA/REBA/NIOSH).
+    pub ergo: crate::ergo::ErgoPanelState,
+    /// Interactive 3D Print Pre-Flight configuration and latest verification report.
+    pub print_preflight: crate::print_preflight::PrintPreflightState,
+    /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
+    pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
+    /// Active pickable 3D direct-manipulation gizmo handles rendered in the viewport.
+    pub active_gizmo_handles: Vec<GizmoHandle>,
+    /// Active interactive 3D gizmo drag session, if a handle is currently being dragged.
+    pub active_gizmo_drag: Option<ActiveGizmoDrag>,
+    /// First-click 2D anchor point `[u, v]` for interactive canvas sketching.
+    pub sketch_draw_anchor: Option<[f64; 2]>,
+    /// Accumulated freehand stylus/pointer stroke samples `[u, v]` for `fit_scribble_nurbs`.
+    pub sketch_scribble_points: Vec<[f64; 2]>,
+    /// Editable half-edge triangle meshes keyed by imported mesh [`BodyId`].
+    pub mesh_bodies: BTreeMap<BodyId, HalfEdgeMesh>,
+    /// Analytic/NURBS B-Rep models converted from imported mesh bodies for STEP/IGES export.
+    pub converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
+    /// Toggleable floating AI-native Assistant state (`Chat`, `Playbooks`, `Settings`, `@mentions`, `dry_run` preview).
+    pub copilot: CopilotState,
+    /// Persistent in-process `CalibrAxpHost` + `AssistantHarness` runtime shared across turns.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub assistant_runtime: Arc<tokio::sync::Mutex<Option<PersistentAssistantRuntime>>>,
+    /// In-process real-time activity bus (exposed over loopback only when `--automation` / `CALIBR_AUTOMATION=1` is active).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub activity_bus: Arc<ActivityBus>,
+    /// `true` only when `--automation` or `CALIBR_AUTOMATION=1` is active.
+    pub automation_enabled: bool,
+    /// Cached desktop window geometry for zero-allocation automation snapshot updates.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub automation_window_geometry: Arc<std::sync::Mutex<Option<calibr_axp::WindowGeometry>>>,
+    /// Cached `(sketch_revision, remaining_dof)` for `build_axp_active_view_snapshot`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cached_sketch_dof: SketchDofCache,
+    /// Active sidebar entity being dragged toward the Assistant chat drop zone, if any.
+    pub sidebar_drag_item: Option<SidebarDragItem>,
+    /// `true` while any text/URL/key `<input>` has keyboard focus (suppresses single-key CAD shortcuts).
+    pub text_input_focused: bool,
+    /// Full-overlay Start / Home Hub visibility (`false` by default for headless shot parity).
+    pub show_start_hub: bool,
+    /// Most-recently-used file paths or sample titles displayed in the Start Hub.
+    pub recent_files: Vec<String>,
+    /// Whether uncommitted WAL crash-recovery edits are available to restore from the Start Hub.
+    pub wal_recovery_available: bool,
+    /// Active interactive step-by-step CST onboarding tutorial, if any.
+    pub active_tutorial: Option<OnboardingTutorial>,
+    /// Whether the Assembly exploded view offset transform is active.
+    pub exploded_view: bool,
+    /// Active assembly mate specifications tracked for live residual and conflict diagnostics.
+    pub assembly_mates: Vec<MateSpec>,
+    /// Explicit parent-child kinematic joints tracked for assembly motion driving and URDF export.
+    pub assembly_joints: Vec<KinematicJoint>,
+    /// Captured initial scene body meshes before kinematic joint stepping to prevent cumulative drift.
+    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, cadr::brep::TessellatedMesh>,
+    /// Applied per-body world translation offsets `[dx, dy, dz]` when `exploded_view` is active.
+    pub exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
+    /// Captured assembled vertex positions per body before applying exploded-view offsets (zero float drift).
+    pub exploded_base_positions: BTreeMap<BodyId, Vec<[f64; 3]>>,
+    /// Ordered Assembly exploded-view extraction steps.
+    pub explode_steps: Vec<ExplodeStepEntry>,
+    /// Normalized exploded-view factor (`0.0..=1.0`, driving the `0–100%` slider).
+    pub explode_factor: f64,
+    /// Currently selected exploded-view step identifier in the Inspector list, if any.
+    pub explode_selected_step: Option<usize>,
+    /// Draft body identifier (`BodyId.0`) in the manual Exploded View step editor.
+    pub explode_draft_body_id: Option<u64>,
+    /// Draft cardinal axis pill (`"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`).
+    pub explode_draft_axis: String,
+    /// Draft extraction distance in millimetres for the manual Exploded View step editor.
+    pub explode_draft_distance_mm: f64,
+    /// Raw text buffer for the `Dist (mm)` input in the Exploded View panel.
+    pub explode_draft_distance_text: String,
+    /// Defined 2D drafting layers for the Drafting2D workspace.
+    pub drafting_layers: Vec<String>,
+    /// Currently active 2D drafting layer name.
+    pub active_layer: String,
+    /// Defined reusable 2D drafting blocks.
+    pub drafting_blocks: Vec<String>,
+    /// Attached external reference (XREF) drawing paths or identifiers.
+    pub drafting_xrefs: Vec<String>,
+    /// Whether 3D Class-A curvature combs are currently displayed in the viewport.
+    pub show_curvature_combs: bool,
+    pub(crate) bvh_cache: Option<(u64, Arc<SceneBvh>)>,
+    pub(crate) bvh_build_count: u64,
+    pub(crate) mesh_rebuild_count: u64,
+    pub(crate) mass_props_cache: Option<MassPropsCache>,
+}
+
+impl Default for StudioState {
+    fn default() -> Self {
+        Self {
+            doc_title: "untitled.calibr".to_string(),
+            lifecycle: LifecycleState::InWork,
+            configs: vec![
+                "Standard".to_string(),
+                "Heavy-Duty".to_string(),
+                "Lightweight".to_string(),
+            ],
+            active_config: "Standard".to_string(),
+            active_config_id: Some(ConfigId(1)),
+            baseline_doc: crate::document::default_cst_document(),
+            workspace: WorkspaceMode::Part,
+            active_profile: WorkspaceProfile::Mcad,
+            osnap_enabled: true,
+            ortho_enabled: false,
+            drafting_command_input: String::new(),
+            drafting_command_log: Vec::new(),
+            paper_sheets: vec!["Sheet 1".to_string(), "Sheet 2".to_string()],
+            active_sheet_index: 0,
+            hole_bodies: BTreeSet::new(),
+            active_tool: None,
+            theme: ThemeMode::Dark,
+            zen_mode: false,
+            left_dock_open: true,
+            inspector: InspectorPanel::Hidden,
+            command_palette: None,
+            tooltip: None,
+            startup_modal: false,
+            cascade_dialog: None,
+            toast: None,
+            rollback_index: None,
+            features: Vec::new(),
+            bodies: Vec::new(),
+            collapsed_bodies: BTreeSet::new(),
+            params: Vec::new(),
+            sketch_dof_label: "Manifold Ready".to_string(),
+            nav_preset: NavPreset::Calibr,
+            fps_label: "-- ms".to_string(),
+            selection_label: "0 selected".to_string(),
+            unit_label: "mm".to_string(),
+            scene: CadScene::new(),
+            overlay: OverlayScene::new(),
+            active_mode_pill_open: false,
+            nav_menu_open: false,
+            dpi_scale: 1.0,
+            active_sketch: None,
+            active_measures: Vec::new(),
+            world_triad_anchor: None,
+            world_callouts: Vec::new(),
+            colored_callouts: Vec::new(),
+            witness_lines: Vec::new(),
+            mass_summary: None,
+            viewcube_hovered: false,
+            show_contrast_matrix: false,
+            scene_revision: 1,
+            geometry_revision: 1,
+            sketch_revision: 1,
+            viewport_size: (1196, 798),
+            last_render_ms: None,
+            history: CommandHistory::default(),
+            cache_store: None,
+            last_eval: None,
+            last_eval_digest: None,
+            last_regen_ms: None,
+            last_cache_stats: None,
+            dim_hud: None,
+            context_menu: None,
+            file_prompt: None,
+            hovered_file: None,
+            dirty_close_prompt: false,
+            isolated_body: None,
+            pre_isolation_visibility: BTreeMap::new(),
+            isolated_instance: None,
+            import_in_progress: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_import_result: Arc::new(std::sync::Mutex::new(None)),
+            export_path: "calibr_export.step".to_string(),
+            last_pick_hits: Vec::new(),
+            last_pick_index: 0,
+            sim_setup: SimSetupState::default(),
+            design_study: crate::study::DesignStudyState::default(),
+            render_studio: crate::render_studio::RenderStudioState::default(),
+            ergo: crate::ergo::ErgoPanelState::default(),
+            print_preflight: crate::print_preflight::PrintPreflightState::default(),
+            overlay_3d_lines: Vec::new(),
+            active_gizmo_handles: Vec::new(),
+            active_gizmo_drag: None,
+            sketch_draw_anchor: None,
+            sketch_scribble_points: Vec::new(),
+            mesh_bodies: BTreeMap::new(),
+            converted_brep_bodies: BTreeMap::new(),
+            copilot: CopilotState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            assistant_runtime: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            activity_bus: Arc::new(ActivityBus::new()),
+            automation_enabled: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            automation_window_geometry: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            cached_sketch_dof: Arc::new(std::sync::Mutex::new(None)),
+            sidebar_drag_item: None,
+            text_input_focused: false,
+            show_start_hub: false,
+            recent_files: Vec::new(),
+            wal_recovery_available: false,
+            active_tutorial: None,
+            exploded_view: false,
+            assembly_mates: Vec::new(),
+            assembly_joints: Vec::new(),
+            kinematic_base_meshes: BTreeMap::new(),
+            exploded_offsets: BTreeMap::new(),
+            exploded_base_positions: BTreeMap::new(),
+            explode_steps: Vec::new(),
+            explode_factor: 0.0,
+            explode_selected_step: None,
+            explode_draft_body_id: None,
+            explode_draft_axis: "+X".to_string(),
+            explode_draft_distance_mm: 40.0,
+            explode_draft_distance_text: "40.0".to_string(),
+            drafting_layers: vec![
+                "0".to_string(),
+                "VISIBLE".to_string(),
+                "HIDDEN".to_string(),
+                "CENTER".to_string(),
+                "DIM".to_string(),
+            ],
+            active_layer: "VISIBLE".to_string(),
+            drafting_blocks: Vec::new(),
+            drafting_xrefs: Vec::new(),
+            show_curvature_combs: false,
+            bvh_cache: None,
+            bvh_build_count: 0,
+            mesh_rebuild_count: 0,
+            mass_props_cache: None,
+        }
+    }
+}

@@ -1,0 +1,1183 @@
+//! Part, sketch, assembly, drawing, and document state tests.
+
+use std::collections::BTreeMap;
+
+use cadr::brep::{BrepModel, TessellationLod};
+use calibr::assembly::{InstanceId, JointId, KinematicJoint};
+use calibr::model::{BodyId, ConfigId, PatchOp};
+use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind, extract_profiles};
+use calibr::view::{DisplayMaterial, GizmoKind, NavPreset};
+
+use crate::components::icons::CadIcon;
+use crate::document::compute_scene_mass_props;
+use crate::error::AppError;
+use crate::state::fea_solve::mesh_aabb;
+use crate::state::part_types::explode_axis_index;
+use crate::state::{
+    BodyTreeRow, DimHudState, DraftingCommand, InspectorPanel, MakerShapeKind, StudioState,
+    WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+};
+
+use super::support::sample_box_state;
+
+#[test]
+fn orbit_by_performs_zero_mesh_rebuilds() -> Result<(), AppError> {
+    let mut state = sample_box_state()?;
+    let initial_eye = state.scene.camera.eye;
+    let before_mesh = state
+        .scene
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing body".to_string()))?
+        .render_mesh
+        .clone();
+
+    for _ in 0..10 {
+        state.orbit_by(12.0, -5.0);
+    }
+
+    assert_ne!(state.scene.camera.eye, initial_eye);
+    assert_eq!(state.mesh_rebuild_count(), 0);
+    let after_mesh = state
+        .scene
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing body".to_string()))?
+        .render_mesh
+        .clone();
+    assert_eq!(before_mesh, after_mesh);
+    Ok(())
+}
+
+#[test]
+fn cached_bvh_performs_zero_rebuilds_across_repeated_picks() -> Result<(), AppError> {
+    let mut state = sample_box_state()?;
+    assert_eq!(state.bvh_build_count(), 0);
+
+    state.pick_at(600.0, 400.0);
+    assert_eq!(state.bvh_build_count(), 1);
+
+    for i in 0..8 {
+        state.hover_at(580.0 + f64::from(i) * 5.0, 390.0 + f64::from(i) * 3.0);
+        state.pick_at(580.0 + f64::from(i) * 5.0, 390.0 + f64::from(i) * 3.0);
+    }
+    assert_eq!(state.bvh_build_count(), 1);
+
+    state.bump_geometry_revision();
+    state.pick_at(600.0, 400.0);
+    assert_eq!(state.bvh_build_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn undo_redo_mutates_and_restores_cst_document_state() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let initial_src = state.history.doc.to_text();
+    assert!(!state.history.can_undo());
+    assert!(!state.history.can_redo());
+
+    state.apply_param_edit("width", "120 mm")?;
+    let edited_src = state.history.doc.to_text();
+    assert_ne!(edited_src, initial_src);
+    assert!(edited_src.contains("120 mm"));
+    assert!(state.history.can_undo());
+    assert!(state.is_dirty());
+
+    assert!(state.undo()?);
+    assert_eq!(state.history.doc.to_text(), initial_src);
+    assert!(state.history.can_redo());
+
+    assert!(state.redo()?);
+    assert_eq!(state.history.doc.to_text(), edited_src);
+    Ok(())
+}
+
+#[test]
+fn profile_switch_updates_nav_preset_and_prioritizes_palette_commands() {
+    let mut state = StudioState::default();
+    assert_eq!(state.active_profile, WorkspaceProfile::Mcad);
+    assert_eq!(state.nav_preset, NavPreset::Calibr);
+
+    state.toggle_command_palette();
+    for profile in WorkspaceProfile::ALL {
+        state.set_profile(profile);
+        assert_eq!(state.active_profile, profile);
+        assert_eq!(state.nav_preset, profile.default_nav_preset());
+        let ranked = palette_items_for_profile(profile);
+        assert!(!ranked.is_empty());
+        if let Some((_, ref live_items)) = state.command_palette {
+            assert_eq!(
+                live_items.first().map(|i| &i.0),
+                ranked.first().map(|i| &i.0)
+            );
+        }
+    }
+
+    let maker_top = palette_items_for_profile(WorkspaceProfile::Maker);
+    assert!(
+        maker_top
+            .iter()
+            .take(4)
+            .any(|(l, _, _)| l.contains("Solid / Hole"))
+    );
+    let draft_top = palette_items_for_profile(WorkspaceProfile::Drafting2d);
+    assert!(
+        draft_top
+            .iter()
+            .take(4)
+            .any(|(l, _, _)| l.contains("2D Line"))
+    );
+}
+
+#[test]
+fn f3_f8_toggle_osnap_ortho_and_drafting_command_bar_dispatches_cleanly() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    assert!(state.osnap_enabled);
+    assert!(!state.ortho_enabled);
+    assert!(!state.is_drafting_bar_visible());
+
+    assert!(!state.toggle_osnap());
+    assert!(!state.osnap_enabled);
+    assert!(state.toggle_osnap());
+    assert!(state.osnap_enabled);
+
+    assert!(state.toggle_ortho());
+    assert!(state.ortho_enabled);
+    assert!(!state.toggle_ortho());
+    assert!(!state.ortho_enabled);
+
+    state.set_profile(WorkspaceProfile::Drafting2d);
+    assert!(state.is_drafting_bar_visible());
+
+    for cmd in DraftingCommand::ALL {
+        let dispatched = state.dispatch_drafting_command(cmd.keyword())?;
+        assert_eq!(dispatched, cmd.keyword());
+        assert_eq!(state.active_tool, Some(cmd.icon()));
+    }
+
+    let alias_out = state.dispatch_drafting_command("  c 25 ")?;
+    assert_eq!(alias_out, "CIRCLE 25");
+    assert_eq!(state.active_tool, Some(CadIcon::Circle));
+    assert_eq!(
+        state.drafting_command_log.len(),
+        DraftingCommand::ALL.len() + 1
+    );
+
+    let err = state.dispatch_drafting_command("UNKNOWN_CMD");
+    assert!(err.is_err());
+    Ok(())
+}
+
+#[test]
+fn maker_shape_bin_and_actions_append_undoable_cst_features() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    state.set_profile(WorkspaceProfile::Maker);
+    let initial_text = state.history.doc.to_text();
+
+    let box_id = state.append_maker_shape(MakerShapeKind::Box)?;
+    assert!(state.history.doc.to_text().contains("box"));
+    assert_eq!(state.features.last().map(|f| f.id), Some(box_id.0));
+    assert!(state.last_eval.is_some());
+
+    assert!(state.toggle_active_body_hole_role()?);
+    assert!(state.history.doc.to_text().contains("hole"));
+
+    let _grp = state.group_maker_selection()?;
+    assert!(state.history.doc.to_text().contains("group"));
+
+    let _align = state.align_maker_selection()?;
+    assert!(state.history.doc.to_text().contains("align"));
+
+    let _drop = state.drop_to_workplane()?;
+    assert!(state.history.doc.to_text().contains("drop_to_workplane"));
+
+    // Undo all 5 edits back to initial CST text
+    for _ in 0..5 {
+        assert!(state.undo()?);
+    }
+    assert_eq!(state.history.doc.to_text(), initial_text);
+    Ok(())
+}
+
+#[test]
+fn live_param_edit_undo_redo_updates_brep_volume_and_hits_cache_store() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let initial_stats = state.evaluate_and_sync_scene()?;
+    assert!(initial_stats.cache_misses > 0);
+    assert!(state.last_regen_ms.is_some());
+
+    let initial_eye = state.scene.camera.eye;
+    let (vol_before, _, _) = compute_scene_mass_props(&state.scene);
+    // 80 mm * 40 mm * 16 mm = 51.2 cm³.
+    assert!(
+        (vol_before - 51.2).abs() < 0.5,
+        "expected ~51.2 cm³, got {vol_before}"
+    );
+    let (_, bmax_before) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bbox before edit".to_string()))?;
+    assert!((bmax_before[0] - 80.0).abs() < 1e-3);
+
+    // Edit width -> 120 mm: volume becomes 120 * 40 * 16 = 76.8 cm³, camera stays preserved.
+    state.apply_param_edit("width", "120 mm")?;
+    assert_eq!(state.scene.camera.eye, initial_eye);
+    let (vol_after, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(
+        (vol_after - 76.8).abs() < 0.5,
+        "expected ~76.8 cm³, got {vol_after}"
+    );
+    let (_, bmax_after) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bbox after edit".to_string()))?;
+    assert!((bmax_after[0] - 120.0).abs() < 1e-3);
+
+    // Undo restores exact previous volume and hits ModelStore checkpoint cache.
+    assert!(state.undo()?);
+    let (vol_undo, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(
+        (vol_undo - vol_before).abs() < 1e-3,
+        "undo volume {vol_undo} != {vol_before}"
+    );
+    let undo_hits = state.last_cache_stats.as_ref().map_or(0, |s| s.cache_hits);
+    assert!(
+        undo_hits > 0,
+        "expected ModelStore cache hit on undo, got {undo_hits}"
+    );
+
+    // Redo reapplies edited volume and hits ModelStore checkpoint cache.
+    assert!(state.redo()?);
+    let (vol_redo, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(
+        (vol_redo - vol_after).abs() < 1e-3,
+        "redo volume {vol_redo} != {vol_after}"
+    );
+    let redo_hits = state.last_cache_stats.as_ref().map_or(0, |s| s.cache_hits);
+    assert!(
+        redo_hits > 0,
+        "expected ModelStore cache hit on redo, got {redo_hits}"
+    );
+    Ok(())
+}
+
+#[test]
+fn paper_space_sheet_tabs_add_and_select_cleanly() {
+    let mut state = StudioState::default();
+    state.set_workspace(WorkspaceMode::Drawing);
+    assert!(state.is_drafting_bar_visible());
+    assert_eq!(state.active_sheet_name(), "Sheet 1");
+
+    state.select_paper_sheet(1);
+    assert_eq!(state.active_sheet_name(), "Sheet 2");
+
+    let idx = state.add_paper_sheet();
+    assert_eq!(idx, 2);
+    assert_eq!(state.active_sheet_name(), "Sheet 3");
+}
+
+#[test]
+fn toolbar_actions_sketch_assembly_drawing_sheetmetal_inspect_and_sim_execute_real_ops()
+-> Result<(), AppError> {
+    use crate::components::tool_strip::execute_toolbar_action;
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // Sketch toolbar actions mutate active_sketch + DOF label + overlay
+    state.set_workspace(WorkspaceMode::Sketch);
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    execute_toolbar_action(&mut state, "Rect", CadIcon::Rectangle)?;
+    execute_toolbar_action(&mut state, "Circle", CadIcon::Circle)?;
+    execute_toolbar_action(&mut state, "Arc", CadIcon::Arc)?;
+    execute_toolbar_action(&mut state, "Dimension", CadIcon::Measure)?;
+    execute_toolbar_action(&mut state, "Constraint", CadIcon::Constraint)?;
+    let (sk, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+    assert!(sk.segments.len() >= 7);
+    assert!(!sk.constraints.is_empty());
+    assert!(state.sketch_dof_label.contains("Sketch DOF"));
+
+    // Assembly toolbar actions: Insert, Mate, Interference, Explode
+    state.set_workspace(WorkspaceMode::Assembly);
+    let before_bodies = state.scene.bodies.len();
+    execute_toolbar_action(&mut state, "Insert Part", CadIcon::Assembly)?;
+    assert!(state.scene.bodies.len() > before_bodies);
+    execute_toolbar_action(&mut state, "Mate", CadIcon::Constraint)?;
+    assert!(state.sketch_dof_label.contains("Mate solved"));
+    let report = state.assembly_check_interference()?;
+    assert!(state.sketch_dof_label.contains("Interference:"));
+    assert_eq!(report.interferences.len(), 0);
+    let (_, bmax_before_explode) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bbox before explode".to_string()))?;
+    execute_toolbar_action(&mut state, "Explode", CadIcon::MoveFace)?;
+    assert_eq!(state.inspector, InspectorPanel::ExplodedView);
+    assert_eq!(state.active_tool, Some(CadIcon::MoveFace));
+    assert!(!state.exploded_view);
+    assert!(state.toggle_exploded_view());
+    assert!(state.exploded_view);
+    let (_, bmax_after_explode) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bbox after explode".to_string()))?;
+    assert!(bmax_after_explode[0] > bmax_before_explode[0] + 1.0);
+    assert!(!state.toggle_exploded_view());
+    assert!(!state.exploded_view);
+
+    // Drawing toolbar actions rebuild live DrawingSheetRender via project_view
+    state.set_workspace(WorkspaceMode::Drawing);
+    execute_toolbar_action(&mut state, "Base View", CadIcon::Drawing)?;
+    let sheet = state
+        .scene
+        .drawing_sheet
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing drawing_sheet".to_string()))?;
+    assert_eq!(sheet.views.len(), 4);
+    assert!(sheet.views.iter().all(|v| !v.visible_segments.is_empty()));
+
+    // Inspect toolbar actions: Measure, Section, DFM
+    state.set_workspace(WorkspaceMode::Inspect);
+    execute_toolbar_action(&mut state, "Measure", CadIcon::Measure)?;
+    assert!(!state.active_measures.is_empty());
+    execute_toolbar_action(&mut state, "Section", CadIcon::Section)?;
+    assert!(!state.scene.section.planes.is_empty());
+    execute_toolbar_action(&mut state, "Section", CadIcon::Section)?;
+    assert!(state.scene.section.planes.is_empty());
+    let dfm = state.run_live_dfm()?;
+    assert!(dfm.faces_checked >= 6);
+    assert!(state.sketch_dof_label.contains("DFM"));
+
+    // SheetMetal toolbar actions: Base Flange, Edge Flange, Unfold
+    state.set_workspace(WorkspaceMode::SheetMetal);
+    execute_toolbar_action(&mut state, "Base Flange", CadIcon::SheetMetal)?;
+    execute_toolbar_action(&mut state, "Edge Flange", CadIcon::Fillet)?;
+    let flat = state.sheet_unfold_flat_pattern()?;
+    assert!(flat.bounding_rect_mm[0] > 0.0 && flat.bounding_rect_mm[1] > 0.0);
+    assert_eq!(flat.bend_lines.len(), 1);
+
+    // Drafting2d toolbar actions: Layers, Block, XREF
+    state.set_profile(WorkspaceProfile::Drafting2d);
+    let before_layers = state.drafting_layers.len();
+    execute_toolbar_action(&mut state, "Layers", CadIcon::Layers)?;
+    assert_eq!(state.drafting_layers.len(), before_layers + 1);
+    execute_toolbar_action(&mut state, "Block", CadIcon::Folder)?;
+    assert_eq!(state.drafting_blocks.len(), 1);
+    execute_toolbar_action(&mut state, "XREF", CadIcon::Diff)?;
+    assert_eq!(state.drafting_xrefs.len(), 1);
+
+    Ok(())
+}
+
+#[test]
+fn palette_execution_drafting_commands_and_active_config_cycling_mutate_live_brep()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // Ctrl+K palette execution
+    state.toggle_command_palette();
+    state.filter_command_palette("extrude");
+    let executed = state.execute_palette_command("Extrude Boss")?;
+    assert_eq!(executed, "Extrude Boss");
+    assert!(state.command_palette.is_none());
+    assert!(state.history.doc.features().len() >= 2);
+
+    // dispatch_drafting_command for 3D commands (HOLE, FILLET, UNDO, REDO)
+    let before_feats = state.history.doc.features().len();
+    assert_eq!(state.dispatch_drafting_command("HOLE 6")?, "HOLE 6");
+    assert_eq!(state.history.doc.features().len(), before_feats + 1);
+    assert_eq!(state.dispatch_drafting_command("FILLET 1.5")?, "FILLET 1.5");
+    assert_eq!(state.history.doc.features().len(), before_feats + 2);
+    assert_eq!(state.dispatch_drafting_command("UNDO")?, "UNDO");
+    assert_eq!(state.history.doc.features().len(), before_feats + 1);
+    assert_eq!(state.dispatch_drafting_command("REDO")?, "REDO");
+    assert_eq!(state.history.doc.features().len(), before_feats + 2);
+
+    // active_config cycling updates evaluated B-Rep volume cleanly
+    let mut cfg_state = StudioState::default();
+    let _ = cfg_state.evaluate_and_sync_scene()?;
+    let (vol_std, _, _) = compute_scene_mass_props(&cfg_state.scene);
+    assert_eq!(cfg_state.active_config, "Standard");
+
+    let cfg_heavy = cfg_state.cycle_active_config()?;
+    assert_eq!(cfg_heavy, "Heavy-Duty");
+    let (vol_heavy, _, _) = compute_scene_mass_props(&cfg_state.scene);
+    assert!(
+        vol_heavy > vol_std * 1.3,
+        "expected Heavy-Duty config volume ({vol_heavy}) > Standard ({vol_std})"
+    );
+
+    let cfg_light = cfg_state.cycle_active_config()?;
+    assert_eq!(cfg_light, "Lightweight");
+    let (vol_light, _, _) = compute_scene_mass_props(&cfg_state.scene);
+    assert!(
+        vol_light < vol_std * 0.8,
+        "expected Lightweight config volume ({vol_light}) < Standard ({vol_std})"
+    );
+
+    let cfg_back = cfg_state.cycle_active_config()?;
+    assert_eq!(cfg_back, "Standard");
+    let (vol_back, _, _) = compute_scene_mass_props(&cfg_state.scene);
+    assert!(
+        (vol_back - vol_std).abs() < 0.1,
+        "expected cycling back to Standard to restore volume ({vol_back} vs {vol_std})"
+    );
+    Ok(())
+}
+
+#[test]
+fn gizmo_drag_preview_esc_abort_zero_mutation_and_single_ctrl_z_revert() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let base_hash = state.history.doc.content_hash();
+    let base_undo_len = state.history.undo_stack.undo_len();
+    let (base_vol, _, _) = compute_scene_mass_props(&state.scene);
+
+    // Start Push/Pull drag, preview live delta, then abort with Esc (dismiss_overlays).
+    state.start_gizmo_drag_for_handle(1, GizmoKind::PushPullArrow, [400.0, 400.0]);
+    assert!(state.active_gizmo_drag.is_some());
+    assert!(state.dim_hud.is_some());
+    state.update_gizmo_drag(400.0, 320.0);
+    assert!(
+        state
+            .active_gizmo_drag
+            .as_ref()
+            .is_some_and(|d| d.current_delta_mm > 1.0)
+    );
+    state.dismiss_overlays();
+    assert!(state.active_gizmo_drag.is_none());
+    assert_eq!(state.history.doc.content_hash(), base_hash);
+    assert_eq!(state.history.undo_stack.undo_len(), base_undo_len);
+
+    // Now drag again and commit -> single atomic CST patch, reverted in 1 Ctrl+Z.
+    state.start_gizmo_drag_for_handle(1, GizmoKind::PushPullArrow, [400.0, 400.0]);
+    state.update_gizmo_drag(400.0, 300.0);
+    let committed = state.commit_gizmo_drag()?;
+    assert!(committed);
+    assert_ne!(state.history.doc.content_hash(), base_hash);
+    assert_eq!(state.history.undo_stack.undo_len(), base_undo_len + 1);
+    let (grown_vol, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(grown_vol > base_vol * 1.05);
+
+    // Single undo reverts the full drag cleanly.
+    assert!(state.undo()?);
+    assert_eq!(state.history.doc.content_hash(), base_hash);
+    let (reverted_vol, _, _) = compute_scene_mass_props(&state.scene);
+    assert!((reverted_vol - base_vol).abs() < 0.1);
+    Ok(())
+}
+
+#[test]
+fn family_table_resolve_config_switching_and_cst_diff_use_real_baseline() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let (std_vol, _, _) = compute_scene_mass_props(&state.scene);
+
+    let heavy = state.apply_config("Heavy-Duty")?;
+    assert_eq!(heavy, "Heavy-Duty");
+    assert_eq!(state.active_config_id, Some(ConfigId(2)));
+    let (heavy_vol, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(heavy_vol > std_vol * 1.4);
+
+    // Verify real calibr::ai::diff_documents baseline delta (not hardcoded 51.2).
+    state.apply_param_edit("width", "100 mm")?;
+    state.open_cst_diff_inspector();
+    match &state.inspector {
+        InspectorPanel::CstDiff {
+            volume_delta_mm3,
+            mass_delta_g,
+            ..
+        } => {
+            assert!(
+                *volume_delta_mm3 > 1000.0,
+                "expected positive real volume delta, got {volume_delta_mm3}"
+            );
+            assert!(
+                *mass_delta_g > 1.0,
+                "expected positive real mass delta, got {mass_delta_g}"
+            );
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected InspectorPanel::CstDiff, got {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn assembly_add_mate_commits_solved_se3_poses_into_scene_bodies() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let _ = state.assembly_insert_part()?;
+    assert_eq!(state.scene.bodies.len(), 2);
+
+    let b2_before = state
+        .scene
+        .bodies
+        .get(&BodyId(2))
+        .and_then(|b| mesh_aabb(&b.mesh.welded_positions))
+        .ok_or_else(|| AppError::Render("missing Body 2 bbox before mate".to_string()))?;
+    // Inserted part starts with a +15 mm gap from Body 1's max X (80 -> 95 mm).
+    assert!(b2_before.0[0] > 90.0);
+
+    state.assembly_add_mate()?;
+    let b2_after = state
+        .scene
+        .bodies
+        .get(&BodyId(2))
+        .and_then(|b| mesh_aabb(&b.mesh.welded_positions))
+        .ok_or_else(|| AppError::Render("missing Body 2 bbox after mate".to_string()))?;
+    assert!(
+        (b2_after.0[0] - 80.0).abs() < 1.0,
+        "expected mated Body 2 min X to move flush to 80.0 mm, got {}",
+        b2_after.0[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn toggle_body_expanded_and_feature_body_id_mapping() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    assert!(state.collapsed_bodies.is_empty());
+
+    let _ = state.evaluate_and_sync_scene()?;
+    assert!(!state.features.is_empty());
+    assert!(
+        state.features.iter().all(|f| f.body_id.is_some()),
+        "evaluated CST features should map to their owning body_id"
+    );
+    let first_body_id = state
+        .features
+        .first()
+        .and_then(|f| f.body_id)
+        .ok_or_else(|| AppError::Render("missing owning body_id".to_string()))?;
+
+    state.toggle_body_expanded(first_body_id);
+    assert!(state.collapsed_bodies.contains(&first_body_id));
+
+    state.toggle_body_expanded(first_body_id);
+    assert!(!state.collapsed_bodies.contains(&first_body_id));
+    Ok(())
+}
+
+#[test]
+fn exploded_view_panel_auto_explode_slider_manual_and_gizmo() -> Result<(), AppError> {
+    let shots = crate::scenes::all_shots()?;
+    let asm = shots
+        .into_iter()
+        .find(|s| s.id == "A10_dark_assembly")
+        .ok_or_else(|| AppError::Render("missing A10_dark_assembly".to_string()))?;
+    let mut state = asm.state;
+    assert_eq!(state.scene.bodies.len(), 5);
+
+    let initial_centroids: BTreeMap<BodyId, [f64; 3]> = state
+        .scene
+        .bodies
+        .keys()
+        .map(|&bid| (bid, state.scene_body_centroid(bid)))
+        .collect();
+
+    // 1. Clicking Explode opens the Inspector panel without auto-exploding or showing a 2D triad.
+    state.open_explode_panel();
+    assert_eq!(state.inspector, InspectorPanel::ExplodedView);
+    assert_eq!(state.active_tool, Some(CadIcon::MoveFace));
+    assert!(!state.exploded_view);
+    assert!((state.explode_factor - 0.0).abs() < 1e-9);
+    assert!(state.exploded_offsets.is_empty());
+    assert!(state.world_triad_anchor.is_none());
+    assert_eq!(state.active_gizmo_handles.len(), 3);
+
+    // 2. Auto Explode computes zero-overlap bounding-box-aware spacing.
+    state.auto_explode_assembly();
+    assert!(state.exploded_view);
+    assert!((state.explode_factor - 1.0).abs() < 1e-9);
+    assert_eq!(state.explode_steps.len(), 4);
+    assert!(state.world_callouts.is_empty());
+    assert!(state.colored_callouts.is_empty());
+    assert!(state.world_triad_anchor.is_none());
+    assert_eq!(state.witness_lines.len(), 4);
+
+    // Anchor body stays fixed; fasteners lift along +Z >= 56 mm; all 5 AABBs are strictly disjoint.
+    let aabbs: Vec<(BodyId, [f64; 3], [f64; 3])> = state
+        .scene
+        .bodies
+        .iter()
+        .map(|(&bid, b)| {
+            let (mn, mx) = mesh_aabb(&b.mesh.welded_positions).unwrap_or(([0.0; 3], [0.0; 3]));
+            (bid, mn, mx)
+        })
+        .collect();
+    for i in 0..aabbs.len() {
+        for j in (i + 1)..aabbs.len() {
+            let (_, mn_a, mx_a) = aabbs[i];
+            let (_, mn_b, mx_b) = aabbs[j];
+            let sep_x = mx_a[0] <= mn_b[0] - 1.0 || mx_b[0] <= mn_a[0] - 1.0;
+            let sep_y = mx_a[1] <= mn_b[1] - 1.0 || mx_b[1] <= mn_a[1] - 1.0;
+            let sep_z = mx_a[2] <= mn_b[2] - 1.0 || mx_b[2] <= mn_a[2] - 1.0;
+            assert!(
+                sep_x || sep_y || sep_z,
+                "bodies {:?} and {:?} AABBs must not overlap after auto_explode_assembly",
+                aabbs[i].0,
+                aabbs[j].0
+            );
+        }
+    }
+    for step in &state.explode_steps {
+        let is_fastener = state
+            .scene
+            .bodies
+            .get(&BodyId(step.body_id))
+            .is_some_and(|b| b.is_fastener);
+        if is_fastener {
+            assert!((step.axis[2] - 1.0).abs() < 1e-6);
+            assert!(step.distance_mm >= 56.0);
+        }
+    }
+
+    // 3. Slider at 50% scales all offsets smoothly to half.
+    let full_offset_b2 = state
+        .exploded_offsets
+        .get(&BodyId(2))
+        .copied()
+        .ok_or_else(|| AppError::Render("missing offset for body 2".to_string()))?;
+    state.set_explode_factor(0.5);
+    assert!(state.exploded_view);
+    assert!((state.explode_factor - 0.5).abs() < 1e-9);
+    let half_offset_b2 = state
+        .exploded_offsets
+        .get(&BodyId(2))
+        .copied()
+        .ok_or_else(|| AppError::Render("missing half offset for body 2".to_string()))?;
+    for axis_i in 0..3 {
+        assert!((half_offset_b2[axis_i] - full_offset_b2[axis_i] * 0.5).abs() < 1e-6);
+    }
+
+    // 4. Collapse returns bodies to exact assembled centroids and clears trail lines while keeping steps.
+    state.collapse_exploded_view();
+    assert!(!state.exploded_view);
+    assert!((state.explode_factor - 0.0).abs() < 1e-9);
+    assert!(state.witness_lines.is_empty());
+    assert_eq!(state.explode_steps.len(), 4);
+    for (&bid, &orig) in &initial_centroids {
+        let cur = state.scene_body_centroid(bid);
+        assert!((cur[0] - orig[0]).abs() < 1e-6);
+        assert!((cur[1] - orig[1]).abs() < 1e-6);
+        assert!((cur[2] - orig[2]).abs() < 1e-6);
+    }
+
+    // 5. Multi-axis manual step adds a second step on +Y without overwriting body 2's auto-exploded axis,
+    //    and delete refreshes draft + gizmos.
+    let orig_b2_step = state
+        .explode_steps
+        .iter()
+        .find(|s| s.body_id == 2)
+        .cloned()
+        .ok_or_else(|| AppError::Render("missing auto step for body 2".to_string()))?;
+    let extra_axis = if orig_b2_step.axis[1].abs() < 0.5 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let extra_axis_idx = explode_axis_index(extra_axis);
+    let before_add = state.explode_steps.len();
+    state.add_or_update_explode_step(2, extra_axis, 35.0);
+    assert!(state.exploded_view);
+    assert_eq!(state.explode_steps.len(), before_add + 1);
+    let step_b2_extra = state
+        .explode_steps
+        .iter()
+        .find(|s| s.body_id == 2 && explode_axis_index(s.axis) == extra_axis_idx)
+        .cloned()
+        .ok_or_else(|| AppError::Render("missing added axis step for body 2".to_string()))?;
+    assert!((step_b2_extra.distance_mm - 35.0).abs() < 1e-6);
+    let step_b2_orig = state
+        .explode_steps
+        .iter()
+        .find(|s| s.id == orig_b2_step.id)
+        .cloned()
+        .ok_or_else(|| {
+            AppError::Render("missing preserved original step for body 2".to_string())
+        })?;
+    state.delete_explode_step(step_b2_extra.id);
+    state.delete_explode_step(step_b2_orig.id);
+    assert!(!state.exploded_offsets.contains_key(&BodyId(2)));
+    assert_eq!(state.active_gizmo_handles.len(), 3);
+    if let Some(sel_id) = state.explode_selected_step {
+        let sel_step = state
+            .explode_steps
+            .iter()
+            .find(|s| s.id == sel_id)
+            .ok_or_else(|| AppError::Render("missing selected step after delete".to_string()))?;
+        assert_eq!(state.explode_draft_body_id, Some(sel_step.body_id));
+        assert_eq!(
+            state.explode_draft_distance_text,
+            format!("{:.1}", sel_step.distance_mm)
+        );
+    }
+
+    // 6. 3D Gizmo drag while ExplodedView panel is open updates step live and commits cleanly.
+    state.select_explode_body(2);
+    state.start_gizmo_drag_for_handle(10, GizmoKind::TranslateAxisX, [200.0, 200.0]);
+    state.update_gizmo_drag(260.0, 200.0);
+    assert!(state.explode_steps.iter().any(|s| s.body_id == 2));
+    assert!(state.commit_gizmo_drag()?);
+    assert!(state.exploded_offsets.contains_key(&BodyId(2)));
+    Ok(())
+}
+
+#[test]
+fn exploded_view_close_workspace_rebuild_drift_and_cancel() -> Result<(), AppError> {
+    let shots = crate::scenes::all_shots()?;
+    let asm = shots
+        .into_iter()
+        .find(|s| s.id == "A10_dark_assembly")
+        .ok_or_else(|| AppError::Render("missing A10_dark_assembly".to_string()))?;
+    let mut state = asm.state;
+
+    // Capture exact initial vertex positions and attach synthetic scalar/diff metadata on body 2.
+    let orig_b2_positions = state
+        .scene
+        .bodies
+        .get(&BodyId(2))
+        .ok_or_else(|| AppError::Render("missing body 2".to_string()))?
+        .mesh
+        .welded_positions
+        .clone();
+    if let Some(b2) = state.scene.bodies.get_mut(&BodyId(2)) {
+        b2.vertex_scalars = Some(vec![42.0_f32; b2.mesh.welded_positions.len()]);
+        b2.diff_tag = calibr::view::DiffTag::Modified;
+    }
+
+    // 1. Repeated 0.0 <-> 1.0 cycling has zero float drift and preserves body metadata.
+    state.open_explode_panel();
+    state.auto_explode_assembly();
+    for _ in 0..8 {
+        state.set_explode_factor(0.37);
+        state.set_explode_factor(1.0);
+        state.set_explode_factor(0.0);
+    }
+    let b2_after = state
+        .scene
+        .bodies
+        .get(&BodyId(2))
+        .ok_or_else(|| AppError::Render("missing body 2 after cycling".to_string()))?;
+    assert_eq!(b2_after.mesh.welded_positions, orig_b2_positions);
+    assert!(b2_after.vertex_scalars.is_some());
+    assert_eq!(b2_after.diff_tag, calibr::view::DiffTag::Modified);
+
+    // 2. Dragging gizmo from collapsed state (factor == 0) does NOT snap other collapsed steps open,
+    //    and Esc restores pre-drag steps and draft fields cleanly.
+    assert!(!state.exploded_view);
+    assert_eq!(state.explode_steps.len(), 4);
+    state.select_explode_body(2);
+    let pre_draft_axis = state.explode_draft_axis.clone();
+    let pre_draft_text = state.explode_draft_distance_text.clone();
+    state.start_gizmo_drag_for_handle(11, GizmoKind::TranslateAxisY, [200.0, 200.0]);
+    state.update_gizmo_drag(200.0, 140.0);
+    assert_eq!(state.exploded_offsets.len(), 1);
+    assert!(state.exploded_offsets.contains_key(&BodyId(2)));
+    assert!(state.cancel_gizmo_drag());
+    assert!(!state.exploded_view);
+    assert_eq!(state.explode_steps.len(), 4);
+    assert_eq!(state.explode_draft_axis, pre_draft_axis);
+    assert_eq!(state.explode_draft_distance_text, pre_draft_text);
+
+    // 3. commit_dim_hud in ExplodedView routes "distance" to add_or_update_explode_step.
+    state.dim_hud = Some(DimHudState {
+        title: "Explode Step".to_string(),
+        fields: vec![("distance".to_string(), "55.0 mm (+Z)".to_string())],
+        active_idx: 0,
+    });
+    state.commit_dim_hud();
+    assert!(
+        state
+            .explode_steps
+            .iter()
+            .any(|s| s.body_id == 2 && s.axis[2] > 0.5 && (s.distance_mm - 55.0).abs() < 1e-6)
+    );
+
+    // 4. close_explode_panel cleans up all exploded state, gizmos, trail lines, and focus guard.
+    state.text_input_focused = true;
+    state.close_explode_panel();
+    assert!(!state.exploded_view);
+    assert!(state.exploded_offsets.is_empty());
+    assert!(state.world_triad_anchor.is_none());
+    assert!(state.active_gizmo_handles.is_empty());
+    assert!(state.active_gizmo_drag.is_none());
+    assert!(state.witness_lines.is_empty());
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    assert!(state.active_tool.is_none());
+    assert!(!state.text_input_focused);
+
+    // 5. Leaving Assembly workspace cleans up ExplodedView automatically.
+    state.workspace = WorkspaceMode::Assembly;
+    state.open_explode_panel();
+    state.auto_explode_assembly();
+    assert!(state.exploded_view);
+    state.set_workspace(WorkspaceMode::Part);
+    assert!(!state.exploded_view);
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    assert!(state.active_gizmo_handles.is_empty());
+    assert!(state.witness_lines.is_empty());
+
+    // 6. CST rebuild via evaluate_and_sync_scene while exploded has zero negative double-unexplosion drift.
+    let mut cst_state = StudioState::default();
+    let _ = cst_state.evaluate_and_sync_scene()?;
+    let bid = *cst_state
+        .scene
+        .bodies
+        .keys()
+        .next()
+        .ok_or_else(|| AppError::Render("missing CST body".to_string()))?;
+    let base_centroid = cst_state.scene_body_centroid(bid);
+    cst_state.open_explode_panel();
+    cst_state.add_or_update_explode_step(bid.0, [1.0, 0.0, 0.0], 40.0);
+    let exploded_centroid = cst_state.scene_body_centroid(bid);
+    assert!((exploded_centroid[0] - (base_centroid[0] + 40.0)).abs() < 1e-6);
+    cst_state.last_eval_digest = None;
+    let _ = cst_state.evaluate_and_sync_scene()?;
+    let rebuilt_centroid = cst_state.scene_body_centroid(bid);
+    assert!((rebuilt_centroid[0] - (base_centroid[0] + 40.0)).abs() < 1e-6);
+    cst_state.collapse_exploded_view();
+    let collapsed_centroid = cst_state.scene_body_centroid(bid);
+    assert!((collapsed_centroid[0] - base_centroid[0]).abs() < 1e-6);
+    assert!((collapsed_centroid[1] - base_centroid[1]).abs() < 1e-6);
+    assert!((collapsed_centroid[2] - base_centroid[2]).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn direct_workspace_profile_defaults_palette_and_move_face_gizmo_patch() -> Result<(), AppError> {
+    assert_eq!(WorkspaceProfile::Direct.label(), "Direct");
+    assert_eq!(
+        WorkspaceProfile::Direct.default_nav_preset(),
+        NavPreset::RightDrag
+    );
+    assert_eq!(WorkspaceProfile::ALL.len(), 6);
+    assert!(WorkspaceProfile::ALL.contains(&WorkspaceProfile::Direct));
+
+    let palette = palette_items_for_profile(WorkspaceProfile::Direct);
+    assert!(!palette.is_empty());
+    assert!(palette.iter().any(|(l, k, _)| l == "Extrude" && k == "E"));
+    assert!(
+        palette
+            .iter()
+            .any(|(l, k, _)| l == "Bevel / Fillet" && k == "B")
+    );
+    assert!(
+        palette
+            .iter()
+            .any(|(l, k, _)| l == "Knife Imprint" && k == "K")
+    );
+    assert!(
+        palette
+            .iter()
+            .any(|(l, k, _)| l == "Delete Face + Heal" && k == "X")
+    );
+
+    let mut state = StudioState::default();
+    state.set_profile(WorkspaceProfile::Direct);
+    assert_eq!(state.active_profile, WorkspaceProfile::Direct);
+    assert_eq!(state.nav_preset, NavPreset::RightDrag);
+
+    let _ = state.evaluate_and_sync_scene()?;
+    let (bid, fid) = {
+        let (&bid, body) = state
+            .scene
+            .bodies
+            .iter()
+            .next()
+            .ok_or_else(|| AppError::Render("missing evaluated body".to_string()))?;
+        let fid = body
+            .mesh
+            .triangle_faces
+            .iter()
+            .copied()
+            .find(|&f| state.resolve_face_ptn_anchor(bid, f).is_some())
+            .ok_or_else(|| AppError::Render("missing PTN face anchor".to_string()))?;
+        (bid, fid)
+    };
+    state.scene.selection.selected_faces.insert((bid, fid));
+    state.start_gizmo_drag_for_handle(10, GizmoKind::TranslateAxisX, [200.0, 200.0]);
+    if let Some(ref mut drag) = state.active_gizmo_drag {
+        drag.current_delta_mm = 6.5;
+    }
+    let drag = state
+        .active_gizmo_drag
+        .clone()
+        .ok_or_else(|| AppError::Render("missing active gizmo drag".to_string()))?;
+    let (patch, label) = state
+        .build_gizmo_patch(&drag)
+        .ok_or_else(|| AppError::Render("build_gizmo_patch returned None".to_string()))?;
+    assert!(label.contains("MoveFace"));
+    match patch.ops.first() {
+        Some(PatchOp::InsertFeature { feature, .. }) => {
+            assert_eq!(feature.kind, "move_face");
+            assert!(feature.params.contains_key("target"));
+            assert_eq!(
+                feature.params.get("delta").map(String::as_str),
+                Some("[6.50 mm, 0.00 mm, 0.00 mm]")
+            );
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected InsertFeature(move_face), got {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sketch_ribbon_region_boolean_and_inline_unit_expressions() -> Result<(), AppError> {
+    use crate::components::tool_strip::execute_toolbar_action;
+
+    // 1. Inline unit and math+parameter expression evaluation (`"1in + 4.6mm"` -> `30.0 mm`).
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    assert!((state.eval_inline_length_mm("1in + 4.6mm")? - 30.0).abs() < 1e-9);
+    assert!((state.eval_inline_length_mm("20mm + 1in / 2")? - 32.7).abs() < 1e-9);
+    assert!((state.eval_inline_length_mm("width * 0.5")? - 40.0).abs() < 1e-9);
+
+    // dispatch_drafting_command evaluates inline unit and param math expressions cleanly.
+    state.set_workspace(WorkspaceMode::Sketch);
+    let _ = state.dispatch_drafting_command("LINE 1in + 4.6mm")?;
+    let _ = state.dispatch_drafting_command("CIRCLE width * 0.5")?;
+    let (sk_cmd, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch after command".to_string()))?;
+    let segs_cmd: Vec<_> = sk_cmd.segments.values().collect();
+    let SketchSegmentKind::Line { start, end } = segs_cmd[0].kind else {
+        return Err(AppError::Render(
+            "expected line from LINE command".to_string(),
+        ));
+    };
+    assert!(((end[0] - start[0]).hypot(end[1] - start[1]) - 30.0).abs() < 1e-9);
+    let SketchSegmentKind::Circle { radius, .. } = segs_cmd[1].kind else {
+        return Err(AppError::Render(
+            "expected circle from CIRCLE command".to_string(),
+        ));
+    };
+    assert!((radius - 40.0).abs() < 1e-9);
+
+    // commit_dim_hud evaluates both parametric unit expressions and ExplodedView distances.
+    state.dim_hud = Some(DimHudState {
+        title: "Quick Dimensions".to_string(),
+        fields: vec![("width".to_string(), "1in + 4.6mm".to_string())],
+        active_idx: 0,
+    });
+    state.commit_dim_hud();
+    let (_, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bbox after dim_hud commit".to_string()))?;
+    assert!((bmax[0] - 30.0).abs() < 1e-6);
+
+    state.workspace = WorkspaceMode::Assembly;
+    state.open_explode_panel();
+    state.dim_hud = Some(DimHudState {
+        title: "Explode Step".to_string(),
+        fields: vec![("distance".to_string(), "1in + 4.6mm (+Z)".to_string())],
+        active_idx: 0,
+    });
+    state.commit_dim_hud();
+    assert!(
+        state
+            .explode_steps
+            .iter()
+            .any(|s| (s.distance_mm - 30.0).abs() < 1e-6 && s.axis[2] > 0.5)
+    );
+
+    // 2. Sketch ribbon 1-click Region Union / Cut / Intersect actions.
+    state.set_workspace(WorkspaceMode::Sketch);
+    let mut sk = Sketch2d::xy();
+    let add_rect =
+        |sketch: &mut Sketch2d, x0: f64, y0: f64, w: f64, h: f64| -> Result<(), AppError> {
+            sketch.add_line([x0, y0], [x0 + w, y0], false, false)?;
+            sketch.add_line([x0 + w, y0], [x0 + w, y0 + h], false, false)?;
+            sketch.add_line([x0 + w, y0 + h], [x0, y0 + h], false, false)?;
+            sketch.add_line([x0, y0 + h], [x0, y0], false, false)?;
+            Ok(())
+        };
+    // Two edge-touching 20x20 squares -> Region Union merges into a single 40x20 rectangle (800 mm^2).
+    add_rect(&mut sk, 0.0, 0.0, 20.0, 20.0)?;
+    add_rect(&mut sk, 20.0, 0.0, 20.0, 20.0)?;
+    state.active_sketch = Some((sk, IconCullConfig::default()));
+
+    execute_toolbar_action(&mut state, "Region Union", CadIcon::Extrude)?;
+    let (sk_after_union, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing sketch after Region Union".to_string()))?;
+    let union_profiles = extract_profiles(sk_after_union)?;
+    assert_eq!(union_profiles.len(), 1);
+    assert!((union_profiles[0].area - 800.0).abs() < 1e-6);
+    assert!(state.sketch_dof_label.contains("Sketch Region Union"));
+
+    // Second region cut: keep primary [0..40]x[0..20] and cut away disjoint [50..60]x[0..10] -> Region Cut.
+    if let Some((ref mut s, _)) = state.active_sketch {
+        add_rect(s, 50.0, 0.0, 10.0, 10.0)?;
+    }
+    execute_toolbar_action(&mut state, "Region Cut", CadIcon::CutExtrude)?;
+    let (sk_after_cut, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing sketch after Region Cut".to_string()))?;
+    let cut_profiles = extract_profiles(sk_after_cut)?;
+    assert_eq!(cut_profiles.len(), 1);
+    assert!((cut_profiles[0].area - 800.0).abs() < 1e-6);
+    assert!(state.sketch_dof_label.contains("Sketch Region Cut"));
+
+    // Region Intersect on two disjoint rectangles yields 0 resulting profiles and clear feedback.
+    let mut sk_disjoint = Sketch2d::xy();
+    add_rect(&mut sk_disjoint, 0.0, 0.0, 10.0, 10.0)?;
+    add_rect(&mut sk_disjoint, 30.0, 0.0, 10.0, 10.0)?;
+    state.active_sketch = Some((sk_disjoint, IconCullConfig::default()));
+    execute_toolbar_action(&mut state, "Region Intersect", CadIcon::Diff)?;
+    assert!(
+        state
+            .sketch_dof_label
+            .contains("Sketch Region Intersect: 0 profile(s)")
+    );
+    Ok(())
+}
+
+#[test]
+fn toggle_isolate_body_preserves_hidden_bodies_and_isolates_instance() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let mut model = BrepModel::new();
+    let make_box_mesh = |m: &mut BrepModel,
+                         min: [f64; 3],
+                         size: [f64; 3]|
+     -> Result<cadr::brep::TessellatedMesh, AppError> {
+        let s = m.make_box(min, size)?;
+        Ok(m.tessellate_solid(s, TessellationLod::Fine)?)
+    };
+    let m1 = make_box_mesh(&mut model, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+    let m2 = make_box_mesh(&mut model, [20.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+    let m3 = make_box_mesh(&mut model, [40.0, 0.0, 0.0], [10.0, 10.0, 10.0])?;
+
+    state
+        .scene
+        .add_mesh(BodyId(1), "Frame", m1, DisplayMaterial::aluminum(), false)?;
+    state.scene.add_mesh(
+        BodyId(2),
+        "Arm",
+        m2,
+        DisplayMaterial::anodized_blue(),
+        false,
+    )?;
+    state
+        .scene
+        .add_mesh(BodyId(3), "Cover", m3, DisplayMaterial::brass(), false)?;
+    if let Some(cover) = state.scene.bodies.get_mut(&BodyId(3)) {
+        cover.visible = false;
+    }
+    state.bodies = vec![
+        BodyTreeRow {
+            id: 1,
+            label: "Frame".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: [180, 180, 180],
+        },
+        BodyTreeRow {
+            id: 2,
+            label: "Arm".to_string(),
+            is_open_surface: false,
+            visible: true,
+            color_hex: [80, 120, 220],
+        },
+        BodyTreeRow {
+            id: 3,
+            label: "Cover".to_string(),
+            is_open_surface: false,
+            visible: false,
+            color_hex: [200, 160, 60],
+        },
+    ];
+
+    // Isolate Body 1 -> only Body 1 is visible.
+    state.toggle_isolate_body(BodyId(1));
+    assert_eq!(state.isolated_body, Some(BodyId(1)));
+    assert!(state.scene.bodies[&BodyId(1)].visible);
+    assert!(!state.scene.bodies[&BodyId(2)].visible);
+    assert!(!state.scene.bodies[&BodyId(3)].visible);
+
+    // Switch directly to isolating Instance 2 without losing pre-isolation hidden state of Body 3.
+    state.isolate_assembly_instance(InstanceId(2));
+    assert_eq!(state.isolated_body, Some(BodyId(2)));
+    assert_eq!(state.isolated_instance, Some(InstanceId(2)));
+    assert!(!state.scene.bodies[&BodyId(1)].visible);
+    assert!(state.scene.bodies[&BodyId(2)].visible);
+    assert!(!state.scene.bodies[&BodyId(3)].visible);
+
+    // Exiting isolate restores Body 1 & 2 to visible and leaves Body 3 hidden.
+    state.toggle_isolate_body(BodyId(2));
+    assert_eq!(state.isolated_body, None);
+    assert_eq!(state.isolated_instance, None);
+    assert!(state.scene.bodies[&BodyId(1)].visible);
+    assert!(state.scene.bodies[&BodyId(2)].visible);
+    assert!(!state.scene.bodies[&BodyId(3)].visible);
+    assert!(state.bodies[0].visible);
+    assert!(state.bodies[1].visible);
+    assert!(!state.bodies[2].visible);
+    Ok(())
+}
+
+#[test]
+fn step_kinematic_joint_rotates_and_resets_child_scene_body() -> Result<(), AppError> {
+    use calibr::assembly::KinematicJointKind;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let _ = state.assembly_insert_part()?;
+
+    let body_ids: Vec<BodyId> = state.scene.bodies.keys().copied().collect();
+    assert_eq!(body_ids.len(), 2);
+    let parent_id = InstanceId(body_ids[0].0);
+    let child_id = InstanceId(body_ids[1].0);
+
+    state.assembly_joints.push(KinematicJoint {
+        id: JointId(1),
+        name: "PivotZ".to_string(),
+        parent: parent_id,
+        child: child_id,
+        origin_local_mm: [0.0, 0.0, 0.0],
+        axis_local: [0.0, 0.0, 1.0],
+        kind: KinematicJointKind::Revolute {
+            lower: -PI,
+            upper: PI,
+            effort: 25.0,
+            velocity: 4.0,
+        },
+    });
+
+    let initial_centroid = state.scene_body_centroid(body_ids[1]);
+    state.step_kinematic_joint(JointId(1), FRAC_PI_2)?;
+    let rotated_centroid = state.scene_body_centroid(body_ids[1]);
+    assert!(
+        (rotated_centroid[0] + initial_centroid[1]).abs() < 1e-4
+            && (rotated_centroid[1] - initial_centroid[0]).abs() < 1e-4
+            && (rotated_centroid[2] - initial_centroid[2]).abs() < 1e-4,
+        "expected +90 deg Z rotation: initial={initial_centroid:?}, rotated={rotated_centroid:?}"
+    );
+
+    // Stepping to 0.0 must restore the exact baseline centroid without drift.
+    state.step_kinematic_joint(JointId(1), 0.0)?;
+    let reset_centroid = state.scene_body_centroid(body_ids[1]);
+    assert!(
+        (reset_centroid[0] - initial_centroid[0]).abs() < 1e-4
+            && (reset_centroid[1] - initial_centroid[1]).abs() < 1e-4
+            && (reset_centroid[2] - initial_centroid[2]).abs() < 1e-4
+    );
+    Ok(())
+}

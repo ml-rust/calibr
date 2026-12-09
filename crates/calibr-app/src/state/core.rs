@@ -1,0 +1,388 @@
+//! Core `StudioState` plumbing: revisions, sheets, ids, and palette toggling.
+
+use std::collections::BTreeSet;
+
+use calibr::model::{BodyId, CstItem, FeatureId};
+use calibr::view::{ProjectionMode, ShadingMode, StandardView, ThemeMode};
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_axp::{ActivityPhase, ActorKind};
+
+use super::{
+    InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+};
+use crate::error::AppError;
+
+impl StudioState {
+    /// Publishes an `ActivityEvent` onto the in-process [`ActivityBus`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn publish_activity(&self, actor: ActorKind, phase: ActivityPhase, detail: Option<String>) {
+        let _ = self.activity_bus.publish(actor, phase, detail);
+    }
+
+    /// Synchronizes the semantic UI tree and studio automation state onto `activity_bus`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_automation(&self) {
+        if !self.automation_enabled {
+            return;
+        }
+        crate::automation::sync_automation_snapshots(self, None);
+    }
+
+    /// Bumps the monotonic viewport scene revision so the custom widget repaints.
+    pub fn bump_scene_revision(&mut self) {
+        self.scene_revision = self.scene_revision.saturating_add(1);
+    }
+
+    /// Bumps the geometry revision (invalidating cached `SceneBvh` and mass properties) and scene revision.
+    pub fn bump_geometry_revision(&mut self) {
+        self.geometry_revision = self.geometry_revision.saturating_add(1);
+        self.bvh_cache = None;
+        self.mass_props_cache = None;
+        self.bump_scene_revision();
+    }
+
+    /// Bumps the sketch/overlay revision and scene revision.
+    pub fn bump_sketch_revision(&mut self) {
+        self.sketch_revision = self.sketch_revision.saturating_add(1);
+        self.bump_scene_revision();
+    }
+
+    /// Returns the total number of times `SceneBvh` has been rebuilt (diagnostic/test counter).
+    #[must_use]
+    pub const fn bvh_build_count(&self) -> u64 {
+        self.bvh_build_count
+    }
+
+    /// Returns the total number of times render meshes have been rebuilt (diagnostic/test counter).
+    #[must_use]
+    pub const fn mesh_rebuild_count(&self) -> u64 {
+        self.mesh_rebuild_count
+    }
+
+    /// Returns `true` when unsaved edits exist in the active document history.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.history.dirty
+    }
+
+    /// Updates cached viewport pixel dimensions.
+    pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.viewport_size = (width, height);
+        }
+    }
+
+    /// Orbits the active 3D camera by pixel deltas `(dx, dy)` without rebuilding any meshes.
+    pub fn orbit_by(&mut self, dx: f64, dy: f64) {
+        let scale = 0.008;
+        self.scene.camera.orbit(-dx * scale, -dy * scale);
+        self.bump_scene_revision();
+    }
+
+    /// Pans the active 3D camera by pixel deltas `(dx, dy)`.
+    pub fn pan_by(&mut self, dx: f64, dy: f64) {
+        let h = f64::from(self.viewport_size.1.max(1));
+        self.scene.camera.pan(-dx / h, dy / h);
+        self.bump_scene_revision();
+    }
+
+    /// Zooms the active 3D camera toward normalized cursor coordinates `(ndc_x, ndc_y)`.
+    pub fn zoom_by(&mut self, delta_y: f64, ndc_x: f64, ndc_y: f64) {
+        let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+        self.scene.camera.zoom_toward_cursor(ndc_x, ndc_y, factor);
+        self.bump_scene_revision();
+    }
+
+    /// Fits all visible bodies into the active viewport without rebuilding meshes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::View`] if camera fitting fails.
+    pub fn fit_all(&mut self) -> Result<(), AppError> {
+        let aspect =
+            f64::from(self.viewport_size.0.max(1)) / f64::from(self.viewport_size.1.max(1));
+        self.scene.fit_all(aspect)?;
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Snaps the camera to a standard orthogonal or isometric view without rebuilding meshes.
+    pub fn snap_view(&mut self, view: StandardView) {
+        let bbox = self.scene.bounding_box();
+        self.scene.camera.snap_view(view, bbox);
+        self.bump_scene_revision();
+    }
+
+    /// Toggles between Perspective and Orthographic projection.
+    pub fn toggle_projection(&mut self) {
+        self.scene.camera.projection = match self.scene.camera.projection {
+            ProjectionMode::Perspective => ProjectionMode::Orthographic,
+            ProjectionMode::Orthographic => ProjectionMode::Perspective,
+        };
+        self.bump_scene_revision();
+    }
+
+    /// Switches viewport shading mode and closes the shading dropdown.
+    pub fn set_shading_mode(&mut self, mode: ShadingMode) {
+        self.scene.shading = mode;
+        self.active_mode_pill_open = false;
+        self.bump_scene_revision();
+    }
+
+    /// Toggles Dark / Light theme across UI and 3D viewport.
+    pub fn toggle_theme(&mut self) {
+        self.theme = match self.theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.scene.theme = self.theme;
+        if self.exploded_view {
+            let trail_color = self.explode_trail_color();
+            for line in &mut self.witness_lines {
+                line.2 = trail_color;
+            }
+        }
+        self.bump_scene_revision();
+    }
+
+    /// Toggles the expanded/collapsed state of a body node in the Left Dock feature tree.
+    pub fn toggle_body_expanded(&mut self, body_id: u64) {
+        if !self.collapsed_bodies.remove(&body_id) {
+            self.collapsed_bodies.insert(body_id);
+        }
+    }
+
+    /// Toggles Zen mode (`>= 94%` viewport area).
+    pub fn toggle_zen_mode(&mut self) {
+        self.zen_mode = !self.zen_mode;
+        self.bump_scene_revision();
+    }
+
+    /// Switches active workspace mode (`Part`, `Surface`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, `Render`).
+    pub fn set_workspace(&mut self, mode: WorkspaceMode) {
+        if mode != WorkspaceMode::Assembly
+            && (self.exploded_view || self.inspector == InspectorPanel::ExplodedView)
+        {
+            self.close_explode_panel();
+        }
+        self.workspace = mode;
+        self.active_tool = None;
+        if mode == WorkspaceMode::Render {
+            self.inspector = InspectorPanel::RenderStudio;
+            self.scene.shading = ShadingMode::RealisticPbr;
+            self.bump_scene_revision();
+        }
+    }
+
+    /// Switches active [`WorkspaceProfile`], updates default [`NavPreset`], and refreshes command ranking.
+    pub fn set_profile(&mut self, profile: WorkspaceProfile) {
+        self.active_profile = profile;
+        self.nav_preset = profile.default_nav_preset();
+        self.active_tool = None;
+        if let Some((ref query, ref mut items)) = self.command_palette {
+            let ranked = palette_items_for_profile(profile);
+            if query.is_empty() {
+                *items = ranked;
+            } else {
+                let q = query.to_ascii_lowercase();
+                *items = ranked
+                    .into_iter()
+                    .filter(|(label, _, _)| label.to_ascii_lowercase().contains(&q))
+                    .collect();
+            }
+        }
+        self.toast = Some((
+            false,
+            format!(
+                "Profile: {} · Nav: {}",
+                profile.label(),
+                self.nav_preset.label()
+            ),
+        ));
+    }
+
+    /// Cycles to the next [`WorkspaceProfile`] in canonical selector order.
+    pub fn cycle_profile(&mut self) {
+        self.set_profile(self.active_profile.next());
+    }
+
+    /// Toggles `F3` object snap state and returns the new value.
+    pub fn toggle_osnap(&mut self) -> bool {
+        self.osnap_enabled = !self.osnap_enabled;
+        self.toast = Some((
+            false,
+            if self.osnap_enabled {
+                "OSNAP enabled (F3)".to_string()
+            } else {
+                "OSNAP disabled (F3)".to_string()
+            },
+        ));
+        self.osnap_enabled
+    }
+
+    /// Toggles `F8` orthogonal lock state and returns the new value.
+    pub fn toggle_ortho(&mut self) -> bool {
+        self.ortho_enabled = !self.ortho_enabled;
+        self.toast = Some((
+            false,
+            if self.ortho_enabled {
+                "ORTHO enabled (F8)".to_string()
+            } else {
+                "ORTHO disabled (F8)".to_string()
+            },
+        ));
+        self.ortho_enabled
+    }
+
+    /// Returns `true` when the compact bottom 2D command bar is visible.
+    #[must_use]
+    pub const fn is_drafting_bar_visible(&self) -> bool {
+        !self.zen_mode
+            && (matches!(self.active_profile, WorkspaceProfile::Drafting2d)
+                || matches!(
+                    self.workspace,
+                    WorkspaceMode::Sketch | WorkspaceMode::Drawing
+                ))
+    }
+
+    pub(super) fn next_feature_id(&self) -> FeatureId {
+        let max_doc = self
+            .history
+            .doc
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::Feature(f) => Some(f.id.0),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_ui = self.features.iter().map(|f| f.id).max().unwrap_or(0);
+        FeatureId(max_doc.max(max_ui).saturating_add(1))
+    }
+
+    pub(super) fn next_body_id(&self) -> BodyId {
+        let max_doc = self
+            .history
+            .doc
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                CstItem::Body(b) => Some(b.id.0),
+                CstItem::Feature(f) => f.body.map(|b| b.0),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let max_scene = self.scene.bodies.keys().map(|b| b.0).max().unwrap_or(0);
+        let max_ui = self.bodies.iter().map(|b| b.id).max().unwrap_or(0);
+        BodyId(max_doc.max(max_scene).max(max_ui).saturating_add(1))
+    }
+
+    pub(super) fn active_body_id(&self) -> BodyId {
+        self.scene
+            .selection
+            .selected_bodies
+            .iter()
+            .next()
+            .copied()
+            .or_else(|| {
+                self.scene
+                    .selection
+                    .selected_faces
+                    .iter()
+                    .next()
+                    .map(|&(b, _)| b)
+            })
+            .or_else(|| self.bodies.first().map(|b| BodyId(b.id)))
+            .or_else(|| self.scene.bodies.keys().next().copied())
+            .unwrap_or(BodyId(1))
+    }
+
+    pub(super) fn latest_feature_id_for_body(&self, body: BodyId) -> Option<FeatureId> {
+        self.history
+            .doc
+            .features()
+            .into_iter()
+            .rev()
+            .find(|f| f.body.unwrap_or(BodyId(1)) == body)
+            .map(|f| f.id)
+    }
+
+    pub(super) fn doc_body_ids(&self) -> Vec<BodyId> {
+        let mut ids: BTreeSet<BodyId> = self.scene.bodies.keys().copied().collect();
+        if ids.is_empty() {
+            for f in self.history.doc.features() {
+                if let Some(b) = f.body {
+                    ids.insert(b);
+                }
+            }
+        }
+        if ids.is_empty() {
+            ids.insert(BodyId(1));
+        }
+        ids.into_iter().collect()
+    }
+
+    /// Toggles the `Ctrl+K` command palette overlay with commands prioritized for `active_profile`.
+    pub fn toggle_command_palette(&mut self) {
+        if self.command_palette.is_some() {
+            self.command_palette = None;
+        } else {
+            self.command_palette = Some((
+                String::new(),
+                palette_items_for_profile(self.active_profile),
+            ));
+        }
+    }
+
+    /// Dismisses transient overlays (command palette, dropdowns, modals, context menu, HUD)
+    /// and aborts any active gizmo drag with zero CST mutation.
+    pub fn dismiss_overlays(&mut self) {
+        let had_modal_or_transient = self.active_gizmo_drag.is_some()
+            || self.sketch_draw_anchor.is_some()
+            || !self.sketch_scribble_points.is_empty()
+            || self.command_palette.is_some()
+            || self.active_mode_pill_open
+            || self.nav_menu_open
+            || self.tooltip.is_some()
+            || self.cascade_dialog.is_some()
+            || self.toast.is_some()
+            || self.context_menu.is_some()
+            || self.dim_hud.is_some()
+            || self.file_prompt.is_some()
+            || self.dirty_close_prompt
+            || self.show_start_hub
+            || matches!(self.inspector, InspectorPanel::ExportModal { .. })
+            || self.copilot.mention_picker_open
+            || self.sidebar_drag_item.is_some();
+
+        let _ = self.cancel_gizmo_drag();
+        self.sketch_draw_anchor = None;
+        self.sketch_scribble_points.clear();
+        self.command_palette = None;
+        self.active_mode_pill_open = false;
+        self.nav_menu_open = false;
+        self.tooltip = None;
+        self.cascade_dialog = None;
+        self.toast = None;
+        self.context_menu = None;
+        self.dim_hud = None;
+        self.file_prompt = None;
+        self.dirty_close_prompt = false;
+        self.show_start_hub = false;
+        self.copilot.mention_picker_open = false;
+        self.sidebar_drag_item = None;
+        self.text_input_focused = false;
+        if matches!(self.inspector, InspectorPanel::ExportModal { .. }) {
+            self.inspector = InspectorPanel::Hidden;
+        }
+        if !had_modal_or_transient && self.inspector == InspectorPanel::ExplodedView {
+            self.close_explode_panel();
+        } else if !had_modal_or_transient && self.copilot.open {
+            self.copilot.open = false;
+            self.copilot.popup.open = false;
+            self.copilot.settings.copilot_popup = self.copilot.popup;
+        }
+    }
+}

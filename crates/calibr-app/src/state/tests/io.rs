@@ -1,0 +1,335 @@
+//! Document import/export and start-hub state tests.
+
+use cadr::brep::{
+    BrepModel, ExtrudeConfig, OriginFeature, Profile2d, ProfileLoop2d, ProfileSegment2d,
+    TessellationLod, extrude_profile,
+};
+
+use crate::document::{compute_scene_mass_props, export_scene_with_eval_and_meshes};
+use crate::error::AppError;
+use crate::state::{InspectorPanel, StudioState, WorkspaceMode, start_hub_samples};
+
+#[test]
+fn live_export_step_stl_dxf_glb_and_svg_import_roundtrip() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    let dir = std::env::temp_dir().join(format!("calibr-app-export-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    let formats = [
+        ("STEP AP242", "part.step"),
+        ("STL", "part.stl"),
+        ("DXF", "part.dxf"),
+        ("GLB", "part.glb"),
+        ("SVG", "part.svg"),
+    ];
+    for (fmt, fname) in formats {
+        state.open_export_modal();
+        if let InspectorPanel::ExportModal {
+            ref mut active_format,
+            ..
+        } = state.inspector
+        {
+            *active_format = fmt.to_string();
+        }
+        let out_path = dir.join(fname);
+        let written = state.export_to_disk(&out_path)?;
+        assert!(written > 0, "expected non-empty {fmt} output");
+        let bytes = std::fs::read(&out_path)?;
+        assert_eq!(bytes.len(), written);
+        match fmt {
+            "STEP AP242" => {
+                let txt = String::from_utf8_lossy(&bytes);
+                assert!(txt.contains("ISO-10303-21;"));
+            }
+            "STL" => {
+                assert!(bytes.len() >= 84);
+            }
+            "GLB" => {
+                assert!(bytes.starts_with(b"glTF"));
+            }
+            "DXF" => {
+                let txt = String::from_utf8_lossy(&bytes);
+                assert!(txt.contains("SECTION"));
+            }
+            "SVG" => {
+                let txt = String::from_utf8_lossy(&bytes);
+                assert!(txt.contains("<svg"));
+            }
+            _ => {}
+        }
+    }
+
+    // Round-trip SVG import into live CST extrude features and viewport bodies.
+    let svg_path = dir.join("part.svg");
+    let before_feats = state.history.doc.features().len();
+    state.open_file(&svg_path)?;
+    assert!(
+        state.history.doc.features().len() > before_feats,
+        "expected SVG import to append sketch/extrude features"
+    );
+    assert!(!state.scene.bodies.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn stl_import_scale_convert_to_brep_and_export_step_and_iges_non_aabb() -> Result<(), AppError> {
+    // Build an L-shaped prism solid (8 planar faces, NOT a 6-face AABB box) and export to STL.
+    let outer = ProfileLoop2d::from_segments(vec![
+        ProfileSegment2d::Line {
+            start: [0.0, 0.0],
+            end: [40.0, 0.0],
+        },
+        ProfileSegment2d::Line {
+            start: [40.0, 0.0],
+            end: [40.0, 15.0],
+        },
+        ProfileSegment2d::Line {
+            start: [40.0, 15.0],
+            end: [15.0, 15.0],
+        },
+        ProfileSegment2d::Line {
+            start: [15.0, 15.0],
+            end: [15.0, 35.0],
+        },
+        ProfileSegment2d::Line {
+            start: [15.0, 35.0],
+            end: [0.0, 35.0],
+        },
+        ProfileSegment2d::Line {
+            start: [0.0, 35.0],
+            end: [0.0, 0.0],
+        },
+    ])?;
+    let profile = Profile2d::xy(outer, Vec::new())?;
+    let mut brep = BrepModel::new();
+    let (solid, _) = extrude_profile(
+        &mut brep,
+        &profile,
+        ExtrudeConfig::new(12.0, false, OriginFeature::new(1, 0)),
+    )?;
+    let tess = brep.tessellate_solid(solid, TessellationLod::Fine)?;
+    let io_mesh = calibr::io::IoMesh::from_tessellated("l_bracket", &tess, None);
+    let stl_bytes = calibr::io::export_stl_binary(&io_mesh)?;
+
+    let dir = std::env::temp_dir().join(format!("calibr-app-mesh-w3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let stl_path = dir.join("l_bracket.stl");
+    std::fs::write(&stl_path, &stl_bytes)?;
+
+    // Import STL -> scale_xyz -> convert to analytic B-Rep -> export STEP & IGES.
+    let mut state = StudioState::default();
+    state.open_file(&stl_path)?;
+    assert_eq!(state.mesh_bodies.len(), 1);
+    state.mesh_scale([1.5, 1.0, 1.2])?;
+    let report = state.mesh_convert_to_brep()?;
+    assert!(report.watertight, "expected watertight L-bracket B-Rep");
+    assert!(
+        report.plane_count >= 8,
+        "expected >= 8 planar faces (non-AABB L-bracket), got {}",
+        report.plane_count
+    );
+
+    let step_path = dir.join("l_bracket_scaled.step");
+    let step_bytes = export_scene_with_eval_and_meshes(
+        &state.scene,
+        state.last_eval.as_deref(),
+        &state.mesh_bodies,
+        &state.converted_brep_bodies,
+        "STEP AP242",
+        "mm",
+        &step_path,
+    )?;
+    assert!(step_bytes > 1000);
+    let step_txt = std::fs::read_to_string(&step_path)?;
+    let adv_faces = step_txt.matches("ADVANCED_FACE(").count();
+    assert!(
+        adv_faces >= 8,
+        "expected STEP to emit >= 8 ADVANCED_FACEs (not 6-face AABB), got {adv_faces}"
+    );
+
+    let iges_path = dir.join("l_bracket_scaled.igs");
+    let iges_bytes = export_scene_with_eval_and_meshes(
+        &state.scene,
+        state.last_eval.as_deref(),
+        &state.mesh_bodies,
+        &state.converted_brep_bodies,
+        "IGES 5.3",
+        "mm",
+        &iges_path,
+    )?;
+    assert!(iges_bytes > 500);
+    let iges_txt = std::fs::read_to_string(&iges_path)?;
+    assert!(iges_txt.contains("S      1"));
+    assert!(iges_txt.contains("T      1"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn surface_workspace_open_shell_badge_and_thicken_to_solid() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    state.set_workspace(WorkspaceMode::Surface);
+    assert_eq!(state.workspace, WorkspaceMode::Surface);
+
+    let _ = state.surface_loft()?;
+    let open_row = state
+        .bodies
+        .iter()
+        .find(|b| b.is_open_surface)
+        .cloned()
+        .ok_or_else(|| AppError::Render("expected open surface BodyTreeRow badge".to_string()))?;
+    assert!(open_row.is_open_surface);
+    state.open_surface_knit_inspector(0.01);
+    match state.inspector {
+        InspectorPanel::SurfaceKnit {
+            open_body_count, ..
+        } => {
+            assert!(open_body_count >= 1);
+        }
+        ref other => {
+            return Err(AppError::Render(format!(
+                "expected SurfaceKnit inspector, got {other:?}"
+            )));
+        }
+    }
+
+    // Thicken converts the open surface shell into a closed solid.
+    let _ = state.surface_thicken(2.5)?;
+    let thickened_row = state
+        .bodies
+        .iter()
+        .find(|b| b.id == open_row.id)
+        .ok_or_else(|| AppError::Render("missing thickened body row".to_string()))?;
+    assert!(
+        !thickened_row.is_open_surface,
+        "expected thickened body to be a watertight solid (is_open_surface=false)"
+    );
+    Ok(())
+}
+
+#[test]
+fn start_hub_opens_all_five_curated_samples_and_advances_tutorial() -> Result<(), AppError> {
+    let samples = start_hub_samples();
+    assert_eq!(samples.len(), 5);
+    assert!(samples.iter().any(|s| s.title == "Mounting Bracket"));
+    assert!(samples.iter().any(|s| s.title == "Sheet-Metal U-Bracket"));
+    assert!(samples.iter().any(|s| s.title == "6061-T6 FEA L-Bracket"));
+    assert!(samples.iter().any(|s| s.title == "Parametric Coin Sorter"));
+    assert!(
+        samples
+            .iter()
+            .any(|s| s.title == "Automotive Side-Mirror Housing")
+    );
+
+    let mut state = StudioState::with_start_hub();
+    assert!(state.show_start_hub);
+
+    for sample in &samples {
+        state.open_start_hub();
+        assert!(state.show_start_hub);
+        state.open_sample(sample.id)?;
+        assert!(
+            !state.show_start_hub,
+            "expected open_sample({}) to dismiss Start Hub",
+            sample.id
+        );
+        let eval = state.last_eval.as_ref().ok_or_else(|| {
+            AppError::Render(format!("missing PartEvaluation for sample {}", sample.id))
+        })?;
+        assert!(
+            !eval.bodies.is_empty(),
+            "expected at least one evaluated body for sample {}",
+            sample.id
+        );
+        for body_state in eval.bodies.values() {
+            body_state.solid.validate().map_err(|e| {
+                AppError::Render(format!("invalid B-Rep in sample {}: {e}", sample.id))
+            })?;
+        }
+        let (vol_cm3, _, _) = compute_scene_mass_props(&state.scene);
+        assert!(
+            vol_cm3 > 0.0,
+            "expected positive volume for sample {}, got {vol_cm3}",
+            sample.id
+        );
+    }
+
+    // Verify tutorial start and step-by-step progression through completion.
+    state.open_start_hub();
+    assert!(state.start_tutorial("sketch-extrude"));
+    assert!(!state.show_start_hub);
+    let total_steps = state
+        .active_tutorial
+        .as_ref()
+        .map_or(0, |tut| tut.steps.len());
+    assert!(total_steps >= 3);
+    assert_eq!(
+        state.active_tutorial.as_ref().map(|tut| tut.current_step),
+        Some(0)
+    );
+    for expected_step in 1..total_steps {
+        assert!(state.advance_tutorial_step());
+        assert_eq!(
+            state.active_tutorial.as_ref().map(|tut| tut.current_step),
+            Some(expected_step)
+        );
+    }
+    // Advancing past the final step completes and clears active_tutorial.
+    assert!(!state.advance_tutorial_step());
+    assert!(state.active_tutorial.is_none());
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_file_async_imports_stl_in_background_and_guards_reentrancy() -> Result<(), AppError> {
+    use calibr::io::{IoMesh, export_stl_binary};
+
+    let mut model = BrepModel::new();
+    let solid = model.make_box([0.0, 0.0, 0.0], [12.0, 8.0, 6.0])?;
+    let tess = model.tessellate_solid(solid, TessellationLod::Fine)?;
+    let io_mesh = IoMesh::from_tessellated("AsyncBox".to_string(), &tess, None);
+    let stl_bytes = export_stl_binary(&io_mesh)?;
+
+    let dir =
+        std::env::temp_dir().join(format!("calibr-app-b3-async-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let stl_path = dir.join("async_box.stl");
+    std::fs::write(&stl_path, &stl_bytes)?;
+
+    let mut state = StudioState::default();
+    state.open_file_async(stl_path.clone());
+    assert!(state.import_in_progress);
+    assert!(state.spawn_background_import(stl_path).is_err());
+
+    let mut completed = false;
+    let mut poll_err: Option<AppError> = None;
+    for _ in 0..300 {
+        match state.poll_background_import() {
+            Ok(true) => {
+                completed = true;
+                break;
+            }
+            Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(err) => {
+                poll_err = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Some(err) = poll_err {
+        return Err(err);
+    }
+
+    assert!(completed, "background STL import did not finish in time");
+    assert!(!state.import_in_progress);
+    assert_eq!(state.mesh_bodies.len(), 1);
+    assert_eq!(state.doc_title, "async_box.stl");
+    Ok(())
+}

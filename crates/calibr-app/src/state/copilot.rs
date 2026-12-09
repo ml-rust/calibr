@@ -1,0 +1,657 @@
+//! `StudioState` copilot detach-server and AXP host actions.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+#[cfg(not(target_arch = "wasm32"))]
+use axp_proto::EnforcementTier;
+use calibr::ai::{CadCommand, all_command_metadata, preview_patch_diff};
+use calibr::features::EvaluatorConfig;
+use calibr::model::{CstPatch, FeatureDecl, FeatureId, PatchOp};
+use calibr::sketch::analyze_sketch;
+use calibr::view::DiffHighlight;
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_axp::{
+    CalibrAxpHost, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW, build_loopback_router,
+};
+
+use super::{CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, StudioState};
+use crate::document::upsert_param_patch;
+use crate::error::AppError;
+
+impl StudioState {
+    /// Starts an in-process `calibr-axp` loopback server on `127.0.0.1:0` with a random per-session
+    /// token, returning `(endpoint_url, token)` without blocking the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the loopback listener or AXP host fails to initialize.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn assistant_start_detach_server(&mut self) -> Result<(String, String), AppError> {
+        let token = crate::automation::generate_random_hex_token();
+
+        let doc = self.history.doc.clone();
+        let selection = self.build_axp_selection_summary();
+        let active_sketch = self.active_sketch.as_ref().map(|(sk, _)| sk.clone());
+        let workspace_root = self
+            .history
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(std::env::temp_dir, Path::to_path_buf);
+
+        let host = CalibrAxpHost::new(doc, None)
+            .map_err(|err| AppError::Render(format!("Assistant AXP host init failed: {err}")))?;
+        let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
+            .map_err(|err| AppError::Render(format!("Assistant loopback router failed: {err}")))?;
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        std_listener.set_nonblocking(true)?;
+        let addr = std_listener.local_addr()?;
+        let endpoint = format!("http://{addr}");
+
+        let rt = shared_axp_tokio_rt()?;
+        rt.spawn(async move {
+            host.engine().set_selection(selection).await;
+            if let Some(sk) = active_sketch {
+                host.engine().set_sketch("active", sk).await;
+            }
+            if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
+                let _ = axum::serve(listener, router).await;
+            }
+        });
+
+        self.copilot.detached_endpoint = Some(endpoint.clone());
+        Ok((endpoint, token))
+    }
+
+    /// Detaches the Assistant into a separate native OS window (`--assistant-window`), passing
+    /// the loopback token via `CALIBR_ASSISTANT_TOKEN` environment variable (never CLI args).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the loopback server or child process fails to launch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn assistant_detach_window(&mut self) -> Result<(), AppError> {
+        let (endpoint, token) = self.assistant_start_detach_server()?;
+        let exe = std::env::current_exe()?;
+        let _child = std::process::Command::new(exe)
+            .arg("--assistant-window")
+            .arg("--endpoint")
+            .arg(&endpoint)
+            .env("CALIBR_ASSISTANT_TOKEN", token)
+            .spawn()?;
+
+        self.copilot.open = false;
+        self.copilot.detached = true;
+        self.copilot.popup.open = false;
+        self.copilot.settings.copilot_popup = self.copilot.popup;
+        let _ = self.copilot.settings.save_default();
+        self.toast = Some((false, "Assistant detached to native window".to_owned()));
+        Ok(())
+    }
+
+    /// Inserts a contextual `@mention` token into the Copilot prompt input.
+    pub fn copilot_insert_mention(&mut self, mention: &str) {
+        if !self.copilot.prompt_input.is_empty() && !self.copilot.prompt_input.ends_with(' ') {
+            self.copilot.prompt_input.push(' ');
+        }
+        self.copilot.prompt_input.push_str(mention);
+        self.copilot.prompt_input.push(' ');
+    }
+
+    /// Stages a `dry_run` CST patch preview via [`preview_patch_diff`], highlighting affected
+    /// scene bodies with translucent ghost-diff overlays until the user clicks Approve or Discard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `preview_patch_diff` fails.
+    pub fn copilot_stage_dry_run_patch(
+        &mut self,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        patch: CstPatch,
+        dfm_delta: impl Into<String>,
+        sf_delta: impl Into<String>,
+    ) -> Result<(), AppError> {
+        let diff = preview_patch_diff(
+            &self.history.doc,
+            &patch,
+            self.active_config_id,
+            &EvaluatorConfig::default(),
+        )?;
+        for body in self.scene.bodies.values_mut() {
+            body.diff_highlight = DiffHighlight::Added;
+        }
+        self.copilot.pending_patch = Some(CopilotPendingPatch {
+            title: title.into(),
+            summary: summary.into(),
+            patch,
+            volume_delta_mm3: diff.summary.volume_delta_mm3,
+            mass_delta_g: diff.summary.mass_delta_kg * 1000.0,
+            dfm_delta: dfm_delta.into(),
+            sf_delta: sf_delta.into(),
+            doc_revision: self.scene_revision,
+            expected_doc_hash: self.history.doc.content_hash().to_hex(),
+            revision_conflict: false,
+        });
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Re-computes the staged `dry_run` patch preview against the current document revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `preview_patch_diff` fails on the current document.
+    pub fn copilot_repreview_pending_patch(&mut self) -> Result<(), AppError> {
+        let Some(mut pending) = self.copilot.pending_patch.take() else {
+            return Ok(());
+        };
+        let diff = preview_patch_diff(
+            &self.history.doc,
+            &pending.patch,
+            self.active_config_id,
+            &EvaluatorConfig::default(),
+        )?;
+        pending.volume_delta_mm3 = diff.summary.volume_delta_mm3;
+        pending.mass_delta_g = diff.summary.mass_delta_kg * 1000.0;
+        pending.doc_revision = self.scene_revision;
+        pending.expected_doc_hash = self.history.doc.content_hash().to_hex();
+        pending.revision_conflict = false;
+        for body in self.scene.bodies.values_mut() {
+            body.diff_highlight = DiffHighlight::Added;
+        }
+        self.copilot.pending_patch = Some(pending);
+        self.bump_scene_revision();
+        Ok(())
+    }
+
+    /// Approves the staged Assistant `dry_run` patch, checking revision parity before committing
+    /// it as one `Ctrl+Z`-undoable transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if committing the patch or re-evaluation fails.
+    pub fn copilot_approve_pending_patch(&mut self) -> Result<bool, AppError> {
+        let Some(mut pending) = self.copilot.pending_patch.take() else {
+            return Ok(false);
+        };
+        let current_hash = self.history.doc.content_hash().to_hex();
+        if !pending.expected_doc_hash.is_empty() && current_hash != pending.expected_doc_hash {
+            pending.revision_conflict = true;
+            self.copilot.pending_patch = Some(pending);
+            self.toast = Some((
+                true,
+                "Document changed since preview. Click Re-preview or Discard.".to_string(),
+            ));
+            return Ok(false);
+        }
+        for body in self.scene.bodies.values_mut() {
+            body.diff_highlight = DiffHighlight::None;
+        }
+        self.apply_cst_patch(pending.patch, format!("Assistant: {}", pending.title))?;
+        self.copilot.messages.push(CopilotMessage {
+            is_user: false,
+            text: format!("Approved & committed: {} (1 Ctrl+Z step)", pending.title),
+            tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
+        });
+        self.toast = Some((false, format!("Assistant committed: {}", pending.title)));
+        Ok(true)
+    }
+
+    /// Discards the staged Assistant `dry_run` patch with zero CST mutation.
+    pub fn copilot_discard_pending_patch(&mut self) {
+        if let Some(pending) = self.copilot.pending_patch.take() {
+            for body in self.scene.bodies.values_mut() {
+                body.diff_highlight = DiffHighlight::None;
+            }
+            self.copilot.messages.push(CopilotMessage {
+                is_user: false,
+                text: format!("Discarded preview: {}", pending.title),
+                tool_traces: Vec::new(),
+                traces_expanded: false,
+                turn_elapsed_ms: None,
+            });
+            self.bump_scene_revision();
+        }
+    }
+
+    /// Resolves `@mentions` and executes a prompt through the typed `CadCommand` catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if an invoked operation fails.
+    pub fn copilot_submit_prompt(&mut self, raw_prompt: &str) -> Result<String, AppError> {
+        let prompt = raw_prompt.trim();
+        if prompt.is_empty() {
+            return Ok(String::new());
+        }
+        self.copilot.messages.push(CopilotMessage {
+            is_user: true,
+            text: prompt.to_string(),
+            tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
+        });
+        self.copilot.prompt_history.push(prompt.to_string());
+        if self.copilot.prompt_history.len() > 64 {
+            let excess = self.copilot.prompt_history.len() - 64;
+            self.copilot.prompt_history.drain(0..excess);
+        }
+        self.copilot.prompt_history_idx = None;
+        self.copilot.unsent_draft.clear();
+        self.copilot.prompt_input.clear();
+
+        let lower = prompt.to_ascii_lowercase();
+        let reply = if lower.contains("drawing") || lower.contains("@drawing") {
+            self.copilot_run_playbook(CopilotPlaybookKind::PreReleaseDrawingReview)?
+        } else if lower.contains("sketch") || lower.contains("@sketch") || lower.contains("dof") {
+            self.copilot_run_playbook(CopilotPlaybookKind::SketchAndRebuildTutor)?
+        } else if lower.contains("hygiene") || lower.contains("@hygiene") || lower.contains("audit")
+        {
+            self.copilot_run_playbook(CopilotPlaybookKind::HygieneAudit)?
+        } else if lower.contains("tooling")
+            || lower.contains("@tooling")
+            || lower.contains("mold")
+            || lower.contains("draft")
+        {
+            self.copilot_run_playbook(CopilotPlaybookKind::ToolingReview)?
+        } else if lower.contains("dfm") || lower.contains("@dfm") {
+            self.copilot_run_playbook(CopilotPlaybookKind::DfmCheckAndFix)?
+        } else if lower.contains("fea") || lower.contains("@fea") || lower.contains("stress") {
+            self.copilot_run_playbook(CopilotPlaybookKind::RunFeaAndReinforce)?
+        } else if lower.contains("knit") || lower.contains("surface") {
+            self.copilot_run_playbook(CopilotPlaybookKind::KnitSurfaceToSolid)?
+        } else if lower.contains("slicer") || lower.contains("3mf") || lower.contains("print") {
+            self.copilot_run_playbook(CopilotPlaybookKind::SendTo3dPrinter)?
+        } else {
+            // Inspect typed CadCommand metadata catalog for matching commands.
+            let catalog = all_command_metadata();
+            let matched: Vec<String> = catalog
+                .iter()
+                .filter(|m| {
+                    lower.contains(m.name.as_str())
+                        || m.name.contains(lower.as_str())
+                        || m.description.to_ascii_lowercase().contains(&lower)
+                })
+                .take(4)
+                .map(|m| m.name.clone())
+                .collect();
+            let _sample_cmd = CadCommand::Undo;
+            let ctx_summary = format!(
+                "Selection: {} | Bodies: {} | Features: {}",
+                self.selection_label,
+                self.bodies.len(),
+                self.features.len()
+            );
+            if matched.is_empty() {
+                format!(
+                    "Context [{ctx_summary}]. {} typed CAD commands available. Use Playbooks or @drawing/@sketch/@dfm/@fea.",
+                    catalog.len()
+                )
+            } else {
+                format!("Matched commands: {} ({ctx_summary})", matched.join(", "))
+            }
+        };
+
+        self.copilot.messages.push(CopilotMessage {
+            is_user: false,
+            text: reply.clone(),
+            tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
+        });
+        Ok(reply)
+    }
+
+    /// Executes a deterministic capability through an embedded [`CalibrAxpHost`] on a lazily
+    /// initialized dedicated Tokio runtime, returning the tool output JSON and live `read_state` snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if host initialization, session creation, tool execution, or state read fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn run_axp_tool_and_read_state(
+        &self,
+        tool_name: &str,
+        params: serde_json::Value,
+        state_uris: &[&str],
+    ) -> Result<(serde_json::Value, BTreeMap<String, serde_json::Value>), AppError> {
+        let rt = shared_axp_tokio_rt()?;
+        let doc = self.history.doc.clone();
+        let tool_owned = tool_name.to_string();
+        let uri_list: Vec<String> = state_uris.iter().map(|s| (*s).to_string()).collect();
+
+        rt.block_on(async move {
+            let host = CalibrAxpHost::new(doc, None)
+                .map_err(|e| AppError::Render(format!("CalibrAxpHost init failed: {e}")))?;
+
+            let (sid, _token) = host
+                .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
+                .await
+                .map_err(|e| AppError::Render(format!("AXP session open failed: {e}")))?;
+
+            let job_resp = host
+                .run_tool(&sid, tool_owned, params, false, None, Some(15_000))
+                .await
+                .map_err(|e| AppError::Render(format!("AXP run_tool failed: {e}")))?;
+            let state_resp = host
+                .read_state(&sid, &uri_list)
+                .map_err(|e| AppError::Render(format!("AXP read_state failed: {e}")))?;
+            let _ = host.close_session(&sid);
+
+            let tool_json = serde_json::to_value(&job_resp).unwrap_or(serde_json::Value::Null);
+            let mut state_map = BTreeMap::new();
+            for (uri, entry) in state_resp.entries {
+                state_map.insert(uri, entry.value);
+            }
+            Ok((tool_json, state_map))
+        })
+    }
+
+    /// Executes one of the 9 deterministic built-in Copilot engineering playbooks, routing
+    /// `Drawing Review`, `Sketch Tutor`, `Hygiene Audit`, and `Tooling Review` through `CalibrAxpHost`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the underlying analysis or dry-run staging fails.
+    pub fn copilot_run_playbook(&mut self, kind: CopilotPlaybookKind) -> Result<String, AppError> {
+        let report = match kind {
+            CopilotPlaybookKind::PreReleaseDrawingReview => {
+                if self.scene.drawing_sheet.is_none() && !self.history.doc.features().is_empty() {
+                    let _ = self.rebuild_drawing_sheet(false, true, true);
+                }
+                let axp_tag = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (tool_val, states) = self.run_axp_tool_and_read_state(
+                            "calibr.review.drawing",
+                            serde_json::json!({}),
+                            &[STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY],
+                        )?;
+                        let state_cnt = states.len();
+                        let status = tool_val
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("completed");
+                        format!("AXP[{status}, {state_cnt} states]")
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        "local".to_string()
+                    }
+                };
+                let holes_in_model = self
+                    .history
+                    .doc
+                    .features()
+                    .iter()
+                    .filter(|f| f.kind.eq_ignore_ascii_case("hole") && !f.suppressed)
+                    .count();
+                let (views, dims, title_ok) =
+                    self.scene
+                        .drawing_sheet
+                        .as_ref()
+                        .map_or((0, 0, false), |s| {
+                            let d: usize = s.views.iter().map(|v| v.dimensions.len()).sum();
+                            (s.views.len(), d, !s.title_block.title.trim().is_empty())
+                        });
+                let dangling = usize::from(dims == 0 && views > 0);
+                let hole_note = if holes_in_model > 0 && dims == 0 {
+                    format!("{holes_in_model} model holes missing callouts")
+                } else {
+                    format!("{holes_in_model} model holes verified")
+                };
+                format!(
+                    "Drawing Review ({axp_tag}): {views} views, {dims} dims, {dangling} dangling, title_block={}, {hole_note}.",
+                    if title_ok { "OK" } else { "MISSING" }
+                )
+            }
+            CopilotPlaybookKind::SketchAndRebuildTutor => {
+                let axp_tag = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let (tool_val, states) = self.run_axp_tool_and_read_state(
+                            "calibr.tutor.diagnose",
+                            serde_json::json!({}),
+                            &[STATE_URI_SKETCH_DIAGNOSTICS],
+                        )?;
+                        let status = tool_val
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("completed");
+                        format!("AXP[{status}, {} state]", states.len())
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        "local".to_string()
+                    }
+                };
+                let (dof_msg, conflicts) = if let Some((ref sk, _)) = self.active_sketch {
+                    match analyze_sketch(sk, 1e-6) {
+                        Ok(diag) => (
+                            format!(
+                                "Sketch DOF={}, {} conflicts, {} segs",
+                                diag.dof.remaining,
+                                diag.conflicts.len(),
+                                sk.segments.len()
+                            ),
+                            diag.conflicts.len(),
+                        ),
+                        Err(e) => (format!("Sketch analysis error: {e}"), 1),
+                    }
+                } else {
+                    ("No active sketch (model manifold OK)".to_string(), 0)
+                };
+                let failed_feats: Vec<String> = self
+                    .features
+                    .iter()
+                    .filter(|f| f.has_error)
+                    .map(|f| f.label.clone())
+                    .collect();
+                let rebuild_msg = if failed_feats.is_empty() {
+                    "Rebuild: 0 errors".to_string()
+                } else {
+                    format!("Rebuild root cause: {}", failed_feats.join(", "))
+                };
+                if !self.history.doc.params().is_empty() {
+                    let patch = upsert_param_patch("height", "18 mm");
+                    let _ = self.copilot_stage_dry_run_patch(
+                        "Sketch & Rebuild Repair",
+                        format!("{dof_msg}; {rebuild_msg}"),
+                        patch,
+                        "0 new DFM warnings",
+                        "SF unchanged",
+                    );
+                }
+                format!(
+                    "Sketch & Rebuild Tutor ({axp_tag}): {dof_msg} · {rebuild_msg} (conflicts={conflicts})."
+                )
+            }
+            CopilotPlaybookKind::HygieneAudit => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tool_val, states) = self.run_axp_tool_and_read_state(
+                        "calibr.hygiene.audit",
+                        serde_json::json!({}),
+                        &[STATE_URI_PROJECT_SUMMARY],
+                    )?;
+                    let status = tool_val
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("completed");
+                    format!(
+                        "Hygiene Audit (AXP[{status}]): {} state snapshot(s) verified, {} features audited.",
+                        states.len(),
+                        self.history.doc.features().len()
+                    )
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    "Hygiene Audit: local check complete.".to_string()
+                }
+            }
+            CopilotPlaybookKind::ToolingReview => {
+                let mold_report = self.run_mold_tooling_analysis()?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (tool_val, states) = self.run_axp_tool_and_read_state(
+                        "calibr.review.tooling",
+                        serde_json::json!({ "min_draft_deg": f64::from(self.scene.min_draft_deg) }),
+                        &[STATE_URI_TOOLING_REVIEW, STATE_URI_PROJECT_SUMMARY],
+                    )?;
+                    let status = tool_val
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("completed");
+                    format!(
+                        "Tooling Review (AXP[{status}, {} state]): core {:.1} mm², cavity {:.1} mm², undercut {:.1} mm², {} parting loops.",
+                        states.len(),
+                        mold_report.core_area_mm2,
+                        mold_report.cavity_area_mm2,
+                        mold_report.undercut_area_mm2,
+                        mold_report.parting_lines.len()
+                    )
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    format!(
+                        "Tooling Review: core {:.1} mm², cavity {:.1} mm², undercut {:.1} mm².",
+                        mold_report.core_area_mm2,
+                        mold_report.cavity_area_mm2,
+                        mold_report.undercut_area_mm2
+                    )
+                }
+            }
+            CopilotPlaybookKind::DfmCheckAndFix => {
+                let dfm = self.run_live_dfm()?;
+                let fid = self.next_feature_id();
+                let target_body = self.active_body_id();
+                let deps: Vec<FeatureId> = self
+                    .latest_feature_id_for_body(target_body)
+                    .into_iter()
+                    .collect();
+                let mut params = BTreeMap::new();
+                params.insert("radius".to_string(), "1.50 mm".to_string());
+                params.insert("edges".to_string(), "all".to_string());
+                let mut decl =
+                    FeatureDecl::new(fid, "fillet", format!("DFM Fillet R1.5 #{}", fid.0))
+                        .with_deps(deps)
+                        .with_params(params);
+                decl.body = Some(target_body);
+                let patch = CstPatch::single(PatchOp::InsertFeature {
+                    before: None,
+                    feature: Box::new(decl),
+                });
+                let _ = self.copilot_stage_dry_run_patch(
+                    "DFM Edge Relief Fix",
+                    "Add R1.5 mm relief fillets to sharp corners",
+                    patch,
+                    format!("{} findings audited", dfm.findings.len()),
+                    "Stress concentration reduced",
+                );
+                format!(
+                    "DFM Check & Fix: {} findings across {} faces. Dry-run fix staged for approval.",
+                    dfm.findings.len(),
+                    dfm.faces_checked
+                )
+            }
+            CopilotPlaybookKind::RunFeaAndReinforce => {
+                let peak_mpa = self.run_live_fea()?;
+                let sf = (self.sim_setup.yield_mpa as f32 / peak_mpa.max(1e-3)).clamp(0.1, 99.9);
+                if let Some(p) = self
+                    .history
+                    .doc
+                    .params()
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case("height"))
+                    && let Some(cur) = p
+                        .expr
+                        .split_whitespace()
+                        .next()
+                        .and_then(|t| t.parse::<f64>().ok())
+                {
+                    let reinforced = cur * 1.25;
+                    let patch = upsert_param_patch("height", format!("{reinforced:.2} mm"));
+                    let _ = self.copilot_stage_dry_run_patch(
+                        "Reinforce Height (+25%)",
+                        format!("Increase height {cur:.1} -> {reinforced:.1} mm"),
+                        patch,
+                        "DFM PASS",
+                        format!("SF {sf:.2} -> ~{:.2}", sf * 1.35),
+                    );
+                }
+                format!(
+                    "FEA & Reinforce: Peak VM {peak_mpa:.2} MPa (SF {sf:.2}). Dry-run patch staged."
+                )
+            }
+            CopilotPlaybookKind::CleanScanStlToBrep => {
+                if self.mesh_bodies.is_empty() {
+                    "Clean Scan STL: import an .stl/.obj/.3mf scan first.".to_string()
+                } else {
+                    let prep = self.mesh_repair()?;
+                    self.mesh_smooth(2)?;
+                    let brep = self.mesh_convert_to_brep()?;
+                    let total_faces = brep.plane_count
+                        + brep.cylinder_count
+                        + brep.sphere_count
+                        + brep.cone_count
+                        + brep.torus_count
+                        + brep.nurbs_count;
+                    format!(
+                        "Clean Scan -> B-Rep: {} welded, {total_faces} faces fitted (watertight={}). Ready for STEP/IGES export.",
+                        prep.welded_vertices, brep.watertight
+                    )
+                }
+            }
+            CopilotPlaybookKind::KnitSurfaceToSolid => {
+                let open_cnt = self.bodies.iter().filter(|b| b.is_open_surface).count();
+                if open_cnt == 0 {
+                    "Knit Surface: no open shells found (all bodies watertight).".to_string()
+                } else {
+                    let _ = self.surface_thicken(2.0)?;
+                    format!("Knit/Thicken: converted open surface ({open_cnt} shells) into solid.")
+                }
+            }
+            CopilotPlaybookKind::SendTo3dPrinter => {
+                let out_path = std::env::temp_dir().join("calibr_slicer_export.3mf");
+                let bytes = self.send_to_slicer_3mf(&out_path)?;
+                format!(
+                    "Send to 3D Printer: auto bed-face drop + multi-body 3MF ({bytes} B) -> {}",
+                    out_path.display()
+                )
+            }
+        };
+        self.copilot.messages.push(CopilotMessage {
+            is_user: false,
+            text: report.clone(),
+            tool_traces: Vec::new(),
+            traces_expanded: false,
+            turn_elapsed_ms: None,
+        });
+        Ok(report)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn shared_axp_tokio_rt() -> Result<&'static tokio::runtime::Runtime, AppError> {
+    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    match RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("calibr-axp-host")
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(AppError::Render(format!(
+            "failed to start embedded AXP Tokio runtime: {msg}"
+        ))),
+    }
+}

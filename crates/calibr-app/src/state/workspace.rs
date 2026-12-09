@@ -1,0 +1,562 @@
+//! Workspace modes, profiles, layout metrics, inspector panels, and drag/prompt state.
+
+use std::sync::Arc;
+
+use calibr::sim::MoldToolingReport;
+use calibr::step::StepImportReport;
+use calibr::view::{MeasureResult, NavPreset};
+use serde::{Deserialize, Serialize};
+
+use super::StudioState;
+use crate::components::icons::CadIcon;
+use crate::settings::PopupGeometry;
+
+/// Top-bar Row 1 height in logical pixels.
+pub const TOP_BAR_ROW1_PX: u32 = 38;
+
+/// Tool-strip Row 2 height in logical pixels.
+pub const TOOL_STRIP_ROW2_PX: u32 = 36;
+
+/// Left sidebar dock width in logical pixels when open.
+pub const LEFT_DOCK_WIDTH_PX: u32 = 196;
+
+/// Contextual right inspector dock width in logical pixels when active.
+pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 204;
+
+/// Bottom status strip height in logical pixels when visible.
+pub const STATUS_BAR_HEIGHT_PX: u32 = 28;
+
+/// Top-level modeling workspace tabs shown in Row 1 of the Studio top bar.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum WorkspaceMode {
+    /// Parametric 3D B-Rep modeling, booleans, patterns, and direct face editing.
+    #[default]
+    Part,
+    /// Open NURBS surface modeling, trimming, extending, knitting, and thickening.
+    Surface,
+    /// Planar 2D constraint sketching and profile extraction.
+    Sketch,
+    /// Multi-part assembly mate constraints and interference checking.
+    Assembly,
+    /// Associative 2D engineering drawings and GD&T projection views.
+    Drawing,
+    /// Sheet-metal flanges, bends, and flat-pattern unfolding.
+    SheetMetal,
+    /// Structural FEA and modal simulation setup and contours.
+    Sim,
+    /// Diagnostics, multi-plane sections, measurement, and STEP/Diff inspection.
+    Inspect,
+    /// Physically based Render Studio with procedural HDRI, lens DOF, and progressive path tracing.
+    Render,
+}
+
+impl WorkspaceMode {
+    /// All 9 workspace tabs in canonical top-bar order.
+    pub const ALL: [Self; 9] = [
+        Self::Part,
+        Self::Surface,
+        Self::Sketch,
+        Self::Assembly,
+        Self::Drawing,
+        Self::SheetMetal,
+        Self::Sim,
+        Self::Inspect,
+        Self::Render,
+    ];
+
+    /// Short segmented-tab label displayed beside the workspace vector icon.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Part => "Part",
+            Self::Surface => "Surface",
+            Self::Sketch => "Sketch",
+            Self::Assembly => "Assembly",
+            Self::Drawing => "Drawing",
+            Self::SheetMetal => "SheetMetal",
+            Self::Sim => "Sim",
+            Self::Inspect => "Inspect",
+            Self::Render => "Render",
+        }
+    }
+
+    /// Vector icon paired with this workspace mode.
+    #[must_use]
+    pub const fn icon(self) -> CadIcon {
+        match self {
+            Self::Part => CadIcon::Part,
+            Self::Surface => CadIcon::Layers,
+            Self::Sketch => CadIcon::Sketch,
+            Self::Assembly => CadIcon::Assembly,
+            Self::Drawing => CadIcon::Drawing,
+            Self::SheetMetal => CadIcon::SheetMetal,
+            Self::Sim => CadIcon::Sim,
+            Self::Inspect => CadIcon::Inspect,
+            Self::Render => CadIcon::Sun,
+        }
+    }
+
+    /// Maps keyboard shortcut digits `1..=9` to workspace modes.
+    #[must_use]
+    pub const fn from_digit(digit: u8) -> Option<Self> {
+        match digit {
+            1 => Some(Self::Part),
+            2 => Some(Self::Surface),
+            3 => Some(Self::Sketch),
+            4 => Some(Self::Assembly),
+            5 => Some(Self::Drawing),
+            6 => Some(Self::SheetMetal),
+            7 => Some(Self::Sim),
+            8 => Some(Self::Inspect),
+            9 => Some(Self::Render),
+            _ => None,
+        }
+    }
+}
+
+/// High-level workflow profile that filters toolbars, default navigation, and command ranking.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum WorkspaceProfile {
+    /// Full parametric mechanical CAD workbench (default).
+    #[default]
+    Mcad,
+    /// Plasticity-style direct solid and face modeling with right-drag navigation and single-key shortcuts.
+    Direct,
+    /// Direct solid/hole primitive assembly for fast maker modeling.
+    Maker,
+    /// Planar 2D drafting with command bar, OSNAP, Ortho, and paper-space sheets.
+    Drafting2d,
+    /// Structural simulation, meshing, fixtures, loads, and CAM preparation.
+    SimCam,
+    /// Visual inspection, zebra/curvature analysis, sectioning, and presentation.
+    Viz,
+}
+
+impl WorkspaceProfile {
+    /// All 6 workspace profiles in canonical selector order.
+    pub const ALL: [Self; 6] = [
+        Self::Mcad,
+        Self::Direct,
+        Self::Maker,
+        Self::Drafting2d,
+        Self::SimCam,
+        Self::Viz,
+    ];
+
+    /// Compact display label shown in the top-bar profile selector pill.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mcad => "MCAD",
+            Self::Direct => "Direct",
+            Self::Maker => "Maker",
+            Self::Drafting2d => "Drafting 2D",
+            Self::SimCam => "Sim/CAM",
+            Self::Viz => "Viz",
+        }
+    }
+
+    /// Returns the next profile in cyclic selector order.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Mcad => Self::Direct,
+            Self::Direct => Self::Maker,
+            Self::Maker => Self::Drafting2d,
+            Self::Drafting2d => Self::SimCam,
+            Self::SimCam => Self::Viz,
+            Self::Viz => Self::Mcad,
+        }
+    }
+
+    /// Returns the default viewport [`NavPreset`] paired with this profile.
+    #[must_use]
+    pub const fn default_nav_preset(self) -> NavPreset {
+        match self {
+            Self::Mcad => NavPreset::Calibr,
+            Self::Direct | Self::Maker => NavPreset::RightDrag,
+            Self::Drafting2d => NavPreset::ShiftMiddleOrbit,
+            Self::SimCam => NavPreset::ClassicCad,
+            Self::Viz => NavPreset::AltLeftOrbit,
+        }
+    }
+}
+
+/// Exact computed chrome and viewport layout metrics for a given frame size and [`StudioState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutMetrics {
+    /// Full window width in pixels.
+    pub width: u32,
+    /// Full window height in pixels.
+    pub height: u32,
+    /// Combined top chrome height in pixels (`<= 76`).
+    pub top_bar_px: u32,
+    /// Left dock width in pixels (`0` when closed or Zen).
+    pub left_dock_px: u32,
+    /// Right inspector width in pixels (`0` when idle, `ExportModal`, or Zen).
+    pub right_inspector_px: u32,
+    /// Bottom status strip height in pixels (`0` in Zen mode).
+    pub bottom_bar_px: u32,
+    /// Viewport rectangle `[x, y, w, h]` in pixels.
+    pub viewport_rect: [u32; 4],
+    /// Ratio of viewport canvas area to total window area (`[0.0, 1.0]`).
+    pub viewport_area_ratio: f64,
+}
+
+/// Computes deterministic CSS-matching [`LayoutMetrics`] for `state` at `width x height`.
+#[must_use]
+pub fn compute_layout(state: &StudioState, width: u32, height: u32) -> LayoutMetrics {
+    let top_bar_px = if state.zen_mode {
+        TOP_BAR_ROW1_PX
+    } else {
+        TOP_BAR_ROW1_PX + TOOL_STRIP_ROW2_PX
+    };
+    let bottom_bar_px = if state.zen_mode {
+        0
+    } else {
+        STATUS_BAR_HEIGHT_PX
+    };
+    let left_dock_px = if state.zen_mode || !state.left_dock_open {
+        0
+    } else {
+        LEFT_DOCK_WIDTH_PX
+    };
+    let right_inspector_px = if state.zen_mode || !state.inspector.is_docked() {
+        0
+    } else {
+        RIGHT_INSPECTOR_WIDTH_PX
+    };
+
+    let vp_w = width
+        .saturating_sub(left_dock_px)
+        .saturating_sub(right_inspector_px)
+        .max(1);
+    let vp_h = height
+        .saturating_sub(top_bar_px)
+        .saturating_sub(bottom_bar_px)
+        .max(1);
+    let total_area = f64::from(width.max(1)) * f64::from(height.max(1));
+    let vp_area = f64::from(vp_w) * f64::from(vp_h);
+
+    LayoutMetrics {
+        width,
+        height,
+        top_bar_px,
+        left_dock_px,
+        right_inspector_px,
+        bottom_bar_px,
+        viewport_rect: [left_dock_px, top_bar_px, vp_w, vp_h],
+        viewport_area_ratio: vp_area / total_area,
+    }
+}
+
+/// Contextual right inspector panel state (`Hidden` and `ExportModal` consume `0 px` dock width).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub enum InspectorPanel {
+    /// Idle workbench state: right inspector collapsed to `0 px`.
+    #[default]
+    Hidden,
+    /// Active parametric feature editor (`Extrude`, `Revolve`, `Hole`, `Chamfer`, `Config`).
+    FeatureEdit {
+        /// Inspector card title.
+        title: String,
+        /// Editable `(parameter_name, expression_or_value)` rows.
+        fields: Vec<(String, String)>,
+        /// Toggle chips `(label, is_active)` (for example `Symmetric`, `Cut`, `Merge`).
+        mode_chips: Vec<(String, bool)>,
+    },
+    /// Active direct-edit operation panel showing PTN preservation status.
+    DirectEdit {
+        /// Direct edit panel title.
+        title: String,
+        /// Operation kind label (`MoveFace`, `OffsetFace`, `DeleteFace`).
+        op_name: String,
+        /// Formatted translation or offset readout.
+        delta_label: String,
+        /// Downstream PTN health summary.
+        ptn_status: String,
+    },
+    /// Vendor STEP import and sewing healing diagnostics drawer.
+    HealReport(StepImportReport),
+    /// Exact CAD measurement probe result drawer.
+    Measure(MeasureResult),
+    /// Git-diffable `.calibr` CST revision comparison paired with physical property deltas.
+    CstDiff {
+        /// Original base revision CST lines.
+        old_lines: Vec<String>,
+        /// Modified target revision CST lines.
+        new_lines: Vec<String>,
+        /// Signed enclosed volume delta in `mm^3`.
+        volume_delta_mm3: f64,
+        /// Signed part mass delta in grams (`g`).
+        mass_delta_g: f64,
+    },
+    /// Structured error inspector for PTN resolution, unhealable faces, or parameter cycles.
+    ErrorDetail {
+        /// Human-readable error title.
+        title: String,
+        /// Machine error variant code.
+        code: String,
+        /// Exact error diagnostic message.
+        detail: String,
+        /// Actionable recovery guidance.
+        hint: String,
+    },
+    /// Local topology verification and undo ring buffer inspector.
+    ModelStoreDrawer {
+        /// Result of manifold and Euler-Poincare checks (`true` = PASS).
+        check_ok: bool,
+        /// Summed `(vertices, edges, faces)` counts across active solids.
+        vef: (usize, usize, usize),
+        /// Summed inner hole loop count `R` across active solids.
+        euler_r: usize,
+        /// Summed Euler-Poincare characteristic `V - E + F - R`.
+        euler_chi: isize,
+        /// Number of checked B-Rep solids in the scene.
+        solid_count: usize,
+        /// Shortened canonical BLAKE3 CST digest.
+        digest_short: String,
+        /// Maximum capacity of the undo ring buffer.
+        undo_capacity: usize,
+        /// Recorded undo ring entries in newest-first order.
+        undo_entries: Vec<String>,
+    },
+    /// Centered unified export modal supporting STEP, mesh, and 2D true-arc vector formats.
+    ExportModal {
+        /// Active selected export target label (`STEP AP242`, `STL`, `3MF`, `OBJ`, `GLB`, `DXF`, `SVG`).
+        active_format: String,
+        /// Export target unit string (`mm`, `m`, `in`).
+        unit: String,
+        /// Tessellation detail toggle (`true` = `Fine`, `false` = `Drag`).
+        lod_fine: bool,
+        /// Tessellated triangle count under the active LOD.
+        tri_count: usize,
+        /// Exact B-Rep face count across active solids for STEP/2D interchange formats.
+        face_count: usize,
+        /// Exact or estimated serialized export size in bytes.
+        est_bytes: usize,
+    },
+    /// Configurable structural FEA setup drawer (material, element order, supports, and loads).
+    SimSetup,
+    /// Parametric Design Study, DOE, and Multi-Objective Optimization inspector panel.
+    DesignStudy,
+    /// Open-surface knit-to-solid and thicken inspector showing live free boundary edges.
+    SurfaceKnit {
+        /// Number of unmatched free boundary edges across open shells.
+        free_edges: usize,
+        /// Auto-heal sewing tolerance in millimetres.
+        tolerance_mm: f64,
+        /// Number of open surface bodies currently in the document.
+        open_body_count: usize,
+    },
+    /// Two-half mold tooling visibility, signed draft zones, and parting-line inspector.
+    MoldTooling(MoldToolingReport),
+    /// Interactive Assembly exploded-view controller (auto-explode, 0–100% slider, ordered steps, manual/gizmo editing).
+    ExplodedView,
+    /// Physically based Render Studio inspector (HDRI environment, camera lens DOF, `matlr` materials, path tracing).
+    RenderStudio,
+    /// Interactive Ergonomic Analysis inspector (ANSUR II manikin, 7-DOF arm IK, reach, sightline, RULA/REBA/NIOSH).
+    Ergonomics,
+    /// Interactive 3D Print Pre-Flight inspector (floating parts, disconnected islands, overhangs, open edges, Drop to Build Plate).
+    PrintPreflight,
+}
+
+impl InspectorPanel {
+    /// Returns `true` when this panel occupies the right docked inspector column (`260 px`).
+    #[must_use]
+    pub const fn is_docked(&self) -> bool {
+        !matches!(self, Self::Hidden | Self::ExportModal { .. })
+    }
+}
+
+/// Feature tree node row displayed in the Left Dock `FEATURES` section and bottom timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureTreeRow {
+    /// Stable numeric feature identifier.
+    pub id: u64,
+    /// Owning solid or open-surface body identifier, if this feature belongs to a body.
+    pub body_id: Option<u64>,
+    /// Monochrome/accent vector icon for the feature kind.
+    pub icon: CadIcon,
+    /// Display name of the feature in the DAG tree.
+    pub label: String,
+    /// Direct or transitive suppression state.
+    pub suppressed: bool,
+    /// Excluded past the current rollback cursor position.
+    pub rolled_back: bool,
+    /// Error badge flag when feature evaluation or PTN resolution failed.
+    pub has_error: bool,
+    /// Active selection highlight flag in the tree and timeline.
+    pub is_selected: bool,
+}
+
+/// Solid or open-surface body row displayed in the Left Dock `BODIES` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyTreeRow {
+    /// Stable body identifier.
+    pub id: u64,
+    /// User-visible body label.
+    pub label: String,
+    /// `true` for open unclosed surface shells, `false` for watertight solids.
+    pub is_open_surface: bool,
+    /// Viewport visibility toggle.
+    pub visible: bool,
+    /// Swatch sRGB hex `[r, g, b]` color matching the body's material.
+    pub color_hex: [u8; 3],
+}
+
+/// Parametric expression row displayed in the Left Dock `PARAMETERS` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParamRow {
+    /// Parameter identifier.
+    pub name: String,
+    /// Raw expression string from `.calibr` CST.
+    pub expr: String,
+    /// Evaluated formatted scalar/unit value (or error placeholder).
+    pub value: String,
+    /// Optional inline validation error (`DimensionMismatch`, `ParameterCycle`, etc.).
+    pub error: Option<String>,
+}
+
+/// One entry `(label, shortcut, icon)` displayed in the `Ctrl+K` command palette.
+pub type CommandPaletteItem = (String, String, CadIcon);
+
+/// Active `Ctrl+K` fuzzy command palette `(query, results)` overlay state.
+pub type CommandPaletteState = (String, Vec<CommandPaletteItem>);
+
+/// World-anchored dimension callout `(world_a, world_b, world_text_pos, label)` projected at render time.
+pub type WorldCallout = ([f64; 3], [f64; 3], [f64; 3], String);
+
+/// Drag interaction mode for the floating Assistant popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupDragMode {
+    /// Moving the popup via its title bar.
+    Move,
+    /// Resizing width and height via the bottom-right corner grip.
+    ResizeBottomRight,
+    /// Resizing width and horizontal anchor via the left edge grip.
+    ResizeLeft,
+    /// Resizing height via the bottom edge grip.
+    ResizeBottom,
+}
+
+/// Active pointer drag state for moving or resizing the floating Assistant popup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupDragState {
+    /// Active drag or resize edge/corner mode.
+    pub mode: PopupDragMode,
+    /// Initial pointer X in viewport coordinates.
+    pub start_pointer_x: f32,
+    /// Initial pointer Y in viewport coordinates.
+    pub start_pointer_y: f32,
+    /// Popup geometry snapshot at drag start.
+    pub start_geom: PopupGeometry,
+}
+
+/// Sidebar entity currently being dragged or sent as a reference into Assistant chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarDragItem {
+    /// Parametric feature row from the Left Dock feature tree.
+    Feature {
+        /// Display name of the feature.
+        name: String,
+        /// Stable numeric feature identifier.
+        id: u64,
+    },
+    /// Solid or open-surface body row from the Left Dock bodies list.
+    Body {
+        /// Display name of the body.
+        name: String,
+        /// Stable numeric body identifier.
+        id: u64,
+    },
+    /// Parametric variable row from the Left Dock parameter table.
+    Parameter {
+        /// Parameter identifier.
+        name: String,
+        /// Formatted parameter value string.
+        value: String,
+    },
+    /// Assembly component or sub-assembly reference.
+    Component {
+        /// Component display name.
+        name: String,
+    },
+}
+
+fn sanitize_mention_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_sep && !out.is_empty() {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    if out.is_empty() {
+        "item".to_owned()
+    } else {
+        out
+    }
+}
+
+impl SidebarDragItem {
+    /// Formats this dragged sidebar item as a canonical `@mention` token for Assistant chat.
+    #[must_use]
+    pub fn mention_token(&self) -> String {
+        match self {
+            Self::Feature { name, .. } => format!("@feature:{}", sanitize_mention_name(name)),
+            Self::Body { name, .. } => format!("@body:{}", sanitize_mention_name(name)),
+            Self::Parameter { name, .. } => format!("@param:{}", sanitize_mention_name(name)),
+            Self::Component { name } => format!("@component:{}", sanitize_mention_name(name)),
+        }
+    }
+
+    /// Returns a concise human-readable label for drag feedback banners.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Feature { name, .. } => format!("Feature: {name}"),
+            Self::Body { name, .. } => format!("Body: {name}"),
+            Self::Parameter { name, value } => format!("{name} = {value}"),
+            Self::Component { name } => format!("Component: {name}"),
+        }
+    }
+}
+
+/// Mode for the pure-Rust file open/save path prompt modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePromptMode {
+    /// Open or import a `.calibr`, `.step`, `.stl`, `.3mf`, `.obj`, `.glb`, or `.dxf` file.
+    Open,
+    /// Save the active `.calibr` CST document to disk.
+    Save,
+}
+
+/// Pure-Rust file path prompt dialog state (`Ctrl+O` / `Ctrl+S`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePromptState {
+    /// Whether opening or saving a file.
+    pub mode: FilePromptMode,
+    /// Editable filesystem path string.
+    pub path_input: String,
+}
+
+/// Reference-counted initial state wrapper implementing `PartialEq` by pointer identity for Dioxus props.
+#[derive(Debug, Clone)]
+pub struct InitialStudioState(pub Arc<StudioState>);
+
+impl PartialEq for InitialStudioState {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}

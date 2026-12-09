@@ -1,0 +1,186 @@
+//! `StudioState` document evaluation and caching.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use cadr::brep::TessellationLod;
+use calibr::features::{BodyRole, EvaluatorConfig, RegenCacheStats, evaluate_document_with_store};
+use calibr::model::BodyId;
+use calibr::sketch::Sketch2d;
+
+use super::palette::icon_for_feature_kind;
+use super::{BodyTreeRow, FeatureTreeRow, StudioState};
+use crate::document::default_material_for_index;
+use crate::error::AppError;
+
+impl StudioState {
+    pub(crate) fn active_sketches_map(&self) -> BTreeMap<String, Sketch2d> {
+        let mut map = BTreeMap::new();
+        if let Some((ref sketch, _)) = self.active_sketch
+            && !sketch.segments.is_empty()
+        {
+            map.insert("active_sketch".to_string(), sketch.clone());
+            for feat in self.history.doc.features() {
+                if feat.kind.eq_ignore_ascii_case("sketch") {
+                    map.insert(feat.name.clone(), sketch.clone());
+                }
+                if let Some(sk_name) = feat.params.get("sketch") {
+                    let clean = sk_name.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        map.insert(clean.to_string(), sketch.clone());
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// Evaluates `self.history.doc` incrementally through `evaluate_document_with_store`,
+    /// recording rebuild timing and cache hit/miss stats, and updates `self.scene` while
+    /// preserving the active camera and rebuilding `SceneBvh` only when the geometry digest changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if parametric evaluation or tessellation fails.
+    pub fn evaluate_and_sync_scene(&mut self) -> Result<RegenCacheStats, AppError> {
+        let t0 = Instant::now();
+        let active_sketches = self.active_sketches_map();
+        let cfg = EvaluatorConfig::default();
+
+        let (eval, stats) = if let Some(store) = self.ensure_cache_store() {
+            evaluate_document_with_store(
+                &self.history.doc,
+                self.active_config_id,
+                &active_sketches,
+                &store,
+                &cfg,
+            )?
+        } else {
+            let eval = calibr::features::evaluate_document(
+                &self.history.doc,
+                self.active_config_id,
+                &active_sketches,
+                &cfg,
+            )?;
+            (eval, RegenCacheStats::default())
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_regen_ms = Some(elapsed_ms);
+        self.last_cache_stats = Some(stats.clone());
+        self.fps_label = format!("{elapsed_ms:.1} ms");
+
+        // Skip mesh replacement and BVH invalidation when the evaluated content digest is unchanged.
+        if self.last_eval_digest == Some(eval.digest) && !self.scene.bodies.is_empty() {
+            self.last_eval = Some(Arc::new(eval));
+            return Ok(stats);
+        }
+
+        let prev_materials: BTreeMap<BodyId, (calibr::view::DisplayMaterial, bool)> = self
+            .scene
+            .bodies
+            .iter()
+            .map(|(&bid, b)| (bid, (b.material, b.visible)))
+            .collect();
+
+        let prev_selected_feature = self.features.iter().find(|f| f.is_selected).map(|f| f.id);
+
+        self.scene.bodies.clear();
+        self.exploded_offsets.clear();
+        self.exploded_base_positions.clear();
+        self.kinematic_base_meshes.clear();
+        self.bodies.clear();
+        self.hole_bodies.clear();
+
+        for (idx, (&bid, body_state)) in eval.bodies.iter().enumerate() {
+            let (mat, visible) = prev_materials
+                .get(&bid)
+                .copied()
+                .unwrap_or_else(|| (default_material_for_index(idx), true));
+            let is_open_surface = body_state.open_shell.is_some();
+            if is_open_surface
+                && let Some(solid_rec) = body_state.solid.model.solids.get(body_state.solid.solid)
+            {
+                self.scene.add_shell(
+                    bid,
+                    body_state.name.clone(),
+                    &body_state.solid.model,
+                    solid_rec.outer_shell,
+                    TessellationLod::Fine,
+                    mat,
+                )?;
+            } else {
+                self.scene.add_solid(
+                    bid,
+                    body_state.name.clone(),
+                    &body_state.solid.model,
+                    body_state.solid.solid,
+                    TessellationLod::Fine,
+                    mat,
+                )?;
+            }
+            if let Some(sb) = self.scene.bodies.get_mut(&bid) {
+                sb.visible = visible;
+            }
+            if body_state.role == BodyRole::Hole {
+                self.hole_bodies.insert(bid.0);
+            }
+            self.bodies.push(BodyTreeRow {
+                id: bid.0,
+                label: body_state.name.clone(),
+                is_open_surface,
+                visible,
+                color_hex: [
+                    (mat.base_rgb[0] * 255.0) as u8,
+                    (mat.base_rgb[1] * 255.0) as u8,
+                    (mat.base_rgb[2] * 255.0) as u8,
+                ],
+            });
+        }
+
+        let doc_features = self.history.doc.features();
+        let rollback_fid = self.history.doc.header().rollback;
+        if !doc_features.is_empty() {
+            let mut next_rollback_idx = None;
+            let mut past_rollback = false;
+            self.features = doc_features
+                .into_iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let rolled_back =
+                        past_rollback || (eval.skipped_features.contains(&f.id) && !f.suppressed);
+                    if rollback_fid == Some(f.id) {
+                        next_rollback_idx = Some(idx);
+                        past_rollback = true;
+                    }
+                    FeatureTreeRow {
+                        id: f.id.0,
+                        body_id: f.body.map(|b| b.0),
+                        icon: icon_for_feature_kind(&f.kind),
+                        label: f.name.clone(),
+                        suppressed: f.suppressed,
+                        rolled_back,
+                        has_error: false,
+                        is_selected: prev_selected_feature == Some(f.id.0),
+                    }
+                })
+                .collect();
+            self.rollback_index = next_rollback_idx;
+        }
+
+        self.last_eval_digest = Some(eval.digest);
+        self.last_eval = Some(Arc::new(eval));
+        self.mesh_rebuild_count = self.mesh_rebuild_count.saturating_add(1);
+        self.sketch_dof_label = if stats.cache_hits > 0 {
+            format!("Regen {elapsed_ms:.1} ms · {} cached", stats.cache_hits)
+        } else {
+            format!("Regen {elapsed_ms:.1} ms · Manifold OK")
+        };
+        if self.exploded_view && self.explode_factor > 1e-6 {
+            self.apply_explode_state();
+        } else {
+            self.bump_geometry_revision();
+        }
+        Ok(stats)
+    }
+}

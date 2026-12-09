@@ -165,8 +165,10 @@ pub fn cad_wgsl_shader_for_limits(limits: &wgpu::Limits) -> Cow<'static, str> {
     if adapter_supports_storage_in_fragment(limits) {
         Cow::Borrowed(CAD_WGSL_SHADER)
     } else {
+        // Normalize CRLF checkouts on Windows before substituting multi-line WGSL blocks.
+        let normalized = CAD_WGSL_SHADER.replace("\r\n", "\n");
         Cow::Owned(
-            CAD_WGSL_SHADER
+            normalized
                 .replacen(STORAGE_BINDINGS_WGSL, UNIFORM_BINDINGS_WGSL, 1)
                 .replacen(STORAGE_LOOKUPS_WGSL, UNIFORM_LOOKUPS_WGSL, 1),
         )

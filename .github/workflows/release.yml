@@ -188,7 +188,15 @@ jobs:
           EOF
 
           ln -s /Applications dmg_root/Applications
-          hdiutil create -volname Calibr -srcfolder dmg_root -ov -format UDZO "dist/calibr-${VERSION}-${TARGET}.dmg"
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname Calibr -srcfolder dmg_root -ov -format UDZO "dist/calibr-${VERSION}-${TARGET}.dmg"; then
+              break
+            fi
+            if [ "${attempt}" -eq 5 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Package Windows archive
         if: runner.os == 'Windows'

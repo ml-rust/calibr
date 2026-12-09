@@ -8,7 +8,7 @@ use super::{FeatureTreeRow, MakerShapeKind, StudioState};
 use crate::error::AppError;
 
 impl StudioState {
-    /// Appends a Maker primitive shape feature to the CST document through [`CommandHistory`]
+    /// Appends a Maker primitive shape feature to the CST document through [`CommandHistory`](crate::document::CommandHistory)
     /// and evaluates it into live B-Rep geometry.
     ///
     /// # Errors
@@ -114,7 +114,7 @@ impl StudioState {
         Ok(is_now_hole)
     }
 
-    /// Appends a Maker boolean `group` feature (`Ctrl+G`) through [`CommandHistory`] and evaluates live.
+    /// Appends a Maker boolean `group` feature (`Ctrl+G`) through [`CommandHistory`](crate::document::CommandHistory) and evaluates live.
     ///
     /// # Errors
     ///
@@ -156,7 +156,7 @@ impl StudioState {
         Ok(fid)
     }
 
-    /// Appends a Maker `align` feature through [`CommandHistory`] and evaluates live.
+    /// Appends a Maker `align` feature through [`CommandHistory`](crate::document::CommandHistory) and evaluates live.
     ///
     /// # Errors
     ///
@@ -196,7 +196,7 @@ impl StudioState {
         Ok(fid)
     }
 
-    /// Appends a Maker `drop_to_workplane` feature (`D`) through [`CommandHistory`] and evaluates live.
+    /// Appends a Maker `drop_to_workplane` feature (`D`) through [`CommandHistory`](crate::document::CommandHistory) and evaluates live.
     ///
     /// # Errors
     ///

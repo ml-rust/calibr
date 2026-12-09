@@ -13,7 +13,7 @@ use super::{
 use crate::error::AppError;
 
 impl StudioState {
-    /// Publishes an `ActivityEvent` onto the in-process [`ActivityBus`].
+    /// Publishes an `ActivityEvent` onto the in-process [`ActivityBus`](calibr_axp::ActivityBus).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn publish_activity(&self, actor: ActorKind, phase: ActivityPhase, detail: Option<String>) {
         let _ = self.activity_bus.publish(actor, phase, detail);
@@ -174,7 +174,7 @@ impl StudioState {
         }
     }
 
-    /// Switches active [`WorkspaceProfile`], updates default [`NavPreset`], and refreshes command ranking.
+    /// Switches active [`WorkspaceProfile`], updates default [`NavPreset`](calibr::view::NavPreset), and refreshes command ranking.
     pub fn set_profile(&mut self, profile: WorkspaceProfile) {
         self.active_profile = profile;
         self.nav_preset = profile.default_nav_preset();

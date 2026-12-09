@@ -57,7 +57,7 @@ impl StudioState {
         Ok(())
     }
 
-    /// Applies an editable parameter expression update via [`CommandHistory`] and triggers live regen.
+    /// Applies an editable parameter expression update via [`CommandHistory`](crate::document::CommandHistory) and triggers live regen.
     ///
     /// # Errors
     ///
@@ -84,7 +84,7 @@ impl StudioState {
         Ok(())
     }
 
-    /// Executes real [`CommandHistory`] Undo, mutating `CstDocument`, re-evaluating through
+    /// Executes real [`CommandHistory`](crate::document::CommandHistory) Undo, mutating `CstDocument`, re-evaluating through
     /// `evaluate_document_with_store` (hitting `ModelStore` cache), and syncing UI state.
     ///
     /// # Errors
@@ -123,7 +123,7 @@ impl StudioState {
         }
     }
 
-    /// Executes real [`CommandHistory`] Redo, re-applying the patch to `CstDocument`,
+    /// Executes real [`CommandHistory`](crate::document::CommandHistory) Redo, re-applying the patch to `CstDocument`,
     /// re-evaluating through `evaluate_document_with_store` (hitting `ModelStore` cache),
     /// and syncing UI state.
     ///

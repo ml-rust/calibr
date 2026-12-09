@@ -628,7 +628,7 @@ impl StudioState {
     }
 
     /// Cancels an active gizmo drag (`Esc`), restoring `base_cst` with ZERO CST mutation
-    /// and zero entries pushed onto [`CommandHistory`].
+    /// and zero entries pushed onto [`CommandHistory`](crate::document::CommandHistory).
     pub fn cancel_gizmo_drag(&mut self) -> bool {
         let Some(drag) = self.active_gizmo_drag.take() else {
             return false;

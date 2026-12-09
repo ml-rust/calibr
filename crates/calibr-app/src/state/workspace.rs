@@ -173,7 +173,7 @@ impl WorkspaceProfile {
         }
     }
 
-    /// Returns the default viewport [`NavPreset`] paired with this profile.
+    /// Returns the default viewport [`NavPreset`](calibr::view::NavPreset) paired with this profile.
     #[must_use]
     pub const fn default_nav_preset(self) -> NavPreset {
         match self {

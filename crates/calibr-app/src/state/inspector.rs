@@ -89,7 +89,7 @@ impl StudioState {
         }
     }
 
-    /// Commits all fields in `self.dim_hud` through [`CommandHistory`] and closes the HUD.
+    /// Commits all fields in `self.dim_hud` through [`CommandHistory`](crate::document::CommandHistory) and closes the HUD.
     pub fn commit_dim_hud(&mut self) {
         let Some(hud) = self.dim_hud.take() else {
             return;

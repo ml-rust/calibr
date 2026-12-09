@@ -69,7 +69,7 @@ impl StudioState {
             .ok_or_else(|| AppError::Render("no imported mesh body available".to_string()))
     }
 
-    /// Translates the active [`HalfEdgeMesh`] body by `delta` mm.
+    /// Translates the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh) body by `delta` mm.
     ///
     /// # Errors
     ///
@@ -90,7 +90,7 @@ impl StudioState {
         Ok(())
     }
 
-    /// Duplicates the active [`HalfEdgeMesh`] body into a new offset [`BodyId`].
+    /// Duplicates the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh) body into a new offset [`BodyId`].
     ///
     /// # Errors
     ///
@@ -110,7 +110,7 @@ impl StudioState {
         Ok(new_bid)
     }
 
-    /// Scales the active [`HalfEdgeMesh`] body non-uniformly by `factors = [sx, sy, sz]` around its centroid.
+    /// Scales the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh) body non-uniformly by `factors = [sx, sy, sz]` around its centroid.
     ///
     /// # Errors
     ///
@@ -140,7 +140,7 @@ impl StudioState {
         Ok(())
     }
 
-    /// Cuts the active [`HalfEdgeMesh`] body with a capped plane cut.
+    /// Cuts the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh) body with a capped plane cut.
     ///
     /// # Errors
     ///
@@ -158,7 +158,7 @@ impl StudioState {
         Ok(())
     }
 
-    /// Applies volume-preserving Taubin Laplacian smoothing to the active [`HalfEdgeMesh`].
+    /// Applies volume-preserving Taubin Laplacian smoothing to the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh).
     ///
     /// # Errors
     ///
@@ -173,7 +173,7 @@ impl StudioState {
         Ok(())
     }
 
-    /// Runs scan mesh cleanup (`prepare_scan_mesh`) on the active [`HalfEdgeMesh`].
+    /// Runs scan mesh cleanup (`prepare_scan_mesh`) on the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh).
     ///
     /// # Errors
     ///
@@ -196,7 +196,7 @@ impl StudioState {
         Ok(report)
     }
 
-    /// Decimates the active [`HalfEdgeMesh`] via Garland-Heckbert QEM (`qem_decimate`).
+    /// Decimates the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh) via Garland-Heckbert QEM (`qem_decimate`).
     ///
     /// # Errors
     ///
@@ -218,7 +218,7 @@ impl StudioState {
         Ok(out_tris)
     }
 
-    /// Converts the active [`HalfEdgeMesh`] into an analytic/NURBS B-Rep solid via
+    /// Converts the active [`HalfEdgeMesh`](cadr::mesh::HalfEdgeMesh) into an analytic/NURBS B-Rep solid via
     /// [`mesh_to_brep_analytic`] and caches it for clean STEP AP242 / IGES 5.3 export.
     ///
     /// # Errors

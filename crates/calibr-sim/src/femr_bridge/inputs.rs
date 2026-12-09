@@ -1,8 +1,6 @@
-//! Conversions between Calibr's engineering units (`mm`, `MPa`, `N`, `degC`) and the SI `femr`
-//! tetrahedral FEA kernel (`m`, `Pa`, `N`, `K`): meshes, materials, supports, loads, solver
-//! settings, cancellation, errors, and results.
+//! Calibr-to-`femr` input conversions: unit factors, error mapping, meshes, materials, supports,
+//! loads, contact pairs, bolts, and the converted study inputs.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use femr::FemrError;
@@ -15,28 +13,22 @@ use femr::material::{
     FatigueSpec as FemrFatigueSpec, J2Plasticity, MaterialError, MaterialOrientation, Matrix6,
     OrthotropicMaterial as FemrOrthotropicMaterial, TsaiWuStrengths,
 };
-use femr::solver::{
-    LineSearch, NewtonConfig, PlaneContactConfig, PlaneContactSolution, RigidContactPlane,
-    SolveOptions, SparseCsrMatrix, SparsePreconditioner as FemrSparsePreconditioner,
-    StaticLinearSolver, TetElastoplasticSolution, TetModalSolution, TetOrthotropicSolution,
-    TetStaticConfig, TetStaticSolution, TetStructuralProblem, TetThermalSolution,
-    TetThermoelasticSolution,
-};
+use femr::solver::{BoltSpec, ContactPair, RigidContactPlane, TetMaterials, TetStructuralProblem};
 use numr::dtype::DType;
 use numr::runtime::Runtime;
 
-use crate::error::{CsrMatrix, SimError, check_cancelled, check_float_dtype};
+use crate::error::{SimError, check_cancelled, check_float_dtype};
 use crate::fea::{
-    DirichletBc, FixedTemperatureBc, IsotropicMaterial, ModalFeaResult, NodalLoad,
-    SparsePreconditioner, StaticFeaResult, StaticSolverConfig, SurfaceHeatFlux, SurfaceTraction,
-    ThermalFeaResult, check_geometric_rigid_body_modes,
+    DirichletBc, FixedTemperatureBc, IsotropicMaterial, NodalLoad, SurfaceHeatFlux,
+    SurfaceTraction, check_geometric_rigid_body_modes,
 };
 use crate::mesher::{ElementOrder, TetMesh};
-use crate::nonlinear::{
-    ContactPlane, ContactResult, ElastoPlasticResult, NonlinearSolverConfig, PlasticMaterial,
+use crate::multiphysics::{
+    BoltPreloadSpec, ContactPairSpec, PlasticMaterial as BilinearPlasticMaterial,
 };
-use crate::orthotropic::{FatigueSpec, OrthotropicFeaResult, OrthotropicMaterial};
-use crate::thermomech::{ConvectionBc, ThermoMechanicalResult};
+use crate::nonlinear::{ContactPlane, PlasticMaterial};
+use crate::orthotropic::{FatigueSpec, OrthotropicMaterial};
+use crate::thermomech::ConvectionBc;
 
 /// Millimeters to meters.
 pub(crate) const MM_TO_M: f64 = 1e-3;
@@ -47,13 +39,15 @@ pub(crate) const MPA_TO_PA: f64 = 1e6;
 /// Pascals (`N/m^2`) to megapascals (`N/mm^2`).
 pub(crate) const PA_TO_MPA: f64 = 1e-6;
 /// Stiffness `N/m` to `N/mm`.
-const N_PER_M_TO_N_PER_MM: f64 = 1e-3;
+pub(super) const N_PER_M_TO_N_PER_MM: f64 = 1e-3;
 /// Stiffness `N/mm` to `N/m`.
 const N_PER_MM_TO_N_PER_M: f64 = 1e3;
+/// Square millimeters to square meters.
+const MM2_TO_M2: f64 = 1e-6;
 /// Offset from degrees Celsius to kelvin.
-const CELSIUS_TO_KELVIN: f64 = 273.15;
+pub(super) const CELSIUS_TO_KELVIN: f64 = 273.15;
 /// Kilograms per tonne; Calibr's millimeter system measures mass in tonnes (`N*s^2/mm`).
-const KG_PER_TONNE: f64 = 1e3;
+pub(super) const KG_PER_TONNE: f64 = 1e3;
 
 /// Maps a `femr` error onto the matching [`SimError`] variant.
 pub(crate) fn sim_error(err: FemrError) -> SimError {
@@ -79,21 +73,6 @@ pub(crate) fn material_error(err: MaterialError) -> SimError {
 /// Converts a temperature in degrees Celsius to kelvin.
 pub(crate) fn kelvin(t_c: f64) -> f64 {
     t_c + CELSIUS_TO_KELVIN
-}
-
-/// Converts displacements in meters to millimeters.
-fn displacements_mm(d_m: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
-    d_m.into_iter().map(|d| d.map(|v| v * M_TO_MM)).collect()
-}
-
-/// Converts scalar stresses in pascals to megapascals.
-fn values_mpa(v_pa: Vec<f64>) -> Vec<f64> {
-    v_pa.into_iter().map(|v| v * PA_TO_MPA).collect()
-}
-
-/// Converts Voigt stresses in pascals to megapascals.
-fn stresses_mpa(s_pa: Vec<[f64; 6]>) -> Vec<[f64; 6]> {
-    s_pa.into_iter().map(|s| s.map(|v| v * PA_TO_MPA)).collect()
 }
 
 /// Converts a 6x6 Voigt stiffness in pascals to megapascals.
@@ -180,6 +159,11 @@ pub(crate) fn femr_material(material: &IsotropicMaterial) -> SolidMaterial {
         density_kg_m3: material.density_kg_m3,
         thermal_conductivity_w_mk: material.thermal_conductivity_w_mk,
     }
+}
+
+/// Converts a table of isotropic materials (`MPa`, `kg/m^3`, `W/(m*K)`) to SI, in input order.
+pub(crate) fn femr_materials(materials: &[IsotropicMaterial]) -> Vec<SolidMaterial> {
+    materials.iter().map(femr_material).collect()
 }
 
 /// Converts displacement boundary conditions (`mm`) to `femr` supports (`m`).
@@ -327,67 +311,58 @@ pub(crate) fn femr_j2(material: &PlasticMaterial) -> Result<J2Plasticity, SimErr
     .map_err(material_error)
 }
 
+/// Converts a bilinear J2 material (`MPa`, post-yield tangent modulus `E_t`) to a validated `femr`
+/// model (`Pa`) with isotropic hardening `H = E * E_t / (E - E_t)`.
+pub(crate) fn femr_j2_bilinear(
+    material: &BilinearPlasticMaterial,
+) -> Result<J2Plasticity, SimError> {
+    J2Plasticity::from_tangent_modulus(
+        material.elastic.youngs_modulus_mpa * MPA_TO_PA,
+        material.elastic.poisson_ratio,
+        material.yield_stress_mpa * MPA_TO_PA,
+        material.tangent_modulus_mpa * MPA_TO_PA,
+    )
+    .map_err(material_error)
+}
+
+/// Converts node-to-face contact pairs (`N/mm`, `mm^2`) to `femr` pairs (`N/m`, `m^2`). The
+/// Coulomb coefficient passes through unchanged, or is `0` when `frictionless` is set.
+pub(crate) fn femr_contact_pairs(
+    pairs: &[ContactPairSpec],
+    frictionless: bool,
+) -> Vec<ContactPair> {
+    pairs
+        .iter()
+        .map(|p| ContactPair {
+            slave_node: p.slave_node,
+            master_face: p.master_face,
+            normal_stiffness_n_per_m: p.normal_stiffness_n_per_mm * N_PER_MM_TO_N_PER_M,
+            friction_coefficient: if frictionless { 0.0 } else { p.friction_coeff },
+            contact_area_m2: p.contact_area_mm2 * MM2_TO_M2,
+        })
+        .collect()
+}
+
+/// Converts pretension bolts (`N`, `N/mm`) to `femr` bolts (`N`, `N/m`); the axis and split pairs
+/// are unchanged.
+pub(crate) fn femr_bolts(bolts: &[BoltPreloadSpec]) -> Vec<BoltSpec> {
+    bolts
+        .iter()
+        .map(|b| BoltSpec {
+            pretension_force_n: b.pretension_force_n,
+            axis: b.bolt_axis,
+            split_node_pairs: b.split_node_pairs.clone(),
+            lock_stiffness_n_per_m: b.lock_stiffness_n_per_mm * N_PER_MM_TO_N_PER_M,
+        })
+        .collect()
+}
+
 /// Converts a rigid contact plane (`mm`, `N/mm`) to SI (`m`, `N/m`); the normal is unchanged.
 pub(crate) fn femr_contact_plane(plane: &ContactPlane) -> RigidContactPlane {
     RigidContactPlane {
         origin_m: point_m(plane.origin_mm),
         normal: plane.normal,
         penalty_stiffness_n_per_m: plane.penalty_stiffness_n_per_mm * N_PER_MM_TO_N_PER_M,
-    }
-}
-
-/// Maps Calibr's sparse preconditioner choice onto the `femr` equivalent.
-const fn femr_preconditioner(p: SparsePreconditioner) -> FemrSparsePreconditioner {
-    match p {
-        SparsePreconditioner::Jacobi => FemrSparsePreconditioner::Jacobi,
-        SparsePreconditioner::Ic0 => FemrSparsePreconditioner::Ic0,
-        SparsePreconditioner::Chebyshev => FemrSparsePreconditioner::Chebyshev,
-        SparsePreconditioner::Amg => FemrSparsePreconditioner::Amg,
-    }
-}
-
-/// Converts the static solver settings; the cancellation flag goes to [`SolveOptions`].
-pub(crate) fn femr_static_config(config: &StaticSolverConfig, dtype: DType) -> TetStaticConfig {
-    TetStaticConfig {
-        dtype,
-        preconditioner: femr_preconditioner(config.preconditioner),
-        tolerance: config.tolerance,
-        max_iterations: config.max_iterations,
-        linear_solver: StaticLinearSolver::Preconditioned,
-    }
-}
-
-/// Converts the nonlinear settings to the `femr` Newton driver configuration (full Newton steps).
-/// The residual tolerance is relative and the residual is in newtons on both sides.
-pub(crate) fn newton_config(config: &NonlinearSolverConfig, dtype: DType) -> NewtonConfig {
-    NewtonConfig {
-        load_steps: config.load_steps,
-        max_iterations: config.max_newton_iterations,
-        tolerance: config.tolerance,
-        preconditioner: femr_preconditioner(config.preconditioner),
-        line_search: LineSearch::None,
-        dtype,
-    }
-}
-
-/// Converts the nonlinear settings to the single-step plane contact configuration;
-/// `load_steps` does not apply.
-pub(crate) fn plane_contact_config(
-    config: &NonlinearSolverConfig,
-    dtype: DType,
-) -> PlaneContactConfig {
-    PlaneContactConfig {
-        max_iterations: config.max_newton_iterations,
-        tolerance: config.tolerance,
-        preconditioner: femr_preconditioner(config.preconditioner),
-        dtype,
-    }
-}
-
-/// Builds `femr` solve options sharing the caller's cancellation flag.
-pub(crate) fn solve_options(cancel: Option<&Arc<AtomicBool>>) -> SolveOptions {
-    SolveOptions {
-        cancel: cancel.cloned(),
     }
 }
 
@@ -446,6 +421,33 @@ impl FemrBoundary {
         TetStructuralProblem::new(&self.mesh, material, &self.supports)
             .with_loads(&self.loads, &self.tractions)
     }
+
+    /// `femr` problem over the converted inputs with `materials[0]` on every element when
+    /// `element_material_ids` is `None`, or `materials[element_material_ids[e]]` on element `e`
+    /// otherwise. `femr` validates the per-element assignment ([`SimError::InvalidParameter`]
+    /// for an empty table, a length mismatch, or an out-of-range index).
+    pub(crate) fn problem_with_materials<'a, M>(
+        &'a self,
+        materials: &'a [M],
+        element_material_ids: Option<&'a [usize]>,
+    ) -> Result<TetStructuralProblem<'a, M>, SimError> {
+        let assignment = match element_material_ids {
+            Some(ids) => TetMaterials::PerElement {
+                materials,
+                element_material: ids,
+            },
+            None => TetMaterials::Uniform(materials.first().ok_or_else(|| {
+                SimError::InvalidParameter("materials slice must be non-empty".to_string())
+            })?),
+        };
+        Ok(TetStructuralProblem {
+            mesh: &self.mesh,
+            materials: assignment,
+            supports: &self.supports,
+            nodal_loads: &self.loads,
+            tractions: &self.tractions,
+        })
+    }
 }
 
 /// Converted inputs of an isotropic tetrahedral structural study.
@@ -475,133 +477,5 @@ impl FemrStructural {
     /// Single-material `femr` problem over the converted inputs.
     pub(crate) fn problem(&self) -> TetStructuralProblem<'_> {
         self.boundary.problem(&self.material)
-    }
-}
-
-/// Converts a `femr` static solution (`m`, `Pa`, `N`) to millimeters and megapascals.
-pub(crate) fn static_result(sol: TetStaticSolution) -> StaticFeaResult {
-    StaticFeaResult {
-        displacements_mm: displacements_mm(sol.displacements_m),
-        element_von_mises_mpa: values_mpa(sol.element_von_mises_pa),
-        nodal_stress_mpa: stresses_mpa(sol.nodal_stress_pa),
-        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
-        max_von_mises_mpa: sol.max_von_mises_pa * PA_TO_MPA,
-        equilibrium_residual: sol.equilibrium_residual,
-        reaction_forces_n: sol.reaction_forces_n,
-        total_reaction_n: sol.total_reaction_n,
-        total_applied_load_n: sol.total_applied_load_n,
-        reaction_balance_residual_n: sol.reaction_balance_residual,
-    }
-}
-
-/// Converts `femr` modes (displacements in meters, normalized to `phi^T M phi = 1` with `M` in
-/// kilograms) to Calibr's modes (displacements in millimeters, `M` in tonnes). The combined length
-/// and mass renormalization is one factor of `sqrt(1000)` per shape.
-pub(crate) fn modal_result(sol: TetModalSolution) -> ModalFeaResult {
-    let scale = KG_PER_TONNE.sqrt();
-    ModalFeaResult {
-        frequencies_hz: sol.frequencies_hz,
-        mode_shapes: sol
-            .mode_shapes
-            .into_iter()
-            .map(|shape| shape.into_iter().map(|d| d.map(|v| v * scale)).collect())
-            .collect(),
-    }
-}
-
-/// Converts a `femr` temperature field (`K`) to degrees Celsius.
-pub(crate) fn thermal_result(sol: TetThermalSolution) -> ThermalFeaResult {
-    ThermalFeaResult {
-        temperatures_c: sol
-            .temperatures_k
-            .into_iter()
-            .map(|t| t - CELSIUS_TO_KELVIN)
-            .collect(),
-        min_temp_c: sol.min_temperature_k - CELSIUS_TO_KELVIN,
-        max_temp_c: sol.max_temperature_k - CELSIUS_TO_KELVIN,
-    }
-}
-
-/// Converts a `femr` orthotropic solution (`m`, `Pa`, `N`) to millimeters and megapascals; Tsai-Wu
-/// indices and fatigue safety factors are dimensionless.
-pub(crate) fn orthotropic_result(sol: TetOrthotropicSolution) -> OrthotropicFeaResult {
-    OrthotropicFeaResult {
-        displacements_mm: displacements_mm(sol.displacements_m),
-        element_von_mises_mpa: values_mpa(sol.element_von_mises_pa),
-        element_tsai_wu_index: sol.element_tsai_wu_index.unwrap_or_default(),
-        element_fatigue_safety_factor: sol.element_fatigue_safety_factor,
-        nodal_stress_mpa: stresses_mpa(sol.nodal_stress_pa),
-        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
-        max_von_mises_mpa: sol.max_von_mises_pa * PA_TO_MPA,
-        max_tsai_wu_index: sol.max_tsai_wu_index.unwrap_or_default(),
-        min_fatigue_safety_factor: sol.min_fatigue_safety_factor,
-        equilibrium_residual: sol.equilibrium_residual,
-    }
-}
-
-/// Combines a `femr` temperature field (`K`) and thermoelastic solution (`m`, `Pa`, `N`) into a
-/// thermo-mechanical result in degrees Celsius, millimeters, and megapascals.
-pub(crate) fn thermomechanical_result(
-    thermal: TetThermalSolution,
-    sol: TetThermoelasticSolution,
-) -> ThermoMechanicalResult {
-    let temps = thermal_result(thermal);
-    ThermoMechanicalResult {
-        temperatures_c: temps.temperatures_c,
-        min_temp_c: temps.min_temp_c,
-        max_temp_c: temps.max_temp_c,
-        displacements_mm: displacements_mm(sol.displacements_m),
-        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
-        element_thermal_strain: sol.element_thermal_strain,
-        element_mechanical_stress_mpa: stresses_mpa(sol.element_stress_pa),
-        element_von_mises_mpa: values_mpa(sol.element_von_mises_pa),
-        nodal_stress_mpa: stresses_mpa(sol.nodal_stress_pa),
-        max_von_mises_mpa: sol.max_von_mises_pa * PA_TO_MPA,
-        equilibrium_residual: sol.equilibrium_residual,
-    }
-}
-
-/// Converts a `femr` J2 elastoplastic solution (`m`, `Pa`, `N`) to millimeters and megapascals.
-pub(crate) fn elastoplastic_result(sol: TetElastoplasticSolution) -> ElastoPlasticResult {
-    ElastoPlasticResult {
-        displacements_mm: displacements_mm(sol.displacements_m),
-        von_mises_mpa: values_mpa(sol.element_von_mises_pa),
-        equivalent_plastic_strain: sol.element_equivalent_plastic_strain,
-        max_equivalent_plastic_strain: sol.max_equivalent_plastic_strain,
-        max_von_mises_mpa: sol.max_von_mises_pa * PA_TO_MPA,
-        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
-        load_step_residuals: sol.load_step_residuals,
-        converged: sol.converged,
-    }
-}
-
-/// Converts a `femr` plane contact solution (`m`, `Pa`, `N`) to millimeters and megapascals.
-pub(crate) fn contact_result(sol: PlaneContactSolution) -> ContactResult {
-    ContactResult {
-        displacements_mm: displacements_mm(sol.displacements_m),
-        von_mises_mpa: values_mpa(sol.element_von_mises_pa),
-        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
-        max_von_mises_mpa: sol.max_von_mises_pa * PA_TO_MPA,
-        active_contact_nodes: sol.active_contact_nodes,
-        max_penetration_mm: sol.max_penetration_m * M_TO_MM,
-        total_contact_reaction_n: sol.total_contact_reaction_n,
-        equilibrium_residual: sol.equilibrium_residual,
-        iterations: sol.iterations,
-        converged: sol.converged,
-    }
-}
-
-/// Converts a `femr` stiffness matrix (`N/m`) to a Calibr CSR matrix (`N/mm`).
-pub(crate) fn csr_n_per_mm(k: SparseCsrMatrix) -> CsrMatrix {
-    CsrMatrix {
-        n_rows: k.nrows,
-        n_cols: k.ncols,
-        row_ptr: k.row_ptrs,
-        col_idx: k.col_indices,
-        values: k
-            .values
-            .into_iter()
-            .map(|v| v * N_PER_M_TO_N_PER_MM)
-            .collect(),
     }
 }

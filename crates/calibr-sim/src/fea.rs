@@ -1233,7 +1233,7 @@ pub fn assemble_tet_stiffness_csr_multimaterial(
     element_material_ids: &[usize],
 ) -> Result<CsrMatrix, SimError> {
     let femr_mesh = femr_bridge::femr_mesh(mesh)?;
-    let femr_materials: Vec<_> = materials.iter().map(femr_bridge::femr_material).collect();
+    let femr_materials = femr_bridge::femr_materials(materials);
     let k = femr::solver::assemble_tet_stiffness_csr(
         &femr_mesh,
         TetMaterials::PerElement {
@@ -1520,17 +1520,6 @@ pub(crate) fn recover_nodal_reactions(
     )
 }
 
-pub(crate) fn extract_displacements_mm(full_u: &[f64], n_nodes: usize) -> (Vec<[f64; 3]>, f64) {
-    let mut displacements_mm = Vec::with_capacity(n_nodes);
-    let mut max_displacement_mm = 0.0_f64;
-    for ni in 0..n_nodes {
-        let disp = [full_u[3 * ni], full_u[3 * ni + 1], full_u[3 * ni + 2]];
-        max_displacement_mm = max_displacement_mm.max(norm3(disp));
-        displacements_mm.push(disp);
-    }
-    (displacements_mm, max_displacement_mm)
-}
-
 pub(crate) fn gather_tet10_coords(nodes: &[[f64; 3]], elem: &[usize]) -> [[f64; 3]; 10] {
     let mut coords = [[0.0_f64; 3]; 10];
     for (slot, &ni) in coords.iter_mut().zip(elem.iter()) {
@@ -1722,114 +1711,6 @@ fn tet_element_stiffness(
     let mut ke = vec![0.0_f64; edof * edof];
     let (_, vol, centroid) = tet_element_stiffness_into(mesh, elem, d_mat, &mut b, &mut ke)?;
     Ok((ke, vol, centroid))
-}
-
-pub(crate) fn validate_and_build_d_mats(
-    mesh: &TetMesh,
-    materials: &[IsotropicMaterial],
-    element_material_ids: Option<&[usize]>,
-) -> Result<Vec<[[f64; 6]; 6]>, SimError> {
-    if materials.is_empty() {
-        return Err(SimError::InvalidParameter(
-            "materials slice must be non-empty".to_string(),
-        ));
-    }
-    if let Some(ids) = element_material_ids {
-        if ids.len() != mesh.elements.len() {
-            return Err(SimError::InvalidParameter(format!(
-                "element_material_ids length ({}) must match element count ({})",
-                ids.len(),
-                mesh.elements.len()
-            )));
-        }
-        for (ei, &mat_id) in ids.iter().enumerate() {
-            if mat_id >= materials.len() {
-                return Err(SimError::InvalidParameter(format!(
-                    "element {ei} material index {mat_id} >= materials.len() ({})",
-                    materials.len()
-                )));
-            }
-        }
-    }
-    let mut d_mats = Vec::with_capacity(materials.len());
-    for mat in materials {
-        d_mats.push(mat.elasticity_matrix()?);
-    }
-    Ok(d_mats)
-}
-
-fn validate_multimaterial_d_mats(
-    d_mats: &[[[f64; 6]; 6]],
-    element_material_ids: Option<&[usize]>,
-    n_elements: usize,
-) -> Result<(), SimError> {
-    if d_mats.is_empty() {
-        return Err(SimError::InvalidParameter(
-            "d_mats slice must be non-empty".to_string(),
-        ));
-    }
-    if let Some(ids) = element_material_ids
-        && ids.len() != n_elements
-    {
-        return Err(SimError::InvalidParameter(format!(
-            "element_material_ids length ({}) must match element count ({n_elements})",
-            ids.len(),
-        )));
-    }
-    Ok(())
-}
-
-#[inline]
-fn resolve_element_d_mat<'a>(
-    d_mats: &'a [[[f64; 6]; 6]],
-    element_material_ids: Option<&[usize]>,
-    element_index: usize,
-) -> Result<&'a [[f64; 6]; 6], SimError> {
-    match element_material_ids {
-        Some(ids) => d_mats.get(ids[element_index]).ok_or_else(|| {
-            SimError::InvalidParameter(format!(
-                "element {element_index} material index {} >= d_mats.len() ({})",
-                ids[element_index],
-                d_mats.len()
-            ))
-        }),
-        None => Ok(&d_mats[0]),
-    }
-}
-
-pub(crate) fn assemble_tet_stiffness_slice_cancellable(
-    mesh: &TetMesh,
-    d_mats: &[[[f64; 6]; 6]],
-    element_material_ids: Option<&[usize]>,
-    scales: Option<&[f64]>,
-    cancel: Option<&AtomicBool>,
-) -> Result<CsrMatrix, SimError> {
-    validate_multimaterial_d_mats(d_mats, element_material_ids, mesh.elements.len())?;
-    if let Some(s) = scales
-        && s.len() != mesh.elements.len()
-    {
-        return Err(SimError::InvalidParameter(format!(
-            "stiffness scales length ({}) must match element count ({})",
-            s.len(),
-            mesh.elements.len()
-        )));
-    }
-
-    let n_dof = mesh.nodes.len() * 3;
-    let mut builder = CsrBuilder::new(n_dof, n_dof);
-    let mut b_buf = [0.0_f64; 6 * 30];
-    let mut ke_buf = [0.0_f64; 30 * 30];
-    for (ei, elem) in mesh.elements.iter().enumerate() {
-        if ei & 63 == 0 {
-            check_cancelled(cancel)?;
-        }
-        let d_mat = resolve_element_d_mat(d_mats, element_material_ids, ei)?;
-        let (edof, _, _) = tet_element_stiffness_into(mesh, elem, d_mat, &mut b_buf, &mut ke_buf)?;
-        let scale = scales.map_or(1.0, |s| s[ei]);
-        scatter_element_matrix_csr(elem, &ke_buf[..edof * edof], scale, 3, &mut builder);
-    }
-    check_cancelled(cancel)?;
-    Ok(builder.build())
 }
 
 struct PrecomputedTetElements {
@@ -2144,105 +2025,6 @@ pub(crate) fn stress_from_b(
         *sig_slot = s;
     }
     sig
-}
-
-pub(crate) fn recover_tet_stresses_multimaterial(
-    mesh: &TetMesh,
-    d_mats: &[[[f64; 6]; 6]],
-    element_material_ids: Option<&[usize]>,
-    full_u: &[f64],
-) -> Result<(Vec<f64>, Vec<[f64; 6]>), SimError> {
-    validate_multimaterial_d_mats(d_mats, element_material_ids, mesh.elements.len())?;
-    let n_nodes = mesh.nodes.len();
-    if full_u.len() != n_nodes * 3 {
-        return Err(SimError::InvalidParameter(format!(
-            "displacement vector length ({}) must match 3 * node count ({})",
-            full_u.len(),
-            n_nodes * 3
-        )));
-    }
-    let mut elem_vm = Vec::with_capacity(mesh.elements.len());
-    let mut nodal_sum = vec![[0.0_f64; 6]; n_nodes];
-    let mut nodal_cnt = vec![0usize; n_nodes];
-
-    let s5 = 5.0_f64.sqrt();
-    let extrap_diag = (1.0 + 3.0 * s5) / 4.0;
-    let extrap_off = (1.0 - s5) / 4.0;
-    let max_edof = mesh.elements.iter().map(|e| e.len() * 3).max().unwrap_or(0);
-    let mut u_e = vec![0.0_f64; max_edof];
-    let mut b = vec![0.0_f64; 6 * max_edof];
-
-    for (ei, elem) in mesh.elements.iter().enumerate() {
-        let d_mat = resolve_element_d_mat(d_mats, element_material_ids, ei)?;
-        let nen = elem.len();
-        let edof = nen * 3;
-        gather_elem_u(elem, full_u, &mut u_e[..edof]);
-        let b_slice = &mut b[..6 * edof];
-
-        match mesh.order {
-            ElementOrder::Tet4 => {
-                let (_, grads) = tet4_linear_grads(&[
-                    mesh.nodes[elem[0]],
-                    mesh.nodes[elem[1]],
-                    mesh.nodes[elem[2]],
-                    mesh.nodes[elem[3]],
-                ])?;
-                b_matrix_at_grads(&grads, b_slice);
-                let s = stress_from_b(b_slice, d_mat, &u_e[..edof], edof);
-                elem_vm.push(von_mises_stress(s));
-                for &ni in elem {
-                    for k in 0..6 {
-                        nodal_sum[ni][k] += s[k];
-                    }
-                    nodal_cnt[ni] += 1;
-                }
-            }
-            ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
-                let coords = gather_tet10_coords(&mesh.nodes, elem);
-                let mut gp_sig = [[0.0_f64; 6]; 4];
-                let mut max_gp_vm = 0.0_f64;
-                for (g, (l, _)) in tet_gauss4().iter().enumerate() {
-                    let (_, _, grads) = tet10_eval_jacobian(&coords, *l);
-                    b_matrix_at_grads(&grads, b_slice);
-                    let sig = stress_from_b(b_slice, d_mat, &u_e[..edof], edof);
-                    gp_sig[g] = sig;
-                    max_gp_vm = max_gp_vm.max(von_mises_stress(sig));
-                }
-                elem_vm.push(max_gp_vm);
-
-                // Superconvergent extrapolation from the 4 Gauss points to the 4 corner vertices,
-                // then linear midpoint interpolation to the 6 edge midside nodes.
-                let mut corner_sig = [[0.0_f64; 6]; 4];
-                for (c, corner_row) in corner_sig.iter_mut().enumerate() {
-                    for (k, corner_k) in corner_row.iter_mut().enumerate() {
-                        let mut val = 0.0_f64;
-                        for (g, gp_row) in gp_sig.iter().enumerate() {
-                            let w = if g == c { extrap_diag } else { extrap_off };
-                            val += w * gp_row[k];
-                        }
-                        *corner_k = val;
-                        nodal_sum[elem[c]][k] += val;
-                    }
-                    nodal_cnt[elem[c]] += 1;
-                }
-
-                let edge_pairs = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)];
-                for (m_off, &(a, b_idx)) in edge_pairs.iter().enumerate() {
-                    let ni = elem[4 + m_off];
-                    for (sum_k, (&ca, &cb)) in nodal_sum[ni]
-                        .iter_mut()
-                        .zip(corner_sig[a].iter().zip(corner_sig[b_idx].iter()))
-                    {
-                        *sum_k += 0.5 * (ca + cb);
-                    }
-                    nodal_cnt[ni] += 1;
-                }
-            }
-        }
-    }
-
-    let nodal_stress_mpa = finalize_nodal_stress_average(nodal_sum, nodal_cnt);
-    Ok((elem_vm, nodal_stress_mpa))
 }
 
 #[inline]

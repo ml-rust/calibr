@@ -912,8 +912,8 @@ impl DrawingSheet {
         }
     }
 
-    /// Re-evaluates every associative dimension, hole table, cosmetic thread, GD&T frame, and
-    /// BOM balloon on this sheet strictly against `model` and `history`.
+    /// Re-evaluates every associative dimension, hole table, cosmetic thread, GD&T frame,
+    /// datum target, and BOM balloon on this sheet strictly against `model` and `history`.
     ///
     /// Fails immediately with [`DrawError::DanglingAnchor`] or [`DrawError::InvalidGdt`] on any
     /// deleted, missing-history, or semantically invalid annotation.
@@ -973,6 +973,16 @@ impl DrawingSheet {
             let view = find_view(&self.views, balloon.anchor.view_id)?;
             let resolved = resolve_anchor(&balloon.anchor, model, history, view)?;
             new_cache.balloon_targets.push(resolved.point_2d);
+        }
+
+        for dt in &mut self.datum_targets {
+            dt.validate()?;
+            if let Some(entity_anchor) = &dt.topo_anchor {
+                let view = select_datum_target_view(&self.views, dt.target_point_mm)?;
+                let d_anchor = DrawingAnchor::new(view.id, entity_anchor.clone());
+                let resolved = resolve_anchor(&d_anchor, model, history, view)?;
+                dt.target_point_mm = resolved.point_2d;
+            }
         }
 
         self.resolved_cache = new_cache;
@@ -2677,6 +2687,65 @@ fn find_view(views: &[ProjectedView], view_id: u32) -> Result<&ProjectedView, Dr
     })
 }
 
+fn select_datum_target_view<'a>(
+    views: &'a [ProjectedView],
+    target_pt: [f64; 2],
+) -> Result<&'a ProjectedView, DrawError> {
+    let mut best_view: Option<&'a ProjectedView> = None;
+    let mut best_dist_sq = f64::INFINITY;
+
+    for view in views {
+        let min_x = view.origin_sheet_mm[0] + view.bounds_2d.0[0];
+        let min_y = view.origin_sheet_mm[1] + view.bounds_2d.0[1];
+        let max_x = view.origin_sheet_mm[0] + view.bounds_2d.1[0];
+        let max_y = view.origin_sheet_mm[1] + view.bounds_2d.1[1];
+        let (lo_x, hi_x) = if min_x <= max_x {
+            (min_x, max_x)
+        } else {
+            (max_x, min_x)
+        };
+        let (lo_y, hi_y) = if min_y <= max_y {
+            (min_y, max_y)
+        } else {
+            (max_y, min_y)
+        };
+
+        if target_pt[0] >= lo_x
+            && target_pt[0] <= hi_x
+            && target_pt[1] >= lo_y
+            && target_pt[1] <= hi_y
+        {
+            return Ok(view);
+        }
+
+        let dx = if target_pt[0] < lo_x {
+            lo_x - target_pt[0]
+        } else if target_pt[0] > hi_x {
+            target_pt[0] - hi_x
+        } else {
+            0.0
+        };
+        let dy = if target_pt[1] < lo_y {
+            lo_y - target_pt[1]
+        } else if target_pt[1] > hi_y {
+            target_pt[1] - hi_y
+        } else {
+            0.0
+        };
+        let dist_sq = dx * dx + dy * dy;
+        if best_view.is_none() || dist_sq < best_dist_sq {
+            best_dist_sq = dist_sq;
+            best_view = Some(view);
+        }
+    }
+
+    best_view.ok_or_else(|| {
+        DrawError::DanglingAnchor(
+            "datum target has topo_anchor but DrawingSheet has no views".to_string(),
+        )
+    })
+}
+
 fn build_linear_graphic(
     p1: [f64; 2],
     p2: [f64; 2],
@@ -2903,6 +2972,201 @@ mod tests {
         assert!((entries[0].x_mm - 20.0).abs() < 1e-6);
         assert!((entries[0].y_mm - 15.0).abs() < 1e-6);
         assert!((entries[0].diameter_mm - 20.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn update_all_annotations_updates_anchored_datum_target_point()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outer = ProfileLoop2d::polygon(&[[0.0, 0.0], [50.0, 0.0], [50.0, 30.0], [0.0, 30.0]])?;
+        let hole = ProfileLoop2d::circle([20.0, 15.0], 10.0)?.with_segment_ids(vec![10])?;
+        let prof = Profile2d::xy(outer, vec![hole])?;
+        let mut model = BrepModel::new();
+        let orig = OriginFeature::new(1, 0);
+        let (solid, hist) =
+            extrude_profile(&mut model, &prof, ExtrudeConfig::new(10.0, false, orig))?;
+        let history = [hist];
+
+        let cfg = HlrConfig::default();
+        let front = project_view(
+            1,
+            "FRONT",
+            &model,
+            &[solid],
+            crate::view::ViewSpec::Orthographic {
+                dir: OrthoDirection::Front,
+                standard: ProjectionStandard::AsmeThirdAngle,
+            },
+            &HlrFilter::default(),
+            [100.0, 30.0],
+            1.0,
+            &cfg,
+        )?;
+        let top = project_view(
+            2,
+            "TOP",
+            &model,
+            &[solid],
+            crate::view::ViewSpec::Orthographic {
+                dir: OrthoDirection::Top,
+                standard: ProjectionStandard::AsmeThirdAngle,
+            },
+            &HlrFilter::default(),
+            [100.0, 120.0],
+            1.0,
+            &cfg,
+        )?;
+
+        let hole_pref = PersistentRef::root(orig, EntityKind::Face, LocalRole::Side { index: 10 });
+        let hole_entity = EntityAnchor::from_persistent_ref(hole_pref);
+        let expected_pt = resolve_anchor(
+            &DrawingAnchor::new(top.id, hole_entity.clone()),
+            &model,
+            &history,
+            &top,
+        )?
+        .point_2d;
+
+        let stale_pt = [
+            top.origin_sheet_mm[0] + top.bounds_2d.0[0] + 1.0,
+            top.origin_sheet_mm[1] + top.bounds_2d.0[1] + 1.0,
+        ];
+        assert!((stale_pt[0] - expected_pt[0]).hypot(stale_pt[1] - expected_pt[1]) > 1.0);
+
+        let fixed_origin = [80.0, 160.0];
+        let mut sheet = DrawingSheet::new(
+            SheetSize::A4,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        sheet.add_view(front);
+        sheet.add_view(top);
+        sheet.datum_targets.push(DatumTargetCallout {
+            datum_label: "A1".to_string(),
+            target_area_diameter_mm: Some(6.0),
+            origin_mm: fixed_origin,
+            target_point_mm: stale_pt,
+            radius_mm: 4.5,
+            topo_anchor: Some(hole_entity),
+        });
+
+        sheet.update_all_annotations(&model, &history)?;
+
+        assert_eq!(sheet.datum_targets[0].origin_mm, fixed_origin);
+        assert!((sheet.datum_targets[0].target_point_mm[0] - expected_pt[0]).abs() < 1e-9);
+        assert!((sheet.datum_targets[0].target_point_mm[1] - expected_pt[1]).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn update_all_annotations_fails_on_dangling_datum_target_anchor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outer = ProfileLoop2d::polygon(&[[0.0, 0.0], [50.0, 0.0], [50.0, 30.0], [0.0, 30.0]])?;
+        let prof = Profile2d::xy(outer, Vec::new())?;
+        let mut model = BrepModel::new();
+        let orig = OriginFeature::new(1, 0);
+        let (solid, hist) =
+            extrude_profile(&mut model, &prof, ExtrudeConfig::new(10.0, false, orig))?;
+        let history = [hist];
+
+        let cfg = HlrConfig::default();
+        let top = project_view(
+            1,
+            "TOP",
+            &model,
+            &[solid],
+            crate::view::ViewSpec::Orthographic {
+                dir: OrthoDirection::Top,
+                standard: ProjectionStandard::AsmeThirdAngle,
+            },
+            &HlrFilter::default(),
+            [100.0, 120.0],
+            1.0,
+            &cfg,
+        )?;
+
+        let valid_pref =
+            PersistentRef::root(orig, EntityKind::Face, LocalRole::CapEnd { index: 0 });
+        let valid_anchor = EntityAnchor::from_persistent_ref(valid_pref);
+
+        // 1. Empty views on sheet returns DanglingAnchor.
+        let mut empty_sheet = DrawingSheet::new(
+            SheetSize::A4,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        empty_sheet.datum_targets.push(DatumTargetCallout {
+            datum_label: "A1".to_string(),
+            target_area_diameter_mm: None,
+            origin_mm: [40.0, 40.0],
+            target_point_mm: [110.0, 130.0],
+            radius_mm: 4.5,
+            topo_anchor: Some(valid_anchor.clone()),
+        });
+        assert!(matches!(
+            empty_sheet.update_all_annotations(&model, &history),
+            Err(DrawError::DanglingAnchor(_))
+        ));
+
+        // 2. Missing history returns DanglingAnchor.
+        let mut sheet_with_view = DrawingSheet::new(
+            SheetSize::A4,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        sheet_with_view.add_view(top);
+        sheet_with_view.datum_targets.push(DatumTargetCallout {
+            datum_label: "A1".to_string(),
+            target_area_diameter_mm: None,
+            origin_mm: [40.0, 40.0],
+            target_point_mm: [110.0, 130.0],
+            radius_mm: 4.5,
+            topo_anchor: Some(valid_anchor),
+        });
+        assert!(matches!(
+            sheet_with_view.update_all_annotations(&model, &[]),
+            Err(DrawError::DanglingAnchor(_))
+        ));
+
+        // 3. Deleted / non-existent topological entity returns DanglingAnchor.
+        let missing_pref = PersistentRef::root(
+            OriginFeature::new(999, 0),
+            EntityKind::Face,
+            LocalRole::CapEnd { index: 0 },
+        );
+        sheet_with_view.datum_targets[0].topo_anchor =
+            Some(EntityAnchor::from_persistent_ref(missing_pref));
+        assert!(matches!(
+            sheet_with_view.update_all_annotations(&model, &history),
+            Err(DrawError::DanglingAnchor(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn update_all_annotations_leaves_unanchored_datum_target_unchanged()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let model = BrepModel::new();
+        let mut sheet = DrawingSheet::new(
+            SheetSize::A4,
+            ProjectionStandard::AsmeThirdAngle,
+            PartMetadata::default(),
+        );
+        let origin_mm = [42.0, 84.0];
+        let target_point_mm = [96.0, 118.0];
+        sheet.datum_targets.push(DatumTargetCallout {
+            datum_label: "B2".to_string(),
+            target_area_diameter_mm: Some(8.0),
+            origin_mm,
+            target_point_mm,
+            radius_mm: 4.5,
+            topo_anchor: None,
+        });
+
+        sheet.update_all_annotations(&model, &[])?;
+
+        assert_eq!(sheet.datum_targets[0].origin_mm, origin_mm);
+        assert_eq!(sheet.datum_targets[0].target_point_mm, target_point_mm);
         Ok(())
     }
 }

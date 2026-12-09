@@ -2,9 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::PI;
 
-use cadr::brep::collision::triangle_triangle_distance;
+use cadr::brep::collision::{triangle_triangle_distance, winding_number};
 use cadr::brep::{
     BooleanOp, BvhAabb, OriginFeature, TessellatedMesh, TessellationLod, TriangleBvh,
     boolean_solids, tessellate_solid,
@@ -16,14 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AssemblyError;
 use crate::ids::{ComponentId, InstanceId};
-use crate::math::{
-    aabb_distance_sq, bboxes_overlap_pad, cross3, dot3, norm3, sub3, transform_bbox,
-};
+use crate::math::{aabb_distance_sq, bboxes_overlap_pad, transform_bbox};
 use crate::scene::{AssemblyScene, Se3};
 
 const PREFILTER_SEPARATION_MM: f64 = 0.05;
-const WINDING_VERTEX_EPS: f64 = 1e-12;
-const WINDING_INSIDE_THRESHOLD: f64 = 0.5;
 
 /// Configuration parameters for [`check_interference_and_clearance`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -478,36 +473,16 @@ fn compute_shell_seeds(num_positions: usize, triangles: &[[usize; 3]]) -> Vec<us
     seeds
 }
 
-fn solid_angle_winding(p: [f64; 3], pts: &[[f64; 3]], tris: &[[usize; 3]]) -> f64 {
-    let mut omega_sum = 0.0_f64;
-    for &[i0, i1, i2] in tris {
-        let (Some(&p0), Some(&p1), Some(&p2)) = (pts.get(i0), pts.get(i1), pts.get(i2)) else {
-            return 1.0;
-        };
-        let a = sub3(p0, p);
-        let b = sub3(p1, p);
-        let c = sub3(p2, p);
-        let la = norm3(a);
-        let lb = norm3(b);
-        let lc = norm3(c);
-        if la <= WINDING_VERTEX_EPS || lb <= WINDING_VERTEX_EPS || lc <= WINDING_VERTEX_EPS {
-            return 1.0;
-        }
-        let num = dot3(a, cross3(b, c));
-        let den = la * lb * lc + dot3(a, b) * lc + dot3(b, c) * la + dot3(c, a) * lb;
-        omega_sum += 2.0 * num.atan2(den);
-    }
-    omega_sum / (4.0 * PI)
-}
-
 fn any_shell_inside(mesh_inner: &WorldTriMesh, mesh_outer: &WorldTriMesh) -> bool {
     if mesh_inner.shell_seeds.is_empty() || mesh_outer.triangles.is_empty() {
         return false;
     }
     mesh_inner.shell_seeds.iter().any(|&idx| {
         mesh_inner.positions.get(idx).is_some_and(|&p| {
-            solid_angle_winding(p, &mesh_outer.positions, &mesh_outer.triangles).abs()
-                > WINDING_INSIDE_THRESHOLD
+            match winding_number(p, &mesh_outer.positions, &mesh_outer.triangles) {
+                Ok(w) => w.is_infinite() || w.abs() > 0.5,
+                Err(_) => true,
+            }
         })
     })
 }

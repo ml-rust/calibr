@@ -7,6 +7,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-09
+
+### Added
+
+- `calibr-sketch`, `calibr-app`: add persistent `ProfileRegionId` hashing, exact 2D planar region Booleans (`boolean_sketch_profiles`, `apply_profile_boolean_to_sketch`, Sketch ribbon Region Union/Cut/Intersect), analytic oblique circle and ellipse projection, `cadr` chirality step guards, and inline math/unit expressions in drafting and HUD fields. Use Region Union, Region Cut, or Region Intersect in the Sketch ribbon.
+- `calibr-features`: add FDM/SLA/custom radial and axial thread clearances (`ThreadClearancePreset`), far-side counterbore and countersink seats (`FarSideSeatSpec`), 45-degree teardrop horizontal holes (`HoleKindSpec::Teardrop`), and composite `PathChain` multi-sketch sweeps (`path_sketches`, `kernel_sweep_profile_along_chain`). Set `clearance`, `far_side_counterbore`, `far_side_countersink`, `kind = "teardrop"`, or `path_sketches` in `.calibr` features.
+- `calibr-step`, `calibr-io`: add AP242 PMI face anchors (`GEOMETRIC_ITEM_SPECIFIC_USAGE`) and material-condition modifiers (`MODIFIED_GEOMETRIC_TOLERANCE`) in `calibr-step`, plus opaque foreign metadata round-trip preservation on `StepDocument` and `IoMesh` (glTF root `extras`).
+- `calibr-draw`: add an invisible Type3 `/Font` + `/ToUnicode` searchable text layer aligned with stroked CAD glyphs in PDF/A-2b export and optional `topo_anchor` fields on `GdtAnnotation` and `DatumTargetCallout`.
+- `calibr-assembly`, `calibr-app`: add per-instance `FamilyTable` `config_id` on `InstanceNode`, `solve_kinematic_joint_driver` and `StudioState::step_kinematic_joint`, non-clobbering visibility restore in `toggle_isolate_body` / `isolate_assembly_instance`, and non-blocking `spawn_blocking` background file imports (`open_file_async`).
+- `calibr-view`, `calibr-app`: add capability-probed WGSL compute path tracer (`WgpuPathTracer`, `pathtrace.wgsl`, TDR-safe tiling, automatic WebGL2/GLES CPU fallback) and opt-in `--features video-export` AV1 MP4/MKV turntable export via `vidr 0.1.2`. Rebuild `calibr-app` with `--features video-export` to enable `export_turntable_video`.
+
+### Changed
+
+- `workspace`: require `cadr 0.6.4` for 2D `Profile2d` region Booleans, `ChiralityGuard2`, and composite `PathChain` sweep/loft.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

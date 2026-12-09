@@ -26,13 +26,15 @@ pub use error::{CsrMatrix, SimError};
 pub use fcm::{FcmBoundaryCondition, FcmConfig, FcmResult, solve_immersed_fcm};
 pub use fea::{
     BucklingFeaResult, DirichletBc, FixedTemperatureBc, HAdaptiveConfig, HAdaptiveResult,
-    HAdaptiveStep, IsotropicMaterial, ModalFeaResult, NodalLoad, SimpConfig, SimpResult,
-    SparsePreconditioner, StaticFeaResult, StaticSolverConfig, StressProbeResult, SurfaceHeatFlux,
-    SurfaceTraction, ThermalFeaResult, assemble_tet_stiffness_csr, bridge_hex8_static_femr,
-    build_bearing_nodal_loads, build_torque_nodal_loads, check_boundary_conditions,
-    compute_nodal_fos, probe_point_stress, solve_h_adaptive_static, solve_simp_topology,
-    solve_tet_buckling, solve_tet_buckling_with_cancel, solve_tet_modal,
-    solve_tet_modal_with_cancel, solve_tet_static, solve_tet_static_with_config, solve_tet_thermal,
+    HAdaptiveStep, IsotropicMaterial, ModalFeaResult, NodalLoad, ReactionEquilibriumReport,
+    SimpConfig, SimpResult, SparsePreconditioner, StaticFeaResult, StaticSolverConfig,
+    StressProbeResult, SurfaceHeatFlux, SurfaceTraction, ThermalFeaResult,
+    assemble_tet_stiffness_csr, assemble_tet_stiffness_csr_multimaterial, bridge_hex8_static_femr,
+    build_bearing_nodal_loads, build_centrifugal_nodal_loads, build_torque_nodal_loads,
+    check_boundary_conditions, compute_nodal_fos, compute_reaction_equilibrium, probe_point_stress,
+    solve_h_adaptive_static, solve_simp_topology, solve_tet_buckling,
+    solve_tet_buckling_with_cancel, solve_tet_modal, solve_tet_modal_with_cancel, solve_tet_static,
+    solve_tet_static_with_config, solve_tet_thermal,
 };
 pub use handoff::{export_gmsh_msh41, export_inp};
 pub use mesher::{
@@ -44,7 +46,8 @@ pub use multiphysics::{
     ContactPairSpec, ContactSolverConfig, ContactStaticResult, ContactStatus, DirichletBc6,
     ElastoplasticConfig, ElastoplasticFeaResult, LoadStepSummary, NodalLoad6, PlasticMaterial,
     ShellPressureLoad, ShellTri3Element, solve_beam_shell_static, solve_bolt_preload_static,
-    solve_contact_static, solve_tet_elastoplastic,
+    solve_bolt_preload_static_multimaterial, solve_contact_static,
+    solve_contact_static_multimaterial, solve_tet_elastoplastic,
 };
 pub use nonlinear::{
     ContactPlane, ContactResult, ElastoPlasticResult, NonlinearSolverConfig,

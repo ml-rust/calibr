@@ -18,11 +18,12 @@ use crate::error::{
 };
 use crate::fea::{
     DirichletBc, IsotropicMaterial, NodalLoad, StaticFeaResult, SurfaceTraction, add_bt_d_b,
-    assemble_structural_loads, assemble_tet_stiffness_csr, b_matrix_at_grads,
+    assemble_structural_loads, assemble_tet_stiffness_slice_cancellable, b_matrix_at_grads,
     build_global_to_free_map, check_boundary_conditions, collect_dirichlet_maps,
     extract_displacements_mm, gather_elem_u, gather_tet10_coords, partition_structural_dofs,
-    recover_tet_stresses, scatter_element_matrix_csr, solve_partitioned_static, strain_from_b,
-    symmetrize_upper_to_lower, tet4_linear_grads, validate_mesh_for_fea, von_mises_stress,
+    recover_tet_stresses_multimaterial, scatter_element_matrix_csr, solve_partitioned_static,
+    strain_from_b, symmetrize_upper_to_lower, tet4_linear_grads, validate_and_build_d_mats,
+    validate_mesh_for_fea, von_mises_stress,
 };
 use crate::mesher::{ElementOrder, TetMesh, tet_gauss4, tet10_eval_jacobian};
 
@@ -365,9 +366,73 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_contact_static_inner::<R>(
+        client,
+        mesh,
+        std::slice::from_ref(material),
+        None,
+        bcs,
+        loads,
+        tractions,
+        contact_pairs,
+        config,
+        dtype,
+    )
+}
+
+/// Solves a static multi-body contact problem with Coulomb friction across multiple isotropic
+/// materials assigned per tetrahedral element.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_contact_static_multimaterial<R>(
+    client: &R::Client,
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    contact_pairs: &[ContactPairSpec],
+    config: &ContactSolverConfig,
+    dtype: DType,
+) -> Result<ContactStaticResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    solve_contact_static_inner::<R>(
+        client,
+        mesh,
+        materials,
+        Some(element_material_ids),
+        bcs,
+        loads,
+        tractions,
+        contact_pairs,
+        config,
+        dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_contact_static_inner<R>(
+    client: &R::Client,
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: Option<&[usize]>,
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    contact_pairs: &[ContactPairSpec],
+    config: &ContactSolverConfig,
+    dtype: DType,
+) -> Result<ContactStaticResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
-    material.validate()?;
+    let d_mats = validate_and_build_d_mats(mesh, materials, element_material_ids)?;
     check_boundary_conditions(mesh.nodes.len(), bcs)?;
     if config.max_iterations == 0
         || !config.gap_tol_mm.is_finite()
@@ -382,12 +447,12 @@ where
     }
 
     let prepared = prepare_contact_pairs(mesh, contact_pairs)?;
-    let k_base = assemble_tet_stiffness_csr(mesh, material)?;
+    let k_base =
+        assemble_tet_stiffness_slice_cancellable(mesh, &d_mats, element_material_ids, None, None)?;
     let f_base = assemble_structural_loads(mesh, loads, tractions)?;
     let (fixed_mask, prescribed) = collect_dirichlet_maps(mesh.nodes.len(), bcs)?;
     let (free, cons, u_c) = partition_structural_dofs(&fixed_mask, &prescribed);
     let n_dof = mesh.nodes.len() * 3;
-    let d_mat = material.elasticity_matrix()?;
 
     let n_pairs = prepared.len();
     let mut lambda_n = vec![0.0_f64; n_pairs];
@@ -423,26 +488,15 @@ where
             if pair.mu > 0.0 {
                 let c_t1 = contact_pair_dof_coeffs(pair, pair.tangent1);
                 let c_t2 = contact_pair_dof_coeffs(pair, pair.tangent2);
-                match status[i] {
-                    ContactStatus::Stick => {
-                        add_rank1_to_builder(&mut k_builder, &c_t1, pair.k_t);
-                        add_rank1_to_builder(&mut k_builder, &c_t2, pair.k_t);
-                        for &(dof, coeff) in &c_t1 {
-                            f_eff[dof] -= coeff * lambda_t[i][0];
-                        }
-                        for &(dof, coeff) in &c_t2 {
-                            f_eff[dof] -= coeff * lambda_t[i][1];
-                        }
-                    }
-                    ContactStatus::Slip => {
-                        for &(dof, coeff) in &c_t1 {
-                            f_eff[dof] -= coeff * lambda_t[i][0];
-                        }
-                        for &(dof, coeff) in &c_t2 {
-                            f_eff[dof] -= coeff * lambda_t[i][1];
-                        }
-                    }
-                    ContactStatus::Separated => {}
+                if status[i] == ContactStatus::Stick {
+                    add_rank1_to_builder(&mut k_builder, &c_t1, pair.k_t);
+                    add_rank1_to_builder(&mut k_builder, &c_t2, pair.k_t);
+                }
+                for &(dof, coeff) in &c_t1 {
+                    f_eff[dof] -= coeff * lambda_t[i][0];
+                }
+                for &(dof, coeff) in &c_t2 {
+                    f_eff[dof] -= coeff * lambda_t[i][1];
                 }
             }
         }
@@ -483,23 +537,21 @@ where
                     ];
                     let ft_norm = (ft_trial[0] * ft_trial[0] + ft_trial[1] * ft_trial[1]).sqrt();
                     let limit = pair.mu * lambda_n[i];
-                    if ft_norm <= limit + 1e-12 {
-                        let df = ((ft_trial[0] - lambda_t[i][0]).powi(2)
-                            + (ft_trial[1] - lambda_t[i][1]).powi(2))
-                        .sqrt();
-                        max_force_delta = max_force_delta.max(df);
-                        lambda_t[i] = ft_trial;
-                        ContactStatus::Stick
+                    let (next_lt, next_st) = if ft_norm <= limit + 1e-12 {
+                        (ft_trial, ContactStatus::Stick)
                     } else {
                         let scale = limit / ft_norm;
-                        let clamped = [ft_trial[0] * scale, ft_trial[1] * scale];
-                        let df = ((clamped[0] - lambda_t[i][0]).powi(2)
-                            + (clamped[1] - lambda_t[i][1]).powi(2))
-                        .sqrt();
-                        max_force_delta = max_force_delta.max(df);
-                        lambda_t[i] = clamped;
-                        ContactStatus::Slip
-                    }
+                        (
+                            [ft_trial[0] * scale, ft_trial[1] * scale],
+                            ContactStatus::Slip,
+                        )
+                    };
+                    let df = ((next_lt[0] - lambda_t[i][0]).powi(2)
+                        + (next_lt[1] - lambda_t[i][1]).powi(2))
+                    .sqrt();
+                    max_force_delta = max_force_delta.max(df);
+                    lambda_t[i] = next_lt;
+                    next_st
                 } else {
                     lambda_t[i] = [0.0, 0.0];
                     ContactStatus::Stick
@@ -528,7 +580,8 @@ where
         }
     }
 
-    let static_result = build_static_result_from_u(mesh, &d_mat, &full_u, eq_res)?;
+    let static_result =
+        build_static_result_from_u(mesh, &d_mats, element_material_ids, &full_u, eq_res)?;
     let pair_results =
         build_contact_pair_results(&prepared, &full_u, &lambda_n, Some(&lambda_t), &status);
 
@@ -644,11 +697,13 @@ fn pair_diff_coeffs(up: usize, lo: usize, dir: [f64; 3]) -> [(usize, f64); 6] {
 
 fn build_static_result_from_u(
     mesh: &TetMesh,
-    d_mat: &[[f64; 6]; 6],
+    d_mats: &[[[f64; 6]; 6]],
+    element_material_ids: Option<&[usize]>,
     full_u: &[f64],
     eq_res: f64,
 ) -> Result<StaticFeaResult, SimError> {
-    let (element_von_mises_mpa, nodal_stress_mpa) = recover_tet_stresses(mesh, d_mat, full_u)?;
+    let (element_von_mises_mpa, nodal_stress_mpa) =
+        recover_tet_stresses_multimaterial(mesh, d_mats, element_material_ids, full_u)?;
     let (displacements_mm, max_displacement_mm) =
         extract_displacements_mm(full_u, mesh.nodes.len());
     let max_von_mises_mpa = element_von_mises_mpa
@@ -689,15 +744,83 @@ where
     R: Runtime<DType = DType>,
     R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
 {
+    solve_bolt_preload_static_inner::<R>(
+        client,
+        mesh,
+        std::slice::from_ref(material),
+        None,
+        bcs,
+        bolts,
+        service_loads,
+        service_tractions,
+        flange_contact_pairs,
+        contact_config,
+        dtype,
+    )
+}
+
+/// Solves a two-step bolted-joint FEA problem across multiple isotropic materials assigned per
+/// tetrahedral element.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_bolt_preload_static_multimaterial<R>(
+    client: &R::Client,
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+    bcs: &[DirichletBc],
+    bolts: &[BoltPreloadSpec],
+    service_loads: &[NodalLoad],
+    service_tractions: &[SurfaceTraction],
+    flange_contact_pairs: &[ContactPairSpec],
+    contact_config: &ContactSolverConfig,
+    dtype: DType,
+) -> Result<BoltPreloadResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    solve_bolt_preload_static_inner::<R>(
+        client,
+        mesh,
+        materials,
+        Some(element_material_ids),
+        bcs,
+        bolts,
+        service_loads,
+        service_tractions,
+        flange_contact_pairs,
+        contact_config,
+        dtype,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_bolt_preload_static_inner<R>(
+    client: &R::Client,
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: Option<&[usize]>,
+    bcs: &[DirichletBc],
+    bolts: &[BoltPreloadSpec],
+    service_loads: &[NodalLoad],
+    service_tractions: &[SurfaceTraction],
+    flange_contact_pairs: &[ContactPairSpec],
+    contact_config: &ContactSolverConfig,
+    dtype: DType,
+) -> Result<BoltPreloadResult, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
     check_float_dtype::<R>(dtype)?;
     validate_mesh_for_fea(mesh)?;
-    material.validate()?;
+    let d_mats = validate_and_build_d_mats(mesh, materials, element_material_ids)?;
     check_boundary_conditions(mesh.nodes.len(), bcs)?;
     let frames = validate_and_normalize_bolts(mesh.nodes.len(), bolts)?;
     let prepared_contact = prepare_contact_pairs(mesh, flange_contact_pairs)?;
 
-    let k_base = assemble_tet_stiffness_csr(mesh, material)?;
-    let d_mat = material.elasticity_matrix()?;
+    let k_base =
+        assemble_tet_stiffness_slice_cancellable(mesh, &d_mats, element_material_ids, None, None)?;
     let (fixed_mask, prescribed) = collect_dirichlet_maps(mesh.nodes.len(), bcs)?;
     let (free, cons, u_c) = partition_structural_dofs(&fixed_mask, &prescribed);
     let n_dof = mesh.nodes.len() * 3;
@@ -745,7 +868,8 @@ where
         contact_config,
         dtype,
     )?;
-    let preload_step = build_static_result_from_u(mesh, &d_mat, &u_step1, res_step1)?;
+    let preload_step =
+        build_static_result_from_u(mesh, &d_mats, element_material_ids, &u_step1, res_step1)?;
 
     // Measure pretension closure per pair from Step 1: delta_p = (u_lo - u_up) . axis.
     let mut bolt_pair_closures: Vec<Vec<f64>> = Vec::with_capacity(bolts.len());
@@ -803,7 +927,8 @@ where
         contact_config,
         dtype,
     )?;
-    let service_step = build_static_result_from_u(mesh, &d_mat, &u_step2, res_step2)?;
+    let service_step =
+        build_static_result_from_u(mesh, &d_mats, element_material_ids, &u_step2, res_step2)?;
 
     let mut bolt_final_axial_force_n = Vec::with_capacity(bolts.len());
     for ((bolt, &(axis, _, _)), closures) in bolts

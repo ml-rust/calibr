@@ -249,6 +249,31 @@ pub struct StaticFeaResult {
     pub reaction_balance_residual_n: f64,
 }
 
+/// Global force, moment, and free-DOF residual equilibrium diagnostics for a static FEA solution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReactionEquilibriumReport {
+    /// Nodal reaction forces `[Rx, Ry, Rz]` in Newtons (`[0, 0, 0]` on unconstrained nodes).
+    pub reaction_forces_n: Vec<[f64; 3]>,
+    /// Net applied nodal and surface-traction force `[Fx, Fy, Fz]` in Newtons.
+    pub net_applied_force_n: [f64; 3],
+    /// Net constrained-DOF reaction force `[Rx, Ry, Rz]` in Newtons.
+    pub net_reaction_force_n: [f64; 3],
+    /// Net applied moment `[Mx, My, Mz]` about `moment_origin_mm` in `N*mm`.
+    pub net_applied_moment_nmm: [f64; 3],
+    /// Net reaction moment `[MRx, MRy, MRz]` about `moment_origin_mm` in `N*mm`.
+    pub net_reaction_moment_nmm: [f64; 3],
+    /// Euclidean norm of force imbalance `||net_applied_force_n + net_reaction_force_n||_2` in Newtons.
+    pub force_imbalance_n: f64,
+    /// Euclidean norm of moment imbalance `||net_applied_moment_nmm + net_reaction_moment_nmm||_2` in `N*mm`.
+    pub moment_imbalance_nmm: f64,
+    /// Force imbalance normalized by nodal L1 force reference scale.
+    pub relative_force_imbalance: f64,
+    /// Moment imbalance normalized by nodal L1 moment reference scale.
+    pub relative_moment_imbalance: f64,
+    /// Euclidean norm of free-DOF equilibrium residual `||(K u - f)_free||_2` in Newtons.
+    pub free_dof_residual_norm: f64,
+}
+
 /// Interpolated stress, displacement, and optional safety factor probed at a 3D point.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StressProbeResult {
@@ -1607,6 +1632,181 @@ pub fn assemble_tet_stiffness_csr(
     assemble_tet_stiffness(mesh, &d_mat, None)
 }
 
+/// Assembles the global 3D linear-elastic stiffness matrix in CSR format with per-element
+/// isotropic materials indexed by `element_material_ids`.
+pub fn assemble_tet_stiffness_csr_multimaterial(
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: &[usize],
+) -> Result<CsrMatrix, SimError> {
+    validate_mesh_for_fea(mesh)?;
+    let d_mats = validate_and_build_d_mats(mesh, materials, Some(element_material_ids))?;
+    assemble_tet_stiffness_slice_cancellable(mesh, &d_mats, Some(element_material_ids), None, None)
+}
+
+/// Evaluates global force equilibrium, moment equilibrium about `moment_origin_mm`, and free-DOF
+/// residual norm for a solved structural FEA state.
+pub fn compute_reaction_equilibrium(
+    mesh: &TetMesh,
+    material: &IsotropicMaterial,
+    bcs: &[DirichletBc],
+    loads: &[NodalLoad],
+    tractions: &[SurfaceTraction],
+    result: &StaticFeaResult,
+    moment_origin_mm: [f64; 3],
+) -> Result<ReactionEquilibriumReport, SimError> {
+    validate_mesh_for_fea(mesh)?;
+    if !moment_origin_mm.iter().all(|v| v.is_finite()) {
+        return Err(SimError::InvalidParameter(
+            "moment_origin_mm must contain finite coordinates".to_string(),
+        ));
+    }
+    let n_nodes = mesh.nodes.len();
+    if result.displacements_mm.len() != n_nodes {
+        return Err(SimError::InvalidParameter(format!(
+            "StaticFeaResult displacements length ({}) does not match mesh node count ({n_nodes})",
+            result.displacements_mm.len()
+        )));
+    }
+    for (ni, d) in result.displacements_mm.iter().enumerate() {
+        if !d.iter().all(|v| v.is_finite()) {
+            return Err(SimError::InvalidParameter(format!(
+                "StaticFeaResult displacement at node {ni} contains non-finite value"
+            )));
+        }
+    }
+
+    let d_mat = material.elasticity_matrix()?;
+    let k_global = assemble_tet_stiffness(mesh, &d_mat, None)?;
+    let f_global = assemble_structural_loads(mesh, loads, tractions)?;
+
+    let mut full_u = Vec::with_capacity(n_nodes * 3);
+    for d in &result.displacements_mm {
+        full_u.extend_from_slice(d);
+    }
+
+    compute_reaction_equilibrium_from_stiffness(
+        &k_global,
+        mesh,
+        bcs,
+        &f_global,
+        &full_u,
+        moment_origin_mm,
+    )
+}
+
+pub(crate) fn compute_reaction_equilibrium_from_stiffness(
+    k_global: &CsrMatrix,
+    mesh: &TetMesh,
+    bcs: &[DirichletBc],
+    f_global: &[f64],
+    full_u: &[f64],
+    moment_origin_mm: [f64; 3],
+) -> Result<ReactionEquilibriumReport, SimError> {
+    if !moment_origin_mm.iter().all(|v| v.is_finite()) {
+        return Err(SimError::InvalidParameter(
+            "moment_origin_mm must contain finite coordinates".to_string(),
+        ));
+    }
+    let n_nodes = mesh.nodes.len();
+    let n_dof = n_nodes * 3;
+    if k_global.n_rows != n_dof
+        || k_global.n_cols != n_dof
+        || f_global.len() != n_dof
+        || full_u.len() != n_dof
+    {
+        return Err(SimError::InvalidParameter(format!(
+            "equilibrium dimension mismatch: expected {n_dof} DOFs (K={}x{}, f={}, u={})",
+            k_global.n_rows,
+            k_global.n_cols,
+            f_global.len(),
+            full_u.len()
+        )));
+    }
+    check_finite_slice(f_global, "applied load vector")?;
+    check_finite_slice(full_u, "displacement vector")?;
+    for bc in bcs {
+        if !bc.prescribed_mm.iter().all(|v| v.is_finite()) {
+            return Err(SimError::InvalidParameter(
+                "DirichletBc prescribed_mm contains non-finite value".to_string(),
+            ));
+        }
+    }
+
+    let (fixed_mask, prescribed_vals) = collect_dirichlet_maps(n_nodes, bcs)?;
+    let (free_dofs, cons_dofs, _) = partition_structural_dofs(&fixed_mask, &prescribed_vals);
+
+    let mut ku = vec![0.0_f64; n_dof];
+    k_global.matvec(full_u, &mut ku)?;
+
+    let mut reaction_forces_n = vec![[0.0_f64; 3]; n_nodes];
+    let mut net_reaction_force_n = [0.0_f64; 3];
+    for &g in &cons_dofs {
+        let r_val = ku[g] - f_global[g];
+        reaction_forces_n[g / 3][g % 3] = r_val;
+        net_reaction_force_n[g % 3] += r_val;
+    }
+
+    let mut free_res_sq = 0.0_f64;
+    for &g in &free_dofs {
+        let diff = ku[g] - f_global[g];
+        free_res_sq += diff * diff;
+    }
+    let free_dof_residual_norm = free_res_sq.sqrt();
+
+    let mut net_applied_force_n = [0.0_f64; 3];
+    let mut net_applied_moment_nmm = [0.0_f64; 3];
+    let mut net_reaction_moment_nmm = [0.0_f64; 3];
+    let mut force_l1 = 0.0_f64;
+    let mut react_l1 = 0.0_f64;
+    let mut moment_l1 = 0.0_f64;
+    let mut react_moment_l1 = 0.0_f64;
+
+    for (ni, (&pos_mm, &r_node)) in mesh.nodes.iter().zip(reaction_forces_n.iter()).enumerate() {
+        let r_arm = sub3(pos_mm, moment_origin_mm);
+        let f_node = [f_global[3 * ni], f_global[3 * ni + 1], f_global[3 * ni + 2]];
+        let m_app = cross3(r_arm, f_node);
+        let m_react = cross3(r_arm, r_node);
+
+        net_applied_force_n = add3(net_applied_force_n, f_node);
+        net_applied_moment_nmm = add3(net_applied_moment_nmm, m_app);
+        net_reaction_moment_nmm = add3(net_reaction_moment_nmm, m_react);
+
+        force_l1 += norm3(f_node);
+        react_l1 += norm3(r_node);
+        moment_l1 += norm3(m_app);
+        react_moment_l1 += norm3(m_react);
+    }
+
+    let force_imbalance_n = norm3(add3(net_applied_force_n, net_reaction_force_n));
+    let moment_imbalance_nmm = norm3(add3(net_applied_moment_nmm, net_reaction_moment_nmm));
+    let force_scale = force_l1.max(react_l1);
+    let moment_scale = moment_l1.max(react_moment_l1);
+    let relative_force_imbalance = if force_scale > 0.0 {
+        force_imbalance_n / force_scale
+    } else {
+        0.0
+    };
+    let relative_moment_imbalance = if moment_scale > 0.0 {
+        moment_imbalance_nmm / moment_scale
+    } else {
+        0.0
+    };
+
+    Ok(ReactionEquilibriumReport {
+        reaction_forces_n,
+        net_applied_force_n,
+        net_reaction_force_n,
+        net_applied_moment_nmm,
+        net_reaction_moment_nmm,
+        force_imbalance_n,
+        moment_imbalance_nmm,
+        relative_force_imbalance,
+        relative_moment_imbalance,
+        free_dof_residual_norm,
+    })
+}
+
 pub(crate) fn build_global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Option<usize>> {
     let mut map = vec![None; n_dof];
     for (f_idx, &g_dof) in free.iter().enumerate() {
@@ -2017,6 +2217,79 @@ fn tet_element_stiffness(
     Ok((ke, vol, centroid))
 }
 
+pub(crate) fn validate_and_build_d_mats(
+    mesh: &TetMesh,
+    materials: &[IsotropicMaterial],
+    element_material_ids: Option<&[usize]>,
+) -> Result<Vec<[[f64; 6]; 6]>, SimError> {
+    if materials.is_empty() {
+        return Err(SimError::InvalidParameter(
+            "materials slice must be non-empty".to_string(),
+        ));
+    }
+    if let Some(ids) = element_material_ids {
+        if ids.len() != mesh.elements.len() {
+            return Err(SimError::InvalidParameter(format!(
+                "element_material_ids length ({}) must match element count ({})",
+                ids.len(),
+                mesh.elements.len()
+            )));
+        }
+        for (ei, &mat_id) in ids.iter().enumerate() {
+            if mat_id >= materials.len() {
+                return Err(SimError::InvalidParameter(format!(
+                    "element {ei} material index {mat_id} >= materials.len() ({})",
+                    materials.len()
+                )));
+            }
+        }
+    }
+    let mut d_mats = Vec::with_capacity(materials.len());
+    for mat in materials {
+        d_mats.push(mat.elasticity_matrix()?);
+    }
+    Ok(d_mats)
+}
+
+fn validate_multimaterial_d_mats(
+    d_mats: &[[[f64; 6]; 6]],
+    element_material_ids: Option<&[usize]>,
+    n_elements: usize,
+) -> Result<(), SimError> {
+    if d_mats.is_empty() {
+        return Err(SimError::InvalidParameter(
+            "d_mats slice must be non-empty".to_string(),
+        ));
+    }
+    if let Some(ids) = element_material_ids
+        && ids.len() != n_elements
+    {
+        return Err(SimError::InvalidParameter(format!(
+            "element_material_ids length ({}) must match element count ({n_elements})",
+            ids.len(),
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn resolve_element_d_mat<'a>(
+    d_mats: &'a [[[f64; 6]; 6]],
+    element_material_ids: Option<&[usize]>,
+    element_index: usize,
+) -> Result<&'a [[f64; 6]; 6], SimError> {
+    match element_material_ids {
+        Some(ids) => d_mats.get(ids[element_index]).ok_or_else(|| {
+            SimError::InvalidParameter(format!(
+                "element {element_index} material index {} >= d_mats.len() ({})",
+                ids[element_index],
+                d_mats.len()
+            ))
+        }),
+        None => Ok(&d_mats[0]),
+    }
+}
+
 pub(crate) fn assemble_tet_stiffness(
     mesh: &TetMesh,
     d_mat: &[[f64; 6]; 6],
@@ -2031,6 +2304,33 @@ pub(crate) fn assemble_tet_stiffness_cancellable(
     scales: Option<&[f64]>,
     cancel: Option<&AtomicBool>,
 ) -> Result<CsrMatrix, SimError> {
+    assemble_tet_stiffness_slice_cancellable(
+        mesh,
+        std::slice::from_ref(d_mat),
+        None,
+        scales,
+        cancel,
+    )
+}
+
+pub(crate) fn assemble_tet_stiffness_slice_cancellable(
+    mesh: &TetMesh,
+    d_mats: &[[[f64; 6]; 6]],
+    element_material_ids: Option<&[usize]>,
+    scales: Option<&[f64]>,
+    cancel: Option<&AtomicBool>,
+) -> Result<CsrMatrix, SimError> {
+    validate_multimaterial_d_mats(d_mats, element_material_ids, mesh.elements.len())?;
+    if let Some(s) = scales
+        && s.len() != mesh.elements.len()
+    {
+        return Err(SimError::InvalidParameter(format!(
+            "stiffness scales length ({}) must match element count ({})",
+            s.len(),
+            mesh.elements.len()
+        )));
+    }
+
     let n_dof = mesh.nodes.len() * 3;
     let mut builder = CsrBuilder::new(n_dof, n_dof);
     let mut b_buf = [0.0_f64; 6 * 30];
@@ -2039,6 +2339,7 @@ pub(crate) fn assemble_tet_stiffness_cancellable(
         if ei & 63 == 0 {
             check_cancelled(cancel)?;
         }
+        let d_mat = resolve_element_d_mat(d_mats, element_material_ids, ei)?;
         let (edof, _, _) = tet_element_stiffness_into(mesh, elem, d_mat, &mut b_buf, &mut ke_buf)?;
         let scale = scales.map_or(1.0, |s| s[ei]);
         scatter_element_matrix_csr(elem, &ke_buf[..edof * edof], scale, 3, &mut builder);
@@ -2610,7 +2911,24 @@ pub(crate) fn recover_tet_stresses(
     d_mat: &[[f64; 6]; 6],
     full_u: &[f64],
 ) -> Result<(Vec<f64>, Vec<[f64; 6]>), SimError> {
+    recover_tet_stresses_multimaterial(mesh, std::slice::from_ref(d_mat), None, full_u)
+}
+
+pub(crate) fn recover_tet_stresses_multimaterial(
+    mesh: &TetMesh,
+    d_mats: &[[[f64; 6]; 6]],
+    element_material_ids: Option<&[usize]>,
+    full_u: &[f64],
+) -> Result<(Vec<f64>, Vec<[f64; 6]>), SimError> {
+    validate_multimaterial_d_mats(d_mats, element_material_ids, mesh.elements.len())?;
     let n_nodes = mesh.nodes.len();
+    if full_u.len() != n_nodes * 3 {
+        return Err(SimError::InvalidParameter(format!(
+            "displacement vector length ({}) must match 3 * node count ({})",
+            full_u.len(),
+            n_nodes * 3
+        )));
+    }
     let mut elem_vm = Vec::with_capacity(mesh.elements.len());
     let mut nodal_sum = vec![[0.0_f64; 6]; n_nodes];
     let mut nodal_cnt = vec![0usize; n_nodes];
@@ -2622,7 +2940,8 @@ pub(crate) fn recover_tet_stresses(
     let mut u_e = vec![0.0_f64; max_edof];
     let mut b = vec![0.0_f64; 6 * max_edof];
 
-    for elem in &mesh.elements {
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let d_mat = resolve_element_d_mat(d_mats, element_material_ids, ei)?;
         let nen = elem.len();
         let edof = nen * 3;
         gather_elem_u(elem, full_u, &mut u_e[..edof]);
@@ -3256,6 +3575,113 @@ pub fn build_bearing_nodal_loads(
             force_n: scale3(r_hat, scale * cos_theta),
         })
         .collect()
+}
+
+/// Integrates consistent nodal centrifugal body forces `rho * omega^2 * r_perp` (in Newtons) over
+/// every element rotating about `(axis_origin_mm, axis_dir)` at angular speed `omega_rad_s`.
+pub fn build_centrifugal_nodal_loads(
+    mesh: &TetMesh,
+    density_kg_m3: f64,
+    axis_origin_mm: [f64; 3],
+    axis_dir: [f64; 3],
+    omega_rad_s: f64,
+) -> Result<Vec<NodalLoad>, SimError> {
+    validate_mesh_for_fea(mesh)?;
+    if !density_kg_m3.is_finite() || density_kg_m3 < 0.0 {
+        return Err(SimError::InvalidParameter(format!(
+            "density_kg_m3 must be finite and >= 0, got {density_kg_m3}"
+        )));
+    }
+    if !omega_rad_s.is_finite() {
+        return Err(SimError::InvalidParameter(format!(
+            "omega_rad_s must be finite, got {omega_rad_s}"
+        )));
+    }
+    if !axis_origin_mm.iter().all(|v| v.is_finite()) {
+        return Err(SimError::InvalidParameter(
+            "axis_origin_mm must contain finite coordinates".to_string(),
+        ));
+    }
+    if !axis_dir.iter().all(|v| v.is_finite()) {
+        return Err(SimError::InvalidParameter(
+            "axis_dir must contain finite components".to_string(),
+        ));
+    }
+    let axis_norm = norm3(axis_dir);
+    if !axis_norm.is_finite() || axis_norm <= 1e-15 {
+        return Err(SimError::InvalidParameter(format!(
+            "axis_dir norm must be > 1e-15, got {axis_norm}"
+        )));
+    }
+
+    if density_kg_m3 == 0.0 || omega_rad_s == 0.0 {
+        return Ok(Vec::new());
+    }
+
+    let u = scale3(axis_dir, axis_norm.recip());
+    let factor = density_kg_m3 * KG_M3_TO_TONNE_MM3 * omega_rad_s * omega_rad_s;
+    let mut nodal_forces = vec![[0.0_f64; 3]; mesh.nodes.len()];
+    let mut accumulate_qp = |elem: &[usize], shape: &[f64], coords: &[[f64; 3]], dv: f64| {
+        let mut x_qp = [0.0_f64; 3];
+        for (&na, &ca) in shape.iter().zip(coords.iter()) {
+            x_qp[0] += na * ca[0];
+            x_qp[1] += na * ca[1];
+            x_qp[2] += na * ca[2];
+        }
+        let p = sub3(x_qp, axis_origin_mm);
+        let axial = scale3(u, dot3(p, u));
+        let f_qp = scale3(sub3(p, axial), factor * dv);
+        for (&ni, &na) in elem.iter().zip(shape.iter()) {
+            nodal_forces[ni] = add3(nodal_forces[ni], scale3(f_qp, na));
+        }
+    };
+
+    match mesh.order {
+        ElementOrder::Tet4 => {
+            let gauss4 = tet_gauss4();
+            for elem in &mesh.elements {
+                let c0 = mesh.nodes[elem[0]];
+                let c1 = mesh.nodes[elem[1]];
+                let c2 = mesh.nodes[elem[2]];
+                let c3 = mesh.nodes[elem[3]];
+                let det6 = tet_det4(c0, c1, c2, c3);
+                if !det6.is_finite() || det6 <= 0.0 {
+                    return Err(SimError::MeshQuality(format!(
+                        "non-positive Tet4 Jacobian determinant {det6} in centrifugal load assembly"
+                    )));
+                }
+                let corners = [c0, c1, c2, c3];
+                for (l, w_ref) in gauss4 {
+                    accumulate_qp(elem, &l, &corners, det6 * w_ref);
+                }
+            }
+        }
+        ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => {
+            let duffy_pts = tet_duffy_4x3x3_points();
+            for elem in &mesh.elements {
+                let coords = gather_tet10_coords(&mesh.nodes, elem);
+                for &(l, w_ref) in &duffy_pts {
+                    let (det_j, n, _) = tet10_eval_jacobian(&coords, l);
+                    if !det_j.is_finite() || det_j <= 0.0 {
+                        return Err(SimError::MeshQuality(format!(
+                            "non-positive Gauss Jacobian determinant {det_j} in Tet10 centrifugal load assembly"
+                        )));
+                    }
+                    accumulate_qp(elem, &n, &coords, det_j * w_ref);
+                }
+            }
+        }
+    }
+
+    let loads = nodal_forces
+        .into_iter()
+        .enumerate()
+        .filter_map(|(node, force_n)| {
+            (force_n[0] != 0.0 || force_n[1] != 0.0 || force_n[2] != 0.0)
+                .then_some(NodalLoad { node, force_n })
+        })
+        .collect();
+    Ok(loads)
 }
 
 // =========================================================================

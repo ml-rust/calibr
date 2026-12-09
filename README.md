@@ -52,7 +52,31 @@ Grab a pre-built release for **Windows**, **macOS**, or **Linux** from [GitHub R
 
 - **Windows**: Per-user installer (`.exe`, no admin rights needed) or portable `.zip`.
 - **macOS**: `.dmg` disk image for Apple Silicon and Intel Macs.
-- **Linux**: `.deb` package (with desktop launcher and `.calibr` file association) or `.tar.gz`.
+- **Linux**:
+  - `.AppImage`: runs on most distributions without installing. Make it executable, then double-click it or run `./calibr-*.AppImage`. Add `--cli` to run the command-line tool, for example `./calibr-*.AppImage --cli --version`.
+  - `.flatpak`: install with `flatpak install --user calibr-*.flatpak`, then start Calibr Studio from your app menu.
+  - `.deb` package for Debian and Ubuntu (with desktop launcher and `.calibr` file association), or `.tar.gz`.
+
+Calibr uses your graphics card through Vulkan, Metal, or DirectX. On Linux, keep your graphics drivers up to date.
+
+### First launch
+
+Files with `-unsigned` in the name are not signed by a verified publisher yet, so your system asks you to confirm the first time:
+
+- **macOS**: Right-click Calibr in Applications and choose **Open**, then **Open** again. On macOS 15 or later, open the app once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- **Windows**: If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**.
+
+You only need to do this once.
+
+### Check your download
+
+Each release has a `SHA256SUMS.txt` file. To check a file, download it into the same folder as `SHA256SUMS.txt` and run:
+
+- **Linux**: `sha256sum --check --ignore-missing SHA256SUMS.txt`
+- **macOS**: `shasum -a 256 --check --ignore-missing SHA256SUMS.txt`
+- **Windows (PowerShell)**: `Get-FileHash .\calibr-*-setup*.exe -Algorithm SHA256`, then compare the hash with the matching line in `SHA256SUMS.txt`.
+
+The line for your file must end in `OK`. To confirm a file was built by this repository's release workflow, run `gh attestation verify <file> --repo ml-rust/calibr` with the [GitHub CLI](https://cli.github.com/). When a Linux package has a matching `.asc` file, check it with `gpg --import calibr-linux-signing-key.asc`, then `gpg --verify <file>.asc <file>`.
 
 ## What You Can Do
 

@@ -52,6 +52,19 @@ pub(crate) fn hash_feature_op(
                 referenced_sketches.insert(name.clone());
             }
         }
+        FeatureOp::NurbsSweep(sw) => {
+            if let Some(name) = &sw.profile_sketch {
+                referenced_sketches.insert(name.clone());
+            }
+            for name in &sw.path_sketches {
+                referenced_sketches.insert(name.clone());
+            }
+        }
+        FeatureOp::NurbsLoft(lf) => {
+            for name in &lf.section_sketches {
+                referenced_sketches.insert(name.clone());
+            }
+        }
         _ => {}
     }
 

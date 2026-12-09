@@ -332,6 +332,7 @@ fn tapped_hole_exact_minor_diameter_volume_and_thread_metadata()
             minor_diameter_mm: 8.5,
             depth_mm: None,
         },
+        far_side_seat: None,
     };
 
     let eval = eval_ops_with_sketches(
@@ -377,6 +378,7 @@ fn nurbs_sweep_and_loft_support_sketch2d_references() -> Result<(), Box<dyn std:
             radius_mm: 1.0, // overridden by profile_sketch
         },
         profile_sketch: Some("sweep_profile".to_string()),
+        path_sketches: Vec::new(),
         spine_points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 20.0]],
         closed_spine: false,
         spine_samples: 12,

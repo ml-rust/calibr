@@ -302,7 +302,8 @@ fn extract_modeled_holes(doc: &CstDocument) -> Vec<ModeledHole> {
             let diameter_mm = match hole_op.kind {
                 HoleKindSpec::Simple { diameter_mm, .. }
                 | HoleKindSpec::Counterbore { diameter_mm, .. }
-                | HoleKindSpec::Countersink { diameter_mm, .. } => diameter_mm,
+                | HoleKindSpec::Countersink { diameter_mm, .. }
+                | HoleKindSpec::Teardrop { diameter_mm, .. } => diameter_mm,
                 HoleKindSpec::Tapped {
                     minor_diameter_mm, ..
                 } => minor_diameter_mm,

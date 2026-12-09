@@ -1,21 +1,22 @@
 //! Strict kernel boundary isolating all `cadr::brep` arena, topology, and transform operations.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use cadr::brep::{
     BooleanOp, BoundaryContinuity, BoundaryContinuityConstraint, BoundaryFillSpec, BrepError,
     BrepModel, CoEdge, Curve, Curve2d, DEFAULT_EXACT_TOL, Edge, EdgeEvolution, EdgeId,
     EdgeSignature, EndCondition, EntityKind, EvolutionHistory, EvolutionKind, ExtrudeConfig, Face,
-    FaceEvolution, FaceId, FaceSignature, HoleSpec, LocalRole, Loop, MassProperties, NurbsLoftSpec,
-    NurbsSweepSpec, OriginFeature, PersistentRef, Profile2d, ProfileLoop2d, ProfileSegment2d,
-    RadiusLaw, RevolveConfig, SewConfig, Shell, ShellId, ShellOffsetConfig, Solid, SolidId,
-    Surface, SurfaceExtendSide, SurfaceKind, TopoTag, Vertex, VertexEvolution, VertexId,
-    VertexSignature, boolean_solids, chamfer_edges, combine_mass_properties, extend_surface,
-    extrude_profile, fill_surface_g2, fillet_edges, fillet_edges_variable, hole_feature,
-    knit_faces, loft_nurbs_solid, make_cone, make_sphere, make_torus, offset_solid,
-    revolve_profile, sew_faces, shell_solid, sweep_nurbs_solid, sweep_nurbs_surface,
-    sweep_nurbs_two_rail_surface, thicken_open_shell, trim_mutual_surfaces,
+    FaceEvolution, FaceId, FaceSignature, HoleKind, HoleSpec, LocalRole, Loop, MassProperties,
+    NurbsLoftSpec, NurbsSweepSpec, OriginFeature, PathChain, PersistentRef, Profile2d,
+    ProfileLoop2d, ProfileSegment2d, RadiusLaw, RevolveConfig, SewConfig, Shell, ShellId,
+    ShellOffsetConfig, Solid, SolidId, Surface, SurfaceExtendSide, SurfaceKind, TessellationLod,
+    TopoTag, TriangleBvh, Vertex, VertexEvolution, VertexId, VertexSignature, boolean_solids,
+    chamfer_edges, combine_mass_properties, extend_surface, extrude_profile, fill_surface_g2,
+    fillet_edges, fillet_edges_variable, hole_feature, knit_faces, loft_nurbs_solid, make_cone,
+    make_sphere, make_torus, offset_solid, revolve_profile, sew_faces, shell_solid,
+    sweep_nurbs_solid, sweep_nurbs_surface, sweep_nurbs_two_rail_surface,
+    sweep_profile_along_chain, thicken_open_shell, trim_mutual_surfaces,
 };
 use cadr::nurbs::{NurbsCurve, NurbsCurve2d, NurbsSurface};
 use cadr::predicates::{ExactPlane, ExactRational};
@@ -23,8 +24,8 @@ use calibr_model::{BodyId, ContentHash, EntityAnchor, FeatureId, PtnResolution, 
 
 use crate::error::FeatureError;
 use crate::spec::{
-    BoundaryContinuitySpec, BoundarySurfaceSpec, ConeSpec, DraftSpec, FilletRadiusLaw,
-    HelixThreadSpec, LoftSurfaceSpec, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
+    BoundaryContinuitySpec, BoundarySurfaceSpec, ConeSpec, DraftSpec, FarSideSeatSpec,
+    FilletRadiusLaw, HelixThreadSpec, LoftSurfaceSpec, NurbsLoftEndCondition, NurbsLoftFeatureSpec,
     NurbsSectionSpec, NurbsSweepFeatureSpec, PrismSpec, RibSide, RibSpec, SphereSpec,
     SurfaceExtendSideSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec,
     Text3dSpec, ThickenSpec, TorusSpec, WedgeSpec,
@@ -3329,6 +3330,256 @@ pub fn kernel_hole(
     Ok((ks, hist))
 }
 
+/// Cuts a self-supporting teardrop hole along `direction` (with roof peak aligned toward
+/// `up_axis` projected onto the hole entry plane) from `target`.
+#[allow(clippy::too_many_arguments)]
+pub fn kernel_teardrop_hole(
+    target: &KernelSolid,
+    entry_point: [f64; 3],
+    direction: [f64; 3],
+    diameter_mm: f64,
+    depth_mm: Option<f64>,
+    overhang_angle_deg: f64,
+    up_axis: [f64; 3],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    target.validate()?;
+    check_finite3(entry_point, "teardrop hole entry_point")?;
+    let d_unit = normalize3(direction, "teardrop hole direction")?;
+    check_finite3(up_axis, "teardrop up_axis")?;
+    if !diameter_mm.is_finite() || diameter_mm <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "teardrop hole diameter_mm must be finite and positive, got {diameter_mm}"
+        )));
+    }
+    if let Some(d) = depth_mm
+        && (!d.is_finite() || d <= 1e-6)
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "teardrop hole depth_mm must be finite and positive, got {d}"
+        )));
+    }
+    if !overhang_angle_deg.is_finite()
+        || overhang_angle_deg <= 1e-3
+        || overhang_angle_deg >= 90.0 - 1e-3
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "teardrop hole overhang_angle_deg must be finite in (0, 90), got {overhang_angle_deg}"
+        )));
+    }
+
+    let v_proj = sub3(up_axis, scale3(d_unit, dot3(up_axis, d_unit)));
+    let v_axis = normalize3(v_proj, "teardrop up_axis projection onto entry plane")?;
+    let u_axis = normalize3(cross3(v_axis, d_unit), "teardrop entry plane u_axis")?;
+
+    let r = 0.5 * diameter_mm;
+    let alpha = overhang_angle_deg.to_radians();
+    let (sin_a, cos_a) = alpha.sin_cos();
+    let p_left = [-r * cos_a, r * sin_a];
+    let p_right = [r * cos_a, r * sin_a];
+    let y_peak = r / sin_a;
+    let p_peak = [0.0, y_peak];
+
+    let outer = ProfileLoop2d::from_segments(vec![
+        ProfileSegment2d::Arc {
+            center: [0.0, 0.0],
+            radius: r,
+            start_angle: PI - alpha,
+            sweep: PI + 2.0 * alpha,
+        },
+        ProfileSegment2d::Line {
+            start: p_right,
+            end: p_peak,
+        },
+        ProfileSegment2d::Line {
+            start: p_peak,
+            end: p_left,
+        },
+    ])?;
+
+    let (bmin, bmax) = target.bounding_box()?;
+    let mut proj_min = f64::INFINITY;
+    let mut proj_max = f64::NEG_INFINITY;
+    for ix in [bmin[0], bmax[0]] {
+        for iy in [bmin[1], bmax[1]] {
+            for iz in [bmin[2], bmax[2]] {
+                let s = dot3(sub3([ix, iy, iz], entry_point), d_unit);
+                proj_min = proj_min.min(s);
+                proj_max = proj_max.max(s);
+            }
+        }
+    }
+    if !proj_max.is_finite() || proj_max <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(
+            "teardrop hole direction does not enter target solid bounding box".to_string(),
+        ));
+    }
+
+    let span = (proj_max - proj_min)
+        .max(diameter_mm.max(2.0 * y_peak))
+        .max(1.0);
+    let overhang = (0.15 * span).clamp(0.05, 1.0);
+    let z_end = match depth_mm {
+        Some(d) => d,
+        None => proj_max + (0.25 * span).clamp(0.1, 2.0),
+    };
+    let cutter_origin = add3(entry_point, scale3(d_unit, -overhang));
+    let profile = Profile2d::new(cutter_origin, u_axis, v_axis, outer, Vec::new())?;
+    let (cutter_solid, _) = kernel_extrude(
+        &profile,
+        ExtrudeConfig::new(z_end + overhang, false, origin),
+    )?;
+    let (out_solid, hist) = kernel_boolean(target, &cutter_solid, BooleanOp::Difference)?;
+    let any_cutter_survived = hist
+        .faces
+        .iter()
+        .any(|fe| fe.source.source == 1 && !fe.results.is_empty());
+    if !any_cutter_survived {
+        return Err(FeatureError::InvalidParameter(
+            "teardrop hole cutter does not intersect target solid".to_string(),
+        ));
+    }
+    out_solid.validate()?;
+    Ok((out_solid, hist))
+}
+
+/// Locates the through-hole exit point on `base_before_hole` along `(entry_point, direction)`
+/// and cuts a far-side counterbore or countersink `seat` inward along `-direction`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kernel_far_side_seat(
+    base_before_hole: &KernelSolid,
+    after_main_hole: &KernelSolid,
+    entry_point: [f64; 3],
+    direction: [f64; 3],
+    bore_diameter_mm: f64,
+    front_seat_depth_mm: f64,
+    seat: FarSideSeatSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    check_finite3(entry_point, "far-side hole entry_point")?;
+    let d_unit = normalize3(direction, "far-side hole direction")?;
+    let (bmin, bmax) = base_before_hole.bounding_box()?;
+    let diag = norm3(sub3(bmax, bmin));
+    if !diag.is_finite() || diag <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(
+            "target solid bounding box is degenerate for far-side hole".to_string(),
+        ));
+    }
+
+    let mesh = base_before_hole
+        .model
+        .tessellate_solid(base_before_hole.solid, TessellationLod::Fine)?;
+    let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
+    let hits = bvh.ray_intersect_all(entry_point, d_unit, -1e-4, diag + 10.0, 1e-6, 1e-6);
+
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for h in &hits {
+        t_min = t_min.min(h.t);
+        t_max = t_max.max(h.t);
+    }
+    if !t_max.is_finite() || t_max <= 1e-3 {
+        return Err(FeatureError::InvalidParameter(
+            "far-side hole ray failed to hit an exit face along hole direction".to_string(),
+        ));
+    }
+    let t_enter = t_min.max(0.0);
+    let axis_span = t_max - t_enter;
+    if axis_span <= 1e-3 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "far-side hole solid thickness ({axis_span}) along axis is too small"
+        )));
+    }
+    let exit_point = add3(entry_point, scale3(d_unit, t_max));
+    let inward_dir = neg3(d_unit);
+
+    match seat {
+        FarSideSeatSpec::Counterbore {
+            diameter_mm,
+            depth_mm,
+        } => {
+            if !diameter_mm.is_finite() || diameter_mm <= bore_diameter_mm + 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_counterbore diameter ({diameter_mm}) must exceed bore diameter ({bore_diameter_mm})"
+                )));
+            }
+            if !depth_mm.is_finite() || depth_mm <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_counterbore depth ({depth_mm}) must be positive"
+                )));
+            }
+            if depth_mm + front_seat_depth_mm >= axis_span - 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_counterbore depth ({depth_mm}) plus front seat ({front_seat_depth_mm}) exceeds plate thickness ({axis_span})"
+                )));
+            }
+            let spec = HoleSpec::new(
+                exit_point,
+                inward_dir,
+                HoleKind::Simple {
+                    diameter: diameter_mm,
+                    depth: Some(depth_mm),
+                    tip_angle: None,
+                },
+                origin,
+            );
+            kernel_hole(after_main_hole, spec)
+        }
+        FarSideSeatSpec::Countersink {
+            diameter_mm,
+            angle_deg,
+        } => {
+            if !diameter_mm.is_finite() || diameter_mm <= bore_diameter_mm + 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_countersink diameter ({diameter_mm}) must exceed bore diameter ({bore_diameter_mm})"
+                )));
+            }
+            if !angle_deg.is_finite() || angle_deg <= 1e-3 || angle_deg >= 180.0 - 1e-3 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_countersink angle_deg must be finite in (0, 180), got {angle_deg}"
+                )));
+            }
+            let half_tan = (0.5 * angle_deg.to_radians()).tan();
+            let r_cs = 0.5 * diameter_mm;
+            let r_bore = 0.5 * bore_diameter_mm;
+            let h_csink = (r_cs - r_bore) / half_tan;
+            if !h_csink.is_finite() || h_csink <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(
+                    "far_side_countersink height is degenerate".to_string(),
+                ));
+            }
+            if h_csink + front_seat_depth_mm >= axis_span - 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_countersink height ({h_csink}) plus front seat ({front_seat_depth_mm}) exceeds plate thickness ({axis_span})"
+                )));
+            }
+            let oh = (0.15 * diameter_mm / half_tan.max(0.25)).clamp(0.02, 0.5 * diameter_mm);
+            let r_top = r_cs + oh * half_tan;
+            let h_apex = r_cs / half_tan;
+            let (r_dir, _) = orthonormal_basis_from_normal(inward_dir)?;
+            let rz_loop = ProfileLoop2d::polygon(&[[0.0, -oh], [r_top, -oh], [0.0, h_apex]])?;
+            let prof = Profile2d::new(exit_point, r_dir, inward_dir, rz_loop, Vec::new())?;
+            let (cone_cutter, _) = kernel_revolve(
+                &prof,
+                RevolveConfig::new(exit_point, inward_dir, TAU, origin),
+            )?;
+            let (out_solid, hist) =
+                kernel_boolean(after_main_hole, &cone_cutter, BooleanOp::Difference)?;
+            let any_cutter_survived = hist
+                .faces
+                .iter()
+                .any(|fe| fe.source.source == 1 && !fe.results.is_empty());
+            if !any_cutter_survived {
+                return Err(FeatureError::InvalidParameter(
+                    "far_side_countersink cone cutter did not intersect target solid".to_string(),
+                ));
+            }
+            out_solid.validate()?;
+            Ok((out_solid, hist))
+        }
+    }
+}
+
 /// Applies a solid Boolean operation (`Union`, `Difference`, `Intersection`) producing one solid.
 pub fn kernel_boolean(
     a: &KernelSolid,
@@ -3459,6 +3710,37 @@ pub fn kernel_nurbs_sweep(
     };
     let mut model = BrepModel::new();
     let (solid, hist) = sweep_nurbs_solid(&mut model, &nurbs_spec)?;
+    let ks = KernelSolid::new(model, solid)?;
+    ks.validate()?;
+    Ok((ks, hist))
+}
+
+/// Sweeps a closed 2D [`Profile2d`] along a composite [`PathChain`] spine into `model`,
+/// returning the created [`SolidId`] and [`EvolutionHistory`].
+pub fn kernel_sweep_profile_along_chain(
+    model: &mut BrepModel,
+    profile: &Profile2d,
+    spine: &PathChain,
+    samples_per_segment: usize,
+) -> Result<(SolidId, EvolutionHistory), FeatureError> {
+    Ok(sweep_profile_along_chain(
+        model,
+        profile,
+        spine,
+        samples_per_segment,
+    )?)
+}
+
+/// Sweeps a closed 2D [`Profile2d`] along a composite [`PathChain`] spine into a validated
+/// [`KernelSolid`] and [`EvolutionHistory`].
+pub(crate) fn kernel_sweep_profile_chain_solid(
+    profile: &Profile2d,
+    spine: &PathChain,
+    samples_per_segment: usize,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut model = BrepModel::new();
+    let (solid, hist) =
+        kernel_sweep_profile_along_chain(&mut model, profile, spine, samples_per_segment)?;
     let ks = KernelSolid::new(model, solid)?;
     ks.validate()?;
     Ok((ks, hist))
@@ -3894,7 +4176,13 @@ fn orient_polygon_ccw(mut pts: Vec<[f64; 2]>) -> Result<Vec<[f64; 2]>, FeatureEr
     Ok(pts)
 }
 
-/// Sweeps a parametric helical thread solid along a cylindrical axis via `sweep_nurbs_solid`.
+/// Sweeps a parametric helical thread solid along a cylindrical axis in the radial-axial frame
+/// with optional 3D-printing radial and axial clearance adjustments.
+///
+/// When `spec.cut` is `true` (internal thread cutter), effective major/minor radii expand by
+/// `+radial_mm` and groove width widens by `+axial_mm` (clamped strictly below pitch). When
+/// `spec.cut` is `false` (external bolt tooth), radii shrink by `-radial_mm` and tooth width
+/// narrows by `-axial_mm` (clamped against collapse).
 pub fn kernel_helix_thread(
     spec: &HelixThreadSpec,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
@@ -3925,72 +4213,376 @@ pub fn kernel_helix_thread(
         )));
     }
 
-    let (e1, e2) = orthonormal_basis_from_normal(a_hat)?;
-    let r_mid = 0.5 * (spec.major_radius_mm + spec.minor_radius_mm);
-    let thread_depth = spec.major_radius_mm - spec.minor_radius_mm;
-    if thread_depth <= 1e-6 {
+    let (radial_clr, axial_clr) = spec.clearance.clearances_mm();
+    if !radial_clr.is_finite() || radial_clr < 0.0 || !axial_clr.is_finite() || axial_clr < 0.0 {
         return Err(FeatureError::InvalidParameter(format!(
-            "helix thread depth ({thread_depth}) is too small"
+            "helix clearance offsets must be finite and non-negative, got ({radial_clr}, {axial_clr})"
+        )));
+    }
+
+    let nom_depth = spec.major_radius_mm - spec.minor_radius_mm;
+    if nom_depth <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "helix thread depth ({nom_depth}) is too small"
         )));
     }
 
     // True 60-degree ISO/Unified trapezoidal thread profile:
     // crest flat = pitch / 8, 30-degree flank half-angle -> flank run = depth * tan(30 deg).
-    let w_crest = 0.125 * spec.pitch_mm;
-    let flank_run = thread_depth / 3.0_f64.sqrt();
-    let tooth_width = w_crest + 2.0 * flank_run;
-    if !tooth_width.is_finite() || tooth_width >= spec.pitch_mm {
+    let w_crest_nom = 0.125 * spec.pitch_mm;
+    let nom_flank_run = nom_depth / 3.0_f64.sqrt();
+    let tooth_width_nom = w_crest_nom + 2.0 * nom_flank_run;
+    if !tooth_width_nom.is_finite() || tooth_width_nom >= spec.pitch_mm {
         return Err(FeatureError::InvalidParameter(format!(
-            "helix 60-degree trapezoidal thread profile self-intersects: tooth_width ({tooth_width:.6} mm) >= pitch ({:.6} mm)",
+            "helix 60-degree trapezoidal thread profile self-intersects: tooth_width ({tooth_width_nom:.6} mm) >= pitch ({:.6} mm)",
             spec.pitch_mm
         )));
     }
 
-    let n_pts = ((spec.turns * 16.0).ceil() as usize).max(16);
+    let min_rad = 1e-4_f64;
+    let (eff_minor, eff_major) = if spec.cut {
+        (
+            spec.minor_radius_mm + radial_clr,
+            spec.major_radius_mm + radial_clr,
+        )
+    } else {
+        let r_min = (spec.minor_radius_mm - radial_clr).max(min_rad);
+        let r_maj = (spec.major_radius_mm - radial_clr).max(r_min + min_rad);
+        (r_min, r_maj)
+    };
+    let eff_depth = eff_major - eff_minor;
+    let eff_flank_run = eff_depth / 3.0_f64.sqrt();
+
+    let min_crest = (1e-4 * spec.pitch_mm).min(0.25 * w_crest_nom);
+    let min_flank = (1e-4 * spec.pitch_mm).min(0.25 * eff_flank_run);
+    let (w_crest, w_root) = if spec.cut {
+        let pitch_gap = (1e-4 * spec.pitch_mm).min(0.25 * (spec.pitch_mm - tooth_width_nom));
+        let max_root = spec.pitch_mm - pitch_gap.max(1e-6 * spec.pitch_mm);
+        let root = (tooth_width_nom + axial_clr).min(max_root);
+        let crest = (w_crest_nom + axial_clr)
+            .min(root - 2.0 * min_flank)
+            .max(min_crest);
+        (crest, root)
+    } else {
+        let crest = (w_crest_nom - axial_clr).max(min_crest);
+        let min_root = crest + 2.0 * min_flank;
+        let root = (tooth_width_nom - axial_clr)
+            .max(min_root)
+            .min(spec.pitch_mm - 1e-4 * spec.pitch_mm);
+        (crest, root)
+    };
+
+    let (e1, e2) = orthonormal_basis_from_normal(a_hat)?;
+    let n_stations = if spec.spine_samples == 0 {
+        ((spec.turns * 48.0).ceil() as usize).max(32)
+    } else {
+        spec.spine_samples.max(8)
+    };
     let hand = if spec.right_handed { 1.0 } else { -1.0 };
-    let mut spine_pts = Vec::with_capacity(n_pts + 1);
-    for i in 0..=n_pts {
-        let u = (i as f64) / (n_pts as f64);
-        let theta = hand * TAU * spec.turns * u;
-        let z = spec.pitch_mm * spec.turns * u;
+    let half_root = 0.5 * w_root;
+    let half_crest = 0.5 * w_crest;
+    let trap_knots = vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+
+    let eval_trap = |u_frac: f64, reverse_loop: bool| -> [[f64; 3]; 5] {
+        let theta = hand * TAU * spec.turns * u_frac;
+        let z = spec.pitch_mm * spec.turns * u_frac;
         let (sin_t, cos_t) = theta.sin_cos();
-        let pt = [
-            spec.axis_origin_mm[0] + r_mid * (cos_t * e1[0] + sin_t * e2[0]) + z * a_hat[0],
-            spec.axis_origin_mm[1] + r_mid * (cos_t * e1[1] + sin_t * e2[1]) + z * a_hat[1],
-            spec.axis_origin_mm[2] + r_mid * (cos_t * e1[2] + sin_t * e2[2]) + z * a_hat[2],
+        let e_r = [
+            cos_t * e1[0] + sin_t * e2[0],
+            cos_t * e1[1] + sin_t * e2[1],
+            cos_t * e1[2] + sin_t * e2[2],
         ];
-        spine_pts.push(pt);
+        let pt = |r: f64, dz: f64| -> [f64; 3] {
+            [
+                spec.axis_origin_mm[0] + r * e_r[0] + (z + dz) * a_hat[0],
+                spec.axis_origin_mm[1] + r * e_r[1] + (z + dz) * a_hat[1],
+                spec.axis_origin_mm[2] + r * e_r[2] + (z + dz) * a_hat[2],
+            ]
+        };
+        let p0 = pt(eff_minor, -half_root);
+        let p1 = pt(eff_major, -half_crest);
+        let p2 = pt(eff_major, half_crest);
+        let p3 = pt(eff_minor, half_root);
+        if reverse_loop {
+            [p0, p3, p2, p1, p0]
+        } else {
+            [p0, p1, p2, p3, p0]
+        }
+    };
+
+    // Choose loop traversal direction so each side patch's surface normal `(dS/du x dS/dv)` points outward.
+    let s0_fwd = eval_trap(0.0, false);
+    let s1_fwd = eval_trap(1.0 / (n_stations as f64), false);
+    let crest_u = sub3(s0_fwd[2], s0_fwd[1]);
+    let crest_v = sub3(s1_fwd[2], s0_fwd[2]);
+    let reverse_loop = dot3(cross3(crest_u, crest_v), e1) < 0.0;
+
+    let mut sections = Vec::with_capacity(n_stations + 1);
+    for k in 0..=n_stations {
+        let u_frac = (k as f64) / (n_stations as f64);
+        let corners = eval_trap(u_frac, reverse_loop);
+        let ctrl: Vec<[f64; 4]> = corners.iter().map(|&p| [p[0], p[1], p[2], 1.0]).collect();
+        sections.push(NurbsCurve::new(1, trap_knots.clone(), ctrl).map_err(BrepError::from)?);
     }
 
-    let spine = NurbsCurve::interpolate(&spine_pts, 3).map_err(BrepError::from)?;
-    let half_d = 0.5 * thread_depth;
-    let half_root = 0.5 * tooth_width;
-    let half_crest = 0.5 * w_crest;
-    let trap_pts = [
-        [-half_d, -half_root, 0.0],
-        [half_d, -half_crest, 0.0],
-        [half_d, half_crest, 0.0],
-        [-half_d, half_root, 0.0],
-        [-half_d, -half_root, 0.0],
-    ];
-    let profile = NurbsCurve::interpolate(&trap_pts, 1).map_err(BrepError::from)?;
+    let surf =
+        NurbsSurface::interpolate_g2(&sections, None, None, None, None).map_err(BrepError::from)?;
+    let deg_v = surf.degree_v();
+    let knots_v = surf.knots_v().to_vec();
+    let num_v = surf.num_v();
+    let (v0, v1) = surf.domain_v();
+    let v_span = v1 - v0;
+    let ctrl_all = surf.control_points();
 
-    let spine_samples = if spec.spine_samples == 0 {
-        ((spec.turns * 24.0).ceil() as usize).max(24)
-    } else {
-        spec.spine_samples
-    };
+    let mut patches = Vec::with_capacity(4);
+    for i in 0..4 {
+        let mut patch_ctrl = Vec::with_capacity(2 * num_v);
+        patch_ctrl.extend_from_slice(&ctrl_all[i * num_v..(i + 1) * num_v]);
+        patch_ctrl.extend_from_slice(&ctrl_all[(i + 1) * num_v..(i + 2) * num_v]);
+        let patch = NurbsSurface::new(
+            1,
+            deg_v,
+            vec![0.0, 0.0, 1.0, 1.0],
+            knots_v.clone(),
+            2,
+            num_v,
+            patch_ctrl,
+        )
+        .map_err(BrepError::from)?;
+        patches.push(patch);
+    }
 
-    let nurbs_spec = NurbsSweepSpec {
-        profile,
-        spine,
-        spine_samples,
-    };
     let mut model = BrepModel::new();
-    let (solid, hist) = sweep_nurbs_solid(&mut model, &nurbs_spec)?;
-    let ks = KernelSolid::new(model, solid)?;
+    let (solid_id, shell_id) = model.create_solid_shell();
+
+    let mut bot_pts = [[0.0_f64; 3]; 4];
+    let mut top_pts = [[0.0_f64; 3]; 4];
+    let mut bot_verts = Vec::with_capacity(4);
+    let mut top_verts = Vec::with_capacity(4);
+    let mut e_rails = Vec::with_capacity(4);
+
+    for i in 0..4 {
+        let bp = patches[i].eval(0.0, v0).map_err(BrepError::from)?;
+        let tp = patches[i].eval(0.0, v1).map_err(BrepError::from)?;
+        bot_pts[i] = bp;
+        top_pts[i] = tp;
+        bot_verts.push(model.add_vertex(bp)?);
+        top_verts.push(model.add_vertex(tp)?);
+    }
+
+    for i in 0..4 {
+        let iso = patches[i].isocurve_u(0.0).map_err(BrepError::from)?;
+        e_rails.push(model.add_edge(bot_verts[i], top_verts[i], Curve::Nurbs(iso), (v0, v1)));
+    }
+
+    let mut e_bot = Vec::with_capacity(4);
+    let mut len_bot = [0.0_f64; 4];
+    let mut e_top = Vec::with_capacity(4);
+    let mut len_top = [0.0_f64; 4];
+    for i in 0..4 {
+        let next = (i + 1) % 4;
+        let d_bot = sub3(bot_pts[next], bot_pts[i]);
+        let l_bot = norm3(d_bot);
+        if !l_bot.is_finite() || l_bot <= 1e-9 {
+            return Err(FeatureError::NonManifold(format!(
+                "helix thread start section edge {i} collapsed (length {l_bot})"
+            )));
+        }
+        len_bot[i] = l_bot;
+        e_bot.push(model.add_edge(
+            bot_verts[i],
+            bot_verts[next],
+            Curve::line(bot_pts[i], d_bot)?,
+            (0.0, l_bot),
+        ));
+
+        let d_top = sub3(top_pts[next], top_pts[i]);
+        let l_top = norm3(d_top);
+        if !l_top.is_finite() || l_top <= 1e-9 {
+            return Err(FeatureError::NonManifold(format!(
+                "helix thread end section edge {i} collapsed (length {l_top})"
+            )));
+        }
+        len_top[i] = l_top;
+        e_top.push(model.add_edge(
+            top_verts[i],
+            top_verts[next],
+            Curve::line(top_pts[i], d_top)?,
+            (0.0, l_top),
+        ));
+    }
+
+    let v_mid = 0.5 * (v0 + v1);
+    let mut c_mid = [0.0_f64; 3];
+    for patch in &patches {
+        let cp = patch.eval(0.0, v_mid).map_err(BrepError::from)?;
+        c_mid = add3(c_mid, scale3(cp, 0.25));
+    }
+
+    for (i, patch) in patches.into_iter().enumerate() {
+        let next = (i + 1) % 4;
+        let p_mid = patch.eval(0.5, v_mid).map_err(BrepError::from)?;
+        let n_mid = patch.normal(0.5, v_mid).map_err(BrepError::from)?;
+        if dot3(n_mid, sub3(p_mid, c_mid)) <= 0.0 {
+            return Err(FeatureError::NonManifold(format!(
+                "helix thread face {i} normal points inward"
+            )));
+        }
+        let _ = model.add_face_with_loops(
+            shell_id,
+            Surface::Nurbs(patch),
+            true,
+            &[
+                (
+                    e_bot[i],
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [0.0, v0],
+                        dir: [1.0 / len_bot[i], 0.0],
+                    }),
+                ),
+                (
+                    e_rails[next],
+                    true,
+                    Some(Curve2d::Line {
+                        origin: [1.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+                (
+                    e_top[i],
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, v1],
+                        dir: [1.0 / len_top[i], 0.0],
+                    }),
+                ),
+                (
+                    e_rails[i],
+                    false,
+                    Some(Curve2d::Line {
+                        origin: [0.0, 0.0],
+                        dir: [0.0, 1.0],
+                    }),
+                ),
+            ],
+            &[],
+        )?;
+    }
+
+    // Bottom end cap at v = v0 (`e_bot` traversed in reverse: 0 -> 3 -> 2 -> 1 -> 0).
+    let c_bot = scale3(
+        add3(add3(bot_pts[0], bot_pts[1]), add3(bot_pts[2], bot_pts[3])),
+        0.25,
+    );
+    let mut c_bot_in = [0.0_f64; 3];
+    for eid in &e_rails {
+        let p_in = model
+            .edges
+            .get(*eid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing rail edge {eid:?}")))?
+            .curve
+            .try_eval(v0 + 0.05 * v_span)?;
+        c_bot_in = add3(c_bot_in, scale3(p_in, 0.25));
+    }
+    let mut n_bot = normalize3(
+        cross3(sub3(bot_pts[3], bot_pts[0]), sub3(bot_pts[2], bot_pts[0])),
+        "helix bottom cap normal",
+    )?;
+    if dot3(n_bot, sub3(c_bot_in, c_bot)) > 0.0 {
+        n_bot = neg3(n_bot);
+    }
+    let u_bot = normalize3(sub3(bot_pts[3], bot_pts[0]), "helix bottom cap u_axis")?;
+    let plane_bot = Surface::plane_with_u(c_bot, n_bot, u_bot)?;
+    let _ = model.add_face_with_loops(
+        shell_id,
+        plane_bot,
+        true,
+        &[
+            (e_bot[3], false, None),
+            (e_bot[2], false, None),
+            (e_bot[1], false, None),
+            (e_bot[0], false, None),
+        ],
+        &[],
+    )?;
+
+    // Top end cap at v = v1 (`e_top` traversed forward: 0 -> 1 -> 2 -> 3 -> 0).
+    let c_top = scale3(
+        add3(add3(top_pts[0], top_pts[1]), add3(top_pts[2], top_pts[3])),
+        0.25,
+    );
+    let mut c_top_in = [0.0_f64; 3];
+    for eid in &e_rails {
+        let p_in = model
+            .edges
+            .get(*eid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing rail edge {eid:?}")))?
+            .curve
+            .try_eval(v1 - 0.05 * v_span)?;
+        c_top_in = add3(c_top_in, scale3(p_in, 0.25));
+    }
+    let mut n_top = normalize3(
+        cross3(sub3(top_pts[1], top_pts[0]), sub3(top_pts[2], top_pts[0])),
+        "helix top cap normal",
+    )?;
+    if dot3(n_top, sub3(c_top_in, c_top)) > 0.0 {
+        n_top = neg3(n_top);
+    }
+    let u_top = normalize3(sub3(top_pts[1], top_pts[0]), "helix top cap u_axis")?;
+    let plane_top = Surface::plane_with_u(c_top, n_top, u_top)?;
+    let _ = model.add_face_with_loops(
+        shell_id,
+        plane_top,
+        true,
+        &[
+            (e_top[0], true, None),
+            (e_top[1], true, None),
+            (e_top[2], true, None),
+            (e_top[3], true, None),
+        ],
+        &[],
+    )?;
+
+    let ks = KernelSolid::new(model, solid_id)?;
     ks.validate()?;
+    let hist = build_generated_history(&ks)?;
     Ok((ks, hist))
+}
+
+fn build_generated_history(solid: &KernelSolid) -> Result<EvolutionHistory, FeatureError> {
+    let mut hist = EvolutionHistory::new();
+    for fid in solid.face_ids() {
+        let sig = FaceSignature::from_model(&solid.model, fid)?;
+        hist.push_face(FaceEvolution {
+            source: TopoTag::from_face(0, fid),
+            kind: EvolutionKind::Generated,
+            results: vec![fid],
+            signature: Some(sig.clone()),
+        });
+        hist.record_face_signature(fid, sig);
+    }
+    for eid in solid.edge_ids() {
+        let sig = EdgeSignature::from_model(&solid.model, 0, eid)?;
+        hist.push_edge(EdgeEvolution {
+            source: TopoTag::from_edge(0, eid),
+            kind: EvolutionKind::Generated,
+            results: vec![eid],
+            signature: Some(sig.clone()),
+        });
+        hist.record_edge_signature(eid, sig);
+    }
+    for vid in solid.vertex_ids() {
+        let sig = VertexSignature::from_model(&solid.model, 0, vid)?;
+        hist.push_vertex(VertexEvolution {
+            source: TopoTag::from_vertex(0, vid),
+            kind: EvolutionKind::Generated,
+            results: vec![vid],
+            signature: Some(sig.clone()),
+        });
+        hist.record_vertex_signature(vid, sig);
+    }
+    Ok(hist)
 }
 
 /// Converts a [`SurfaceExtendSideSpec`] into the kernel [`SurfaceExtendSide`].
@@ -4728,24 +5320,7 @@ pub fn kernel_offset_curved_face(
             };
             kernel_cone(&spec, origin)?
         }
-        Surface::Nurbs(ns) => {
-            // Build a single-face open shell for `face_id`, thicken it by `distance_mm`,
-            // and combine with `body` if `body` is a closed solid, or return the offset open shell.
-            if body.validate().is_err() {
-                build_open_nurbs_face_solid(ns, origin)?
-            } else {
-                let mut work = body.model.clone();
-                let delta_sid =
-                    thicken_open_shell(&mut work, &[face_id], distance_mm, false, 1e-2)?;
-                let delta_ks = KernelSolid::new(work, delta_sid)?;
-                let bool_op = if distance_mm > 0.0 {
-                    BooleanOp::Union
-                } else {
-                    BooleanOp::Difference
-                };
-                kernel_boolean(body, &delta_ks, bool_op)?
-            }
-        }
+        Surface::Nurbs(ns) if body.validate().is_err() => build_open_nurbs_face_solid(ns, origin)?,
         _ => {
             let mut work = body.model.clone();
             let delta_sid = thicken_open_shell(&mut work, &[face_id], distance_mm, false, 1e-2)?;
@@ -6210,6 +6785,327 @@ mod tests {
         let (free_fill, _) = kernel_boundary_surface(None, &spec, OriginFeature::new(11, 0))?;
         free_fill.validate_open_shell()?;
         assert!(!free_fill.face_ids().is_empty());
+        Ok(())
+    }
+
+    fn assert_watertight_no_self_intersection(
+        model: &BrepModel,
+        solid: SolidId,
+        expected_chi: isize,
+    ) -> Result<(cadr::brep::TessellatedMesh, TriangleBvh), Box<dyn std::error::Error>> {
+        let mesh = model.tessellate_solid(solid, TessellationLod::Fine)?;
+        let mut directed: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut undirected = BTreeSet::new();
+        let mut used_verts = BTreeSet::new();
+        for &[a, b, c] in &mesh.welded_triangles {
+            assert!(a != b && b != c && c != a);
+            used_verts.insert(a);
+            used_verts.insert(b);
+            used_verts.insert(c);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                *directed.entry((u, v)).or_insert(0) += 1;
+                undirected.insert(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+        for (&(u, v), &cnt) in &directed {
+            assert_eq!(cnt, 1);
+            assert_eq!(directed.get(&(v, u)).copied().unwrap_or(0), 1);
+        }
+        let chi = (used_verts.len() as isize) - (undirected.len() as isize)
+            + (mesh.welded_triangles.len() as isize);
+        assert_eq!(chi, expected_chi);
+        assert!(mesh.signed_volume() > 0.0);
+
+        let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
+        for (i, &[ia, ib, ic]) in mesh.welded_triangles.iter().enumerate() {
+            let tri_i = [
+                mesh.welded_positions[ia],
+                mesh.welded_positions[ib],
+                mesh.welded_positions[ic],
+            ];
+            let box_i =
+                cadr::brep::BvhAabb::from_triangle(tri_i[0], tri_i[1], tri_i[2]).expanded(1e-7);
+            for j in bvh.aabb_query(&box_i) {
+                if j <= i {
+                    continue;
+                }
+                let [ja, jb, jc] = mesh.welded_triangles[j];
+                if [ia, ib, ic]
+                    .iter()
+                    .any(|v| *v == ja || *v == jb || *v == jc)
+                {
+                    continue;
+                }
+                let tri_j = [
+                    mesh.welded_positions[ja],
+                    mesh.welded_positions[jb],
+                    mesh.welded_positions[jc],
+                ];
+                assert!(
+                    !triangles_intersect_disjoint(&tri_i, &tri_j),
+                    "non-adjacent mesh triangles {i} and {j} self-intersect"
+                );
+            }
+        }
+        Ok((mesh, bvh))
+    }
+
+    fn triangles_intersect_disjoint(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> bool {
+        edge_pierces_triangle(a[0], a[1], b)
+            || edge_pierces_triangle(a[1], a[2], b)
+            || edge_pierces_triangle(a[2], a[0], b)
+            || edge_pierces_triangle(b[0], b[1], a)
+            || edge_pierces_triangle(b[1], b[2], a)
+            || edge_pierces_triangle(b[2], b[0], a)
+    }
+
+    fn edge_pierces_triangle(p: [f64; 3], q: [f64; 3], tri: &[[f64; 3]; 3]) -> bool {
+        let e1 = sub3(tri[1], tri[0]);
+        let e2 = sub3(tri[2], tri[0]);
+        let d = sub3(q, p);
+        let h = cross3(d, e2);
+        let det = dot3(e1, h);
+        if det.abs() <= 1e-12 {
+            return false;
+        }
+        let inv = 1.0 / det;
+        let s = sub3(p, tri[0]);
+        let u = inv * dot3(s, h);
+        if !(0.0..=1.0).contains(&u) {
+            return false;
+        }
+        let qv = cross3(s, e1);
+        let v = inv * dot3(d, qv);
+        if v < 0.0 || u + v > 1.0 {
+            return false;
+        }
+        let t = inv * dot3(e2, qv);
+        (0.0..=1.0).contains(&t)
+    }
+
+    #[test]
+    fn helix_thread_m8_external_vs_internal_fdm_clearance_and_bvh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::spec::{FeatureTargetBody, ThreadClearancePreset};
+
+        let mut ext_spec = HelixThreadSpec {
+            axis_origin_mm: [0.0, 0.0, 0.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            pitch_mm: 1.25,
+            turns: 2.0,
+            major_radius_mm: 4.0,
+            minor_radius_mm: 3.3234,
+            right_handed: true,
+            spine_samples: 0,
+            cut: false,
+            target: FeatureTargetBody::NewBody(BodyId(1)),
+            clearance: ThreadClearancePreset::None,
+        };
+        let (ext_solid, _) = kernel_helix_thread(&ext_spec)?;
+        ext_solid.validate()?;
+        let (ext_mesh, ext_bvh) =
+            assert_watertight_no_self_intersection(&ext_solid.model, ext_solid.solid, 2)?;
+
+        ext_spec.cut = true;
+        ext_spec.clearance = ThreadClearancePreset::FdmStandard;
+        let (int_solid, _) = kernel_helix_thread(&ext_spec)?;
+        int_solid.validate()?;
+        let (int_mesh, int_bvh) =
+            assert_watertight_no_self_intersection(&int_solid.model, int_solid.solid, 2)?;
+
+        let radial_minmax = |pts: &[[f64; 3]]| -> (f64, f64) {
+            let mut r_min = f64::INFINITY;
+            let mut r_max = f64::NEG_INFINITY;
+            for p in pts {
+                let r = p[0].hypot(p[1]);
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+            }
+            (r_min, r_max)
+        };
+        let (r_ext_minor, r_ext_major) = radial_minmax(&ext_mesh.welded_positions);
+        let (r_int_minor, r_int_major) = radial_minmax(&int_mesh.welded_positions);
+        assert!(
+            r_int_minor - r_ext_minor >= 0.199,
+            "expected minor radial clearance >= 0.199, got {}",
+            r_int_minor - r_ext_minor
+        );
+        assert!(
+            r_int_major - r_ext_major >= 0.199,
+            "expected major radial clearance >= 0.199, got {}",
+            r_int_major - r_ext_major
+        );
+
+        let z_min_interior = 0.25 * ext_spec.pitch_mm;
+        let z_max_interior = ext_spec.pitch_mm * ext_spec.turns - 0.25 * ext_spec.pitch_mm;
+        let mut min_crest_bvh_dist = f64::INFINITY;
+        let mut checked_crest = 0usize;
+        for &p in &ext_mesh.welded_positions {
+            if p[2] >= z_min_interior
+                && p[2] <= z_max_interior
+                && p[0].hypot(p[1]) >= r_ext_major - 1e-4
+                && let Some(cp) = int_bvh.point_distance_sq(p)
+            {
+                min_crest_bvh_dist = min_crest_bvh_dist.min(cp.distance_sq.sqrt());
+                checked_crest += 1;
+            }
+        }
+        assert!(checked_crest > 0);
+        // Nearest 3D Euclidean distance from the external crest corner to the 60-deg internal flank
+        // is `radial_clr * sin(30°) + (axial_clr / 2) * cos(30°)` = 0.200 * 0.5 + 0.075 * sqrt(3)/2.
+        let expected_flank_clr = 0.200 * 0.5 + (0.150 * 0.5) * 3.0_f64.sqrt() * 0.5;
+        assert!(
+            (min_crest_bvh_dist - expected_flank_clr).abs() < 3e-3,
+            "TriangleBvh minimum crest-to-flank clearance {min_crest_bvh_dist} does not match expected {expected_flank_clr:.5} mm"
+        );
+
+        let (e1, e2) = orthonormal_basis_from_normal(ext_spec.axis_dir)?;
+        let mut min_ray_radial_clr = f64::INFINITY;
+        let mut min_ray_minor_clr = f64::INFINITY;
+        let mut ray_pairs = 0usize;
+        for step in 2..14 {
+            let frac = (step as f64) / 16.0;
+            let theta = TAU * ext_spec.turns * frac;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let dir = [
+                cos_t * e1[0] + sin_t * e2[0],
+                cos_t * e1[1] + sin_t * e2[1],
+                cos_t * e1[2] + sin_t * e2[2],
+            ];
+            let z = ext_spec.pitch_mm * ext_spec.turns * frac;
+            let eh = ext_bvh.ray_intersect_all([0.0, 0.0, z], dir, 0.0, 10.0, 1e-6, 1e-6);
+            let ih = int_bvh.ray_intersect_all([0.0, 0.0, z], dir, 0.0, 10.0, 1e-6, 1e-6);
+            if let (Some(ext_out), Some(int_out)) = (
+                eh.iter().map(|h| h.t).max_by(f64::total_cmp),
+                ih.iter().map(|h| h.t).max_by(f64::total_cmp),
+            ) {
+                min_ray_radial_clr = min_ray_radial_clr.min(int_out - ext_out);
+                if let (Some(ext_in), Some(int_in)) = (
+                    eh.iter().map(|h| h.t).min_by(f64::total_cmp),
+                    ih.iter().map(|h| h.t).min_by(f64::total_cmp),
+                ) {
+                    min_ray_minor_clr = min_ray_minor_clr.min(int_in - ext_in);
+                }
+                ray_pairs += 1;
+            }
+        }
+        assert!(ray_pairs > 0);
+        assert!(
+            (min_ray_radial_clr - 0.200).abs() < 3e-3,
+            "TriangleBvh minimum radial major ray clearance {min_ray_radial_clr} does not match 0.200 mm"
+        );
+        assert!(
+            (min_ray_minor_clr - 0.200).abs() < 3e-3,
+            "TriangleBvh minimum radial minor ray clearance {min_ray_minor_clr} does not match 0.200 mm"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn teardrop_horizontal_hole_exact_volume_and_watertight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sq = ProfileLoop2d::polygon(&[[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]])?;
+        let blk_prof = Profile2d::xy(sq, Vec::new())?;
+        let (block, _) = kernel_extrude(
+            &blk_prof,
+            ExtrudeConfig::new(30.0, false, OriginFeature::new(1, 0)),
+        )?;
+
+        let (out, _) = kernel_teardrop_hole(
+            &block,
+            [0.0, 15.0, 15.0],
+            [1.0, 0.0, 0.0],
+            10.0,
+            None,
+            45.0,
+            [0.0, 0.0, 1.0],
+            OriginFeature::new(2, 0),
+        )?;
+        out.validate()?;
+        let topo = out.model.check_manifold_and_euler(out.solid)?;
+        assert_eq!(topo.genus, 1);
+        assert_eq!(topo.euler_characteristic, 0);
+
+        let (mesh, _) = assert_watertight_no_self_intersection(&out.model, out.solid, 0)?;
+        let z_peak = mesh
+            .welded_positions
+            .iter()
+            .filter(|p| (p[1] - 15.0).abs() < 0.05 && p[2] > 15.0 && p[2] < 29.0)
+            .map(|p| p[2])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected_z_peak = 15.0 + 5.0 * 2.0_f64.sqrt();
+        assert!(
+            (z_peak - expected_z_peak).abs() < 1e-2,
+            "expected teardrop peak at z={expected_z_peak}, got {z_peak}"
+        );
+
+        let r = 5.0_f64;
+        let expected_removed = 30.0 * r * r * (0.75 * PI + 1.0);
+        let actual_removed = 30.0 * 30.0 * 30.0 - out.mass_properties(1.0)?.volume;
+        assert!(
+            (actual_removed - expected_removed).abs() < 1e-2,
+            "teardrop removed volume {actual_removed} differs from analytical {expected_removed}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_profile_along_chain_multisegment_square_solid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use cadr::brep::PathSegment3d;
+
+        let sq = ProfileLoop2d::polygon(&[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])?;
+        let profile = Profile2d::xy(sq, Vec::new())?;
+
+        let chain = PathChain::new(vec![
+            PathSegment3d::Sketch2d {
+                segment: ProfileSegment2d::Line {
+                    start: [0.0, 0.0],
+                    end: [20.0, 0.0],
+                },
+                plane_origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            PathSegment3d::Sketch2d {
+                segment: ProfileSegment2d::Arc {
+                    center: [20.0, 10.0],
+                    radius: 10.0,
+                    start_angle: -FRAC_PI_2,
+                    sweep: FRAC_PI_2,
+                },
+                plane_origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            PathSegment3d::Sketch2d {
+                segment: ProfileSegment2d::Line {
+                    start: [30.0, 10.0],
+                    end: [30.0, 25.0],
+                },
+                plane_origin: [0.0, 0.0, 0.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+        ])?;
+
+        let mut model = BrepModel::new();
+        let (solid_id, hist) = kernel_sweep_profile_along_chain(&mut model, &profile, &chain, 16)?;
+        assert!(!hist.faces.is_empty());
+        let ks = KernelSolid::new(model, solid_id)?;
+        ks.validate()?;
+        let topo = ks.model.check_manifold_and_euler(ks.solid)?;
+        assert_eq!(topo.euler_characteristic, 2);
+        assert_eq!(topo.genus, 0);
+
+        let props = ks.mass_properties(1.0)?;
+        let expected_vol = 4.0 * (20.0 + 5.0 * PI + 15.0);
+        let rel_err = (props.volume - expected_vol).abs() / expected_vol;
+        assert!(
+            rel_err < 0.01,
+            "multisegment chain sweep volume rel_err={rel_err} (got {}, expected {expected_vol})",
+            props.volume
+        );
         Ok(())
     }
 }

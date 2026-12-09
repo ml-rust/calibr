@@ -1,11 +1,14 @@
 //! Parametric feature-tree evaluation engine with configuration resolution and deterministic parallelism.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cadr::brep::{
-    BooleanOp, EvolutionHistory, ExtrudeConfig, FaceId, HoleKind, HoleSpec, MassProperties,
-    OriginFeature, Profile2d, ProfileLoop2d, RevolveConfig,
+    BooleanOp, BrepError, EvolutionHistory, ExtrudeConfig, FaceId, HoleKind, HoleSpec,
+    MassProperties, OriginFeature, PathChain, PathSegment3d, Profile2d, ProfileLoop2d,
+    ProfileSegment2d, RevolveConfig,
 };
+use cadr::nurbs::NurbsCurve2d;
 use calibr_model::{
     BodyId, CheckpointKey, ConfigId, ContentHash, CstDocument, FamilyTable, FeatureDag,
     FeatureDecl, FeatureId, ModelStore, ResolvedModelState, RollbackCursor,
@@ -22,10 +25,11 @@ use crate::kernel::{
     HistoryRoleKind, KernelSolid, KernelTransform, enrich_step_history, hash_mass_properties,
     kernel_boolean, kernel_boolean_multi, kernel_boundary_surface, kernel_chamfer,
     kernel_combine_mass, kernel_cone, kernel_draft, kernel_extrude, kernel_extrude_drafted,
-    kernel_fillet, kernel_helix_thread, kernel_hole, kernel_loft_surface, kernel_nurbs_loft,
-    kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve, kernel_rib,
-    kernel_shell, kernel_sphere, kernel_surface_extend, kernel_surface_knit, kernel_surface_trim,
-    kernel_sweep_surface, kernel_text3d, kernel_thicken, kernel_torus, kernel_variable_fillet,
+    kernel_far_side_seat, kernel_fillet, kernel_helix_thread, kernel_hole, kernel_loft_surface,
+    kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve,
+    kernel_rib, kernel_shell, kernel_sphere, kernel_surface_extend, kernel_surface_knit,
+    kernel_surface_trim, kernel_sweep_profile_chain_solid, kernel_sweep_surface,
+    kernel_teardrop_hole, kernel_text3d, kernel_thicken, kernel_torus, kernel_variable_fillet,
     kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section, shift_profile_along_normal,
     transform_solid,
 };
@@ -40,10 +44,10 @@ use crate::spec::{
     DatumPointSource, DatumPointSpec, DraftSpec, DropToWorkplaneSpec, EdgeSelection, EdgeSelector,
     ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp,
     GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, LoftSurfaceSpec, MirrorOp,
-    NurbsLoftFeatureSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource, RevolveOp,
-    RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec, ShellSpec,
-    SketchPlaneSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec,
-    ThickenSpec, VariableFilletSpec, parse_feature_op,
+    NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
+    RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
+    ShellSpec, SketchPlaneSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec,
+    SweepSurfaceSpec, ThickenSpec, VariableFilletSpec, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -1778,38 +1782,106 @@ fn eval_hole_feature(
     };
 
     let mut tapped_meta: Option<TappedHoleMetadata> = None;
-    let kind = match h.kind {
+    let (bore_diameter_mm, front_seat_depth_mm, is_blind) = match h.kind {
         HoleKindSpec::Simple {
             diameter_mm,
             depth_mm,
-            tip_angle_rad,
-        } => HoleKind::Simple {
-            diameter: diameter_mm,
-            depth: depth_mm,
-            tip_angle: tip_angle_rad,
-        },
+            ..
+        } => (diameter_mm, 0.0, depth_mm.is_some()),
         HoleKindSpec::Counterbore {
             diameter_mm,
             depth_mm,
-            cbore_diameter_mm,
             cbore_depth_mm,
-        } => HoleKind::Counterbore {
-            diameter: diameter_mm,
-            depth: depth_mm,
-            cbore_diameter: cbore_diameter_mm,
-            cbore_depth: cbore_depth_mm,
-        },
+            ..
+        } => (diameter_mm, cbore_depth_mm.max(0.0), depth_mm.is_some()),
         HoleKindSpec::Countersink {
             diameter_mm,
             depth_mm,
             csink_diameter_mm,
             csink_angle_rad,
-        } => HoleKind::Countersink {
-            diameter: diameter_mm,
-            depth: depth_mm,
-            csink_diameter: csink_diameter_mm,
-            csink_angle: csink_angle_rad,
-        },
+        } => {
+            let half_tan = (0.5 * csink_angle_rad).tan();
+            let front = if half_tan.is_finite() && half_tan > 1e-6 {
+                (0.5 * (csink_diameter_mm - diameter_mm) / half_tan).max(0.0)
+            } else {
+                0.0
+            };
+            (diameter_mm, front, depth_mm.is_some())
+        }
+        HoleKindSpec::Tapped {
+            minor_diameter_mm,
+            depth_mm,
+            ..
+        } => (minor_diameter_mm, 0.0, depth_mm.is_some()),
+        HoleKindSpec::Teardrop {
+            diameter_mm,
+            depth_mm,
+            ..
+        } => (diameter_mm, 0.0, depth_mm.is_some()),
+    };
+
+    if h.far_side_seat.is_some() && is_blind {
+        return Err(FeatureError::InvalidParameter(format!(
+            "hole {fid} cannot specify a far_side_seat on a blind hole"
+        )));
+    }
+
+    let (out_solid, hist) = match h.kind {
+        HoleKindSpec::Simple {
+            diameter_mm,
+            depth_mm,
+            tip_angle_rad,
+        } => kernel_hole(
+            &base.solid,
+            HoleSpec::new(
+                entry_point,
+                direction,
+                HoleKind::Simple {
+                    diameter: diameter_mm,
+                    depth: depth_mm,
+                    tip_angle: tip_angle_rad,
+                },
+                origin,
+            ),
+        )?,
+        HoleKindSpec::Counterbore {
+            diameter_mm,
+            depth_mm,
+            cbore_diameter_mm,
+            cbore_depth_mm,
+        } => kernel_hole(
+            &base.solid,
+            HoleSpec::new(
+                entry_point,
+                direction,
+                HoleKind::Counterbore {
+                    diameter: diameter_mm,
+                    depth: depth_mm,
+                    cbore_diameter: cbore_diameter_mm,
+                    cbore_depth: cbore_depth_mm,
+                },
+                origin,
+            ),
+        )?,
+        HoleKindSpec::Countersink {
+            diameter_mm,
+            depth_mm,
+            csink_diameter_mm,
+            csink_angle_rad,
+        } => kernel_hole(
+            &base.solid,
+            HoleSpec::new(
+                entry_point,
+                direction,
+                HoleKind::Countersink {
+                    diameter: diameter_mm,
+                    depth: depth_mm,
+                    csink_diameter: csink_diameter_mm,
+                    csink_angle: csink_angle_rad,
+                },
+                origin,
+            ),
+        )?,
         HoleKindSpec::Tapped {
             pitch_mm,
             minor_diameter_mm,
@@ -1833,25 +1905,93 @@ fn eval_hole_feature(
                 entry_point_mm: entry_point,
                 direction,
             });
-            HoleKind::Simple {
-                diameter: minor_diameter_mm,
-                depth: depth_mm,
-                tip_angle: None,
-            }
+            kernel_hole(
+                &base.solid,
+                HoleSpec::new(
+                    entry_point,
+                    direction,
+                    HoleKind::Simple {
+                        diameter: minor_diameter_mm,
+                        depth: depth_mm,
+                        tip_angle: None,
+                    },
+                    origin,
+                ),
+            )?
         }
+        HoleKindSpec::Teardrop {
+            diameter_mm,
+            depth_mm,
+            overhang_angle_deg,
+            up_axis,
+        } => kernel_teardrop_hole(
+            &base.solid,
+            entry_point,
+            direction,
+            diameter_mm,
+            depth_mm,
+            overhang_angle_deg,
+            up_axis,
+            origin,
+        )?,
     };
 
-    let spec = HoleSpec::new(entry_point, direction, kind, origin);
-    let (out_solid, hist) = kernel_hole(&base.solid, spec)?;
-    let mut output = finalize_single_body_edit(
-        fid,
-        h.target_body,
-        base,
-        out_solid,
-        hist,
-        origin,
-        HistoryRoleKind::Boolean,
-    )?;
+    let mut output = if let Some(seat) = h.far_side_seat {
+        let mut hist_1 = hist;
+        enrich_step_history(
+            Some((&base.solid, &base.history)),
+            None,
+            &out_solid,
+            origin,
+            HistoryRoleKind::Boolean,
+            &mut hist_1,
+        )?;
+        let mut mid_chain = base.history.clone();
+        mid_chain.push(hist_1.clone());
+
+        let step_origin = OriginFeature::new(origin.feature_id, origin.step.saturating_add(1));
+        let (final_solid, mut hist_2) = kernel_far_side_seat(
+            &base.solid,
+            &out_solid,
+            entry_point,
+            direction,
+            bore_diameter_mm,
+            front_seat_depth_mm,
+            seat,
+            step_origin,
+        )?;
+        enrich_step_history(
+            Some((&out_solid, &mid_chain)),
+            None,
+            &final_solid,
+            step_origin,
+            HistoryRoleKind::Boolean,
+            &mut hist_2,
+        )?;
+        let mut next_chain = mid_chain;
+        next_chain.push(hist_2.clone());
+        EvalOutput {
+            updated_bodies: vec![UpdatedBody {
+                id: h.target_body,
+                name: None,
+                role: None,
+                solid: final_solid,
+                history: next_chain,
+            }],
+            emitted_histories: vec![hist_1, hist_2],
+            ..EvalOutput::empty(fid)
+        }
+    } else {
+        finalize_single_body_edit(
+            fid,
+            h.target_body,
+            base,
+            out_solid,
+            hist,
+            origin,
+            HistoryRoleKind::Boolean,
+        )?
+    };
     if let Some(meta) = tapped_meta {
         output.emitted_tapped_hole = Some((h.target_body, meta));
     }
@@ -1991,26 +2131,54 @@ fn eval_nurbs_sweep_feature(
     ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
-    let resolved_spec;
-    let effective = if let Some(sketch_name) = &sw.profile_sketch {
-        let prof = resolve_profile(
-            &ProfileSource::Sketch {
-                name: sketch_name.clone(),
-                region_index: 0,
-            },
+    let (tool_solid, mut tool_hist) = if !sw.path_sketches.is_empty() {
+        let profile = if let Some(sketch_name) = &sw.profile_sketch {
+            resolve_profile(
+                &ProfileSource::Sketch {
+                    name: sketch_name.clone(),
+                    region_index: 0,
+                },
+                ctx.sketch_registry,
+                ctx.sketches,
+                ctx.datums,
+            )?
+        } else {
+            nurbs_section_to_profile2d(&sw.profile)?
+        };
+        let spine = build_path_chain_from_sketches(
+            &sw.path_sketches,
             ctx.sketch_registry,
             ctx.sketches,
             ctx.datums,
         )?;
-        let section = profile2d_to_nurbs_section(&prof, true)?;
-        let mut cloned = sw.clone();
-        cloned.profile = section;
-        resolved_spec = cloned;
-        &resolved_spec
+        if sw.closed_spine && !spine.is_closed() {
+            return Err(FeatureError::InvalidParameter(format!(
+                "nurbs_sweep {fid} closed_spine=true but lifted path_sketches chain is open"
+            )));
+        }
+        kernel_sweep_profile_chain_solid(&profile, &spine, sw.spine_samples)?
     } else {
-        sw
+        let resolved_spec;
+        let effective = if let Some(sketch_name) = &sw.profile_sketch {
+            let prof = resolve_profile(
+                &ProfileSource::Sketch {
+                    name: sketch_name.clone(),
+                    region_index: 0,
+                },
+                ctx.sketch_registry,
+                ctx.sketches,
+                ctx.datums,
+            )?;
+            let section = profile2d_to_nurbs_section(&prof, true)?;
+            let mut cloned = sw.clone();
+            cloned.profile = section;
+            resolved_spec = cloned;
+            &resolved_spec
+        } else {
+            sw
+        };
+        kernel_nurbs_sweep(effective)?
     };
-    let (tool_solid, mut tool_hist) = kernel_nurbs_sweep(effective)?;
     enrich_step_history(
         None,
         None,
@@ -2029,6 +2197,345 @@ fn eval_nurbs_sweep_feature(
         tool_hist,
         ctx.slots,
     )
+}
+
+fn nurbs_section_to_profile2d(spec: &NurbsSectionSpec) -> Result<Profile2d, FeatureError> {
+    match spec {
+        NurbsSectionSpec::Circle {
+            center_mm,
+            u_axis,
+            v_axis,
+            radius_mm,
+        } => {
+            if !radius_mm.is_finite() || *radius_mm <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "sweep circle radius_mm must be finite and positive, got {radius_mm}"
+                )));
+            }
+            let loop_2d = ProfileLoop2d::circle([center_mm[0], center_mm[1]], *radius_mm)?;
+            Ok(Profile2d::new(
+                [0.0, 0.0, 0.0],
+                *u_axis,
+                *v_axis,
+                loop_2d,
+                Vec::new(),
+            )?)
+        }
+        NurbsSectionSpec::Points { points_mm, .. } => {
+            if points_mm.len() < 3 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "sweep profile requires at least 3 points, got {}",
+                    points_mm.len()
+                )));
+            }
+            for &p in points_mm {
+                if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                    return Err(FeatureError::InvalidParameter(
+                        "sweep profile point contains non-finite coordinates".to_string(),
+                    ));
+                }
+            }
+            let mut pts2: Vec<[f64; 2]> = points_mm.iter().map(|p| [p[0], p[1]]).collect();
+            if pts2.len() > 3
+                && (pts2[0][0] - pts2[pts2.len() - 1][0])
+                    .hypot(pts2[0][1] - pts2[pts2.len() - 1][1])
+                    <= 1e-7
+            {
+                pts2.pop();
+            }
+            let mut area2 = 0.0;
+            for i in 0..pts2.len() {
+                let a = pts2[i];
+                let b = pts2[(i + 1) % pts2.len()];
+                area2 += a[0] * b[1] - b[0] * a[1];
+            }
+            if area2 < 0.0 {
+                pts2.reverse();
+            }
+            let outer = ProfileLoop2d::polygon(&pts2)?;
+            Ok(Profile2d::xy(outer, Vec::new())?)
+        }
+    }
+}
+
+fn build_path_chain_from_sketches(
+    path_sketches: &[String],
+    sketch_registry: &BTreeMap<String, ProfileSource>,
+    sketches: &BTreeMap<String, Sketch2d>,
+    datums: &DatumRegistry,
+) -> Result<PathChain, FeatureError> {
+    let mut raw_segments: Vec<PathSegment3d> = Vec::new();
+    for sketch_name in path_sketches {
+        if let Some(sk) = sketches.get(sketch_name) {
+            let plane = sk.plane;
+            let mut count = 0usize;
+            for seg in sk.segments.values() {
+                if seg.is_construction {
+                    continue;
+                }
+                for pseg in sketch_kind_to_profile_segments(&seg.kind)? {
+                    raw_segments.push(PathSegment3d::Sketch2d {
+                        segment: pseg,
+                        plane_origin: plane.origin,
+                        u_axis: plane.u_axis,
+                        v_axis: plane.v_axis,
+                    });
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "path sketch `{sketch_name}` contains no non-construction segments"
+                )));
+            }
+        } else if sketch_registry.contains_key(sketch_name) {
+            let prof = resolve_profile(
+                &ProfileSource::Sketch {
+                    name: sketch_name.clone(),
+                    region_index: 0,
+                },
+                sketch_registry,
+                sketches,
+                datums,
+            )?;
+            for pseg in prof.outer.segments {
+                raw_segments.push(PathSegment3d::Sketch2d {
+                    segment: pseg,
+                    plane_origin: prof.plane_origin,
+                    u_axis: prof.u_axis,
+                    v_axis: prof.v_axis,
+                });
+            }
+        } else {
+            return Err(FeatureError::MissingSketch(sketch_name.clone()));
+        }
+    }
+
+    if raw_segments.len() >= 2 {
+        let (s0, e0) = path_sketch_segment_endpoints(&raw_segments[0])?;
+        let (s1, e1) = path_sketch_segment_endpoints(&raw_segments[1])?;
+        let d0_fwd = dist3(e0, s1).min(dist3(e0, e1));
+        let d0_rev = dist3(s0, s1).min(dist3(s0, e1));
+        if d0_fwd > 1e-5 && d0_rev <= 1e-5 {
+            flip_path_sketch_segment(&mut raw_segments[0]);
+        }
+    }
+
+    for i in 1..raw_segments.len() {
+        let (_, prev_end) = path_sketch_segment_endpoints(&raw_segments[i - 1])?;
+        let (cur_start, cur_end) = path_sketch_segment_endpoints(&raw_segments[i])?;
+        if dist3(cur_start, prev_end) > 1e-5 && dist3(cur_end, prev_end) <= 1e-5 {
+            flip_path_sketch_segment(&mut raw_segments[i]);
+        }
+    }
+
+    Ok(PathChain::new(raw_segments)?)
+}
+
+fn sketch_kind_to_profile_segments(
+    kind: &SketchSegmentKind,
+) -> Result<Vec<ProfileSegment2d>, FeatureError> {
+    kind.validate()?;
+    match kind {
+        SketchSegmentKind::Line { start, end } => Ok(vec![ProfileSegment2d::Line {
+            start: *start,
+            end: *end,
+        }]),
+        SketchSegmentKind::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => Ok(vec![ProfileSegment2d::Arc {
+            center: *center,
+            radius: *radius,
+            start_angle: *start_angle,
+            sweep: *sweep,
+        }]),
+        SketchSegmentKind::Circle { center, radius } => Ok(vec![ProfileSegment2d::Circle {
+            center: *center,
+            radius: *radius,
+            ccw: true,
+        }]),
+        SketchSegmentKind::Nurbs(nc) => Ok(vec![ProfileSegment2d::Nurbs(nc.clone())]),
+        SketchSegmentKind::Ellipse {
+            center,
+            major_end,
+            minor_radius,
+        } => {
+            let dx = major_end[0] - center[0];
+            let dy = major_end[1] - center[1];
+            let a = dx.hypot(dy);
+            let u_hat = [dx / a, dy / a];
+            let v_hat = [-u_hat[1], u_hat[0]];
+            let b = *minor_radius;
+            let w = FRAC_1_SQRT_2;
+            let local_pts: [([f64; 2], f64); 9] = [
+                ([a, 0.0], 1.0),
+                ([a, b], w),
+                ([0.0, b], 1.0),
+                ([-a, b], w),
+                ([-a, 0.0], 1.0),
+                ([-a, -b], w),
+                ([0.0, -b], 1.0),
+                ([a, -b], w),
+                ([a, 0.0], 1.0),
+            ];
+            let mut ctrl_pts = Vec::with_capacity(9);
+            for ([lx, ly], wt) in local_pts {
+                let px = center[0] + lx * u_hat[0] + ly * v_hat[0];
+                let py = center[1] + lx * u_hat[1] + ly * v_hat[1];
+                ctrl_pts.push([px * wt, py * wt, wt]);
+            }
+            let knots = vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ];
+            let nc = NurbsCurve2d::new(2, knots, ctrl_pts).map_err(BrepError::from)?;
+            Ok(vec![ProfileSegment2d::Nurbs(nc)])
+        }
+        SketchSegmentKind::Slot {
+            center_a,
+            center_b,
+            radius,
+        } => {
+            let dx = center_b[0] - center_a[0];
+            let dy = center_b[1] - center_a[1];
+            let len = dx.hypot(dy);
+            let ux = dx / len;
+            let uy = dy / len;
+            let nr = [uy, -ux];
+            let nl = [-uy, ux];
+            let theta = uy.atan2(ux);
+            let a_right = [center_a[0] + radius * nr[0], center_a[1] + radius * nr[1]];
+            let b_right = [center_b[0] + radius * nr[0], center_b[1] + radius * nr[1]];
+            let b_left = [center_b[0] + radius * nl[0], center_b[1] + radius * nl[1]];
+            let a_left = [center_a[0] + radius * nl[0], center_a[1] + radius * nl[1]];
+            Ok(vec![
+                ProfileSegment2d::Line {
+                    start: a_right,
+                    end: b_right,
+                },
+                ProfileSegment2d::Arc {
+                    center: *center_b,
+                    radius: *radius,
+                    start_angle: theta - FRAC_PI_2,
+                    sweep: PI,
+                },
+                ProfileSegment2d::Line {
+                    start: b_left,
+                    end: a_left,
+                },
+                ProfileSegment2d::Arc {
+                    center: *center_a,
+                    radius: *radius,
+                    start_angle: theta + FRAC_PI_2,
+                    sweep: PI,
+                },
+            ])
+        }
+        SketchSegmentKind::Polygon {
+            center,
+            radius,
+            sides,
+            rotation,
+        } => {
+            let n = *sides as usize;
+            let mut verts = Vec::with_capacity(n);
+            for k in 0..n {
+                let ang = rotation + (k as f64) * TAU / (n as f64);
+                let (s, c) = ang.sin_cos();
+                verts.push([center[0] + radius * c, center[1] + radius * s]);
+            }
+            let mut segs = Vec::with_capacity(n);
+            for k in 0..n {
+                segs.push(ProfileSegment2d::Line {
+                    start: verts[k],
+                    end: verts[(k + 1) % n],
+                });
+            }
+            Ok(segs)
+        }
+    }
+}
+
+fn path_sketch_segment_endpoints(
+    seg: &PathSegment3d,
+) -> Result<([f64; 3], [f64; 3]), FeatureError> {
+    match seg {
+        PathSegment3d::Sketch2d {
+            segment,
+            plane_origin,
+            u_axis,
+            v_axis,
+        } => {
+            let (d0, d1) = segment.domain();
+            let uv0 = segment.eval(d0)?;
+            let uv1 = segment.eval(d1)?;
+            let lift = |uv: [f64; 2]| -> [f64; 3] {
+                [
+                    plane_origin[0] + uv[0] * u_axis[0] + uv[1] * v_axis[0],
+                    plane_origin[1] + uv[0] * u_axis[1] + uv[1] * v_axis[1],
+                    plane_origin[2] + uv[0] * u_axis[2] + uv[1] * v_axis[2],
+                ]
+            };
+            Ok((lift(uv0), lift(uv1)))
+        }
+        PathSegment3d::Curve {
+            curve,
+            t_range,
+            sense,
+        } => {
+            let p0 = curve.try_eval(t_range.0)?;
+            let p1 = curve.try_eval(t_range.1)?;
+            Ok(if *sense { (p0, p1) } else { (p1, p0) })
+        }
+    }
+}
+
+fn flip_path_sketch_segment(seg: &mut PathSegment3d) {
+    if let PathSegment3d::Sketch2d { segment, .. } = seg {
+        *segment = match std::mem::replace(
+            segment,
+            ProfileSegment2d::Line {
+                start: [0.0, 0.0],
+                end: [1.0, 0.0],
+            },
+        ) {
+            ProfileSegment2d::Line { start, end } => ProfileSegment2d::Line {
+                start: end,
+                end: start,
+            },
+            ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle: start_angle + sweep,
+                sweep: -sweep,
+            },
+            ProfileSegment2d::Circle {
+                center,
+                radius,
+                ccw,
+            } => ProfileSegment2d::Circle {
+                center,
+                radius,
+                ccw: !ccw,
+            },
+            ProfileSegment2d::Nurbs(nc) => ProfileSegment2d::Nurbs(nc.reverse()),
+        };
+    }
+}
+
+#[inline]
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 fn eval_nurbs_loft_feature(
@@ -3732,6 +4239,183 @@ mod tests {
             (solid_body.mass.volume - 500.0).abs() < 5.0,
             "expected thickened extended panel volume ~500 mm^3, got {}",
             solid_body.mass.volume
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn far_side_counterbore_through_hole_exact_volume_and_watertight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use cadr::brep::{TessellationLod, TriangleBvh};
+
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Plate\"\n",
+            "body 2 \"CsinkPlate\"\n",
+            "feature 1 box \"PlateBox\" body=1 {\n",
+            "    width = 40 mm\n",
+            "    depth = 40 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 2 hole \"FarCbore\" body=1 deps=1 {\n",
+            "    on_face = face:1:0:cap_end:0\n",
+            "    diameter = 8 mm\n",
+            "    far_side_counterbore = \"[14 mm, 5 mm]\"\n",
+            "}\n",
+            "feature 3 box \"PlateBox2\" body=2 {\n",
+            "    width = 40 mm\n",
+            "    depth = 40 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 4 hole \"FarCsink\" body=2 deps=3 {\n",
+            "    on_face = face:3:0:cap_end:0\n",
+            "    diameter = 8 mm\n",
+            "    far_side_countersink = \"[14 mm, 90 deg]\"\n",
+            "}\n",
+        );
+
+        let doc = CstDocument::parse(src)?;
+        let sketches = BTreeMap::new();
+        let cfg = EvaluatorConfig::default();
+        let eval = evaluate_document(&doc, None, &sketches, &cfg)?;
+
+        let plate = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+        let topo1 = plate
+            .solid
+            .model
+            .check_manifold_and_euler(plate.solid.solid)?;
+        assert_eq!(topo1.euler_characteristic, 0);
+        assert_eq!(topo1.genus, 1);
+
+        let expected_removed_cbore = PI * 16.0 * 20.0 + PI * (49.0 - 16.0) * 5.0;
+        let actual_removed_cbore = 40.0 * 40.0 * 20.0 - plate.mass.volume;
+        assert!(
+            (actual_removed_cbore - expected_removed_cbore).abs() < 1e-2,
+            "far-side counterbore removed volume {actual_removed_cbore} differs from analytical {expected_removed_cbore}"
+        );
+
+        // Verify counterbore enlargement lies at exit side (z = 2.5) rather than entry side (z = 17.5).
+        let mesh = plate
+            .solid
+            .model
+            .tessellate_solid(plate.solid.solid, TessellationLod::Fine)?;
+        let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
+        let hit_exit = bvh
+            .ray_intersect([20.0, 20.0, 2.5], [1.0, 0.0, 0.0], 0.0, 19.5)
+            .ok_or("missing radial hit inside far-side counterbore")?;
+        let hit_entry = bvh
+            .ray_intersect([20.0, 20.0, 17.5], [1.0, 0.0, 0.0], 0.0, 19.5)
+            .ok_or("missing radial hit inside main bore")?;
+        assert!(
+            (hit_exit.t - 7.0).abs() < 1e-2,
+            "exit radius got {}",
+            hit_exit.t
+        );
+        assert!(
+            (hit_entry.t - 4.0).abs() < 1e-2,
+            "entry radius got {}",
+            hit_entry.t
+        );
+
+        let csink_plate = eval.bodies.get(&BodyId(2)).ok_or("missing body 2")?;
+        let topo2 = csink_plate
+            .solid
+            .model
+            .check_manifold_and_euler(csink_plate.solid.solid)?;
+        assert_eq!(topo2.euler_characteristic, 0);
+        assert_eq!(topo2.genus, 1);
+        let expected_removed_csink = PI * 16.0 * 20.0 + PI * 45.0;
+        let actual_removed_csink = 40.0 * 40.0 * 20.0 - csink_plate.mass.volume;
+        assert!(
+            (actual_removed_csink - expected_removed_csink).abs() < 1e-2,
+            "far-side countersink removed volume {actual_removed_csink} differs from analytical {expected_removed_csink}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_document_teardrop_hole_and_path_sketches_sweep()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use calibr_sketch::SketchPlane;
+
+        let mut sketches = BTreeMap::new();
+        let mut sq = Sketch2d::xy();
+        sq.add_line([-1.5, -1.5], [1.5, -1.5], true, false)?;
+        sq.add_line([1.5, -1.5], [1.5, 1.5], true, false)?;
+        sq.add_line([1.5, 1.5], [-1.5, 1.5], true, false)?;
+        sq.add_line([-1.5, 1.5], [-1.5, -1.5], true, false)?;
+        sketches.insert("SqProf".to_string(), sq);
+
+        let mut leg_xy = Sketch2d::xy();
+        leg_xy.add_line([0.0, 0.0], [20.0, 0.0], true, false)?;
+        leg_xy.add_arc([20.0, 10.0], 10.0, -FRAC_PI_2, FRAC_PI_2, true, false)?;
+        sketches.insert("LegXY".to_string(), leg_xy);
+
+        let plane_up =
+            SketchPlane::from_origin_axes([30.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])?;
+        let mut leg_up = Sketch2d::new(plane_up);
+        leg_up.add_line([0.0, 0.0], [0.0, 15.0], true, false)?;
+        sketches.insert("LegUp".to_string(), leg_up);
+
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Bracket\"\n",
+            "body 2 \"Pipe\"\n",
+            "feature 1 box \"Block\" body=1 {\n",
+            "    width = 30 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 30 mm\n",
+            "}\n",
+            "feature 2 hole \"HorizTeardrop\" body=1 deps=1 {\n",
+            "    entry_point = [0 mm, 15 mm, 15 mm]\n",
+            "    direction = [1, 0, 0]\n",
+            "    kind = \"teardrop\"\n",
+            "    diameter = 10 mm\n",
+            "    overhang_angle_deg = 45 deg\n",
+            "    up_axis = [0, 0, 1]\n",
+            "}\n",
+            "feature 3 nurbs_sweep \"ChainRail\" body=2 {\n",
+            "    profile_sketch = \"SqProf\"\n",
+            "    path_sketches = \"[LegXY, LegUp]\"\n",
+            "    spine_samples = 16\n",
+            "}\n",
+        );
+
+        let doc = CstDocument::parse(src)?;
+        let cfg = EvaluatorConfig::default();
+        let eval = evaluate_document(&doc, None, &sketches, &cfg)?;
+
+        let bracket = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+        let topo_b = bracket
+            .solid
+            .model
+            .check_manifold_and_euler(bracket.solid.solid)?;
+        assert_eq!(topo_b.euler_characteristic, 0);
+        assert_eq!(topo_b.genus, 1);
+        let removed = 30.0 * 30.0 * 30.0 - bracket.mass.volume;
+        let expected_removed = 30.0 * 25.0 * (0.75 * PI + 1.0);
+        assert!(
+            (removed - expected_removed).abs() < 1e-2,
+            "CST teardrop removed volume {removed} differs from analytical {expected_removed}"
+        );
+
+        let pipe = eval.bodies.get(&BodyId(2)).ok_or("missing body 2")?;
+        let topo_p = pipe
+            .solid
+            .model
+            .check_manifold_and_euler(pipe.solid.solid)?;
+        assert_eq!(topo_p.euler_characteristic, 2);
+        assert_eq!(topo_p.genus, 0);
+        let expected_pipe_vol = 9.0 * (35.0 + 5.0 * PI);
+        let rel_err = (pipe.mass.volume - expected_pipe_vol).abs() / expected_pipe_vol;
+        assert!(
+            rel_err < 0.01,
+            "path_sketches sweep volume rel_err={rel_err} (got {}, expected {expected_pipe_vol})",
+            pipe.mass.volume
         );
         Ok(())
     }

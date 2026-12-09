@@ -714,6 +714,7 @@ fn hole_op(entry: [f64; 3], kind: HoleKindSpec) -> FeatureOp {
         face_offset_uv_mm: None,
         direction: Some([0.0, 0.0, -1.0]),
         kind,
+        far_side_seat: None,
     })
 }
 
@@ -3263,6 +3264,7 @@ fn f7_01() -> OracleResult {
                 radius_mm: 5.0,
             },
             profile_sketch: None,
+            path_sketches: Vec::new(),
             spine_points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 15.0], [0.0, 0.0, 30.0]],
             closed_spine: false,
             spine_samples: 8,
@@ -3307,6 +3309,7 @@ fn f7_02() -> OracleResult {
                 radius_mm: r,
             },
             profile_sketch: None,
+            path_sketches: Vec::new(),
             spine_points,
             closed_spine: false,
             spine_samples: 6,
@@ -3353,6 +3356,7 @@ fn f7_03() -> OracleResult {
                 radius_mm: r,
             },
             profile_sketch: None,
+            path_sketches: Vec::new(),
             spine_points,
             closed_spine: true,
             spine_samples: 8,
@@ -3392,6 +3396,7 @@ fn f7_04() -> OracleResult {
                 degree: 1,
             },
             profile_sketch: None,
+            path_sketches: Vec::new(),
             spine_points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 25.0]],
             closed_spine: false,
             spine_samples: 6,

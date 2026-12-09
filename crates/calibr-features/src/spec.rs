@@ -334,6 +334,25 @@ pub struct RevolveOp {
     pub role: BodyRole,
 }
 
+/// Counterbore or countersink seat cut on the far (exit) face of a through-hole.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum FarSideSeatSpec {
+    /// Enlarged flat-bottomed cylindrical counterbore pocket cut inward from the exit face.
+    Counterbore {
+        /// Counterbore seat diameter in millimeters (`> main bore diameter`).
+        diameter_mm: f64,
+        /// Axial counterbore depth inward from the exit face in millimeters (`> 0`).
+        depth_mm: f64,
+    },
+    /// Conical countersink chamfer cut inward from the exit face.
+    Countersink {
+        /// Outer countersink diameter at the exit face in millimeters (`> main bore diameter`).
+        diameter_mm: f64,
+        /// Included conical countersink angle in degrees `(0, 180)`.
+        angle_deg: f64,
+    },
+}
+
 /// Hole geometry family and dimensions in millimeters / radians.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum HoleKindSpec {
@@ -378,6 +397,17 @@ pub enum HoleKindSpec {
         #[serde(default)]
         depth_mm: Option<f64>,
     },
+    /// Self-supporting 3D-printable teardrop hole whose pointed peak aligns with `up_axis`.
+    Teardrop {
+        /// Base cylindrical diameter in millimeters (`> 0`).
+        diameter_mm: f64,
+        /// Optional axial blind depth in millimeters (`None` for through-hole).
+        depth_mm: Option<f64>,
+        /// Overhang roof angle in degrees `(0, 90)` measured from horizontal (`45.0` default).
+        overhang_angle_deg: f64,
+        /// Preferred build-up vector projected onto the entry plane (`[0.0, 0.0, 1.0]` default).
+        up_axis: [f64; 3],
+    },
 }
 
 /// Parametric hole cutting feature specification.
@@ -395,6 +425,9 @@ pub struct HoleOp {
     pub direction: Option<[f64; 3]>,
     /// Hole cross-section type and dimensions.
     pub kind: HoleKindSpec,
+    /// Optional counterbore or countersink seat cut inward from the far-side exit face on through-holes.
+    #[serde(default)]
+    pub far_side_seat: Option<FarSideSeatSpec>,
 }
 
 /// Strategy for selecting B-Rep edges for fillet or chamfer operations.
@@ -653,6 +686,9 @@ pub struct NurbsSweepFeatureSpec {
     pub profile_sketch: Option<String>,
     /// Ordered 3D spine interpolation points `[x, y, z]` in millimeters (`>= 2`, or `>= 3` when closed).
     pub spine_points: Vec<[f64; 3]>,
+    /// Optional ordered list of named 2D [`Sketch2d`] paths lifted into a composite `PathChain` spine when non-empty.
+    #[serde(default)]
+    pub path_sketches: Vec<String>,
     /// When `true`, closes the spine back to its first point to form a periodic closed sweep.
     pub closed_spine: bool,
     /// Number of RMF frame samples along the spine (`0` selects an automatic kernel default).
@@ -837,6 +873,44 @@ pub struct RibSpec {
     pub extrude_dir_uv: Option<[f64; 2]>,
 }
 
+/// 3D-printing radial and axial thread clearance preset.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum ThreadClearancePreset {
+    /// Nominal ISO/Unified thread geometry with zero clearance.
+    #[default]
+    None,
+    /// Standard FDM filament print clearance (`0.20 mm` radial, `0.15 mm` axial).
+    FdmStandard,
+    /// Tight-fit FDM filament print clearance (`0.12 mm` radial, `0.10 mm` axial).
+    FdmTight,
+    /// SLA/MSLA resin print clearance (`0.08 mm` radial, `0.06 mm` axial).
+    SlaResin,
+    /// Custom non-negative radial and axial clearance offsets in millimeters.
+    Custom {
+        /// Radial thread offset in millimeters (`>= 0.0`).
+        radial_mm: f64,
+        /// Axial tooth/groove width offset in millimeters (`>= 0.0`).
+        axial_mm: f64,
+    },
+}
+
+impl ThreadClearancePreset {
+    /// Returns `(radial_mm, axial_mm)` clearance offsets in millimeters clamped to `>= 0.0`.
+    #[must_use]
+    pub fn clearances_mm(self) -> (f64, f64) {
+        match self {
+            Self::None => (0.0, 0.0),
+            Self::FdmStandard => (0.20, 0.15),
+            Self::FdmTight => (0.12, 0.10),
+            Self::SlaResin => (0.08, 0.06),
+            Self::Custom {
+                radial_mm,
+                axial_mm,
+            } => (radial_mm.max(0.0), axial_mm.max(0.0)),
+        }
+    }
+}
+
 /// Parametric helical thread solid swept along a cylindrical axis via NURBS sweep.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HelixThreadSpec {
@@ -860,6 +934,9 @@ pub struct HelixThreadSpec {
     pub cut: bool,
     /// Body creation or merge policy.
     pub target: FeatureTargetBody,
+    /// 3D-printing radial and axial thread clearance preset.
+    #[serde(default)]
+    pub clearance: ThreadClearancePreset,
 }
 
 /// CST parametric sheet-metal base tab feature specification.
@@ -1750,12 +1827,32 @@ fn parse_variable_fillet_op(
     }))
 }
 
+fn parse_sketch_name_list(decl: &FeatureDecl, keys: &[&str]) -> Vec<String> {
+    for k in keys {
+        if let Some(raw_sketches) = opt_string(decl, k) {
+            let trimmed = strip_quotes(raw_sketches.trim())
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            return trimmed
+                .split([',', ';', '|'])
+                .map(|s| strip_quotes(s.trim()).to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 fn parse_nurbs_sweep_op(
     decl: &FeatureDecl,
     params: &ParameterTable,
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
     let profile_sketch = opt_string(decl, "profile_sketch");
+    let path_sketches = parse_sketch_name_list(
+        decl,
+        &["path_sketches", "path_sketch", "paths", "spine_sketches"],
+    );
     let profile = if let Some(radius_mm) = opt_len(decl, params, &["profile_radius", "radius"])? {
         let center_mm = opt_len_vec3(decl, params, &["profile_center"])?.unwrap_or([0.0, 0.0, 0.0]);
         let u_axis = opt_dir_vec3(decl, params, &["profile_u_axis"])?.unwrap_or([1.0, 0.0, 0.0]);
@@ -1787,8 +1884,19 @@ fn parse_nurbs_sweep_op(
         NurbsSectionSpec::Points { points_mm, degree }
     };
 
-    let raw_spine = req_string(decl, &["spine_points", "spine"])?;
-    let spine_points = parse_len_points3(&raw_spine, params)?;
+    let spine_points = if let Some(raw_spine) =
+        opt_string(decl, "spine_points").or_else(|| opt_string(decl, "spine"))
+    {
+        parse_len_points3(&raw_spine, params)?
+    } else if !path_sketches.is_empty() {
+        Vec::new()
+    } else {
+        return Err(missing_param(
+            decl,
+            "parameter",
+            &["spine_points", "spine", "path_sketches"],
+        ));
+    };
     let closed_spine = opt_bool(decl, "closed_spine")?.unwrap_or(false);
     let spine_samples = opt_usize(decl, params, &["spine_samples", "samples"])?.unwrap_or(0);
     let cut = opt_bool(decl, "cut")?.unwrap_or(false);
@@ -1798,6 +1906,7 @@ fn parse_nurbs_sweep_op(
         profile,
         profile_sketch,
         spine_points,
+        path_sketches,
         closed_spine,
         spine_samples,
         cut,
@@ -1810,18 +1919,7 @@ fn parse_nurbs_loft_op(
     params: &ParameterTable,
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
-    let section_sketches = if let Some(raw_sketches) = opt_string(decl, "section_sketches") {
-        let trimmed = strip_quotes(raw_sketches.trim())
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        trimmed
-            .split([',', ';', '|'])
-            .map(|s| strip_quotes(s.trim()).to_string())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    let section_sketches = parse_sketch_name_list(decl, &["section_sketches"]);
 
     let sections = if let Some(raw_sections) = opt_string(decl, "sections") {
         let degree = opt_usize(decl, params, &["section_degree", "degree"])?.unwrap_or(3);
@@ -2131,6 +2229,7 @@ fn parse_helix_thread_op(
     let spine_samples = opt_usize(decl, params, &["spine_samples", "samples"])?.unwrap_or(0);
     let cut = opt_bool(decl, "cut")?.unwrap_or(false);
     let target = resolve_generative_target(decl, default_body, cut)?;
+    let clearance = parse_thread_clearance(decl, params)?;
 
     Ok(FeatureOp::HelixThread(HelixThreadSpec {
         axis_origin_mm,
@@ -2143,7 +2242,57 @@ fn parse_helix_thread_op(
         spine_samples,
         cut,
         target,
+        clearance,
     }))
+}
+
+fn parse_thread_clearance(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<ThreadClearancePreset, FeatureError> {
+    let base = match opt_string(decl, "clearance") {
+        Some(raw) => match strip_quotes(raw.trim()).to_ascii_lowercase().as_str() {
+            "none" | "nominal" => ThreadClearancePreset::None,
+            "fdm" | "fdm_standard" | "fdm-standard" => ThreadClearancePreset::FdmStandard,
+            "fdm_tight" | "fdm-tight" => ThreadClearancePreset::FdmTight,
+            "sla" | "sla_resin" | "sla-resin" => ThreadClearancePreset::SlaResin,
+            other => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "unknown thread clearance preset `{other}` in feature {} `{}`",
+                    decl.id, decl.name
+                )));
+            }
+        },
+        None => ThreadClearancePreset::None,
+    };
+
+    let radial_opt = opt_mm_expr(decl, params, &["radial_clearance_mm", "radial_clearance"])?;
+    let axial_opt = opt_mm_expr(decl, params, &["axial_clearance_mm", "axial_clearance"])?;
+
+    if let Some(r) = radial_opt
+        && (!r.is_finite() || r < 0.0)
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "thread radial_clearance_mm must be finite and non-negative, got {r}"
+        )));
+    }
+    if let Some(a) = axial_opt
+        && (!a.is_finite() || a < 0.0)
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "thread axial_clearance_mm must be finite and non-negative, got {a}"
+        )));
+    }
+
+    if radial_opt.is_some() || axial_opt.is_some() {
+        let (base_r, base_a) = base.clearances_mm();
+        Ok(ThreadClearancePreset::Custom {
+            radial_mm: radial_opt.unwrap_or(base_r),
+            axial_mm: axial_opt.unwrap_or(base_a),
+        })
+    } else {
+        Ok(base)
+    }
 }
 
 fn parse_sheet_base_flange_op(
@@ -3543,48 +3692,105 @@ fn parse_hole_op(
     default_body: BodyId,
 ) -> Result<FeatureOp, FeatureError> {
     let depth_mm = match opt_string(decl, "depth") {
-        Some(raw) if raw.eq_ignore_ascii_case("through") => None,
+        Some(raw) if raw.eq_ignore_ascii_case("through") || raw.eq_ignore_ascii_case("none") => {
+            None
+        }
         Some(_) => Some(req_len(decl, params, &["depth"])?),
         None => None,
     };
 
-    let kind =
-        if let Some(pitch_mm) = opt_len(decl, params, &["pitch", "pitch_mm", "thread_pitch"])? {
-            let minor_diameter_mm = req_len(
-                decl,
-                params,
-                &["minor_diameter", "minor_diameter_mm", "diameter", "d"],
-            )?;
+    let kind_kw = opt_string(decl, "kind")
+        .or_else(|| opt_string(decl, "type"))
+        .or_else(|| opt_string(decl, "shape"));
+    let is_teardrop = opt_bool(decl, "teardrop")?.unwrap_or(false)
+        || kind_kw
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case("teardrop"))
+        || decl.params.contains_key("overhang_angle")
+        || decl.params.contains_key("overhang_angle_deg");
+
+    let (kind, bore_diameter_mm) = if is_teardrop {
+        if decl.params.contains_key("cbore_diameter")
+            || decl.params.contains_key("csink_diameter")
+            || decl.params.contains_key("pitch")
+            || decl.params.contains_key("pitch_mm")
+            || decl.params.contains_key("thread_pitch")
+            || decl.params.contains_key("tip_angle")
+        {
+            return Err(FeatureError::InvalidParameter(format!(
+                "teardrop hole {} `{}` cannot combine counterbore/countersink/tapped/tip_angle parameters",
+                decl.id, decl.name
+            )));
+        }
+        let diameter_mm = req_len(decl, params, &["diameter", "d"])?;
+        let overhang_angle_deg =
+            opt_deg(decl, params, &["overhang_angle_deg", "overhang_angle"])?.unwrap_or(45.0);
+        if !overhang_angle_deg.is_finite()
+            || overhang_angle_deg <= 0.0
+            || overhang_angle_deg >= 90.0
+        {
+            return Err(FeatureError::InvalidParameter(format!(
+                "teardrop overhang_angle_deg must be finite in (0, 90), got {overhang_angle_deg}"
+            )));
+        }
+        let up_axis = opt_dir_vec3(decl, params, &["up_axis", "up"])?.unwrap_or([0.0, 0.0, 1.0]);
+        (
+            HoleKindSpec::Teardrop {
+                diameter_mm,
+                depth_mm,
+                overhang_angle_deg,
+                up_axis,
+            },
+            diameter_mm,
+        )
+    } else if let Some(pitch_mm) = opt_len(decl, params, &["pitch", "pitch_mm", "thread_pitch"])? {
+        let minor_diameter_mm = req_len(
+            decl,
+            params,
+            &["minor_diameter", "minor_diameter_mm", "diameter", "d"],
+        )?;
+        (
             HoleKindSpec::Tapped {
                 pitch_mm,
                 minor_diameter_mm,
                 depth_mm,
+            },
+            minor_diameter_mm,
+        )
+    } else {
+        let diameter_mm = req_len(decl, params, &["diameter", "d"])?;
+        let h_kind = if decl.params.contains_key("cbore_diameter") {
+            HoleKindSpec::Counterbore {
+                diameter_mm,
+                depth_mm,
+                cbore_diameter_mm: req_len(decl, params, &["cbore_diameter"])?,
+                cbore_depth_mm: req_len(decl, params, &["cbore_depth"])?,
+            }
+        } else if decl.params.contains_key("csink_diameter") {
+            HoleKindSpec::Countersink {
+                diameter_mm,
+                depth_mm,
+                csink_diameter_mm: req_len(decl, params, &["csink_diameter"])?,
+                csink_angle_rad: req_angle(decl, params, &["csink_angle"])?,
             }
         } else {
-            let diameter_mm = req_len(decl, params, &["diameter", "d"])?;
-            if decl.params.contains_key("cbore_diameter") {
-                HoleKindSpec::Counterbore {
-                    diameter_mm,
-                    depth_mm,
-                    cbore_diameter_mm: req_len(decl, params, &["cbore_diameter"])?,
-                    cbore_depth_mm: req_len(decl, params, &["cbore_depth"])?,
-                }
-            } else if decl.params.contains_key("csink_diameter") {
-                HoleKindSpec::Countersink {
-                    diameter_mm,
-                    depth_mm,
-                    csink_diameter_mm: req_len(decl, params, &["csink_diameter"])?,
-                    csink_angle_rad: req_angle(decl, params, &["csink_angle"])?,
-                }
-            } else {
-                let tip_angle_rad = opt_angle(decl, params, &["tip_angle"])?;
-                HoleKindSpec::Simple {
-                    diameter_mm,
-                    depth_mm,
-                    tip_angle_rad,
-                }
+            let tip_angle_rad = opt_angle(decl, params, &["tip_angle"])?;
+            HoleKindSpec::Simple {
+                diameter_mm,
+                depth_mm,
+                tip_angle_rad,
             }
         };
+        (h_kind, diameter_mm)
+    };
+
+    let far_side_seat = parse_far_side_seat(decl, params, bore_diameter_mm)?;
+    if far_side_seat.is_some() && depth_mm.is_some() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "hole feature {} `{}` far_side_seat requires a through-hole (depth must be none/`through`)",
+            decl.id, decl.name
+        )));
+    }
 
     let on_face = match opt_string(decl, "on_face") {
         Some(raw) => Some(parse_entity_anchor(&raw, EntityKindDto::Face)?),
@@ -3608,7 +3814,224 @@ fn parse_hole_op(
         face_offset_uv_mm,
         direction,
         kind,
+        far_side_seat,
     }))
+}
+
+fn parse_far_side_seat(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    bore_diameter_mm: f64,
+) -> Result<Option<FarSideSeatSpec>, FeatureError> {
+    let mut cbore: Option<FarSideSeatSpec> = None;
+    let mut csink: Option<FarSideSeatSpec> = None;
+
+    if let Some(raw_cb) = opt_string(decl, "far_side_counterbore") {
+        let clean = strip_quotes(raw_cb.trim());
+        match clean.to_ascii_lowercase().as_str() {
+            "false" | "0" | "no" => {}
+            "true" | "1" | "yes" => {
+                let d = req_mm_expr(
+                    decl,
+                    params,
+                    &[
+                        "far_side_cbore_diameter",
+                        "far_side_counterbore_diameter",
+                        "far_side_diameter",
+                        "far_side_d",
+                    ],
+                )?;
+                let depth = req_mm_expr(
+                    decl,
+                    params,
+                    &[
+                        "far_side_cbore_depth",
+                        "far_side_counterbore_depth",
+                        "far_side_depth",
+                    ],
+                )?;
+                cbore = Some(FarSideSeatSpec::Counterbore {
+                    diameter_mm: d,
+                    depth_mm: depth,
+                });
+            }
+            _ => {
+                let unwrapped = clean
+                    .strip_prefix("counterbore")
+                    .or_else(|| clean.strip_prefix("cbore"))
+                    .map(str::trim)
+                    .unwrap_or(clean);
+                let items = parse_bracket_items(unwrapped);
+                if items.len() != 2 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "far_side_counterbore in feature {} `{}` expects `[diameter, depth]`, got `{clean}`",
+                        decl.id, decl.name
+                    )));
+                }
+                let d = eval_mm_expr(items[0], params)?;
+                let depth = eval_mm_expr(items[1], params)?;
+                cbore = Some(FarSideSeatSpec::Counterbore {
+                    diameter_mm: d,
+                    depth_mm: depth,
+                });
+            }
+        }
+    } else if decl.params.contains_key("far_side_cbore_diameter")
+        || decl.params.contains_key("far_side_counterbore_diameter")
+    {
+        let d = req_mm_expr(
+            decl,
+            params,
+            &["far_side_cbore_diameter", "far_side_counterbore_diameter"],
+        )?;
+        let depth = req_mm_expr(
+            decl,
+            params,
+            &[
+                "far_side_cbore_depth",
+                "far_side_counterbore_depth",
+                "far_side_depth",
+            ],
+        )?;
+        cbore = Some(FarSideSeatSpec::Counterbore {
+            diameter_mm: d,
+            depth_mm: depth,
+        });
+    }
+
+    if let Some(raw_cs) = opt_string(decl, "far_side_countersink") {
+        let clean = strip_quotes(raw_cs.trim());
+        match clean.to_ascii_lowercase().as_str() {
+            "false" | "0" | "no" => {}
+            "true" | "1" | "yes" => {
+                let d = req_mm_expr(
+                    decl,
+                    params,
+                    &[
+                        "far_side_csink_diameter",
+                        "far_side_countersink_diameter",
+                        "far_side_diameter",
+                        "far_side_d",
+                    ],
+                )?;
+                let angle_deg = opt_deg(
+                    decl,
+                    params,
+                    &[
+                        "far_side_csink_angle",
+                        "far_side_countersink_angle",
+                        "far_side_angle_deg",
+                        "far_side_angle",
+                    ],
+                )?
+                .ok_or_else(|| {
+                    missing_param(
+                        decl,
+                        "angle",
+                        &["far_side_csink_angle", "far_side_angle_deg"],
+                    )
+                })?;
+                csink = Some(FarSideSeatSpec::Countersink {
+                    diameter_mm: d,
+                    angle_deg,
+                });
+            }
+            _ => {
+                let unwrapped = clean
+                    .strip_prefix("countersink")
+                    .or_else(|| clean.strip_prefix("csink"))
+                    .map(str::trim)
+                    .unwrap_or(clean);
+                let items = parse_bracket_items(unwrapped);
+                if items.len() != 2 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "far_side_countersink in feature {} `{}` expects `[diameter, angle]`, got `{clean}`",
+                        decl.id, decl.name
+                    )));
+                }
+                let d = eval_mm_expr(items[0], params)?;
+                let angle_deg = eval_deg_expr(items[1], params)?;
+                csink = Some(FarSideSeatSpec::Countersink {
+                    diameter_mm: d,
+                    angle_deg,
+                });
+            }
+        }
+    } else if decl.params.contains_key("far_side_csink_diameter")
+        || decl.params.contains_key("far_side_countersink_diameter")
+    {
+        let d = req_mm_expr(
+            decl,
+            params,
+            &["far_side_csink_diameter", "far_side_countersink_diameter"],
+        )?;
+        let angle_deg = opt_deg(
+            decl,
+            params,
+            &[
+                "far_side_csink_angle",
+                "far_side_countersink_angle",
+                "far_side_angle_deg",
+                "far_side_angle",
+            ],
+        )?
+        .ok_or_else(|| {
+            missing_param(
+                decl,
+                "angle",
+                &["far_side_csink_angle", "far_side_angle_deg"],
+            )
+        })?;
+        csink = Some(FarSideSeatSpec::Countersink {
+            diameter_mm: d,
+            angle_deg,
+        });
+    }
+
+    let seat = match (cbore, csink) {
+        (Some(_), Some(_)) => {
+            return Err(FeatureError::InvalidParameter(format!(
+                "hole feature {} `{}` cannot specify both far_side_counterbore and far_side_countersink",
+                decl.id, decl.name
+            )));
+        }
+        (Some(s), None) | (None, Some(s)) => s,
+        (None, None) => return Ok(None),
+    };
+    match seat {
+        FarSideSeatSpec::Counterbore {
+            diameter_mm,
+            depth_mm,
+        } => {
+            if !diameter_mm.is_finite() || diameter_mm <= bore_diameter_mm + 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_counterbore diameter ({diameter_mm}) must exceed main bore diameter ({bore_diameter_mm})"
+                )));
+            }
+            if !depth_mm.is_finite() || depth_mm <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_counterbore depth ({depth_mm}) must be positive"
+                )));
+            }
+            Ok(Some(seat))
+        }
+        FarSideSeatSpec::Countersink {
+            diameter_mm,
+            angle_deg,
+        } => {
+            if !diameter_mm.is_finite() || diameter_mm <= bore_diameter_mm + 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_countersink diameter ({diameter_mm}) must exceed main bore diameter ({bore_diameter_mm})"
+                )));
+            }
+            if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg >= 180.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "far_side_countersink angle_deg must be finite in (0, 180), got {angle_deg}"
+                )));
+            }
+            Ok(Some(seat))
+        }
+    }
 }
 
 struct PatternCommon {
@@ -4175,16 +4598,49 @@ fn opt_deg(
 ) -> Result<Option<f64>, FeatureError> {
     for k in keys {
         if let Some(raw) = decl.params.get(*k) {
-            let qty = params.eval_expr(strip_quotes(raw.trim()))?;
-            let deg = if qty.dim == Dimension::DIMENSIONLESS {
-                qty.value
-            } else {
-                to_unit(qty, Unit::Deg)?
-            };
-            return Ok(Some(deg));
+            return Ok(Some(eval_deg_expr(raw, params)?));
         }
     }
     Ok(None)
+}
+
+fn eval_deg_expr(expr_text: &str, params: &ParameterTable) -> Result<f64, FeatureError> {
+    let qty = params.eval_expr(strip_quotes(expr_text.trim()))?;
+    if qty.dim == Dimension::DIMENSIONLESS {
+        Ok(qty.value)
+    } else {
+        Ok(to_unit(qty, Unit::Deg)?)
+    }
+}
+
+fn eval_mm_expr(expr_text: &str, params: &ParameterTable) -> Result<f64, FeatureError> {
+    let qty = params.eval_expr(strip_quotes(expr_text.trim()))?;
+    if qty.dim == Dimension::DIMENSIONLESS {
+        Ok(qty.value)
+    } else {
+        Ok(to_unit(qty, Unit::Mm)?)
+    }
+}
+
+fn opt_mm_expr(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    keys: &[&str],
+) -> Result<Option<f64>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = decl.params.get(*k) {
+            return Ok(Some(eval_mm_expr(raw, params)?));
+        }
+    }
+    Ok(None)
+}
+
+fn req_mm_expr(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    keys: &[&str],
+) -> Result<f64, FeatureError> {
+    opt_mm_expr(decl, params, keys)?.ok_or_else(|| missing_param(decl, "length", keys))
 }
 
 fn parse_extrude_end_condition(
@@ -4604,6 +5060,164 @@ mod tests {
                 ..
             }) if sections.len() == 2
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_thread_clearances_teardrop_far_side_and_path_sketches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Plate\"\n",
+            "body 2 \"Bolt\"\n",
+            "body 3 \"Rail\"\n",
+            "feature 1 box \"Base\" body=1 {\n",
+            "    width = 30 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 2 hole \"TeardropHorizontal\" body=1 deps=1 {\n",
+            "    entry_point = \"[0 mm, 15 mm, 15 mm]\"\n",
+            "    direction = \"[1, 0, 0]\"\n",
+            "    kind = \"teardrop\"\n",
+            "    diameter = 10 mm\n",
+            "    overhang_angle = 45 deg\n",
+            "    up_axis = \"[0, 0, 1]\"\n",
+            "}\n",
+            "feature 3 hole \"FarSeat\" body=1 deps=1 {\n",
+            "    entry_point = \"[15 mm, 15 mm, 20 mm]\"\n",
+            "    direction = \"[0, 0, -1]\"\n",
+            "    diameter = 8 mm\n",
+            "    far_side_counterbore = \"[14 mm, 4 mm]\"\n",
+            "}\n",
+            "feature 4 helix_thread \"FdmNutThread\" body=2 {\n",
+            "    pitch = 1.25 mm\n",
+            "    turns = 2\n",
+            "    major_radius = 4 mm\n",
+            "    minor_radius = 3.3234 mm\n",
+            "    clearance = \"fdm_standard\"\n",
+            "    cut = true\n",
+            "    target = 1\n",
+            "}\n",
+            "feature 5 helix_thread \"CustomThread\" body=2 {\n",
+            "    pitch = 1.25 mm\n",
+            "    turns = 2\n",
+            "    major_radius = 4 mm\n",
+            "    minor_radius = 3.3234 mm\n",
+            "    radial_clearance_mm = 0.25\n",
+            "    axial_clearance_mm = 0.12 mm\n",
+            "}\n",
+            "feature 6 nurbs_sweep \"ChainPipe\" body=3 {\n",
+            "    profile_sketch = \"SqProf\"\n",
+            "    path_sketches = \"[LegA, ArcB]\"\n",
+            "    spine_samples = 12\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let state = FamilyTable::from_document(&doc)?.resolve(&doc, None)?;
+        let feats = doc.features();
+        assert_eq!(feats.len(), 6);
+
+        let op_tear = parse_feature_op(feats[1], &state.parameters)?;
+        assert!(matches!(
+            op_tear,
+            FeatureOp::Hole(HoleOp {
+                kind: HoleKindSpec::Teardrop {
+                    diameter_mm,
+                    depth_mm: None,
+                    overhang_angle_deg,
+                    up_axis,
+                },
+                far_side_seat: None,
+                ..
+            }) if (diameter_mm - 10.0).abs() < 1e-9
+                && (overhang_angle_deg - 45.0).abs() < 1e-9
+                && up_axis == [0.0, 0.0, 1.0]
+        ));
+
+        let op_seat = parse_feature_op(feats[2], &state.parameters)?;
+        assert!(matches!(
+            op_seat,
+            FeatureOp::Hole(HoleOp {
+                kind: HoleKindSpec::Simple { diameter_mm, depth_mm: None, .. },
+                far_side_seat: Some(FarSideSeatSpec::Counterbore { diameter_mm: cb_d, depth_mm: cb_dep }),
+                ..
+            }) if (diameter_mm - 8.0).abs() < 1e-9
+                && (cb_d - 14.0).abs() < 1e-9
+                && (cb_dep - 4.0).abs() < 1e-9
+        ));
+
+        let op_fdm = parse_feature_op(feats[3], &state.parameters)?;
+        assert!(matches!(
+            op_fdm,
+            FeatureOp::HelixThread(HelixThreadSpec {
+                clearance: ThreadClearancePreset::FdmStandard,
+                cut: true,
+                ..
+            })
+        ));
+        assert_eq!(ThreadClearancePreset::None.clearances_mm(), (0.0, 0.0));
+        assert_eq!(
+            ThreadClearancePreset::FdmStandard.clearances_mm(),
+            (0.20, 0.15)
+        );
+        assert_eq!(
+            ThreadClearancePreset::FdmTight.clearances_mm(),
+            (0.12, 0.10)
+        );
+        assert_eq!(
+            ThreadClearancePreset::SlaResin.clearances_mm(),
+            (0.08, 0.06)
+        );
+        assert_eq!(
+            ThreadClearancePreset::Custom {
+                radial_mm: -0.5,
+                axial_mm: 0.1
+            }
+            .clearances_mm(),
+            (0.0, 0.1)
+        );
+
+        let op_custom = parse_feature_op(feats[4], &state.parameters)?;
+        assert!(matches!(
+            op_custom,
+            FeatureOp::HelixThread(HelixThreadSpec {
+                clearance: ThreadClearancePreset::Custom { radial_mm, axial_mm },
+                ..
+            }) if (radial_mm - 0.25).abs() < 1e-9 && (axial_mm - 0.12).abs() < 1e-9
+        ));
+
+        let op_sweep = parse_feature_op(feats[5], &state.parameters)?;
+        assert!(matches!(
+            op_sweep,
+            FeatureOp::NurbsSweep(NurbsSweepFeatureSpec {
+                profile_sketch: Some(ref prof_name),
+                ref path_sketches,
+                ref spine_points,
+                ..
+            }) if prof_name == "SqProf"
+                && path_sketches == &vec!["LegA".to_string(), "ArcB".to_string()]
+                && spine_points.is_empty()
+        ));
+
+        // Blind hole with far_side_seat must be rejected.
+        let bad_blind = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Plate\"\n",
+            "feature 1 hole \"BadSeat\" body=1 {\n",
+            "    on_face = face:1:0:cap_end:0\n",
+            "    diameter = 8 mm\n",
+            "    depth = 10 mm\n",
+            "    far_side_countersink = \"[14 mm, 90 deg]\"\n",
+            "}\n",
+        );
+        let bad_doc = CstDocument::parse(bad_blind)?;
+        let bad_state = FamilyTable::from_document(&bad_doc)?.resolve(&bad_doc, None)?;
+        assert!(parse_feature_op(bad_doc.features()[0], &bad_state.parameters).is_err());
         Ok(())
     }
 }

@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{InspectorPanel, StudioState, WorkspaceMode};
 
-/// Whether the opt-in `video-export` Cargo feature is enabled in this build.
-pub const VIDEO_EXPORT_ENABLED: bool = cfg!(feature = "video-export");
+/// Whether the opt-in `video-export` Cargo feature is enabled on this native target.
+pub const VIDEO_EXPORT_ENABLED: bool =
+    cfg!(all(feature = "video-export", not(target_arch = "wasm32")));
 
 /// Converts a `matlr` [`PbrAppearance`] into a viewport/path-tracer [`DisplayMaterial`]
 /// preserving all 8 optical parameters losslessly.
@@ -222,6 +223,100 @@ impl Default for RenderStudioState {
     }
 }
 
+#[inline]
+fn sanitize_exposure(exposure: f32) -> f32 {
+    if exposure.is_finite() && exposure > 0.0 {
+        exposure.clamp(0.1, 10.0)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn sanitize_hdri_rotation_rad(hdri_rotation_deg: f32) -> f32 {
+    if hdri_rotation_deg.is_finite() {
+        hdri_rotation_deg.to_radians()
+    } else {
+        0.0
+    }
+}
+
+/// Self-contained configuration for Render Studio still frames and turntable video export.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderStudioSettings {
+    /// Output frame width in pixels (clamped to even `>= 64` for video export).
+    pub width: u32,
+    /// Output frame height in pixels (clamped to even `>= 64` for video export).
+    pub height: u32,
+    /// Target Monte Carlo samples per pixel per frame (`>= 1`).
+    pub target_samples: u32,
+    /// Maximum ray bounce depth (`>= 1`).
+    pub max_bounces: u32,
+    /// Linear exposure multiplier applied before ACES filmic tone mapping (`> 0.0`).
+    pub exposure: f32,
+    /// Maximum per-channel sample radiance clamp (`<= 0.0` disables).
+    pub clamp_radiance: f32,
+    /// Enables the infinite matte studio ground plane at scene `min_z`.
+    pub enable_ground_plane: bool,
+    /// Procedural HDRI azimuthal rotation in degrees (`0.0..=360.0`).
+    pub hdri_rotation_deg: f32,
+    /// Environment lighting source (`SceneHdri` or `UniformWhite`).
+    pub environment: PathTraceEnv,
+}
+
+impl Default for RenderStudioSettings {
+    fn default() -> Self {
+        let preset = RenderQualityPreset::Draft;
+        let (width, height) = preset.dimensions();
+        Self {
+            width,
+            height,
+            target_samples: preset.target_samples(),
+            max_bounces: preset.max_bounces(),
+            exposure: 1.0,
+            clamp_radiance: 10.0,
+            enable_ground_plane: true,
+            hdri_rotation_deg: 0.0,
+            environment: PathTraceEnv::SceneHdri,
+        }
+    }
+}
+
+impl From<&RenderStudioState> for RenderStudioSettings {
+    fn from(state: &RenderStudioState) -> Self {
+        let (width, height) = state.preset.dimensions();
+        Self {
+            width,
+            height,
+            target_samples: state.target_samples.max(1),
+            max_bounces: state.preset.max_bounces(),
+            exposure: state.exposure,
+            clamp_radiance: 10.0,
+            enable_ground_plane: state.enable_ground_plane,
+            hdri_rotation_deg: state.hdri_rotation_deg,
+            environment: PathTraceEnv::SceneHdri,
+        }
+    }
+}
+
+impl RenderStudioSettings {
+    /// Converts these settings into a [`PathTraceConfig`] with the given pixel dimensions.
+    #[must_use]
+    pub fn to_path_trace_config(&self, width: u32, height: u32) -> PathTraceConfig {
+        PathTraceConfig {
+            width,
+            height,
+            max_bounces: self.max_bounces.max(1),
+            samples_per_pass: 1,
+            exposure: sanitize_exposure(self.exposure),
+            clamp_radiance: self.clamp_radiance,
+            enable_ground_plane: self.enable_ground_plane,
+            hdri_rotation_rad: sanitize_hdri_rotation_rad(self.hdri_rotation_deg),
+            environment: self.environment,
+        }
+    }
+}
+
 /// Self-contained `Send + 'static` input snapshot for synchronous or background path tracing.
 #[derive(Debug, Clone)]
 pub struct RenderJobInput {
@@ -418,18 +513,27 @@ pub fn render_turntable_frame_cameras(base: &OrbitCamera, frames: u32) -> Vec<Or
     out
 }
 
-/// Native-only turntable frame-sequence export helpers (pairs with the opt-in `video-export` feature).
-#[cfg(not(target_arch = "wasm32"))]
+/// Turntable PNG sequence and opt-in MP4/MKV video export helpers.
 pub mod video_export {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::path::PathBuf;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::Arc;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use calibr::view::{CadScene, PathTraceConfig, ProgressivePathTracer, SceneBvh};
+    use calibr::view::{CadScene, OrbitCamera};
+    #[cfg(not(target_arch = "wasm32"))]
+    use calibr::view::{PathTraceConfig, ProgressivePathTracer, SceneBvh};
 
+    use super::RenderStudioSettings;
+    #[cfg(not(target_arch = "wasm32"))]
     use super::{render_turntable_frame_cameras, write_png_file};
+    use crate::error::AppError;
 
     /// Summary of an exported turntable PNG frame sequence.
+    #[cfg(not(target_arch = "wasm32"))]
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TurntableExportReport {
         /// Ordered filesystem paths of all rendered `frame_XXXX.png` images.
@@ -444,6 +548,7 @@ pub mod video_export {
     /// # Errors
     ///
     /// Returns an error string if `frames == 0`, the camera or viewport is invalid, or disk I/O fails.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn export_turntable_png_sequence(
         scene: &CadScene,
         config: &PathTraceConfig,
@@ -504,6 +609,226 @@ pub mod video_export {
             frame_paths,
             cancelled: false,
         })
+    }
+
+    /// Renders a 360-degree turntable animation around `base_camera` and writes an AV1 video
+    /// container (`.mkv` for Matroska, otherwise MP4) to `output_path`.
+    ///
+    /// Width and height are normalized to even dimensions (`>= 64`) for 4:2:0 video coding.
+    /// Returns the number of frames encoded and muxed into `output_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `frames == 0`, `fps == 0`, the camera is invalid, colour
+    /// conversion or AV1 encoding/muxing fails, or filesystem I/O fails.
+    #[cfg(all(feature = "video-export", not(target_arch = "wasm32")))]
+    pub fn export_turntable_video(
+        scene: &CadScene,
+        base_camera: &OrbitCamera,
+        settings: &RenderStudioSettings,
+        frames: usize,
+        fps: u32,
+        output_path: &Path,
+    ) -> Result<usize, AppError> {
+        use std::ffi::OsStr;
+        use std::fs::OpenOptions;
+
+        use calibr::view::{aces_tonemap, theme::linear_to_srgb};
+        use numr::ops::ConvLayout;
+        use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+        use numr::tensor::Tensor;
+        use vidr::color::color_plan;
+        use vidr::decode::{ChromaLocation, ColorFacts, MATRIX_BT709};
+        use vidr::encode::rav1r::Rav1rEncoder;
+        use vidr::encode::{EncodeCodec, EncodeConfig, EncodeFrame, Encoder, PixelFormat, Preset};
+        use vidr::frame::from_rgb;
+        use vidr::media::{CopyPlan, OutputKind, OutputMux, VideoOutput};
+        use vidr::time::Rational;
+
+        if frames == 0 {
+            return Err(AppError::Render(
+                "turntable video export requires at least 1 frame".to_string(),
+            ));
+        }
+        if fps == 0 {
+            return Err(AppError::Render(
+                "turntable video export requires fps > 0".to_string(),
+            ));
+        }
+        let frames_u32 = u32::try_from(frames).map_err(|_| {
+            AppError::Render(format!("turntable frame count {frames} exceeds u32::MAX"))
+        })?;
+        base_camera.validate()?;
+
+        let width = (settings.width & !1).max(64);
+        let height = (settings.height & !1).max(64);
+        let kind = match output_path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("mkv") => OutputKind::Mkv,
+            _ => OutputKind::Mp4,
+        };
+
+        let frame_rate = Rational::new(i64::from(fps), 1)
+            .map_err(|err| AppError::Render(format!("invalid frame rate {fps}: {err}")))?;
+        let time_base = Rational::new(1, u64::from(fps))
+            .map_err(|err| AppError::Render(format!("invalid time base for {fps} fps: {err}")))?;
+
+        let color_facts = ColorFacts {
+            matrix_coefficients: MATRIX_BT709,
+            transfer_characteristics: 13,
+            colour_primaries: 1,
+            full_range: false,
+            chroma_location: Some(ChromaLocation::Left),
+        };
+        let plan = color_plan(&color_facts)
+            .map_err(|err| AppError::Render(format!("video color plan failed: {err}")))?;
+
+        let mut encode_cfg = EncodeConfig::new(
+            EncodeCodec::Av1,
+            width,
+            height,
+            PixelFormat::Nv12,
+            frame_rate,
+            time_base,
+        );
+        encode_cfg.preset = Preset::P2;
+        encode_cfg.color = plan.tags;
+
+        let mut encoder = Rav1rEncoder::<CpuRuntime>::new(encode_cfg)
+            .map_err(|err| AppError::Render(format!("AV1 encoder init failed: {err}")))?;
+
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let bvh = SceneBvh::build(scene);
+        let cameras = render_turntable_frame_cameras(base_camera, frames_u32);
+        let mut frame_scene = scene.clone();
+        let mut tracer = ProgressivePathTracer::new(width, height)?;
+        let pass_cfg = settings.to_path_trace_config(width, height);
+        let target_samples = settings.target_samples.max(1);
+        let exp_mul = pass_cfg.exposure;
+
+        let device = CpuDevice::new();
+        let client = CpuClient::new(device.clone());
+        let w_usize = width as usize;
+        let h_usize = height as usize;
+        let pixel_floats = w_usize
+            .checked_mul(h_usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| AppError::Render("video frame buffer size overflow".to_string()))?;
+        let mut rgb_buf = vec![0.0_f32; pixel_floats];
+
+        let mut mux: Option<OutputMux<std::fs::File>> = None;
+        let drain_packets = |enc: &mut Rav1rEncoder<CpuRuntime>,
+                             mux_slot: &mut Option<OutputMux<std::fs::File>>|
+         -> Result<(), AppError> {
+            while let Some(packet) = enc.receive() {
+                if mux_slot.is_none() {
+                    let record = enc.config_record().ok_or_else(|| {
+                        AppError::Render("AV1 encoder produced no config record".to_string())
+                    })?;
+                    let mut video_out = VideoOutput::new(
+                        EncodeCodec::Av1,
+                        record.to_vec(),
+                        width,
+                        height,
+                        time_base,
+                    );
+                    video_out.colour = plan.tags;
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(output_path)?;
+                    let started = OutputMux::start(file, CopyPlan::video_only(kind), video_out)
+                        .map_err(|err| {
+                            AppError::Render(format!("failed to start {kind} muxer: {err}"))
+                        })?;
+                    *mux_slot = Some(started);
+                }
+                if let Some(writer) = mux_slot.as_mut() {
+                    writer.write_video(&packet).map_err(|err| {
+                        AppError::Render(format!("failed to write {kind} video packet: {err}"))
+                    })?;
+                }
+            }
+            Ok(())
+        };
+
+        for (idx, cam) in cameras.into_iter().enumerate() {
+            frame_scene.camera = cam;
+            tracer.reset();
+            for _ in 0..target_samples {
+                let _ = tracer.trace_pass(&frame_scene, &bvh, &pass_cfg, None)?;
+            }
+            let linear = tracer.resolved_linear_rgb();
+            for (dst, &rgb) in rgb_buf.as_chunks_mut::<3>().0.iter_mut().zip(linear.iter()) {
+                let mapped = aces_tonemap([rgb[0] * exp_mul, rgb[1] * exp_mul, rgb[2] * exp_mul]);
+                *dst = linear_to_srgb(mapped);
+            }
+            let rgb_tensor =
+                Tensor::<CpuRuntime>::from_slice(&rgb_buf, &[1, h_usize, w_usize, 3], &device)
+                    .map_err(|err| {
+                        AppError::Render(format!("RGB tensor creation failed: {err}"))
+                    })?;
+            let planes = from_rgb(
+                &client,
+                &rgb_tensor,
+                &plan.encode,
+                PixelFormat::Nv12,
+                ConvLayout::Nhwc,
+            )
+            .map_err(|err| AppError::Render(format!("RGB to NV12 conversion failed: {err}")))?;
+            let pts = i64::try_from(idx).map_err(|_| {
+                AppError::Render(format!("frame index {idx} overflows i64 timestamp"))
+            })?;
+            encoder
+                .send(&EncodeFrame::from(&planes), pts, 1)
+                .map_err(|err| AppError::Render(format!("AV1 encode failed: {err}")))?;
+            drain_packets(&mut encoder, &mut mux)?;
+        }
+
+        encoder
+            .flush()
+            .map_err(|err| AppError::Render(format!("AV1 encoder flush failed: {err}")))?;
+        drain_packets(&mut encoder, &mut mux)?;
+
+        let finished_mux = mux.ok_or_else(|| {
+            AppError::Render("AV1 encoder produced no packets for turntable video".to_string())
+        })?;
+        let file = finished_mux
+            .finish()
+            .map_err(|err| AppError::Render(format!("failed to finalize {kind} file: {err}")))?;
+        file.sync_all()?;
+
+        Ok(frames)
+    }
+
+    /// Turntable video export stub returned when `video-export` is disabled or on `wasm32`.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`AppError::Render`] instructing callers to enable `video-export`.
+    #[cfg(not(all(feature = "video-export", not(target_arch = "wasm32"))))]
+    pub fn export_turntable_video(
+        _scene: &CadScene,
+        _base_camera: &OrbitCamera,
+        _settings: &RenderStudioSettings,
+        _frames: usize,
+        _fps: u32,
+        _output_path: &Path,
+    ) -> Result<usize, AppError> {
+        Err(AppError::Render(
+            "video-export feature is not enabled; rebuild with --features video-export".to_string(),
+        ))
     }
 }
 
@@ -613,17 +938,8 @@ impl StudioState {
         let (width, height) = preset.dimensions();
         let target_samples = preset.target_samples();
         let max_bounces = preset.max_bounces();
-        let exposure =
-            if self.render_studio.exposure.is_finite() && self.render_studio.exposure > 0.0 {
-                self.render_studio.exposure.clamp(0.1, 10.0)
-            } else {
-                1.0
-            };
-        let hdri_rotation_rad = if self.render_studio.hdri_rotation_deg.is_finite() {
-            self.render_studio.hdri_rotation_deg.to_radians()
-        } else {
-            0.0
-        };
+        let exposure = sanitize_exposure(self.render_studio.exposure);
+        let hdri_rotation_rad = sanitize_hdri_rotation_rad(self.render_studio.hdri_rotation_deg);
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.render_studio.running = true;
@@ -729,8 +1045,8 @@ mod tests {
     use matlr::MaterialRegistry;
 
     use super::{
-        RenderJobInput, display_material_from_matlr, execute_path_trace_render,
-        render_turntable_frame_cameras,
+        RenderJobInput, RenderStudioSettings, display_material_from_matlr,
+        execute_path_trace_render, render_turntable_frame_cameras,
     };
     use crate::error::AppError;
     use crate::state::StudioState;
@@ -944,5 +1260,88 @@ mod tests {
         for k in 0..3 {
             assert!((cameras[0].eye[k] - base.eye[k]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn export_turntable_video_writes_valid_mp4_and_mkv_when_enabled() -> Result<(), AppError> {
+        let state = sample_render_state()?;
+        let settings = RenderStudioSettings {
+            width: 64,
+            height: 64,
+            target_samples: 1,
+            max_bounces: 2,
+            ..RenderStudioSettings::from(&state.render_studio)
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "calibr_turntable_video_{}_{stamp}",
+            std::process::id()
+        ));
+        let mp4_path = dir.join("turntable.mp4");
+        let mkv_path = dir.join("turntable.mkv");
+
+        #[cfg(all(feature = "video-export", not(target_arch = "wasm32")))]
+        {
+            let mp4_frames = super::video_export::export_turntable_video(
+                &state.scene,
+                &state.scene.camera,
+                &settings,
+                2,
+                24,
+                &mp4_path,
+            )?;
+            assert_eq!(mp4_frames, 2);
+            assert!(mp4_path.exists());
+            let mp4_bytes = std::fs::read(&mp4_path)?;
+            assert!(!mp4_bytes.is_empty());
+            assert!(mp4_bytes.len() >= 8);
+            assert_eq!(&mp4_bytes[4..8], b"ftyp");
+
+            let mkv_frames = super::video_export::export_turntable_video(
+                &state.scene,
+                &state.scene.camera,
+                &settings,
+                2,
+                24,
+                &mkv_path,
+            )?;
+            assert_eq!(mkv_frames, 2);
+            assert!(mkv_path.exists());
+            let mkv_bytes = std::fs::read(&mkv_path)?;
+            assert!(!mkv_bytes.is_empty());
+            assert!(mkv_bytes.len() >= 4);
+            assert_eq!(&mkv_bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(not(all(feature = "video-export", not(target_arch = "wasm32"))))]
+        {
+            let err = match super::video_export::export_turntable_video(
+                &state.scene,
+                &state.scene.camera,
+                &settings,
+                2,
+                24,
+                &mp4_path,
+            ) {
+                Ok(n) => {
+                    return Err(AppError::Render(format!(
+                        "expected video-export disabled error, got Ok({n})"
+                    )));
+                }
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("video-export"),
+                "unexpected error message: {err}"
+            );
+            let _ = mkv_path;
+            let _ = dir;
+        }
+
+        Ok(())
     }
 }

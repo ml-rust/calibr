@@ -5,3 +5,6 @@ numr = { path = "../numr" }
 solvr = { path = "../solvr" }
 cadr = { path = "../cadr" }
 femr = { path = "../femr" }
+vidr = { path = "../vidr/crates/vidr" }
+containr = { path = "../containr" }
+rav1r = { path = "../rav1r" }

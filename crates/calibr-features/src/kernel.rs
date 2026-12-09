@@ -5597,9 +5597,56 @@ fn build_closed_nurbs_curve(spec: &NurbsSectionSpec) -> Result<NurbsCurve, Featu
             }
             let req_deg = if *degree == 0 { 3 } else { *degree };
             let deg = req_deg.min(pts.len().saturating_sub(1)).max(1);
+            if deg >= 3
+                && let Some(d1) = periodic_seam_tangent(&pts)
+            {
+                return NurbsCurve::interpolate_g2(&pts, Some(d1), Some(d1), None, None)
+                    .map_err(|e| FeatureError::Kernel(BrepError::from(e)));
+            }
             NurbsCurve::interpolate(&pts, deg).map_err(|e| FeatureError::Kernel(BrepError::from(e)))
         }
     }
+}
+
+fn periodic_seam_tangent(pts: &[[f64; 3]]) -> Option<[f64; 3]> {
+    if pts.len() < 4 {
+        return None;
+    }
+    let mut total = 0.0_f64;
+    let mut first_seg = 0.0_f64;
+    let mut last_seg = 0.0_f64;
+    for (idx, pair) in pts.windows(2).enumerate() {
+        let seg = norm3(sub3(pair[1], pair[0])).sqrt();
+        if !seg.is_finite() || seg <= 0.0 {
+            return None;
+        }
+        if idx == 0 {
+            first_seg = seg;
+        }
+        last_seg = seg;
+        total += seg;
+    }
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let du_next = first_seg / total;
+    let du_prev = last_seg / total;
+    let span = du_prev + du_next;
+    if !du_next.is_finite()
+        || !du_prev.is_finite()
+        || du_next <= 1e-14
+        || du_prev <= 1e-14
+        || span <= 1e-14
+    {
+        return None;
+    }
+    let alpha = du_prev / (du_next * span);
+    let beta = du_next / (du_prev * span);
+    let d1 = add3(
+        scale3(sub3(pts[1], pts[0]), alpha),
+        scale3(sub3(pts[pts.len() - 1], pts[pts.len() - 2]), beta),
+    );
+    (d1.iter().all(|v| v.is_finite()) && norm3(d1) > 1e-12).then_some(d1)
 }
 
 fn build_spine_nurbs_curve(

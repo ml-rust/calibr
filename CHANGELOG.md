@@ -33,7 +33,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `simulation`: static, modal, buckling, thermal, orthotropic, thermo-mechanical, nonlinear plasticity, elasto-plastic, contact, multi-body contact, and bolt preload analyses now run on the femr 0.6 solvers. Contact and bolt preload results now report the real support reaction forces instead of zeros; other results are unchanged. No action needed.
+- `simulation`: static, modal, buckling, thermal, orthotropic, thermo-mechanical, nonlinear plasticity, elasto-plastic, contact, multi-body contact, bolt preload, and beam and shell analyses now run on the femr 0.6 solvers. Contact and bolt preload results now report the real support reaction forces instead of zeros, and beam and shell results report the equilibrium residual in SI units; other results are unchanged. No action needed.
 
 ## [0.9.0] - 2026-12-09
 

@@ -43,7 +43,9 @@ pub(super) const N_PER_M_TO_N_PER_MM: f64 = 1e-3;
 /// Stiffness `N/mm` to `N/m`.
 const N_PER_MM_TO_N_PER_M: f64 = 1e3;
 /// Square millimeters to square meters.
-const MM2_TO_M2: f64 = 1e-6;
+pub(super) const MM2_TO_M2: f64 = 1e-6;
+/// Millimeters to the fourth power to meters to the fourth power (second moments of area).
+pub(super) const MM4_TO_M4: f64 = 1e-12;
 /// Offset from degrees Celsius to kelvin.
 pub(super) const CELSIUS_TO_KELVIN: f64 = 273.15;
 /// Kilograms per tonne; Calibr's millimeter system measures mass in tonnes (`N*s^2/mm`).

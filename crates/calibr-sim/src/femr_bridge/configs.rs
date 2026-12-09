@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use femr::solver::{
-    BoltPreloadConfig, LineSearch, NewtonConfig, PairContactConfig, PlaneContactConfig,
-    SolveOptions, SparsePreconditioner as FemrSparsePreconditioner, StaticLinearSolver,
-    TetStaticConfig,
+    BoltPreloadConfig, LineSearch, MassFormulation, NewtonConfig, PairContactConfig,
+    PlaneContactConfig, SolveOptions, SolverConfig,
+    SparsePreconditioner as FemrSparsePreconditioner, StaticLinearSolver, TetStaticConfig,
 };
 use numr::dtype::DType;
 
@@ -33,6 +33,17 @@ pub(crate) fn femr_static_config(config: &StaticSolverConfig, dtype: DType) -> T
         tolerance: config.tolerance,
         max_iterations: config.max_iterations,
         linear_solver: StaticLinearSolver::Preconditioned,
+    }
+}
+
+/// Static settings for the `femr` beam and shell solver. `femr` picks the linear solver from the
+/// total nodal DOF count `6 * n_nodes`: a dense direct solve up to
+/// [`femr::solver::SPARSE_DOF_THRESHOLD`], IC(0)-preconditioned CG above it. The mass formulation
+/// is unused by a static solve.
+pub(crate) const fn frame_solver_config(dtype: DType) -> SolverConfig {
+    SolverConfig {
+        dtype,
+        mass_formulation: MassFormulation::Consistent,
     }
 }
 

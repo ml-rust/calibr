@@ -2,17 +2,20 @@
 
 use femr::solver::{
     BoltPreloadSolution, ContactPairResult as FemrContactPairResult, ContactState,
-    PairContactSolution, PlaneContactSolution, SparseCsrMatrix, TetElastoplasticSolution,
-    TetModalSolution, TetOrthotropicSolution, TetPlasticStepSummary, TetStaticSolution,
-    TetThermalSolution, TetThermoelasticSolution,
+    PairContactSolution, PlaneContactSolution, SparseCsrMatrix, StaticSolution,
+    TetElastoplasticSolution, TetModalSolution, TetOrthotropicSolution, TetPlasticStepSummary,
+    TetStaticSolution, TetThermalSolution, TetThermoelasticSolution,
 };
 
-use super::inputs::{CELSIUS_TO_KELVIN, KG_PER_TONNE, M_TO_MM, N_PER_M_TO_N_PER_MM, PA_TO_MPA};
-use crate::error::CsrMatrix;
+use super::frame::node_id;
+use super::inputs::{
+    CELSIUS_TO_KELVIN, KG_PER_TONNE, M_TO_MM, N_PER_M_TO_N_PER_MM, PA_TO_MPA, sim_error,
+};
+use crate::error::{CsrMatrix, SimError};
 use crate::fea::{ModalFeaResult, StaticFeaResult, ThermalFeaResult};
 use crate::multiphysics::{
-    BoltPreloadResult, ContactPairResult, ContactStaticResult, ContactStatus,
-    ElastoplasticFeaResult, LoadStepSummary,
+    BeamShellStaticResult, BoltPreloadResult, ContactPairResult, ContactStaticResult,
+    ContactStatus, ElastoplasticFeaResult, LoadStepSummary,
 };
 use crate::nonlinear::{ContactResult, ElastoPlasticResult};
 use crate::orthotropic::OrthotropicFeaResult;
@@ -227,6 +230,33 @@ pub(crate) fn elastoplastic_fea_result(sol: TetElastoplasticSolution) -> Elastop
         load_step_history: sol.load_steps.into_iter().map(load_step_summary).collect(),
         converged: sol.converged,
     }
+}
+
+/// Converts a `femr` beam and shell solution for nodes `0..n_nodes` from `m` and `rad` to `mm` and
+/// `rad`. The equilibrium residual norm stays in `femr`'s SI units (forces in `N`, moments in
+/// `N*m`): it mixes both kinds of DOF, so no single factor converts it.
+pub(crate) fn beam_shell_result(
+    sol: &StaticSolution,
+    n_nodes: usize,
+) -> Result<BeamShellStaticResult, SimError> {
+    let displacements = (0..n_nodes)
+        .map(|ni| {
+            let d = sol.displacement(node_id(ni)?).map_err(sim_error)?;
+            Ok([
+                d[0] * M_TO_MM,
+                d[1] * M_TO_MM,
+                d[2] * M_TO_MM,
+                d[3],
+                d[4],
+                d[5],
+            ])
+        })
+        .collect::<Result<Vec<_>, SimError>>()?;
+    Ok(BeamShellStaticResult {
+        displacements,
+        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
+        equilibrium_residual: sol.equilibrium_residual,
+    })
 }
 
 /// Converts a `femr` stiffness matrix (`N/m`) to a Calibr CSR matrix (`N/mm`).

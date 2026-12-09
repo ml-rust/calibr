@@ -554,6 +554,79 @@ fn beam3d_cantilever_exact_deflection() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Covers shear moduli below E/3 (timber-like), which the solver must accept.
+#[test]
+fn beam3d_torsion_low_shear_modulus_timber() -> Result<(), Box<dyn std::error::Error>> {
+    let device = CpuDevice::new();
+    let client = CpuRuntime::default_client(&device);
+
+    let l = 2000.0;
+    let e = 11_000.0;
+    let g = 700.0;
+    let area = 20_000.0;
+    let iy = 6.0e7;
+    let iz = 6.0e7;
+    let j = 2.0e6;
+    let torque = 1.0e6;
+
+    let n_seg = 4usize;
+    let nodes: Vec<[f64; 3]> = (0..=n_seg)
+        .map(|i| [l * (i as f64) / (n_seg as f64), 0.0, 0.0])
+        .collect();
+    let beams: Vec<Beam3dElement> = (0..n_seg)
+        .map(|i| Beam3dElement {
+            nodes: [i, i + 1],
+            youngs_modulus_mpa: e,
+            shear_modulus_mpa: g,
+            area_mm2: area,
+            iy_mm4: iy,
+            iz_mm4: iz,
+            j_mm4: j,
+            ref_up: [0.0, 0.0, 1.0],
+        })
+        .collect();
+
+    let mut fixed = BTreeSet::new();
+    fixed.insert(0usize);
+    let bcs = vec![DirichletBc6 {
+        nodes: fixed,
+        fix_dofs: [true; 6],
+        prescribed: [0.0; 6],
+    }];
+    let loads = vec![NodalLoad6 {
+        node: n_seg,
+        load: [0.0, 0.0, 0.0, torque, 0.0, 0.0],
+    }];
+
+    let res = solve_beam_shell_static::<CpuRuntime>(
+        &client,
+        &nodes,
+        &beams,
+        &[],
+        &bcs,
+        &loads,
+        &[],
+        DType::F64,
+    )?;
+
+    let tip = res.displacements[n_seg];
+    let exact_twist = torque * l / (g * j);
+    let err = ((tip[3] - exact_twist) / exact_twist).abs();
+    assert!(
+        err < 1e-9,
+        "torsion twist rel_err={err:.3e} (got {}, exact {exact_twist})",
+        tip[3]
+    );
+    for (axis, u) in tip[..3].iter().enumerate() {
+        assert!(
+            u.abs() < 1e-12,
+            "tip translation[{axis}] must vanish under pure torque, got {u:.3e}"
+        );
+    }
+
+    Ok(())
+}
+
 #[test]
 fn shell_tri3_simply_supported_square_plate_navier() -> Result<(), Box<dyn std::error::Error>> {
     let device = CpuDevice::new();

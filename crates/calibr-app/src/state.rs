@@ -6187,6 +6187,7 @@ impl StudioState {
             b[2] += delta[2];
         }
         body.render_mesh = body.mesh.to_render_buffers(eye);
+        body.mark_geometry_dirty();
     }
 
     // -------------------------------------------------------------------------

@@ -619,6 +619,7 @@ fn merge_scene_io_meshes(scene: &CadScene) -> Result<IoMesh, StudioCoreError> {
         color,
         uvs: Vec::new(),
         material: None,
+        foreign_metadata: None,
     })
 }
 

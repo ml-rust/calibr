@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
-use cadr::brep::{Profile2d, ProfileLoop2d, ProfileSegment2d};
+use cadr::brep::{BooleanOp, Profile2d, ProfileLoop2d, ProfileSegment2d, boolean_profiles_2d};
 use cadr::nurbs::NurbsCurve2d;
 use cadr::predicates::{Orientation, orient2d, segments_intersect_2d};
 
@@ -22,12 +22,138 @@ const MIN_FACE_AREA: f64 = 1e-12;
 /// Closed 2D profile region extracted from a [`Sketch2d`] and validated for 3D feature generation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedProfile {
-    /// Deterministic region identifier sorted by geometry.
+    /// Deterministic persistent region identifier derived from canonical outer-loop segment IDs.
     pub region_id: ProfileRegionId,
     /// Validated `cadr::brep` profile ready for extrusion or revolution.
     pub profile: Profile2d,
     /// Net positive area of the region (`outer_area - sum(hole_areas)`).
     pub area: f64,
+}
+
+/// Evaluates an exact 2D planar Boolean operation (`Union`, `Intersection`, or `Difference`)
+/// between two coplanar extracted sketch profiles.
+pub fn boolean_sketch_profiles(
+    lhs: &ExtractedProfile,
+    rhs: &ExtractedProfile,
+    op: BooleanOp,
+) -> Result<Vec<Profile2d>, SketchError> {
+    Ok(boolean_profiles_2d(&lhs.profile, &rhs.profile, op)?)
+}
+
+/// Extracts `lhs_region` and `rhs_region` from `sketch`, runs [`boolean_profiles_2d`], replaces
+/// segments belonging exclusively to those two regions with the resulting `Line`/`Arc`/`Circle`
+/// boundary segments, and returns the inserted [`SketchSegmentId`]s.
+pub fn apply_profile_boolean_to_sketch(
+    sketch: &mut Sketch2d,
+    lhs_region: ProfileRegionId,
+    rhs_region: ProfileRegionId,
+    op: BooleanOp,
+) -> Result<Vec<SketchSegmentId>, SketchError> {
+    let extracted = extract_profiles_with_sources(sketch)?;
+    let (lhs, lhs_sources) = extracted
+        .iter()
+        .find(|(ep, _)| ep.region_id == lhs_region)
+        .ok_or_else(|| SketchError::UnknownEntity(format!("{lhs_region}")))?;
+    let (rhs, rhs_sources) = extracted
+        .iter()
+        .find(|(ep, _)| ep.region_id == rhs_region)
+        .ok_or_else(|| SketchError::UnknownEntity(format!("{rhs_region}")))?;
+
+    let results = boolean_profiles_2d(&lhs.profile, &rhs.profile, op)?;
+
+    let mut preserved_sources: BTreeSet<SketchSegmentId> = BTreeSet::new();
+    for (ep, sources) in &extracted {
+        if ep.region_id != lhs_region && ep.region_id != rhs_region {
+            preserved_sources.extend(sources.iter().copied());
+        }
+    }
+
+    let mut kinds_to_insert = Vec::new();
+    for profile in &results {
+        for seg in &profile.outer.segments {
+            kinds_to_insert.push(profile_segment_to_sketch_kind(seg)?);
+        }
+        for hole in &profile.holes {
+            for seg in &hole.segments {
+                kinds_to_insert.push(profile_segment_to_sketch_kind(seg)?);
+            }
+        }
+    }
+    for kind in &kinds_to_insert {
+        kind.validate()?;
+    }
+
+    for &sid in lhs_sources.union(rhs_sources) {
+        if !preserved_sources.contains(&sid) && sketch.segments.contains_key(&sid) {
+            let _ = sketch.remove_segment(sid)?;
+        }
+    }
+
+    let mut inserted = Vec::with_capacity(kinds_to_insert.len());
+    for kind in kinds_to_insert {
+        let id = sketch.add_segment(kind, false, false)?;
+        inserted.push(id);
+    }
+    sketch.mark_dirty();
+    Ok(inserted)
+}
+
+fn profile_segment_to_sketch_kind(
+    seg: &ProfileSegment2d,
+) -> Result<SketchSegmentKind, SketchError> {
+    match seg {
+        ProfileSegment2d::Line { start, end } => Ok(SketchSegmentKind::Line {
+            start: *start,
+            end: *end,
+        }),
+        ProfileSegment2d::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => Ok(SketchSegmentKind::Arc {
+            center: *center,
+            radius: *radius,
+            start_angle: *start_angle,
+            sweep: *sweep,
+        }),
+        ProfileSegment2d::Circle { center, radius, .. } => Ok(SketchSegmentKind::Circle {
+            center: *center,
+            radius: *radius,
+        }),
+        ProfileSegment2d::Nurbs(nc) => Ok(SketchSegmentKind::Nurbs(nc.clone())),
+    }
+}
+
+fn persistent_region_id(sorted_source_ids: &[u32], used: &mut BTreeSet<u32>) -> ProfileRegionId {
+    const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
+    const FNV_PRIME: u32 = 0x0100_0193;
+
+    let mut base = FNV_OFFSET_BASIS;
+    for &seg_id in sorted_source_ids {
+        for byte in seg_id.to_le_bytes() {
+            base ^= u32::from(byte);
+            base = base.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    let mut suffix = 0_u32;
+    loop {
+        let candidate = if suffix == 0 {
+            base
+        } else {
+            let mut h = base;
+            for byte in suffix.to_le_bytes() {
+                h ^= u32::from(byte);
+                h = h.wrapping_mul(FNV_PRIME);
+            }
+            h
+        };
+        if used.insert(candidate) {
+            return ProfileRegionId(candidate);
+        }
+        suffix = suffix.wrapping_add(1);
+    }
 }
 
 /// Extracts all closed non-construction 2D profile regions (with nested holes) from `sketch`.
@@ -36,6 +162,15 @@ pub struct ExtractedProfile {
 /// CCW faces on a deterministic half-edge graph, classifies outer/hole loops by point-in-loop
 /// nesting, and returns validated [`ExtractedProfile`] regions ordered deterministically.
 pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, SketchError> {
+    Ok(extract_profiles_with_sources(sketch)?
+        .into_iter()
+        .map(|(ep, _)| ep)
+        .collect())
+}
+
+fn extract_profiles_with_sources(
+    sketch: &Sketch2d,
+) -> Result<Vec<(ExtractedProfile, BTreeSet<SketchSegmentId>)>, SketchError> {
     let mut active_segs: Vec<(SketchSegmentId, SketchSegmentKind)> = Vec::new();
     let mut max_seg_id: u32 = 0;
 
@@ -205,6 +340,7 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
     let mut vertex_grid = VertexSpatialGrid::new(SNAP_TOL * 4.0);
     let mut undirected_edges: Vec<GraphEdge> = Vec::new();
     let mut edges_by_endpoints: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    let mut dup_sources: BTreeMap<SketchSegmentId, Vec<SketchSegmentId>> = BTreeMap::new();
 
     for (sid, seg) in raw_pieces {
         let p0 = seg.start_point()?;
@@ -220,11 +356,17 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
             continue;
         }
         let ep_key = if u < v { (u, v) } else { (v, u) };
-        let is_dup = edges_by_endpoints.get(&ep_key).is_some_and(|idxs| {
+        let dup_edge = edges_by_endpoints.get(&ep_key).and_then(|idxs| {
             idxs.iter()
-                .any(|&ei| dist2(undirected_edges[ei].mid, pm) <= SNAP_TOL)
+                .copied()
+                .find(|&ei| dist2(undirected_edges[ei].mid, pm) <= SNAP_TOL)
         });
-        if !is_dup {
+        if let Some(ei) = dup_edge {
+            dup_sources
+                .entry(undirected_edges[ei].source_id)
+                .or_default()
+                .push(sid);
+        } else {
             let edge_idx = undirected_edges.len();
             undirected_edges.push(GraphEdge {
                 u,
@@ -245,19 +387,27 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
     raw_loops.extend(traced);
 
     let mut next_fresh_id = max_seg_id.saturating_add(1);
-    let mut ccw_loops: Vec<(f64, ProfileLoop2d)> = Vec::new();
+    let mut ccw_loops: Vec<(f64, ProfileLoop2d, Vec<u32>, BTreeSet<SketchSegmentId>)> = Vec::new();
 
     for loop_items in raw_loops {
         let coalesced = coalesce_loop_segments(loop_items)?;
         if coalesced.is_empty() {
             continue;
         }
+        let mut outer_source_ids: Vec<u32> = Vec::with_capacity(coalesced.len());
+        let mut loop_source_set: BTreeSet<SketchSegmentId> = BTreeSet::new();
+        for &(_, sid) in &coalesced {
+            outer_source_ids.push(sid.0);
+            loop_source_set.insert(sid);
+        }
+        outer_source_ids.sort_unstable();
+        outer_source_ids.dedup();
         let Some(lp) = build_deduped_profile_loop(coalesced, &mut next_fresh_id)? else {
             continue;
         };
         let area = lp.signed_area()?;
         if area > MIN_FACE_AREA {
-            ccw_loops.push((area, lp));
+            ccw_loops.push((area, lp, outer_source_ids, loop_source_set));
         }
     }
 
@@ -265,7 +415,7 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
         return Err(SketchError::NoClosedProfile);
     }
 
-    ccw_loops.sort_by(|(a0, l0), (a1, l1)| {
+    ccw_loops.sort_by(|(a0, l0, _, _), (a1, l1, _, _)| {
         cmp_area_then_start(*a0, &l0.segments[0], *a1, &l1.segments[0])
     });
 
@@ -275,10 +425,10 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
 
     let loop_aabbs: Vec<[f64; 4]> = ccw_loops
         .iter()
-        .map(|(_, lp)| profile_loop_aabb(lp))
+        .map(|(_, lp, _, _)| profile_loop_aabb(lp))
         .collect();
     let mut probes: Vec<[f64; 2]> = Vec::with_capacity(count);
-    for (_, lp) in &ccw_loops {
+    for (_, lp, _, _) in &ccw_loops {
         probes.push(loop_interior_probe(lp)?);
     }
 
@@ -360,7 +510,8 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
         direct_parent[i] = best_parent;
     }
 
-    let mut children_holes: BTreeMap<usize, Vec<ProfileLoop2d>> = BTreeMap::new();
+    let mut children_holes: BTreeMap<usize, Vec<(ProfileLoop2d, BTreeSet<SketchSegmentId>)>> =
+        BTreeMap::new();
     for i in 0..count {
         if !depth[i].is_multiple_of(2)
             && let Some(parent) = direct_parent[i]
@@ -368,23 +519,30 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
             children_holes
                 .entry(parent)
                 .or_default()
-                .push(ccw_loops[i].1.reversed());
+                .push((ccw_loops[i].1.reversed(), ccw_loops[i].3.clone()));
         }
     }
 
-    let mut regions = Vec::new();
-    for (idx, (outer_area, outer)) in ccw_loops.into_iter().enumerate() {
+    let mut used_region_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut regions: Vec<(ExtractedProfile, BTreeSet<SketchSegmentId>)> = Vec::new();
+    for (idx, (outer_area, outer, outer_source_ids, mut region_sources)) in
+        ccw_loops.into_iter().enumerate()
+    {
         if !depth[idx].is_multiple_of(2) {
             continue;
         }
-        let holes = children_holes.remove(&idx).unwrap_or_default();
+        let hole_entries = children_holes.remove(&idx).unwrap_or_default();
+        let mut holes = Vec::with_capacity(hole_entries.len());
         let mut net_area = outer_area;
-        for hole in &holes {
+        for (hole, hole_sources) in hole_entries {
             net_area += hole.signed_area()?;
+            region_sources.extend(hole_sources);
+            holes.push(hole);
         }
         if net_area <= MIN_FACE_AREA {
             continue;
         }
+        let region_id = persistent_region_id(&outer_source_ids, &mut used_region_ids);
         let profile = Profile2d::new(
             sketch.plane.origin,
             sketch.plane.u_axis,
@@ -392,26 +550,36 @@ pub fn extract_profiles(sketch: &Sketch2d) -> Result<Vec<ExtractedProfile>, Sket
             outer,
             holes,
         )?;
-        regions.push((net_area, profile));
+        let base_sources: Vec<SketchSegmentId> = region_sources.iter().copied().collect();
+        for sid in base_sources {
+            if let Some(extras) = dup_sources.get(&sid) {
+                region_sources.extend(extras.iter().copied());
+            }
+        }
+        regions.push((
+            ExtractedProfile {
+                region_id,
+                profile,
+                area: net_area,
+            },
+            region_sources,
+        ));
     }
 
     if regions.is_empty() {
         return Err(SketchError::NoClosedProfile);
     }
 
-    regions.sort_by(|(a0, p0), (a1, p1)| {
-        cmp_area_then_start(*a0, &p0.outer.segments[0], *a1, &p1.outer.segments[0])
+    regions.sort_by(|(e0, _), (e1, _)| {
+        cmp_area_then_start(
+            e0.area,
+            &e0.profile.outer.segments[0],
+            e1.area,
+            &e1.profile.outer.segments[0],
+        )
     });
 
-    Ok(regions
-        .into_iter()
-        .enumerate()
-        .map(|(i, (area, profile))| ExtractedProfile {
-            region_id: ProfileRegionId(i as u32),
-            profile,
-            area,
-        })
-        .collect())
+    Ok(regions)
 }
 
 #[derive(Debug, Clone)]
@@ -1641,9 +1809,9 @@ fn refine_pair_intersection(
 mod tests {
     use std::f64::consts::PI;
 
-    use cadr::brep::{BrepModel, ExtrudeConfig, OriginFeature, extrude_profile};
+    use cadr::brep::{BooleanOp, BrepModel, ExtrudeConfig, OriginFeature, extrude_profile};
 
-    use super::extract_profiles;
+    use super::{apply_profile_boolean_to_sketch, boolean_sketch_profiles, extract_profiles};
     use crate::error::SketchError;
     use crate::geometry::Sketch2d;
 
@@ -1867,6 +2035,123 @@ mod tests {
             elapsed.as_secs_f64() < 10.0,
             "1,000-loop AABB-indexed nesting took too long: {elapsed:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_region_id_survives_adding_and_editing_inner_hole()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut sk = Sketch2d::xy();
+        // Primary 10 x 10 mm square (area 100).
+        sk.add_line([0.0, 0.0], [10.0, 0.0], false, false)?;
+        sk.add_line([10.0, 0.0], [10.0, 10.0], false, false)?;
+        sk.add_line([10.0, 10.0], [0.0, 10.0], false, false)?;
+        sk.add_line([0.0, 10.0], [0.0, 0.0], false, false)?;
+        // Secondary disjoint 8 x 8 mm square (area 64) to verify invariance even across sort-order changes.
+        sk.add_line([20.0, 0.0], [28.0, 0.0], false, false)?;
+        sk.add_line([28.0, 0.0], [28.0, 8.0], false, false)?;
+        sk.add_line([28.0, 8.0], [20.0, 8.0], false, false)?;
+        sk.add_line([20.0, 8.0], [20.0, 0.0], false, false)?;
+
+        let before = extract_profiles(&sk)?;
+        assert_eq!(before.len(), 2);
+        let square_id_before = before[0].region_id;
+        let second_id_before = before[1].region_id;
+        assert_ne!(square_id_before, second_id_before);
+
+        // Add large inner circular hole (r = 4 -> area ~50.27), dropping net area below 64 so sort order flips.
+        let hole_id = sk.add_circle([5.0, 5.0], 4.0, false, false)?;
+        let with_hole = extract_profiles(&sk)?;
+        assert_eq!(with_hole.len(), 2);
+        let square_with_hole = with_hole
+            .iter()
+            .find(|r| r.profile.holes.len() == 1)
+            .ok_or("expected square profile with 1 hole")?;
+        assert_eq!(square_with_hole.region_id, square_id_before);
+        let second_after = with_hole
+            .iter()
+            .find(|r| r.profile.holes.is_empty())
+            .ok_or("expected second square profile without holes")?;
+        assert_eq!(second_after.region_id, second_id_before);
+
+        // Modifying the inner hole radius also preserves the outer square's ProfileRegionId.
+        sk.set_segment_kind(
+            hole_id,
+            crate::geometry::SketchSegmentKind::Circle {
+                center: [5.0, 5.0],
+                radius: 1.5,
+            },
+        )?;
+        let modified = extract_profiles(&sk)?;
+        let square_modified = modified
+            .iter()
+            .find(|r| r.profile.holes.len() == 1)
+            .ok_or("expected square profile after hole edit")?;
+        assert_eq!(square_modified.region_id, square_id_before);
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_sketch_profiles_overlapping_squares_yield_exact_areas()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let add_square =
+            |sk: &mut Sketch2d, x0: f64, y0: f64, side: f64| -> Result<(), SketchError> {
+                sk.add_line([x0, y0], [x0 + side, y0], false, false)?;
+                sk.add_line([x0 + side, y0], [x0 + side, y0 + side], false, false)?;
+                sk.add_line([x0 + side, y0 + side], [x0, y0 + side], false, false)?;
+                sk.add_line([x0, y0 + side], [x0, y0], false, false)?;
+                Ok(())
+            };
+
+        let mut sk_lhs = Sketch2d::xy();
+        add_square(&mut sk_lhs, 0.0, 0.0, 20.0)?;
+        let lhs = &extract_profiles(&sk_lhs)?[0];
+
+        let mut sk_rhs = Sketch2d::xy();
+        add_square(&mut sk_rhs, 10.0, 0.0, 20.0)?;
+        let rhs = &extract_profiles(&sk_rhs)?[0];
+
+        let total_area =
+            |profiles: &[cadr::brep::Profile2d]| -> Result<f64, Box<dyn std::error::Error>> {
+                let mut sum = 0.0_f64;
+                for p in profiles {
+                    let mut a = p.outer.signed_area()?;
+                    for h in &p.holes {
+                        a += h.signed_area()?;
+                    }
+                    sum += a;
+                }
+                Ok(sum)
+            };
+
+        let inter = boolean_sketch_profiles(lhs, rhs, BooleanOp::Intersection)?;
+        assert_eq!(inter.len(), 1);
+        assert!((total_area(&inter)? - 200.0).abs() < 1e-6);
+
+        let union = boolean_sketch_profiles(lhs, rhs, BooleanOp::Union)?;
+        assert_eq!(union.len(), 1);
+        assert!((total_area(&union)? - 600.0).abs() < 1e-6);
+
+        let diff = boolean_sketch_profiles(lhs, rhs, BooleanOp::Difference)?;
+        assert_eq!(diff.len(), 1);
+        assert!((total_area(&diff)? - 200.0).abs() < 1e-6);
+
+        // Single-sketch boolean roundtrip: two edge-touching 20x20 squares merge to 800 mm^2.
+        let mut sk_single = Sketch2d::xy();
+        add_square(&mut sk_single, 0.0, 0.0, 20.0)?;
+        add_square(&mut sk_single, 20.0, 0.0, 20.0)?;
+        let regs = extract_profiles(&sk_single)?;
+        assert_eq!(regs.len(), 2);
+        let inserted = apply_profile_boolean_to_sketch(
+            &mut sk_single,
+            regs[0].region_id,
+            regs[1].region_id,
+            BooleanOp::Union,
+        )?;
+        assert_eq!(inserted.len(), 4);
+        let merged = extract_profiles(&sk_single)?;
+        assert_eq!(merged.len(), 1);
+        assert!((merged[0].area - 800.0).abs() < 1e-6);
         Ok(())
     }
 }

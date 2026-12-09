@@ -1,11 +1,11 @@
 //! Generic `numr`-backed geometric constraint solver and soft-weighted interactive drag solver.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::TAU;
 
 use cadr::constraints::{
-    Circle2, Constraint, ConstraintError, ConstraintStatus, ConstraintSystem, EntityId, Line2,
-    Point2, PointRef2, SolveOptions, decompose_bipartite,
+    ChiralityGuard2, Circle2, Constraint, ConstraintError, ConstraintStatus, ConstraintSystem,
+    EntityId, Line2, Point2, PointRef2, SolveOptions, decompose_bipartite,
 };
 use cadr::predicates::{Orientation, orient2d};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
@@ -984,6 +984,10 @@ where
         sys.add_constraint(c)?;
     }
 
+    if cfg.prevent_flips {
+        register_cadr_chirality_guards(sketch, &mut sys, &map_handle)?;
+    }
+
     let opts = SolveOptions {
         max_iterations: cfg.max_iterations,
         residual_tol: cfg.residual_tol,
@@ -1026,6 +1030,422 @@ where
     }
 
     Ok((result.status, result.residual_norm, result.iterations))
+}
+
+struct HandleUnionFind {
+    parent: Vec<usize>,
+    rep_handle: Vec<PointHandle>,
+    idx_by_handle: BTreeMap<PointHandle, usize>,
+}
+
+impl HandleUnionFind {
+    fn new() -> Self {
+        Self {
+            parent: Vec::new(),
+            rep_handle: Vec::new(),
+            idx_by_handle: BTreeMap::new(),
+        }
+    }
+
+    fn intern(&mut self, handle: PointHandle) -> usize {
+        if let Some(&idx) = self.idx_by_handle.get(&handle) {
+            return idx;
+        }
+        let idx = self.parent.len();
+        self.parent.push(idx);
+        self.rep_handle.push(handle);
+        self.idx_by_handle.insert(handle, idx);
+        idx
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        let mut root = x;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        while self.parent[x] != root {
+            let next = self.parent[x];
+            self.parent[x] = root;
+            x = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: PointHandle, b: PointHandle) {
+        let ia = self.intern(a);
+        let ib = self.intern(b);
+        let ra = self.find(ia);
+        let rb = self.find(ib);
+        if ra == rb {
+            return;
+        }
+        if self.rep_handle[ra] <= self.rep_handle[rb] {
+            self.parent[rb] = ra;
+        } else {
+            self.parent[ra] = rb;
+        }
+    }
+}
+
+fn find_shortest_cycle_through_edge(
+    adj: &BTreeMap<usize, Vec<(usize, usize)>>,
+    edge_idx: usize,
+    start_u: usize,
+    target_v: usize,
+) -> Option<Vec<usize>> {
+    const MAX_CYCLE_VERTICES: usize = 64;
+    let mut visited = BTreeSet::new();
+    let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut depth: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+
+    visited.insert(target_v);
+    depth.insert(target_v, 1);
+    queue.push_back(target_v);
+
+    let mut found = false;
+    while let Some(cur) = queue.pop_front() {
+        let cur_depth = depth.get(&cur).copied().unwrap_or(1);
+        if cur_depth >= MAX_CYCLE_VERTICES {
+            continue;
+        }
+        let Some(neighbors) = adj.get(&cur) else {
+            continue;
+        };
+        for &(nxt, e_id) in neighbors {
+            if e_id == edge_idx {
+                continue;
+            }
+            if !visited.insert(nxt) {
+                continue;
+            }
+            parent.insert(nxt, cur);
+            depth.insert(nxt, cur_depth + 1);
+            if nxt == start_u {
+                found = true;
+                break;
+            }
+            queue.push_back(nxt);
+        }
+        if found {
+            break;
+        }
+    }
+
+    if !found {
+        return None;
+    }
+
+    let mut cycle = vec![start_u];
+    let mut cur = start_u;
+    while let Some(&prev) = parent.get(&cur) {
+        cycle.push(prev);
+        cur = prev;
+        if cur == target_v {
+            break;
+        }
+    }
+    if cur != target_v || cycle.len() < 3 {
+        return None;
+    }
+    Some(cycle)
+}
+
+fn canonicalize_cycle(cycle: Vec<usize>) -> Vec<usize> {
+    let n = cycle.len();
+    if n == 0 {
+        return cycle;
+    }
+    let mut min_pos = 0_usize;
+    for i in 1..n {
+        if cycle[i] < cycle[min_pos] {
+            min_pos = i;
+        }
+    }
+    let fwd_next = cycle[(min_pos + 1) % n];
+    let rev_next = cycle[(min_pos + n - 1) % n];
+    let mut out = Vec::with_capacity(n);
+    if fwd_next <= rev_next {
+        for offset in 0..n {
+            out.push(cycle[(min_pos + offset) % n]);
+        }
+    } else {
+        for offset in 0..n {
+            out.push(cycle[(min_pos + n - offset) % n]);
+        }
+    }
+    out
+}
+
+fn register_triangle_guard_variants<F>(
+    sketch: &Sketch2d,
+    sys: &mut ConstraintSystem,
+    map_handle: &F,
+    seen_tris: &mut BTreeSet<[PointHandle; 3]>,
+    handles_a: &[PointHandle],
+    handles_b: &[PointHandle],
+    handles_c: &[PointHandle],
+) -> Result<(), SketchError>
+where
+    F: Fn(PointHandle) -> Result<PointRef2, SketchError>,
+{
+    let (Some(&a0), Some(&b0), Some(&c0)) =
+        (handles_a.first(), handles_b.first(), handles_c.first())
+    else {
+        return Ok(());
+    };
+
+    let mut try_add =
+        |ha: PointHandle, hb: PointHandle, hc: PointHandle| -> Result<(), SketchError> {
+            if ha == hb || hb == hc || ha == hc {
+                return Ok(());
+            }
+            let mut key = [ha, hb, hc];
+            key.sort();
+            if !seen_tris.insert(key) {
+                return Ok(());
+            }
+            let pa = sketch.resolve_point_handle(ha)?;
+            let pb = sketch.resolve_point_handle(hb)?;
+            let pc = sketch.resolve_point_handle(hc)?;
+            let double_area = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+            if double_area.is_finite() && double_area.abs() > 1e-12 {
+                sys.add_chirality_guard2(ChiralityGuard2::Triangle {
+                    a: map_handle(ha)?,
+                    b: map_handle(hb)?,
+                    c: map_handle(hc)?,
+                    min_double_area: 0.0,
+                })?;
+            }
+            Ok(())
+        };
+
+    try_add(a0, b0, c0)?;
+    for &ha in handles_a.iter().skip(1) {
+        try_add(ha, b0, c0)?;
+    }
+    for &hb in handles_b.iter().skip(1) {
+        try_add(a0, hb, c0)?;
+    }
+    for &hc in handles_c.iter().skip(1) {
+        try_add(a0, b0, hc)?;
+    }
+    Ok(())
+}
+
+fn register_cadr_chirality_guards<F>(
+    sketch: &Sketch2d,
+    sys: &mut ConstraintSystem,
+    map_handle: &F,
+) -> Result<(), SketchError>
+where
+    F: Fn(PointHandle) -> Result<PointRef2, SketchError>,
+{
+    let mut uf = HandleUnionFind::new();
+    for (&sid, seg) in &sketch.segments {
+        match seg.kind {
+            SketchSegmentKind::Line { .. } => {
+                uf.intern(PointHandle::SegmentStart(sid));
+                uf.intern(PointHandle::SegmentEnd(sid));
+            }
+            SketchSegmentKind::Circle { .. } => {
+                uf.intern(PointHandle::SegmentCenter(sid));
+            }
+            _ => {}
+        }
+    }
+    for &pid in sketch.points.keys() {
+        uf.intern(PointHandle::Point(pid));
+    }
+
+    let mut fixed_handles: BTreeSet<PointHandle> = BTreeSet::new();
+    for (&pid, pt) in &sketch.points {
+        if pt.fixed {
+            fixed_handles.insert(PointHandle::Point(pid));
+        }
+    }
+    for (&sid, seg) in &sketch.segments {
+        if seg.fixed {
+            fixed_handles.insert(PointHandle::SegmentStart(sid));
+            fixed_handles.insert(PointHandle::SegmentEnd(sid));
+            fixed_handles.insert(PointHandle::SegmentCenter(sid));
+        }
+    }
+
+    for entry in sketch.constraints.values() {
+        if !entry.enabled {
+            continue;
+        }
+        match entry.constraint {
+            SketchConstraint::Coincident(a, b) => {
+                uf.union(a, b);
+            }
+            SketchConstraint::Fixed(SketchEntityRef::Point(pid)) => {
+                fixed_handles.insert(PointHandle::Point(pid));
+            }
+            SketchConstraint::Fixed(SketchEntityRef::Segment(sid)) => {
+                fixed_handles.insert(PointHandle::SegmentStart(sid));
+                fixed_handles.insert(PointHandle::SegmentEnd(sid));
+                fixed_handles.insert(PointHandle::SegmentCenter(sid));
+            }
+            _ => {}
+        }
+    }
+
+    let mut handles_by_root: BTreeMap<usize, Vec<PointHandle>> = BTreeMap::new();
+    let total_handles = uf.parent.len();
+    for idx in 0..total_handles {
+        let handle = uf.rep_handle[idx];
+        let root = uf.find(idx);
+        handles_by_root.entry(root).or_default().push(handle);
+    }
+    for handles in handles_by_root.values_mut() {
+        handles.sort_by(|&a, &b| {
+            let a_fixed = fixed_handles.contains(&a);
+            let b_fixed = fixed_handles.contains(&b);
+            b_fixed.cmp(&a_fixed).then_with(|| a.cmp(&b))
+        });
+        handles.dedup();
+        handles.truncate(4);
+    }
+
+    let mut dist_by_root: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for entry in sketch.constraints.values() {
+        if !entry.enabled {
+            continue;
+        }
+        if let SketchConstraint::Distance(a, b, d) = entry.constraint
+            && d.is_finite()
+            && d > DEGEN_LEN_TOL
+        {
+            let ia = uf.intern(a);
+            let ra = uf.find(ia);
+            let ib = uf.intern(b);
+            let rb = uf.find(ib);
+            if ra != rb {
+                dist_by_root.entry(ra).or_default().insert(rb);
+                dist_by_root.entry(rb).or_default().insert(ra);
+            }
+        }
+    }
+
+    let mut seen_tris: BTreeSet<[PointHandle; 3]> = BTreeSet::new();
+    for (&rp, neighbors) in &dist_by_root {
+        if neighbors.len() < 2 {
+            continue;
+        }
+        let n_vec: Vec<usize> = neighbors.iter().copied().collect();
+        let Some(hp_list) = handles_by_root.get(&rp) else {
+            continue;
+        };
+        for i in 0..n_vec.len() {
+            for j in (i + 1)..n_vec.len() {
+                let ra = n_vec[i];
+                let rb = n_vec[j];
+                if ra == rp || rb == rp || ra == rb {
+                    continue;
+                }
+                if let (Some(ha_list), Some(hb_list)) =
+                    (handles_by_root.get(&ra), handles_by_root.get(&rb))
+                {
+                    register_triangle_guard_variants(
+                        sketch,
+                        sys,
+                        map_handle,
+                        &mut seen_tris,
+                        ha_list,
+                        hb_list,
+                        hp_list,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Also guard closed polygonal line loops formed across Coincident vertices.
+    let mut line_edges: Vec<(usize, usize)> = Vec::new();
+    let mut adj: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut seen_edge_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (&sid, seg) in &sketch.segments {
+        if matches!(seg.kind, SketchSegmentKind::Line { .. }) {
+            let iu = uf.intern(PointHandle::SegmentStart(sid));
+            let cu = uf.find(iu);
+            let iv = uf.intern(PointHandle::SegmentEnd(sid));
+            let cv = uf.find(iv);
+            if cu == cv {
+                continue;
+            }
+            let pair = if cu < cv { (cu, cv) } else { (cv, cu) };
+            if seen_edge_pairs.insert(pair) {
+                let eid = line_edges.len();
+                line_edges.push(pair);
+                adj.entry(pair.0).or_default().push((pair.1, eid));
+                adj.entry(pair.1).or_default().push((pair.0, eid));
+            }
+        }
+    }
+
+    let mut seen_cycles: BTreeSet<Vec<usize>> = BTreeSet::new();
+    for (eid, &(u, v)) in line_edges.iter().enumerate() {
+        let Some(raw_cycle) = find_shortest_cycle_through_edge(&adj, eid, u, v) else {
+            continue;
+        };
+        let canon = canonicalize_cycle(raw_cycle);
+        if !seen_cycles.insert(canon.clone()) {
+            continue;
+        }
+        if canon.len() == 3 {
+            if let (Some(h0), Some(h1), Some(h2)) = (
+                handles_by_root.get(&canon[0]),
+                handles_by_root.get(&canon[1]),
+                handles_by_root.get(&canon[2]),
+            ) {
+                register_triangle_guard_variants(
+                    sketch,
+                    sys,
+                    map_handle,
+                    &mut seen_tris,
+                    h0,
+                    h1,
+                    h2,
+                )?;
+            }
+        } else if canon.len() >= 4 {
+            let handles: Vec<PointHandle> = canon
+                .iter()
+                .filter_map(|&root| handles_by_root.get(&root).and_then(|v| v.first().copied()))
+                .collect();
+            if handles.len() != canon.len() {
+                continue;
+            }
+            let mut pts = Vec::with_capacity(handles.len());
+            for &h in &handles {
+                pts.push(sketch.resolve_point_handle(h)?);
+            }
+            let p0 = pts[0];
+            let n = pts.len();
+            let mut double_area = 0.0_f64;
+            for i in 0..n {
+                let cur = pts[i];
+                let next = pts[(i + 1) % n];
+                double_area +=
+                    (cur[0] - p0[0]) * (next[1] - p0[1]) - (cur[1] - p0[1]) * (next[0] - p0[0]);
+            }
+            let area = 0.5 * double_area;
+            if area.is_finite() && area.abs() > 1e-12 {
+                let mut vertices = Vec::with_capacity(handles.len());
+                for h in handles {
+                    vertices.push(map_handle(h)?);
+                }
+                sys.add_chirality_guard2(ChiralityGuard2::PolygonLoop {
+                    vertices,
+                    min_area: 0.0,
+                })?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1778,6 +2198,135 @@ mod tests {
                 "arc equal-length dtype={dtype:?} len={len_a} expected={expected_arc_len}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn solve_via_cadr_preserves_triangle_chirality_under_aggressive_drag()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::constraints::CompiledSketchSystem;
+
+        let client = cpu_client();
+
+        let build_dragged_point_triangle = || -> Result<
+            (
+                Sketch2d,
+                crate::ids::SketchPointId,
+                crate::ids::SketchPointId,
+                crate::ids::SketchPointId,
+            ),
+            SketchError,
+        > {
+            let mut sk = Sketch2d::xy();
+            let p0 = sk.add_point([0.0, 0.0], true, false)?;
+            let p1 = sk.add_point([10.0, 0.0], true, false)?;
+            let p2 = sk.add_point([5.0, 3.0], false, false)?;
+            let drag_target = sk.add_point([3.6, -6.0], true, false)?;
+            sk.add_constraint(SketchConstraint::Distance(
+                PointHandle::Point(p0),
+                PointHandle::Point(p2),
+                6.0,
+            ))?;
+            sk.add_constraint(SketchConstraint::Distance(
+                PointHandle::Point(p1),
+                PointHandle::Point(p2),
+                8.0,
+            ))?;
+            sk.add_constraint(SketchConstraint::Distance(
+                PointHandle::Point(p2),
+                PointHandle::Point(drag_target),
+                0.0,
+            ))?;
+            Ok((sk, p0, p1, p2))
+        };
+
+        let (mut sk_unguarded, _, _, p2_u) = build_dragged_point_triangle()?;
+        assert!(CompiledSketchSystem::compile(&sk_unguarded)?.can_delegate_to_cadr(&sk_unguarded));
+        let unguarded_cfg = SketchSolverConfig {
+            prevent_flips: false,
+            ..SketchSolverConfig::default()
+        };
+        let _ = solve_sketch::<CpuRuntime>(&mut sk_unguarded, &client, DType::F64, &unguarded_cfg)?;
+        assert!(
+            sk_unguarded.get_point(p2_u)?.xy[1] < 0.0,
+            "expected unguarded aggressive drag to flip across baseline"
+        );
+
+        // Guarded solve_via_cadr must preserve initial CCW orientation branch.
+        let (mut sk_guarded, p0, p1, p2) = build_dragged_point_triangle()?;
+        let guarded_cfg = SketchSolverConfig::default();
+        assert!(guarded_cfg.prevent_flips);
+        let _ = solve_sketch::<CpuRuntime>(&mut sk_guarded, &client, DType::F64, &guarded_cfg)?;
+        let a = sk_guarded.get_point(p0)?.xy;
+        let b = sk_guarded.get_point(p1)?.xy;
+        let c = sk_guarded.get_point(p2)?.xy;
+        assert!(
+            c[1] > 0.0,
+            "expected guarded vertex to stay above y = 0, got {}",
+            c[1]
+        );
+        assert_eq!(orient2d(a, b, c)?, Orientation::Positive);
+
+        // Coincident-connected Line triangle also preserves CCW orientation via solve_via_cadr.
+        let mut sk_lines = Sketch2d::xy();
+        let l0 = sk_lines.add_line([0.0, 0.0], [10.0, 0.0], true, false)?;
+        let l1 = sk_lines.add_line([10.0, 0.0], [5.0, 3.0], false, false)?;
+        let l2 = sk_lines.add_line([5.0, 3.0], [0.0, 0.0], false, false)?;
+        let drag_line_target = sk_lines.add_point([3.6, -6.0], true, false)?;
+        sk_lines.add_constraint(SketchConstraint::Coincident(
+            PointHandle::SegmentEnd(l0),
+            PointHandle::SegmentStart(l1),
+        ))?;
+        sk_lines.add_constraint(SketchConstraint::Coincident(
+            PointHandle::SegmentEnd(l1),
+            PointHandle::SegmentStart(l2),
+        ))?;
+        sk_lines.add_constraint(SketchConstraint::Coincident(
+            PointHandle::SegmentEnd(l2),
+            PointHandle::SegmentStart(l0),
+        ))?;
+        sk_lines.add_constraint(SketchConstraint::Distance(
+            PointHandle::SegmentStart(l1),
+            PointHandle::SegmentEnd(l1),
+            8.0,
+        ))?;
+        sk_lines.add_constraint(SketchConstraint::Distance(
+            PointHandle::SegmentStart(l2),
+            PointHandle::SegmentEnd(l2),
+            6.0,
+        ))?;
+        sk_lines.add_constraint(SketchConstraint::Distance(
+            PointHandle::SegmentEnd(l1),
+            PointHandle::Point(drag_line_target),
+            0.0,
+        ))?;
+        assert!(CompiledSketchSystem::compile(&sk_lines)?.can_delegate_to_cadr(&sk_lines));
+        let _ = solve_sketch::<CpuRuntime>(&mut sk_lines, &client, DType::F64, &guarded_cfg)?;
+        let apex = sk_lines.resolve_point_handle(PointHandle::SegmentEnd(l1))?;
+        assert!(apex[1] > 0.0);
+        assert_eq!(
+            orient2d([0.0, 0.0], [10.0, 0.0], apex)?,
+            Orientation::Positive
+        );
+
+        // Near-baseline valid triangle converges to exact positive solution [3.6, 4.8].
+        let mut sk_well = Sketch2d::xy();
+        let wa = sk_well.add_point([0.0, 0.0], true, false)?;
+        let wb = sk_well.add_point([10.0, 0.0], true, false)?;
+        let wc = sk_well.add_point([3.6, 0.2], false, false)?;
+        sk_well.add_constraint(SketchConstraint::Distance(
+            PointHandle::Point(wa),
+            PointHandle::Point(wc),
+            6.0,
+        ))?;
+        sk_well.add_constraint(SketchConstraint::Distance(
+            PointHandle::Point(wb),
+            PointHandle::Point(wc),
+            8.0,
+        ))?;
+        let rep = solve_sketch::<CpuRuntime>(&mut sk_well, &client, DType::F64, &guarded_cfg)?;
+        assert_eq!(rep.status, ConstraintStatus::WellConstrained);
+        assert!(dist2(sk_well.get_point(wc)?.xy, [3.6, 4.8]) < 1e-9);
         Ok(())
     }
 }

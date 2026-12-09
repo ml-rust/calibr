@@ -1,6 +1,6 @@
 //! Associative projection of 3D B-Rep edges onto sketch planes and PTN updates.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr::brep::{BrepModel, Curve, EdgeId, EdgeQuery, EvolutionHistory, PersistentRef};
 use cadr::nurbs::NurbsCurve2d;
@@ -129,36 +129,267 @@ fn project_edge_to_kind(
         Curve::Circle {
             center,
             axis,
+            ref_dir,
             radius,
-            ..
         } => {
-            let normal = plane.normal();
-            let axis_dot = axis[0] * normal[0] + axis[1] * normal[1] + axis[2] * normal[2];
-            if axis_dot.abs() >= 1.0 - 1e-6 {
-                let c2 = plane.project_point(*center);
-                let span = t1 - t0;
-                if (span - TAU).abs() <= 1e-9 {
-                    return Ok(SketchSegmentKind::Circle {
-                        center: c2,
-                        radius: *radius,
-                    });
-                }
-                let p0 = plane.project_point(edge_data.curve.try_eval(t0)?);
-                let start_angle = (p0[1] - c2[1]).atan2(p0[0] - c2[0]);
-                let sweep = if axis_dot >= 0.0 { span } else { -span };
-                return Ok(SketchSegmentKind::Arc {
-                    center: c2,
-                    radius: *radius,
-                    start_angle,
-                    sweep,
-                });
-            }
-            project_sampled_curve(plane, &edge_data.curve, t0, t1)
+            let v_dir = [
+                axis[1] * ref_dir[2] - axis[2] * ref_dir[1],
+                axis[2] * ref_dir[0] - axis[0] * ref_dir[2],
+                axis[0] * ref_dir[1] - axis[1] * ref_dir[0],
+            ];
+            let u3 = [
+                ref_dir[0] * radius,
+                ref_dir[1] * radius,
+                ref_dir[2] * radius,
+            ];
+            let v3 = [v_dir[0] * radius, v_dir[1] * radius, v_dir[2] * radius];
+            project_conic_to_kind(plane, *center, u3, v3, t0, t1)
         }
-        Curve::Ellipse { .. } | Curve::Nurbs(_) => {
-            project_sampled_curve(plane, &edge_data.curve, t0, t1)
+        Curve::Ellipse {
+            center,
+            axis,
+            major_dir,
+            major_radius,
+            minor_radius,
+        } => {
+            let minor_dir = [
+                axis[1] * major_dir[2] - axis[2] * major_dir[1],
+                axis[2] * major_dir[0] - axis[0] * major_dir[2],
+                axis[0] * major_dir[1] - axis[1] * major_dir[0],
+            ];
+            let u3 = [
+                major_dir[0] * major_radius,
+                major_dir[1] * major_radius,
+                major_dir[2] * major_radius,
+            ];
+            let v3 = [
+                minor_dir[0] * minor_radius,
+                minor_dir[1] * minor_radius,
+                minor_dir[2] * minor_radius,
+            ];
+            project_conic_to_kind(plane, *center, u3, v3, t0, t1)
+        }
+        Curve::Nurbs(_) => project_sampled_curve(plane, &edge_data.curve, t0, t1),
+    }
+}
+
+#[inline]
+fn project_vec2(plane: &SketchPlane, v: [f64; 3]) -> [f64; 2] {
+    [
+        v[0] * plane.u_axis[0] + v[1] * plane.u_axis[1] + v[2] * plane.u_axis[2],
+        v[0] * plane.v_axis[0] + v[1] * plane.v_axis[1] + v[2] * plane.v_axis[2],
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_degenerate_conic_line(
+    c2: [f64; 2],
+    u_proj: [f64; 2],
+    v_proj: [f64; 2],
+    u_hat: [f64; 2],
+    t0: f64,
+    t1: f64,
+    is_full: bool,
+    a: f64,
+) -> Result<SketchSegmentKind, SketchError> {
+    if is_full {
+        return Ok(SketchSegmentKind::Line {
+            start: [c2[0] - a * u_hat[0], c2[1] - a * u_hat[1]],
+            end: [c2[0] + a * u_hat[0], c2[1] + a * u_hat[1]],
+        });
+    }
+
+    let alpha = u_proj[0] * u_hat[0] + u_proj[1] * u_hat[1];
+    let beta = v_proj[0] * u_hat[0] + v_proj[1] * u_hat[1];
+    let eval_s = |t: f64| -> f64 {
+        let (sn, cs) = t.sin_cos();
+        alpha * cs + beta * sn
+    };
+
+    let mut min_s = eval_s(t0).min(eval_s(t1));
+    let mut max_s = eval_s(t0).max(eval_s(t1));
+    if alpha.hypot(beta) > DEGEN_LEN_TOL {
+        let phi = beta.atan2(alpha);
+        let first = t0 + (phi - t0).rem_euclid(PI);
+        let mut t = first;
+        for _ in 0..4 {
+            if t < t1 {
+                let s = eval_s(t);
+                min_s = min_s.min(s);
+                max_s = max_s.max(s);
+                t += PI;
+            } else {
+                break;
+            }
         }
     }
+
+    if max_s - min_s <= DEGEN_LEN_TOL {
+        return Err(SketchError::ProjectionFailed(
+            "edge-on conic span projects to a degenerate point".to_string(),
+        ));
+    }
+
+    Ok(SketchSegmentKind::Line {
+        start: [c2[0] + min_s * u_hat[0], c2[1] + min_s * u_hat[1]],
+        end: [c2[0] + max_s * u_hat[0], c2[1] + max_s * u_hat[1]],
+    })
+}
+
+fn project_partial_ellipse_nurbs(
+    c2: [f64; 2],
+    u_proj: [f64; 2],
+    v_proj: [f64; 2],
+    t0: f64,
+    t1: f64,
+) -> Result<SketchSegmentKind, SketchError> {
+    let span = t1 - t0;
+    if span > 16.0 * TAU {
+        return Err(SketchError::ProjectionFailed(format!(
+            "projected partial ellipse span ({span:.3e}) exceeds supported range"
+        )));
+    }
+    let n_segs = ((span / FRAC_PI_2).ceil() as usize).max(1);
+    let dt = span / (n_segs as f64);
+    let w_mid = (0.5 * dt).cos();
+    if !w_mid.is_finite() || w_mid <= 1e-6 {
+        return Err(SketchError::ProjectionFailed(format!(
+            "projected partial ellipse segment weight ({w_mid:.3e}) is non-positive"
+        )));
+    }
+
+    let eval_pt = |ang: f64| -> [f64; 2] {
+        let (sn, cs) = ang.sin_cos();
+        [
+            c2[0] + cs * u_proj[0] + sn * v_proj[0],
+            c2[1] + cs * u_proj[1] + sn * v_proj[1],
+        ]
+    };
+
+    let mut ctrl_pts = Vec::with_capacity(2 * n_segs + 1);
+    let p_init = eval_pt(t0);
+    ctrl_pts.push([p_init[0], p_init[1], 1.0]);
+    for seg in 0..n_segs {
+        let a0 = t0 + (seg as f64) * dt;
+        let a1 = a0 + dt;
+        let amid = 0.5 * (a0 + a1);
+        let (sm, cm) = amid.sin_cos();
+        ctrl_pts.push([
+            w_mid * c2[0] + cm * u_proj[0] + sm * v_proj[0],
+            w_mid * c2[1] + cm * u_proj[1] + sm * v_proj[1],
+            w_mid,
+        ]);
+        let p_end = eval_pt(a1);
+        ctrl_pts.push([p_end[0], p_end[1], 1.0]);
+    }
+
+    let mut knots = Vec::with_capacity(2 * n_segs + 4);
+    knots.extend_from_slice(&[0.0, 0.0, 0.0]);
+    for k in 1..n_segs {
+        let u = (k as f64) / (n_segs as f64);
+        knots.push(u);
+        knots.push(u);
+    }
+    knots.extend_from_slice(&[1.0, 1.0, 1.0]);
+
+    let nc = NurbsCurve2d::new(2, knots, ctrl_pts)
+        .map_err(|e| SketchError::ProjectionFailed(e.to_string()))?;
+    Ok(SketchSegmentKind::Nurbs(nc))
+}
+
+fn project_conic_to_kind(
+    plane: &SketchPlane,
+    center: [f64; 3],
+    u3: [f64; 3],
+    v3: [f64; 3],
+    t0: f64,
+    t1: f64,
+) -> Result<SketchSegmentKind, SketchError> {
+    let c2 = plane.project_point(center);
+    let u_proj = project_vec2(plane, u3);
+    let v_proj = project_vec2(plane, v3);
+
+    // Compute exact 2D ellipse axes via eigendecomposition of Gram matrix G = M * M^T.
+    let g00 = u_proj[0] * u_proj[0] + v_proj[0] * v_proj[0];
+    let g11 = u_proj[1] * u_proj[1] + v_proj[1] * v_proj[1];
+    let g01 = u_proj[0] * u_proj[1] + v_proj[0] * v_proj[1];
+
+    let trace = g00 + g11;
+    let diff = g00 - g11;
+    let disc = diff.hypot(2.0 * g01);
+    let lambda1 = 0.5 * (trace + disc);
+    let a = lambda1.sqrt();
+    if !a.is_finite() || a <= DEGEN_LEN_TOL {
+        return Err(SketchError::ProjectionFailed(
+            "conic edge projects to a degenerate point".to_string(),
+        ));
+    }
+
+    let det_m = u_proj[0] * v_proj[1] - u_proj[1] * v_proj[0];
+    let b = (det_m.abs() / a).min(a);
+
+    let u_hat = if disc <= DEGEN_LEN_TOL * DEGEN_LEN_TOL {
+        [1.0, 0.0]
+    } else {
+        let (vx, vy) = if diff >= 0.0 {
+            (0.5 * (diff + disc), g01)
+        } else {
+            (g01, 0.5 * (-diff + disc))
+        };
+        let norm = vx.hypot(vy);
+        if norm <= DEGEN_LEN_TOL {
+            [1.0, 0.0]
+        } else {
+            let raw = [vx / norm, vy / norm];
+            if raw[0] * u_proj[0] + raw[1] * u_proj[1] < -1e-12 {
+                [-raw[0], -raw[1]]
+            } else {
+                raw
+            }
+        }
+    };
+
+    let span = t1 - t0;
+    let is_full = (span - TAU).abs() <= 1e-7;
+
+    if b <= DEGEN_LEN_TOL {
+        return project_degenerate_conic_line(c2, u_proj, v_proj, u_hat, t0, t1, is_full, a);
+    }
+
+    if (a - b).abs() <= 1e-6 {
+        let radius = 0.5 * (a + b);
+        if is_full {
+            return Ok(SketchSegmentKind::Circle { center: c2, radius });
+        }
+        let (s0, c0) = t0.sin_cos();
+        let p0 = [
+            c2[0] + c0 * u_proj[0] + s0 * v_proj[0],
+            c2[1] + c0 * u_proj[1] + s0 * v_proj[1],
+        ];
+        let start_angle = (p0[1] - c2[1]).atan2(p0[0] - c2[0]);
+        let sweep = (if det_m >= 0.0 { span } else { -span }).clamp(-TAU, TAU);
+        if sweep.abs() <= DEGEN_LEN_TOL {
+            return Err(SketchError::ProjectionFailed(
+                "projected circular arc has zero angular sweep".to_string(),
+            ));
+        }
+        return Ok(SketchSegmentKind::Arc {
+            center: c2,
+            radius,
+            start_angle,
+            sweep,
+        });
+    }
+
+    if is_full {
+        return Ok(SketchSegmentKind::Ellipse {
+            center: c2,
+            major_end: [c2[0] + a * u_hat[0], c2[1] + a * u_hat[1]],
+            minor_radius: b,
+        });
+    }
+
+    project_partial_ellipse_nurbs(c2, u_proj, v_proj, t0, t1)
 }
 
 fn project_sampled_curve(
@@ -228,10 +459,12 @@ fn project_sampled_curve(
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, TAU};
+
     use cadr::brep::{
-        BrepModel, EdgeEvolution, EdgeQuery, EntityKind, EvolutionHistory, EvolutionKind,
-        ExtrudeConfig, LocalRole, OriginFeature, PersistentRef, Profile2d, ProfileLoop2d, TopoTag,
-        extrude_profile,
+        BrepModel, Curve, Edge, EdgeEvolution, EdgeQuery, EntityKind, EvolutionHistory,
+        EvolutionKind, ExtrudeConfig, LocalRole, OriginFeature, PersistentRef, Profile2d,
+        ProfileLoop2d, TopoTag, Vertex, extrude_profile,
     };
     use calibr_model::{PtnResolution, PtnResolver};
 
@@ -313,6 +546,113 @@ mod tests {
         };
         assert!(dist2(s3, [0.0, 0.0]) < 1e-10);
         assert!(dist2(e3, [14.0, 0.0]) < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn oblique_circle_and_ellipse_project_to_analytic_ellipse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut model = BrepModel::new();
+        let insert_closed_curve_edge = |model: &mut BrepModel, curve: Curve| {
+            let p0 = curve.eval(0.0);
+            let v0 = model.vertices.insert(Vertex {
+                point: p0,
+                exact: None,
+            });
+            model.edges.insert(Edge {
+                start: v0,
+                end: v0,
+                curve,
+                t_range: (0.0, TAU),
+                radial_head: None,
+            })
+        };
+
+        // 1. 45-degree tilted 3D circle of radius 6.0 centered at [2, -3, 5] -> XY ellipse (a=6, b=6*cos(45)).
+        let r = 6.0_f64;
+        let tilt_circle = Curve::circle(
+            [2.0, -3.0, 5.0],
+            [0.0, -FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+            Some([1.0, 0.0, 0.0]),
+            r,
+        )?;
+        let e_circle = insert_closed_curve_edge(&mut model, tilt_circle);
+
+        // 2. 3D ellipse rotated in 3D with major radius 8.0 and minor radius 4.0 (45-deg tilted around local major axis).
+        let rot = 0.5_f64;
+        let major_dir = [rot.cos(), rot.sin(), 0.0];
+        let minor_dir_in_xy = [-rot.sin(), rot.cos(), 0.0];
+        // Normal tilted 45 deg around major_dir -> minor vector tilts 45 deg out of XY.
+        let ell_axis = [
+            FRAC_1_SQRT_2 * minor_dir_in_xy[0],
+            FRAC_1_SQRT_2 * minor_dir_in_xy[1],
+            FRAC_1_SQRT_2,
+        ];
+        let tilt_ellipse = Curve::ellipse([-1.0, 4.0, 2.0], ell_axis, major_dir, 8.0, 4.0)?;
+        let e_ellipse = insert_closed_curve_edge(&mut model, tilt_ellipse);
+
+        // 3. Edge-on 3D circle (axis along +X) -> projects to analytical Line on XY plane.
+        let edge_on = Curve::circle([0.0, 1.0, 3.0], [1.0, 0.0, 0.0], Some([0.0, 1.0, 0.0]), 5.0)?;
+        let e_edge_on = insert_closed_curve_edge(&mut model, edge_on);
+
+        let mut sk = Sketch2d::xy();
+        let origin = OriginFeature::new(22, 0);
+        let seg_c = project_brep_edge(
+            &mut sk,
+            &model,
+            e_circle,
+            PersistentRef::root(origin, EntityKind::Edge, LocalRole::CapEnd { index: 0 }).into(),
+        )?;
+        let seg_e = project_brep_edge(
+            &mut sk,
+            &model,
+            e_ellipse,
+            PersistentRef::root(origin, EntityKind::Edge, LocalRole::CapEnd { index: 1 }).into(),
+        )?;
+        let seg_l = project_brep_edge(
+            &mut sk,
+            &model,
+            e_edge_on,
+            PersistentRef::root(origin, EntityKind::Edge, LocalRole::CapEnd { index: 2 }).into(),
+        )?;
+
+        let SketchSegmentKind::Ellipse {
+            center: cc,
+            major_end: cm,
+            minor_radius: cb,
+        } = sk.get_segment(seg_c)?.kind
+        else {
+            return Err(
+                "expected tilted 3D circle to project to SketchSegmentKind::Ellipse".into(),
+            );
+        };
+        assert!(dist2(cc, [2.0, -3.0]) < 1e-12);
+        let ca = dist2(cc, cm);
+        assert!((ca - r).abs() < 1e-12);
+        assert!((cb - r * FRAC_PI_4.cos()).abs() < 1e-12);
+        assert!(((cm[0] - cc[0]) / ca).abs() > 1.0 - 1e-12);
+
+        let SketchSegmentKind::Ellipse {
+            center: ec,
+            major_end: em,
+            minor_radius: eb,
+        } = sk.get_segment(seg_e)?.kind
+        else {
+            return Err("expected 3D ellipse to project to SketchSegmentKind::Ellipse".into());
+        };
+        assert!(dist2(ec, [-1.0, 4.0]) < 1e-12);
+        let ea = dist2(ec, em);
+        assert!((ea - 8.0).abs() < 1e-12);
+        assert!((eb - 4.0 * FRAC_PI_4.cos()).abs() < 1e-12);
+        let ell_u = [(em[0] - ec[0]) / ea, (em[1] - ec[1]) / ea];
+        let align_dot = (ell_u[0] * major_dir[0] + ell_u[1] * major_dir[1]).abs();
+        assert!((align_dot - 1.0).abs() < 1e-12);
+
+        let SketchSegmentKind::Line { start: ls, end: le } = sk.get_segment(seg_l)?.kind else {
+            return Err("expected edge-on 3D circle to project to Line".into());
+        };
+        assert!((dist2(ls, le) - 10.0).abs() < 1e-12);
+        assert!(dist2([0.5 * (ls[0] + le[0]), 0.5 * (ls[1] + le[1])], [0.0, 1.0]) < 1e-12);
         Ok(())
     }
 }

@@ -537,6 +537,23 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: false,
                 },
             ],
+            &[
+                ToolSpec {
+                    icon: CadIcon::Extrude,
+                    label: "Region Union",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::CutExtrude,
+                    label: "Region Cut",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Diff,
+                    label: "Region Intersect",
+                    flyout: false,
+                },
+            ],
         ],
         WorkspaceMode::Assembly => &[
             &[
@@ -871,7 +888,7 @@ pub fn execute_toolbar_action(
             app.toast = Some((false, "Select a .step file to import and heal".to_string()));
         }
 
-        // --- Surface Workspace (Phase 15.3) ---
+        // --- Surface Workspace ---
         "Loft Surface" => {
             let _ = app.surface_loft()?;
         }
@@ -897,7 +914,7 @@ pub fn execute_toolbar_action(
             let _ = app.run_mold_tooling_analysis()?;
         }
 
-        // --- Mesh / Scan-to-CAD Toolbar (Phase 14.3) ---
+        // --- Mesh / Scan-to-CAD Toolbar ---
         "Move" if !app.mesh_bodies.is_empty() => {
             app.mesh_move([10.0, 0.0, 0.0])?;
         }
@@ -923,7 +940,7 @@ pub fn execute_toolbar_action(
             let _ = app.mesh_convert_to_brep()?;
         }
 
-        // --- Slicer / Maker Ergonomics (Phase 16.3) ---
+        // --- Slicer / Maker Ergonomics ---
         "Send to Slicer" => {
             let out_path = std::env::temp_dir().join("calibr_slicer_export.3mf");
             let _ = app.send_to_slicer_3mf(&out_path)?;
@@ -968,6 +985,15 @@ pub fn execute_toolbar_action(
         }
         "Constraint" => {
             app.sketch_add_constraint()?;
+        }
+        "Region Union" => {
+            let _ = app.apply_sketch_region_boolean(cadr::brep::BooleanOp::Union)?;
+        }
+        "Region Cut" => {
+            let _ = app.apply_sketch_region_boolean(cadr::brep::BooleanOp::Difference)?;
+        }
+        "Region Intersect" => {
+            let _ = app.apply_sketch_region_boolean(cadr::brep::BooleanOp::Intersection)?;
         }
         "Dimension" | "Dim" => {
             if app.workspace == WorkspaceMode::Drawing {
@@ -1204,5 +1230,9 @@ mod tests {
             tools_for_profile_and_workspace(WorkspaceProfile::Mcad, WorkspaceMode::Sketch).len()
                 >= 3
         );
+        let sketch_labels = visible_tool_labels(WorkspaceProfile::Mcad, WorkspaceMode::Sketch);
+        assert!(sketch_labels.contains(&"Region Union"));
+        assert!(sketch_labels.contains(&"Region Cut"));
+        assert!(sketch_labels.contains(&"Region Intersect"));
     }
 }

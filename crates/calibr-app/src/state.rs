@@ -9,7 +9,8 @@ use std::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
 use axp_proto::{EnforcementTier, SessionId};
 use cadr::brep::{
-    BrepModel, EdgeId, FaceId, LocalRole, Profile2d, ProfileSegment2d, SolidId, TessellationLod,
+    BooleanOp, BrepModel, EdgeId, FaceId, LocalRole, Profile2d, ProfileSegment2d, SolidId,
+    TessellationLod,
 };
 use cadr::mesh::{FitConfig, HalfEdgeMesh, mesh_to_brep_analytic, qem_decimate};
 use calibr::ai::{CadCommand, all_command_metadata, diff_documents, preview_patch_diff};
@@ -24,9 +25,10 @@ use calibr::features::{
     evaluate_document_with_store,
 };
 use calibr::model::{
-    BodyId, ConfigId, Configuration, ContentHash, CstDocument, CstItem, CstPatch, EntityKindDto,
-    FamilyTable, FeatureDecl, FeatureId, LifecycleState, LocalRoleDto, ModelStore,
-    OriginFeatureDto, PatchOp, PersistentRefDto,
+    BodyId, ConfigId, Configuration, ContentHash, CstDocument, CstItem, CstPatch, Dimension,
+    EntityKindDto, Expr, FamilyTable, FeatureDecl, FeatureId, LifecycleState, LocalRoleDto,
+    ModelError, ModelStore, OriginFeatureDto, ParameterTable, PatchOp, PersistentRefDto, Quantity,
+    Unit, to_unit,
 };
 use calibr::sim::{
     DfmConfig, DfmReport, DirichletBc, ElementOrder, FixedTemperatureBc, HAdaptiveConfig,
@@ -39,9 +41,9 @@ use calibr::sim::{
 };
 use calibr::sketch::{
     IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef,
-    SketchPlane, SketchSegmentKind, SketchSolverConfig, analyze_sketch, fillet_corner,
-    fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d, solve_sketch,
-    trim_segment,
+    SketchPlane, SketchSegmentKind, SketchSolverConfig, analyze_sketch,
+    apply_profile_boolean_to_sketch, extract_profiles, fillet_corner, fit_scribble_nurbs,
+    offset_segments, project_brep_edge, snap_cursor_2d, solve_sketch, trim_segment,
 };
 use calibr::step::StepImportReport;
 use calibr::view::{
@@ -2848,8 +2850,7 @@ impl StudioState {
             .map(ToOwned::to_owned);
         let arg_f64 = arg
             .as_deref()
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|tok| tok.parse::<f64>().ok())
+            .and_then(|s| self.eval_inline_length_mm(s).ok())
             .filter(|v| v.is_finite() && *v > 0.0);
 
         let (canonical, icon) = match head.as_str() {
@@ -4391,19 +4392,28 @@ impl StudioState {
             for (name, expr) in hud.fields {
                 if name.eq_ignore_ascii_case("distance") {
                     let trimmed = expr.trim();
-                    let num_token = trimmed
-                        .split_whitespace()
-                        .next()
-                        .unwrap_or(trimmed)
-                        .trim_end_matches("mm");
-                    if let Ok(dist) = num_token.parse::<f64>()
+                    let mut expr_slice = trimmed.to_string();
+                    let mut axis_found: Option<&'static str> = None;
+                    for lbl in ["+X", "-X", "+Y", "-Y", "+Z", "-Z"] {
+                        let paren = format!("({lbl})");
+                        if trimmed.contains(&paren) {
+                            axis_found = Some(lbl);
+                            expr_slice = trimmed.replace(&paren, "");
+                            break;
+                        }
+                        if let Some(stripped) = trimmed.strip_suffix(lbl)
+                            && stripped.chars().last().is_some_and(char::is_whitespace)
+                        {
+                            axis_found = Some(lbl);
+                            expr_slice = stripped.to_string();
+                            break;
+                        }
+                    }
+                    if let Ok(dist) = self.eval_inline_length_mm(&expr_slice)
                         && dist.is_finite()
                         && dist >= 0.0
                     {
-                        let axis_str = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]
-                            .into_iter()
-                            .find(|lbl| trimmed.contains(lbl))
-                            .unwrap_or(self.explode_draft_axis.as_str());
+                        let axis_str = axis_found.unwrap_or(self.explode_draft_axis.as_str());
                         let axis = explode_axis_from_label(axis_str);
                         let bid = self
                             .explode_draft_body_id
@@ -4418,15 +4428,147 @@ impl StudioState {
             }
             return;
         }
+        let env = self.active_param_env();
         let mut applied = 0_usize;
+        let mut last_err: Option<AppError> = None;
         for (name, expr) in hud.fields {
-            if self.apply_param_edit(&name, &expr).is_ok() {
-                applied += 1;
+            let trimmed_name = name.trim();
+            let resolved_expr = self.resolve_dim_hud_param_expr(trimmed_name, &expr, &env);
+            match self.apply_param_edit(trimmed_name, &resolved_expr) {
+                Ok(()) => applied += 1,
+                Err(err) => last_err = Some(err),
             }
         }
         if applied > 0 {
             self.toast = Some((false, format!("Applied {applied} dimension edits")));
+        } else if let Some(err) = last_err {
+            self.toast = Some((true, format!("{err}")));
         }
+    }
+
+    fn active_param_env(&self) -> BTreeMap<String, Quantity> {
+        let mut raw_map = BTreeMap::new();
+        for item in self.history.doc.items() {
+            if let CstItem::Param(p) = item {
+                raw_map.insert(p.name.clone(), p.expr.clone());
+            }
+        }
+        for row in &self.params {
+            if !row.name.is_empty() && !row.expr.is_empty() {
+                raw_map.insert(row.name.clone(), row.expr.clone());
+            }
+        }
+        if let Ok(table) = ParameterTable::from_exprs(&raw_map) {
+            return table.values().clone();
+        }
+        let mut fallback = BTreeMap::new();
+        for (name, expr_text) in raw_map {
+            if let Ok(parsed) = Expr::parse(&expr_text)
+                && let Ok(qty) = parsed.eval(&fallback)
+            {
+                fallback.insert(name, qty);
+            }
+        }
+        fallback
+    }
+
+    /// Evaluates an inline math and unit expression (for example `"1in + 4.6mm"` or `"width * 0.5"`)
+    /// against the active [`ParameterTable`] environment in millimeters, falling back to plain `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `raw` is empty, has incompatible dimensions, or fails parsing.
+    pub fn eval_inline_length_mm(&self, raw: &str) -> Result<f64, AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Cli("empty numeric expression".to_string()));
+        }
+        let env = self.active_param_env();
+        match Expr::parse(trimmed).and_then(|expr| expr.eval(&env)) {
+            Ok(qty) => {
+                let val = if qty.dim == Dimension::LENGTH {
+                    to_unit(qty, Unit::Mm)?
+                } else if qty.dim == Dimension::DIMENSIONLESS {
+                    qty.value
+                } else {
+                    return Err(AppError::Model(ModelError::DimensionMismatch {
+                        expected: Dimension::LENGTH.to_string(),
+                        actual: qty.dim.to_string(),
+                    }));
+                };
+                if val.is_finite() {
+                    Ok(val)
+                } else {
+                    Err(AppError::Model(ModelError::NonFiniteValue))
+                }
+            }
+            Err(expr_err) => {
+                if let Ok(plain) = trimmed.parse::<f64>()
+                    && plain.is_finite()
+                {
+                    return Ok(plain);
+                }
+                Err(expr_err.into())
+            }
+        }
+    }
+
+    fn resolve_dim_hud_param_expr(
+        &self,
+        name: &str,
+        raw: &str,
+        env: &BTreeMap<String, Quantity>,
+    ) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return raw.to_string();
+        }
+        let target_dim = env.get(name).map(|q| q.dim);
+        if let Ok(parsed) = Expr::parse(trimmed) {
+            let refs = parsed.referenced_params();
+            let self_ref = refs.contains(name);
+            if let Ok(qty) = parsed.eval(env) {
+                if qty.dim == Dimension::LENGTH {
+                    if !self_ref {
+                        return trimmed.to_string();
+                    }
+                    if let Ok(mm) = to_unit(qty, Unit::Mm) {
+                        return format_unit_scalar(mm, "mm");
+                    }
+                } else if qty.dim == Dimension::ANGLE {
+                    if !self_ref {
+                        return trimmed.to_string();
+                    }
+                    if let Ok(deg) = to_unit(qty, Unit::Deg) {
+                        return format_unit_scalar(deg, "deg");
+                    }
+                } else if qty.dim == Dimension::DIMENSIONLESS {
+                    if target_dim == Some(Dimension::LENGTH) {
+                        return format_unit_scalar(qty.value, "mm");
+                    }
+                    if target_dim == Some(Dimension::ANGLE) {
+                        return format_unit_scalar(qty.value, "deg");
+                    }
+                    if !self_ref {
+                        return trimmed.to_string();
+                    }
+                    return format_plain_scalar(qty.value);
+                } else if !self_ref {
+                    return trimmed.to_string();
+                }
+            }
+        } else if let Ok(plain) = trimmed.parse::<f64>()
+            && plain.is_finite()
+        {
+            if target_dim == Some(Dimension::LENGTH) {
+                return format_unit_scalar(plain, "mm");
+            }
+            if target_dim == Some(Dimension::ANGLE) {
+                return format_unit_scalar(plain, "deg");
+            }
+            return format_plain_scalar(plain);
+        }
+        trimmed.to_string()
     }
 
     /// Toggles isolating `body_id` (hiding all other bodies) or restores all bodies if already isolated.
@@ -5240,6 +5382,74 @@ impl StudioState {
         self.refresh_sketch_dof();
         self.toast = Some((false, format!("Sketch: 2D fillet R{radius_mm:.1} mm")));
         Ok(())
+    }
+
+    /// Applies a 2D planar Boolean (`Union`, `Difference`, or `Intersection`) to the first two
+    /// closed profiles in the active sketch, replacing them with the resulting boundary segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Sketch`] if no active sketch exists, fewer than two closed profiles are
+    /// extracted, or the 2D Boolean fails.
+    pub fn apply_sketch_region_boolean(&mut self, op: BooleanOp) -> Result<usize, AppError> {
+        let op_name = match op {
+            BooleanOp::Union => "Union",
+            BooleanOp::Difference => "Cut",
+            BooleanOp::Intersection => "Intersect",
+        };
+        let regions = {
+            let Some((ref sketch, _)) = self.active_sketch else {
+                let msg = format!(
+                    "Sketch Region {op_name} requires an active sketch with at least 2 closed profiles"
+                );
+                self.sketch_dof_label = msg.clone();
+                self.toast = Some((true, msg));
+                return Err(AppError::Sketch(
+                    calibr::sketch::SketchError::NoClosedProfile,
+                ));
+            };
+            match extract_profiles(sketch) {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("Sketch Region {op_name}: {err}");
+                    self.sketch_dof_label = msg.clone();
+                    self.toast = Some((true, msg));
+                    return Err(err.into());
+                }
+            }
+        };
+
+        if regions.len() < 2 {
+            let msg = format!(
+                "Sketch Region {op_name} requires at least 2 closed profiles (found {})",
+                regions.len()
+            );
+            self.sketch_dof_label = msg.clone();
+            self.toast = Some((true, msg.clone()));
+            return Err(AppError::Sketch(
+                calibr::sketch::SketchError::InvalidOperation(msg),
+            ));
+        }
+
+        let lhs_id = regions[0].region_id;
+        let rhs_id = regions[1].region_id;
+        let inserted = {
+            let sketch = self.ensure_active_sketch();
+            apply_profile_boolean_to_sketch(sketch, lhs_id, rhs_id, op)?
+        };
+        let count = inserted.len();
+        let after_profiles = self
+            .active_sketch
+            .as_ref()
+            .and_then(|(sk, _)| extract_profiles(sk).ok())
+            .map_or(0, |p| p.len());
+        self.refresh_sketch_dof();
+        let status_msg = format!(
+            "Sketch Region {op_name}: {after_profiles} profile(s), {count} boundary seg(s)"
+        );
+        self.sketch_dof_label = status_msg.clone();
+        self.toast = Some((false, status_msg));
+        Ok(count)
     }
 
     /// Adds or activates a 2D drafting layer.
@@ -7157,7 +7367,7 @@ impl StudioState {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 13 — Rollback Bar, 3D Gizmo Dragging & Interactive Canvas Sketching
+    // Rollback Bar, 3D Gizmo Dragging & Interactive Canvas Sketching
     // -------------------------------------------------------------------------
 
     /// Moves or clears the parametric rollback cursor via [`PatchOp::SetRollbackCursor`]
@@ -8063,7 +8273,7 @@ impl StudioState {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 14.3 — Mesh / Scan-to-CAD Toolbar Actions
+    // Mesh / Scan-to-CAD Toolbar Actions
     // -------------------------------------------------------------------------
 
     fn sync_mesh_body_to_scene(
@@ -8314,7 +8524,7 @@ impl StudioState {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 15.3 — Surface Workspace & Knit-to-Solid Inspector
+    // Surface Workspace & Knit-to-Solid Inspector
     // -------------------------------------------------------------------------
 
     /// Appends a parametric `loft_surface` open NURBS surface sheet feature and evaluates live.
@@ -8882,7 +9092,7 @@ impl StudioState {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 16.2–16.3 — Built-In AI-Native Copilot & Slicer/Maker Ergonomics
+    // Built-In AI-Native Copilot & Slicer/Maker Ergonomics
     // -------------------------------------------------------------------------
 
     /// Toggles the floating AI-native Assistant popup without clearing chat history or active turns.
@@ -10392,6 +10602,29 @@ pub(crate) fn shared_axp_tokio_rt() -> Result<&'static tokio::runtime::Runtime, 
             "failed to start embedded AXP Tokio runtime: {msg}"
         ))),
     }
+}
+
+fn format_plain_scalar(value: f64) -> String {
+    if !value.is_finite() || value == 0.0 {
+        return "0".to_string();
+    }
+    if value.abs() < 1e-7 || value.abs() >= 1e12 {
+        return format!("{value}");
+    }
+    let mut out = format!("{value:.9}");
+    if out.contains('.') {
+        while out.ends_with('0') {
+            out.pop();
+        }
+        if out.ends_with('.') {
+            out.pop();
+        }
+    }
+    if out == "-0" { "0".to_string() } else { out }
+}
+
+fn format_unit_scalar(value: f64, unit: &str) -> String {
+    format!("{} {unit}", format_plain_scalar(value))
 }
 
 fn format_persistent_ref_anchor(pref: &cadr::brep::PersistentRef) -> String {
@@ -13293,6 +13526,121 @@ mod tests {
                 )));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sketch_ribbon_region_boolean_and_inline_unit_expressions() -> Result<(), AppError> {
+        use crate::components::tool_strip::execute_toolbar_action;
+
+        // 1. Inline unit and math+parameter expression evaluation (`"1in + 4.6mm"` -> `30.0 mm`).
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene()?;
+        assert!((state.eval_inline_length_mm("1in + 4.6mm")? - 30.0).abs() < 1e-9);
+        assert!((state.eval_inline_length_mm("20mm + 1in / 2")? - 32.7).abs() < 1e-9);
+        assert!((state.eval_inline_length_mm("width * 0.5")? - 40.0).abs() < 1e-9);
+
+        // dispatch_drafting_command evaluates inline unit and param math expressions cleanly.
+        state.set_workspace(WorkspaceMode::Sketch);
+        let _ = state.dispatch_drafting_command("LINE 1in + 4.6mm")?;
+        let _ = state.dispatch_drafting_command("CIRCLE width * 0.5")?;
+        let (sk_cmd, _) = state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing active_sketch after command".to_string()))?;
+        let segs_cmd: Vec<_> = sk_cmd.segments.values().collect();
+        let SketchSegmentKind::Line { start, end } = segs_cmd[0].kind else {
+            return Err(AppError::Render(
+                "expected line from LINE command".to_string(),
+            ));
+        };
+        assert!(((end[0] - start[0]).hypot(end[1] - start[1]) - 30.0).abs() < 1e-9);
+        let SketchSegmentKind::Circle { radius, .. } = segs_cmd[1].kind else {
+            return Err(AppError::Render(
+                "expected circle from CIRCLE command".to_string(),
+            ));
+        };
+        assert!((radius - 40.0).abs() < 1e-9);
+
+        // commit_dim_hud evaluates both parametric unit expressions and ExplodedView distances.
+        state.dim_hud = Some(DimHudState {
+            title: "Quick Dimensions".to_string(),
+            fields: vec![("width".to_string(), "1in + 4.6mm".to_string())],
+            active_idx: 0,
+        });
+        state.commit_dim_hud();
+        let (_, bmax) = state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing bbox after dim_hud commit".to_string()))?;
+        assert!((bmax[0] - 30.0).abs() < 1e-6);
+
+        state.workspace = WorkspaceMode::Assembly;
+        state.open_explode_panel();
+        state.dim_hud = Some(DimHudState {
+            title: "Explode Step".to_string(),
+            fields: vec![("distance".to_string(), "1in + 4.6mm (+Z)".to_string())],
+            active_idx: 0,
+        });
+        state.commit_dim_hud();
+        assert!(
+            state
+                .explode_steps
+                .iter()
+                .any(|s| (s.distance_mm - 30.0).abs() < 1e-6 && s.axis[2] > 0.5)
+        );
+
+        // 2. Sketch ribbon 1-click Region Union / Cut / Intersect actions.
+        state.set_workspace(WorkspaceMode::Sketch);
+        let mut sk = Sketch2d::xy();
+        let add_rect =
+            |sketch: &mut Sketch2d, x0: f64, y0: f64, w: f64, h: f64| -> Result<(), AppError> {
+                sketch.add_line([x0, y0], [x0 + w, y0], false, false)?;
+                sketch.add_line([x0 + w, y0], [x0 + w, y0 + h], false, false)?;
+                sketch.add_line([x0 + w, y0 + h], [x0, y0 + h], false, false)?;
+                sketch.add_line([x0, y0 + h], [x0, y0], false, false)?;
+                Ok(())
+            };
+        // Two edge-touching 20x20 squares -> Region Union merges into a single 40x20 rectangle (800 mm^2).
+        add_rect(&mut sk, 0.0, 0.0, 20.0, 20.0)?;
+        add_rect(&mut sk, 20.0, 0.0, 20.0, 20.0)?;
+        state.active_sketch = Some((sk, IconCullConfig::default()));
+
+        execute_toolbar_action(&mut state, "Region Union", CadIcon::Extrude)?;
+        let (sk_after_union, _) = state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing sketch after Region Union".to_string()))?;
+        let union_profiles = extract_profiles(sk_after_union)?;
+        assert_eq!(union_profiles.len(), 1);
+        assert!((union_profiles[0].area - 800.0).abs() < 1e-6);
+        assert!(state.sketch_dof_label.contains("Sketch Region Union"));
+
+        // Second region cut: keep primary [0..40]x[0..20] and cut away disjoint [50..60]x[0..10] -> Region Cut.
+        if let Some((ref mut s, _)) = state.active_sketch {
+            add_rect(s, 50.0, 0.0, 10.0, 10.0)?;
+        }
+        execute_toolbar_action(&mut state, "Region Cut", CadIcon::CutExtrude)?;
+        let (sk_after_cut, _) = state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing sketch after Region Cut".to_string()))?;
+        let cut_profiles = extract_profiles(sk_after_cut)?;
+        assert_eq!(cut_profiles.len(), 1);
+        assert!((cut_profiles[0].area - 800.0).abs() < 1e-6);
+        assert!(state.sketch_dof_label.contains("Sketch Region Cut"));
+
+        // Region Intersect on two disjoint rectangles yields 0 resulting profiles and clear feedback.
+        let mut sk_disjoint = Sketch2d::xy();
+        add_rect(&mut sk_disjoint, 0.0, 0.0, 10.0, 10.0)?;
+        add_rect(&mut sk_disjoint, 30.0, 0.0, 10.0, 10.0)?;
+        state.active_sketch = Some((sk_disjoint, IconCullConfig::default()));
+        execute_toolbar_action(&mut state, "Region Intersect", CadIcon::Diff)?;
+        assert!(
+            state
+                .sketch_dof_label
+                .contains("Sketch Region Intersect: 0 profile(s)")
+        );
         Ok(())
     }
 }

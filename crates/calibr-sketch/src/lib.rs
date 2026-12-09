@@ -33,7 +33,9 @@ pub use ids::{
 };
 pub use layers::{BlockDef, BlockInsert, LayerDef, LayerId, LayerTable, LineType};
 pub use ops::{extend_segment, fillet_corner, mirror_entities, offset_segments, trim_segment};
-pub use profile::{ExtractedProfile, extract_profiles};
+pub use profile::{
+    ExtractedProfile, apply_profile_boolean_to_sketch, boolean_sketch_profiles, extract_profiles,
+};
 pub use projection::{ProjectedEdgeRef, project_brep_edge, update_projected_edges};
 pub use scribble::fit_scribble_nurbs;
 pub use snap::{OsnapConfig, OsnapKind, SnapCandidate, snap_cursor_2d};

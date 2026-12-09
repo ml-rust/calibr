@@ -145,6 +145,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/base"
           if git fetch --depth 1 origin screenshots:refs/remotes/origin/screenshots 2>/dev/null; then
             git archive origin/screenshots | tar -x -C "$RUNNER_TEMP/base"
+            rm -rf "$RUNNER_TEMP/base/benches"
           fi
 
       - name: Generate diff summary
@@ -187,13 +188,19 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
         run: |
           old_tree=""
+          has_origin_screenshots=false
           if git fetch --depth 1 origin screenshots:refs/remotes/origin/screenshots 2>/dev/null; then
             old_tree="$(git rev-parse origin/screenshots^{tree})"
+            has_origin_screenshots=true
           fi
 
           work="$RUNNER_TEMP/publish-repo"
           mkdir -p "$work"
           cp -r "$RUNNER_TEMP/screenshots/." "$work/"
+
+          if [[ "$has_origin_screenshots" == "true" ]] && git ls-tree -d origin/screenshots benches | grep -q .; then
+            git archive origin/screenshots benches | tar -x -C "$work"
+          fi
 
           cd "$work"
           git init -b screenshots

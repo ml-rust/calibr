@@ -45,6 +45,9 @@ jobs:
       - name: Shellcheck release scripts
         run: shellcheck scripts/ci/*.sh
 
+      - name: File size gate
+        run: scripts/ci/check_file_sizes.sh
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

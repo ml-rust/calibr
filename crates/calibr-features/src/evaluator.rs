@@ -3510,7 +3510,48 @@ fn resolve_edge_selection(
             }
             Ok(edges)
         }
+        EdgeSelection::ByFeatureOrigin {
+            feature_id,
+            concave_only,
+        } => resolve_edges_by_feature_origin(solid, history, *feature_id, *concave_only, fid),
     }
+}
+
+fn resolve_edges_by_feature_origin(
+    solid: &KernelSolid,
+    history: &[EvolutionHistory],
+    feature_id: FeatureId,
+    concave_only: bool,
+    fid: FeatureId,
+) -> Result<Vec<cadr::brep::EdgeId>, FeatureError> {
+    let Some(last) = history.last() else {
+        return Err(FeatureError::InvalidParameter(format!(
+            "feature {fid} cannot resolve edges by origin feature {feature_id}: target body has empty history"
+        )));
+    };
+    let mut edges = Vec::new();
+    for eid in solid.edge_ids() {
+        if solid.is_seam_edge(eid)? {
+            continue;
+        }
+        let Some(pref) = last.edge_result_ref(eid) else {
+            continue;
+        };
+        if pref.origin.feature_id != feature_id.0 {
+            continue;
+        }
+        if concave_only && !solid.is_edge_concave(eid)? {
+            continue;
+        }
+        edges.push(eid);
+    }
+    if edges.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "feature {fid} matched zero{} edges originating from feature {feature_id}",
+            if concave_only { " concave" } else { "" }
+        )));
+    }
+    Ok(edges)
 }
 
 fn resolve_face_selector(
@@ -3562,6 +3603,10 @@ fn resolve_edge_selector(
             }
             Ok(edges)
         }
+        EdgeSelector::ByFeatureOrigin {
+            feature_id,
+            concave_only,
+        } => resolve_edges_by_feature_origin(solid, history, *feature_id, *concave_only, fid),
     }
 }
 

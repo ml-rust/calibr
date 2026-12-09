@@ -1072,6 +1072,70 @@ impl KernelSolid {
         Ok(faces.len() <= 1)
     }
 
+    /// Returns `true` when `edge_id` is a strictly concave edge shared by two distinct faces of [`Self::solid`].
+    pub fn is_edge_concave(&self, edge_id: EdgeId) -> Result<bool, FeatureError> {
+        let solid_faces: BTreeSet<FaceId> = self.face_ids().into_iter().collect();
+        let mut adj: Vec<(FaceId, bool)> = Vec::with_capacity(2);
+        for ce_id in self.model.edge_coedges(edge_id)? {
+            let ce =
+                self.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+            let lp = self.model.loops.get(ce.face_loop).ok_or_else(|| {
+                BrepError::InvalidEntityId(format!("missing loop {:?}", ce.face_loop))
+            })?;
+            if solid_faces.contains(&lp.face) {
+                adj.push((lp.face, ce.sense));
+            }
+        }
+        let &[(f1_id, sense1), (f2_id, _)] = adj.as_slice() else {
+            return Ok(false);
+        };
+        if f1_id == f2_id {
+            return Ok(false);
+        }
+
+        let e = self
+            .model
+            .edges
+            .get(edge_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge_id:?}")))?;
+        let (t0, t1) = e.t_range;
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 + 1e-12 {
+            return Ok(false);
+        }
+        let t_mid = 0.5 * (t0 + t1);
+        let p_mid = e.curve.try_eval(t_mid)?;
+        let t_e = e.curve.tangent(t_mid)?;
+        let dir1 = if sense1 { t_e } else { neg3(t_e) };
+
+        let f1 = self
+            .model
+            .faces
+            .get(f1_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {f1_id:?}")))?;
+        let f2 = self
+            .model
+            .faces
+            .get(f2_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {f2_id:?}")))?;
+
+        let (u1, v1) = f1.surface.uv_project(p_mid)?;
+        let (u2, v2) = f2.surface.uv_project(p_mid)?;
+        let (u1, v1) = clamp_surface_uv(&f1.surface, u1, v1);
+        let (u2, v2) = clamp_surface_uv(&f2.surface, u2, v2);
+        let raw_n1 = f1.surface.try_normal(u1, v1)?;
+        let raw_n2 = f2.surface.try_normal(u2, v2)?;
+        let n1 = if f1.sense { raw_n1 } else { neg3(raw_n1) };
+        let n2 = if f2.sense { raw_n2 } else { neg3(raw_n2) };
+
+        let c = cross3(n1, n2);
+        if norm3(c) <= 1e-7 {
+            return Ok(false);
+        }
+        Ok(dot3(c, dir1) < -1e-7)
+    }
+
     /// Finds the face whose centroid lies closest to `point` within `tol`.
     pub fn matching_face_near(&self, point: [f64; 3], tol: f64) -> Result<FaceId, FeatureError> {
         check_finite3(point, "face probe point")?;
@@ -5982,6 +6046,28 @@ fn slice_nurbs3_for_edge(nc: &NurbsCurve, t_range: (f64, f64)) -> Result<NurbsCu
 }
 
 #[inline]
+fn clamp_surface_uv(surface: &Surface, u: f64, v: f64) -> (f64, f64) {
+    match surface {
+        Surface::Nurbs(ns) => {
+            let (u_min, u_max) = ns.domain_u();
+            let (v_min, v_max) = ns.domain_v();
+            let uc = if u >= u_min - 1e-10 && u <= u_max + 1e-10 {
+                u.clamp(u_min, u_max)
+            } else {
+                u
+            };
+            let vc = if v >= v_min - 1e-10 && v <= v_max + 1e-10 {
+                v.clamp(v_min, v_max)
+            } else {
+                v
+            };
+            (uc, vc)
+        }
+        _ => (u, v),
+    }
+}
+
+#[inline]
 fn project_uv(p: [f64; 3], origin: [f64; 3], u_axis: [f64; 3], v_axis: [f64; 3]) -> [f64; 2] {
     let rel = sub3(p, origin);
     [dot3(rel, u_axis), dot3(rel, v_axis)]
@@ -7106,6 +7192,94 @@ mod tests {
             "multisegment chain sweep volume rel_err={rel_err} (got {}, expected {expected_vol})",
             props.volume
         );
+        Ok(())
+    }
+
+    #[test]
+    fn is_edge_concave_classifies_box_and_inner_corner_edges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sq = ProfileLoop2d::polygon(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]])?;
+        let box_prof = Profile2d::xy(sq, Vec::new())?;
+        let (plate, _) = kernel_extrude(
+            &box_prof,
+            ExtrudeConfig::new(10.0, false, OriginFeature::new(1, 0)),
+        )?;
+        let plate_edges = plate.edge_ids();
+        assert_eq!(plate_edges.len(), 12);
+        for eid in plate_edges {
+            assert!(
+                !plate.is_edge_concave(eid)?,
+                "box edge {eid:?} must not be concave"
+            );
+        }
+
+        let l_loop = ProfileLoop2d::polygon(&[
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 10.0],
+            [10.0, 10.0],
+            [10.0, 20.0],
+            [0.0, 20.0],
+        ])?;
+        let l_prof = Profile2d::xy(l_loop, Vec::new())?;
+        let (l_solid, _) = kernel_extrude(
+            &l_prof,
+            ExtrudeConfig::new(10.0, false, OriginFeature::new(2, 0)),
+        )?;
+        let mut l_concave = 0usize;
+        for eid in l_solid.edge_ids() {
+            let e = l_solid
+                .model
+                .edges
+                .get(eid)
+                .ok_or("missing L-bracket edge")?;
+            let pm = e.curve.try_eval(0.5 * (e.t_range.0 + e.t_range.1))?;
+            let is_inner = (pm[0] - 10.0).abs() < 1e-6 && (pm[1] - 10.0).abs() < 1e-6;
+            let concave = l_solid.is_edge_concave(eid)?;
+            assert_eq!(
+                concave, is_inner,
+                "L-bracket edge at {pm:?}: expected concave={is_inner}, got {concave}"
+            );
+            if concave {
+                l_concave += 1;
+            }
+        }
+        assert_eq!(l_concave, 1);
+
+        let boss_loop =
+            ProfileLoop2d::polygon(&[[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0]])?;
+        let boss_prof = Profile2d::new(
+            [0.0, 0.0, 8.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            boss_loop,
+            Vec::new(),
+        )?;
+        let (boss, _) = kernel_extrude(
+            &boss_prof,
+            ExtrudeConfig::new(8.0, false, OriginFeature::new(3, 0)),
+        )?;
+        let (combined, _) = kernel_boolean(&plate, &boss, BooleanOp::Union)?;
+        combined.validate()?;
+        let mut boss_concave = 0usize;
+        for eid in combined.edge_ids() {
+            let e = combined.model.edges.get(eid).ok_or("missing union edge")?;
+            let pm = e.curve.try_eval(0.5 * (e.t_range.0 + e.t_range.1))?;
+            let on_root = (pm[2] - 10.0).abs() < 1e-6
+                && pm[0] >= 5.0 - 1e-6
+                && pm[0] <= 15.0 + 1e-6
+                && pm[1] >= 5.0 - 1e-6
+                && pm[1] <= 15.0 + 1e-6;
+            let concave = combined.is_edge_concave(eid)?;
+            assert_eq!(
+                concave, on_root,
+                "union boss edge at {pm:?}: expected concave={on_root}, got {concave}"
+            );
+            if concave {
+                boss_concave += 1;
+            }
+        }
+        assert_eq!(boss_concave, 4);
         Ok(())
     }
 }

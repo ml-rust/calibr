@@ -5,7 +5,8 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cadr::brep::{EntityKind, LocalRole, OriginFeature, PersistentRef, Profile2d};
 use calibr_model::{
-    BodyId, Dimension, EntityAnchor, EntityKindDto, FeatureDecl, ParameterTable, Unit, to_unit,
+    BodyId, Dimension, EntityAnchor, EntityKindDto, FeatureDecl, FeatureId, ParameterTable, Unit,
+    to_unit,
 };
 use calibr_sketch::{Sketch2d, SketchPlane, extract_profiles};
 use serde::{Deserialize, Serialize};
@@ -439,6 +440,13 @@ pub enum EdgeSelection {
     AllEdges,
     /// Select edges whose midpoint or curve lies within `tolerance_mm` of target 3D points.
     NearPoints(Vec<([f64; 3], f64)>),
+    /// Selects live non-seam edges whose provenance origin matches `feature_id`.
+    ByFeatureOrigin {
+        /// Upstream feature whose generated or owned edges are selected.
+        feature_id: FeatureId,
+        /// When `true`, keep only strictly concave edges (e.g., boss or blade root intersections).
+        concave_only: bool,
+    },
 }
 
 /// Rolling-ball edge fillet specification.
@@ -578,6 +586,13 @@ pub enum EdgeSelector {
     },
     /// Resolve all non-seam edges on the target solid in deterministic order.
     AllEdges,
+    /// Selects live non-seam edges whose provenance origin matches `feature_id`.
+    ByFeatureOrigin {
+        /// Upstream feature whose generated or owned edges are selected.
+        feature_id: FeatureId,
+        /// When `true`, keep only strictly concave edges (e.g., boss or blade root intersections).
+        concave_only: bool,
+    },
 }
 
 /// Thin-wall solid shelling specification.
@@ -2681,6 +2696,7 @@ fn parse_edge_selectors(
         }
         return Ok(out);
     }
+    let param_concave = opt_bool(decl, "concave_only")?;
     let inner = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -2689,7 +2705,13 @@ fn parse_edge_selectors(
     for tok in split_top_level_items(inner, ',') {
         let t = strip_quotes(tok.trim());
         if !t.is_empty() {
-            out.push(parse_single_edge_selector(t, params, tol_mm)?);
+            out.push(parse_single_edge_selector_with_concave(
+                t,
+                params,
+                tol_mm,
+                param_concave,
+                decl.id,
+            )?);
         }
     }
     if out.is_empty() {
@@ -2706,9 +2728,27 @@ fn parse_single_edge_selector(
     params: &ParameterTable,
     tol_mm: f64,
 ) -> Result<EdgeSelector, FeatureError> {
+    parse_single_edge_selector_with_concave(raw, params, tol_mm, None, FeatureId(0))
+}
+
+fn parse_single_edge_selector_with_concave(
+    raw: &str,
+    params: &ParameterTable,
+    tol_mm: f64,
+    param_concave: Option<bool>,
+    owner_fid: FeatureId,
+) -> Result<EdgeSelector, FeatureError> {
     let t = strip_quotes(raw.trim());
     if t.eq_ignore_ascii_case("all") {
         return Ok(EdgeSelector::AllEdges);
+    }
+    if let Some(origin_body) = t.strip_prefix("origin:") {
+        let (feature_id, concave_only) =
+            parse_origin_edge_spec(origin_body, param_concave, owner_fid)?;
+        return Ok(EdgeSelector::ByFeatureOrigin {
+            feature_id,
+            concave_only,
+        });
     }
     if let Some(pt_raw) = t.strip_prefix("near:") {
         return Ok(EdgeSelector::NearPoint {
@@ -2720,6 +2760,48 @@ fn parse_single_edge_selector(
         t,
         EntityKindDto::Edge,
     )?)))
+}
+
+fn parse_origin_edge_spec(
+    origin_body: &str,
+    param_concave: Option<bool>,
+    owner_fid: FeatureId,
+) -> Result<(FeatureId, bool), FeatureError> {
+    let mut parts = origin_body.split(':');
+    let id_str = parts.next().unwrap_or("");
+    let target_id = id_str.trim().parse::<u64>().map(FeatureId).map_err(|_| {
+        FeatureError::InvalidParameter(format!(
+            "invalid origin feature id `{id_str}` in `origin:{origin_body}`"
+        ))
+    })?;
+    let explicit_concave = match parts.next() {
+        None => None,
+        Some(mod_str) => match mod_str.trim().to_ascii_lowercase().as_str() {
+            "concave" => Some(true),
+            "all" => Some(false),
+            other => {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "invalid origin edge modifier `{other}` in `origin:{origin_body}` (expected `concave` or `all`)"
+                )));
+            }
+        },
+    };
+    if parts.next().is_some() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "invalid origin edge selector `origin:{origin_body}` (expected `origin:<feature_id>[:concave|:all]`)"
+        )));
+    }
+    let concave_only = match (explicit_concave, param_concave) {
+        (Some(true), Some(false)) | (Some(false), Some(true)) => {
+            return Err(FeatureError::InvalidParameter(format!(
+                "feature {owner_fid} has conflicting `origin:` edge modifier and `concave_only` parameter"
+            )));
+        }
+        (Some(c), _) => c,
+        (None, Some(c)) => c,
+        (None, None) => false,
+    };
+    Ok((target_id, concave_only))
 }
 
 fn parse_radius_law_from_decl(
@@ -4279,6 +4361,16 @@ fn parse_edge_selection(
         return Ok(EdgeSelection::AllEdges);
     }
 
+    if let Some(origin_body) = trimmed.strip_prefix("origin:") {
+        let param_concave = opt_bool(decl, "concave_only")?;
+        let (feature_id, concave_only) =
+            parse_origin_edge_spec(origin_body, param_concave, decl.id)?;
+        return Ok(EdgeSelection::ByFeatureOrigin {
+            feature_id,
+            concave_only,
+        });
+    }
+
     if let Some(near_body) = trimmed.strip_prefix("near:") {
         let tol_mm = opt_len(decl, params, &["edge_tol", "tolerance"])?.unwrap_or(1e-3);
         let pts = split_top_level_items(near_body, '|')
@@ -5218,6 +5310,155 @@ mod tests {
         let bad_doc = CstDocument::parse(bad_blind)?;
         let bad_state = FamilyTable::from_document(&bad_doc)?.resolve(&bad_doc, None)?;
         assert!(parse_feature_op(bad_doc.features()[0], &bad_state.parameters).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_by_feature_origin_edge_selectors_and_rejects_malformed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Part\"\n",
+            "feature 1 box \"Base\" body=1 {\n",
+            "    width = 20 mm\n",
+            "    depth = 20 mm\n",
+            "    height = 10 mm\n",
+            "}\n",
+            "feature 2 fillet \"FilletConcave\" body=1 deps=1 {\n",
+            "    edges = \"origin:1:concave\"\n",
+            "    radius = 1 mm\n",
+            "}\n",
+            "feature 3 fillet \"FilletParamTrue\" body=1 deps=1 {\n",
+            "    edges = \"origin:1\"\n",
+            "    concave_only = true\n",
+            "    radius = 1 mm\n",
+            "}\n",
+            "feature 4 chamfer \"ChamferAll\" body=1 deps=1 {\n",
+            "    edges = \"origin:1:all\"\n",
+            "    distance = 0.5 mm\n",
+            "}\n",
+            "feature 5 chamfer \"ChamferDefault\" body=1 deps=1 {\n",
+            "    edges = \"origin:1\"\n",
+            "    distance = 0.5 mm\n",
+            "}\n",
+            "feature 6 variable_fillet \"VarFilletOrigin\" body=1 deps=1 {\n",
+            "    edges = \"origin:1:concave\"\n",
+            "    law = \"linear\"\n",
+            "    start_radius = 0.5 mm\n",
+            "    end_radius = 1.5 mm\n",
+            "}\n",
+            "feature 7 variable_fillet \"VarFilletLaws\" body=1 deps=1 {\n",
+            "    edge_laws = \"[origin:1:concave = constant(1 mm); origin:2:all = linear(0.5 mm, 1.0 mm)]\"\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let state = FamilyTable::from_document(&doc)?.resolve(&doc, None)?;
+        let feats = doc.features();
+        assert_eq!(feats.len(), 7);
+
+        assert!(matches!(
+            parse_feature_op(feats[1], &state.parameters)?,
+            FeatureOp::Fillet(FilletOp {
+                edges: EdgeSelection::ByFeatureOrigin {
+                    feature_id: FeatureId(1),
+                    concave_only: true,
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_feature_op(feats[2], &state.parameters)?,
+            FeatureOp::Fillet(FilletOp {
+                edges: EdgeSelection::ByFeatureOrigin {
+                    feature_id: FeatureId(1),
+                    concave_only: true,
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_feature_op(feats[3], &state.parameters)?,
+            FeatureOp::Chamfer(ChamferOp {
+                edges: EdgeSelection::ByFeatureOrigin {
+                    feature_id: FeatureId(1),
+                    concave_only: false,
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_feature_op(feats[4], &state.parameters)?,
+            FeatureOp::Chamfer(ChamferOp {
+                edges: EdgeSelection::ByFeatureOrigin {
+                    feature_id: FeatureId(1),
+                    concave_only: false,
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_feature_op(feats[5], &state.parameters)?,
+            FeatureOp::VariableFillet(VariableFilletSpec {
+                ref edge_laws,
+                ..
+            }) if matches!(
+                edge_laws.as_slice(),
+                [(
+                    EdgeSelector::ByFeatureOrigin {
+                        feature_id: FeatureId(1),
+                        concave_only: true,
+                    },
+                    FilletRadiusLaw::Linear { .. }
+                )]
+            )
+        ));
+        assert!(matches!(
+            parse_feature_op(feats[6], &state.parameters)?,
+            FeatureOp::VariableFillet(VariableFilletSpec {
+                ref edge_laws,
+                ..
+            }) if matches!(
+                edge_laws.as_slice(),
+                [
+                    (
+                        EdgeSelector::ByFeatureOrigin {
+                            feature_id: FeatureId(1),
+                            concave_only: true,
+                        },
+                        FilletRadiusLaw::Constant(_)
+                    ),
+                    (
+                        EdgeSelector::ByFeatureOrigin {
+                            feature_id: FeatureId(2),
+                            concave_only: false,
+                        },
+                        FilletRadiusLaw::Linear { .. }
+                    )
+                ]
+            )
+        ));
+
+        let bad_cases = [
+            "feature 1 fillet \"BadId\" body=1 {\n    edges = \"origin:abc\"\n    radius = 1 mm\n}\n",
+            "feature 1 fillet \"EmptyId\" body=1 {\n    edges = \"origin:\"\n    radius = 1 mm\n}\n",
+            "feature 1 fillet \"BadMod\" body=1 {\n    edges = \"origin:1:convex\"\n    radius = 1 mm\n}\n",
+            "feature 1 fillet \"ExtraColon\" body=1 {\n    edges = \"origin:1:concave:0\"\n    radius = 1 mm\n}\n",
+            "feature 1 fillet \"ConflictFalse\" body=1 {\n    edges = \"origin:1:concave\"\n    concave_only = false\n    radius = 1 mm\n}\n",
+            "feature 1 chamfer \"ConflictTrue\" body=1 {\n    edges = \"origin:1:all\"\n    concave_only = true\n    distance = 1 mm\n}\n",
+            "feature 1 variable_fillet \"VarBadMod\" body=1 {\n    edges = \"origin:1:bogus\"\n    law = \"constant\"\n    radius = 1 mm\n}\n",
+            "feature 1 variable_fillet \"VarLawBadId\" body=1 {\n    edge_laws = \"[origin:nope:concave = constant(1 mm)]\"\n}\n",
+        ];
+        for case in bad_cases {
+            let bad_src = format!("calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Part\"\n{case}");
+            let bad_doc = CstDocument::parse(&bad_src)?;
+            let bad_state = FamilyTable::from_document(&bad_doc)?.resolve(&bad_doc, None)?;
+            assert!(
+                parse_feature_op(bad_doc.features()[0], &bad_state.parameters).is_err(),
+                "expected malformed origin selector to fail: {case}"
+            );
+        }
         Ok(())
     }
 }

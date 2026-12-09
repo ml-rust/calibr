@@ -13,12 +13,13 @@ cadr = { workspace = true, default-features = false }
 calibr-model = { workspace = true }
 femr = { workspace = true, default-features = false }
 numr = { workspace = true, default-features = false, features = ["sparse"] }
+rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
 [features]
 default = ["rayon"]
-rayon = ["cadr/rayon", "femr/rayon", "numr/rayon"]
+rayon = ["dep:rayon", "cadr/rayon", "femr/rayon", "numr/rayon"]
 cuda = ["cadr/cuda", "femr/cuda", "numr/cuda"]
 wgpu = ["cadr/wgpu", "femr/wgpu", "numr/wgpu"]
 

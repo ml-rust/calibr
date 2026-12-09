@@ -14,7 +14,8 @@ use calibr_model::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    SimError, add3, cross3, dot3, invert_jac_3x3_t, norm3, scale3, solid_angle_winding, sub3,
+    SimError, add3, cross3, dot3, invert_jac_3x3_t, norm_sq3, norm3, scale3, solid_angle_winding,
+    sub3,
 };
 
 /// Supported finite-element study types.
@@ -570,6 +571,9 @@ pub fn generate_tet_mesh_from_solid(
         )));
     }
 
+    let trace = std::env::var_os("CALIBR_SIM_TRACE").is_some();
+    let mut t_step = trace.then(std::time::Instant::now);
+
     match model.check_manifold_and_euler(solid) {
         Ok(_) => {}
         Err(
@@ -580,6 +584,13 @@ pub fn generate_tet_mesh_from_solid(
             return Err(SimError::NonWatertight(e.to_string()));
         }
         Err(other) => return Err(SimError::Brep(other)),
+    }
+    if let Some(t) = t_step.as_mut() {
+        eprintln!(
+            "[mesher] check_manifold_and_euler: {} ms",
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
     }
 
     let tess_cfg = TessellationConfig {
@@ -601,11 +612,38 @@ pub fn generate_tet_mesh_from_solid(
         .into_iter()
         .zip(tess.triangle_faces)
         .collect();
+    if let Some(t) = t_step.as_mut() {
+        eprintln!(
+            "[mesher] tessellate_solid: pts={}, surf_tris={} in {} ms",
+            pts.len(),
+            surf_tris.len(),
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
+    }
 
     // Refine large planar face interior triangles before 3D tetrahedralization.
     refine_planar_surface_triangles(model, &mut pts, &mut surf_tris, target_edge_mm)?;
+    if let Some(t) = t_step.as_mut() {
+        eprintln!(
+            "[mesher] refine_planar_surface_triangles: pts={}, surf_tris={} in {} ms",
+            pts.len(),
+            surf_tris.len(),
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
+    }
 
     let interior_pts = generate_interior_points(&pts, &surf_tris, target_edge_mm);
+    if let Some(t) = t_step.as_mut() {
+        eprintln!(
+            "[mesher] generate_interior_points: interior_pts={} in {} ms",
+            interior_pts.len(),
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
+    }
+
     let mut del = Delaunay3d::new(pts.clone(), &surf_tris)?;
     for v in 0..pts.len() {
         del.insert_point(v)?;
@@ -615,10 +653,44 @@ pub fn generate_tet_mesh_from_solid(
     for v in interior_indices {
         del.insert_point(v)?;
     }
+    if let Some(t) = t_step.as_mut() {
+        eprintln!(
+            "[mesher] Delaunay3d insert_point: tets={} in {} ms",
+            del.tets.len(),
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
+    }
 
     // Recover sharp B-Rep ridges and all boundary edges/faces as actual tetrahedral entities.
-    del.recover_boundary_edges(32)?;
-    del.recover_boundary_faces(64)?;
+    let edge_res = del.recover_boundary_edges(32, trace);
+    if let Some(t) = t_step.as_mut() {
+        let rounds = edge_res.as_ref().map_or(0, |&r| r);
+        eprintln!(
+            "[mesher] recover_boundary_edges: rounds={rounds}, surf_tris={} in {} ms",
+            del.surf_tris.len(),
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
+    }
+    edge_res?;
+
+    let face_res = del.recover_boundary_faces(64, trace);
+    if let Some(t) = t_step.as_mut() {
+        let rounds = face_res.as_ref().map_or(0, |&r| r);
+        eprintln!(
+            "[mesher] recover_boundary_faces: rounds={rounds}, surf_tris={} in {} ms",
+            del.surf_tris.len(),
+            t.elapsed().as_millis()
+        );
+        *t = std::time::Instant::now();
+    }
+    face_res?;
+
+    del.eliminate_interior_slivers(trace)?;
+    if let Some(t) = t_step.as_mut() {
+        *t = std::time::Instant::now();
+    }
 
     // Extract strictly interior tets inside the closed surface membrane using solid-angle winding.
     let (raw_nodes, raw_tets, raw_surf_tris) = del.extract_interior_mesh()?;
@@ -644,6 +716,14 @@ pub fn generate_tet_mesh_from_solid(
             (n10, e10, mids)
         }
     };
+    if let Some(t) = t_step {
+        eprintln!(
+            "[mesher] extract_interior_mesh + promote: nodes={}, elements={} in {} ms",
+            nodes.len(),
+            elements.len(),
+            t.elapsed().as_millis()
+        );
+    }
 
     let mut boundary_face_nodes: BTreeMap<FaceId, BTreeSet<usize>> = BTreeMap::new();
     for (tri, fid) in &raw_surf_tris {
@@ -778,11 +858,15 @@ pub(crate) fn tet10_eval_jacobian(
     l: [f64; 4],
 ) -> (f64, [f64; 10], [[f64; 3]; 10]) {
     let (n, dn_ref) = tet10_shape_and_dref(l);
+    // Use translation-invariant displacements (x_i - x_0) since sum_i dN_i/dxi == 0,
+    // avoiding O(|x| * eps_f64) cancellation for elements far from the origin.
+    let origin = coords[0];
     let mut jac = [[0.0_f64; 3]; 3];
-    for (node, dnr) in coords.iter().zip(dn_ref.iter()) {
+    for (node, dnr) in coords[1..].iter().zip(dn_ref[1..].iter()) {
+        let dx = sub3(*node, origin);
         for phys in 0..3 {
             for ref_k in 0..3 {
-                jac[phys][ref_k] += node[phys] * dnr[ref_k];
+                jac[phys][ref_k] += dx[phys] * dnr[ref_k];
             }
         }
     }
@@ -1018,6 +1102,19 @@ fn refine_planar_surface_triangles(
         } = face.surface
         {
             let face_normal = face.face_normal_at(0.0, 0.0);
+            let n_len = norm3(face_normal);
+            let n_unit = if n_len > 0.0 {
+                scale3(face_normal, n_len.recip())
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let project_onto_plane = |p: [f64; 3]| -> [f64; 3] {
+                if n_len > 0.0 {
+                    sub3(p, scale3(n_unit, dot3(sub3(p, origin), n_unit)))
+                } else {
+                    p
+                }
+            };
             for tri in &mut tris {
                 *tri = orient_planar_tri(pts, face_normal, *tri);
             }
@@ -1068,11 +1165,11 @@ fn refine_planar_surface_triangles(
                     };
                     let pa = pts[a];
                     let pb = pts[b];
-                    let mid = [
+                    let mid = project_onto_plane([
                         0.5 * (pa[0] + pb[0]),
                         0.5 * (pa[1] + pb[1]),
                         0.5 * (pa[2] + pb[2]),
-                    ];
+                    ]);
                     let m_idx = pts.len();
                     pts.push(mid);
                     touched[t0] = true;
@@ -1108,11 +1205,11 @@ fn refine_planar_surface_triangles(
                         let e20 = norm3(sub3(p0, p2));
                         let h_min = 2.0 * area / e01.max(e12).max(e20).max(1e-12);
                         if area > area_thresh && h_min > 0.35 * target_edge_mm {
-                            let c_pt = [
+                            let c_pt = project_onto_plane([
                                 (p0[0] + p1[0] + p2[0]) / 3.0,
                                 (p0[1] + p1[1] + p2[1]) / 3.0,
                                 (p0[2] + p1[2] + p2[2]) / 3.0,
-                            ];
+                            ]);
                             let c_idx = pts.len();
                             pts.push(c_pt);
                             touched[ti] = true;
@@ -1164,53 +1261,105 @@ fn third_vertex(tri: [usize; 3], a: usize, b: usize) -> Option<usize> {
     tri.iter().copied().find(|&v| v != a && v != b)
 }
 
+fn replace_edge_tri(
+    edge_map: &mut BTreeMap<(usize, usize), Vec<usize>>,
+    edge: (usize, usize),
+    old_tri: usize,
+    new_tri: usize,
+) {
+    if let Some(inc) = edge_map.get_mut(&edge) {
+        for slot in inc.iter_mut() {
+            if *slot == old_tri {
+                *slot = new_tri;
+                break;
+            }
+        }
+    }
+}
+
 fn lawson_flip_planar(
     pts: &[[f64; 3]],
     tris: &mut [[usize; 3]],
     proj_2d: impl Fn([f64; 3]) -> [f64; 2],
 ) -> Result<(), SimError> {
     let uv: Vec<[f64; 2]> = pts.iter().map(|&p| proj_2d(p)).collect();
-    let max_iters = (tris.len() * 8).max(16);
-    for _ in 0..max_iters {
-        let mut flipped = false;
-        let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-        for (ti, tri) in tris.iter().enumerate() {
-            for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                edge_map.entry(sorted_edge_key(a, b)).or_default().push(ti);
-            }
-        }
+    let max_flips = (tris.len() * 8).max(16);
 
-        for ((a, b), inc) in edge_map {
-            if inc.len() != 2 {
-                continue;
-            }
-            let (t0, t1) = (inc[0], inc[1]);
-            let (Some(c), Some(d)) = (third_vertex(tris[t0], a, b), third_vertex(tris[t1], a, b))
-            else {
-                continue;
-            };
-            if c == d {
-                continue;
-            }
-            let (mut pa, mut pb, pc) = (uv[a], uv[b], uv[c]);
-            let (mut va, mut vb) = (a, b);
-            if orient2d(pa, pb, pc)? != Orientation::Positive {
-                std::mem::swap(&mut pa, &mut pb);
-                std::mem::swap(&mut va, &mut vb);
-            }
-            let pd = uv[d];
-            if incircle(pa, pb, pc, pd)? == Orientation::Positive
-                && orient2d(pc, pd, uv[vb])? == Orientation::Positive
-                && orient2d(pd, pc, uv[va])? == Orientation::Positive
-            {
-                tris[t0] = [c, d, vb];
-                tris[t1] = [d, c, va];
-                flipped = true;
+    let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (ti, tri) in tris.iter().enumerate() {
+        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            edge_map.entry(sorted_edge_key(a, b)).or_default().push(ti);
+        }
+    }
+
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut in_queue: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (&ek, inc) in &edge_map {
+        if inc.len() == 2 && in_queue.insert(ek) {
+            queue.push_back(ek);
+        }
+    }
+
+    let mut flips = 0usize;
+    while let Some((a, b)) = queue.pop_front() {
+        in_queue.remove(&(a, b));
+        let Some(inc) = edge_map.get(&(a, b)) else {
+            continue;
+        };
+        if inc.len() != 2 {
+            continue;
+        }
+        let (t0, t1) = (inc[0], inc[1]);
+        if t0 == t1 {
+            continue;
+        }
+        let (Some(c), Some(d)) = (third_vertex(tris[t0], a, b), third_vertex(tris[t1], a, b))
+        else {
+            continue;
+        };
+        if c == d {
+            continue;
+        }
+        let (mut pa, mut pb, pc) = (uv[a], uv[b], uv[c]);
+        let (mut va, mut vb) = (a, b);
+        if orient2d(pa, pb, pc)? != Orientation::Positive {
+            std::mem::swap(&mut pa, &mut pb);
+            std::mem::swap(&mut va, &mut vb);
+        }
+        let pd = uv[d];
+        if incircle(pa, pb, pc, pd)? == Orientation::Positive
+            && orient2d(pc, pd, uv[vb])? == Orientation::Positive
+            && orient2d(pd, pc, uv[va])? == Orientation::Positive
+        {
+            tris[t0] = [c, d, vb];
+            tris[t1] = [d, c, va];
+            flips += 1;
+
+            edge_map.remove(&(a, b));
+            let ek_cd = sorted_edge_key(c, d);
+            let cd_inc = edge_map.entry(ek_cd).or_default();
+            cd_inc.push(t0);
+            cd_inc.push(t1);
+            let ek_c_va = sorted_edge_key(c, va);
+            let ek_d_vb = sorted_edge_key(d, vb);
+            replace_edge_tri(&mut edge_map, ek_c_va, t0, t1);
+            replace_edge_tri(&mut edge_map, ek_d_vb, t1, t0);
+
+            if flips >= max_flips {
                 break;
             }
-        }
-        if !flipped {
-            break;
+            for quad_edge in [
+                sorted_edge_key(c, vb),
+                ek_d_vb,
+                sorted_edge_key(d, va),
+                ek_c_va,
+            ] {
+                if edge_map.get(&quad_edge).is_some_and(|v| v.len() == 2)
+                    && in_queue.insert(quad_edge)
+                {
+                    queue.push_back(quad_edge);
+                }
+            }
         }
     }
     Ok(())
@@ -1248,30 +1397,59 @@ fn generate_interior_points(
     let nx = nx_f as usize;
     let ny = ny_f as usize;
     let nz = nz_f as usize;
+    if nx <= 1 || ny <= 1 || nz <= 1 {
+        return Vec::new();
+    }
 
     let min_clearance_sq = (0.32 * target_edge_mm) * (0.32 * target_edge_mm);
     let raw_tris: Vec<[usize; 3]> = surf_tris.iter().map(|&(tri, _)| tri).collect();
     let bvh = TriangleBvh::from_mesh(pts, &raw_tris);
 
-    let mut interior = Vec::new();
-    for iz in 1..nz {
+    let eval_grid_point = |iz: usize, iy: usize, ix: usize| -> Option<[f64; 3]> {
         let z = bmin[2] + dz * (iz as f64) / (nz as f64);
-        for iy in 1..ny {
-            let y = bmin[1] + dy * (iy as f64) / (ny as f64);
-            for ix in 1..nx {
-                let x = bmin[0] + dx * (ix as f64) / (nx as f64);
-                let p = [x, y, z];
+        let y = bmin[1] + dy * (iy as f64) / (ny as f64);
+        let x = bmin[0] + dx * (ix as f64) / (nx as f64);
+        let p = [x, y, z];
 
-                let too_close = bvh
-                    .point_distance_sq(p)
-                    .is_some_and(|hit| hit.distance_sq < min_clearance_sq);
-                if !too_close && winding_number(p, pts, surf_tris) > 0.5 {
-                    interior.push(p);
+        let too_close = bvh
+            .point_distance_sq(p)
+            .is_some_and(|hit| hit.distance_sq < min_clearance_sq);
+        (!too_close && winding_number(p, pts, surf_tris) > 0.5).then_some(p)
+    };
+
+    #[cfg(feature = "rayon")]
+    {
+        use rayon::prelude::*;
+        let cz = nz - 1;
+        let cy = ny - 1;
+        let cx = nx - 1;
+        let stride_z = cy * cx;
+        let total = cz * stride_z;
+        (0..total)
+            .into_par_iter()
+            .filter_map(|flat_idx| {
+                let iz = 1 + flat_idx / stride_z;
+                let rem = flat_idx % stride_z;
+                let iy = 1 + rem / cx;
+                let ix = 1 + rem % cx;
+                eval_grid_point(iz, iy, ix)
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut interior = Vec::new();
+        for iz in 1..nz {
+            for iy in 1..ny {
+                for ix in 1..nx {
+                    if let Some(p) = eval_grid_point(iz, iy, ix) {
+                        interior.push(p);
+                    }
                 }
             }
         }
+        interior
     }
-    interior
 }
 
 fn winding_number(p: [f64; 3], pts: &[[f64; 3]], surf_tris: &[([usize; 3], FaceId)]) -> f64 {
@@ -1313,6 +1491,8 @@ struct Delaunay3d {
     pts: Vec<[f64; 3]>,
     surf_tris: Vec<([usize; 3], FaceId)>,
     tets: Vec<TetCell>,
+    vert_tets: Vec<BTreeSet<usize>>,
+    free_tets: Vec<usize>,
     super_start: usize,
     hint_tet: usize,
     visit_marks: Vec<u32>,
@@ -1352,6 +1532,11 @@ impl Delaunay3d {
             SimError::MeshQuality("degenerate enclosing super-tetrahedron".to_string())
         })?;
 
+        let mut vert_tets = vec![BTreeSet::new(); pts.len()];
+        for &vi in &root_v {
+            vert_tets[vi].insert(0);
+        }
+
         Ok(Self {
             pts,
             surf_tris: surf_tris.to_vec(),
@@ -1360,6 +1545,8 @@ impl Delaunay3d {
                 nbr: [None; 4],
                 alive: true,
             }],
+            vert_tets,
+            free_tets: Vec::new(),
             super_start,
             hint_tet: 0,
             visit_marks: vec![0],
@@ -1367,14 +1554,56 @@ impl Delaunay3d {
         })
     }
 
+    fn push_point(&mut self, p: [f64; 3]) -> usize {
+        let idx = self.pts.len();
+        self.pts.push(p);
+        self.vert_tets.push(BTreeSet::new());
+        idx
+    }
+
+    fn pop_unused_point(&mut self, idx: usize) {
+        if idx + 1 == self.pts.len() && self.vert_tets.get(idx).is_some_and(BTreeSet::is_empty) {
+            self.pts.pop();
+            self.vert_tets.pop();
+        }
+    }
+
+    fn try_insert_edge_midpoint(
+        &mut self,
+        u: usize,
+        v: usize,
+        locked_faces: Option<&BTreeSet<[usize; 3]>>,
+    ) -> Result<Option<usize>, SimError> {
+        let pu = self.pts[u];
+        let pv = self.pts[v];
+        let mid = [
+            0.5 * (pu[0] + pv[0]),
+            0.5 * (pu[1] + pv[1]),
+            0.5 * (pu[2] + pv[2]),
+        ];
+        let m_idx = self.push_point(mid);
+        if self.insert_point_with_lock(m_idx, locked_faces)? {
+            Ok(Some(m_idx))
+        } else {
+            self.pop_unused_point(m_idx);
+            Ok(None)
+        }
+    }
+
     fn append_points(&mut self, extra: &[[f64; 3]]) -> Vec<usize> {
         let start = self.pts.len();
         self.pts.extend_from_slice(extra);
+        self.vert_tets.resize_with(self.pts.len(), BTreeSet::new);
         (start..self.pts.len()).collect()
     }
 
     fn next_stamp(&mut self) -> u32 {
-        self.stamp = self.stamp.wrapping_add(1).max(1);
+        if self.stamp == u32::MAX {
+            self.visit_marks.fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp += 1;
+        }
         if self.visit_marks.len() < self.tets.len() {
             self.visit_marks.resize(self.tets.len(), 0);
         }
@@ -1382,15 +1611,44 @@ impl Delaunay3d {
     }
 
     fn alloc_tet(&mut self, v: [usize; 4]) -> usize {
-        let idx = self.tets.len();
-        self.tets.push(TetCell {
-            v,
-            nbr: [None; 4],
-            alive: true,
-        });
-        self.visit_marks.push(0);
+        let idx = if let Some(free_idx) = self.free_tets.pop() {
+            self.tets[free_idx] = TetCell {
+                v,
+                nbr: [None; 4],
+                alive: true,
+            };
+            if let Some(mark) = self.visit_marks.get_mut(free_idx) {
+                *mark = 0;
+            }
+            free_idx
+        } else {
+            let new_idx = self.tets.len();
+            self.tets.push(TetCell {
+                v,
+                nbr: [None; 4],
+                alive: true,
+            });
+            self.visit_marks.push(0);
+            new_idx
+        };
+        for &vi in &v {
+            self.vert_tets[vi].insert(idx);
+        }
         self.hint_tet = idx;
         idx
+    }
+
+    fn kill_tet(&mut self, idx: usize) {
+        if !self.tets[idx].alive {
+            return;
+        }
+        let v = self.tets[idx].v;
+        self.tets[idx].alive = false;
+        self.tets[idx].nbr = [None; 4];
+        for &vi in &v {
+            self.vert_tets[vi].remove(&idx);
+        }
+        self.free_tets.push(idx);
     }
 
     fn orient_against_tet(
@@ -1412,12 +1670,32 @@ impl Delaunay3d {
         ])
     }
 
+    fn neg_face_score(&self, v: [usize; 4], k: usize, p: [f64; 3]) -> f64 {
+        let p0 = self.pts[v[0]];
+        let p1 = self.pts[v[1]];
+        let p2 = self.pts[v[2]];
+        let p3 = self.pts[v[3]];
+        let det = match k {
+            0 => tet_det4(p, p1, p2, p3),
+            1 => tet_det4(p0, p, p2, p3),
+            2 => tet_det4(p0, p1, p, p3),
+            _ => tet_det4(p0, p1, p2, p),
+        };
+        let f = tet_opposite_face_oriented(v, k);
+        let area2 = norm3(cross3(
+            sub3(self.pts[f[1]], self.pts[f[0]]),
+            sub3(self.pts[f[2]], self.pts[f[0]]),
+        ));
+        let score = if area2 > 1e-30 { det / area2 } else { det };
+        if score.is_finite() { score } else { 0.0 }
+    }
+
     fn locate_point(
         &mut self,
         p_idx: usize,
     ) -> Result<Option<(usize, [Orientation; 4])>, SimError> {
         let stamp = self.next_stamp();
-        let mut cur = if self.hint_tet < self.tets.len() && self.tets[self.hint_tet].alive {
+        let start = if self.hint_tet < self.tets.len() && self.tets[self.hint_tet].alive {
             self.hint_tet
         } else {
             self.tets.iter().position(|t| t.alive).ok_or_else(|| {
@@ -1425,30 +1703,49 @@ impl Delaunay3d {
             })?
         };
 
-        for _ in 0..=self.tets.len() {
+        let p = self.pts[p_idx];
+        let mut stack = vec![start];
+        while let Some(cur) = stack.pop() {
+            if !self.tets[cur].alive || self.visit_marks[cur] == stamp {
+                continue;
+            }
             self.visit_marks[cur] = stamp;
             let o = self.orient_against_tet(cur, p_idx)?;
-            if o.contains(&Orientation::Negative) {
-                if let Some(next) = o
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &ori)| ori == Orientation::Negative)
-                    .find_map(|(k, _)| {
-                        self.tets[cur].nbr[k]
-                            .filter(|&nb| self.tets[nb].alive && self.visit_marks[nb] != stamp)
-                    })
-                {
-                    cur = next;
-                    continue;
-                }
-                break;
+            if !o.contains(&Orientation::Negative) {
+                self.hint_tet = cur;
+                return Ok(Some((cur, o)));
             }
-            self.hint_tet = cur;
-            return Ok(Some((cur, o)));
+
+            let v = self.tets[cur].v;
+            let nbr = self.tets[cur].nbr;
+            let mut neg_nbrs: [(usize, usize, f64); 4] = [(0, 0, 0.0); 4];
+            let mut neg_len = 0usize;
+            for (k, (&ori, &nb_opt)) in o.iter().zip(nbr.iter()).enumerate() {
+                if ori == Orientation::Negative
+                    && let Some(nb) = nb_opt
+                    && self.tets[nb].alive
+                    && self.visit_marks[nb] != stamp
+                {
+                    neg_nbrs[neg_len] = (k, nb, 0.0);
+                    neg_len += 1;
+                }
+            }
+            if neg_len == 1 {
+                stack.push(neg_nbrs[0].1);
+            } else if neg_len > 1 {
+                for slot in &mut neg_nbrs[..neg_len] {
+                    slot.2 = self.neg_face_score(v, slot.0, p);
+                }
+                neg_nbrs[..neg_len]
+                    .sort_by(|lhs, rhs| lhs.2.total_cmp(&rhs.2).then_with(|| lhs.0.cmp(&rhs.0)));
+                for &(_, nb, _) in neg_nbrs[..neg_len].iter().rev() {
+                    stack.push(nb);
+                }
+            }
         }
 
         for idx in 0..self.tets.len() {
-            if !self.tets[idx].alive {
+            if !self.tets[idx].alive || self.visit_marks[idx] == stamp {
                 continue;
             }
             let o = self.orient_against_tet(idx, p_idx)?;
@@ -1460,7 +1757,7 @@ impl Delaunay3d {
         Ok(None)
     }
 
-    fn insert_point(&mut self, p_idx: usize) -> Result<(), SimError> {
+    fn insert_point(&mut self, p_idx: usize) -> Result<bool, SimError> {
         self.insert_point_with_lock(p_idx, None)
     }
 
@@ -1468,7 +1765,7 @@ impl Delaunay3d {
         &mut self,
         p_idx: usize,
         locked_faces: Option<&BTreeSet<[usize; 3]>>,
-    ) -> Result<(), SimError> {
+    ) -> Result<bool, SimError> {
         let Some((t0, o)) = self.locate_point(p_idx)? else {
             return Err(SimError::MeshQuality(format!(
                 "failed to locate vertex {p_idx} inside enclosing Delaunay domain"
@@ -1489,7 +1786,7 @@ impl Delaunay3d {
             &[k_face] => {
                 let fk = tet_opposite_face_key(self.tets[t0].v, k_face);
                 if locked_faces.is_some_and(|lf| lf.contains(&fk)) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 seed_set.insert(t0);
                 if let Some(t1) = self.tets[t0].nbr[k_face]
@@ -1502,17 +1799,17 @@ impl Delaunay3d {
                 let v0 = self.tets[t0].v;
                 let mut it = (0..4).filter(|&k| k != z0 && k != z1).map(|k| v0[k]);
                 let (Some(va), Some(vb)) = (it.next(), it.next()) else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let star = self.collect_edge_star(t0, va, vb);
                 if self.star_deletes_locked_face(&star, va, vb, locked_faces) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 seed_set.extend(star);
             }
             _ => {
                 // Point coincides with existing vertex.
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -1644,13 +1941,25 @@ impl Delaunay3d {
                 }
             }
         }
-        let created = self.replace_cavity(&cavity_vec, &candidates)?;
-        if created.len() != candidates.len() {
+        let mut pos_candidates = Vec::with_capacity(candidates.len());
+        for &cand in &candidates {
+            if let Some(pos_v) = make_positive_tet(&self.pts, cand)? {
+                pos_candidates.push(pos_v);
+            } else if locked_faces.is_some() {
+                return Ok(false);
+            } else {
+                return Err(SimError::MeshQuality(format!(
+                    "Delaunay cavity replacement dropped degenerate tetrahedron at vertex {p_idx}"
+                )));
+            }
+        }
+        let created = self.replace_cavity(&cavity_vec, &pos_candidates)?;
+        if created.len() != pos_candidates.len() {
             return Err(SimError::MeshQuality(format!(
                 "Delaunay cavity replacement dropped degenerate tetrahedron at vertex {p_idx}"
             )));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn collect_edge_star(&mut self, seed: usize, va: usize, vb: usize) -> Vec<usize> {
@@ -1705,7 +2014,10 @@ impl Delaunay3d {
         }
 
         for &ct in cavity {
-            self.tets[ct].alive = false;
+            self.kill_tet(ct);
+        }
+        for &(_, nb_tet, nb_k) in &outer_faces {
+            self.tets[nb_tet].nbr[nb_k] = None;
         }
 
         let mut created = Vec::with_capacity(raw_candidates.len());
@@ -1717,7 +2029,7 @@ impl Delaunay3d {
 
         // Wire internal faces among created tets and boundary faces to surviving outer neighbors.
         let mut face_registry: BTreeMap<[usize; 3], (usize, usize)> = BTreeMap::new();
-        for (fk, nb_tet, nb_k) in outer_faces {
+        for &(fk, nb_tet, nb_k) in &outer_faces {
             face_registry.insert(fk, (nb_tet, nb_k));
         }
 
@@ -1731,6 +2043,14 @@ impl Delaunay3d {
                 } else {
                     face_registry.insert(fk, (nt, k));
                 }
+            }
+        }
+
+        if self.tets.get(self.hint_tet).is_none_or(|t| !t.alive) {
+            if let Some(&(_, nb_tet, _)) = outer_faces.first() {
+                self.hint_tet = nb_tet;
+            } else if let Some(live) = self.tets.iter().position(|t| t.alive) {
+                self.hint_tet = live;
             }
         }
 
@@ -1879,7 +2199,12 @@ impl Delaunay3d {
     ) -> Result<bool, SimError> {
         let pa = self.pts[a];
         let pb = self.pts[b];
-        for t0 in 0..self.tets.len() {
+        let incident_a: Vec<usize> = if a < self.vert_tets.len() {
+            self.vert_tets[a].iter().copied().collect()
+        } else {
+            Vec::new()
+        };
+        for t0 in incident_a {
             if !self.tets[t0].alive {
                 continue;
             }
@@ -1915,27 +2240,36 @@ impl Delaunay3d {
                 continue;
             }
             // Segment (a, b) must strictly pierce triangle (p, q, r) for a valid 2-3 flip.
-            if segment_crosses_triangle(pa, pb, self.pts[p], self.pts[q], self.pts[r])? {
-                let cands = [[a, b, p, q], [a, b, q, r], [a, b, r, p]];
-                let mut valid = true;
-                for &cand in &cands {
-                    if make_positive_tet(&self.pts, cand)?.is_none() {
-                        valid = false;
-                        break;
-                    }
-                }
-                if valid {
-                    let _created = self.replace_cavity(&[t0, t1], &cands)?;
-                    return Ok(true);
-                }
+            if segment_crosses_triangle(pa, pb, self.pts[p], self.pts[q], self.pts[r])?
+                && let Some(pos_cands) =
+                    positive_flip_tets(&self.pts, [[a, b, p, q], [a, b, q, r], [a, b, r, p]])?
+            {
+                let _created = self.replace_cavity(&[t0, t1], &pos_cands)?;
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn recover_boundary_edges(&mut self, max_rounds: usize) -> Result<(), SimError> {
+    fn recover_boundary_edges(
+        &mut self,
+        max_rounds: usize,
+        trace: bool,
+    ) -> Result<usize, SimError> {
+        const MIN_STEINER_EDGE_LEN: f64 = 1e-3;
+        let initial_pts = self.pts.len();
+        let max_pts = initial_pts.saturating_mul(8).saturating_add(10_000);
         let mut locked_ridges = BTreeSet::new();
-        for _round in 0..max_rounds {
+        let mut failed_23_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut rounds_done = 0usize;
+        let mut best_ridge_missing = usize::MAX;
+        let mut ridge_stagnant_rounds = 0usize;
+        let mut best_other_missing = usize::MAX;
+        let mut other_stagnant_rounds = 0usize;
+        let mut ridges_done = false;
+        let mut flip_streak = 0usize;
+
+        for round in 0..max_rounds {
             let tet_edges = self.existing_edges();
             let ridge_edges = self.identify_sharp_ridge_edges();
             let mut missing_ridges: Vec<(usize, usize)> = Vec::new();
@@ -1959,62 +2293,190 @@ impl Delaunay3d {
                 }
             }
             if missing_ridges.is_empty() && missing_other.is_empty() {
-                return Ok(());
+                return Ok(rounds_done);
             }
+            if trace {
+                eprintln!(
+                    "[mesher] recover_edges round={round}: ridges={}, other={}, surf_tris={}",
+                    missing_ridges.len(),
+                    missing_other.len(),
+                    self.surf_tris.len()
+                );
+            }
+            rounds_done += 1;
+
+            let working_on_ridges = !ridges_done && !missing_ridges.is_empty();
 
             // Constrained 2-3 flip recovery for sharp B-Rep ridges before Steiner midpoint splitting.
-            let mut recovered_ridge_by_flip = false;
-            for &(a, b) in &missing_ridges {
-                if self.try_recover_edge_by_23_flip(a, b, &locked_ridges)? {
-                    locked_ridges.insert((a, b));
-                    recovered_ridge_by_flip = true;
+            if working_on_ridges && flip_streak < 4 {
+                let mut recovered_ridge_by_flip = false;
+                for &(a, b) in &missing_ridges {
+                    if failed_23_edges.contains(&(a, b)) {
+                        continue;
+                    }
+                    if self.try_recover_edge_by_23_flip(a, b, &locked_ridges)? {
+                        locked_ridges.insert((a, b));
+                        recovered_ridge_by_flip = true;
+                    } else {
+                        failed_23_edges.insert((a, b));
+                    }
+                }
+                if recovered_ridge_by_flip {
+                    flip_streak += 1;
+                    continue;
                 }
             }
-            if recovered_ridge_by_flip {
-                continue;
+            flip_streak = 0;
+
+            if working_on_ridges {
+                if missing_ridges.len() < best_ridge_missing {
+                    best_ridge_missing = missing_ridges.len();
+                    ridge_stagnant_rounds = 0;
+                } else {
+                    ridge_stagnant_rounds += 1;
+                    if ridge_stagnant_rounds >= 3 {
+                        ridges_done = true;
+                        if missing_other.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                if missing_other.is_empty() {
+                    break;
+                }
+                if missing_other.len() < best_other_missing {
+                    best_other_missing = missing_other.len();
+                    other_stagnant_rounds = 0;
+                } else {
+                    other_stagnant_rounds += 1;
+                    if other_stagnant_rounds >= 3 {
+                        break;
+                    }
+                }
             }
 
-            let to_split = if !missing_ridges.is_empty() {
+            let to_split = if working_on_ridges {
                 missing_ridges
             } else {
                 missing_other
             };
+            let mut split_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            let mut budget_exhausted = false;
             for (a, b) in to_split {
-                let pa = self.pts[a];
-                let pb = self.pts[b];
-                let mid = [
-                    0.5 * (pa[0] + pb[0]),
-                    0.5 * (pa[1] + pb[1]),
-                    0.5 * (pa[2] + pb[2]),
-                ];
-                let m_idx = self.pts.len();
-                self.pts.push(mid);
-                self.split_surface_edge(a, b, m_idx);
-                self.insert_point(m_idx)?;
+                if self.pts.len() >= max_pts {
+                    budget_exhausted = true;
+                    break;
+                }
+                if norm3(sub3(self.pts[b], self.pts[a])) <= MIN_STEINER_EDGE_LEN {
+                    continue;
+                }
+                if let Some(m_idx) = self.try_insert_edge_midpoint(a, b, None)? {
+                    split_map.insert(sorted_edge_key(a, b), m_idx);
+                }
+            }
+            if !split_map.is_empty() {
+                self.apply_surface_splits(&split_map, &BTreeMap::new());
+                failed_23_edges.clear();
+            }
+            if budget_exhausted {
+                return Err(SimError::MeshQuality(format!(
+                    "boundary edge recovery exceeded Steiner point budget ({max_pts})"
+                )));
+            }
+            if split_map.is_empty() {
+                if working_on_ridges {
+                    ridges_done = true;
+                } else {
+                    break;
+                }
             }
         }
-        Ok(())
+        Ok(rounds_done)
     }
 
-    fn split_surface_edge(&mut self, a: usize, b: usize, m_idx: usize) {
-        let mut next_tris = Vec::with_capacity(self.surf_tris.len() + 2);
-        for &(tri, fid) in &self.surf_tris {
-            if let Some(split_pair) = split_tri_edge(tri, a, b, m_idx) {
-                next_tris.push((split_pair[0], fid));
-                next_tris.push((split_pair[1], fid));
-            } else {
-                next_tris.push((tri, fid));
+    fn apply_surface_splits(
+        &mut self,
+        split_map: &BTreeMap<(usize, usize), usize>,
+        centroid_splits: &BTreeMap<usize, usize>,
+    ) {
+        let old_surf = std::mem::take(&mut self.surf_tris);
+        let mut new_surf =
+            Vec::with_capacity(old_surf.len() + split_map.len() * 2 + centroid_splits.len() * 2);
+
+        for (idx, (tri, fid)) in old_surf.into_iter().enumerate() {
+            let [v0, v1, v2] = tri;
+            let m01 = split_map.get(&sorted_edge_key(v0, v1)).copied();
+            let m12 = split_map.get(&sorted_edge_key(v1, v2)).copied();
+            let m20 = split_map.get(&sorted_edge_key(v2, v0)).copied();
+
+            if let Some(&c_idx) = centroid_splits.get(&idx) {
+                for (ea, eb, m_opt) in [(v0, v1, m01), (v1, v2, m12), (v2, v0, m20)] {
+                    if let Some(m) = m_opt {
+                        new_surf.push(([ea, m, c_idx], fid));
+                        new_surf.push(([m, eb, c_idx], fid));
+                    } else {
+                        new_surf.push(([ea, eb, c_idx], fid));
+                    }
+                }
+                continue;
+            }
+
+            match (m01, m12, m20) {
+                (None, None, None) => new_surf.push((tri, fid)),
+                (Some(m), None, None) => {
+                    new_surf.push(([v0, m, v2], fid));
+                    new_surf.push(([m, v1, v2], fid));
+                }
+                (None, Some(m), None) => {
+                    new_surf.push(([v1, m, v0], fid));
+                    new_surf.push(([m, v2, v0], fid));
+                }
+                (None, None, Some(m)) => {
+                    new_surf.push(([v2, m, v1], fid));
+                    new_surf.push(([m, v0, v1], fid));
+                }
+                (Some(mab), None, Some(mca)) => {
+                    push_quad_split(&self.pts, &mut new_surf, [v0, v1, v2], mab, mca, fid);
+                }
+                (Some(mab), Some(m12_v), None) => {
+                    push_quad_split(&self.pts, &mut new_surf, [v1, v2, v0], m12_v, mab, fid);
+                }
+                (None, Some(m12_v), Some(mca)) => {
+                    push_quad_split(&self.pts, &mut new_surf, [v2, v0, v1], mca, m12_v, fid);
+                }
+                (Some(ma), Some(mb), Some(mc)) => {
+                    new_surf.push(([v0, ma, mc], fid));
+                    new_surf.push(([ma, v1, mb], fid));
+                    new_surf.push(([mb, v2, mc], fid));
+                    new_surf.push(([ma, mb, mc], fid));
+                }
             }
         }
-        self.surf_tris = next_tris;
+        self.surf_tris = new_surf;
     }
 
-    fn recover_boundary_faces(&mut self, max_rounds: usize) -> Result<(), SimError> {
+    fn recover_boundary_faces(
+        &mut self,
+        max_rounds: usize,
+        trace: bool,
+    ) -> Result<usize, SimError> {
+        const MIN_STEINER_EDGE_LEN_SQ: f64 = 1e-6;
+        let initial_pts = self.pts.len();
+        let max_pts = initial_pts.saturating_mul(4).saturating_add(10_000);
         let mut locked_edges_faces = BTreeSet::new();
         let mut seen_flip_states: BTreeSet<Vec<[usize; 3]>> = BTreeSet::new();
+        let mut failed_flip_keys: BTreeSet<[usize; 3]> = BTreeSet::new();
         let rounds = max_rounds.min(64);
-        for _round in 0..rounds {
+        let mut rounds_done = 0usize;
+        let mut flip_streak = 0usize;
+        let mut prev_split_missing = usize::MAX;
+        let mut growing_split_rounds = 0usize;
+
+        for round in 0..rounds {
             let tet_faces = self.existing_faces();
+            locked_edges_faces.clear();
             let mut missing_indices = Vec::new();
             let mut missing_keys = Vec::new();
             for (idx, &(tri, _)) in self.surf_tris.iter().enumerate() {
@@ -2027,53 +2489,257 @@ impl Delaunay3d {
                 }
             }
             if missing_indices.is_empty() {
-                return Ok(());
+                return Ok(rounds_done);
             }
+            if trace {
+                eprintln!(
+                    "[mesher] recover_faces round={round}: missing={}, surf_tris={}",
+                    missing_indices.len(),
+                    self.surf_tris.len()
+                );
+            }
+            rounds_done += 1;
+
+            if self.swap_missing_same_face_diagonals(&missing_indices, &tet_faces) {
+                failed_flip_keys.clear();
+                continue;
+            }
+
             missing_keys.sort_unstable();
 
-            // Adaptive 3-2 flip recovery with cycle detection: if the exact missing-face state
-            // repeats after flipping, skip flipping to break the cycle via conforming centroid split.
-            if seen_flip_states.insert(missing_keys) {
+            // Adaptive 3-2 flip recovery with cycle detection and failed-face caching: cap
+            // consecutive flip-only rounds to 4 before falling through to longest-edge splits.
+            if flip_streak < 4 && seen_flip_states.insert(missing_keys) {
                 let mut recovered_by_flip = false;
                 for &mi in &missing_indices {
                     let tri = self.surf_tris[mi].0;
+                    let fk = sorted_tri_key(tri[0], tri[1], tri[2]);
+                    if failed_flip_keys.contains(&fk) {
+                        continue;
+                    }
                     if self.try_recover_face_by_32_flip(tri, &locked_edges_faces)? {
                         recovered_by_flip = true;
+                    } else {
+                        failed_flip_keys.insert(fk);
                     }
                 }
                 if recovered_by_flip {
+                    flip_streak += 1;
                     continue;
                 }
             }
+            flip_streak = 0;
 
-            // Conforming midpoint/centroid split on still-missing boundary faces.
-            let mut new_surf = Vec::with_capacity(self.surf_tris.len() + missing_indices.len() * 2);
-            let missing_set: BTreeSet<usize> = missing_indices.iter().copied().collect();
-            let mut to_insert = Vec::new();
+            let cur_missing = missing_indices.len();
+            if cur_missing > prev_split_missing {
+                growing_split_rounds += 1;
+                if growing_split_rounds >= 3 {
+                    return Err(SimError::MeshQuality(format!(
+                        "boundary face recovery diverged ({cur_missing} unrecovered faces)"
+                    )));
+                }
+            } else {
+                growing_split_rounds = 0;
+            }
+            prev_split_missing = cur_missing;
 
-            for (idx, &(tri, fid)) in self.surf_tris.iter().enumerate() {
-                if !missing_set.contains(&idx) {
-                    new_surf.push((tri, fid));
+            // Conforming longest-edge split (only for missing edges) with centroid fallback.
+            let tet_edges = self.existing_edges();
+            let trace_small = trace && missing_indices.len() <= 8;
+            let mut split_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            let mut centroid_splits: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut blocked_tris: Vec<usize> = Vec::new();
+            let mut budget_exhausted = false;
+
+            for &mi in &missing_indices {
+                let (tri, fid) = self.surf_tris[mi];
+                let edges = tri_edges_by_desc_len_sq(&self.pts, tri);
+                if edges
+                    .iter()
+                    .any(|&(u, v, _)| split_map.contains_key(&(u, v)))
+                {
+                    if trace_small {
+                        let pierce = self.find_face_piercing_point(tri)?;
+                        trace_missing_tri(
+                            &self.pts,
+                            (tri, fid),
+                            &tet_edges,
+                            pierce,
+                            true,
+                            "shared_edge_split",
+                        );
+                    }
                     continue;
                 }
-                let pa = self.pts[tri[0]];
-                let pb = self.pts[tri[1]];
-                let pc = self.pts[tri[2]];
-                let centroid = [
-                    (pa[0] + pb[0] + pc[0]) / 3.0,
-                    (pa[1] + pb[1] + pc[1]) / 3.0,
-                    (pa[2] + pb[2] + pc[2]) / 3.0,
-                ];
-                let c_idx = self.pts.len();
-                self.pts.push(centroid);
-                to_insert.push(c_idx);
-                new_surf.push(([tri[0], tri[1], c_idx], fid));
-                new_surf.push(([tri[1], tri[2], c_idx], fid));
-                new_surf.push(([tri[2], tri[0], c_idx], fid));
+                if self.pts.len() >= max_pts {
+                    budget_exhausted = true;
+                    break;
+                }
+                let mut split_done = false;
+                for &(u, v, len_sq) in &edges {
+                    if len_sq <= MIN_STEINER_EDGE_LEN_SQ {
+                        break;
+                    }
+                    if tet_edges.contains(&(u, v)) {
+                        continue;
+                    }
+                    if let Some(m_idx) =
+                        self.try_insert_edge_midpoint(u, v, Some(&locked_edges_faces))?
+                    {
+                        split_map.insert((u, v), m_idx);
+                        split_done = true;
+                        break;
+                    }
+                }
+                if split_done {
+                    if trace_small {
+                        let pierce = self.find_face_piercing_point(tri)?;
+                        trace_missing_tri(
+                            &self.pts,
+                            (tri, fid),
+                            &tet_edges,
+                            pierce,
+                            true,
+                            "edge_split",
+                        );
+                    }
+                } else {
+                    blocked_tris.push(mi);
+                }
             }
-            self.surf_tris = new_surf;
-            for p_idx in to_insert {
-                self.insert_point_with_lock(p_idx, Some(&locked_edges_faces))?;
+
+            if !budget_exhausted {
+                for mi in blocked_tris {
+                    let (tri, fid) = self.surf_tris[mi];
+                    let edges = tri_edges_by_desc_len_sq(&self.pts, tri);
+                    if edges
+                        .iter()
+                        .any(|&(u, v, _)| split_map.contains_key(&(u, v)))
+                    {
+                        if trace_small {
+                            let pierce = self.find_face_piercing_point(tri)?;
+                            trace_missing_tri(
+                                &self.pts,
+                                (tri, fid),
+                                &tet_edges,
+                                pierce,
+                                true,
+                                "shared_edge_split",
+                            );
+                        }
+                        continue;
+                    }
+                    if edges[0].2 <= MIN_STEINER_EDGE_LEN_SQ {
+                        if trace_small {
+                            trace_missing_tri(
+                                &self.pts,
+                                (tri, fid),
+                                &tet_edges,
+                                None,
+                                false,
+                                "tiny_edge",
+                            );
+                        }
+                        continue;
+                    }
+                    if self.pts.len() >= max_pts {
+                        budget_exhausted = true;
+                        break;
+                    }
+                    if let Some(w) = self.find_coplanar_interior_vertex(tri)? {
+                        centroid_splits.insert(mi, w);
+                        if trace_small {
+                            trace_missing_tri(
+                                &self.pts,
+                                (tri, fid),
+                                &tet_edges,
+                                Some(self.pts[w]),
+                                true,
+                                "coplanar_existing_vertex",
+                            );
+                        }
+                        continue;
+                    }
+                    let pa = self.pts[tri[0]];
+                    let pb = self.pts[tri[1]];
+                    let pc = self.pts[tri[2]];
+                    let centroid = [
+                        (pa[0] + pb[0] + pc[0]) / 3.0,
+                        (pa[1] + pb[1] + pc[1]) / 3.0,
+                        (pa[2] + pb[2] + pc[2]) / 3.0,
+                    ];
+                    let pierce = self.find_face_piercing_point(tri)?;
+                    let split_pt = pierce.unwrap_or(centroid);
+                    let c_idx = self.push_point(split_pt);
+                    if self.insert_point_with_lock(c_idx, Some(&locked_edges_faces))? {
+                        centroid_splits.insert(mi, c_idx);
+                        if trace_small {
+                            trace_missing_tri(
+                                &self.pts,
+                                (tri, fid),
+                                &tet_edges,
+                                pierce,
+                                true,
+                                "locked_point",
+                            );
+                        }
+                        continue;
+                    }
+                    if let Some(&(u, v, _)) = edges.iter().find(|&&(u, v, lsq)| {
+                        lsq > MIN_STEINER_EDGE_LEN_SQ && !tet_edges.contains(&(u, v))
+                    }) {
+                        self.pop_unused_point(c_idx);
+                        let inserted =
+                            if let Some(m_idx) = self.try_insert_edge_midpoint(u, v, None)? {
+                                split_map.insert((u, v), m_idx);
+                                true
+                            } else {
+                                false
+                            };
+                        if trace_small {
+                            trace_missing_tri(
+                                &self.pts,
+                                (tri, fid),
+                                &tet_edges,
+                                pierce,
+                                inserted,
+                                "unlocked_edge",
+                            );
+                        }
+                        continue;
+                    }
+                    // All 3 edges already exist in tet_edges: retry split_pt unlocked so
+                    // recovered neighbor triangles are never split.
+                    let unlocked_ok = self.insert_point_with_lock(c_idx, None)?;
+                    if unlocked_ok {
+                        centroid_splits.insert(mi, c_idx);
+                    } else {
+                        self.pop_unused_point(c_idx);
+                    }
+                    if trace_small {
+                        trace_missing_tri(
+                            &self.pts,
+                            (tri, fid),
+                            &tet_edges,
+                            pierce,
+                            unlocked_ok,
+                            "unlocked_point",
+                        );
+                    }
+                }
+            }
+
+            if !split_map.is_empty() || !centroid_splits.is_empty() {
+                self.apply_surface_splits(&split_map, &centroid_splits);
+                failed_flip_keys.clear();
+            }
+            if budget_exhausted {
+                return Err(SimError::MeshQuality(format!(
+                    "boundary face recovery exceeded Steiner point budget ({max_pts})"
+                )));
+            }
+            if split_map.is_empty() && centroid_splits.is_empty() {
+                break;
             }
         }
 
@@ -2088,7 +2754,327 @@ impl Delaunay3d {
                 "boundary recovery left {still_missing} unrecovered surface triangles"
             )));
         }
-        Ok(())
+        Ok(rounds_done)
+    }
+
+    fn swap_missing_same_face_diagonals(
+        &mut self,
+        missing_indices: &[usize],
+        tet_faces: &BTreeSet<[usize; 3]>,
+    ) -> bool {
+        let mut edge_to_missing: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        for &mi in missing_indices {
+            let tri = self.surf_tris[mi].0;
+            for &(u, v) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edge_to_missing
+                    .entry(sorted_edge_key(u, v))
+                    .or_default()
+                    .push(mi);
+            }
+        }
+
+        let mut swapped: BTreeSet<usize> = BTreeSet::new();
+        for ((a, b), inc) in edge_to_missing {
+            if inc.len() != 2 {
+                continue;
+            }
+            let (mi1, mi2) = (inc[0], inc[1]);
+            if mi1 == mi2 || swapped.contains(&mi1) || swapped.contains(&mi2) {
+                continue;
+            }
+            let (t1, fid1) = self.surf_tris[mi1];
+            let (t2, fid2) = self.surf_tris[mi2];
+            if fid1 != fid2 {
+                continue;
+            }
+            let Some((va, vb, c)) = directed_edge_and_opp(t1, a, b) else {
+                continue;
+            };
+            let Some(d) = third_vertex(t2, va, vb) else {
+                continue;
+            };
+            if c == d {
+                continue;
+            }
+            let f1 = sorted_tri_key(c, d, vb);
+            let f2 = sorted_tri_key(d, c, va);
+            if !tet_faces.contains(&f1) || !tet_faces.contains(&f2) {
+                continue;
+            }
+
+            let n_old1 = cross3(
+                sub3(self.pts[vb], self.pts[va]),
+                sub3(self.pts[c], self.pts[va]),
+            );
+            let n_old2 = cross3(
+                sub3(self.pts[t2[1]], self.pts[t2[0]]),
+                sub3(self.pts[t2[2]], self.pts[t2[0]]),
+            );
+            let len_old1 = norm3(n_old1);
+            let len_old2 = norm3(n_old2);
+            if len_old1 <= 1e-15 || len_old2 <= 1e-15 {
+                continue;
+            }
+            let u_old1 = scale3(n_old1, len_old1.recip());
+            let u_old2 = scale3(n_old2, len_old2.recip());
+            if dot3(u_old1, u_old2) <= 0.9 {
+                continue;
+            }
+
+            let new_t1 = [c, d, vb];
+            let new_t2 = [d, c, va];
+            let n_new1 = cross3(
+                sub3(self.pts[d], self.pts[c]),
+                sub3(self.pts[vb], self.pts[c]),
+            );
+            let n_new2 = cross3(
+                sub3(self.pts[c], self.pts[d]),
+                sub3(self.pts[va], self.pts[d]),
+            );
+            let len_new1 = norm3(n_new1);
+            let len_new2 = norm3(n_new2);
+            if len_new1 <= 1e-15 || len_new2 <= 1e-15 {
+                continue;
+            }
+            if dot3(n_new1, u_old1) <= 0.0 || dot3(n_new2, u_old1) <= 0.0 {
+                continue;
+            }
+            let u_new1 = scale3(n_new1, len_new1.recip());
+            let u_new2 = scale3(n_new2, len_new2.recip());
+            if dot3(u_new1, u_new2) <= 0.9 {
+                continue;
+            }
+
+            self.surf_tris[mi1].0 = new_t1;
+            self.surf_tris[mi2].0 = new_t2;
+            swapped.insert(mi1);
+            swapped.insert(mi2);
+        }
+        !swapped.is_empty()
+    }
+
+    fn tet_overlaps_aabb(&self, tet_idx: usize, bmin: [f64; 3], bmax: [f64; 3]) -> bool {
+        let v = self.tets[tet_idx].v;
+        let p0 = self.pts[v[0]];
+        let p1 = self.pts[v[1]];
+        let p2 = self.pts[v[2]];
+        let p3 = self.pts[v[3]];
+        for d in 0..3 {
+            let tmin = p0[d].min(p1[d]).min(p2[d]).min(p3[d]);
+            let tmax = p0[d].max(p1[d]).max(p2[d]).max(p3[d]);
+            if tmax < bmin[d] || tmin > bmax[d] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn collect_local_tets_for_tri(&mut self, tri: [usize; 3]) -> Vec<usize> {
+        let [a, b, c] = tri;
+        let (tri_min, tri_max) = tri_padded_aabb(self.pts[a], self.pts[b], self.pts[c]);
+
+        let stamp = self.next_stamp();
+        let mut queue = VecDeque::new();
+        for &v_idx in &tri {
+            if let Some(inc) = self.vert_tets.get(v_idx) {
+                for &ti in inc {
+                    if self.tets[ti].alive && self.visit_marks[ti] != stamp {
+                        self.visit_marks[ti] = stamp;
+                        queue.push_back(ti);
+                    }
+                }
+            }
+        }
+
+        const MAX_FLIP_CANDIDATE_TETS: usize = 256;
+        const MAX_FLIP_VISITED_TETS: usize = 512;
+        let mut candidate_tets: Vec<usize> = Vec::new();
+        let mut visited_count = queue.len();
+        while let Some(cur) = queue.pop_front() {
+            if !self.tets[cur].alive {
+                continue;
+            }
+            let v_cur = self.tets[cur].v;
+            let nbr_cur = self.tets[cur].nbr;
+            if !v_cur.contains(&a) && !v_cur.contains(&b) && !v_cur.contains(&c) {
+                candidate_tets.push(cur);
+                if candidate_tets.len() >= MAX_FLIP_CANDIDATE_TETS {
+                    break;
+                }
+            }
+            for &nb_opt in &nbr_cur {
+                let Some(nb) = nb_opt else {
+                    continue;
+                };
+                if !self.tets[nb].alive || self.visit_marks[nb] == stamp {
+                    continue;
+                }
+                if visited_count >= MAX_FLIP_VISITED_TETS {
+                    break;
+                }
+                if self.tet_overlaps_aabb(nb, tri_min, tri_max) {
+                    self.visit_marks[nb] = stamp;
+                    visited_count += 1;
+                    queue.push_back(nb);
+                }
+            }
+        }
+
+        candidate_tets.sort_unstable();
+        candidate_tets
+    }
+
+    fn find_crossing_edges_for_tri(
+        &mut self,
+        tri: [usize; 3],
+    ) -> Result<Vec<(usize, usize, usize)>, SimError> {
+        let candidate_tets = self.collect_local_tets_for_tri(tri);
+        let [a, b, c] = tri;
+        let pa = self.pts[a];
+        let pb = self.pts[b];
+        let pc = self.pts[c];
+        let (tri_min, tri_max) = tri_padded_aabb(pa, pb, pc);
+
+        let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut crossing_edges: Vec<(usize, usize, usize)> = Vec::new();
+        for ti in candidate_tets {
+            let v_arr = self.tets[ti].v;
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    let key = sorted_edge_key(v_arr[i], v_arr[j]);
+                    if !seen_edges.insert(key) {
+                        continue;
+                    }
+                    let pu = self.pts[key.0];
+                    let pv = self.pts[key.1];
+                    if !edge_overlaps_aabb(pu, pv, tri_min, tri_max) {
+                        continue;
+                    }
+                    if segment_crosses_triangle(pu, pv, pa, pb, pc)? {
+                        crossing_edges.push((key.0, key.1, ti));
+                    }
+                }
+            }
+        }
+        Ok(crossing_edges)
+    }
+
+    fn find_face_piercing_point(&mut self, tri: [usize; 3]) -> Result<Option<[f64; 3]>, SimError> {
+        let [a, b, c] = tri;
+        let pa = self.pts[a];
+        let pb = self.pts[b];
+        let pc = self.pts[c];
+        let n = cross3(sub3(pb, pa), sub3(pc, pa));
+        let n_sq = norm_sq3(n);
+        if !n_sq.is_finite() || n_sq <= 1e-24 {
+            return Ok(None);
+        }
+        let (tri_min, tri_max) = tri_padded_aabb(pa, pb, pc);
+
+        let candidate_tets = self.collect_local_tets_for_tri(tri);
+        let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut coplanar_edges: Vec<(usize, usize)> = Vec::new();
+        for &ti in &candidate_tets {
+            let v_arr = self.tets[ti].v;
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    let key = sorted_edge_key(v_arr[i], v_arr[j]);
+                    if !seen_edges.insert(key) {
+                        continue;
+                    }
+                    let pu = self.pts[key.0];
+                    let pv = self.pts[key.1];
+                    if !edge_overlaps_aabb(pu, pv, tri_min, tri_max) {
+                        continue;
+                    }
+                    if segment_crosses_triangle(pu, pv, pa, pb, pc)? {
+                        let dir = sub3(pv, pu);
+                        let denom = dot3(dir, n);
+                        if denom.abs() > 1e-24 {
+                            let t = dot3(sub3(pa, pu), n) / denom;
+                            if t.is_finite() && t > 1e-4 && t < 1.0 - 1e-4 {
+                                let p_hit = add3(pu, scale3(dir, t));
+                                if interior_point_in_tri(p_hit, pa, pb, pc, n, n_sq) {
+                                    return Ok(Some(p_hit));
+                                }
+                            }
+                        }
+                    } else if fea_orient(pa, pb, pc, pu)? == Orientation::Zero
+                        && fea_orient(pa, pb, pc, pv)? == Orientation::Zero
+                    {
+                        coplanar_edges.push(key);
+                    }
+                }
+            }
+        }
+
+        // Fall back to coplanar interior tet edges crossing or subdividing `tri` in its plane.
+        for (u, v) in coplanar_edges {
+            if let Some(p_hit) =
+                clip_coplanar_segment_to_tri(self.pts[u], self.pts[v], pa, pb, pc, n)
+            {
+                return Ok(Some(p_hit));
+            }
+        }
+        for &vi in &tri {
+            if let Some(inc) = self.vert_tets.get(vi) {
+                for &ti in inc {
+                    if !self.tets[ti].alive {
+                        continue;
+                    }
+                    for &w in &self.tets[ti].v {
+                        if w == a || w == b || w == c {
+                            continue;
+                        }
+                        let pw = self.pts[w];
+                        if fea_orient(pa, pb, pc, pw)? == Orientation::Zero
+                            && let Some(p_hit) =
+                                clip_coplanar_segment_to_tri(self.pts[vi], pw, pa, pb, pc, n)
+                        {
+                            return Ok(Some(p_hit));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_coplanar_interior_vertex(&self, tri: [usize; 3]) -> Result<Option<usize>, SimError> {
+        let [a, b, c] = tri;
+        let pa = self.pts[a];
+        let pb = self.pts[b];
+        let pc = self.pts[c];
+        let n = cross3(sub3(pb, pa), sub3(pc, pa));
+        let n_sq = norm_sq3(n);
+        if !n_sq.is_finite() || n_sq <= 1e-24 {
+            return Ok(None);
+        }
+        for &vi in &tri {
+            if let Some(inc) = self.vert_tets.get(vi) {
+                for &ti in inc {
+                    if !self.tets[ti].alive {
+                        continue;
+                    }
+                    for &w in &self.tets[ti].v {
+                        if w == a
+                            || w == b
+                            || w == c
+                            || (w >= self.super_start && w < self.super_start + 4)
+                        {
+                            continue;
+                        }
+                        let pw = self.pts[w];
+                        if fea_orient(pa, pb, pc, pw)? == Orientation::Zero
+                            && interior_point_in_tri(pw, pa, pb, pc, n, n_sq)
+                        {
+                            return Ok(Some(w));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn try_recover_face_by_32_flip(
@@ -2096,59 +3082,32 @@ impl Delaunay3d {
         tri: [usize; 3],
         locked_faces: &BTreeSet<[usize; 3]>,
     ) -> Result<bool, SimError> {
-        let [a, b, c] = tri;
-        let tri_set = [a, b, c];
-        let mut crossing_edges: Vec<(usize, usize)> = Vec::new();
-        for t in &self.tets {
-            if !t.alive {
-                continue;
-            }
-            if tri_set.iter().any(|x| t.v.contains(x)) {
-                continue;
-            }
-            for i in 0..4 {
-                for j in (i + 1)..4 {
-                    let (u, v) = (t.v[i], t.v[j]);
-                    if segment_crosses_triangle(
-                        self.pts[u],
-                        self.pts[v],
-                        self.pts[a],
-                        self.pts[b],
-                        self.pts[c],
-                    )? {
-                        crossing_edges.push(sorted_edge_key(u, v));
-                    }
-                }
-            }
-        }
-        for (u, v) in crossing_edges {
-            if let Some(seed) = self
-                .tets
-                .iter()
-                .position(|t| t.alive && t.v.contains(&u) && t.v.contains(&v))
+        let crossing_edges = self.find_crossing_edges_for_tri(tri)?;
+
+        for (u, v, seed) in crossing_edges {
+            let star = self.collect_edge_star(seed, u, v);
+            if self.is_closed_3tet_star(&star, u, v, None)
+                && !self.star_deletes_locked_face(&star, u, v, Some(locked_faces))
             {
-                let star = self.collect_edge_star(seed, u, v);
-                if self.is_closed_3tet_star(&star, u, v, None)
-                    && !self.star_deletes_locked_face(&star, u, v, Some(locked_faces))
+                let others: BTreeSet<usize> = star
+                    .iter()
+                    .flat_map(|&st| self.tets[st].v)
+                    .filter(|&vx| vx != u && vx != v)
+                    .collect();
+                let mut it = others.into_iter();
+                if let (Some(o0), Some(o1), Some(o2), None) =
+                    (it.next(), it.next(), it.next(), it.next())
                 {
-                    let others: BTreeSet<usize> = star
-                        .iter()
-                        .flat_map(|&st| self.tets[st].v)
-                        .filter(|&vx| vx != u && vx != v)
-                        .collect();
-                    let mut it = others.into_iter();
-                    if let (Some(o0), Some(o1), Some(o2), None) =
-                        (it.next(), it.next(), it.next(), it.next())
+                    let o_u = fea_orient(self.pts[o0], self.pts[o1], self.pts[o2], self.pts[u])?;
+                    let o_v = fea_orient(self.pts[o0], self.pts[o1], self.pts[o2], self.pts[v])?;
+                    if o_u != Orientation::Zero
+                        && o_v != Orientation::Zero
+                        && o_u != o_v
+                        && let Some(pos_cands) =
+                            positive_flip_tets(&self.pts, [[o0, o1, o2, u], [o0, o1, o2, v]])?
                     {
-                        let o_u =
-                            fea_orient(self.pts[o0], self.pts[o1], self.pts[o2], self.pts[u])?;
-                        let o_v =
-                            fea_orient(self.pts[o0], self.pts[o1], self.pts[o2], self.pts[v])?;
-                        if o_u != Orientation::Zero && o_v != Orientation::Zero && o_u != o_v {
-                            let _created =
-                                self.replace_cavity(&star, &[[o0, o1, o2, u], [o0, o1, o2, v]])?;
-                            return Ok(true);
-                        }
+                        let _created = self.replace_cavity(&star, &pos_cands)?;
+                        return Ok(true);
                     }
                 }
             }
@@ -2156,7 +3115,45 @@ impl Delaunay3d {
         Ok(false)
     }
 
-    fn extract_interior_mesh(mut self) -> Result<InteriorTetMeshData, SimError> {
+    #[inline]
+    fn is_super_vertex(&self, vi: usize) -> bool {
+        vi >= self.super_start && vi < self.super_start + 4
+    }
+
+    #[inline]
+    fn is_valid_mesh_tet(&self, ti: usize) -> bool {
+        self.tets[ti].alive && !self.tets[ti].v.iter().any(|&vi| self.is_super_vertex(vi))
+    }
+
+    #[inline]
+    fn tet_sj(&self, ti: usize) -> f64 {
+        tet_sj_for_verts(&self.pts, self.tets[ti].v)
+    }
+
+    #[inline]
+    fn tet_is_sliver(&self, ti: usize) -> bool {
+        is_sliver_verts(&self.pts, self.tets[ti].v)
+    }
+
+    fn has_edge(&self, a: usize, b: usize) -> bool {
+        self.vert_tets.get(a).is_some_and(|inc| {
+            inc.iter()
+                .any(|&ti| self.tets[ti].alive && self.tets[ti].v.contains(&b))
+        })
+    }
+
+    fn has_face_outside(&self, a: usize, b: usize, c: usize, exclude: &[usize]) -> bool {
+        self.vert_tets.get(a).is_some_and(|inc| {
+            inc.iter().any(|&ti| {
+                self.tets[ti].alive
+                    && !exclude.contains(&ti)
+                    && self.tets[ti].v.contains(&b)
+                    && self.tets[ti].v.contains(&c)
+            })
+        })
+    }
+
+    fn classify_interior_tets(&self) -> Vec<bool> {
         let boundary_keys: BTreeSet<[usize; 3]> = self
             .surf_tris
             .iter()
@@ -2165,16 +3162,10 @@ impl Delaunay3d {
 
         let n_tets = self.tets.len();
         let mut visited = vec![false; n_tets];
-        let mut kept_tets: Vec<[usize; 4]> = Vec::new();
+        let mut is_interior = vec![false; n_tets];
 
         for start in 0..n_tets {
-            if visited[start]
-                || !self.tets[start].alive
-                || self.tets[start]
-                    .v
-                    .iter()
-                    .any(|&vi| vi >= self.super_start && vi < self.super_start + 4)
-            {
+            if visited[start] || !self.is_valid_mesh_tet(start) {
                 continue;
             }
 
@@ -2193,11 +3184,7 @@ impl Delaunay3d {
                     }
                     if let Some(nb) = self.tets[cur].nbr[k]
                         && !visited[nb]
-                        && self.tets[nb].alive
-                        && !self.tets[nb]
-                            .v
-                            .iter()
-                            .any(|&vi| vi >= self.super_start && vi < self.super_start + 4)
+                        && self.is_valid_mesh_tet(nb)
                     {
                         visited[nb] = true;
                         queue.push_back(nb);
@@ -2209,13 +3196,7 @@ impl Delaunay3d {
             let mut best_ti = comp[0];
             let mut best_sj = f64::NEG_INFINITY;
             for &ti in &comp {
-                let v = self.tets[ti].v;
-                let sj = tet_min_scaled_jacobian([
-                    self.pts[v[0]],
-                    self.pts[v[1]],
-                    self.pts[v[2]],
-                    self.pts[v[3]],
-                ]);
+                let sj = self.tet_sj(ti);
                 if sj > best_sj {
                     best_sj = sj;
                     best_ti = ti;
@@ -2238,10 +3219,836 @@ impl Delaunay3d {
             ];
             if winding_number(centroid, &self.pts, &self.surf_tris) > 0.5 {
                 for ti in comp {
-                    if let Some(pos) = make_positive_tet(&self.pts, self.tets[ti].v)? {
-                        kept_tets.push(pos);
+                    is_interior[ti] = true;
+                }
+            }
+        }
+        is_interior
+    }
+
+    fn eliminate_interior_slivers(&mut self, trace: bool) -> Result<(), SimError> {
+        const MAX_PASSES: usize = 8;
+
+        let t_start = trace.then(std::time::Instant::now);
+        let mut is_interior = self.classify_interior_tets();
+        let count_slivers = |del: &Self, interior: &[bool]| -> usize {
+            (0..del.tets.len().min(interior.len()))
+                .filter(|&ti| interior[ti] && del.is_valid_mesh_tet(ti) && del.tet_is_sliver(ti))
+                .count()
+        };
+
+        let min_interior_sj = |del: &Self, interior: &[bool]| -> f64 {
+            let mut m = f64::INFINITY;
+            for (ti, &is_int) in interior.iter().enumerate().take(del.tets.len()) {
+                if is_int && del.is_valid_mesh_tet(ti) {
+                    let sj = del.tet_sj(ti);
+                    if sj < m {
+                        m = sj;
                     }
                 }
+            }
+            if m.is_finite() { m } else { 0.0 }
+        };
+
+        let before = count_slivers(self, &is_interior);
+        if before == 0 {
+            if let Some(t) = t_start {
+                let min_sj = min_interior_sj(self, &is_interior);
+                let ms = t.elapsed().as_millis();
+                eprintln!(
+                    "[mesher] eliminate_interior_slivers: before=0, after=0, \
+                     peeled=0, flipped=0, min_sj={min_sj:.3e} in {ms} ms"
+                );
+            }
+            return Ok(());
+        }
+
+        let mut peeled = 0usize;
+        let mut flipped = 0usize;
+
+        for pass in 0..MAX_PASSES {
+            let slivers: Vec<usize> = (0..self.tets.len().min(is_interior.len()))
+                .filter(|&ti| {
+                    is_interior[ti] && self.is_valid_mesh_tet(ti) && self.tet_is_sliver(ti)
+                })
+                .collect();
+            if slivers.is_empty() {
+                break;
+            }
+
+            let mut boundary_face_map: BTreeMap<[usize; 3], usize> = BTreeMap::new();
+            let mut locked_faces: BTreeSet<[usize; 3]> = BTreeSet::new();
+            let mut surf_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+            self.rebuild_boundary_maps(
+                &mut boundary_face_map,
+                Some(&mut locked_faces),
+                &mut surf_edges,
+            );
+
+            let mut pass_peeled = 0usize;
+            let mut pass_flipped = 0usize;
+
+            // Pass A: Same-FaceId boundary cap peel (2-2 surface diagonal swap).
+            for &ti in &slivers {
+                if !self.is_valid_mesh_tet(ti) || !is_interior[ti] || !self.tet_is_sliver(ti) {
+                    continue;
+                }
+                if self.peel_boundary_cap_sliver(
+                    ti,
+                    &mut boundary_face_map,
+                    &mut locked_faces,
+                    &mut surf_edges,
+                    &mut is_interior,
+                    trace,
+                ) {
+                    peeled += 1;
+                    pass_peeled += 1;
+                }
+            }
+
+            // Pass B: Constrained topological flips (2-3, 3-2, 4-4).
+            for &ti in &slivers {
+                if !self.is_valid_mesh_tet(ti) || !is_interior[ti] || !self.tet_is_sliver(ti) {
+                    continue;
+                }
+                if self.try_sliver_23_flip(ti, &locked_faces, &mut is_interior)?
+                    || self.try_sliver_32_flip(ti, &locked_faces, &surf_edges, &mut is_interior)?
+                    || self.try_sliver_44_swap(ti, &locked_faces, &surf_edges, &mut is_interior)?
+                {
+                    flipped += 1;
+                    pass_flipped += 1;
+                }
+            }
+
+            if trace {
+                let remaining = count_slivers(self, &is_interior);
+                let min_sj = min_interior_sj(self, &is_interior);
+                eprintln!(
+                    "[mesher] sliver pass={pass}: slivers={remaining}, peeled={pass_peeled}, \
+                     flipped={pass_flipped}, min_sj={min_sj:.3e}"
+                );
+            }
+
+            if pass_peeled == 0 && pass_flipped == 0 {
+                break;
+            }
+        }
+
+        if let Some(t) = t_start {
+            let after = count_slivers(self, &is_interior);
+            let min_sj = min_interior_sj(self, &is_interior);
+            let ms = t.elapsed().as_millis();
+            eprintln!(
+                "[mesher] eliminate_interior_slivers: before={before}, after={after}, \
+                 peeled={peeled}, flipped={flipped}, min_sj={min_sj:.3e} in {ms} ms"
+            );
+            if after > 0 {
+                let mut boundary_face_map: BTreeMap<[usize; 3], usize> = BTreeMap::new();
+                let mut surf_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+                self.rebuild_boundary_maps(&mut boundary_face_map, None, &mut surf_edges);
+                let mut worst: Vec<(f64, usize)> = (0..self.tets.len().min(is_interior.len()))
+                    .filter(|&ti| {
+                        is_interior[ti] && self.is_valid_mesh_tet(ti) && self.tet_is_sliver(ti)
+                    })
+                    .map(|ti| (self.tet_sj(ti), ti))
+                    .collect();
+                worst.sort_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0).then_with(|| lhs.1.cmp(&rhs.1)));
+                for &(sj, ti) in worst.iter().take(5) {
+                    let v = self.tets[ti].v;
+                    let vol = tet_det4(
+                        self.pts[v[0]],
+                        self.pts[v[1]],
+                        self.pts[v[2]],
+                        self.pts[v[3]],
+                    ) / 6.0;
+                    let mut n_surf = 0usize;
+                    let mut fids = Vec::new();
+                    for k in 0..4 {
+                        let fk = tet_opposite_face_key(v, k);
+                        if let Some(&si) = boundary_face_map.get(&fk) {
+                            n_surf += 1;
+                            fids.push(self.surf_tris[si].1);
+                        }
+                    }
+                    let edges = [
+                        (v[0], v[1]),
+                        (v[0], v[2]),
+                        (v[0], v[3]),
+                        (v[1], v[2]),
+                        (v[1], v[3]),
+                        (v[2], v[3]),
+                    ];
+                    let n_surf_edges = edges
+                        .iter()
+                        .filter(|&&(a, b)| surf_edges.contains(&sorted_edge_key(a, b)))
+                        .count();
+                    eprintln!(
+                        "[mesher] worst sliver: sj={sj:.3e}, vol={vol:.3e}, surf_faces={n_surf}, \
+                         face_ids={fids:?}, edges_on_surf={n_surf_edges}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn peel_boundary_cap_sliver(
+        &mut self,
+        ti: usize,
+        boundary_face_map: &mut BTreeMap<[usize; 3], usize>,
+        locked_faces: &mut BTreeSet<[usize; 3]>,
+        surf_edges: &mut BTreeSet<(usize, usize)>,
+        is_interior: &mut [bool],
+        trace: bool,
+    ) -> bool {
+        let sj = self.tet_sj(ti);
+        let near_coplanar = sj < 1e-10;
+        let min_pair_dot = if near_coplanar { 0.1 } else { 0.75 };
+        let min_new_dot = if near_coplanar { 0.1 } else { 0.7 };
+        let log_skip = |reason: &str| {
+            if trace && near_coplanar {
+                eprintln!("[mesher] peel skip: ti={ti}, sj={sj:.3e}, reason={reason}");
+            }
+        };
+
+        let v = self.tets[ti].v;
+        let mut b_slots: [(usize, usize, [usize; 3]); 4] = [(0, 0, [0; 3]); 4];
+        let mut b_len = 0usize;
+        let mut i_slots: [usize; 4] = [0; 4];
+        let mut i_len = 0usize;
+
+        for k in 0..4 {
+            let fk = tet_opposite_face_key(v, k);
+            if let Some(&si) = boundary_face_map.get(&fk) {
+                b_slots[b_len] = (k, si, fk);
+                b_len += 1;
+            } else {
+                i_slots[i_len] = k;
+                i_len += 1;
+            }
+        }
+        if b_len != 2 || i_len != 2 {
+            if trace && near_coplanar {
+                eprintln!(
+                    "[mesher] peel skip: ti={ti}, sj={sj:.3e}, reason=b_len={b_len},i_len={i_len}"
+                );
+            }
+            return false;
+        }
+
+        let (k1, si1, old_fk1) = b_slots[0];
+        let (k2, si2, old_fk2) = b_slots[1];
+        if si1 == si2 {
+            log_skip("same_surf_idx");
+            return false;
+        }
+        let (t1, fid1) = self.surf_tris[si1];
+        let (t2, fid2) = self.surf_tris[si2];
+        if fid1 != fid2 {
+            if trace && near_coplanar {
+                eprintln!(
+                    "[mesher] peel skip: ti={ti}, sj={sj:.3e}, reason=diff_face_id({fid1:?}!={fid2:?})"
+                );
+            }
+            return false;
+        }
+
+        // Both non-boundary faces must lead into alive interior tets so peeling never punches
+        // through a 1-tet-thick sheet to an opposite exterior boundary.
+        let k3 = i_slots[0];
+        let k4 = i_slots[1];
+        for k_int in [k3, k4] {
+            let Some(nb) = self.tets[ti].nbr[k_int] else {
+                log_skip("missing_int_nbr");
+                return false;
+            };
+            if !self.is_valid_mesh_tet(nb) || !is_interior[nb] {
+                log_skip("non_interior_nbr");
+                return false;
+            }
+        }
+
+        let b = v[k1];
+        let d = v[k2];
+        let a = v[k3];
+        let c = v[k4];
+
+        // Do not introduce a duplicate/non-manifold edge on the surface mesh.
+        let new_diag = sorted_edge_key(b, d);
+        if surf_edges.contains(&new_diag) {
+            log_skip("surf_edge_exists");
+            return false;
+        }
+
+        let (Some(u_old1), Some(u_old2)) = (
+            unit_tri_normal(&self.pts, t1),
+            unit_tri_normal(&self.pts, t2),
+        ) else {
+            log_skip("degen_old_tri");
+            return false;
+        };
+        let dot_old = dot3(u_old1, u_old2);
+        if dot_old <= min_pair_dot {
+            if trace && near_coplanar {
+                eprintln!(
+                    "[mesher] peel skip: ti={ti}, sj={sj:.3e}, reason=old_normal_dot({dot_old:.3})"
+                );
+            }
+            return false;
+        }
+
+        let Some((va, vc, opp_t1)) = directed_edge_and_opp(t1, a, c) else {
+            log_skip("shared_edge_missing");
+            return false;
+        };
+        if opp_t1 != d || third_vertex(t2, va, vc) != Some(b) {
+            log_skip("shared_edge_mismatch");
+            return false;
+        }
+
+        let new_t1 = [va, b, d];
+        let new_t2 = [b, vc, d];
+        let (u_new1, u_new2) = match (
+            unit_tri_normal(&self.pts, new_t1),
+            unit_tri_normal(&self.pts, new_t2),
+        ) {
+            (Some(u1), Some(u2)) => (u1, u2),
+            (None, Some(u_good1)) => {
+                let k_degen = if vc == a { k3 } else { k4 };
+                let seed = CollinearCapSeed {
+                    ti,
+                    si1,
+                    si2,
+                    fid: fid1,
+                    m: va,
+                    x: vc,
+                    b,
+                    d,
+                    k_degen,
+                    good_t1: new_t2,
+                    u_old1,
+                    u_good1,
+                };
+                if self.peel_collinear_cap_pair(
+                    seed,
+                    boundary_face_map,
+                    locked_faces,
+                    surf_edges,
+                    is_interior,
+                    trace,
+                ) {
+                    return true;
+                }
+                log_skip("degen_new_tri");
+                return false;
+            }
+            (Some(u_good1), None) => {
+                let k_degen = if va == a { k3 } else { k4 };
+                let seed = CollinearCapSeed {
+                    ti,
+                    si1,
+                    si2,
+                    fid: fid1,
+                    m: vc,
+                    x: va,
+                    b,
+                    d,
+                    k_degen,
+                    good_t1: new_t1,
+                    u_old1,
+                    u_good1,
+                };
+                if self.peel_collinear_cap_pair(
+                    seed,
+                    boundary_face_map,
+                    locked_faces,
+                    surf_edges,
+                    is_interior,
+                    trace,
+                ) {
+                    return true;
+                }
+                log_skip("degen_new_tri");
+                return false;
+            }
+            (None, None) => {
+                log_skip("degen_new_tri");
+                return false;
+            }
+        };
+        let d1 = dot3(u_new1, u_old1);
+        let d2 = dot3(u_new2, u_old1);
+        let d12 = dot3(u_new1, u_new2);
+        if d1 <= min_new_dot || d2 <= min_new_dot || d12 <= min_pair_dot {
+            if trace && near_coplanar {
+                eprintln!(
+                    "[mesher] peel skip: ti={ti}, sj={sj:.3e}, reason=new_normal_dot(n1={d1:.3},n2={d2:.3},pair={d12:.3})"
+                );
+            }
+            return false;
+        }
+
+        let new_fk1 = sorted_tri_key(new_t1[0], new_t1[1], new_t1[2]);
+        let new_fk2 = sorted_tri_key(new_t2[0], new_t2[1], new_t2[2]);
+        if boundary_face_map.contains_key(&new_fk1) || boundary_face_map.contains_key(&new_fk2) {
+            log_skip("new_face_exists");
+            return false;
+        }
+
+        boundary_face_map.remove(&old_fk1);
+        boundary_face_map.remove(&old_fk2);
+        boundary_face_map.insert(new_fk1, si1);
+        boundary_face_map.insert(new_fk2, si2);
+        locked_faces.remove(&old_fk1);
+        locked_faces.remove(&old_fk2);
+        locked_faces.insert(new_fk1);
+        locked_faces.insert(new_fk2);
+        surf_edges.remove(&sorted_edge_key(va, vc));
+        surf_edges.insert(new_diag);
+
+        self.surf_tris[si1].0 = new_t1;
+        self.surf_tris[si2].0 = new_t2;
+        is_interior[ti] = false;
+        true
+    }
+
+    fn peel_collinear_cap_pair(
+        &mut self,
+        seed: CollinearCapSeed,
+        boundary_face_map: &mut BTreeMap<[usize; 3], usize>,
+        locked_faces: &mut BTreeSet<[usize; 3]>,
+        surf_edges: &mut BTreeSet<(usize, usize)>,
+        is_interior: &mut [bool],
+        trace: bool,
+    ) -> bool {
+        if dot3(seed.u_good1, seed.u_old1) <= 0.1 {
+            return false;
+        }
+        let Some(ti2) = self.tets[seed.ti].nbr[seed.k_degen] else {
+            return false;
+        };
+        if ti2 == seed.ti || !self.is_valid_mesh_tet(ti2) || !is_interior[ti2] {
+            return false;
+        }
+
+        let degen_fk = sorted_tri_key(seed.m, seed.b, seed.d);
+        let v2 = self.tets[ti2].v;
+        let mut b2_slots: [(usize, usize, [usize; 3]); 4] = [(0, 0, [0; 3]); 4];
+        let mut b2_len = 0usize;
+        let mut i2_slots: [(usize, [usize; 3]); 4] = [(0, [0; 3]); 4];
+        let mut i2_len = 0usize;
+        for k in 0..4 {
+            let fk = tet_opposite_face_key(v2, k);
+            if let Some(&si) = boundary_face_map.get(&fk) {
+                b2_slots[b2_len] = (k, si, fk);
+                b2_len += 1;
+            } else {
+                i2_slots[i2_len] = (k, fk);
+                i2_len += 1;
+            }
+        }
+        if b2_len != 2 || i2_len != 2 {
+            return false;
+        }
+
+        let si3 = b2_slots[0].1;
+        let si4 = b2_slots[1].1;
+        if si3 == si4 || si3 == seed.si1 || si3 == seed.si2 || si4 == seed.si1 || si4 == seed.si2 {
+            return false;
+        }
+        let (t3, fid3) = self.surf_tris[si3];
+        let (t4, fid4) = self.surf_tris[si4];
+        if fid3 != seed.fid || fid4 != seed.fid {
+            return false;
+        }
+
+        let (k2_degen, k2_good, good_fk2) = if i2_slots[0].1 == degen_fk {
+            (i2_slots[0].0, i2_slots[1].0, i2_slots[1].1)
+        } else if i2_slots[1].1 == degen_fk {
+            (i2_slots[1].0, i2_slots[0].0, i2_slots[0].1)
+        } else {
+            return false;
+        };
+        let y = v2[k2_degen];
+        if y == seed.x || v2[k2_good] != seed.m {
+            return false;
+        }
+        let Some(nb2) = self.tets[ti2].nbr[k2_good] else {
+            return false;
+        };
+        if nb2 == seed.ti || nb2 == ti2 || !self.is_valid_mesh_tet(nb2) || !is_interior[nb2] {
+            return false;
+        }
+
+        let (Some(u_old3), Some(u_old4)) = (
+            unit_tri_normal(&self.pts, t3),
+            unit_tri_normal(&self.pts, t4),
+        ) else {
+            return false;
+        };
+        if dot3(u_old3, u_old4) <= 0.1 {
+            return false;
+        }
+
+        let cand_t2 = [y, seed.b, seed.d];
+        let Some(u_cand) = unit_tri_normal(&self.pts, cand_t2) else {
+            return false;
+        };
+        let dot_cand = dot3(u_cand, u_old3);
+        let good_t2 = if dot_cand > 0.1 {
+            cand_t2
+        } else if dot_cand < -0.1 {
+            [y, seed.d, seed.b]
+        } else {
+            return false;
+        };
+
+        let (Some((e1a, e1b, _)), Some((e2a, e2b, _))) = (
+            directed_edge_and_opp(seed.good_t1, seed.b, seed.d),
+            directed_edge_and_opp(good_t2, seed.b, seed.d),
+        ) else {
+            return false;
+        };
+        if e1a != e2b || e1b != e2a {
+            return false;
+        }
+
+        if surf_edges.contains(&sorted_edge_key(seed.b, seed.d)) {
+            return false;
+        }
+        let good_fk1 = sorted_tri_key(seed.good_t1[0], seed.good_t1[1], seed.good_t1[2]);
+        if good_fk1 == good_fk2
+            || boundary_face_map.contains_key(&good_fk1)
+            || boundary_face_map.contains_key(&good_fk2)
+        {
+            return false;
+        }
+
+        let m_tri_count = self
+            .surf_tris
+            .iter()
+            .filter(|&&(tri, _)| tri[0] == seed.m || tri[1] == seed.m || tri[2] == seed.m)
+            .count();
+        if m_tri_count != 4 {
+            return false;
+        }
+
+        self.surf_tris[seed.si1] = (seed.good_t1, seed.fid);
+        self.surf_tris[seed.si2] = (good_t2, seed.fid);
+        let (hi, lo) = if si3 > si4 { (si3, si4) } else { (si4, si3) };
+        self.surf_tris.swap_remove(hi);
+        self.surf_tris.swap_remove(lo);
+
+        self.rebuild_boundary_maps(boundary_face_map, Some(locked_faces), surf_edges);
+
+        is_interior[seed.ti] = false;
+        is_interior[ti2] = false;
+        if trace {
+            eprintln!(
+                "[mesher] peel_collinear_cap_pair: peeled ti={}, ti2={}, m={}, diag=({},{})",
+                seed.ti, ti2, seed.m, seed.b, seed.d
+            );
+        }
+        true
+    }
+
+    fn try_sliver_23_flip(
+        &mut self,
+        ti: usize,
+        locked_faces: &BTreeSet<[usize; 3]>,
+        is_interior: &mut Vec<bool>,
+    ) -> Result<bool, SimError> {
+        let v0 = self.tets[ti].v;
+        let nbrs = self.tets[ti].nbr;
+        let sj0 = self.tet_sj(ti);
+
+        for k in 0..4 {
+            let fk = tet_opposite_face_key(v0, k);
+            if locked_faces.contains(&fk) {
+                continue;
+            }
+            let Some(t1) = nbrs[k] else {
+                continue;
+            };
+            if !self.is_valid_mesh_tet(t1) || !is_interior[t1] {
+                continue;
+            }
+            let a = v0[k];
+            let [p, q, r] = tet_opposite_face_oriented(v0, k);
+            let Some(&b) = self.tets[t1]
+                .v
+                .iter()
+                .find(|&&vx| vx != p && vx != q && vx != r)
+            else {
+                continue;
+            };
+            if b == a || self.has_edge(a, b) {
+                continue;
+            }
+            if !segment_crosses_triangle(
+                self.pts[a],
+                self.pts[b],
+                self.pts[p],
+                self.pts[q],
+                self.pts[r],
+            )? {
+                continue;
+            }
+            let old_min_sj = sj0.min(self.tet_sj(t1));
+            if let Some((pos_cands, _)) = flip_improves_min_sj(
+                &self.pts,
+                old_min_sj,
+                [[a, b, p, q], [a, b, q, r], [a, b, r, p]],
+            )? {
+                self.replace_interior_cavity(&[ti, t1], &pos_cands, is_interior)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_sliver_32_flip(
+        &mut self,
+        ti: usize,
+        locked_faces: &BTreeSet<[usize; 3]>,
+        boundary_edges: &BTreeSet<(usize, usize)>,
+        is_interior: &mut Vec<bool>,
+    ) -> Result<bool, SimError> {
+        let v = self.tets[ti].v;
+        let edges = [
+            (v[0], v[1]),
+            (v[0], v[2]),
+            (v[0], v[3]),
+            (v[1], v[2]),
+            (v[1], v[3]),
+            (v[2], v[3]),
+        ];
+
+        for (u, w) in edges {
+            if boundary_edges.contains(&sorted_edge_key(u, w)) {
+                continue;
+            }
+            let star = self.collect_edge_star(ti, u, w);
+            if !self.is_closed_3tet_star(&star, u, w, None)
+                || !star
+                    .iter()
+                    .all(|&st| self.is_valid_mesh_tet(st) && is_interior[st])
+                || self.star_deletes_locked_face(&star, u, w, Some(locked_faces))
+            {
+                continue;
+            }
+
+            let others: BTreeSet<usize> = star
+                .iter()
+                .flat_map(|&st| self.tets[st].v)
+                .filter(|&vx| vx != u && vx != w)
+                .collect();
+            let mut it = others.into_iter();
+            let (Some(o0), Some(o1), Some(o2), None) = (it.next(), it.next(), it.next(), it.next())
+            else {
+                continue;
+            };
+            if self.has_face_outside(o0, o1, o2, &star) {
+                continue;
+            }
+            let o_u = fea_orient(self.pts[o0], self.pts[o1], self.pts[o2], self.pts[u])?;
+            let o_w = fea_orient(self.pts[o0], self.pts[o1], self.pts[o2], self.pts[w])?;
+            if o_u == Orientation::Zero || o_w == Orientation::Zero || o_u == o_w {
+                continue;
+            }
+
+            let old_min_sj = star
+                .iter()
+                .map(|&st| self.tet_sj(st))
+                .fold(f64::INFINITY, f64::min);
+            if let Some((pos_cands, _)) =
+                flip_improves_min_sj(&self.pts, old_min_sj, [[o0, o1, o2, u], [o0, o1, o2, w]])?
+            {
+                self.replace_interior_cavity(&star, &pos_cands, is_interior)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn ordered_4tet_star_ring(&self, star: &[usize], u: usize, v: usize) -> Option<[usize; 4]> {
+        if star.len() != 4 {
+            return None;
+        }
+        let mut link_edges: [(usize, usize); 4] = [(0, 0); 4];
+        for (idx, &st) in star.iter().enumerate() {
+            if !self.tets[st].alive || star[..idx].contains(&st) {
+                return None;
+            }
+            let tet = &self.tets[st];
+            let mut pair = [0usize; 2];
+            let mut count = 0usize;
+            for (&vk, &nb_opt) in tet.v.iter().zip(tet.nbr.iter()) {
+                if vk == u || vk == v {
+                    continue;
+                }
+                if count >= 2 {
+                    return None;
+                }
+                let nb = nb_opt?;
+                if nb == st || !star.contains(&nb) || !self.tets[nb].alive {
+                    return None;
+                }
+                pair[count] = vk;
+                count += 1;
+            }
+            if count != 2 {
+                return None;
+            }
+            link_edges[idx] = (pair[0], pair[1]);
+        }
+
+        let r0 = link_edges[0].0;
+        let r1 = link_edges[0].1;
+        let mut used = [true, false, false, false];
+
+        let mut next_after = |cur: usize| -> Option<usize> {
+            for i in 1..4 {
+                if !used[i] {
+                    let (a, b) = link_edges[i];
+                    if a == cur {
+                        used[i] = true;
+                        return Some(b);
+                    }
+                    if b == cur {
+                        used[i] = true;
+                        return Some(a);
+                    }
+                }
+            }
+            None
+        };
+
+        let r2 = next_after(r1)?;
+        let r3 = next_after(r2)?;
+        let closes = next_after(r3)?;
+        if closes != r0 {
+            return None;
+        }
+        if r0 == r1 || r0 == r2 || r0 == r3 || r1 == r2 || r1 == r3 || r2 == r3 {
+            return None;
+        }
+        Some([r0, r1, r2, r3])
+    }
+
+    fn try_sliver_44_swap(
+        &mut self,
+        ti: usize,
+        locked_faces: &BTreeSet<[usize; 3]>,
+        boundary_edges: &BTreeSet<(usize, usize)>,
+        is_interior: &mut Vec<bool>,
+    ) -> Result<bool, SimError> {
+        let v = self.tets[ti].v;
+        let edges = [
+            (v[0], v[1]),
+            (v[0], v[2]),
+            (v[0], v[3]),
+            (v[1], v[2]),
+            (v[1], v[3]),
+            (v[2], v[3]),
+        ];
+
+        for (u, w) in edges {
+            if boundary_edges.contains(&sorted_edge_key(u, w)) {
+                continue;
+            }
+            let star = self.collect_edge_star(ti, u, w);
+            if star.len() != 4
+                || !star
+                    .iter()
+                    .all(|&st| self.is_valid_mesh_tet(st) && is_interior[st])
+                || self.star_deletes_locked_face(&star, u, w, Some(locked_faces))
+            {
+                continue;
+            }
+            let Some([r0, r1, r2, r3]) = self.ordered_4tet_star_ring(&star, u, w) else {
+                continue;
+            };
+
+            let old_min_sj = star
+                .iter()
+                .map(|&st| self.tet_sj(st))
+                .fold(f64::INFINITY, f64::min);
+
+            let mut best: Option<([[usize; 4]; 4], f64)> = None;
+            for [a0, a1, a2, a3] in [[r0, r1, r2, r3], [r1, r2, r3, r0]] {
+                if self.has_edge(a0, a2) {
+                    continue;
+                }
+                if let Some(raw_cands) = valid_44_diagonal_cands(&self.pts, u, w, [a0, a1, a2, a3])?
+                    && let Some((pos_cands, new_min_sj)) =
+                        flip_improves_min_sj(&self.pts, old_min_sj, raw_cands)?
+                    && best.as_ref().is_none_or(|&(_, b_sj)| new_min_sj > b_sj)
+                {
+                    best = Some((pos_cands, new_min_sj));
+                }
+            }
+
+            if let Some((pos_cands, _)) = best {
+                self.replace_interior_cavity(&star, &pos_cands, is_interior)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn rebuild_boundary_maps(
+        &self,
+        boundary_face_map: &mut BTreeMap<[usize; 3], usize>,
+        mut locked_faces: Option<&mut BTreeSet<[usize; 3]>>,
+        surf_edges: &mut BTreeSet<(usize, usize)>,
+    ) {
+        boundary_face_map.clear();
+        if let Some(ref mut locked) = locked_faces {
+            locked.clear();
+        }
+        surf_edges.clear();
+        for (si, &(tri, _)) in self.surf_tris.iter().enumerate() {
+            let fk = sorted_tri_key(tri[0], tri[1], tri[2]);
+            boundary_face_map.insert(fk, si);
+            if let Some(ref mut locked) = locked_faces {
+                locked.insert(fk);
+            }
+            for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                surf_edges.insert(sorted_edge_key(a, b));
+            }
+        }
+    }
+
+    fn replace_interior_cavity(
+        &mut self,
+        removed: &[usize],
+        pos_cands: &[[usize; 4]],
+        is_interior: &mut Vec<bool>,
+    ) -> Result<(), SimError> {
+        let created = self.replace_cavity(removed, pos_cands)?;
+        if is_interior.len() < self.tets.len() {
+            is_interior.resize(self.tets.len(), false);
+        }
+        for &ot in removed {
+            is_interior[ot] = false;
+        }
+        for &nt in &created {
+            is_interior[nt] = true;
+        }
+        Ok(())
+    }
+
+    fn extract_interior_mesh(mut self) -> Result<InteriorTetMeshData, SimError> {
+        let is_interior = self.classify_interior_tets();
+        let mut kept_tets: Vec<[usize; 4]> = Vec::new();
+
+        for (ti, &inside) in is_interior.iter().enumerate() {
+            if inside
+                && self.is_valid_mesh_tet(ti)
+                && let Some(pos) = make_positive_tet(&self.pts, self.tets[ti].v)?
+            {
+                kept_tets.push(pos);
             }
         }
 
@@ -2284,6 +4091,139 @@ impl Delaunay3d {
     }
 }
 
+struct CollinearCapSeed {
+    ti: usize,
+    si1: usize,
+    si2: usize,
+    fid: FaceId,
+    m: usize,
+    x: usize,
+    b: usize,
+    d: usize,
+    k_degen: usize,
+    good_t1: [usize; 3],
+    u_old1: [f64; 3],
+    u_good1: [f64; 3],
+}
+
+fn unit_tri_normal(pts: &[[f64; 3]], tri: [usize; 3]) -> Option<[f64; 3]> {
+    let n = cross3(
+        sub3(pts[tri[1]], pts[tri[0]]),
+        sub3(pts[tri[2]], pts[tri[0]]),
+    );
+    let len = norm3(n);
+    if !len.is_finite() || len <= 1e-15 {
+        return None;
+    }
+    Some(scale3(n, len.recip()))
+}
+
+#[inline]
+fn tet_sj_for_verts(pts: &[[f64; 3]], v: [usize; 4]) -> f64 {
+    tet_min_scaled_jacobian([pts[v[0]], pts[v[1]], pts[v[2]], pts[v[3]]])
+}
+
+fn is_sliver_verts(pts: &[[f64; 3]], v: [usize; 4]) -> bool {
+    const SLIVER_SJ_THRESH: f64 = 1e-4;
+    const SLIVER_DET_RATIO_THRESH: f64 = 1e-6;
+    let c = [pts[v[0]], pts[v[1]], pts[v[2]], pts[v[3]]];
+    let det4 = tet_det4(c[0], c[1], c[2], c[3]);
+    if !det4.is_finite() || det4 <= 0.0 {
+        return true;
+    }
+    let sj = tet_min_scaled_jacobian(c);
+    if !sj.is_finite() || sj < SLIVER_SJ_THRESH {
+        return true;
+    }
+    let mut max_e_sq = 0.0_f64;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            max_e_sq = max_e_sq.max(norm_sq3(sub3(c[j], c[i])));
+        }
+    }
+    let max_e = max_e_sq.sqrt();
+    if max_e <= 1e-15 {
+        return true;
+    }
+    det4 / (max_e * max_e * max_e) < SLIVER_DET_RATIO_THRESH
+}
+
+type ImprovedFlipTets<const N: usize> = ([[usize; 4]; N], f64);
+
+fn flip_improves_min_sj<const N: usize>(
+    pts: &[[f64; 3]],
+    old_min_sj: f64,
+    cands: [[usize; 4]; N],
+) -> Result<Option<ImprovedFlipTets<N>>, SimError> {
+    let mut out = [[0usize; 4]; N];
+    let mut new_min_sj = f64::INFINITY;
+    for (slot, cand) in out.iter_mut().zip(cands) {
+        let Some(pos_v) = make_positive_tet(pts, cand)? else {
+            return Ok(None);
+        };
+        let det4 = tet_det4(pts[pos_v[0]], pts[pos_v[1]], pts[pos_v[2]], pts[pos_v[3]]);
+        if !det4.is_finite() || det4 <= 0.0 {
+            return Ok(None);
+        }
+        let sj = tet_sj_for_verts(pts, pos_v);
+        if !sj.is_finite() {
+            return Ok(None);
+        }
+        new_min_sj = new_min_sj.min(sj);
+        *slot = pos_v;
+    }
+    let threshold = if old_min_sj > 0.0 {
+        old_min_sj * 1.05 + 1e-9
+    } else {
+        1e-9
+    };
+    if new_min_sj > threshold {
+        Ok(Some((out, new_min_sj)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn valid_44_diagonal_cands(
+    pts: &[[f64; 3]],
+    u: usize,
+    v: usize,
+    ring: [usize; 4],
+) -> Result<Option<[[usize; 4]; 4]>, SimError> {
+    let [r0, r1, r2, r3] = ring;
+    let o_12_u = fea_orient(pts[r0], pts[r1], pts[r2], pts[u])?;
+    let o_12_v = fea_orient(pts[r0], pts[r1], pts[r2], pts[v])?;
+    let o_23_u = fea_orient(pts[r0], pts[r2], pts[r3], pts[u])?;
+    let o_23_v = fea_orient(pts[r0], pts[r2], pts[r3], pts[v])?;
+    if o_12_u == Orientation::Zero
+        || o_12_v == Orientation::Zero
+        || o_12_u == o_12_v
+        || o_23_u != o_12_u
+        || o_23_v != o_12_v
+    {
+        return Ok(None);
+    }
+    let o_u_1 = fea_orient(pts[r0], pts[r2], pts[u], pts[r1])?;
+    let o_u_3 = fea_orient(pts[r0], pts[r2], pts[u], pts[r3])?;
+    let o_v_1 = fea_orient(pts[r0], pts[r2], pts[v], pts[r1])?;
+    let o_v_3 = fea_orient(pts[r0], pts[r2], pts[v], pts[r3])?;
+    if o_u_1 == Orientation::Zero
+        || o_u_3 == Orientation::Zero
+        || o_u_1 == o_u_3
+        || o_v_1 == Orientation::Zero
+        || o_v_3 == Orientation::Zero
+        || o_v_1 == o_v_3
+    {
+        return Ok(None);
+    }
+    Ok(Some([
+        [r0, r2, r1, u],
+        [r0, r2, r1, v],
+        [r0, r2, r3, u],
+        [r0, r2, r3, v],
+    ]))
+}
+
 fn tet_opposite_face_oriented(v: [usize; 4], k: usize) -> [usize; 3] {
     match k {
         0 => [v[1], v[2], v[3]],
@@ -2298,16 +4238,190 @@ fn tet_opposite_face_key(v: [usize; 4], k: usize) -> [usize; 3] {
     sorted_tri_key(f[0], f[1], f[2])
 }
 
-fn split_tri_edge(tri: [usize; 3], a: usize, b: usize, mid: usize) -> Option<[[usize; 3]; 2]> {
+fn positive_flip_tets<const N: usize>(
+    pts: &[[f64; 3]],
+    cands: [[usize; 4]; N],
+) -> Result<Option<[[usize; 4]; N]>, SimError> {
+    const MIN_FLIP_TET_DET4: f64 = 1e-10;
+    let mut out = [[0usize; 4]; N];
+    for (slot, cand) in out.iter_mut().zip(cands) {
+        let Some(pos_v) = make_positive_tet(pts, cand)? else {
+            return Ok(None);
+        };
+        let det4 = tet_det4(pts[pos_v[0]], pts[pos_v[1]], pts[pos_v[2]], pts[pos_v[3]]);
+        if !det4.is_finite() || det4 <= MIN_FLIP_TET_DET4 {
+            return Ok(None);
+        }
+        *slot = pos_v;
+    }
+    Ok(Some(out))
+}
+
+fn directed_edge_and_opp(tri: [usize; 3], a: usize, b: usize) -> Option<(usize, usize, usize)> {
     for i in 0..3 {
         let u = tri[i];
         let v = tri[(i + 1) % 3];
         let w = tri[(i + 2) % 3];
         if sorted_edge_key(u, v) == sorted_edge_key(a, b) {
-            return Some([[u, mid, w], [mid, v, w]]);
+            return Some((u, v, w));
         }
     }
     None
+}
+
+fn push_quad_split(
+    pts: &[[f64; 3]],
+    out: &mut Vec<([usize; 3], FaceId)>,
+    tri: [usize; 3],
+    mab: usize,
+    mca: usize,
+    fid: FaceId,
+) {
+    let [a, b, c] = tri;
+    out.push(([a, mab, mca], fid));
+    let d1_sq = norm_sq3(sub3(pts[c], pts[mab]));
+    let d2_sq = norm_sq3(sub3(pts[mca], pts[b]));
+    if d1_sq <= d2_sq {
+        out.push(([mab, b, c], fid));
+        out.push(([mab, c, mca], fid));
+    } else {
+        out.push(([mab, b, mca], fid));
+        out.push(([b, c, mca], fid));
+    }
+}
+
+fn tri_edges_by_desc_len_sq(pts: &[[f64; 3]], tri: [usize; 3]) -> [(usize, usize, f64); 3] {
+    let mut edges = [
+        (tri[0], tri[1], 0.0),
+        (tri[1], tri[2], 0.0),
+        (tri[2], tri[0], 0.0),
+    ];
+    for slot in &mut edges {
+        let (u, v) = sorted_edge_key(slot.0, slot.1);
+        slot.0 = u;
+        slot.1 = v;
+        slot.2 = norm_sq3(sub3(pts[v], pts[u]));
+    }
+    edges.sort_by(|lhs, rhs| {
+        rhs.2
+            .total_cmp(&lhs.2)
+            .then_with(|| lhs.0.cmp(&rhs.0))
+            .then_with(|| lhs.1.cmp(&rhs.1))
+    });
+    edges
+}
+
+fn trace_missing_tri(
+    pts: &[[f64; 3]],
+    surf_tri: ([usize; 3], FaceId),
+    tet_edges: &BTreeSet<(usize, usize)>,
+    pierce: Option<[f64; 3]>,
+    insert_ok: bool,
+    note: &str,
+) {
+    let (tri, fid) = surf_tri;
+    let len0 = norm3(sub3(pts[tri[1]], pts[tri[0]]));
+    let len1 = norm3(sub3(pts[tri[2]], pts[tri[1]]));
+    let len2 = norm3(sub3(pts[tri[0]], pts[tri[2]]));
+    let edges_in_tets = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])]
+        .iter()
+        .filter(|&&(u, v)| tet_edges.contains(&sorted_edge_key(u, v)))
+        .count();
+    let pierce_tag = if pierce.is_some() { "Some" } else { "None" };
+    eprintln!(
+        "[mesher] missing tri={tri:?} fid={fid:?} lens=[{len0:.4},{len1:.4},{len2:.4}] \
+         edges_in_tets={edges_in_tets}/3 pierce={pierce_tag} insert_ok={insert_ok} ({note})"
+    );
+}
+
+fn interior_point_in_tri(
+    p: [f64; 3],
+    pa: [f64; 3],
+    pb: [f64; 3],
+    pc: [f64; 3],
+    n: [f64; 3],
+    n_sq: f64,
+) -> bool {
+    if norm3(sub3(p, pa)) <= 1e-4 || norm3(sub3(p, pb)) <= 1e-4 || norm3(sub3(p, pc)) <= 1e-4 {
+        return false;
+    }
+    let wc = dot3(cross3(sub3(pb, pa), sub3(p, pa)), n) / n_sq;
+    let wa = dot3(cross3(sub3(pc, pb), sub3(p, pb)), n) / n_sq;
+    let wb = dot3(cross3(sub3(pa, pc), sub3(p, pc)), n) / n_sq;
+    wa > 1e-5 && wb > 1e-5 && wc > 1e-5
+}
+
+fn clip_coplanar_segment_to_tri(
+    pu: [f64; 3],
+    pv: [f64; 3],
+    pa: [f64; 3],
+    pb: [f64; 3],
+    pc: [f64; 3],
+    n: [f64; 3],
+) -> Option<[f64; 3]> {
+    let n_sq = norm_sq3(n);
+    if !n_sq.is_finite() || n_sq <= 1e-24 {
+        return None;
+    }
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    for (v0, v1) in [(pa, pb), (pb, pc), (pc, pa)] {
+        let edge = sub3(v1, v0);
+        let alpha = dot3(cross3(edge, sub3(pu, v0)), n);
+        let beta = dot3(cross3(edge, sub3(pv, v0)), n);
+        if alpha <= 0.0 && beta <= 0.0 {
+            return None;
+        }
+        let d = beta - alpha;
+        if d > 0.0 && alpha < 0.0 {
+            t_lo = t_lo.max(-alpha / d);
+        } else if d < 0.0 && beta < 0.0 {
+            t_hi = t_hi.min(-alpha / d);
+        }
+        if t_hi <= t_lo + 1e-4 {
+            return None;
+        }
+    }
+    let t_mid = 0.5 * (t_lo + t_hi);
+    if !t_mid.is_finite() || t_mid <= 1e-4 || t_mid >= 1.0 - 1e-4 {
+        return None;
+    }
+    let p_hit = add3(pu, scale3(sub3(pv, pu), t_mid));
+    interior_point_in_tri(p_hit, pa, pb, pc, n, n_sq).then_some(p_hit)
+}
+
+#[inline]
+fn edge_overlaps_aabb(pu: [f64; 3], pv: [f64; 3], bmin: [f64; 3], bmax: [f64; 3]) -> bool {
+    for d in 0..3 {
+        let emin = pu[d].min(pv[d]);
+        let emax = pu[d].max(pv[d]);
+        if emax < bmin[d] || emin > bmax[d] {
+            return false;
+        }
+    }
+    true
+}
+
+fn tri_padded_aabb(pa: [f64; 3], pb: [f64; 3], pc: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let tmin = [
+        pa[0].min(pb[0]).min(pc[0]),
+        pa[1].min(pb[1]).min(pc[1]),
+        pa[2].min(pb[2]).min(pc[2]),
+    ];
+    let tmax = [
+        pa[0].max(pb[0]).max(pc[0]),
+        pa[1].max(pb[1]).max(pc[1]),
+        pa[2].max(pb[2]).max(pc[2]),
+    ];
+    let span = (tmax[0] - tmin[0])
+        .max(tmax[1] - tmin[1])
+        .max(tmax[2] - tmin[2])
+        .max(1.0);
+    let pad = 1e-6 * span;
+    (
+        [tmin[0] - pad, tmin[1] - pad, tmin[2] - pad],
+        [tmax[0] + pad, tmax[1] + pad, tmax[2] + pad],
+    )
 }
 
 fn segment_crosses_triangle(

@@ -1,8 +1,14 @@
-//! 64-bit 12-bin SAH BVH over B-Rep triangles, edges, and vertices for picking and box selection.
+//! Scene picking over B-Rep triangles, edges, and vertices for ray picking and box selection.
+//!
+//! Triangles are indexed by [`cadr::brep::TriangleBvh`]; B-Rep edge segments and vertices,
+//! which are picked by ray distance rather than ray intersection, use a 12-bin SAH BVH here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cadr::brep::{EdgeId, FaceId, VertexId};
+use cadr::brep::{
+    BvhAabb, BvhTriangleHit, EdgeId, FaceId, ParallelTest, RayCull, RayOptions, TriangleBvh,
+    VertexId,
+};
 use calibr_model::BodyId;
 
 use crate::camera::{
@@ -13,6 +19,14 @@ use crate::scene::CadScene;
 const SAH_BINS: usize = 12;
 const LEAF_MAX_PRIMS: usize = 4;
 const LEAF_FORCE_SPLIT_LIMIT: usize = 16;
+/// Barycentric slack accepted outside triangle edges by every scene ray query.
+const TRI_BARY_EPS: f64 = 1e-9;
+/// Two-sided ray-triangle test with `1e-9` edge slack and an absolute `1e-14` parallel cutoff.
+const TRI_RAY_OPTIONS: RayOptions = RayOptions {
+    cull: RayCull::None,
+    bary_eps: TRI_BARY_EPS,
+    parallel: ParallelTest::Absolute(1e-14),
+};
 
 /// Sub-element topological entity kind returned by [`SceneBvh::pick_ray`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,122 +102,7 @@ pub struct BvhTriangle {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Aabb3 {
-    min: [f64; 3],
-    max: [f64; 3],
-}
-
-impl Aabb3 {
-    #[inline]
-    fn empty() -> Self {
-        Self {
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
-        }
-    }
-
-    #[inline]
-    fn from_points(pts: &[[f64; 3]]) -> Self {
-        let mut b = Self::empty();
-        for &p in pts {
-            b.expand_point(p);
-        }
-        b
-    }
-
-    #[inline]
-    fn expand_point(&mut self, p: [f64; 3]) {
-        for k in 0..3 {
-            self.min[k] = self.min[k].min(p[k]);
-            self.max[k] = self.max[k].max(p[k]);
-        }
-    }
-
-    #[inline]
-    fn union(&self, other: &Self) -> Self {
-        Self {
-            min: [
-                self.min[0].min(other.min[0]),
-                self.min[1].min(other.min[1]),
-                self.min[2].min(other.min[2]),
-            ],
-            max: [
-                self.max[0].max(other.max[0]),
-                self.max[1].max(other.max[1]),
-                self.max[2].max(other.max[2]),
-            ],
-        }
-    }
-
-    #[inline]
-    fn surface_area(&self) -> f64 {
-        let dx = (self.max[0] - self.min[0]).max(0.0);
-        let dy = (self.max[1] - self.min[1]).max(0.0);
-        let dz = (self.max[2] - self.min[2]).max(0.0);
-        2.0 * (dx * dy + dy * dz + dz * dx)
-    }
-
-    #[inline]
-    fn intersects_ray_padded(&self, origin: [f64; 3], inv_dir: [f64; 3], pad: f64) -> Option<f64> {
-        let mut t_min = 0.0_f64;
-        let mut t_max = f64::INFINITY;
-        for k in 0..3 {
-            let b0 = self.min[k] - pad;
-            let b1 = self.max[k] + pad;
-            let t0 = (b0 - origin[k]) * inv_dir[k];
-            let t1 = (b1 - origin[k]) * inv_dir[k];
-            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-            t_min = t_min.max(lo);
-            t_max = t_max.min(hi);
-            if t_max < t_min {
-                return None;
-            }
-        }
-        Some(t_min)
-    }
-
-    #[inline]
-    fn min_dist_sq(&self, p: [f64; 3]) -> f64 {
-        let mut sq = 0.0_f64;
-        for k in 0..3 {
-            if p[k] < self.min[k] {
-                let d = self.min[k] - p[k];
-                sq += d * d;
-            } else if p[k] > self.max[k] {
-                let d = p[k] - self.max[k];
-                sq += d * d;
-            }
-        }
-        sq
-    }
-
-    #[inline]
-    fn intersects_ray_interval(
-        &self,
-        origin: [f64; 3],
-        inv_dir: [f64; 3],
-        t_min_in: f64,
-        t_max_in: f64,
-    ) -> Option<f64> {
-        let mut t_min = t_min_in;
-        let mut t_max = t_max_in;
-        for k in 0..3 {
-            let t0 = (self.min[k] - origin[k]) * inv_dir[k];
-            let t1 = (self.max[k] - origin[k]) * inv_dir[k];
-            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-            t_min = t_min.max(lo);
-            t_max = t_max.min(hi);
-            if t_max < t_min {
-                return None;
-            }
-        }
-        Some(t_min)
-    }
-}
-
-#[derive(Debug, Clone)]
-enum PrimKind {
-    Triangle(BvhTriangle),
+enum FeatureKind {
     EdgeSegment {
         body_id: BodyId,
         edge_id: EdgeId,
@@ -217,16 +116,17 @@ enum PrimKind {
     },
 }
 
-#[derive(Debug, Clone)]
-struct BvhPrimitive {
-    aabb: Aabb3,
+/// Edge segment or vertex primitive stored in the feature BVH.
+#[derive(Debug, Clone, Copy)]
+struct FeaturePrim {
+    aabb: BvhAabb,
     centroid: [f64; 3],
-    kind: PrimKind,
+    kind: FeatureKind,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct BvhNode {
-    aabb: Aabb3,
+    aabb: BvhAabb,
     first_or_left: u32,
     right_or_count: u32,
     is_leaf: bool,
@@ -239,18 +139,23 @@ struct BodyPickData {
     triangles: Vec<[[f64; 3]; 3]>,
 }
 
-/// Flat-array 64-bit 12-bin SAH BVH over all visible scene triangles, B-Rep edges, and vertices.
+/// Exact `f64` picking structure over all visible scene triangles, B-Rep edges, and vertices.
 #[derive(Debug, Clone)]
 pub struct SceneBvh {
+    /// Triangle BVH; its triangle indices address `triangles`.
+    triangle_bvh: TriangleBvh,
+    triangles: Vec<BvhTriangle>,
+    /// Flat-array SAH BVH over `features`.
     nodes: Vec<BvhNode>,
-    primitives: Vec<BvhPrimitive>,
+    features: Vec<FeaturePrim>,
     body_data: BTreeMap<BodyId, BodyPickData>,
 }
 
 impl SceneBvh {
-    /// Builds an exact `f64` SAH BVH across all visible bodies in `scene`.
+    /// Builds an exact `f64` picking structure across all visible bodies in `scene`.
     pub fn build(scene: &CadScene) -> Self {
-        let mut primitives = Vec::new();
+        let mut triangles = Vec::new();
+        let mut features = Vec::new();
         let mut body_data = BTreeMap::new();
 
         for (&body_id, body) in &scene.bodies {
@@ -280,21 +185,12 @@ impl SceneBvh {
                     .get(tri_idx)
                     .copied()
                     .unwrap_or([geo_normal; 3]);
-                let centroid = [
-                    (p0[0] + p1[0] + p2[0]) / 3.0,
-                    (p0[1] + p1[1] + p2[1]) / 3.0,
-                    (p0[2] + p1[2] + p2[2]) / 3.0,
-                ];
-                primitives.push(BvhPrimitive {
-                    aabb: Aabb3::from_points(&[p0, p1, p2]),
-                    centroid,
-                    kind: PrimKind::Triangle(BvhTriangle {
-                        body_id,
-                        face_id,
-                        v: [p0, p1, p2],
-                        normal: geo_normal,
-                        corner_normals,
-                    }),
+                triangles.push(BvhTriangle {
+                    body_id,
+                    face_id,
+                    v: [p0, p1, p2],
+                    normal: geo_normal,
+                    corner_normals,
                 });
             }
 
@@ -302,8 +198,9 @@ impl SceneBvh {
             for edge in &body.mesh.edges {
                 for pair in edge.vertex_indices.windows(2) {
                     let (Some(&a), Some(&b)) = (
-                        body.mesh.welded_positions.get(pair[0]),
-                        body.mesh.welded_positions.get(pair[1]),
+                        pair.first()
+                            .and_then(|&i| body.mesh.welded_positions.get(i)),
+                        pair.get(1).and_then(|&i| body.mesh.welded_positions.get(i)),
                     ) else {
                         continue;
                     };
@@ -311,11 +208,10 @@ impl SceneBvh {
                         continue;
                     }
                     edges_for_box.push((a, b));
-                    let centroid = scale3(add3(a, b), 0.5);
-                    primitives.push(BvhPrimitive {
-                        aabb: Aabb3::from_points(&[a, b]),
-                        centroid,
-                        kind: PrimKind::EdgeSegment {
+                    features.push(FeaturePrim {
+                        aabb: BvhAabb::from_points(&[a, b]),
+                        centroid: scale3(add3(a, b), 0.5),
+                        kind: FeatureKind::EdgeSegment {
                             body_id,
                             edge_id: edge.edge,
                             a,
@@ -332,10 +228,10 @@ impl SceneBvh {
                 if !is_finite3(pos) {
                     continue;
                 }
-                primitives.push(BvhPrimitive {
-                    aabb: Aabb3::from_points(&[pos]),
+                features.push(FeaturePrim {
+                    aabb: BvhAabb::from_point(pos),
                     centroid: pos,
-                    kind: PrimKind::Vertex {
+                    kind: FeatureKind::Vertex {
                         body_id,
                         vertex_id,
                         pos,
@@ -353,15 +249,20 @@ impl SceneBvh {
             );
         }
 
-        let prim_count = primitives.len();
-        let mut nodes = Vec::with_capacity(prim_count.saturating_mul(2));
-        if prim_count > 0 {
-            build_recursive(&mut primitives, 0, prim_count, &mut nodes);
+        let tri_coords: Vec<[[f64; 3]; 3]> = triangles.iter().map(|t| t.v).collect();
+        let triangle_bvh = TriangleBvh::build(&tri_coords);
+
+        let feature_count = features.len();
+        let mut nodes = Vec::with_capacity(feature_count.saturating_mul(2));
+        if feature_count > 0 {
+            build_recursive(&mut features, 0, feature_count, &mut nodes);
         }
 
         Self {
+            triangle_bvh,
+            triangles,
             nodes,
-            primitives,
+            features,
             body_data,
         }
     }
@@ -369,13 +270,15 @@ impl SceneBvh {
     /// Returns the total number of primitives (triangles, edge segments, and vertices) indexed.
     #[inline]
     pub fn primitive_count(&self) -> usize {
-        self.primitives.len()
+        self.triangles.len() + self.features.len()
     }
 
-    /// Finds the closest surface triangle intersection along ray `(origin, dir)` within `[t_min, t_max]`.
+    /// Finds the closest surface triangle intersection along ray `(origin, dir)` within
+    /// `[t_min, t_max)`.
     ///
-    /// Uses exact Möller-Trumbore intersection with ordered BVH pruning and barycentric interpolation
-    /// of [`BvhTriangle::corner_normals`] for smooth `shading_normal`.
+    /// Hits before the ray origin (`t < 0`) are ignored. Equal-`t` hits resolve to the triangle
+    /// built first (lowest body, then tessellation order). [`BvhTriangle::corner_normals`] are
+    /// interpolated barycentrically for a smooth `shading_normal`.
     pub fn closest_hit(
         &self,
         origin: [f64; 3],
@@ -383,99 +286,26 @@ impl SceneBvh {
         t_min: f64,
         t_max: f64,
     ) -> Option<RayHit> {
-        if self.nodes.is_empty()
-            || !is_finite3(origin)
-            || !is_finite3(dir)
-            || !t_min.is_finite()
-            || t_max.is_nan()
-            || t_max < t_min
-            || dot3(dir, dir) <= 1e-24
-        {
+        if !valid_ray_query(origin, dir, t_min, t_max) {
             return None;
         }
-
-        let inv_dir = safe_inv_dir(dir);
-        let mut t_best = t_max;
-        let t_root = self.nodes[0]
-            .aabb
-            .intersects_ray_interval(origin, inv_dir, t_min, t_best)?;
-
-        let mut best: Option<(BvhTriangle, f64, f64, f64)> = None;
-        let mut stack = [(0usize, 0.0_f64); 128];
-        let mut sp = 1usize;
-        stack[0] = (0usize, t_root);
-
-        while sp > 0 {
-            sp -= 1;
-            let (node_idx, t_entry) = stack[sp];
-            if t_entry > t_best {
-                continue;
-            }
-            let node = self.nodes[node_idx];
-            if node.is_leaf {
-                let start = node.first_or_left as usize;
-                let end = start + node.right_or_count as usize;
-                for prim in &self.primitives[start..end] {
-                    if let PrimKind::Triangle(tri) = prim.kind
-                        && let Some((t, u, v_bary)) = ray_triangle_intersect(origin, dir, tri.v)
-                        && t >= t_min
-                        && t < t_best
-                    {
-                        t_best = t;
-                        best = Some((tri, t, u, v_bary));
-                    }
-                }
-            } else {
-                let left = node.first_or_left as usize;
-                let right = node.right_or_count as usize;
-                let hit_l = self.nodes[left]
-                    .aabb
-                    .intersects_ray_interval(origin, inv_dir, t_min, t_best);
-                let hit_r = self.nodes[right]
-                    .aabb
-                    .intersects_ray_interval(origin, inv_dir, t_min, t_best);
-                match (hit_l, hit_r) {
-                    (Some(tl), Some(tr)) => {
-                        if tl < tr {
-                            if sp < stack.len() {
-                                stack[sp] = (right, tr);
-                                sp += 1;
-                            }
-                            if sp < stack.len() {
-                                stack[sp] = (left, tl);
-                                sp += 1;
-                            }
-                        } else {
-                            if sp < stack.len() {
-                                stack[sp] = (left, tl);
-                                sp += 1;
-                            }
-                            if sp < stack.len() {
-                                stack[sp] = (right, tr);
-                                sp += 1;
-                            }
-                        }
-                    }
-                    (Some(tl), None) => {
-                        if sp < stack.len() {
-                            stack[sp] = (left, tl);
-                            sp += 1;
-                        }
-                    }
-                    (None, Some(tr)) => {
-                        if sp < stack.len() {
-                            stack[sp] = (right, tr);
-                            sp += 1;
-                        }
-                    }
-                    (None, None) => {}
-                }
-            }
+        let hit = self.triangle_bvh.ray_intersect_filtered(
+            origin,
+            dir,
+            t_min.max(0.0),
+            t_max,
+            TRI_RAY_OPTIONS,
+            |_| true,
+        )?;
+        // The interval is half-open: a hit exactly at `t_max` is excluded.
+        if hit.t >= t_max {
+            return None;
         }
-
-        let (tri, t, u, v_bary) = best?;
+        let tri = self.triangles.get(hit.triangle_index)?;
+        let t = hit.t;
+        let [u, v_bary] = hit.barycentric;
         let point = add3(origin, scale3(dir, t));
-        let raw_shading = interpolate_shading_normal(&tri, u, v_bary);
+        let raw_shading = interpolate_shading_normal(tri, u, v_bary);
         let front_face = dot3(dir, tri.normal) < 0.0;
         let geometric_normal = if front_face {
             tri.normal
@@ -498,143 +328,32 @@ impl SceneBvh {
         })
     }
 
-    /// Returns `true` if any surface triangle intersects ray `(origin, dir)` within `[t_min, t_max]`.
+    /// Returns `true` if any surface triangle intersects ray `(origin, dir)` within the closed
+    /// interval `[t_min, t_max]`.
     ///
-    /// Terminates immediately on the first hit for fast shadow and ambient-occlusion queries.
+    /// Hits before the ray origin (`t < 0`) are ignored. Unlike [`Self::closest_hit`], whose
+    /// interval is half-open, a hit exactly at `t_max` counts. Stops at the first hit found.
+    /// Used for shadow and ambient-occlusion queries.
     pub fn any_hit(&self, origin: [f64; 3], dir: [f64; 3], t_min: f64, t_max: f64) -> bool {
-        if self.nodes.is_empty()
-            || !is_finite3(origin)
-            || !is_finite3(dir)
-            || !t_min.is_finite()
-            || t_max.is_nan()
-            || t_max < t_min
-            || dot3(dir, dir) <= 1e-24
-        {
-            return false;
-        }
-
-        let inv_dir = safe_inv_dir(dir);
-        if self.nodes[0]
-            .aabb
-            .intersects_ray_interval(origin, inv_dir, t_min, t_max)
-            .is_none()
-        {
-            return false;
-        }
-
-        let mut stack = [0usize; 128];
-        let mut sp = 1usize;
-        stack[0] = 0usize;
-
-        while sp > 0 {
-            sp -= 1;
-            let node = self.nodes[stack[sp]];
-            if node.is_leaf {
-                let start = node.first_or_left as usize;
-                let end = start + node.right_or_count as usize;
-                for prim in &self.primitives[start..end] {
-                    if let PrimKind::Triangle(tri) = prim.kind
-                        && let Some((t, _, _)) = ray_triangle_intersect(origin, dir, tri.v)
-                        && t >= t_min
-                        && t <= t_max
-                    {
-                        return true;
-                    }
-                }
-            } else {
-                let left = node.first_or_left as usize;
-                let right = node.right_or_count as usize;
-                if self.nodes[right]
-                    .aabb
-                    .intersects_ray_interval(origin, inv_dir, t_min, t_max)
-                    .is_some()
-                    && sp < stack.len()
-                {
-                    stack[sp] = right;
-                    sp += 1;
-                }
-                if self.nodes[left]
-                    .aabb
-                    .intersects_ray_interval(origin, inv_dir, t_min, t_max)
-                    .is_some()
-                    && sp < stack.len()
-                {
-                    stack[sp] = left;
-                    sp += 1;
-                }
-            }
-        }
-        false
+        valid_ray_query(origin, dir, t_min, t_max)
+            && self.triangle_bvh.ray_occluded(
+                origin,
+                dir,
+                t_min.max(0.0),
+                t_max,
+                TRI_RAY_OPTIONS,
+                |_| true,
+            )
     }
 
     /// Finds the closest surface point on any visible scene triangle to `point`.
     ///
-    /// Uses exact closest-point-on-triangle projection with ordered BVH lower-bound
-    /// AABB squared-distance pruning. Returns `(body_id, closest_point, distance)`.
+    /// Returns `(body_id, closest_point, distance)`. Equal-distance ties resolve to the triangle
+    /// built first (lowest body, then tessellation order).
     pub fn closest_point(&self, point: [f64; 3]) -> Option<(BodyId, [f64; 3], f64)> {
-        if self.nodes.is_empty() || !is_finite3(point) {
-            return None;
-        }
-
-        let mut best_dist_sq = f64::INFINITY;
-        let mut best: Option<(BodyId, [f64; 3])> = None;
-
-        let mut stack = [(0usize, 0.0_f64); 128];
-        let mut sp = 1usize;
-        stack[0] = (0usize, self.nodes[0].aabb.min_dist_sq(point));
-
-        while sp > 0 {
-            sp -= 1;
-            let (node_idx, lower_sq) = stack[sp];
-            if lower_sq > best_dist_sq {
-                continue;
-            }
-            let node = self.nodes[node_idx];
-            if node.is_leaf {
-                let start = node.first_or_left as usize;
-                let end = start + node.right_or_count as usize;
-                for prim in &self.primitives[start..end] {
-                    if let PrimKind::Triangle(tri) = prim.kind {
-                        let q = closest_point_on_triangle(point, tri.v[0], tri.v[1], tri.v[2]);
-                        let diff = sub3(q, point);
-                        let d_sq = dot3(diff, diff);
-                        let is_better = d_sq < best_dist_sq
-                            || (d_sq == best_dist_sq
-                                && best.is_some_and(|(prev_bid, _)| tri.body_id < prev_bid));
-                        if is_better {
-                            best_dist_sq = d_sq;
-                            best = Some((tri.body_id, q));
-                        }
-                    }
-                }
-            } else {
-                let left = node.first_or_left as usize;
-                let right = node.right_or_count as usize;
-                let dl = self.nodes[left].aabb.min_dist_sq(point);
-                let dr = self.nodes[right].aabb.min_dist_sq(point);
-                if dl <= dr {
-                    if dr <= best_dist_sq && sp < stack.len() {
-                        stack[sp] = (right, dr);
-                        sp += 1;
-                    }
-                    if dl <= best_dist_sq && sp < stack.len() {
-                        stack[sp] = (left, dl);
-                        sp += 1;
-                    }
-                } else {
-                    if dl <= best_dist_sq && sp < stack.len() {
-                        stack[sp] = (left, dl);
-                        sp += 1;
-                    }
-                    if dr <= best_dist_sq && sp < stack.len() {
-                        stack[sp] = (right, dr);
-                        sp += 1;
-                    }
-                }
-            }
-        }
-
-        best.map(|(bid, q)| (bid, q, best_dist_sq.sqrt()))
+        let closest = self.triangle_bvh.point_distance_sq(point)?;
+        let tri = self.triangles.get(closest.triangle_index)?;
+        Some((tri.body_id, closest.point, closest.distance_sq.sqrt()))
     }
 
     /// Casts a ray `(origin, dir)` and returns all hits sorted for "Select Other" cycling,
@@ -646,7 +365,7 @@ impl SceneBvh {
         edge_tol: f64,
         vertex_tol: f64,
     ) -> Vec<PickHit> {
-        if self.nodes.is_empty() || !is_finite3(origin) || !is_finite3(dir) {
+        if !is_finite3(origin) || !is_finite3(dir) {
             return Vec::new();
         }
         let d_len = norm3(dir);
@@ -666,106 +385,107 @@ impl SceneBvh {
         };
         let pad = edge_tol.max(vertex_tol);
 
-        let inv_dir = safe_inv_dir(unit_dir);
+        let mut raw_hits = Vec::new();
+        self.face_pick_hits(origin, unit_dir, pad, &mut raw_hits);
+        self.feature_pick_hits(origin, unit_dir, edge_tol, vertex_tol, &mut raw_hits);
+        dedup_and_sort_hits(raw_hits, pad.max(1e-5))
+    }
 
-        let mut raw_hits: Vec<(PickHit, f64)> = Vec::new();
+    /// Appends every face hit along the ray with `t >= 0` to `out`, in ascending triangle order.
+    fn face_pick_hits(
+        &self,
+        origin: [f64; 3],
+        unit_dir: [f64; 3],
+        pad: f64,
+        out: &mut Vec<(PickHit, f64)>,
+    ) {
+        let hits = self.triangle_bvh.ray_intersect_all(
+            origin,
+            unit_dir,
+            0.0,
+            f64::INFINITY,
+            TRI_BARY_EPS,
+            pad.max(TRI_BARY_EPS),
+        );
+        out.extend(
+            hits.iter()
+                .filter(|hit| hit.t.is_finite())
+                .filter_map(|hit| self.face_pick_hit(origin, unit_dir, hit)),
+        );
+    }
+
+    fn face_pick_hit(
+        &self,
+        origin: [f64; 3],
+        unit_dir: [f64; 3],
+        hit: &BvhTriangleHit,
+    ) -> Option<(PickHit, f64)> {
+        let tri = self.triangles.get(hit.triangle_index)?;
+        let [u, v_bary] = hit.barycentric;
+        let pick = PickHit {
+            body_id: tri.body_id,
+            entity: PickEntity::Face(tri.face_id),
+            point: add3(origin, scale3(unit_dir, hit.t)),
+            normal: tri.normal,
+            shading_normal: interpolate_shading_normal(tri, u, v_bary),
+            distance: hit.t,
+        };
+        Some((pick, 0.0))
+    }
+
+    /// Appends edge and vertex hits within `edge_tol` / `vertex_tol` of the ray to `out`.
+    fn feature_pick_hits(
+        &self,
+        origin: [f64; 3],
+        unit_dir: [f64; 3],
+        edge_tol: f64,
+        vertex_tol: f64,
+        out: &mut Vec<(PickHit, f64)>,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let pad = edge_tol.max(vertex_tol);
+        let inv_dir = [1.0 / unit_dir[0], 1.0 / unit_dir[1], 1.0 / unit_dir[2]];
         let mut stack = Vec::with_capacity(64);
         stack.push(0usize);
 
         while let Some(node_idx) = stack.pop() {
-            let node = self.nodes[node_idx];
+            let Some(node) = self.nodes.get(node_idx) else {
+                continue;
+            };
             if node
                 .aabb
-                .intersects_ray_padded(origin, inv_dir, pad)
+                .expanded(pad)
+                .ray_intersect(origin, inv_dir, 0.0, f64::INFINITY)
                 .is_none()
             {
                 continue;
             }
-            if node.is_leaf {
-                let start = node.first_or_left as usize;
-                let end = start + node.right_or_count as usize;
-                for prim in &self.primitives[start..end] {
-                    match prim.kind {
-                        PrimKind::Triangle(tri) => {
-                            if let Some((t, u, v_bary)) =
-                                ray_triangle_intersect(origin, unit_dir, tri.v)
-                            {
-                                let pt = add3(origin, scale3(unit_dir, t));
-                                let shading_normal = interpolate_shading_normal(&tri, u, v_bary);
-                                raw_hits.push((
-                                    PickHit {
-                                        body_id: tri.body_id,
-                                        entity: PickEntity::Face(tri.face_id),
-                                        point: pt,
-                                        normal: tri.normal,
-                                        shading_normal,
-                                        distance: t,
-                                    },
-                                    0.0,
-                                ));
-                            }
-                        }
-                        PrimKind::EdgeSegment {
-                            body_id,
-                            edge_id,
-                            a,
-                            b,
-                        } => {
-                            if edge_tol > 0.0
-                                && let Some((t_ray, seg_pt, perp)) =
-                                    ray_segment_closest(origin, unit_dir, a, b)
-                                && perp <= edge_tol
-                            {
-                                let ray_pt = add3(origin, scale3(unit_dir, t_ray));
-                                let nrm =
-                                    normalize_or(sub3(ray_pt, seg_pt), scale3(unit_dir, -1.0));
-                                raw_hits.push((
-                                    PickHit {
-                                        body_id,
-                                        entity: PickEntity::Edge(edge_id),
-                                        point: seg_pt,
-                                        normal: nrm,
-                                        shading_normal: nrm,
-                                        distance: t_ray,
-                                    },
-                                    perp,
-                                ));
-                            }
-                        }
-                        PrimKind::Vertex {
-                            body_id,
-                            vertex_id,
-                            pos,
-                        } => {
-                            if vertex_tol > 0.0 {
-                                let t_ray = dot3(sub3(pos, origin), unit_dir).max(0.0);
-                                let closest = add3(origin, scale3(unit_dir, t_ray));
-                                let perp = norm3(sub3(pos, closest));
-                                if perp <= vertex_tol {
-                                    let nrm = scale3(unit_dir, -1.0);
-                                    raw_hits.push((
-                                        PickHit {
-                                            body_id,
-                                            entity: PickEntity::Vertex(vertex_id),
-                                            point: pos,
-                                            normal: nrm,
-                                            shading_normal: nrm,
-                                            distance: t_ray,
-                                        },
-                                        perp,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
+            if !node.is_leaf {
                 stack.push(node.first_or_left as usize);
                 stack.push(node.right_or_count as usize);
+                continue;
+            }
+            let start = node.first_or_left as usize;
+            let end = start + node.right_or_count as usize;
+            for prim in self.features.get(start..end).unwrap_or_default() {
+                let hit = match prim.kind {
+                    FeatureKind::EdgeSegment {
+                        body_id,
+                        edge_id,
+                        a,
+                        b,
+                    } => edge_pick_hit(origin, unit_dir, edge_tol, body_id, edge_id, a, b),
+                    FeatureKind::Vertex {
+                        body_id,
+                        vertex_id,
+                        pos,
+                    } => vertex_pick_hit(origin, unit_dir, vertex_tol, body_id, vertex_id, pos),
+                };
+                out.extend(hit);
             }
         }
-
-        dedup_and_sort_hits(raw_hits, pad.max(1e-5))
     }
 
     /// Selects bodies enclosed within (`crossing == false`) or crossing (`crossing == true`)
@@ -811,18 +531,94 @@ impl SceneBvh {
     }
 }
 
+/// Rejects non-finite rays, empty or NaN intervals, and near-zero directions.
+#[inline]
+fn valid_ray_query(origin: [f64; 3], dir: [f64; 3], t_min: f64, t_max: f64) -> bool {
+    is_finite3(origin)
+        && is_finite3(dir)
+        && t_min.is_finite()
+        && !t_max.is_nan()
+        && t_max >= t_min
+        && dot3(dir, dir) > 1e-24
+}
+
+fn edge_pick_hit(
+    origin: [f64; 3],
+    unit_dir: [f64; 3],
+    edge_tol: f64,
+    body_id: BodyId,
+    edge_id: EdgeId,
+    a: [f64; 3],
+    b: [f64; 3],
+) -> Option<(PickHit, f64)> {
+    if edge_tol <= 0.0 {
+        return None;
+    }
+    let (t_ray, seg_pt, perp) = ray_segment_closest(origin, unit_dir, a, b)?;
+    if perp > edge_tol {
+        return None;
+    }
+    let ray_pt = add3(origin, scale3(unit_dir, t_ray));
+    let nrm = normalize_or(sub3(ray_pt, seg_pt), scale3(unit_dir, -1.0));
+    let hit = PickHit {
+        body_id,
+        entity: PickEntity::Edge(edge_id),
+        point: seg_pt,
+        normal: nrm,
+        shading_normal: nrm,
+        distance: t_ray,
+    };
+    Some((hit, perp))
+}
+
+fn vertex_pick_hit(
+    origin: [f64; 3],
+    unit_dir: [f64; 3],
+    vertex_tol: f64,
+    body_id: BodyId,
+    vertex_id: VertexId,
+    pos: [f64; 3],
+) -> Option<(PickHit, f64)> {
+    if vertex_tol <= 0.0 {
+        return None;
+    }
+    let t_ray = dot3(sub3(pos, origin), unit_dir).max(0.0);
+    let closest = add3(origin, scale3(unit_dir, t_ray));
+    let perp = norm3(sub3(pos, closest));
+    if perp > vertex_tol {
+        return None;
+    }
+    let nrm = scale3(unit_dir, -1.0);
+    let hit = PickHit {
+        body_id,
+        entity: PickEntity::Vertex(vertex_id),
+        point: pos,
+        normal: nrm,
+        shading_normal: nrm,
+        distance: t_ray,
+    };
+    Some((hit, perp))
+}
+
+/// Surface area of `aabb`, the SAH cost weight.
+#[inline]
+fn surface_area(aabb: &BvhAabb) -> f64 {
+    2.0 * aabb.half_surface_area()
+}
+
 fn build_recursive(
-    prims: &mut [BvhPrimitive],
+    prims: &mut [FeaturePrim],
     start: usize,
     end: usize,
     nodes: &mut Vec<BvhNode>,
 ) -> usize {
     let count = end - start;
-    let mut aabb = Aabb3::empty();
-    let mut centroid_aabb = Aabb3::empty();
-    for p in &prims[start..end] {
-        aabb = aabb.union(&p.aabb);
-        centroid_aabb.expand_point(p.centroid);
+    let mut aabb = BvhAabb::empty();
+    let mut centroid_aabb = BvhAabb::empty();
+    let range = prims.get(start..end).unwrap_or_default();
+    for p in range {
+        aabb = aabb.union(p.aabb);
+        centroid_aabb = centroid_aabb.union(BvhAabb::from_point(p.centroid));
     }
 
     let node_idx = nodes.len();
@@ -837,64 +633,14 @@ fn build_recursive(
         return node_idx;
     }
 
-    let mut best_axis = None;
-    let mut best_split = 0.0_f64;
-    let mut best_cost = f64::INFINITY;
-    let parent_area = aabb.surface_area().max(1e-18);
-
-    for axis in 0..3 {
-        let c_min = centroid_aabb.min[axis];
-        let c_max = centroid_aabb.max[axis];
-        let span = c_max - c_min;
-        if span <= 1e-12 {
-            continue;
-        }
-
-        let mut bin_counts = [0usize; SAH_BINS];
-        let mut bin_aabbs = [Aabb3::empty(); SAH_BINS];
-        for p in &prims[start..end] {
-            let norm_pos = ((p.centroid[axis] - c_min) / span).clamp(0.0, 0.999_999);
-            let bin = ((norm_pos * (SAH_BINS as f64)) as usize).min(SAH_BINS - 1);
-            bin_counts[bin] += 1;
-            bin_aabbs[bin] = bin_aabbs[bin].union(&p.aabb);
-        }
-
-        let mut left_area = [0.0_f64; SAH_BINS - 1];
-        let mut left_cnt = [0usize; SAH_BINS - 1];
-        let mut acc_box = Aabb3::empty();
-        let mut acc_n = 0usize;
-        for b in 0..(SAH_BINS - 1) {
-            acc_box = acc_box.union(&bin_aabbs[b]);
-            acc_n += bin_counts[b];
-            left_area[b] = acc_box.surface_area();
-            left_cnt[b] = acc_n;
-        }
-
-        acc_box = Aabb3::empty();
-        acc_n = 0;
-        for b in (1..SAH_BINS).rev() {
-            acc_box = acc_box.union(&bin_aabbs[b]);
-            acc_n += bin_counts[b];
-            let l_n = left_cnt[b - 1];
-            if l_n == 0 || acc_n == 0 {
-                continue;
-            }
-            let cost = 0.125
-                + (left_area[b - 1] * (l_n as f64) + acc_box.surface_area() * (acc_n as f64))
-                    / parent_area;
-            if cost < best_cost {
-                best_cost = cost;
-                best_axis = Some(axis);
-                best_split = c_min + span * ((b as f64) / (SAH_BINS as f64));
-            }
-        }
-    }
+    let (best_axis, best_split, best_cost) = best_sah_split(range, &aabb, &centroid_aabb);
 
     let mut mid = None;
     if let Some(axis) = best_axis {
         if best_cost < (count as f64) || count > LEAF_FORCE_SPLIT_LIMIT {
-            let part =
-                partition_in_place(&mut prims[start..end], |p| p.centroid[axis] < best_split);
+            let part = prims.get_mut(start..end).map_or(0, |slice| {
+                partition_in_place(slice, |p| p.centroid[axis] < best_split)
+            });
             if part > 0 && part < count {
                 mid = Some(start + part);
             }
@@ -910,10 +656,73 @@ fn build_recursive(
 
     let left_idx = build_recursive(prims, start, mid_idx, nodes);
     let right_idx = build_recursive(prims, mid_idx, end, nodes);
-    nodes[node_idx].first_or_left = left_idx as u32;
-    nodes[node_idx].right_or_count = right_idx as u32;
-    nodes[node_idx].is_leaf = false;
+    if let Some(node) = nodes.get_mut(node_idx) {
+        node.first_or_left = left_idx as u32;
+        node.right_or_count = right_idx as u32;
+        node.is_leaf = false;
+    }
     node_idx
+}
+
+/// Returns `(axis, split position, cost)` of the cheapest 12-bin SAH split of `prims`.
+fn best_sah_split(
+    prims: &[FeaturePrim],
+    aabb: &BvhAabb,
+    centroid_aabb: &BvhAabb,
+) -> (Option<usize>, f64, f64) {
+    let mut best_axis = None;
+    let mut best_split = 0.0_f64;
+    let mut best_cost = f64::INFINITY;
+    let parent_area = surface_area(aabb).max(1e-18);
+
+    for axis in 0..3 {
+        let c_min = centroid_aabb.min[axis];
+        let c_max = centroid_aabb.max[axis];
+        let span = c_max - c_min;
+        if span <= 1e-12 {
+            continue;
+        }
+
+        let mut bin_counts = [0usize; SAH_BINS];
+        let mut bin_aabbs = [BvhAabb::empty(); SAH_BINS];
+        for p in prims {
+            let norm_pos = ((p.centroid[axis] - c_min) / span).clamp(0.0, 0.999_999);
+            let bin = ((norm_pos * (SAH_BINS as f64)) as usize).min(SAH_BINS - 1);
+            bin_counts[bin] += 1;
+            bin_aabbs[bin] = bin_aabbs[bin].union(p.aabb);
+        }
+
+        let mut left_area = [0.0_f64; SAH_BINS - 1];
+        let mut left_cnt = [0usize; SAH_BINS - 1];
+        let mut acc_box = BvhAabb::empty();
+        let mut acc_n = 0usize;
+        for b in 0..(SAH_BINS - 1) {
+            acc_box = acc_box.union(bin_aabbs[b]);
+            acc_n += bin_counts[b];
+            left_area[b] = surface_area(&acc_box);
+            left_cnt[b] = acc_n;
+        }
+
+        acc_box = BvhAabb::empty();
+        acc_n = 0;
+        for b in (1..SAH_BINS).rev() {
+            acc_box = acc_box.union(bin_aabbs[b]);
+            acc_n += bin_counts[b];
+            let l_n = left_cnt[b - 1];
+            if l_n == 0 || acc_n == 0 {
+                continue;
+            }
+            let cost = 0.125
+                + (left_area[b - 1] * (l_n as f64) + surface_area(&acc_box) * (acc_n as f64))
+                    / parent_area;
+            if cost < best_cost {
+                best_cost = cost;
+                best_axis = Some(axis);
+                best_split = c_min + span * ((b as f64) / (SAH_BINS as f64));
+            }
+        }
+    }
+    (best_axis, best_split, best_cost)
 }
 
 fn partition_in_place<T, F>(slice: &mut [T], mut pred: F) -> usize
@@ -944,117 +753,6 @@ fn interpolate_shading_normal(tri: &BvhTriangle, u: f64, v_bary: f64) -> [f64; 3
         scale3(tri.corner_normals[2], v_bary),
     );
     normalize_or(interp_n, tri.normal)
-}
-
-#[inline]
-fn safe_inv_dir(dir: [f64; 3]) -> [f64; 3] {
-    [
-        if dir[0].abs() > 1e-30 {
-            1.0 / dir[0]
-        } else {
-            f64::copysign(1e30, dir[0])
-        },
-        if dir[1].abs() > 1e-30 {
-            1.0 / dir[1]
-        } else {
-            f64::copysign(1e30, dir[1])
-        },
-        if dir[2].abs() > 1e-30 {
-            1.0 / dir[2]
-        } else {
-            f64::copysign(1e30, dir[2])
-        },
-    ]
-}
-
-fn ray_triangle_intersect(
-    origin: [f64; 3],
-    dir: [f64; 3],
-    v: [[f64; 3]; 3],
-) -> Option<(f64, f64, f64)> {
-    let e1 = sub3(v[1], v[0]);
-    let e2 = sub3(v[2], v[0]);
-    let pvec = cross3(dir, e2);
-    let det = dot3(e1, pvec);
-    if det.abs() <= 1e-14 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let tvec = sub3(origin, v[0]);
-    let u = dot3(tvec, pvec) * inv_det;
-    if !(-1e-9..=1.0 + 1e-9).contains(&u) {
-        return None;
-    }
-    let qvec = cross3(tvec, e1);
-    let v_bary = dot3(dir, qvec) * inv_det;
-    if v_bary < -1e-9 || u + v_bary > 1.0 + 1e-9 {
-        return None;
-    }
-    let t = dot3(e2, qvec) * inv_det;
-    if t >= 0.0 && t.is_finite() {
-        Some((t, u, v_bary))
-    } else {
-        None
-    }
-}
-
-fn closest_point_on_triangle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom.abs() > 1e-30 { d1 / denom } else { 0.0 };
-        return add3(a, scale3(ab, v));
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom.abs() > 1e-30 { d2 / denom } else { 0.0 };
-        return add3(a, scale3(ac, w));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() > 1e-30 {
-            (d4 - d3) / denom
-        } else {
-            0.0
-        };
-        return add3(b, scale3(sub3(c, b), w));
-    }
-
-    let denom = va + vb + vc;
-    if denom.abs() <= 1e-30 {
-        return a;
-    }
-    let inv = 1.0 / denom;
-    let v = vb * inv;
-    let w = vc * inv;
-    add3(a, add3(scale3(ab, v), scale3(ac, w)))
 }
 
 pub(crate) fn ray_segment_closest(

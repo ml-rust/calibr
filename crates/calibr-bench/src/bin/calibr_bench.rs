@@ -20,7 +20,7 @@ struct Cli {
     list: bool,
 
     /// Directory where JSON/Markdown reports, drawings, and NC G-code artifacts are written.
-    #[arg(long, default_value = "/mnt/tmp/calibr-bench-out")]
+    #[arg(long, default_value = "calibr-bench-out")]
     out_dir: PathBuf,
 }
 

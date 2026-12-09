@@ -6,13 +6,10 @@ use std::path::PathBuf;
 use calibr_bench::{BenchError, find_project};
 
 fn pick_test_out_dir() -> PathBuf {
-    let mnt_candidate = PathBuf::from("/mnt/tmp/calibr-bench-test");
-    if fs::create_dir_all(&mnt_candidate).is_ok() {
-        return mnt_candidate.join(format!("impeller-pid-{}", std::process::id()));
-    }
-    std::env::temp_dir()
-        .join("calibr-bench-test")
-        .join(format!("impeller-pid-{}", std::process::id()))
+    let base = std::env::var_os("CALIBR_BENCH_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("calibr-bench-test"));
+    base.join(format!("impeller-pid-{}", std::process::id()))
 }
 
 fn check(cond: bool, msg: impl Into<String>) -> Result<(), BenchError> {

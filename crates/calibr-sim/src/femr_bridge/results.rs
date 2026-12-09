@@ -1,7 +1,7 @@
 //! `femr` solutions converted back to Calibr's millimeters, megapascals, and newtons.
 
 use femr::solver::{
-    BoltPreloadSolution, ContactPairResult as FemrContactPairResult, ContactState,
+    BoltPreloadSolution, ContactPairResult as FemrContactPairResult, ContactState, FcmSolution,
     PairContactSolution, PlaneContactSolution, SparseCsrMatrix, StaticSolution,
     TetElastoplasticSolution, TetModalSolution, TetOrthotropicSolution, TetPlasticStepSummary,
     TetStaticSolution, TetThermalSolution, TetThermoelasticSolution,
@@ -12,6 +12,7 @@ use super::inputs::{
     CELSIUS_TO_KELVIN, KG_PER_TONNE, M_TO_MM, N_PER_M_TO_N_PER_MM, PA_TO_MPA, sim_error,
 };
 use crate::error::{CsrMatrix, SimError};
+use crate::fcm::FcmResult;
 use crate::fea::{ModalFeaResult, StaticFeaResult, ThermalFeaResult};
 use crate::multiphysics::{
     BeamShellStaticResult, BoltPreloadResult, ContactPairResult, ContactStaticResult,
@@ -49,6 +50,20 @@ pub(crate) fn static_result(sol: TetStaticSolution) -> StaticFeaResult {
         total_reaction_n: sol.total_reaction_n,
         total_applied_load_n: sol.total_applied_load_n,
         reaction_balance_residual_n: sol.reaction_balance_residual,
+    }
+}
+
+/// Converts a `femr` finite cell solution (`m`, `Pa`) to millimeters and megapascals.
+pub(crate) fn fcm_result(sol: FcmSolution) -> FcmResult {
+    FcmResult {
+        nx: sol.nx,
+        ny: sol.ny,
+        nz: sol.nz,
+        active_cells: sol.active_cells,
+        cut_cells: sol.cut_cells,
+        max_displacement_mm: sol.max_displacement_m * M_TO_MM,
+        max_von_mises_mpa: sol.max_von_mises_pa * PA_TO_MPA,
+        nodal_displacements: displacements_mm(sol.nodal_displacements_m),
     }
 }
 

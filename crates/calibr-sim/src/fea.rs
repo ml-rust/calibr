@@ -2470,7 +2470,7 @@ pub fn build_centrifugal_nodal_loads(
 }
 
 // =========================================================================
-// Shared Hex8 Iso-parametric Helpers (used by `bridge_hex8_static_femr` & `fcm.rs`)
+// Hex8 Iso-parametric Helpers (used by `bridge_hex8_static_femr`)
 // =========================================================================
 
 const HEX8_CORNERS: [[f64; 3]; 8] = [
@@ -2484,7 +2484,7 @@ const HEX8_CORNERS: [[f64; 3]; 8] = [
     [-1.0, 1.0, 1.0],
 ];
 
-pub(crate) fn hex8_shape_dref(r: f64, s: f64, t: f64) -> ([f64; 8], [[f64; 3]; 8]) {
+fn hex8_shape_dref(r: f64, s: f64, t: f64) -> ([f64; 8], [[f64; 3]; 8]) {
     let mut n = [0.0_f64; 8];
     let mut dn = [[0.0_f64; 3]; 8];
     for (i, &[ri, si, ti]) in HEX8_CORNERS.iter().enumerate() {
@@ -2497,55 +2497,6 @@ pub(crate) fn hex8_shape_dref(r: f64, s: f64, t: f64) -> ([f64; 8], [[f64; 3]; 8
         dn[i][2] = 0.125 * fr * fs * ti;
     }
     (n, dn)
-}
-
-pub(crate) fn hex8_cartesian_stiffness_subbox(
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    d_mat: &[[f64; 6]; 6],
-    r_bounds: [f64; 2],
-    s_bounds: [f64; 2],
-    t_bounds: [f64; 2],
-) -> Vec<f64> {
-    let g = 1.0 / 3.0_f64.sqrt();
-    let gp2 = [-g, g];
-
-    let hr = 0.5 * (r_bounds[1] - r_bounds[0]);
-    let cr = 0.5 * (r_bounds[0] + r_bounds[1]);
-    let hs = 0.5 * (s_bounds[1] - s_bounds[0]);
-    let cs = 0.5 * (s_bounds[0] + s_bounds[1]);
-    let ht = 0.5 * (t_bounds[1] - t_bounds[0]);
-    let ct = 0.5 * (t_bounds[0] + t_bounds[1]);
-
-    // For Cartesian box cell [0, dx] x [0, dy] x [0, dz], J = diag(dx/2, dy/2, dz/2).
-    let inv_rx = 2.0 / dx;
-    let inv_sy = 2.0 / dy;
-    let inv_tz = 2.0 / dz;
-    let det_j_cell = 0.125 * dx * dy * dz;
-    let sub_vol_factor = hr * hs * ht * det_j_cell;
-
-    let mut ke = vec![0.0_f64; 24 * 24];
-    let mut b = [0.0_f64; 6 * 24];
-    let mut grads = [[0.0_f64; 3]; 8];
-
-    for &gr in &gp2 {
-        let r = cr + hr * gr;
-        for &gs in &gp2 {
-            let s = cs + hs * gs;
-            for &gt in &gp2 {
-                let t = ct + ht * gt;
-                let (_, dn) = hex8_shape_dref(r, s, t);
-                for a in 0..8 {
-                    grads[a] = [dn[a][0] * inv_rx, dn[a][1] * inv_sy, dn[a][2] * inv_tz];
-                }
-                b_matrix_at_grads(&grads, &mut b);
-                add_bt_d_b(&b, d_mat, sub_vol_factor, 24, &mut ke);
-            }
-        }
-    }
-    symmetrize_upper_to_lower(&mut ke, 24);
-    ke
 }
 
 pub(crate) fn hex8_element_stress(

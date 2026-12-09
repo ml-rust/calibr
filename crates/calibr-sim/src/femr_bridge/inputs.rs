@@ -13,11 +13,15 @@ use femr::material::{
     FatigueSpec as FemrFatigueSpec, J2Plasticity, MaterialError, MaterialOrientation, Matrix6,
     OrthotropicMaterial as FemrOrthotropicMaterial, TsaiWuStrengths,
 };
-use femr::solver::{BoltSpec, ContactPair, RigidContactPlane, TetMaterials, TetStructuralProblem};
+use femr::solver::{
+    BoltSpec, ContactPair, FcmBoundaryCondition as FemrFcmBoundaryCondition, RigidContactPlane,
+    TetMaterials, TetStructuralProblem,
+};
 use numr::dtype::DType;
 use numr::runtime::Runtime;
 
 use crate::error::{SimError, check_cancelled, check_float_dtype};
+use crate::fcm::FcmBoundaryCondition;
 use crate::fea::{
     DirichletBc, FixedTemperatureBc, IsotropicMaterial, NodalLoad, SurfaceHeatFlux,
     SurfaceTraction, check_geometric_rigid_body_modes,
@@ -90,6 +94,11 @@ pub(crate) fn voigt_pa(s_mpa: [f64; 6]) -> [f64; 6] {
 /// Converts a point in millimeters to meters.
 pub(crate) fn point_m(p_mm: [f64; 3]) -> [f64; 3] {
     p_mm.map(|v| v * MM_TO_M)
+}
+
+/// Converts a point in meters to millimeters.
+pub(crate) fn point_mm(p_m: [f64; 3]) -> [f64; 3] {
+    p_m.map(|v| v * M_TO_MM)
 }
 
 /// Converts a Calibr mesh (millimeters) to a `femr` mesh (meters).
@@ -208,6 +217,56 @@ pub(crate) fn femr_tractions(tractions: &[SurfaceTraction]) -> Vec<FemrSurfaceTr
         .map(|t| FemrSurfaceTraction {
             triangles: t.triangles.clone(),
             traction_pa: t.traction_mpa.map(|v| v * MPA_TO_PA),
+        })
+        .collect()
+}
+
+/// Converts finite cell boundary conditions to `femr` (`mm` to `m`, `MPa` to `Pa`, forces in `N`
+/// unchanged), in input order.
+///
+/// A [`FcmBoundaryCondition::TractionBox`] becomes surface quadrature points: `quadrature_mm`
+/// maps the box corners (`mm`) to points (`mm`) and weights (`mm^2`), which go to `m` and `m^2`.
+pub(crate) fn femr_fcm_conditions<F>(
+    bcs: &[FcmBoundaryCondition],
+    mut quadrature_mm: F,
+) -> Vec<FemrFcmBoundaryCondition>
+where
+    F: FnMut([f64; 3], [f64; 3]) -> (Vec<[f64; 3]>, Vec<f64>),
+{
+    bcs.iter()
+        .map(|bc| match bc {
+            FcmBoundaryCondition::DirichletBox {
+                min_mm,
+                max_mm,
+                fix_xyz,
+                prescribed_mm,
+            } => FemrFcmBoundaryCondition::DirichletBox {
+                min_m: point_m(*min_mm),
+                max_m: point_m(*max_mm),
+                fix: *fix_xyz,
+                prescribed_m: point_m(*prescribed_mm),
+            },
+            FcmBoundaryCondition::ForceBox {
+                min_mm,
+                max_mm,
+                total_force_n,
+            } => FemrFcmBoundaryCondition::ForceBox {
+                min_m: point_m(*min_mm),
+                max_m: point_m(*max_mm),
+                total_force_n: *total_force_n,
+            },
+            FcmBoundaryCondition::TractionBox {
+                min_mm,
+                max_mm,
+                traction_mpa,
+            } => {
+                let (points_mm, weights_mm2) = quadrature_mm(*min_mm, *max_mm);
+                FemrFcmBoundaryCondition::TractionPoints {
+                    points_m: points_mm.into_iter().map(point_m).collect(),
+                    weights_m2: weights_mm2.into_iter().map(|w| w * MM2_TO_M2).collect(),
+                    traction_pa: traction_mpa.map(|v| v * MPA_TO_PA),
+                }
+            }
         })
         .collect()
 }

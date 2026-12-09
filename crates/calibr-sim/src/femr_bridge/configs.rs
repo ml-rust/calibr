@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use femr::solver::{
-    BoltPreloadConfig, LineSearch, MassFormulation, NewtonConfig, PairContactConfig,
-    PlaneContactConfig, SolveOptions, SolverConfig,
+    BoltPreloadConfig, FcmConfig as FemrFcmConfig, LineSearch, MassFormulation, NewtonConfig,
+    PairContactConfig, PlaneContactConfig, SolveOptions, SolverConfig,
     SparsePreconditioner as FemrSparsePreconditioner, StaticLinearSolver, TetStaticConfig,
 };
 use numr::dtype::DType;
 
 use super::inputs::MM_TO_M;
+use crate::fcm::FcmConfig;
 use crate::fea::{SparsePreconditioner, StaticSolverConfig};
 use crate::multiphysics::{ContactSolverConfig, ElastoplasticConfig};
 use crate::nonlinear::NonlinearSolverConfig;
@@ -33,6 +34,18 @@ pub(crate) fn femr_static_config(config: &StaticSolverConfig, dtype: DType) -> T
         tolerance: config.tolerance,
         max_iterations: config.max_iterations,
         linear_solver: StaticLinearSolver::Preconditioned,
+    }
+}
+
+/// Converts the finite cell grid settings; `dtype` sets the precision of the linear solve.
+pub(crate) fn fcm_config(config: &FcmConfig, dtype: DType) -> FemrFcmConfig {
+    FemrFcmConfig {
+        nx: config.nx,
+        ny: config.ny,
+        nz: config.nz,
+        alpha_void: config.alpha_void,
+        subcell_depth: config.subcell_depth,
+        dtype,
     }
 }
 

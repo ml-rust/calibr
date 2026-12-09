@@ -171,6 +171,8 @@ pub enum SparsePreconditioner {
     /// Diagonal Jacobi inverse scaling (`M^-1 = diag(A)^-1`).
     #[default]
     Jacobi,
+    /// Incomplete Cholesky factorization with zero fill-in (`IC(0)`).
+    Ic0,
     /// Polynomial Chebyshev preconditioner using Gershgorin spectral bounds.
     Chebyshev,
     /// Algebraic multigrid (AMG) preconditioner.
@@ -181,6 +183,7 @@ impl SparsePreconditioner {
     pub(crate) const fn to_numr(self) -> PreconditionerType {
         match self {
             Self::Jacobi => PreconditionerType::Jacobi,
+            Self::Ic0 => PreconditionerType::Ic0,
             Self::Chebyshev => PreconditionerType::Chebyshev,
             Self::Amg => PreconditionerType::Amg,
         }
@@ -736,24 +739,24 @@ where
     let k_ff_csr = k_global.extract_principal_submatrix(&free_dofs, &global_to_free);
     let m_ff_csr = m_global.extract_principal_submatrix(&free_dofs, &global_to_free);
 
-    let k_scale = k_ff_csr
-        .diagonal()
-        .into_iter()
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max);
-    let m_scale = m_ff_csr
-        .diagonal()
-        .into_iter()
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max);
-    if k_scale <= 0.0 || m_scale <= 0.0 {
-        return Err(SimError::Solver(
-            "zero diagonal scale in modal matrices".to_string(),
-        ));
-    }
-
     let device = client.device();
-    let (eig_vals, phi_data, n_cols) = if nf <= DIRECT_SOLVE_MAX_DOF {
+    let (eig_vals, phi_data, n_cols, eig_scale) = if nf <= DIRECT_SOLVE_MAX_DOF {
+        let k_scale = k_ff_csr
+            .diagonal()
+            .into_iter()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        let m_scale = m_ff_csr
+            .diagonal()
+            .into_iter()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if k_scale <= 0.0 || m_scale <= 0.0 {
+            return Err(SimError::Solver(
+                "zero diagonal scale in modal matrices".to_string(),
+            ));
+        }
+
         let k_ff = k_ff_csr.to_dense();
         let m_ff = m_ff_csr.to_dense();
         let k_t = tensor_from_f64::<R>(&k_ff, &[nf, nf], dtype, device)?;
@@ -767,37 +770,59 @@ where
         let u_upper = l.t()?.contiguous()?;
         let phi_t = client.solve_triangular_upper(&u_upper, &eig.eigenvectors.contiguous()?)?;
 
-        (tensor_to_f64(&eig.eigenvalues)?, tensor_to_f64(&phi_t)?, nf)
+        (
+            tensor_to_f64(&eig.eigenvalues)?,
+            tensor_to_f64(&phi_t)?,
+            nf,
+            k_scale / m_scale,
+        )
     } else {
         let k_req = num_modes.min(nf);
-        let k_hat_csr = k_ff_csr
-            .scaled(k_scale.recip())
-            .to_numr_csr::<R>(dtype, device)?;
-        let m_hat_csr = m_ff_csr
-            .scaled(m_scale.recip())
+        let (k_eq_csr, inv_sqrt_d) = k_ff_csr.equilibrate_symmetric()?;
+        let m_eq_csr = m_ff_csr.scale_symmetric_with(&inv_sqrt_d)?;
+        let m_eq_scale = m_eq_csr
+            .diagonal()
+            .into_iter()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if !m_eq_scale.is_finite() || m_eq_scale <= 0.0 {
+            return Err(SimError::Solver(
+                "zero diagonal scale in equilibrated modal mass matrix".to_string(),
+            ));
+        }
+
+        let k_hat_csr = k_eq_csr.to_numr_csr::<R>(dtype, device)?;
+        let m_hat_csr = m_eq_csr
+            .scaled(m_eq_scale.recip())
             .to_numr_csr::<R>(dtype, device)?;
         let opts = SparseEigOptions {
             max_iter: 200,
-            tol: if dtype == DType::F64 { 1e-10 } else { 1e-5 },
+            tol: if dtype == DType::F64 { 1e-6 } else { 1e-5 },
             which: WhichEigenvalues::SmallestReal,
             ncv: Some((2 * k_req + 8).min(nf)),
         };
         let eig =
             client.sparse_eig_generalized_symmetric(&k_hat_csr, &m_hat_csr, k_req, 0.0, opts)?;
         let vals = tensor_to_f64(&eig.eigenvalues)?;
-        let vecs = tensor_to_f64(&eig.eigenvectors)?;
+        let mut vecs = tensor_to_f64(&eig.eigenvectors)?;
         let cols = vals.len();
-        (vals, vecs, cols)
+        if cols > 0 {
+            for (row_slice, &di) in vecs.chunks_exact_mut(cols).zip(inv_sqrt_d.iter()) {
+                for v in row_slice {
+                    *v *= di;
+                }
+            }
+        }
+        (vals, vecs, cols, m_eq_scale.recip())
     };
     check_finite_slice(&eig_vals, "modal eigenvalues")?;
     check_finite_slice(&phi_data, "modal eigenvectors")?;
 
-    let ratio = k_scale / m_scale;
     let mut pairs: Vec<(usize, f64)> = eig_vals
         .iter()
         .enumerate()
         .filter_map(|(col, &v)| {
-            let lambda = v * ratio;
+            let lambda = v * eig_scale;
             (lambda.is_finite() && lambda > 0.0).then_some((col, lambda))
         })
         .collect();
@@ -3890,6 +3915,7 @@ mod tests {
 
         for precond in [
             SparsePreconditioner::Jacobi,
+            SparsePreconditioner::Ic0,
             SparsePreconditioner::Chebyshev,
             SparsePreconditioner::Amg,
         ] {

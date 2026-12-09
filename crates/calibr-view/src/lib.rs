@@ -39,7 +39,10 @@ pub use gpu::{
 pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
 };
-pub use overlay::{BadgeKind, OverlayPrimitive, OverlayScene, build_curvature_comb_lines};
+pub use overlay::{
+    BadgeKind, OverlayPrimitive, OverlayScene, ToolpathMoveKind, ToolpathSegment3d,
+    build_curvature_comb_lines, build_toolpath_overlay_lines,
+};
 pub use pathtrace::{PathTraceConfig, PathTraceEnv, ProgressivePathTracer, dielectric_f0};
 pub use pbr::{
     HdriEnvironment, aces_tonemap, aces_tonemap_channel, apply_screen_space_ao,

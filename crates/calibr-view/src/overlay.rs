@@ -11,7 +11,7 @@ use calibr_sketch::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::camera::{OrbitCamera, add3, is_finite3, normalize_or, scale3};
+use crate::camera::{OrbitCamera, add3, dot3, is_finite3, normalize_or, scale3, sub3};
 pub use crate::gizmo::gizmo_handles_to_overlay_lines;
 use crate::measure::{MeasurePrecision, MeasureResult, format_distance};
 use crate::scene::OverlayLine3d;
@@ -692,6 +692,60 @@ pub fn build_curvature_comb_lines(
     lines
 }
 
+/// Toolpath motion classification for 3D CAM overlay line coloring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ToolpathMoveKind {
+    /// Rapid non-cutting positioning move (`G0`).
+    Rapid,
+    /// Cutting feed move (`G1`/`G2`/`G3`).
+    Feed,
+    /// Vertical or ramped plunge entry move.
+    Plunge,
+}
+
+/// Single 3D toolpath segment in world-space millimeters for viewport overlay rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ToolpathSegment3d {
+    /// Segment start position `[x, y, z]` in mm.
+    pub start: [f64; 3],
+    /// Segment end position `[x, y, z]` in mm.
+    pub end: [f64; 3],
+    /// Motion classification determining segment overlay color.
+    pub kind: ToolpathMoveKind,
+}
+
+/// Builds 3D colored overlay lines for CAM toolpath segments, skipping non-finite endpoints
+/// and degenerate segments with squared length `<= 1e-18`.
+#[must_use]
+pub fn build_toolpath_overlay_lines(segments: &[ToolpathSegment3d]) -> Vec<OverlayLine3d> {
+    let rapid_color = [0.98_f32, 0.72, 0.16, 0.92];
+    let feed_color = [0.15_f32, 0.85, 0.95, 0.95];
+    let plunge_color = [0.96_f32, 0.24, 0.22, 0.95];
+
+    let mut lines = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if !is_finite3(seg.start) || !is_finite3(seg.end) {
+            continue;
+        }
+        let delta = sub3(seg.end, seg.start);
+        let len_sq = dot3(delta, delta);
+        if len_sq <= 1e-18 {
+            continue;
+        }
+        let color = match seg.kind {
+            ToolpathMoveKind::Rapid => rapid_color,
+            ToolpathMoveKind::Feed => feed_color,
+            ToolpathMoveKind::Plunge => plunge_color,
+        };
+        lines.push(OverlayLine3d {
+            start: seg.start,
+            end: seg.end,
+            color,
+        });
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use calibr_sketch::{PointHandle, Sketch2d, SketchConstraint, SketchError};
@@ -872,5 +926,91 @@ mod tests {
             2
         );
         Ok(())
+    }
+
+    #[test]
+    fn toolpath_overlay_colors_rapid_feed_and_plunge_distinctly() {
+        let segments = [
+            ToolpathSegment3d {
+                start: [0.0, 0.0, 25.0],
+                end: [10.0, 0.0, 25.0],
+                kind: ToolpathMoveKind::Rapid,
+            },
+            ToolpathSegment3d {
+                start: [10.0, 0.0, 25.0],
+                end: [10.0, 0.0, 0.0],
+                kind: ToolpathMoveKind::Plunge,
+            },
+            ToolpathSegment3d {
+                start: [10.0, 0.0, 0.0],
+                end: [30.0, 0.0, 0.0],
+                kind: ToolpathMoveKind::Feed,
+            },
+        ];
+
+        let lines = build_toolpath_overlay_lines(&segments);
+        assert_eq!(lines.len(), 3);
+
+        let rapid = lines[0];
+        let plunge = lines[1];
+        let feed = lines[2];
+
+        assert_eq!(rapid.start, segments[0].start);
+        assert_eq!(rapid.end, segments[0].end);
+        assert_eq!(plunge.start, segments[1].start);
+        assert_eq!(plunge.end, segments[1].end);
+        assert_eq!(feed.start, segments[2].start);
+        assert_eq!(feed.end, segments[2].end);
+
+        assert_ne!(rapid.color, feed.color);
+        assert_ne!(rapid.color, plunge.color);
+        assert_ne!(feed.color, plunge.color);
+
+        // Rapid = amber (R > G > B), Plunge = red (R > G, B), Feed = cyan (B >= G > R).
+        assert!(rapid.color[0] > rapid.color[1] && rapid.color[1] > rapid.color[2]);
+        assert!(plunge.color[0] > plunge.color[1] && plunge.color[0] > plunge.color[2]);
+        assert!(feed.color[2] >= feed.color[1] && feed.color[1] > feed.color[0]);
+    }
+
+    #[test]
+    fn toolpath_overlay_skips_non_finite_and_zero_length_segments() {
+        let valid = ToolpathSegment3d {
+            start: [1.0, 2.0, 3.0],
+            end: [4.0, 5.0, 6.0],
+            kind: ToolpathMoveKind::Feed,
+        };
+        let segments = [
+            ToolpathSegment3d {
+                start: [f64::NAN, 0.0, 0.0],
+                end: [1.0, 0.0, 0.0],
+                kind: ToolpathMoveKind::Rapid,
+            },
+            ToolpathSegment3d {
+                start: [0.0, 0.0, 0.0],
+                end: [0.0, f64::INFINITY, 0.0],
+                kind: ToolpathMoveKind::Feed,
+            },
+            ToolpathSegment3d {
+                start: [0.0, 0.0, f64::NEG_INFINITY],
+                end: [0.0, 0.0, 1.0],
+                kind: ToolpathMoveKind::Plunge,
+            },
+            ToolpathSegment3d {
+                start: [2.0, 2.0, 2.0],
+                end: [2.0, 2.0, 2.0],
+                kind: ToolpathMoveKind::Rapid,
+            },
+            ToolpathSegment3d {
+                start: [0.0, 0.0, 0.0],
+                end: [1e-10, 0.0, 0.0],
+                kind: ToolpathMoveKind::Plunge,
+            },
+            valid,
+        ];
+
+        let lines = build_toolpath_overlay_lines(&segments);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].start, valid.start);
+        assert_eq!(lines[0].end, valid.end);
     }
 }

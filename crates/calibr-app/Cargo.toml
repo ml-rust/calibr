@@ -31,6 +31,7 @@ blitz-traits = "=0.3.0-beta.6"
 bytemuck = { workspace = true }
 cadr = { workspace = true, default-features = false }
 calibr = { path = "../..", default-features = false, features = ["rayon", "store", "wgpu"] }
+calibr-bench = { path = "../calibr-bench" }
 calibr-ergo = { workspace = true }
 calibr-study = { workspace = true }
 cfdr = "0.1"

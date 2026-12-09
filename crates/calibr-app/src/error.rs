@@ -45,6 +45,10 @@ pub enum AppError {
     #[error("AI error: {0}")]
     Ai(#[from] calibr::ai::AiError),
 
+    /// End-to-end engineering benchmark error.
+    #[error("benchmark error: {0}")]
+    Bench(#[from] calibr_bench::BenchError),
+
     /// Filesystem read or write error.
     #[error("filesystem I/O error: {0}")]
     StdIo(#[from] std::io::Error),

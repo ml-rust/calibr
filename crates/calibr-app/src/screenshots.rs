@@ -8,14 +8,19 @@ use anyrender::ImageRenderer as _;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::Document as _;
 use blitz_traits::shell::{ColorScheme, Viewport};
-use calibr::view::{ThemeMode, ThemePalette};
+use calibr::view::{DiffHighlight, DiffTag, ThemeMode, ThemePalette};
+use calibr_bench::{BenchShotSpec, WorkspaceKind};
 use dioxus_native::prelude::VirtualDom;
 use dioxus_native::{DioxusDocument, DocumentConfig};
 
+use crate::components::icons::CadIcon;
 use crate::components::{StudioRoot, StudioRootProps};
 use crate::error::AppError;
 use crate::scenes::all_shots;
-use crate::state::{InitialStudioState, LayoutMetrics, StudioState, compute_layout};
+use crate::state::{
+    BodyTreeRow, InitialStudioState, InspectorPanel, LayoutMetrics, StudioState, WorkspaceMode,
+    WorkspaceProfile, compute_layout,
+};
 
 /// Default logical width in pixels for studio documentation screenshots.
 pub const DEFAULT_SHOT_WIDTH: u32 = 1440;
@@ -203,6 +208,131 @@ pub fn showcase_shots() -> Result<Vec<DualThemeShot>, AppError> {
         }
     }
     Ok(out)
+}
+
+/// One concrete Dark or Light benchmark shot ready to render into `<out_dir>/<rel_path>`.
+#[derive(Debug, Clone)]
+pub struct BenchRenderedShot {
+    /// Output filename stem (for example `"01-impeller-3d-pbr"`).
+    pub slug: String,
+    /// Source benchmark shot identifier.
+    pub source_shot_id: String,
+    /// Human-readable benchmark shot title.
+    pub title: String,
+    /// Target UI and 3D viewport theme (`Dark` or `Light`).
+    pub theme: ThemeMode,
+    /// Relative output path (`"dark/<slug>.png"` or `"light/<slug>.png"`).
+    pub rel_path: String,
+    /// Prepared Studio state configured for `theme`.
+    pub state: StudioState,
+}
+
+/// Converts a benchmark [`BenchShotSpec`] into a themed [`StudioState`] ready for headless rendering.
+#[must_use]
+pub fn bench_shot_to_studio_state(spec: &BenchShotSpec, theme: ThemeMode) -> StudioState {
+    let mut state = StudioState {
+        doc_title: spec.doc_title.clone(),
+        scene: spec.scene.clone(),
+        overlay_3d_lines: spec.overlay_3d_lines.clone(),
+        show_curvature_combs: spec.show_curvature_combs,
+        exploded_view: spec.exploded_view,
+        witness_lines: spec.witness_lines.clone(),
+        world_callouts: spec.world_callouts.clone(),
+        bodies: spec
+            .scene
+            .bodies
+            .values()
+            .map(|body| BodyTreeRow {
+                id: body.id.0,
+                label: body.name.clone(),
+                is_open_surface: body.is_open_surface,
+                visible: body.visible,
+                color_hex: [
+                    (body.material.base_rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (body.material.base_rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (body.material.base_rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ],
+            })
+            .collect(),
+        inspector: if spec.hud_rows.is_empty() {
+            InspectorPanel::Hidden
+        } else {
+            InspectorPanel::FeatureEdit {
+                title: spec.title.clone(),
+                fields: spec.hud_rows.clone(),
+                mode_chips: vec![(spec.workspace.label().to_string(), true)],
+            }
+        },
+        sketch_dof_label: spec.status_left.clone(),
+        selection_label: spec.status_right.clone(),
+        ..StudioState::default()
+    };
+
+    match spec.workspace {
+        WorkspaceKind::Part => {
+            state.workspace = WorkspaceMode::Part;
+            state.active_profile = WorkspaceProfile::Mcad;
+            let has_diff = spec.scene.bodies.values().any(|b| {
+                b.diff_highlight != DiffHighlight::None || b.diff_tag != DiffTag::Unchanged
+            });
+            state.active_tool = if spec.show_curvature_combs {
+                Some(CadIcon::Spline)
+            } else if has_diff {
+                Some(CadIcon::Diff)
+            } else {
+                None
+            };
+        }
+        WorkspaceKind::Assembly => {
+            state.workspace = WorkspaceMode::Assembly;
+            state.active_profile = WorkspaceProfile::Mcad;
+            state.active_tool = if !spec.scene.section.planes.is_empty() {
+                Some(CadIcon::Section)
+            } else if spec.exploded_view {
+                Some(CadIcon::MoveFace)
+            } else {
+                None
+            };
+        }
+        WorkspaceKind::Drawing => {
+            state.workspace = WorkspaceMode::Drawing;
+            state.active_profile = WorkspaceProfile::Drafting2d;
+            state.active_tool = Some(CadIcon::Drawing);
+        }
+        WorkspaceKind::Sim => {
+            state.workspace = WorkspaceMode::Sim;
+            state.active_profile = WorkspaceProfile::SimCam;
+            state.active_tool = Some(CadIcon::Sim);
+        }
+        WorkspaceKind::Cam => {
+            state.workspace = WorkspaceMode::Part;
+            state.active_profile = WorkspaceProfile::SimCam;
+            state.nav_preset = WorkspaceProfile::SimCam.default_nav_preset();
+            state.active_tool = Some(CadIcon::Inspect);
+        }
+    }
+
+    apply_theme(&mut state, theme);
+    state
+}
+
+/// Expands benchmark [`BenchShotSpec`] entries into symmetric Dark and Light [`BenchRenderedShot`] pairs.
+#[must_use]
+pub fn bench_shots_to_dual_theme(specs: &[BenchShotSpec]) -> Vec<BenchRenderedShot> {
+    let mut out = Vec::with_capacity(specs.len() * 2);
+    for spec in specs {
+        for (theme, dir) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            out.push(BenchRenderedShot {
+                slug: spec.slug.clone(),
+                source_shot_id: spec.slug.clone(),
+                title: spec.title.clone(),
+                theme,
+                rel_path: format!("{dir}/{}.png", spec.slug),
+                state: bench_shot_to_studio_state(spec, theme),
+            });
+        }
+    }
+    out
 }
 
 const GEIST_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");

@@ -1574,6 +1574,16 @@ impl Delaunay3d {
         v: usize,
         locked_faces: Option<&BTreeSet<[usize; 3]>>,
     ) -> Result<Option<usize>, SimError> {
+        self.try_insert_edge_midpoint_exempt(u, v, locked_faces, None)
+    }
+
+    fn try_insert_edge_midpoint_exempt(
+        &mut self,
+        u: usize,
+        v: usize,
+        locked_faces: Option<&BTreeSet<[usize; 3]>>,
+        exempt_edge: Option<(usize, usize)>,
+    ) -> Result<Option<usize>, SimError> {
         let pu = self.pts[u];
         let pv = self.pts[v];
         let mid = [
@@ -1582,7 +1592,7 @@ impl Delaunay3d {
             0.5 * (pu[2] + pv[2]),
         ];
         let m_idx = self.push_point(mid);
-        if self.insert_point_with_lock(m_idx, locked_faces)? {
+        if self.insert_point_with_lock_exempt(m_idx, locked_faces, exempt_edge)? {
             Ok(Some(m_idx))
         } else {
             self.pop_unused_point(m_idx);
@@ -1766,6 +1776,15 @@ impl Delaunay3d {
         p_idx: usize,
         locked_faces: Option<&BTreeSet<[usize; 3]>>,
     ) -> Result<bool, SimError> {
+        self.insert_point_with_lock_exempt(p_idx, locked_faces, None)
+    }
+
+    fn insert_point_with_lock_exempt(
+        &mut self,
+        p_idx: usize,
+        locked_faces: Option<&BTreeSet<[usize; 3]>>,
+        exempt_edge: Option<(usize, usize)>,
+    ) -> Result<bool, SimError> {
         let Some((t0, o)) = self.locate_point(p_idx)? else {
             return Err(SimError::MeshQuality(format!(
                 "failed to locate vertex {p_idx} inside enclosing Delaunay domain"
@@ -1785,7 +1804,7 @@ impl Delaunay3d {
             }
             &[k_face] => {
                 let fk = tet_opposite_face_key(self.tets[t0].v, k_face);
-                if locked_faces.is_some_and(|lf| lf.contains(&fk)) {
+                if is_face_locked(fk, locked_faces, exempt_edge) {
                     return Ok(false);
                 }
                 seed_set.insert(t0);
@@ -1802,7 +1821,7 @@ impl Delaunay3d {
                     return Ok(false);
                 };
                 let star = self.collect_edge_star(t0, va, vb);
-                if self.star_deletes_locked_face(&star, va, vb, locked_faces) {
+                if self.star_deletes_locked_face_exempt(&star, va, vb, locked_faces, exempt_edge) {
                     return Ok(false);
                 }
                 seed_set.extend(star);
@@ -1828,18 +1847,17 @@ impl Delaunay3d {
                     continue;
                 }
                 let fk = tet_opposite_face_key(vc, k);
-                if locked_faces.is_some_and(|lf| lf.contains(&fk)) {
+                if is_face_locked(fk, locked_faces, exempt_edge) {
                     continue;
                 }
                 let vn = self.tets[nb].v;
                 // Do not allow cavity to wrap around and enclose both sides of any locked face.
-                let crosses_locked = locked_faces.is_some_and(|lf| {
-                    (0..4).any(|nk| {
+                let crosses_locked = locked_faces.is_some()
+                    && (0..4).any(|nk| {
                         let f_nb = tet_opposite_face_key(vn, nk);
-                        lf.contains(&f_nb)
+                        is_face_locked(f_nb, locked_faces, exempt_edge)
                             && self.tets[nb].nbr[nk].is_some_and(|other| cavity.contains(&other))
-                    })
-                });
+                    });
                 if crosses_locked {
                     continue;
                 }
@@ -1911,7 +1929,7 @@ impl Delaunay3d {
                         && !cavity.contains(&nb)
                     {
                         let fk = tet_opposite_face_key(self.tets[ct].v, k);
-                        if locked_faces.is_none_or(|lf| !lf.contains(&fk)) {
+                        if !is_face_locked(fk, locked_faces, exempt_edge) {
                             expand.push(nb);
                         }
                     }
@@ -2064,13 +2082,27 @@ impl Delaunay3d {
         ev: usize,
         locked_faces: Option<&BTreeSet<[usize; 3]>>,
     ) -> bool {
-        let Some(lf) = locked_faces else {
+        self.star_deletes_locked_face_exempt(star, eu, ev, locked_faces, None)
+    }
+
+    fn star_deletes_locked_face_exempt(
+        &self,
+        star: &[usize],
+        eu: usize,
+        ev: usize,
+        locked_faces: Option<&BTreeSet<[usize; 3]>>,
+        exempt_edge: Option<(usize, usize)>,
+    ) -> bool {
+        if locked_faces.is_none() {
             return false;
-        };
+        }
         star.iter().any(|&st| {
             let v = self.tets[st].v;
-            (0..4)
-                .any(|sk| v[sk] != eu && v[sk] != ev && lf.contains(&tet_opposite_face_key(v, sk)))
+            (0..4).any(|sk| {
+                v[sk] != eu
+                    && v[sk] != ev
+                    && is_face_locked(tet_opposite_face_key(v, sk), locked_faces, exempt_edge)
+            })
         })
     }
 
@@ -2660,6 +2692,29 @@ impl Delaunay3d {
                         }
                         continue;
                     }
+                    let pierce = self.find_face_piercing_point(tri)?;
+                    if pierce.is_none() && is_obtuse_tri_edges(edges) {
+                        let (u, v, _) = edges[0];
+                        if let Some(m_idx) = self.try_insert_edge_midpoint_exempt(
+                            u,
+                            v,
+                            Some(&locked_edges_faces),
+                            Some((u, v)),
+                        )? {
+                            split_map.insert((u, v), m_idx);
+                            if trace_small {
+                                trace_missing_tri(
+                                    &self.pts,
+                                    (tri, fid),
+                                    &tet_edges,
+                                    None,
+                                    true,
+                                    "obtuse_longest_edge_split",
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     let pa = self.pts[tri[0]];
                     let pb = self.pts[tri[1]];
                     let pc = self.pts[tri[2]];
@@ -2668,7 +2723,6 @@ impl Delaunay3d {
                         (pa[1] + pb[1] + pc[1]) / 3.0,
                         (pa[2] + pb[2] + pc[2]) / 3.0,
                     ];
-                    let pierce = self.find_face_piercing_point(tri)?;
                     let split_pt = pierce.unwrap_or(centroid);
                     let c_idx = self.push_point(split_pt);
                     if self.insert_point_with_lock(c_idx, Some(&locked_edges_faces))? {
@@ -4454,9 +4508,35 @@ fn should_abort_face_recovery_divergence(growing_split_rounds: usize, cur_missin
     growing_split_rounds >= 8 && cur_missing > 32
 }
 
+fn is_face_locked(
+    fk: [usize; 3],
+    locked_faces: Option<&BTreeSet<[usize; 3]>>,
+    exempt_edge: Option<(usize, usize)>,
+) -> bool {
+    let Some(lf) = locked_faces else {
+        return false;
+    };
+    if !lf.contains(&fk) {
+        return false;
+    }
+    if let Some((u, v)) = exempt_edge
+        && fk.contains(&u)
+        && fk.contains(&v)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_obtuse_tri_edges(edges: [(usize, usize, f64); 3]) -> bool {
+    edges[0].2 > edges[1].2 + edges[2].2
+}
+
 #[cfg(test)]
 mod tests {
-    use super::should_abort_face_recovery_divergence;
+    use std::collections::BTreeSet;
+
+    use super::{is_face_locked, is_obtuse_tri_edges, should_abort_face_recovery_divergence};
 
     #[test]
     fn face_recovery_divergence_guard_allows_small_clusters_and_aborts_blowup() {
@@ -4473,5 +4553,41 @@ mod tests {
         assert!(should_abort_face_recovery_divergence(8, 33));
         assert!(should_abort_face_recovery_divergence(8, 100));
         assert!(should_abort_face_recovery_divergence(12, 64));
+    }
+
+    #[test]
+    fn obtuse_tri_edges_and_exempt_edge_lock_predicates() {
+        // Obtuse sliver triangle (edge lengths ~0.7218, 0.3816, 0.3545): a^2 > b^2 + c^2
+        let obtuse = [
+            (0, 1, 0.7218_f64.powi(2)),
+            (1, 2, 0.3816_f64.powi(2)),
+            (0, 2, 0.3545_f64.powi(2)),
+        ];
+        assert!(is_obtuse_tri_edges(obtuse));
+
+        // Right triangle (3-4-5): a^2 == b^2 + c^2
+        let right = [(0, 1, 25.0), (1, 2, 16.0), (0, 2, 9.0)];
+        assert!(!is_obtuse_tri_edges(right));
+
+        // Acute equilateral triangle: a^2 < b^2 + c^2
+        let acute = [(0, 1, 1.0), (1, 2, 1.0), (0, 2, 1.0)];
+        assert!(!is_obtuse_tri_edges(acute));
+
+        let mut locked = BTreeSet::new();
+        locked.insert([1, 2, 3]);
+        locked.insert([1, 2, 4]);
+        locked.insert([1, 3, 5]);
+        locked.insert([2, 4, 6]);
+
+        // Without exemption, all faces in `locked` are locked; unlisted faces are not.
+        assert!(is_face_locked([1, 2, 3], Some(&locked), None));
+        assert!(!is_face_locked([7, 8, 9], Some(&locked), None));
+        assert!(!is_face_locked([1, 2, 3], None, Some((1, 2))));
+
+        // Exempting edge (1, 2) unlocks only faces containing both 1 and 2.
+        assert!(!is_face_locked([1, 2, 3], Some(&locked), Some((1, 2))));
+        assert!(!is_face_locked([1, 2, 4], Some(&locked), Some((1, 2))));
+        assert!(is_face_locked([1, 3, 5], Some(&locked), Some((1, 2))));
+        assert!(is_face_locked([2, 4, 6], Some(&locked), Some((1, 2))));
     }
 }

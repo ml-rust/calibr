@@ -1,5 +1,5 @@
 //! Closed-loop computer-use CLI (`calibr-cu`) for Calibr Studio's opt-in loopback
-//! automation server (`/v1/activity`, `/v1/events`, `/v1/ui-tree`, `/v1/state`).
+//! automation server (`/v1/activity`, `/v1/events`, `/v1/ui-tree`, `/v1/state`, `/v1/action`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use calibr_app::{AutomationManifest, latest_manifest_path};
 use calibr_axp::{
-    ActivityEvent, ActivityPhase, ActivitySnapshot, StudioAutomationState, UiElementRect,
-    UiTreeSnapshot,
+    ActivityEvent, ActivityPhase, ActivitySnapshot, StudioAction, StudioActionResult,
+    StudioAutomationState, UiElementRect, UiTreeSnapshot,
 };
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 
 /// Closed-loop computer-use CLI for a running `calibr-app --automation` instance.
@@ -23,7 +23,7 @@ struct Cli {
     manifest: Option<PathBuf>,
 
     /// Emit JSON output on stdout (enabled by default for all structured commands).
-    #[arg(long, global = true, default_value_t = false)]
+    #[arg(long, default_value_t = false)]
     json: bool,
 
     #[command(subcommand)]
@@ -113,6 +113,139 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Dispatch a live `StudioAction` via `POST /v1/action`.
+    Action(ActionArgs),
+}
+
+#[derive(Debug, Args)]
+struct ActionArgs {
+    /// Raw JSON payload for any `StudioAction` variant.
+    #[arg(long = "json", value_name = "RAW_JSON")]
+    raw_json: Option<String>,
+    /// Switch active workspace tab (`StudioAction::WorkspaceSet`).
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Switch active workflow profile (`StudioAction::ProfileSet`).
+    #[arg(long)]
+    profile: Option<String>,
+    /// Invoke a Row 2 toolbar button by label (`StudioAction::ToolInvoke`).
+    #[arg(long)]
+    tool: Option<String>,
+    /// Create a clean blank document initialized for a workspace (`StudioAction::DocNew`).
+    #[arg(long)]
+    new: Option<String>,
+    /// Open a curated Start Hub sample by ID (`StudioAction::DocOpenSample`).
+    #[arg(long)]
+    sample: Option<String>,
+    /// Open the right-inspector Feature Builder for a feature kind (`StudioAction::FeatureBuilderOpen`).
+    #[arg(long)]
+    feature: Option<String>,
+    /// Apply the currently open Feature Builder (`StudioAction::FeatureBuilderApply`).
+    #[arg(long, default_value_t = false)]
+    feature_apply: bool,
+    /// Close the currently open Feature Builder (`StudioAction::FeatureBuilderClose`).
+    #[arg(long, default_value_t = false)]
+    feature_close: bool,
+    /// Execute a 2D drafting or 3D command-line string (`StudioAction::DraftingCommand`).
+    #[arg(long)]
+    drafting: Option<String>,
+    /// Undo the most recent document mutation (`StudioAction::DocUndo`).
+    #[arg(long, default_value_t = false)]
+    undo: bool,
+    /// Redo the most recently undone document mutation (`StudioAction::DocRedo`).
+    #[arg(long, default_value_t = false)]
+    redo: bool,
+    /// Fit all visible geometry into the viewport (`StudioAction::ViewFit`).
+    #[arg(long, default_value_t = false)]
+    fit: bool,
+    /// Open the Start / Home Hub overlay (`StudioAction::HubOpen`).
+    #[arg(long, default_value_t = false)]
+    hub_open: bool,
+    /// Dismiss the Start / Home Hub overlay (`StudioAction::HubDismiss`).
+    #[arg(long, default_value_t = false)]
+    hub_dismiss: bool,
+    /// Bypass the `human_active` safety check.
+    #[arg(long, default_value_t = false)]
+    force: bool,
+}
+
+fn resolve_action_args(args: &ActionArgs) -> Result<StudioAction, String> {
+    let mut selected = Vec::new();
+    if let Some(raw) = &args.raw_json {
+        let parsed: StudioAction = serde_json::from_str(raw)
+            .map_err(|err| format!("invalid --json StudioAction payload: {err}"))?;
+        selected.push(parsed);
+    }
+    if let Some(workspace) = &args.workspace {
+        selected.push(StudioAction::WorkspaceSet {
+            workspace: workspace.clone(),
+        });
+    }
+    if let Some(profile) = &args.profile {
+        selected.push(StudioAction::ProfileSet {
+            profile: profile.clone(),
+        });
+    }
+    if let Some(label) = &args.tool {
+        selected.push(StudioAction::ToolInvoke {
+            label: label.clone(),
+        });
+    }
+    if let Some(workspace) = &args.new {
+        selected.push(StudioAction::DocNew {
+            workspace: workspace.clone(),
+        });
+    }
+    if let Some(sample_id) = &args.sample {
+        selected.push(StudioAction::DocOpenSample {
+            sample_id: sample_id.clone(),
+        });
+    }
+    if let Some(kind) = &args.feature {
+        selected.push(StudioAction::FeatureBuilderOpen { kind: kind.clone() });
+    }
+    if args.feature_apply {
+        selected.push(StudioAction::FeatureBuilderApply);
+    }
+    if args.feature_close {
+        selected.push(StudioAction::FeatureBuilderClose);
+    }
+    if let Some(command) = &args.drafting {
+        selected.push(StudioAction::DraftingCommand {
+            command: command.clone(),
+        });
+    }
+    if args.undo {
+        selected.push(StudioAction::DocUndo);
+    }
+    if args.redo {
+        selected.push(StudioAction::DocRedo);
+    }
+    if args.fit {
+        selected.push(StudioAction::ViewFit);
+    }
+    if args.hub_open {
+        selected.push(StudioAction::HubOpen);
+    }
+    if args.hub_dismiss {
+        selected.push(StudioAction::HubDismiss);
+    }
+
+    match selected.len() {
+        0 => Err(concat!(
+            "action requires exactly one flag: --json, --workspace, --profile, --tool, ",
+            "--new, --sample, --feature, --feature-apply, --feature-close, --drafting, ",
+            "--undo, --redo, --fit, --hub-open, or --hub-dismiss"
+        )
+        .to_owned()),
+        1 => selected
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing resolved action".to_owned()),
+        count => Err(format!(
+            "action flags are mutually exclusive; received {count} action selectors"
+        )),
+    }
 }
 
 struct CuClient {
@@ -144,19 +277,7 @@ fn validate_loopback_url(raw_url: &str) -> Result<(), String> {
 }
 
 impl CuClient {
-    fn from_manifest_path(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path).map_err(|err| {
-            format!(
-                "failed to read automation manifest '{}': {err} (is calibr-app running with --automation?)",
-                path.display()
-            )
-        })?;
-        let manifest: AutomationManifest = serde_json::from_str(&raw).map_err(|err| {
-            format!(
-                "failed to parse automation manifest '{}': {err}",
-                path.display()
-            )
-        })?;
+    fn from_manifest(manifest: AutomationManifest) -> Result<Self, String> {
         validate_loopback_url(&manifest.url)?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
@@ -172,6 +293,22 @@ impl CuClient {
             sse_http,
             manifest,
         })
+    }
+
+    fn from_manifest_path(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            format!(
+                "failed to read automation manifest '{}': {err} (is calibr-app running with --automation?)",
+                path.display()
+            )
+        })?;
+        let manifest: AutomationManifest = serde_json::from_str(&raw).map_err(|err| {
+            format!(
+                "failed to parse automation manifest '{}': {err}",
+                path.display()
+            )
+        })?;
+        Self::from_manifest(manifest)
     }
 
     fn auth_header(&self) -> String {
@@ -206,6 +343,35 @@ impl CuClient {
 
     async fn state(&self) -> Result<StudioAutomationState, String> {
         self.get_json("/v1/state").await
+    }
+
+    async fn post_action(&self, action: &StudioAction) -> Result<StudioActionResult, String> {
+        let url = format!("{}/v1/action", self.manifest.url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(&url)
+            .header(reqwest::header::AUTHORIZATION, self.auth_header())
+            .json(action)
+            .send()
+            .await
+            .map_err(|err| format!("POST {url} failed: {err}"))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| format!("failed to read response body from {url}: {err}"))?;
+        if !status.is_success() {
+            let detail = serde_json::from_str::<StudioActionResult>(&body)
+                .map(|r| r.summary)
+                .unwrap_or_else(|_| body.trim().to_owned());
+            return if detail.is_empty() {
+                Err(format!("POST {url} returned HTTP {status}"))
+            } else {
+                Err(format!("POST {url} returned HTTP {status}: {detail}"))
+            };
+        }
+        serde_json::from_str::<StudioActionResult>(&body)
+            .map_err(|err| format!("failed to decode StudioActionResult from {url}: {err}"))
     }
 
     async fn open_events_stream(&self, since: Option<u64>) -> Result<reqwest::Response, String> {
@@ -679,6 +845,14 @@ async fn run() -> Result<(), String> {
                 "steps": steps,
             }))
         }
+        Commands::Action(args) => {
+            let action = resolve_action_args(&args)?;
+            let client = CuClient::from_manifest_path(&manifest_path)?;
+            let snap = client.activity().await?;
+            ensure_human_idle(&snap, args.force)?;
+            let result = client.post_action(&action).await?;
+            print_pretty_json(&result)
+        }
     }
 }
 
@@ -730,5 +904,177 @@ mod tests {
                 elapsed_s: 1,
             }
         );
+    }
+
+    fn parse_action_args(argv: &[&str]) -> Result<StudioAction, String> {
+        let cli = Cli::try_parse_from(argv).map_err(|err| err.to_string())?;
+        match cli.command {
+            Commands::Action(args) => resolve_action_args(&args),
+            other => Err(format!("expected Action subcommand, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn action_cli_flags_resolve_to_expected_studio_actions() -> Result<(), String> {
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--workspace", "sketch"])?,
+            StudioAction::WorkspaceSet {
+                workspace: "sketch".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--tool", "Extrude"])?,
+            StudioAction::ToolInvoke {
+                label: "Extrude".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--feature", "fillet"])?,
+            StudioAction::FeatureBuilderOpen {
+                kind: "fillet".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--feature-apply"])?,
+            StudioAction::FeatureBuilderApply
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--feature-close"])?,
+            StudioAction::FeatureBuilderClose
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--profile", "direct"])?,
+            StudioAction::ProfileSet {
+                profile: "direct".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--new", "part"])?,
+            StudioAction::DocNew {
+                workspace: "part".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--sample", "mounting-bracket"])?,
+            StudioAction::DocOpenSample {
+                sample_id: "mounting-bracket".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--drafting", "LINE 40"])?,
+            StudioAction::DraftingCommand {
+                command: "LINE 40".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--undo"])?,
+            StudioAction::DocUndo
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--redo"])?,
+            StudioAction::DocRedo
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--fit"])?,
+            StudioAction::ViewFit
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--hub-open"])?,
+            StudioAction::HubOpen
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--hub-dismiss"])?,
+            StudioAction::HubDismiss
+        );
+        assert_eq!(
+            parse_action_args(&["calibr-cu", "action", "--json", r#"{"action":"view_fit"}"#,])?,
+            StudioAction::ViewFit
+        );
+
+        let missing = parse_action_args(&["calibr-cu", "action"]);
+        assert!(missing.is_err(), "expected error when no action flag given");
+        let conflict = parse_action_args(&["calibr-cu", "action", "--undo", "--redo"]);
+        assert!(
+            conflict.is_err(),
+            "expected error when multiple action flags are passed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cu_client_post_action_round_trips_against_live_router() -> Result<(), String> {
+        use std::sync::Arc;
+
+        use calibr_app::StudioState;
+        use calibr_axp::{ActivityBus, LiveStudioController, build_live_automation_router};
+
+        let bus = Arc::new(ActivityBus::new());
+        let (controller, mut rx) = LiveStudioController::channel();
+        let token = "cu-live-test-token-0123456789abcdef";
+        let router = build_live_automation_router(Arc::clone(&bus), Some(controller), token)
+            .map_err(|err| format!("router init failed: {err}"))?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|err| format!("bind failed: {err}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|err| format!("local_addr failed: {err}"))?;
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let pump_handle = tokio::spawn(async move {
+            let mut state = StudioState::blank();
+            while let Some(env) = rx.recv().await {
+                let reply = state
+                    .dispatch_action(&env.action)
+                    .map_err(|err| err.to_string());
+                let _ = env.reply_tx.send(reply);
+            }
+        });
+
+        let client = CuClient::from_manifest(AutomationManifest {
+            pid: std::process::id(),
+            url: format!("http://{addr}"),
+            token: token.to_owned(),
+            started_ms: 0,
+        })?;
+
+        let res = client
+            .post_action(&StudioAction::WorkspaceSet {
+                workspace: "sketch".to_owned(),
+            })
+            .await?;
+        assert!(res.ok);
+        assert_eq!(
+            res.state.as_ref().map(|s| s.active_view.workspace.as_str()),
+            Some("Sketch")
+        );
+
+        let rect_res = client
+            .post_action(&StudioAction::SketchDrawRect {
+                min: [0.0, 0.0],
+                max: [40.0, 20.0],
+            })
+            .await?;
+        assert!(rect_res.ok);
+
+        let err = client
+            .post_action(&StudioAction::WorkspaceSet {
+                workspace: "nonexistent".to_owned(),
+            })
+            .await;
+        assert!(err.is_err(), "expected HTTP 400 error on invalid workspace");
+        if let Err(msg) = err {
+            assert!(
+                msg.contains("400"),
+                "expected HTTP 400 status in error message, got: {msg}"
+            );
+        }
+
+        server_handle.abort();
+        pump_handle.abort();
+        Ok(())
     }
 }

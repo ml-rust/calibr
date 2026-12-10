@@ -21,7 +21,7 @@ use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageForm
 use wgpu_context::DeviceHandle;
 
 use crate::components::icons::CadIcon;
-use crate::state::{StudioState, WorldCallout};
+use crate::state::{StudioState, WorkspaceMode, WorldCallout};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [17, 20, 25, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [243, 245, 248, 255];
@@ -105,8 +105,17 @@ impl ViewportSnapshot {
     pub fn from_state(state: &StudioState) -> Self {
         let mut scene = state.scene.clone();
         scene.theme = state.theme;
-        if state.lifecycle == LifecycleState::Released && scene.show_viewcube {
+        let showing_drawing_sheet =
+            state.workspace == WorkspaceMode::Drawing && scene.drawing_sheet.is_some();
+        if showing_drawing_sheet {
             scene.show_viewcube = false;
+            scene.show_triad = false;
+            scene.show_grid = false;
+        } else {
+            scene.drawing_sheet = None;
+            if state.lifecycle == LifecycleState::Released && scene.show_viewcube {
+                scene.show_viewcube = false;
+            }
         }
         Self {
             scene: Arc::new(scene),
@@ -205,6 +214,9 @@ pub fn bridge_render_ms(bridge: &SharedViewportBridge) -> Option<f64> {
 
 /// Builds the combined screen-space [`OverlayScene`] for `snap` at `vp_w x vp_h`.
 fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> OverlayScene {
+    if snap.scene.drawing_sheet.is_some() {
+        return OverlayScene::new();
+    }
     let mut combined = OverlayScene::new();
 
     if let Some((sketch, icon_cfg)) = &snap.active_sketch
@@ -671,6 +683,7 @@ pub struct CalibrViewportWidget {
     last_sketch_revision: u64,
     last_frame_size: (u32, u32),
     last_frame_theme: ThemeMode,
+    last_frame_is_drawing: bool,
     cached_blob: Option<Blob<u8>>,
     cached_overlay: Option<CachedOverlay>,
 }
@@ -687,6 +700,7 @@ impl CalibrViewportWidget {
             last_sketch_revision: 0,
             last_frame_size: (0, 0),
             last_frame_theme: ThemeMode::Dark,
+            last_frame_is_drawing: false,
             cached_blob: None,
             cached_overlay: None,
         }
@@ -697,6 +711,7 @@ impl CalibrViewportWidget {
             && self.last_frame_revision == snap.scene_revision
             && self.last_frame_size == (width, height)
             && self.last_frame_theme == snap.theme
+            && self.last_frame_is_drawing == snap.scene.drawing_sheet.is_some()
     }
 
     fn get_or_build_overlay(
@@ -784,6 +799,7 @@ impl CalibrViewportWidget {
         self.last_sketch_revision = snap.sketch_revision;
         self.last_frame_size = (width, height);
         self.last_frame_theme = snap.theme;
+        self.last_frame_is_drawing = false;
         Some((target.resource_id, measured_ms))
     }
 
@@ -808,6 +824,7 @@ impl CalibrViewportWidget {
         self.last_frame_revision = snap.scene_revision;
         self.last_frame_size = (width, height);
         self.last_frame_theme = snap.theme;
+        self.last_frame_is_drawing = snap.scene.drawing_sheet.is_some();
         Some((blob, Some(elapsed_ms)))
     }
 }
@@ -827,6 +844,7 @@ impl Widget for CalibrViewportWidget {
                 || guard.latest.scene_revision != self.last_frame_revision
                 || guard.latest.sketch_revision != self.last_sketch_revision
                 || guard.latest.theme != self.last_frame_theme
+                || guard.latest.scene.drawing_sheet.is_some() != self.last_frame_is_drawing
         })
     }
 
@@ -859,8 +877,10 @@ impl Widget for CalibrViewportWidget {
 
         let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
 
-        if let Some((resource_id, measured_ms)) =
-            self.render_gpu_resource(render_ctx, &snap, width, height)
+        let use_gpu = snap.scene.drawing_sheet.is_none();
+        if use_gpu
+            && let Some((resource_id, measured_ms)) =
+                self.render_gpu_resource(render_ctx, &snap, width, height)
         {
             if let Some(ms) = measured_ms
                 && let Ok(mut guard) = self.bridge.lock()

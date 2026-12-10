@@ -266,7 +266,7 @@ fn live_param_edit_undo_redo_updates_brep_volume_and_hits_cache_store() -> Resul
 fn paper_space_sheet_tabs_add_and_select_cleanly() {
     let mut state = StudioState::default();
     state.set_workspace(WorkspaceMode::Drawing);
-    assert!(state.is_drafting_bar_visible());
+    assert!(!state.is_drafting_bar_visible());
     assert_eq!(state.active_sheet_name(), "Sheet 1");
 
     state.select_paper_sheet(1);
@@ -1376,5 +1376,125 @@ fn bracket_fillet_feature_builder_uses_sharp_edges_without_smooth_tangent_error(
         vol_after > 0.0 && vol_after < vol_before,
         "expected bracket fillet to preserve valid solid and reduce volume ({vol_after} vs {vol_before})"
     );
+    Ok(())
+}
+
+#[test]
+fn camera_restores_perspective_isometric_leaving_sketch_and_opening_sample() -> Result<(), AppError>
+{
+    let mut state = StudioState::blank();
+    state.create_new_document_for_mode(WorkspaceMode::Sketch);
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Orthographic);
+    assert!((state.scene.camera.target[0] - 30.0).abs() < 1e-6);
+    assert!((state.scene.camera.target[1] - 20.0).abs() < 1e-6);
+    assert!(state.scene.camera.eye[2] > 100.0);
+
+    // Leaving Sketch into Part restores Perspective Isometric camera.
+    state.set_workspace(WorkspaceMode::Part);
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Perspective);
+    assert!(
+        state.scene.camera.eye[0] > state.scene.camera.target[0]
+            && state.scene.camera.eye[1] < state.scene.camera.target[1]
+            && state.scene.camera.eye[2] > state.scene.camera.target[2],
+        "expected isometric 3D camera eye offset after leaving Sketch, got eye={:?} target={:?}",
+        state.scene.camera.eye,
+        state.scene.camera.target
+    );
+
+    // Re-enter blank Sketch -> Ortho Top, then open 3D sample -> Perspective Isometric fitted.
+    state.set_workspace(WorkspaceMode::Sketch);
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Orthographic);
+    state.open_sample("mounting-bracket")?;
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Perspective);
+    assert!(!state.scene.bodies.is_empty());
+    assert!(
+        state.scene.camera.eye[0] > state.scene.camera.target[0]
+            && state.scene.camera.eye[1] < state.scene.camera.target[1]
+            && state.scene.camera.eye[2] > state.scene.camera.target[2],
+        "expected isometric 3D camera after opening sample, got eye={:?} target={:?}",
+        state.scene.camera.eye,
+        state.scene.camera.target
+    );
+
+    // Non-Sketch new document restores Perspective Isometric.
+    state.create_new_document_for_mode(WorkspaceMode::Sketch);
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Orthographic);
+    state.create_new_document_for_mode(WorkspaceMode::Part);
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Perspective);
+    Ok(())
+}
+
+#[test]
+fn sketch_rect_with_inner_circle_hole_extrude_produces_exact_volume() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.create_new_document_for_mode(WorkspaceMode::Sketch);
+
+    let mut sk = Sketch2d::xy();
+    sk.add_line([0.0, 0.0], [60.0, 0.0], true, false)?;
+    sk.add_line([60.0, 0.0], [60.0, 40.0], true, false)?;
+    sk.add_line([60.0, 40.0], [0.0, 40.0], true, false)?;
+    sk.add_line([0.0, 40.0], [0.0, 0.0], true, false)?;
+    sk.add_circle([30.0, 20.0], 8.0, true, false)?;
+    state.active_sketch = Some((sk, IconCullConfig::default()));
+
+    state.open_feature_builder(FeatureBuilderKind::Extrude);
+    match &state.inspector {
+        InspectorPanel::FeatureBuilder(fb) => {
+            assert!(
+                fb.target_summary.contains("1 profile, 1 hole"),
+                "expected hole count in target summary, got `{}`",
+                fb.target_summary
+            );
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected FeatureBuilder(Extrude), got {other:?}"
+            )));
+        }
+    }
+
+    let _fid = state.apply_feature_builder()?;
+    assert_eq!(state.workspace, WorkspaceMode::Part);
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Perspective);
+    assert_eq!(state.scene.bodies.len(), 1);
+
+    let (vol_cm3, _, _) = compute_scene_mass_props(&state.scene);
+    let expected_cm3 = (60.0 * 40.0 - std::f64::consts::PI * 8.0 * 8.0) * 20.0 / 1000.0;
+    assert!(
+        (vol_cm3 - expected_cm3).abs() / expected_cm3 < 0.01,
+        "expected hollow plate volume ~{expected_cm3:.2} cm^3 (not 48.00 cm^3), got {vol_cm3:.2} cm^3"
+    );
+    Ok(())
+}
+
+#[test]
+fn entering_drawing_workspace_auto_builds_sheet_hides_drafting_bar_and_3d_overlays()
+-> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.open_sample("mounting-bracket")?;
+    assert!(state.scene.drawing_sheet.is_none());
+
+    state.set_workspace(WorkspaceMode::Drawing);
+    assert!(!state.is_drafting_bar_visible());
+    // Even under Drafting2d profile, Drawing workspace never shows the 2D sketch command bar.
+    state.set_profile(WorkspaceProfile::Drafting2d);
+    assert!(!state.is_drafting_bar_visible());
+
+    let sheet = state.scene.drawing_sheet.as_ref().ok_or_else(|| {
+        AppError::Render("expected auto-built drawing_sheet on Drawing entry".to_string())
+    })?;
+    assert_eq!(sheet.views.len(), 4);
+    assert!(sheet.views.iter().all(|v| !v.visible_segments.is_empty()));
+
+    let draw_snap = ViewportSnapshot::from_state(&state);
+    assert!(draw_snap.scene.drawing_sheet.is_some());
+    assert!(!draw_snap.scene.show_viewcube);
+    assert!(!draw_snap.scene.show_triad);
+    assert!(!draw_snap.scene.show_grid);
+
+    // Leaving Drawing workspace resumes 3D viewport rendering cleanly.
+    state.set_workspace(WorkspaceMode::Part);
+    let part_snap = ViewportSnapshot::from_state(&state);
+    assert!(part_snap.scene.drawing_sheet.is_none());
     Ok(())
 }

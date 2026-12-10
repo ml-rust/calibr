@@ -1,7 +1,7 @@
 //! Start hub samples, tutorials, and `StudioState` start-hub actions.
 
 use calibr::model::CstDocument;
-use calibr::view::{OrbitCamera, ProjectionMode, StandardView, ThemeMode};
+use calibr::view::{OrbitCamera, ThemeMode};
 
 use super::{InspectorPanel, SimSetupState, StudioState, WorkspaceMode};
 use crate::document::CommandHistory;
@@ -421,11 +421,9 @@ impl StudioState {
         if mode == WorkspaceMode::Sketch {
             let _ = self.ensure_active_sketch();
             self.refresh_sketch_dof();
-            self.scene.camera.projection = ProjectionMode::Orthographic;
-            self.snap_view(StandardView::Top);
+            self.frame_blank_sketch_camera();
         } else {
-            let _ = self.fit_all();
-            self.bump_scene_revision();
+            self.restore_3d_camera();
         }
         self.show_start_hub = false;
         self.toast = Some((false, format!("Created new {} document", mode.label())));
@@ -478,7 +476,7 @@ impl StudioState {
         self.last_eval = None;
         self.last_eval_digest = None;
         let _ = self.evaluate_and_sync_scene()?;
-        let _ = self.fit_all();
+        self.restore_3d_camera();
         self.record_recent_file(self.doc_title.clone());
         self.show_start_hub = false;
         self.toast = Some((false, format!("Opened sample: {}", sample.title)));

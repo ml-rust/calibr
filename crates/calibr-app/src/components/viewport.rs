@@ -276,6 +276,8 @@ pub fn Viewport() -> Element {
         ProjectionMode::Perspective => "Persp",
         ProjectionMode::Orthographic => "Ortho",
     };
+    let in_drawing_sheet = workspace == WorkspaceMode::Drawing && has_drawing_sheet;
+    let toast_raised = drafting_bar_visible || (!zen_mode && workspace == WorkspaceMode::Drawing);
 
     rsx! {
         section {
@@ -622,7 +624,7 @@ pub fn Viewport() -> Element {
             }
 
             // Top-left HUD pills
-            if !zen_mode {
+            if !zen_mode && !in_drawing_sheet {
                 div { class: "vp-hud-top-left",
                     if let Some(tool) = active_tool {
                         div { class: "hud-pill accent",
@@ -853,6 +855,7 @@ pub fn Viewport() -> Element {
             }
 
             // Top-right HUD pills (Shading dropdown, Persp/Ortho, Fit, Iso)
+            if !in_drawing_sheet {
             div {
                 class: "vp-hud-top-right",
                 onmousedown: move |evt| evt.stop_propagation(),
@@ -934,6 +937,7 @@ pub fn Viewport() -> Element {
                         }
                     }
                 }
+            }
             }
 
             // Contrast & DPI calibration matrix
@@ -1485,7 +1489,12 @@ pub fn Viewport() -> Element {
             // Toast notification pill
             if let Some((is_err, msg)) = toast {
                 div {
-                    class: if is_err { "toast-pill is-error" } else { "toast-pill" },
+                    class: match (is_err, toast_raised) {
+                        (true, true) => "toast-pill is-error toast-raised",
+                        (true, false) => "toast-pill is-error",
+                        (false, true) => "toast-pill toast-raised",
+                        (false, false) => "toast-pill",
+                    },
                     "{msg}"
                 }
             }

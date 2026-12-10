@@ -71,20 +71,32 @@ impl StudioState {
             || !self.bodies.is_empty()
             || !self.history.doc.features().is_empty();
         let target_body = self.active_body_id();
-        let sketch_profile_count = self
+        let (sketch_profile_count, sketch_hole_count) = self
             .active_sketch
             .as_ref()
             .and_then(|(sk, _)| extract_profiles(sk).ok())
-            .map_or(0, |p| p.len());
+            .map_or((0, 0), |profiles| {
+                let holes: usize = profiles.iter().map(|ep| ep.profile.holes.len()).sum();
+                (profiles.len(), holes)
+            });
+        let sketch_profile_desc = if sketch_hole_count > 0 {
+            format!(
+                "{sketch_profile_count} profile{}, {sketch_hole_count} hole{}",
+                if sketch_profile_count == 1 { "" } else { "s" },
+                if sketch_hole_count == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{sketch_profile_count} closed profile{}",
+                if sketch_profile_count == 1 { "" } else { "s" }
+            )
+        };
         let selected_edges = self.scene.selection.selected_edges.len();
 
         let target_summary = match kind {
             FeatureBuilderKind::Extrude => {
                 if sketch_profile_count > 0 {
-                    format!(
-                        "Target: Active sketch ({sketch_profile_count} closed profile{})",
-                        if sketch_profile_count == 1 { "" } else { "s" }
-                    )
+                    format!("Target: Active sketch ({sketch_profile_desc})")
                 } else if has_body {
                     format!("Target: Body #{} (boss extrusion)", target_body.0)
                 } else {
@@ -96,9 +108,8 @@ impl StudioState {
                     "No body yet — sketch & extrude a solid first".to_string()
                 } else if sketch_profile_count > 0 {
                     format!(
-                        "Target: Body #{} · Active sketch ({sketch_profile_count} closed profile{})",
-                        target_body.0,
-                        if sketch_profile_count == 1 { "" } else { "s" }
+                        "Target: Body #{} · Active sketch ({sketch_profile_desc})",
+                        target_body.0
                     )
                 } else {
                     format!("Target: Body #{} (pocket cut)", target_body.0)
@@ -106,10 +117,7 @@ impl StudioState {
             }
             FeatureBuilderKind::Revolve => {
                 if sketch_profile_count > 0 {
-                    format!(
-                        "Target: Active sketch ({sketch_profile_count} closed profile{})",
-                        if sketch_profile_count == 1 { "" } else { "s" }
-                    )
+                    format!("Target: Active sketch ({sketch_profile_desc})")
                 } else {
                     "Target: New revolved solid".to_string()
                 }
@@ -237,11 +245,11 @@ impl StudioState {
             }
         };
 
+        let from_sketch = self.workspace == WorkspaceMode::Sketch;
         let has_body = !self.scene.bodies.is_empty()
             || !self.bodies.is_empty()
             || !self.history.doc.features().is_empty();
         let target_body = self.active_body_id();
-
         let fid = match builder.kind {
             FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut => {
                 let cut = builder.kind == FeatureBuilderKind::Cut;
@@ -331,9 +339,7 @@ impl StudioState {
                     self.sketch_scribble_points.clear();
                     self.workspace = WorkspaceMode::Part;
                     self.bump_sketch_revision();
-                    if !has_body {
-                        let _ = self.fit_all();
-                    }
+                    self.restore_3d_camera();
                     self.toast = Some((
                         false,
                         format!(
@@ -379,7 +385,7 @@ impl StudioState {
                     ]);
                     self.apply_cst_patch(patch, format!("Add {label}"))?;
                     self.workspace = WorkspaceMode::Part;
-                    let _ = self.fit_all();
+                    self.restore_3d_camera();
                     self.toast = Some((
                         false,
                         format!("Created {width_mm:.1}×{length_mm:.1}×{depth_mm:.1} mm solid"),
@@ -437,6 +443,9 @@ impl StudioState {
                         format!("Add {label}"),
                     )?;
                     self.workspace = WorkspaceMode::Part;
+                    if from_sketch {
+                        self.restore_3d_camera();
+                    }
                     self.toast = Some((false, format!("Added {label} ({depth_mm:.1} mm)")));
                     fid
                 }
@@ -506,9 +515,7 @@ impl StudioState {
                     self.sketch_scribble_points.clear();
                     self.workspace = WorkspaceMode::Part;
                     self.bump_sketch_revision();
-                    if !has_body {
-                        let _ = self.fit_all();
-                    }
+                    self.restore_3d_camera();
                     self.toast = Some((false, format!("Revolved sketch ({angle_deg:.1}°)")));
                     fid
                 } else {
@@ -567,8 +574,8 @@ impl StudioState {
                         format!("Add {label}"),
                     )?;
                     self.workspace = WorkspaceMode::Part;
-                    if !has_body {
-                        let _ = self.fit_all();
+                    if from_sketch || !has_body {
+                        self.restore_3d_camera();
                     }
                     self.toast = Some((
                         false,
@@ -1245,11 +1252,59 @@ fn encode_profile_to_cst_params(
             format!("[{:.4} mm, {:.4} mm]", center[0], center[1]),
         );
         params.insert("radius".to_string(), format!("{radius:.4} mm"));
-        return Ok(());
+    } else {
+        let pts = sample_loop_to_points(&profile.outer.segments);
+        if pts.len() < 3 {
+            return Err(AppError::Cli(
+                "Sketch profile has fewer than 3 distinct boundary vertices".to_string(),
+            ));
+        }
+        let serialized = pts
+            .iter()
+            .map(|p| format!("[{:.4} mm, {:.4} mm]", p[0], p[1]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        params.insert("points".to_string(), format!("[{serialized}]"));
     }
 
+    let mut hole_circles: Vec<String> = Vec::new();
+    let mut hole_polygons: Vec<String> = Vec::new();
+    for hole in &profile.holes {
+        if let [ProfileSegment2d::Circle { center, radius, .. }] = hole.segments.as_slice() {
+            hole_circles.push(format!(
+                "[{:.4} mm, {:.4} mm, {:.4} mm]",
+                center[0], center[1], radius
+            ));
+        } else {
+            let pts = sample_loop_to_points(&hole.segments);
+            if pts.len() >= 3 {
+                let serialized = pts
+                    .iter()
+                    .map(|p| format!("[{:.4} mm, {:.4} mm]", p[0], p[1]))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                hole_polygons.push(format!("[{serialized}]"));
+            }
+        }
+    }
+    if !hole_circles.is_empty() {
+        params.insert(
+            "hole_circles".to_string(),
+            format!("[{}]", hole_circles.join("; ")),
+        );
+    }
+    if !hole_polygons.is_empty() {
+        params.insert(
+            "hole_polygons".to_string(),
+            format!("[{}]", hole_polygons.join("; ")),
+        );
+    }
+    Ok(())
+}
+
+fn sample_loop_to_points(segments: &[ProfileSegment2d]) -> Vec<[f64; 2]> {
     let mut pts: Vec<[f64; 2]> = Vec::new();
-    for seg in &profile.outer.segments {
+    for seg in segments {
         match seg {
             ProfileSegment2d::Line { start, .. } => push_unique_pt2(&mut pts, *start),
             ProfileSegment2d::Arc {
@@ -1295,18 +1350,7 @@ fn encode_profile_to_cst_params(
             }
         }
     }
-    if pts.len() < 3 {
-        return Err(AppError::Cli(
-            "Sketch profile has fewer than 3 distinct boundary vertices".to_string(),
-        ));
-    }
-    let serialized = pts
-        .iter()
-        .map(|p| format!("[{:.4} mm, {:.4} mm]", p[0], p[1]))
-        .collect::<Vec<_>>()
-        .join(", ");
-    params.insert("points".to_string(), format!("[{serialized}]"));
-    Ok(())
+    pts
 }
 
 fn push_unique_pt2(pts: &mut Vec<[f64; 2]>, pt: [f64; 2]) {

@@ -227,8 +227,7 @@ pub fn Inspector() -> Element {
                         rsx! {
                             div { class: "inspector-card",
                                 div {
-                                    class: "field-label",
-                                    style: "margin-bottom: 6px; line-height: 1.35;",
+                                    class: "inspector-target-summary",
                                     "{fb.target_summary}"
                                 }
                                 div { class: "field-row",

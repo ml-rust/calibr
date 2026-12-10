@@ -1943,7 +1943,7 @@ pub fn build_drawing_sheet_render_from_eval(
             ),
         ],
         title_block,
-        bottom_inset_px: 0.0,
+        bottom_inset_px: 34.0,
     })
 }
 

@@ -281,37 +281,38 @@ impl CadIcon {
 pub fn BrandMark(#[props(default = 20)] size: u32) -> Element {
     let dim = format!("{size}");
     rsx! {
-        svg {
-            width: "{dim}",
-            height: "{dim}",
-            view_box: "0 0 24 24",
-            fill: "none",
-            xmlns: "http://www.w3.org/2000/svg",
-            polygon {
-                points: "12,2 21,7 21,17 12,22 3,17 3,7",
-                stroke: "var(--accent)",
+        span { class: "brand-mark",
+            svg {
+                width: "{dim}",
+                height: "{dim}",
+                view_box: "0 0 24 24",
+                fill: "none",
+                xmlns: "http://www.w3.org/2000/svg",
+                stroke: "currentColor",
                 stroke_width: "1.8",
+                stroke_linecap: "round",
                 stroke_linejoin: "round",
-            }
-            polyline {
-                points: "3,7 12,12 21,7",
-                stroke: "var(--accent)",
-                stroke_width: "1.6",
-                stroke_linejoin: "round",
-            }
-            line {
-                x1: "12",
-                y1: "12",
-                x2: "12",
-                y2: "22",
-                stroke: "var(--accent)",
-                stroke_width: "1.6",
-            }
-            circle {
-                cx: "12",
-                cy: "12",
-                r: "2.2",
-                fill: "var(--accent)",
+                polygon {
+                    points: "12,2 21,7 21,17 12,22 3,17 3,7",
+                }
+                polyline {
+                    points: "3,7 12,12 21,7",
+                    stroke_width: "1.6",
+                }
+                line {
+                    x1: "12",
+                    y1: "12",
+                    x2: "12",
+                    y2: "22",
+                    stroke_width: "1.6",
+                }
+                circle {
+                    cx: "12",
+                    cy: "12",
+                    r: "2.2",
+                    fill: "currentColor",
+                    stroke: "none",
+                }
             }
         }
     }

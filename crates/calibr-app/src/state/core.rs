@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use calibr::model::{BodyId, CstItem, FeatureId};
-use calibr::view::{ProjectionMode, ShadingMode, StandardView, ThemeMode};
+use calibr::view::{OrbitCamera, ProjectionMode, ShadingMode, StandardView, ThemeMode};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{ActivityPhase, ActorKind};
 
@@ -158,8 +158,34 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
+    /// Restores a 3D perspective isometric camera and fits visible bodies when present.
+    pub(super) fn restore_3d_camera(&mut self) {
+        if self.scene.bodies.is_empty() {
+            self.scene.camera = OrbitCamera::default();
+            self.snap_view(StandardView::Isometric);
+        } else {
+            self.scene.camera.projection = ProjectionMode::Perspective;
+            self.snap_view(StandardView::Isometric);
+            let _ = self.fit_all();
+        }
+        self.bump_scene_revision();
+    }
+
+    /// Frames a comfortable centered top-down orthographic view for a blank 2D sketch canvas.
+    pub(super) fn frame_blank_sketch_camera(&mut self) {
+        self.scene.camera.projection = ProjectionMode::Orthographic;
+        self.scene.camera.target = [30.0, 20.0, 0.0];
+        self.scene.camera.eye = [30.0, 20.0, 160.0];
+        self.scene.camera.up = [0.0, 1.0, 0.0];
+        self.scene.camera.ortho_half_height = 55.0;
+        self.scene.camera.near = 0.1;
+        self.scene.camera.far = 10_000.0;
+        self.bump_scene_revision();
+    }
+
     /// Switches active workspace mode (`Part`, `Surface`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, `Render`).
     pub fn set_workspace(&mut self, mode: WorkspaceMode) {
+        let prev_workspace = self.workspace;
         if mode != WorkspaceMode::Assembly
             && (self.exploded_view || self.inspector == InspectorPanel::ExplodedView)
         {
@@ -167,9 +193,41 @@ impl StudioState {
         }
         self.workspace = mode;
         self.active_tool = None;
-        if mode == WorkspaceMode::Sketch && self.active_sketch.is_none() {
-            let _ = self.ensure_active_sketch();
-            self.refresh_sketch_dof();
+        if mode == WorkspaceMode::Sketch {
+            if self.active_sketch.is_none() {
+                let _ = self.ensure_active_sketch();
+                self.refresh_sketch_dof();
+            }
+            if self.scene.bodies.is_empty()
+                && self
+                    .active_sketch
+                    .as_ref()
+                    .is_none_or(|(sk, _)| sk.segments.is_empty())
+            {
+                self.frame_blank_sketch_camera();
+            }
+        } else if prev_workspace == WorkspaceMode::Sketch
+            && matches!(
+                mode,
+                WorkspaceMode::Part
+                    | WorkspaceMode::Surface
+                    | WorkspaceMode::Assembly
+                    | WorkspaceMode::SheetMetal
+                    | WorkspaceMode::Sim
+                    | WorkspaceMode::Inspect
+                    | WorkspaceMode::Render
+            )
+        {
+            self.restore_3d_camera();
+        }
+        if mode == WorkspaceMode::Drawing {
+            if self.scene.drawing_sheet.is_none() && !self.history.doc.features().is_empty() {
+                let _ = self.rebuild_drawing_sheet(false, true, true);
+            } else if self.scene.drawing_sheet.is_some() {
+                self.bump_scene_revision();
+            }
+        } else if prev_workspace == WorkspaceMode::Drawing {
+            self.bump_scene_revision();
         }
         if mode == WorkspaceMode::Render {
             self.inspector = InspectorPanel::RenderStudio;
@@ -242,11 +300,9 @@ impl StudioState {
     #[must_use]
     pub const fn is_drafting_bar_visible(&self) -> bool {
         !self.zen_mode
+            && !matches!(self.workspace, WorkspaceMode::Drawing)
             && (matches!(self.active_profile, WorkspaceProfile::Drafting2d)
-                || matches!(
-                    self.workspace,
-                    WorkspaceMode::Sketch | WorkspaceMode::Drawing
-                ))
+                || matches!(self.workspace, WorkspaceMode::Sketch))
     }
 
     pub(super) fn next_feature_id(&self) -> FeatureId {

@@ -6,7 +6,7 @@ use dioxus_native::prelude::*;
 
 use crate::components::icons::CadIconSvg;
 use crate::document::compute_scene_mass_props;
-use crate::state::StudioState;
+use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, bridge_render_ms};
 
 fn nav_preset_label(preset: NavPreset) -> String {
@@ -52,6 +52,8 @@ pub fn StatusBar() -> Element {
         features,
         unit_label,
         dof_label,
+        workspace,
+        active_profile,
         nav_preset,
         selection_label,
         state_render_ms,
@@ -75,6 +77,8 @@ pub fn StatusBar() -> Element {
             app.features.clone(),
             app.unit_label.clone(),
             app.sketch_dof_label.clone(),
+            app.workspace,
+            app.active_profile,
             app.nav_preset,
             app.selection_label.clone(),
             app.last_render_ms,
@@ -84,6 +88,11 @@ pub fn StatusBar() -> Element {
             app.ortho_enabled,
         )
     };
+    let show_dof_chip = !dof_label.is_empty()
+        && (!dof_label.contains("Sketch DOF")
+            || workspace == WorkspaceMode::Sketch
+            || (active_profile == WorkspaceProfile::Drafting2d
+                && workspace != WorkspaceMode::Drawing));
 
     let render_time_label = bridge_render_ms(&bridge.read())
         .or(state_render_ms)
@@ -104,7 +113,9 @@ pub fn StatusBar() -> Element {
         footer { class: "status-bar",
             div { class: "status-left",
                 span { class: "status-chip mono", "{unit_label}" }
-                span { class: "status-chip", "{dof_label}" }
+                if show_dof_chip {
+                    span { class: "status-chip", "{dof_label}" }
+                }
                 button {
                     class: if osnap_enabled {
                         "status-chip status-toggle active mono"

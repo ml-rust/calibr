@@ -1,7 +1,7 @@
 //! Start hub samples, tutorials, and `StudioState` start-hub actions.
 
 use calibr::model::CstDocument;
-use calibr::view::ThemeMode;
+use calibr::view::{OrbitCamera, ProjectionMode, StandardView, ThemeMode};
 
 use super::{InspectorPanel, SimSetupState, StudioState, WorkspaceMode};
 use crate::document::CommandHistory;
@@ -338,7 +338,7 @@ impl StudioState {
     /// Creates an interactive launch [`StudioState`] with the Start Hub overlay visible.
     #[must_use]
     pub fn with_start_hub() -> Self {
-        let mut state = crate::scenes::default_launch_state();
+        let mut state = Self::blank();
         state.show_start_hub = true;
         let settings = UserSettings::load_default();
         if !settings.studio.dark_theme {
@@ -372,7 +372,7 @@ impl StudioState {
         self.recent_files.truncate(8);
     }
 
-    /// Creates a clean starter document configured for `mode` and dismisses the Start Hub.
+    /// Creates a clean blank document configured for `mode` and dismisses the Start Hub.
     pub fn create_new_document_for_mode(&mut self, mode: WorkspaceMode) {
         self.close_explode_panel();
         self.explode_steps.clear();
@@ -381,73 +381,51 @@ impl StudioState {
         self.isolated_body = None;
         self.isolated_instance = None;
         self.pre_isolation_visibility.clear();
+        self.collapsed_bodies.clear();
         self.workspace = mode;
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
         self.mesh_bodies.clear();
         self.converted_brep_bodies.clear();
         self.active_sketch = None;
+        self.active_measures.clear();
+        self.world_triad_anchor = None;
+        self.world_callouts.clear();
+        self.colored_callouts.clear();
+        self.witness_lines.clear();
+        self.mass_summary = None;
+        self.active_gizmo_handles.clear();
+        self.active_gizmo_drag = None;
+        self.sketch_draw_anchor = None;
+        self.sketch_scribble_points.clear();
         self.scene.scalar_legend = None;
         self.scene.drawing_sheet = None;
         self.overlay_3d_lines.clear();
 
-        let (title, doc) = match mode {
-            WorkspaceMode::SheetMetal => {
-                let src = concat!(
-                    "calibr 1\n",
-                    "units mm\n",
-                    "lifecycle in_work\n",
-                    "param thickness = 2 mm\n",
-                    "param k_factor = 0.44\n",
-                    "body 1 \"Base Flange\"\n",
-                    "feature 1 sheet_base_flange \"Base Flange\" body=1 {\n",
-                    "    width = 100 mm\n",
-                    "    depth = 60 mm\n",
-                    "    thickness = 2 mm\n",
-                    "    k_factor = 0.44\n",
-                    "}\n",
-                );
-                let parsed = CstDocument::parse(src)
-                    .unwrap_or_else(|_| crate::document::default_cst_document());
-                ("untitled_sheet.calibr", parsed)
-            }
-            WorkspaceMode::Assembly => (
-                "untitled_assembly.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Drawing => (
-                "untitled_drawing.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Surface => (
-                "untitled_surface.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Inspect => (
-                "untitled_mesh.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Sketch => (
-                "untitled_sketch.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Sim => (
-                "untitled_sim.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Part => (
-                "untitled_part.calibr",
-                crate::document::default_cst_document(),
-            ),
-            WorkspaceMode::Render => (
-                "untitled_render.calibr",
-                crate::document::default_cst_document(),
-            ),
+        let title = match mode {
+            WorkspaceMode::SheetMetal => "untitled_sheet.calibr",
+            WorkspaceMode::Assembly => "untitled_assembly.calibr",
+            WorkspaceMode::Drawing => "untitled_drawing.calibr",
+            WorkspaceMode::Surface => "untitled_surface.calibr",
+            WorkspaceMode::Inspect => "untitled_mesh.calibr",
+            WorkspaceMode::Sketch => "untitled_sketch.calibr",
+            WorkspaceMode::Sim => "untitled_sim.calibr",
+            WorkspaceMode::Part => "untitled_part.calibr",
+            WorkspaceMode::Render => "untitled_render.calibr",
         };
 
         self.doc_title = title.to_string();
-        self.set_cst_document(doc);
-        let _ = self.fit_all();
+        self.set_cst_document(crate::document::blank_cst_document());
+        self.scene.camera = OrbitCamera::default();
+        if mode == WorkspaceMode::Sketch {
+            let _ = self.ensure_active_sketch();
+            self.refresh_sketch_dof();
+            self.scene.camera.projection = ProjectionMode::Orthographic;
+            self.snap_view(StandardView::Top);
+        } else {
+            let _ = self.fit_all();
+            self.bump_scene_revision();
+        }
         self.show_start_hub = false;
         self.toast = Some((false, format!("Created new {} document", mode.label())));
     }

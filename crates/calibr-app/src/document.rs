@@ -415,6 +415,14 @@ pub fn open_session_model_store() -> Option<Arc<ModelStore>> {
     ModelStore::open(&path).ok().map(Arc::new)
 }
 
+/// Constructs a valid empty `.calibr` [`CstDocument`] in millimetres with no features, bodies,
+/// or parameters.
+#[must_use]
+pub fn blank_cst_document() -> CstDocument {
+    let src = "calibr 1\nunits mm\nlifecycle in_work\n";
+    CstDocument::parse(src).unwrap_or_else(|_| CstDocument::new(Unit::Mm))
+}
+
 /// Constructs a minimal valid editable `.calibr` [`CstDocument`] with a live parametric box body
 /// and a real 3-entry `FamilyTable` (`Standard`, `Heavy-Duty`, `Lightweight`).
 #[must_use]

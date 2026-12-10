@@ -382,9 +382,25 @@ impl StudioState {
         self.sync_configs_from_doc();
         self.last_eval = None;
         self.last_eval_digest = None;
-        self.sync_params_from_history();
+        self.params = self.history.extract_param_rows();
         if !self.history.doc.features().is_empty() && self.evaluate_and_sync_scene().is_ok() {
             return;
+        }
+        if self.history.doc.features().is_empty() {
+            self.scene.bodies.clear();
+            self.scene.selection.selected_bodies.clear();
+            self.scene.selection.selected_faces.clear();
+            self.scene.selection.selected_edges.clear();
+            self.exploded_offsets.clear();
+            self.exploded_base_positions.clear();
+            self.kinematic_base_meshes.clear();
+            self.bodies.clear();
+            self.features.clear();
+            self.hole_bodies.clear();
+            self.rollback_index = None;
+            self.mass_summary = None;
+            self.selection_label = "0 selected".to_string();
+            self.sketch_dof_label = "Manifold Ready".to_string();
         }
         self.bump_geometry_revision();
     }

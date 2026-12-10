@@ -333,3 +333,65 @@ fn open_file_async_imports_stl_in_background_and_guards_reentrancy() -> Result<(
     assert_eq!(state.doc_title, "async_box.stl");
     Ok(())
 }
+
+#[test]
+fn with_start_hub_starts_with_true_blank_document() {
+    let state = StudioState::with_start_hub();
+    assert!(state.show_start_hub);
+    assert_eq!(state.doc_title, "untitled.calibr");
+    assert!(state.bodies.is_empty());
+    assert!(state.scene.bodies.is_empty());
+    assert!(state.features.is_empty());
+    assert!(state.params.is_empty());
+    assert!(state.history.doc.features().is_empty());
+    assert!(state.last_eval.is_none());
+}
+
+#[test]
+fn create_new_document_for_mode_produces_blank_document_for_every_mode() -> Result<(), AppError> {
+    let mut state = StudioState::with_start_hub();
+    state.open_sample("mounting-bracket")?;
+    assert!(!state.scene.bodies.is_empty());
+    assert!(!state.features.is_empty());
+
+    for mode in WorkspaceMode::ALL {
+        state.create_new_document_for_mode(mode);
+        assert!(!state.show_start_hub);
+        assert_eq!(state.workspace, mode);
+        assert!(
+            state.doc_title.starts_with("untitled_") && state.doc_title.ends_with(".calibr"),
+            "expected untitled_*.calibr title for {mode:?}, got {}",
+            state.doc_title
+        );
+        assert!(state.bodies.is_empty(), "expected 0 body rows for {mode:?}");
+        assert!(
+            state.scene.bodies.is_empty(),
+            "expected 0 scene bodies for {mode:?}"
+        );
+        assert!(
+            state.features.is_empty(),
+            "expected 0 feature rows for {mode:?}"
+        );
+        assert!(
+            state.params.is_empty(),
+            "expected 0 param rows for {mode:?}"
+        );
+        assert!(state.history.doc.features().is_empty());
+        if mode == WorkspaceMode::Sketch {
+            assert!(
+                state.active_sketch.is_some(),
+                "expected WorkspaceMode::Sketch to initialize active_sketch"
+            );
+            assert_eq!(
+                state.scene.camera.projection,
+                calibr::view::ProjectionMode::Orthographic
+            );
+        } else {
+            assert!(
+                state.active_sketch.is_none(),
+                "expected non-sketch mode {mode:?} to leave active_sketch empty"
+            );
+        }
+    }
+    Ok(())
+}

@@ -166,6 +166,9 @@ impl StudioState {
                 })
                 .collect();
             self.rollback_index = next_rollback_idx;
+        } else {
+            self.features.clear();
+            self.rollback_index = None;
         }
 
         self.last_eval_digest = Some(eval.digest);

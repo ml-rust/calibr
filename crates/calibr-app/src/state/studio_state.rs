@@ -417,3 +417,21 @@ impl Default for StudioState {
         }
     }
 }
+
+impl StudioState {
+    /// Creates a clean blank [`StudioState`] with no features, no bodies, no parameters,
+    /// an empty `.calibr` document, `"untitled.calibr"` title, and a default isometric camera.
+    #[must_use]
+    pub fn blank() -> Self {
+        let blank_doc = crate::document::blank_cst_document();
+        Self {
+            doc_title: "untitled.calibr".to_string(),
+            configs: vec!["Default".to_string()],
+            active_config: "Default".to_string(),
+            active_config_id: None,
+            baseline_doc: blank_doc.clone(),
+            history: CommandHistory::new(blank_doc, crate::document::DEFAULT_UNDO_CAPACITY),
+            ..Self::default()
+        }
+    }
+}

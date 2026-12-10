@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
 ### Added
 
 - `CAM`: toolpaths are checked for shank and holder collisions on 3-axis, 3+2, and 5-axis moves, and G-code is linted for unsafe rapids, missing spindle start, and missing retracts before you send it to a machine.
@@ -16,24 +18,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `installers`: Linux releases now come as an AppImage that runs on most distributions and a Flatpak bundle. Download the one that fits your system from the release page.
 - `installers`: every release lists a SHA-256 checksum for each file, and GitHub can confirm the files were built by this repository. Check your download with the commands in the README before installing.
 - `installers`: macOS and Windows downloads are signed by the publisher when a signing certificate is available. Files without a signature carry `-unsigned` in the name; see the README for how to open them the first time.
+- `simulation`: Static solves can use an incomplete Cholesky (IC(0)) preconditioner, and large modal solves are equilibrated for stiff and soft regions. Pick IC(0) when Jacobi converges slowly.
+- `benchmarks`: An end-to-end impeller benchmark covers modelling, meshing, simulation, toolpaths and drawings, and screenshots can render benchmark views. Run `calibr-bench` to reproduce the published numbers.
+
+### Changed
+
+- `collision`: Viewer picking, assembly clearance and interference, and multibody contact now use the shared `cadr` 0.6.5 collision and spatial-index queries. No action needed.
+- `simulation`: static, modal, buckling, thermal, orthotropic, thermo-mechanical, nonlinear plasticity, elasto-plastic, contact, multi-body contact, bolt preload, beam and shell, and immersed (finite cell) analyses now run on the femr 0.6 solvers. Contact and bolt preload results now report the real support reaction forces instead of zeros, and beam and shell results report the equilibrium residual in SI units; other results are unchanged. No action needed.
 
 ### Fixed
 
 - `installers`: the macOS app and the Windows installer show the Calibr icon, and the Windows installer lists its version in file properties.
 - `installers`: Linux downloads run on Ubuntu 22.04 and other distributions of the same age, not only the newest ones. Use the `.deb`, `.tar.gz`, or AppImage on those systems.
 - `installers`: the Linux `.deb` package now also suggests the Vulkan drivers Calibr needs for graphics. Nothing to do if your graphics already work.
-
-### Changed
-
-- `deps`: upgrade `cadr` to `0.6.5`; viewer picking, assembly clearance and multibody contact share its collision and spatial-index queries. No action needed.
-
-### Fixed
-
 - `assembly`: clearance between parts whose meshes pass through each other now reads 0. No action needed.
-
-### Changed
-
-- `simulation`: static, modal, buckling, thermal, orthotropic, thermo-mechanical, nonlinear plasticity, elasto-plastic, contact, multi-body contact, bolt preload, beam and shell, and immersed (finite cell) analyses now run on the femr 0.6 solvers. Contact and bolt preload results now report the real support reaction forces instead of zeros, and beam and shell results report the equilibrium residual in SI units; other results are unchanged. No action needed.
+- `meshing`: Volume meshing runs in parallel and removes sliver elements, so meshes are faster to build and give steadier results. Remesh to pick this up.
+- `assembly`: Interference checks skip parts that are clearly apart, so large assemblies check much faster. No action needed.
+- `modeling`: Closed NURBS curves keep their seam tangent, so features on lofted and revolved bodies no longer break at the seam. Rebuild models that failed this way.
 
 ## [0.9.0] - 2026-12-09
 

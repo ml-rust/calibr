@@ -1072,6 +1072,216 @@ impl KernelSolid {
         Ok(faces.len() <= 1)
     }
 
+    /// Returns `true` when `edge_id` is a non-seam manifold edge of [`Self::solid`] whose
+    /// adjacent face normals meet at a sharp (non-tangent) dihedral angle.
+    ///
+    /// Smooth/tangent edges (where `||n1 x n2|| <= 1e-6`), seam edges, and degenerate edges
+    /// return `false`.
+    pub fn is_sharp_edge(&self, edge_id: EdgeId) -> Result<bool, FeatureError> {
+        let solid_faces: BTreeSet<FaceId> = self.face_ids().into_iter().collect();
+        Ok(self.classify_sharp_edge(edge_id, &solid_faces)?.is_some())
+    }
+
+    /// Returns all kernel-blendable sharp edges belonging to [`Self::solid`] in deterministic
+    /// order, skipping smooth/tangent edges, periodic seams, open partial arcs on tangent
+    /// blends, and straight `Plane-Plane` edges whose endpoints violate `cadr::brep`'s planar
+    /// cap / full-corner vertex preconditions (non-planar cap faces, mixed convexity, or
+    /// partial `1 < k < valence` miter vertices).
+    pub fn sharp_edge_ids(&self) -> Result<Vec<EdgeId>, FeatureError> {
+        let solid_faces: BTreeSet<FaceId> = self.face_ids().into_iter().collect();
+        let adj = collect_adjacency(self)?;
+        let edge_ids = self.edge_ids();
+
+        let mut sharp_info: BTreeMap<EdgeId, (FaceId, FaceId, bool)> = BTreeMap::new();
+        for &eid in &edge_ids {
+            if let Some(info) = self.classify_sharp_edge(eid, &solid_faces)? {
+                sharp_info.insert(eid, info);
+            }
+        }
+
+        let mut closed_rings: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut pp_candidates: BTreeSet<EdgeId> = BTreeSet::new();
+        let mut pp_endpoints: BTreeMap<EdgeId, (VertexId, VertexId)> = BTreeMap::new();
+
+        for &eid in &edge_ids {
+            let Some(&(f1_id, f2_id, is_convex)) = sharp_info.get(&eid) else {
+                continue;
+            };
+            let e = self
+                .model
+                .edges
+                .get(eid)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {eid:?}")))?;
+            let f1 = self
+                .model
+                .faces
+                .get(f1_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {f1_id:?}")))?;
+            let f2 = self
+                .model
+                .faces
+                .get(f2_id)
+                .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {f2_id:?}")))?;
+
+            // Closed full circular Plane-Cylinder rings (e.g., orthogonal bore or cylinder cap
+            // edges) have no endpoint cap faces and take the exact analytic torus / ruled-cone path.
+            if e.start == e.end
+                && matches!(e.curve, Curve::Circle { .. })
+                && ((e.t_range.1 - e.t_range.0) - TAU).abs() <= 1e-4
+                && is_orthogonal_plane_cylinder(&f1.surface, &f2.surface)
+            {
+                closed_rings.insert(eid);
+                continue;
+            }
+
+            // Straight Plane-Plane edges require planar cap faces at both endpoints (otherwise
+            // `cadr::brep` planar fillet/chamfer cap trimming fails `intersect_line_plane`) and
+            // uniform convexity across incident sharp edges at both endpoints.
+            if f1.surface.kind() == SurfaceKind::Plane
+                && f2.surface.kind() == SurfaceKind::Plane
+                && matches!(e.curve, Curve::Line { .. })
+                && self.endpoints_planar_and_uniform_convexity(
+                    e.start,
+                    e.end,
+                    is_convex,
+                    &adj,
+                    &sharp_info,
+                )?
+            {
+                pp_candidates.insert(eid);
+                pp_endpoints.insert(eid, (e.start, e.end));
+            }
+        }
+
+        // Prune partial-blend vertices (`1 < k < valence`) where `cadr::brep`'s 2-of-3 miter
+        // branch trims the untouched cap face with an unattached cylinder circle (OpenShell).
+        // Every surviving vertex has either `k == 1` (single-edge planar cap) or `k == valence`
+        // (full corner sphere / 3-way chamfer corner).
+        prune_partial_blend_vertices(&mut pp_candidates, &pp_endpoints, &adj);
+
+        let out = edge_ids
+            .into_iter()
+            .filter(|eid| closed_rings.contains(eid) || pp_candidates.contains(eid))
+            .collect();
+        Ok(out)
+    }
+
+    fn classify_sharp_edge(
+        &self,
+        edge_id: EdgeId,
+        solid_faces: &BTreeSet<FaceId>,
+    ) -> Result<Option<(FaceId, FaceId, bool)>, FeatureError> {
+        let mut adj_faces: Vec<(FaceId, bool)> = Vec::with_capacity(2);
+        for ce_id in self.model.edge_coedges(edge_id)? {
+            let ce =
+                self.model.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+            let lp = self.model.loops.get(ce.face_loop).ok_or_else(|| {
+                BrepError::InvalidEntityId(format!("missing loop {:?}", ce.face_loop))
+            })?;
+            if solid_faces.contains(&lp.face) {
+                adj_faces.push((lp.face, ce.sense));
+            }
+        }
+        let &[(f1_id, sense1), (f2_id, _)] = adj_faces.as_slice() else {
+            return Ok(None);
+        };
+        if f1_id == f2_id {
+            return Ok(None);
+        }
+
+        let e = self
+            .model
+            .edges
+            .get(edge_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {edge_id:?}")))?;
+        let (t0, t1) = e.t_range;
+        if !t0.is_finite() || !t1.is_finite() || t1 <= t0 + 1e-12 {
+            return Ok(None);
+        }
+        let t_mid = 0.5 * (t0 + t1);
+        let p_mid = e.curve.try_eval(t_mid)?;
+        let p_start = self
+            .model
+            .vertices
+            .get(e.start)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {:?}", e.start)))?
+            .point;
+        let p_end = self
+            .model
+            .vertices
+            .get(e.end)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing vertex {:?}", e.end)))?
+            .point;
+        if norm3(sub3(p_start, p_mid)) + norm3(sub3(p_mid, p_end)) <= 1e-12 {
+            return Ok(None);
+        }
+
+        let f1 = self
+            .model
+            .faces
+            .get(f1_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {f1_id:?}")))?;
+        let f2 = self
+            .model
+            .faces
+            .get(f2_id)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {f2_id:?}")))?;
+
+        let (u1, v1) = f1.surface.uv_project(p_mid)?;
+        let (u2, v2) = f2.surface.uv_project(p_mid)?;
+        let (u1, v1) = clamp_surface_uv(&f1.surface, u1, v1);
+        let (u2, v2) = clamp_surface_uv(&f2.surface, u2, v2);
+        let raw_n1 = f1.surface.try_normal(u1, v1)?;
+        let raw_n2 = f2.surface.try_normal(u2, v2)?;
+        let n1 = if f1.sense { raw_n1 } else { neg3(raw_n1) };
+        let n2 = if f2.sense { raw_n2 } else { neg3(raw_n2) };
+
+        let c = cross3(n1, n2);
+        if norm3(c) <= 1e-6 {
+            return Ok(None);
+        }
+        let t_e = e.curve.tangent(t_mid)?;
+        let dir1 = if sense1 { t_e } else { neg3(t_e) };
+        let is_convex = dot3(c, dir1) > 0.0;
+        Ok(Some((f1_id, f2_id, is_convex)))
+    }
+
+    fn endpoints_planar_and_uniform_convexity(
+        &self,
+        start: VertexId,
+        end: VertexId,
+        is_convex: bool,
+        adj: &SolidAdjacency,
+        sharp_info: &BTreeMap<EdgeId, (FaceId, FaceId, bool)>,
+    ) -> Result<bool, FeatureError> {
+        for vid in [start, end] {
+            let Some(v_faces) = adj.vertex_faces.get(&vid) else {
+                return Ok(false);
+            };
+            for &vf_id in v_faces {
+                let vf =
+                    self.model.faces.get(vf_id).ok_or_else(|| {
+                        BrepError::InvalidEntityId(format!("missing face {vf_id:?}"))
+                    })?;
+                if vf.surface.kind() != SurfaceKind::Plane {
+                    return Ok(false);
+                }
+            }
+            if let Some(v_edges) = adj.vertex_edges.get(&vid) {
+                for ve_id in v_edges {
+                    if let Some(&(_, _, other_convex)) = sharp_info.get(ve_id)
+                        && other_convex != is_convex
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Returns `true` when `edge_id` is a strictly concave edge shared by two distinct faces of [`Self::solid`].
     pub fn is_edge_concave(&self, edge_id: EdgeId) -> Result<bool, FeatureError> {
         let solid_faces: BTreeSet<FaceId> = self.face_ids().into_iter().collect();
@@ -2321,6 +2531,67 @@ fn collect_adjacency(solid: &KernelSolid) -> Result<SolidAdjacency, FeatureError
         vertex_edges,
         vertex_faces,
     })
+}
+
+fn is_orthogonal_plane_cylinder(s1: &Surface, s2: &Surface) -> bool {
+    match (s1, s2) {
+        (Surface::Plane { normal, .. }, Surface::Cylinder { axis, .. })
+        | (Surface::Cylinder { axis, .. }, Surface::Plane { normal, .. }) => {
+            dot3(*normal, *axis).abs() > 1.0 - 1e-8
+        }
+        _ => false,
+    }
+}
+
+fn prune_partial_blend_vertices(
+    pp_candidates: &mut BTreeSet<EdgeId>,
+    pp_endpoints: &BTreeMap<EdgeId, (VertexId, VertexId)>,
+    adj: &SolidAdjacency,
+) {
+    loop {
+        let mut bad_verts: BTreeSet<VertexId> = BTreeSet::new();
+        let mut vert_selected_deg: BTreeMap<VertexId, usize> = BTreeMap::new();
+        for (&vid, v_edges) in &adj.vertex_edges {
+            let k = v_edges.iter().filter(|e| pp_candidates.contains(e)).count();
+            vert_selected_deg.insert(vid, k);
+            if k > 1 && k < v_edges.len() {
+                bad_verts.insert(vid);
+            }
+        }
+        if bad_verts.is_empty() {
+            break;
+        }
+
+        // Deterministically pick one edge to drop: prefer edges whose BOTH endpoints are
+        // partial-blend violations (preserving intact `k == valence` corners), then edges whose
+        // other endpoint has `k <= 1`, breaking ties by `EdgeId`.
+        let mut drop_choice: Option<(u8, EdgeId)> = None;
+        for &eid in pp_candidates.iter() {
+            let Some(&(va, vb)) = pp_endpoints.get(&eid) else {
+                continue;
+            };
+            let a_bad = bad_verts.contains(&va);
+            let b_bad = bad_verts.contains(&vb);
+            if !a_bad && !b_bad {
+                continue;
+            }
+            let priority = if a_bad && b_bad {
+                0_u8
+            } else {
+                let other_v = if a_bad { vb } else { va };
+                let other_k = vert_selected_deg.get(&other_v).copied().unwrap_or(0);
+                if other_k <= 1 { 1_u8 } else { 2_u8 }
+            };
+            if drop_choice.is_none_or(|(best_p, best_e)| (priority, eid) < (best_p, best_e)) {
+                drop_choice = Some((priority, eid));
+            }
+        }
+        if let Some((_, drop_eid)) = drop_choice {
+            pp_candidates.remove(&drop_eid);
+        } else {
+            break;
+        }
+    }
 }
 
 fn build_transform_history(

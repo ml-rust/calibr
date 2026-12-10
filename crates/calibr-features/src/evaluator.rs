@@ -3501,6 +3501,15 @@ fn resolve_edge_selection(
             }
             Ok(edges)
         }
+        EdgeSelection::SharpEdges => {
+            let edges = solid.sharp_edge_ids()?;
+            if edges.is_empty() {
+                return Err(FeatureError::NonManifold(format!(
+                    "target solid for feature {fid} has no sharp non-seam edges"
+                )));
+            }
+            Ok(edges)
+        }
         EdgeSelection::NearPoints(pts) => {
             let edges = solid.matching_edges_near(pts)?;
             if edges.is_empty() {
@@ -4461,6 +4470,96 @@ mod tests {
             rel_err < 0.01,
             "path_sketches sweep volume rel_err={rel_err} (got {}, expected {expected_pipe_vol})",
             pipe.mass.volume
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sharp_edges_fillet_and_chamfer_skip_smooth_tangent_edges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Body 1: box with a pre-existing corner fillet (introducing smooth/tangent vertical
+        // cylinder-to-plane edges) followed by `edges = "sharp"` fillet.
+        // Body 2: box with a pre-existing corner fillet followed by `edges = "sharp"` chamfer.
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"FilletedBlock\"\n",
+            "body 2 \"ChamferedBlock\"\n",
+            "feature 1 box \"BaseA\" body=1 {\n",
+            "    width = 40 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 2 fillet \"CornerRoundA\" body=1 deps=1 {\n",
+            "    radius = 4 mm\n",
+            "    edges = near:[40 mm, 0 mm, 10 mm] | [40 mm, 30 mm, 10 mm]\n",
+            "    edge_tol = 1 mm\n",
+            "}\n",
+            "feature 3 fillet \"SharpAllA\" body=1 deps=2 {\n",
+            "    radius = 1 mm\n",
+            "    edges = \"sharp\"\n",
+            "}\n",
+            "feature 4 box \"BaseB\" body=2 {\n",
+            "    width = 40 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 5 fillet \"CornerRoundB\" body=2 deps=4 {\n",
+            "    radius = 4 mm\n",
+            "    edges = near:[40 mm, 0 mm, 10 mm] | [40 mm, 30 mm, 10 mm]\n",
+            "    edge_tol = 1 mm\n",
+            "}\n",
+            "feature 6 chamfer \"SharpAllB\" body=2 deps=5 {\n",
+            "    distance = 1 mm\n",
+            "    edges = \"sharp\"\n",
+            "}\n",
+        );
+
+        let doc = CstDocument::parse(src)?;
+        let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+
+        let b1 = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+        let topo1 = b1.solid.model.check_manifold_and_euler(b1.solid.solid)?;
+        assert_eq!(topo1.euler_characteristic, 2);
+        assert!(b1.mass.volume > 0.0 && b1.mass.volume < 40.0 * 30.0 * 20.0);
+
+        let b2 = eval.bodies.get(&BodyId(2)).ok_or("missing body 2")?;
+        let topo2 = b2.solid.model.check_manifold_and_euler(b2.solid.solid)?;
+        assert_eq!(topo2.euler_characteristic, 2);
+        assert!(b2.mass.volume > 0.0 && b2.mass.volume < 40.0 * 30.0 * 20.0);
+
+        // Confirm `edges = "all"` on a previously filleted body still rejects smooth/tangent edges,
+        // proving `edges = "sharp"` genuinely filters them out.
+        let fail_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"FilletedBlock\"\n",
+            "feature 1 box \"BaseA\" body=1 {\n",
+            "    width = 40 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 2 fillet \"CornerRoundA\" body=1 deps=1 {\n",
+            "    radius = 4 mm\n",
+            "    edges = near:[40 mm, 0 mm, 10 mm]\n",
+            "    edge_tol = 1 mm\n",
+            "}\n",
+            "feature 3 fillet \"AllEdgesFail\" body=1 deps=2 {\n",
+            "    radius = 1 mm\n",
+            "    edges = \"all\"\n",
+            "}\n",
+        );
+        let fail_doc = CstDocument::parse(fail_src)?;
+        assert!(
+            evaluate_document(
+                &fail_doc,
+                None,
+                &BTreeMap::new(),
+                &EvaluatorConfig::default()
+            )
+            .is_err()
         );
         Ok(())
     }

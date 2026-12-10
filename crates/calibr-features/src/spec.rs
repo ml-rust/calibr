@@ -438,6 +438,8 @@ pub enum EdgeSelection {
     Anchors(Vec<EntityAnchor>),
     /// Select all edges on the target solid in deterministic order.
     AllEdges,
+    /// Select all non-seam sharp edges on the target solid, skipping smooth/tangent edges.
+    SharpEdges,
     /// Select edges whose midpoint or curve lies within `tolerance_mm` of target 3D points.
     NearPoints(Vec<([f64; 3], f64)>),
     /// Selects live non-seam edges whose provenance origin matches `feature_id`.
@@ -4359,6 +4361,9 @@ fn parse_edge_selection(
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("all") {
         return Ok(EdgeSelection::AllEdges);
+    }
+    if trimmed.eq_ignore_ascii_case("sharp") {
+        return Ok(EdgeSelection::SharpEdges);
     }
 
     if let Some(origin_body) = trimmed.strip_prefix("origin:") {

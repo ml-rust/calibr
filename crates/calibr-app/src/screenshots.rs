@@ -354,11 +354,14 @@ pub fn font_override_css() -> Option<String> {
     ))
 }
 
-/// Builds a Parley [`blitz_dom::FontContext`] preloaded with bundled Geist (400/500/600/700)
-/// and JetBrains Mono, or custom UI weights (`400.ttf`, `500.ttf`, `600.ttf`, `700.ttf`) when
-/// `CALIBR_FONT_DIR` is set.
+/// Builds a Parley [`blitz_dom::FontContext`] preloaded with Blitz's `BULLET_FONT`, bundled Geist
+/// (400/500/600/700), and JetBrains Mono, or custom UI weights (`400.ttf`, `500.ttf`, `600.ttf`,
+/// `700.ttf`) when `CALIBR_FONT_DIR` is set.
 pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
     let mut font_ctx = blitz_dom::FontContext::new();
+    font_ctx
+        .collection
+        .register_fonts(peniko::Blob::new(Arc::new(blitz_dom::BULLET_FONT)), None);
     let mut loaded_custom = false;
 
     if let Ok(dir) = std::env::var("CALIBR_FONT_DIR") {
@@ -520,7 +523,10 @@ fn unpremultiply_rgba8(rgba: &mut [u8]) {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{SHOWCASE_FEATURES, render_state_png, render_state_rgba8, showcase_shots};
+    use super::{
+        SHOWCASE_FEATURES, build_bundled_font_ctx, render_state_png, render_state_rgba8,
+        showcase_shots,
+    };
     use crate::error::AppError;
     use crate::scenes::all_shots;
     use calibr::view::ThemeMode;
@@ -608,5 +614,19 @@ mod tests {
         assert_eq!(dark_slugs, light_slugs);
         assert_eq!(dark_slugs.len(), 18);
         Ok(())
+    }
+
+    #[test]
+    fn build_bundled_font_ctx_registers_bundled_and_bullet_fonts() {
+        let mut font_ctx = build_bundled_font_ctx();
+        let family_count = font_ctx.collection.family_names().count();
+        assert!(
+            family_count >= 2,
+            "expected bundled UI + mono + bullet fonts to register, got {family_count} families"
+        );
+        assert!(
+            font_ctx.collection.family_id("JetBrains Mono").is_some(),
+            "expected JetBrains Mono to be registered in bundled FontContext"
+        );
     }
 }

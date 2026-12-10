@@ -2,13 +2,15 @@
 
 use std::sync::{Arc, OnceLock};
 
-use calibr_app::{DetachedAssistantRoot, InitialStudioState, StudioRoot, StudioState};
+use calibr_app::{
+    DetachedAssistantRoot, InitialStudioState, StudioRoot, StudioState, build_bundled_font_ctx,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_app::{is_automation_enabled, start_automation_server};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::ActivityBus;
 use dioxus_native::prelude::*;
-use dioxus_native::{LogicalSize, WindowAttributes, launch_cfg};
+use dioxus_native::{Config, LogicalSize, WindowAttributes, launch_cfg};
 
 static DETACHED_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
@@ -77,11 +79,10 @@ fn main() {
             .with_surface_size(LogicalSize::new(440.0, 700.0))
             .with_resizable(true)
             .with_decorations(true);
-        launch_cfg(
-            DetachedAssistantApp,
-            Vec::new(),
-            vec![Box::new(window_attrs)],
-        );
+        let config = Config::new()
+            .with_window_attributes(window_attrs)
+            .with_font_ctx(build_bundled_font_ctx());
+        launch_cfg(DetachedAssistantApp, Vec::new(), vec![Box::new(config)]);
         return;
     }
 
@@ -110,9 +111,8 @@ fn main() {
     let window_attrs = WindowAttributes::default()
         .with_title("Calibr Studio — Parametric B-Rep CAD")
         .with_surface_size(LogicalSize::new(1440.0, 900.0));
-    launch_cfg(
-        InteractiveLaunchApp,
-        Vec::new(),
-        vec![Box::new(window_attrs)],
-    );
+    let config = Config::new()
+        .with_window_attributes(window_attrs)
+        .with_font_ctx(build_bundled_font_ctx());
+    launch_cfg(InteractiveLaunchApp, Vec::new(), vec![Box::new(config)]);
 }

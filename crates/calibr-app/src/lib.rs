@@ -32,8 +32,8 @@ pub use components::{
     RootApp, StartHub, StudioRoot, StudioRootProps,
 };
 pub use document::{
-    CommandHistory, export_file_dialog, export_scene_with_eval_and_meshes, has_native_file_dialog,
-    open_file_dialog, save_file_dialog,
+    CommandHistory, blank_cst_document, export_file_dialog, export_scene_with_eval_and_meshes,
+    has_native_file_dialog, open_file_dialog, save_file_dialog,
 };
 pub use ergo::{ErgoAnalysisReport, ErgoPanelState};
 pub use error::AppError;
@@ -44,7 +44,7 @@ pub use render_studio::{
     execute_path_trace_render, render_turntable_frame_cameras, resolve_render_material_appearance,
 };
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
-pub use screenshots::{render_state_png, render_state_rgba8};
+pub use screenshots::{build_bundled_font_ctx, render_state_png, render_state_rgba8};
 pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,
     ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,

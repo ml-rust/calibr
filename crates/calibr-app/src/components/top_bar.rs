@@ -6,6 +6,7 @@ use calibr::view::ThemeMode;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::automation::ui_semantic_slug;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -88,6 +89,7 @@ pub fn TopBar() -> Element {
                     }
                 }
                 button {
+                    id: "topbar.profile",
                     class: if active_profile == WorkspaceProfile::Mcad {
                         "profile-pill"
                     } else {
@@ -110,6 +112,7 @@ pub fn TopBar() -> Element {
                     for mode in WorkspaceMode::ALL {
                         button {
                             key: "{mode.label()}",
+                            id: format!("workspace.{}", ui_semantic_slug(mode.label())),
                             class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
                             onclick: move |_| {
                                 let mut app = state.write();
@@ -127,6 +130,7 @@ pub fn TopBar() -> Element {
 
             div { class: "top-bar-right",
                 button {
+                    id: "topbar.home",
                     class: if show_start_hub { "cmd-pill active" } else { "cmd-pill" },
                     title: "Toggle Start / Home Hub",
                     onclick: move |_| {
@@ -142,6 +146,7 @@ pub fn TopBar() -> Element {
                     span { "Home" }
                 }
                 button {
+                    id: "topbar.search",
                     class: "cmd-pill cmd-trigger",
                     onclick: move |_| {
                         let mut app = state.write();
@@ -152,6 +157,7 @@ pub fn TopBar() -> Element {
                     span { class: "kbd-chip", "^K" }
                 }
                 button {
+                    id: "topbar.assistant",
                     class: if copilot_open { "cmd-pill active" } else { "cmd-pill" },
                     title: "Toggle Assistant (Ctrl+Shift+A)",
                     onclick: move |_| {
@@ -161,6 +167,7 @@ pub fn TopBar() -> Element {
                     span { "Assistant" }
                 }
                 button {
+                    id: "topbar.undo",
                     class: "icon-btn",
                     title: "Undo (Ctrl+Z)",
                     onclick: move |_| {
@@ -173,6 +180,7 @@ pub fn TopBar() -> Element {
                     CadIconSvg { icon: CadIcon::Undo, size: 15 }
                 }
                 button {
+                    id: "topbar.redo",
                     class: "icon-btn",
                     title: "Redo (Ctrl+Y)",
                     onclick: move |_| {

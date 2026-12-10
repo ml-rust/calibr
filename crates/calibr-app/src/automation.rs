@@ -14,10 +14,12 @@ use calibr_axp::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::components::tool_strip::active_tool_groups;
 use crate::error::AppError;
 use crate::settings::settings_file_path;
 use crate::state::{
-    CopilotTab, StudioState, TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout, shared_axp_tokio_rt,
+    CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, StudioState, TOOL_STRIP_ROW2_PX,
+    TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout, shared_axp_tokio_rt,
 };
 
 static TOKEN_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -100,6 +102,27 @@ pub fn automation_run_dir() -> PathBuf {
 #[must_use]
 pub fn latest_manifest_path() -> PathBuf {
     automation_run_dir().join("latest.json")
+}
+
+/// Converts a human-readable UI label into a deterministic lowercase ASCII slug with
+/// `-` separators, collapsing consecutive non-alphanumeric runs.
+#[must_use]
+pub fn ui_semantic_slug(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut prev_dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 /// Generates a 256-bit cryptographically mixed random hex token (64 lowercase hex chars).
@@ -464,6 +487,36 @@ pub fn compute_ui_tree(
         });
     }
 
+    // 3b. Row 2 visible context-sensitive toolbar buttons (`tool.<slug>`)
+    if in_workspace && !state.zen_mode {
+        let groups = active_tool_groups(
+            state.active_profile,
+            state.workspace,
+            !state.mesh_bodies.is_empty(),
+        );
+        let row2_y = (TOP_BAR_ROW1_PX as f32) + 4.0;
+        let btn_h = ((TOOL_STRIP_ROW2_PX as f32) - 8.0).max(16.0);
+        let mut cursor_x = 12.0_f32;
+        for (g_idx, group) in groups.iter().enumerate() {
+            if g_idx > 0 {
+                cursor_x += 12.0;
+            }
+            for tool in *group {
+                let btn_w =
+                    (34.0 + (tool.label.len() as f32) * 6.8 + if tool.flyout { 12.0 } else { 0.0 })
+                        .max(48.0);
+                elements.push(UiElementRect {
+                    id: format!("tool.{}", ui_semantic_slug(tool.label)),
+                    role: "button".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    rect_physical: to_phys_rect(cursor_x, row2_y, btn_w, btn_h),
+                });
+                cursor_x += btn_w + 4.0;
+            }
+        }
+    }
+
     // 4. Top-right viewport HUD (Shading, Projection, Fit, Iso)
     {
         let hud_y = vp_y + 10.0;
@@ -495,6 +548,33 @@ pub fn compute_ui_tree(
                 rect_physical: to_phys_rect(x, hud_y, w, hud_h),
             });
         }
+    }
+
+    // 4b. FeatureBuilder right-inspector Apply / Cancel controls
+    if matches!(state.inspector, InspectorPanel::FeatureBuilder(_)) {
+        let fb_visible = in_workspace && !state.zen_mode;
+        let insp_w = RIGHT_INSPECTOR_WIDTH_PX as f32;
+        let insp_x = (win_w - insp_w).max(0.0);
+        let btn_h = 26.0_f32;
+        let btn_y = (vp_y + 240.0).min((vp_y + vp_h - btn_h - 12.0).max(vp_y + 40.0));
+        let apply_w = 64.0_f32;
+        let cancel_w = 64.0_f32;
+        let apply_x = (insp_x + insp_w - 16.0 - apply_w).max(insp_x + 8.0);
+        let cancel_x = (apply_x - 6.0 - cancel_w).max(insp_x + 8.0);
+        elements.push(UiElementRect {
+            id: "feature.close".to_owned(),
+            role: "button".to_owned(),
+            enabled: fb_visible,
+            visible: fb_visible,
+            rect_physical: to_phys_rect(cancel_x, btn_y, cancel_w, btn_h),
+        });
+        elements.push(UiElementRect {
+            id: "feature.apply".to_owned(),
+            role: "button".to_owned(),
+            enabled: fb_visible,
+            visible: fb_visible,
+            rect_physical: to_phys_rect(apply_x, btn_y, apply_w, btn_h),
+        });
     }
 
     // 5. Floating/docked Assistant popup controls + unobstructed viewport center
@@ -713,6 +793,47 @@ mod tests {
                 "safe_open_center should shift left when right-docked Assistant opens"
             );
         }
+    }
+
+    #[test]
+    fn ui_semantic_slug_and_compute_ui_tree_emit_toolbar_and_feature_controls() {
+        assert_eq!(ui_semantic_slug("Extrude"), "extrude");
+        assert_eq!(ui_semantic_slug("SheetMetal"), "sheetmetal");
+        assert_eq!(ui_semantic_slug("Export DXF/SVG"), "export-dxf-svg");
+        assert_eq!(ui_semantic_slug("  Convert to B-Rep! "), "convert-to-b-rep");
+
+        let mut state = StudioState::blank();
+        state.set_workspace(WorkspaceMode::Sketch);
+        state.open_feature_builder(crate::state::FeatureBuilderKind::Extrude);
+
+        let tree = compute_ui_tree(&state, (0, 0), (1440, 900), 1.0);
+        for expected_id in [
+            "tool.line",
+            "tool.rect",
+            "tool.circle",
+            "tool.arc",
+            "tool.spline",
+            "hud.shading",
+            "hud.projection",
+            "hud.fit",
+            "hud.iso",
+            "feature.apply",
+            "feature.close",
+        ] {
+            assert!(
+                tree.elements
+                    .iter()
+                    .any(|e| e.id == expected_id && e.visible && e.enabled),
+                "expected visible enabled element '{expected_id}' in compute_ui_tree"
+            );
+        }
+
+        state.zen_mode = true;
+        let zen_tree = compute_ui_tree(&state, (0, 0), (1440, 900), 1.0);
+        assert!(
+            !zen_tree.elements.iter().any(|e| e.id.starts_with("tool.")),
+            "Row 2 toolbar buttons should not be emitted in Zen mode"
+        );
     }
 
     #[test]

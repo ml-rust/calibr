@@ -3,6 +3,7 @@
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::automation::ui_semantic_slug;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::state::{FeatureBuilderKind, StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -344,6 +345,21 @@ pub fn tools_for_profile_and_workspace(
     }
 }
 
+/// Returns the active Row 2 tool groups for `(profile, workspace, has_mesh_bodies)`,
+/// selecting mesh-repair tools when mesh bodies are present on `Part`.
+#[must_use]
+pub fn active_tool_groups(
+    profile: WorkspaceProfile,
+    workspace: WorkspaceMode,
+    has_mesh_bodies: bool,
+) -> &'static [&'static [ToolSpec]] {
+    if has_mesh_bodies && workspace == WorkspaceMode::Part {
+        MESH_TOOLS
+    } else {
+        tools_for_profile_and_workspace(profile, workspace)
+    }
+}
+
 /// Returns flat ordered tool labels visible in [`ToolStrip`] for `profile` and `mode`.
 #[must_use]
 pub fn visible_tool_labels(profile: WorkspaceProfile, mode: WorkspaceMode) -> Vec<&'static str> {
@@ -366,11 +382,7 @@ pub fn resolve_toolbar_spec(
     if target.is_empty() {
         return None;
     }
-    let active_groups = if has_mesh_bodies && workspace == WorkspaceMode::Part {
-        MESH_TOOLS
-    } else {
-        tools_for_profile_and_workspace(profile, workspace)
-    };
+    let active_groups = active_tool_groups(profile, workspace, has_mesh_bodies);
     if let Some(spec) = active_groups
         .iter()
         .flat_map(|g| g.iter())
@@ -1170,11 +1182,7 @@ pub fn ToolStrip() -> Element {
         )
     };
 
-    let groups = if has_mesh_bodies && workspace == WorkspaceMode::Part {
-        MESH_TOOLS
-    } else {
-        tools_for_profile_and_workspace(active_profile, workspace)
-    };
+    let groups = active_tool_groups(active_profile, workspace, has_mesh_bodies);
 
     rsx! {
         div { class: "tool-strip",
@@ -1186,6 +1194,7 @@ pub fn ToolStrip() -> Element {
                     for tool in *group {
                         button {
                             key: "{tool.label}",
+                            id: format!("tool.{}", ui_semantic_slug(tool.label)),
                             class: if active_tool == Some(tool.icon) {
                                 "tool-btn active"
                             } else {

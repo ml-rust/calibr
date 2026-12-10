@@ -92,6 +92,7 @@ pub fn Inspector() -> Element {
             div { class: "inspector-header",
                 span { class: "inspector-title", "{header_title}" }
                 button {
+                    id: "inspector.close",
                     class: "icon-btn",
                     title: "Close Inspector",
                     onclick: move |_| {
@@ -377,6 +378,7 @@ pub fn Inspector() -> Element {
                                 div {
                                     style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 8px;",
                                     button {
+                                        id: "feature.close",
                                         class: "secondary-btn",
                                         onclick: move |_| {
                                             let mut app = state.write();
@@ -388,6 +390,7 @@ pub fn Inspector() -> Element {
                                         "Cancel"
                                     }
                                     button {
+                                        id: "feature.apply",
                                         class: "primary-btn",
                                         onclick: move |_| {
                                             let mut app = state.write();

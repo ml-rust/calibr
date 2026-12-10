@@ -858,6 +858,7 @@ pub fn Viewport() -> Element {
                 onmousedown: move |evt| evt.stop_propagation(),
                 div { style: "display: flex; flex-direction: row; gap: 6px; align-items: center;",
                     button {
+                        id: "hud.shading",
                         class: "hud-pill",
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
@@ -869,6 +870,7 @@ pub fn Viewport() -> Element {
                         span { class: "tool-caret", "▾" }
                     }
                     button {
+                        id: "hud.projection",
                         class: "hud-pill mono",
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
@@ -879,6 +881,7 @@ pub fn Viewport() -> Element {
                         "{proj_label}"
                     }
                     button {
+                        id: "hud.fit",
                         class: "hud-pill",
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
@@ -889,6 +892,7 @@ pub fn Viewport() -> Element {
                         "Fit"
                     }
                     button {
+                        id: "hud.iso",
                         class: "hud-pill",
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {

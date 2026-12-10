@@ -32,38 +32,50 @@ pub fn StartHub() -> Element {
     let samples = start_hub_samples();
     let tutorials = start_hub_tutorials();
 
-    let new_doc_cards: [(&'static str, &'static str, CadIcon, WorkspaceMode); 6] = [
+    let new_doc_cards: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        CadIcon,
+        WorkspaceMode,
+    ); 6] = [
         (
+            "part",
             "Part",
             "Parametric B-Rep solid",
             CadIcon::Part,
             WorkspaceMode::Part,
         ),
         (
+            "assembly",
             "Assembly",
             "Multi-part mate solver",
             CadIcon::Assembly,
             WorkspaceMode::Assembly,
         ),
         (
+            "drawing",
             "Drawing",
             "2D HLR & GD&T sheets",
             CadIcon::Drawing,
             WorkspaceMode::Drawing,
         ),
         (
+            "sheetmetal",
             "Sheet Metal",
             "Flanges & flat patterns",
             CadIcon::SheetMetal,
             WorkspaceMode::SheetMetal,
         ),
         (
+            "surface",
             "Surface",
             "NURBS loft, trim & knit",
             CadIcon::Layers,
             WorkspaceMode::Surface,
         ),
         (
+            "mesh",
             "Mesh / Scan",
             "STL/3MF repair & B-Rep fit",
             CadIcon::Cube,
@@ -140,9 +152,10 @@ pub fn StartHub() -> Element {
                             span { class: "start-hub-section-meta", "6 templates" }
                         }
                         div { class: "start-hub-grid-new",
-                            for (title, subtitle, icon, mode) in new_doc_cards {
+                            for (slug, title, subtitle, icon, mode) in new_doc_cards {
                                 button {
-                                    key: "new-{title}",
+                                    key: "new-{slug}",
+                                    id: "hub.new.{slug}",
                                     class: "start-hub-card",
                                     onclick: move |_| {
                                         let mut app = state.write();
@@ -174,6 +187,7 @@ pub fn StartHub() -> Element {
                                     rsx! {
                                         button {
                                             key: "sample-{sample.id}",
+                                            id: "hub.sample.{sample.id}",
                                             class: "start-hub-sample-card",
                                             onclick: move |_| {
                                                 let mut app = state.write();

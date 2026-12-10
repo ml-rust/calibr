@@ -26,7 +26,7 @@ pub use automation::{
     AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
     compute_ui_tree, is_automation_enabled, latest_manifest_path, start_automation_server,
     start_automation_server_in, start_live_automation_server, start_live_automation_server_in,
-    sync_automation_snapshots,
+    sync_automation_snapshots, ui_semantic_slug,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use components::register_live_action_receiver;
@@ -47,7 +47,9 @@ pub use render_studio::{
     execute_path_trace_render, render_turntable_frame_cameras, resolve_render_material_appearance,
 };
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
-pub use screenshots::{build_bundled_font_ctx, render_state_png, render_state_rgba8};
+pub use screenshots::{
+    build_bundled_font_ctx, inspect_rendered_dom_rects, render_state_png, render_state_rgba8,
+};
 pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,
     ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,

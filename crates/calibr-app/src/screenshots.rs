@@ -399,18 +399,17 @@ pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
     font_ctx
 }
 
-/// Renders `state` headlessly at `scale` through `DioxusDocument` + `VelloCpuImageRenderer`
-/// into straight-alpha RGBA8 pixels (`phys_w * phys_h * 4` bytes).
+/// Builds and settles a headless `DioxusDocument` for `state` at `(width, height, scale)`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Render`] if dimensions or `scale` are invalid or exceed `u16::MAX`.
-pub fn render_state_rgba8_scaled(
+fn build_settled_dioxus_document(
     state: &StudioState,
     width: u32,
     height: u32,
     scale: f32,
-) -> Result<(Vec<u8>, u32, u32, LayoutMetrics), AppError> {
+) -> Result<(DioxusDocument, u32, u32, LayoutMetrics), AppError> {
     if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
         return Err(AppError::Render(format!(
             "screenshot dimensions and scale must be positive, got {width}x{height}@{scale}"
@@ -449,6 +448,60 @@ pub fn render_state_rgba8_scaled(
     let mut doc = DioxusDocument::new(vdom, config);
     doc.initial_build();
     doc.resolve_and_settle(0.0, None);
+    Ok((doc, phys_w, phys_h, metrics))
+}
+
+/// Builds and resolves `state` through Blitz at `(width, height, scale)` and returns the
+/// laid-out client bounding rectangles `[x, y, width, height]` for each found element ID.
+///
+/// Requested IDs absent from the resolved DOM or without a layout box are omitted from the map.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if dimensions or `scale` are invalid or exceed `u16::MAX`.
+pub fn inspect_rendered_dom_rects(
+    state: &StudioState,
+    width: u32,
+    height: u32,
+    scale: f32,
+    element_ids: &[&str],
+) -> Result<BTreeMap<String, [f32; 4]>, AppError> {
+    let (doc, _phys_w, _phys_h, _metrics) =
+        build_settled_dioxus_document(state, width, height, scale)?;
+    let inner = doc.inner.borrow();
+    let mut rects = BTreeMap::new();
+    for &id in element_ids {
+        if let Some(node_id) = inner.get_element_by_id(id)
+            && let Some(rect) = inner.get_client_bounding_rect(node_id)
+        {
+            rects.insert(
+                id.to_owned(),
+                [
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.width as f32,
+                    rect.height as f32,
+                ],
+            );
+        }
+    }
+    Ok(rects)
+}
+
+/// Renders `state` headlessly at `scale` through `DioxusDocument` + `VelloCpuImageRenderer`
+/// into straight-alpha RGBA8 pixels (`phys_w * phys_h * 4` bytes).
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if dimensions or `scale` are invalid or exceed `u16::MAX`.
+pub fn render_state_rgba8_scaled(
+    state: &StudioState,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<(Vec<u8>, u32, u32, LayoutMetrics), AppError> {
+    let (doc, phys_w, phys_h, metrics) =
+        build_settled_dioxus_document(state, width, height, scale)?;
 
     let mut renderer = VelloCpuImageRenderer::new(phys_w, phys_h);
     let mut rgba = Vec::new();
@@ -628,5 +681,167 @@ mod tests {
             font_ctx.collection.family_id("JetBrains Mono").is_some(),
             "expected JetBrains Mono to be registered in bundled FontContext"
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn headless_visual_and_blitz_dom_layout_audit() -> Result<(), AppError> {
+        use calibr_axp::StudioAction;
+
+        use super::{
+            DEFAULT_SHOT_HEIGHT, DEFAULT_SHOT_WIDTH, inspect_rendered_dom_rects,
+            render_state_rgba8_scaled,
+        };
+        use crate::automation::ui_semantic_slug;
+        use crate::components::tool_strip::active_tool_groups;
+        use crate::state::{StudioState, WorkspaceMode};
+
+        let assert_positive_rects =
+            |rects: &std::collections::BTreeMap<String, [f32; 4]>, ids: &[&str], ctx: &str| {
+                for &id in ids {
+                    let rect = rects.get(id);
+                    assert!(
+                        rect.is_some(),
+                        "{ctx}: expected element '{id}' in Blitz DOM, found keys {:?}",
+                        rects.keys().collect::<Vec<_>>()
+                    );
+                    if let Some(r) = rect {
+                        assert!(
+                            r[2] > 0.0 && r[3] > 0.0,
+                            "{ctx}: expected positive width & height for '{id}', got {r:?}"
+                        );
+                    }
+                }
+            };
+
+        let count_distinct_rgb = |rgba: &[u8]| -> usize {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .step_by(19)
+                .map(|px| [px[0], px[1], px[2]])
+                .collect::<BTreeSet<[u8; 3]>>()
+                .len()
+        };
+
+        // 1. Blank startup + Start Hub screen: non-blank render + real Blitz DOM rects
+        let hub_state = StudioState::with_start_hub();
+        let (hub_rgba, hub_pw, hub_ph, _) = render_state_rgba8_scaled(&hub_state, 960, 600, 1.0)?;
+        assert_eq!((hub_pw, hub_ph), (960, 600));
+        assert_eq!(hub_rgba.len(), 960 * 600 * 4);
+        assert!(
+            count_distinct_rgb(&hub_rgba) > 8,
+            "expected non-blank Start Hub render"
+        );
+        let hub_ids = [
+            "hub.new.part",
+            "hub.new.assembly",
+            "hub.new.drawing",
+            "hub.new.sheetmetal",
+            "hub.new.surface",
+            "hub.new.mesh",
+            "hub.sample.mounting-bracket",
+        ];
+        let hub_rects = inspect_rendered_dom_rects(
+            &hub_state,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+            1.0,
+            &hub_ids,
+        )?;
+        assert_positive_rects(&hub_rects, &hub_ids, "start_hub");
+
+        // 2. Blank Sketch -> Draw -> Extrude FeatureBuilder -> Apply E2E visual flow
+        let mut flow = StudioState::with_start_hub();
+        let res = flow.dispatch_action(&StudioAction::DocNew {
+            workspace: "sketch".to_owned(),
+        })?;
+        assert!(res.ok);
+        let res = flow.dispatch_action(&StudioAction::SketchDrawRect {
+            min: [0.0, 0.0],
+            max: [40.0, 30.0],
+        })?;
+        assert!(res.ok);
+
+        let sketch_ids = [
+            "workspace.sketch",
+            "tool.line",
+            "tool.rect",
+            "tool.circle",
+            "tool.arc",
+            "tool.spline",
+            "hud.fit",
+            "hud.iso",
+        ];
+        let sketch_rects = inspect_rendered_dom_rects(
+            &flow,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+            1.0,
+            &sketch_ids,
+        )?;
+        assert_positive_rects(&sketch_rects, &sketch_ids, "sketch_draw");
+
+        let res = flow.dispatch_action(&StudioAction::WorkspaceSet {
+            workspace: "part".to_owned(),
+        })?;
+        assert!(res.ok);
+        let res = flow.dispatch_action(&StudioAction::FeatureBuilderOpen {
+            kind: "extrude".to_owned(),
+        })?;
+        assert!(res.ok);
+
+        let fb_ids = ["feature.apply", "feature.close", "inspector.close"];
+        let fb_rects = inspect_rendered_dom_rects(
+            &flow,
+            DEFAULT_SHOT_WIDTH,
+            DEFAULT_SHOT_HEIGHT,
+            1.0,
+            &fb_ids,
+        )?;
+        assert_positive_rects(&fb_rects, &fb_ids, "feature_builder");
+
+        let res = flow.dispatch_action(&StudioAction::FeatureBuilderApply)?;
+        assert!(res.ok);
+        assert_eq!(flow.bodies.len(), 1, "expected 1 solid body after Extrude");
+        let (solid_rgba, solid_pw, solid_ph, _) = render_state_rgba8_scaled(&flow, 960, 600, 1.0)?;
+        assert_eq!((solid_pw, solid_ph), (960, 600));
+        assert_eq!(solid_rgba.len(), 960 * 600 * 4);
+        assert!(
+            count_distinct_rgb(&solid_rgba) > 8,
+            "expected non-uniform rendered pixels after Extrude apply"
+        );
+
+        // 3. All 9 Workspace Tabs + Every Visible Row 2 Toolbar Button
+        let mut ws_state = StudioState::blank();
+        for mode in WorkspaceMode::ALL {
+            let res = ws_state.dispatch_action(&StudioAction::WorkspaceSet {
+                workspace: mode.label().to_owned(),
+            })?;
+            assert!(res.ok, "WorkspaceSet failed for {mode:?}");
+
+            let mut wanted = vec![format!("workspace.{}", ui_semantic_slug(mode.label()))];
+            for group in active_tool_groups(
+                ws_state.active_profile,
+                ws_state.workspace,
+                !ws_state.mesh_bodies.is_empty(),
+            ) {
+                for tool in *group {
+                    wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+                }
+            }
+            let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+            let ws_rects = inspect_rendered_dom_rects(
+                &ws_state,
+                DEFAULT_SHOT_WIDTH,
+                DEFAULT_SHOT_HEIGHT,
+                1.0,
+                &wanted_refs,
+            )?;
+            let ctx = format!("workspace_{}", mode.label());
+            assert_positive_rects(&ws_rects, &wanted_refs, &ctx);
+        }
+
+        Ok(())
     }
 }

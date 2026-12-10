@@ -54,7 +54,6 @@ Grab a pre-built release for **Windows**, **macOS**, or **Linux** from [GitHub R
 - **macOS**: `.dmg` disk image for Apple Silicon and Intel Macs.
 - **Linux**:
   - `.AppImage`: runs on most distributions without installing. Make it executable, then double-click it or run `./calibr-*.AppImage`. Add `--cli` to run the command-line tool, for example `./calibr-*.AppImage --cli --version`.
-  - `.flatpak`: install with `flatpak install --user calibr-*.flatpak`, then start Calibr Studio from your app menu.
   - `.deb` package for Debian and Ubuntu (with desktop launcher and `.calibr` file association), or `.tar.gz`.
 
 Calibr uses your graphics card through Vulkan, Metal, or DirectX. On Linux, keep your graphics drivers up to date.

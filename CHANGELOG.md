@@ -15,7 +15,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `simulation`: spinning parts can take centrifugal loads, results report whether reaction forces balance the applied loads, and one analysis can mix several materials.
 - `modeling`: fillets and chamfers can target the edges a specific feature created, so they keep the right edges when the model changes.
 - `drawings`: datum targets stay attached to their geometry and move with the view when the drawing updates.
-- `installers`: Linux releases now come as an AppImage that runs on most distributions and a Flatpak bundle. Download the one that fits your system from the release page.
+- `installers`: Linux releases now come as an AppImage that runs on most distributions without installing. Download it from the release page.
 - `installers`: every release lists a SHA-256 checksum for each file, and GitHub can confirm the files were built by this repository. Check your download with the commands in the README before installing.
 - `installers`: macOS and Windows downloads are signed by the publisher when a signing certificate is available. Files without a signature carry `-unsigned` in the name; see the README for how to open them the first time.
 - `simulation`: Static solves can use an incomplete Cholesky (IC(0)) preconditioner, and large modal solves are equilibrated for stiff and soft regions. Pick IC(0) when Jacobi converges slowly.

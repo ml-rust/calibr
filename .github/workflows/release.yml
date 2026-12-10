@@ -127,8 +127,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
 
-      # One lockfile for every platform build and the Flatpak, so all of them
-      # compile identical dependency versions with --locked.
+      # One lockfile for every platform build, so all of them compile
+      # identical dependency versions with --locked.
       - name: Resolve Cargo.lock
         run: |
           if [ -f Cargo.lock ]; then
@@ -364,54 +364,6 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  flatpak:
-    name: Build (flatpak)
-    needs: [validate-version, prepare]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    container:
-      # freedesktop-26.08
-      image: ghcr.io/flathub-infra/flatpak-github-actions@sha256:4af4be9319276c61228212d1c712c8492e8825def18db7bdd5a88af51bb78e60
-      options: --privileged
-    env:
-      BUNDLE: calibr-${{ needs.validate-version.outputs.version }}-linux-x86_64.flatpak
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.tag }}
-          persist-credentials: false
-
-      - name: Download build inputs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: prepare-inputs
-          path: .
-
-      - name: Generate offline cargo sources
-        run: bash scripts/ci/flatpak_cargo_sources.sh
-
-      - name: Build Flatpak bundle
-        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
-        with:
-          manifest-path: packaging/flatpak/io.github.ml_rust.Calibr.yml
-          bundle: ${{ env.BUNDLE }}
-          cache-key: flatpak-builder-${{ inputs.tag }}
-          upload-artifact: false
-
-      - name: Collect bundle
-        run: |
-          mkdir -p dist
-          mv "$BUNDLE" dist/
-
-      - name: Upload Flatpak artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-flatpak
-          path: dist/*
-          retention-days: 30
-          if-no-files-found: error
-
   verify-signed:
     name: Verify signed (${{ matrix.artifact_suffix }})
     needs: [validate-version, preflight, build]
@@ -477,7 +429,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [validate-version, build, flatpak, verify-signed]
+    needs: [validate-version, build, verify-signed]
     if: inputs.github_release
     runs-on: ubuntu-24.04
     permissions:

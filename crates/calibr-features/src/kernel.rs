@@ -2089,6 +2089,7 @@ pub fn transform_solid(
             let loop_ctx = LoopTransformCtx {
                 edge_map: &e_map,
                 is_mirror,
+                is_plane: matches!(old_face.surface, Surface::Plane { .. }),
                 negate_pcurve_u,
                 scale,
             };
@@ -2132,6 +2133,7 @@ pub fn transform_solid(
 struct LoopTransformCtx<'a> {
     edge_map: &'a BTreeMap<EdgeId, EdgeId>,
     is_mirror: bool,
+    is_plane: bool,
     negate_pcurve_u: bool,
     scale: f64,
 }
@@ -2177,14 +2179,22 @@ fn copy_transformed_loop(
             old_ce.sense
         };
         let is_line_3d = matches!(old_edge.curve, Curve::Line { .. });
-        let new_pcurve = match &old_ce.pcurve {
-            Some(pc) => Some(transform_pcurve(
-                pc,
-                old_edge.t_range,
-                ctx.negate_pcurve_u,
-                if is_line_3d { ctx.scale } else { 1.0 },
-            )?),
-            None => None,
+        let drop_synthetic_planar_nurbs = ctx.is_mirror
+            && ctx.is_plane
+            && matches!(old_edge.curve, Curve::Line { .. } | Curve::Circle { .. })
+            && matches!(old_ce.pcurve, Some(Curve2d::Nurbs(_)));
+        let new_pcurve = if drop_synthetic_planar_nurbs {
+            None
+        } else {
+            match &old_ce.pcurve {
+                Some(pc) => Some(transform_pcurve(
+                    pc,
+                    old_edge.t_range,
+                    ctx.negate_pcurve_u,
+                    if is_line_3d { ctx.scale } else { 1.0 },
+                )?),
+                None => None,
+            }
         };
         specs.push(TransformedCoEdgeSpec {
             edge: new_eid,
@@ -2439,7 +2449,12 @@ fn transform_pcurve(
             }
             let (t0, t1) = t_range;
             let span = t1 - t0;
-            let narcs = ((span / FRAC_PI_2).ceil() as usize).clamp(1, 4);
+            if !span.is_finite() || span <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "invalid 2D circle pcurve t_range {t_range:?}"
+                )));
+            }
+            let narcs = (span / FRAC_PI_2).ceil().max(1.0) as usize;
             let dtheta = -span / (narcs as f64);
             let start_ang = std::f64::consts::PI - t0;
             let wm = (0.5 * dtheta).cos();

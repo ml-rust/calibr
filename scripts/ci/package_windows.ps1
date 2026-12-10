@@ -33,7 +33,7 @@ function Get-Makensis {
     if ($cmd) { return $cmd.Source }
     $default = 'C:\Program Files (x86)\NSIS\makensis.exe'
     if (-not (Test-Path $default)) {
-        choco install nsis -y --no-progress
+        choco install nsis -y --no-progress | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "choco install nsis failed ($LASTEXITCODE)" }
     }
     return $default

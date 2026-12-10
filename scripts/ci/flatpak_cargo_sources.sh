@@ -17,18 +17,23 @@ cd "$repo_root"
   exit 1
 }
 
-# The generator needs aiohttp and tomlkit.
-if ! python3 -c 'import aiohttp, tomlkit' >/dev/null 2>&1; then
-  if command -v dnf >/dev/null 2>&1; then
-    dnf install -y --setopt=install_weak_deps=False python3-aiohttp python3-tomlkit
-  else
-    python3 -m pip install --user aiohttp tomlkit
-  fi
-fi
-
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# The generator needs aiohttp and tomlkit. It runs isolated (-I), which hides
+# user site-packages, so missing modules go into a private virtualenv.
+python="python3"
+if ! python3 -I -c 'import aiohttp, tomlkit' >/dev/null 2>&1; then
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y --setopt=install_weak_deps=False python3-aiohttp python3-tomlkit
+  fi
+  if ! python3 -I -c 'import aiohttp, tomlkit' >/dev/null 2>&1; then
+    python3 -m venv "${work}/venv"
+    "${work}/venv/bin/python" -m pip install --quiet aiohttp tomlkit
+    python="${work}/venv/bin/python"
+  fi
+fi
+
 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "${work}/flatpak-cargo-generator.py" "$GENERATOR_URL"
-python3 -I "${work}/flatpak-cargo-generator.py" Cargo.lock -o packaging/flatpak/cargo-sources.json
+"$python" -I "${work}/flatpak-cargo-generator.py" Cargo.lock -o packaging/flatpak/cargo-sources.json
 echo "Wrote packaging/flatpak/cargo-sources.json"

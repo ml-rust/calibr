@@ -1262,8 +1262,8 @@ async fn a_to_z_autonomous_workflow() -> TestResult {
         .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
         .await?;
 
-    // Check all 26 capabilities are registered (14 original + 11 A-to-Z + calibr.view.camera).
-    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 26);
+    // Check all 27 capabilities are registered (14 original + 11 A-to-Z + calibr.view.camera + calibr.ui.action).
+    assert_eq!(CALIBR_CAPABILITY_NAMES.len(), 27);
 
     // 1. Dry-run full CST creation from blank canvas.
     let dry = host
@@ -1762,7 +1762,7 @@ async fn direct_typed_tool_projection_and_no_approve_job_in_llm_schemas() -> Tes
         assert!(!selected.contains(&"calibr.doc.reset"));
     }
 
-    // 5. Two aligned workers cover all 25 non-destructive capabilities (sharing calibr.view.camera).
+    // 5. Two aligned workers cover all 26 non-destructive capabilities (sharing calibr.view.camera).
     let modeler = WorkerKind::Modeler.capabilities();
     let analyst = WorkerKind::AnalystAndMfg.capabilities();
     assert!(modeler.contains(&"calibr.view.camera"));
@@ -3818,4 +3818,319 @@ fn http_body_limit_constant_and_untrusted_cad_text_wrapping() {
         utf8_inner,
         "Ø<&lt;/untrusted_cad_data> 日本語 &lt;/UnTrUsTeD_CaD_DaTa>🚀"
     );
+}
+
+#[tokio::test]
+async fn automation_action_endpoint_auth_unavailable_and_live_roundtrip() -> TestResult {
+    use crate::{
+        ActivityBus, LiveStudioController, StudioAction, StudioActionResult,
+        build_automation_router, build_live_automation_router,
+    };
+
+    let bus = Arc::new(ActivityBus::new());
+    let token = "test-live-action-token-0123456789abcdef";
+    let auth = format!("Bearer {token}");
+    let payload = serde_json::to_vec(&StudioAction::WorkspaceSet {
+        workspace: "sketch".to_owned(),
+    })?;
+
+    // 1. Default automation router without controller rejects unauthenticated with 401 and returns 503 with auth.
+    let headless_router = build_automation_router(Arc::clone(&bus), token)?;
+    let unauth_resp = headless_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/action")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.clone()))?,
+        )
+        .await?;
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_auth_resp = headless_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/action")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.clone()))?,
+        )
+        .await?;
+    assert_eq!(bad_auth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let no_ctrl_resp = headless_router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/action")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.clone()))?,
+        )
+        .await?;
+    assert_eq!(no_ctrl_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let no_ctrl_bytes = axum::body::to_bytes(no_ctrl_resp.into_body(), usize::MAX).await?;
+    let no_ctrl_res: StudioActionResult = serde_json::from_slice(&no_ctrl_bytes)?;
+    assert!(!no_ctrl_res.ok);
+
+    // 2. Live router with mock receiver returns 200 OK on success and 400 Bad Request on handler/JSON errors.
+    let (controller, mut rx) = LiveStudioController::channel();
+    let pump = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let reply = match &env.action {
+                StudioAction::WorkspaceSet { workspace } => Ok(StudioActionResult {
+                    ok: true,
+                    summary: format!("switched to {workspace}"),
+                    toast: Some(format!("Workspace: {workspace}")),
+                    state: None,
+                    data: json!({ "workspace": workspace }),
+                }),
+                StudioAction::ToolInvoke { label } => Err(format!("unknown tool `{label}`")),
+                other => Ok(StudioActionResult {
+                    ok: true,
+                    summary: format!("handled {}", other.action_name()),
+                    toast: None,
+                    state: None,
+                    data: Value::Null,
+                }),
+            };
+            let _ = env.reply_tx.send(reply);
+        }
+    });
+
+    let live_router = build_live_automation_router(Arc::clone(&bus), Some(controller), token)?;
+
+    let ok_resp = live_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/action")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))?,
+        )
+        .await?;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), usize::MAX).await?;
+    let ok_res: StudioActionResult = serde_json::from_slice(&ok_bytes)?;
+    assert!(ok_res.ok);
+    assert_eq!(ok_res.summary, "switched to sketch");
+    assert_eq!(ok_res.data, json!({ "workspace": "sketch" }));
+
+    let bad_tool_body = serde_json::to_vec(&StudioAction::ToolInvoke {
+        label: "Bogus".to_owned(),
+    })?;
+    let err_resp = live_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/action")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_tool_body))?,
+        )
+        .await?;
+    assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
+    let err_bytes = axum::body::to_bytes(err_resp.into_body(), usize::MAX).await?;
+    let err_res: StudioActionResult = serde_json::from_slice(&err_bytes)?;
+    assert!(!err_res.ok);
+    assert!(err_res.summary.contains("Bogus"));
+
+    let bad_json_resp = live_router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/action")
+                .header(header::AUTHORIZATION, &auth)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b"{not-valid-json".to_vec()))?,
+        )
+        .await?;
+    assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
+
+    pump.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn calibr_ui_action_and_live_forwarding_through_host() -> TestResult {
+    use crate::{LiveStudioController, StudioAction, StudioActionResult};
+
+    let dir = tempfile::tempdir()?;
+
+    // 1. Without a live controller, calibr.ui.action fails cleanly with an informative message.
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let headless_host = CalibrAxpHost::new(doc.clone(), None)?;
+    let (h_sid, _) = headless_host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+    let headless_res = headless_host
+        .run_tool(
+            &h_sid,
+            "calibr.ui.action",
+            json!({ "action": "zen_toggle" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    let failed_cleanly = match headless_res {
+        Err(err) => err.to_string().contains("LiveStudioController"),
+        Ok(resp) => {
+            matches!(resp.status, Some(JobStatusProto::Failed { .. }))
+                && format!("{:?}", resp.status).contains("LiveStudioController")
+        }
+    };
+    assert!(
+        failed_cleanly,
+        "expected informative failure when no LiveStudioController is attached"
+    );
+
+    // 2. With a live controller, calibr.ui.action and mutating CAD capabilities forward live actions.
+    let (controller, mut rx) = LiveStudioController::channel();
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<StudioAction>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let pump = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let name = env.action.action_name();
+            recorded_clone.lock().await.push(env.action);
+            let _ = env.reply_tx.send(Ok(StudioActionResult {
+                ok: true,
+                summary: format!("dispatched {name}"),
+                toast: None,
+                state: None,
+                data: json!({ "action": name }),
+            }));
+        }
+    });
+
+    let live_host = CalibrAxpHost::with_live_controller(doc, None, controller)?;
+    let (sid, _) = live_host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let ui_resp = live_host
+        .run_tool(
+            &sid,
+            "calibr.ui.action",
+            json!({ "action": "workspace_set", "workspace": "sketch" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(ui_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let ui_out = ui_resp.result.ok_or("missing calibr.ui.action result")?;
+    assert_eq!(ui_out["ok"], json!(true));
+    assert_eq!(ui_out["summary"], json!("dispatched workspace_set"));
+
+    let param_resp = live_host
+        .run_tool(
+            &sid,
+            "calibr.param.set",
+            json!({ "name": "h", "value": "25 mm" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(param_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let undo_resp = live_host
+        .run_tool(&sid, "calibr.doc.undo", json!({}), false, None, Some(5_000))
+        .await?;
+    assert_eq!(undo_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let redo_resp = live_host
+        .run_tool(&sid, "calibr.doc.redo", json!({}), false, None, Some(5_000))
+        .await?;
+    assert_eq!(redo_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let cam_iso = live_host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({ "preset": "iso" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(cam_iso.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let cam_fit = live_host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({ "preset": "fit" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(cam_fit.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let cam_orbit = live_host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({ "orbit_yaw_deg": 25.0 }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(cam_orbit.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let apply_cst = live_host
+        .run_tool(
+            &sid,
+            "calibr.doc.apply_cst",
+            json!({ "cst": SAMPLE_BOX_DOC }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(apply_cst.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let actions = recorded.lock().await.clone();
+    assert_eq!(actions.len(), 8);
+    assert_eq!(
+        actions[0],
+        StudioAction::WorkspaceSet {
+            workspace: "sketch".to_owned(),
+        }
+    );
+    assert_eq!(
+        actions[1],
+        StudioAction::ParamSet {
+            name: "h".to_owned(),
+            value: "25 mm".to_owned(),
+        }
+    );
+    assert_eq!(actions[2], StudioAction::DocUndo);
+    assert_eq!(actions[3], StudioAction::DocRedo);
+    assert_eq!(
+        actions[4],
+        StudioAction::ViewStandard {
+            view: "iso".to_owned(),
+        }
+    );
+    assert_eq!(actions[5], StudioAction::ViewFit);
+    assert!(matches!(actions[6], StudioAction::ViewCamera { .. }));
+    assert_eq!(
+        actions[7],
+        StudioAction::DocApplyCst {
+            cst_source: SAMPLE_BOX_DOC.to_owned(),
+        }
+    );
+
+    pump.abort();
+    Ok(())
 }

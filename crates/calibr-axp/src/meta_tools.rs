@@ -16,6 +16,7 @@ use calibr::model::CstDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::controller::LiveStudioController;
 use crate::engine::{ActiveViewSnapshot, CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
 use crate::provider::{PathConfinement, all_calibr_capabilities, build_calibr_provider_with_roots};
@@ -67,6 +68,23 @@ impl CalibrAxpHost {
         let provider = build_calibr_provider_with_roots(engine.clone(), confinement)?;
         runtime.register_provider(provider)?;
         Ok(Self { runtime, engine })
+    }
+
+    /// Creates a new in-process [`CalibrAxpHost`] for `doc` with an optional
+    /// [`LiveStudioController`] attached for live Studio GUI action execution and sync.
+    pub fn with_live_controller(
+        doc: CstDocument,
+        viewport: Option<Arc<dyn ViewportHost>>,
+        controller: impl Into<Option<LiveStudioController>>,
+    ) -> Result<Self, CalibrAxpError> {
+        let host = Self::new(doc, viewport)?;
+        host.attach_live_controller(controller);
+        Ok(host)
+    }
+
+    /// Attaches or replaces the [`LiveStudioController`] on this host's [`CadSessionEngine`].
+    pub fn attach_live_controller(&self, controller: impl Into<Option<LiveStudioController>>) {
+        self.engine.set_live_controller(controller.into());
     }
 
     /// Borrows the underlying [`AxpRuntime`].

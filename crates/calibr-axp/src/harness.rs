@@ -99,6 +99,7 @@ pub const MODELER_CAPABILITIES: &[&str] = &[
     "calibr.io.import",
     "calibr.material.assign",
     "calibr.view.camera",
+    "calibr.ui.action",
 ];
 
 /// Analyst and manufacturing specialist worker capability scope.

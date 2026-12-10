@@ -12,6 +12,7 @@ use bytes::Bytes;
 use calibr::model::{CstPatch, PatchOp};
 use serde_json::{Value, json};
 
+use crate::controller::StudioAction;
 use crate::engine::{CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
 
@@ -43,6 +44,7 @@ pub const CALIBR_CAPABILITY_NAMES: &[&str] = &[
     "calibr.cam.generate",
     "calibr.io.import",
     "calibr.fs.list_files",
+    "calibr.ui.action",
 ];
 
 /// Returns `RuntimeCapability::Tool(...)` grants for every Calibr in-process capability.
@@ -688,9 +690,44 @@ pub fn build_calibr_provider_with_roots(
                         reason: optional_str(&params_owned, "reason").map(str::to_owned),
                     };
                     let res = eng
-                        .apply_camera_command(cmd)
+                        .apply_camera_command(cmd.clone())
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
+                    if let Some(ctrl) = eng.live_controller() {
+                        let mut forwarded = false;
+                        if let Some(preset) = &cmd.preset {
+                            let action = if preset.eq_ignore_ascii_case("fit") {
+                                StudioAction::ViewFit
+                            } else {
+                                StudioAction::ViewStandard {
+                                    view: preset.clone(),
+                                }
+                            };
+                            let _ = ctrl
+                                .dispatch(action)
+                                .await
+                                .map_err(|reason| AxpError::JobSpawn { reason })?;
+                            forwarded = true;
+                        }
+                        if !forwarded
+                            || cmd.orbit_yaw_deg.is_some()
+                            || cmd.orbit_pitch_deg.is_some()
+                            || cmd.zoom_factor.is_some()
+                        {
+                            let view = eng.active_view().await;
+                            let (eye, target) = compute_orbited_camera(
+                                view.eye_mm,
+                                view.target_mm,
+                                cmd.orbit_yaw_deg,
+                                cmd.orbit_pitch_deg,
+                                cmd.zoom_factor,
+                            );
+                            let _ = ctrl
+                                .dispatch(StudioAction::ViewCamera { eye, target })
+                                .await
+                                .map_err(|reason| AxpError::JobSpawn { reason })?;
+                        }
+                    }
                     InProcessOutput::json(&res)
                 })
             }
@@ -737,6 +774,12 @@ pub fn build_calibr_provider_with_roots(
                         .commit_patch(patch, format!("set param {name} = {value}"), None)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
+                    if let Some(ctrl) = eng.live_controller() {
+                        let _ = ctrl
+                            .dispatch(StudioAction::ParamSet { name, value })
+                            .await
+                            .map_err(|reason| AxpError::JobSpawn { reason })?;
+                    }
                     let out = InProcessOutput::json(&outcome)?
                         .with_revision(outcome.revision_tag)
                         .with_undo_token(outcome.undo_token);
@@ -760,17 +803,45 @@ pub fn build_calibr_provider_with_roots(
             move |_params, ctx| {
                 let eng = eng.clone();
                 Box::pin(async move {
-                    let val = eng
-                        .undo(ctx.dry_run, None)
-                        .await
-                        .map_err(CalibrAxpError::into_axp_error)?;
-                    let mut out = InProcessOutput::json(&val)?;
-                    if !ctx.dry_run
-                        && let Some(rev) = val.get("revision_tag").and_then(Value::as_str)
-                    {
-                        out = out.with_revision(rev);
+                    match eng.undo(ctx.dry_run, None).await {
+                        Ok(val) => {
+                            if !ctx.dry_run
+                                && let Some(ctrl) = eng.live_controller()
+                            {
+                                let _ = ctrl
+                                    .dispatch(StudioAction::DocUndo)
+                                    .await
+                                    .map_err(|reason| AxpError::JobSpawn { reason })?;
+                            }
+                            let mut out = InProcessOutput::json(&val)?;
+                            if !ctx.dry_run
+                                && let Some(rev) = val.get("revision_tag").and_then(Value::as_str)
+                            {
+                                out = out.with_revision(rev);
+                            }
+                            Ok(out)
+                        }
+                        Err(CalibrAxpError::HistoryEmpty(_))
+                            if !ctx.dry_run && eng.live_controller().is_some() =>
+                        {
+                            if let Some(ctrl) = eng.live_controller() {
+                                let live_res = ctrl
+                                    .dispatch(StudioAction::DocUndo)
+                                    .await
+                                    .map_err(|reason| AxpError::JobSpawn { reason })?;
+                                return InProcessOutput::json(&json!({
+                                    "action": "undo",
+                                    "live_synced": true,
+                                    "result": live_res,
+                                }));
+                            }
+                            Err(CalibrAxpError::HistoryEmpty(
+                                "no committed edits available to undo".to_owned(),
+                            )
+                            .into_axp_error())
+                        }
+                        Err(err) => Err(err.into_axp_error()),
                     }
-                    Ok(out)
                 })
             }
         );
@@ -790,17 +861,45 @@ pub fn build_calibr_provider_with_roots(
             move |_params, ctx| {
                 let eng = eng.clone();
                 Box::pin(async move {
-                    let val = eng
-                        .redo(ctx.dry_run, None)
-                        .await
-                        .map_err(CalibrAxpError::into_axp_error)?;
-                    let mut out = InProcessOutput::json(&val)?;
-                    if !ctx.dry_run
-                        && let Some(rev) = val.get("revision_tag").and_then(Value::as_str)
-                    {
-                        out = out.with_revision(rev);
+                    match eng.redo(ctx.dry_run, None).await {
+                        Ok(val) => {
+                            if !ctx.dry_run
+                                && let Some(ctrl) = eng.live_controller()
+                            {
+                                let _ = ctrl
+                                    .dispatch(StudioAction::DocRedo)
+                                    .await
+                                    .map_err(|reason| AxpError::JobSpawn { reason })?;
+                            }
+                            let mut out = InProcessOutput::json(&val)?;
+                            if !ctx.dry_run
+                                && let Some(rev) = val.get("revision_tag").and_then(Value::as_str)
+                            {
+                                out = out.with_revision(rev);
+                            }
+                            Ok(out)
+                        }
+                        Err(CalibrAxpError::HistoryEmpty(_))
+                            if !ctx.dry_run && eng.live_controller().is_some() =>
+                        {
+                            if let Some(ctrl) = eng.live_controller() {
+                                let live_res = ctrl
+                                    .dispatch(StudioAction::DocRedo)
+                                    .await
+                                    .map_err(|reason| AxpError::JobSpawn { reason })?;
+                                return InProcessOutput::json(&json!({
+                                    "action": "redo",
+                                    "live_synced": true,
+                                    "result": live_res,
+                                }));
+                            }
+                            Err(CalibrAxpError::HistoryEmpty(
+                                "no reverted edits available to redo".to_owned(),
+                            )
+                            .into_axp_error())
+                        }
+                        Err(err) => Err(err.into_axp_error()),
                     }
-                    Ok(out)
                 })
             }
         );
@@ -1087,6 +1186,12 @@ pub fn build_calibr_provider_with_roots(
                                 .reset_document()
                                 .await
                                 .map_err(CalibrAxpError::into_axp_error)?;
+                            if let Some(ctrl) = eng.live_controller() {
+                                let _ = ctrl
+                                    .dispatch(StudioAction::DocReset)
+                                    .await
+                                    .map_err(|reason| AxpError::JobSpawn { reason })?;
+                            }
                             Ok(InProcessOutput::json(&json!({
                                 "approved": true,
                                 "reset": true,
@@ -1135,6 +1240,12 @@ pub fn build_calibr_provider_with_roots(
                         .apply_cst(&cst, dry_run, None)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
+                    if !dry_run && let Some(ctrl) = eng.live_controller() {
+                        let _ = ctrl
+                            .dispatch(StudioAction::DocApplyCst { cst_source: cst })
+                            .await
+                            .map_err(|reason| AxpError::JobSpawn { reason })?;
+                    }
                     let mut out = InProcessOutput::json(&val)?;
                     if !dry_run {
                         if let Some(rev) = val.get("revision_tag").and_then(Value::as_str) {
@@ -1489,7 +1600,7 @@ pub fn build_calibr_provider_with_roots(
 
     // 24. calibr.fs.list_files
     {
-        let eng = engine;
+        let eng = engine.clone();
         let read_root_override = confinement.read_root;
         register_cap!(
             builder,
@@ -1524,6 +1635,88 @@ pub fn build_calibr_provider_with_roots(
         );
     }
 
+    // 25. calibr.ui.action
+    {
+        let eng = engine;
+        register_cap!(
+            builder,
+            "calibr.ui.action",
+            "Dispatch a live Studio UI or modeling action (workspace, toolbar, sketch, feature builder, view)",
+            "calibr.ui.action(action: string, ...): StudioActionResult",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": true
+            }),
+            Some(json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "summary": { "type": "string" },
+                    "toast": { "type": ["string", "null"] },
+                    "state": { "type": ["object", "null"] },
+                    "data": {}
+                },
+                "required": ["ok", "summary"]
+            })),
+            mutating_annotations(false),
+            move |params, _ctx| {
+                let eng = eng.clone();
+                let params_owned = params.clone();
+                Box::pin(async move {
+                    let action: StudioAction =
+                        serde_json::from_value(params_owned).map_err(|err| {
+                            AxpError::InvalidParams {
+                                reason: format!("invalid StudioAction payload: {err}"),
+                            }
+                        })?;
+                    let ctrl = eng.live_controller().ok_or_else(|| AxpError::JobSpawn {
+                        reason: "calibr.ui.action requires an attached LiveStudioController (no live GUI attached)".to_owned(),
+                    })?;
+                    let res = ctrl
+                        .dispatch(action)
+                        .await
+                        .map_err(|reason| AxpError::JobSpawn { reason })?;
+                    InProcessOutput::json(&res)
+                })
+            }
+        );
+    }
+
     let provider = builder.build()?;
     Ok(Arc::new(provider))
+}
+
+fn compute_orbited_camera(
+    eye: [f64; 3],
+    target: [f64; 3],
+    yaw_deg: Option<f64>,
+    pitch_deg: Option<f64>,
+    zoom_factor: Option<f64>,
+) -> ([f64; 3], [f64; 3]) {
+    let offset = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];
+    let mut radius = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+        .sqrt()
+        .max(1.0);
+    let mut theta = offset[1].atan2(offset[0]);
+    let mut phi = (offset[2] / radius).clamp(-0.9999, 0.9999).asin();
+    if let Some(yaw) = yaw_deg {
+        theta += yaw.to_radians();
+    }
+    if let Some(pitch) = pitch_deg {
+        phi = (phi + pitch.to_radians()).clamp(-1.55, 1.55);
+    }
+    if let Some(zoom) = zoom_factor {
+        radius = (radius / zoom.clamp(0.2, 5.0)).max(0.5);
+    }
+    let cos_phi = phi.cos();
+    let new_eye = [
+        target[0] + radius * cos_phi * theta.cos(),
+        target[1] + radius * cos_phi * theta.sin(),
+        target[2] + radius * phi.sin(),
+    ];
+    (new_eye, target)
 }

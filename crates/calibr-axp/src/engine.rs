@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::controller::LiveStudioController;
 use crate::error::CalibrAxpError;
 use crate::review::{
     DrawingReviewReport, ToolingReviewReport, TutorDiagnosisReport, audit_hygiene, diagnose_model,
@@ -431,6 +432,7 @@ pub(crate) struct StateSnapshots {
 pub struct CadSessionEngine {
     pub(crate) inner: Arc<Mutex<SessionInner>>,
     pub(crate) camera_commands: Arc<std::sync::Mutex<Vec<CameraCommand>>>,
+    pub(crate) live_controller: Arc<std::sync::Mutex<Option<LiveStudioController>>>,
     pub(crate) state_store: HostStateStore,
 }
 
@@ -495,6 +497,7 @@ impl CadSessionEngine {
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
             camera_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            live_controller: Arc::new(std::sync::Mutex::new(None)),
             state_store,
         })
     }
@@ -575,6 +578,31 @@ impl CadSessionEngine {
             build_snapshots(&guard)
         };
         publish_snapshots(&self.state_store, snapshots);
+    }
+
+    /// Returns a cloned copy of the active viewport/UI view snapshot.
+    pub async fn active_view(&self) -> ActiveViewSnapshot {
+        let guard = self.inner.lock().await;
+        guard.active_view.clone()
+    }
+
+    /// Attaches or detaches a [`LiveStudioController`] for live GUI action forwarding.
+    pub fn set_live_controller(&self, controller: Option<LiveStudioController>) {
+        let mut guard = self
+            .live_controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = controller;
+    }
+
+    /// Returns a cloned handle to the attached [`LiveStudioController`], if any.
+    #[must_use]
+    pub fn live_controller(&self) -> Option<LiveStudioController> {
+        let guard = self
+            .live_controller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
     }
 
     /// Drains and returns all queued [`CameraCommand`] items emitted by `calibr.view.camera`.

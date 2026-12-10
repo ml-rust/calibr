@@ -14,7 +14,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::stream;
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -22,6 +22,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::activity::{
     ActivityBus, ActivityEvent, ActivitySnapshot, StudioAutomationState, UiTreeSnapshot,
 };
+use crate::controller::{LiveStudioController, StudioAction, StudioActionResult};
 use crate::error::CalibrAxpError;
 
 /// Maximum allowed HTTP request body size for AXP loopback routers (`16 MiB`).
@@ -47,6 +48,7 @@ pub fn build_loopback_router(
 #[derive(Clone)]
 struct AutomationRouterState {
     bus: Arc<ActivityBus>,
+    controller: Option<LiveStudioController>,
     bearer_token: Arc<str>,
 }
 
@@ -97,6 +99,26 @@ pub fn build_automation_router(
     bus: Arc<ActivityBus>,
     bearer_token: &str,
 ) -> Result<Router, CalibrAxpError> {
+    build_live_automation_router(bus, None, bearer_token)
+}
+
+/// Builds the opt-in loopback automation [`axum::Router`] exposing:
+/// - `GET /v1/activity` -> [`ActivitySnapshot`]
+/// - `GET /v1/events` -> `text/event-stream` SSE of [`ActivityEvent`] with `Last-Event-ID` / `?since=` replay
+/// - `GET /v1/ui-tree` -> [`UiTreeSnapshot`]
+/// - `GET /v1/state` -> [`StudioAutomationState`]
+/// - `POST /v1/action` -> dispatches [`StudioAction`] onto `controller` (`503` when `None`)
+///
+/// Every route enforces `Authorization: Bearer <token>` and returns `401 Unauthorized` otherwise.
+///
+/// # Errors
+///
+/// Returns [`CalibrAxpError::InvalidInput`] if `bearer_token` is empty.
+pub fn build_live_automation_router(
+    bus: Arc<ActivityBus>,
+    controller: Option<LiveStudioController>,
+    bearer_token: &str,
+) -> Result<Router, CalibrAxpError> {
     if bearer_token.trim().is_empty() {
         return Err(CalibrAxpError::InvalidInput(
             "automation bearer token must not be empty".to_owned(),
@@ -104,6 +126,7 @@ pub fn build_automation_router(
     }
     let state = AutomationRouterState {
         bus,
+        controller,
         bearer_token: Arc::from(bearer_token),
     };
     Ok(Router::new()
@@ -111,6 +134,7 @@ pub fn build_automation_router(
         .route("/v1/events", get(handle_events))
         .route("/v1/ui-tree", get(handle_ui_tree))
         .route("/v1/state", get(handle_state))
+        .route("/v1/action", post(handle_action))
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_AXP_HTTP_BODY_BYTES)))
 }
@@ -137,6 +161,40 @@ async fn handle_state(
 ) -> Result<Json<StudioAutomationState>, StatusCode> {
     check_bearer_auth(&headers, &state.bearer_token)?;
     Ok(Json(state.bus.studio_state()))
+}
+
+async fn handle_action(
+    State(state): State<AutomationRouterState>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Result<(StatusCode, Json<StudioActionResult>), StatusCode> {
+    check_bearer_auth(&headers, &state.bearer_token)?;
+    let action: StudioAction = match serde_json::from_slice(&body) {
+        Ok(action) => action,
+        Err(err) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(StudioActionResult::error(format!(
+                    "invalid StudioAction JSON: {err}"
+                ))),
+            ));
+        }
+    };
+    let Some(controller) = &state.controller else {
+        return Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(StudioActionResult::error(
+                "live studio controller is not attached",
+            )),
+        ));
+    };
+    match controller.dispatch(action).await {
+        Ok(res) => Ok((StatusCode::OK, Json(res))),
+        Err(msg) => Ok((
+            StatusCode::BAD_REQUEST,
+            Json(StudioActionResult::error(msg)),
+        )),
+    }
 }
 
 fn event_to_sse(ev: &ActivityEvent) -> Event {

@@ -4,6 +4,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod activity;
 #[cfg(not(target_arch = "wasm32"))]
+mod controller;
+#[cfg(not(target_arch = "wasm32"))]
 mod engine;
 #[cfg(not(target_arch = "wasm32"))]
 mod error;
@@ -30,6 +32,10 @@ pub use activity::{
     ACTIVITY_RING_CAPACITY, ActivityBus, ActivityEvent, ActivityPhase, ActivitySnapshot, ActorKind,
     HUMAN_ACTIVE_TTL_MS, StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
     now_unix_ms,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use controller::{
+    LiveActionEnvelope, LiveActionReceiver, LiveStudioController, StudioAction, StudioActionResult,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::{
@@ -73,4 +79,7 @@ pub use review::{
 };
 pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{MAX_AXP_HTTP_BODY_BYTES, build_automation_router, build_loopback_router};
+pub use server::{
+    MAX_AXP_HTTP_BODY_BYTES, build_automation_router, build_live_automation_router,
+    build_loopback_router,
+};

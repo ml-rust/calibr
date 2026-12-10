@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cadr::brep::collision::{triangle_triangle_distance, winding_number};
 use cadr::brep::{
-    BooleanOp, BvhAabb, OriginFeature, TessellatedMesh, TessellationLod, TriangleBvh,
+    BooleanOp, BrepError, BvhAabb, OriginFeature, TessellatedMesh, TessellationLod, TriangleBvh,
     boolean_solids, tessellate_solid,
 };
 use calibr_features::{KernelSolid, transform_solid};
@@ -311,17 +311,12 @@ pub fn check_interference_and_clearance(
                     Some(s) => Cow::Borrowed(s),
                     None => Cow::Borrowed(src_b),
                 };
-                let (inter_model, _) = boolean_solids(
-                    &solid_a.model,
-                    solid_a.solid,
-                    &solid_b.model,
-                    solid_b.solid,
-                    BooleanOp::Intersection,
+                let overlap_vol = compute_intersection_volume_mm3(
+                    solid_a.as_ref(),
+                    solid_b.as_ref(),
+                    item_b.id,
+                    cfg.volume_tol_mm3,
                 )?;
-                let mut overlap_vol = 0.0_f64;
-                for (sid, _) in inter_model.solids.iter() {
-                    overlap_vol += inter_model.mass_properties(sid, 1.0)?.volume;
-                }
                 if overlap_vol > cfg.volume_tol_mm3 {
                     return Ok(PairEval::Interference(InterferenceHit {
                         instance_a: item_a.id,
@@ -381,6 +376,68 @@ pub fn check_interference_and_clearance(
         interferences,
         clearance_violations,
     })
+}
+
+fn solid_intersection_volume_mm3(
+    solid_a: &KernelSolid,
+    solid_b: &KernelSolid,
+) -> Result<f64, BrepError> {
+    let (inter_model, _) = boolean_solids(
+        &solid_a.model,
+        solid_a.solid,
+        &solid_b.model,
+        solid_b.solid,
+        BooleanOp::Intersection,
+    )?;
+    let mut overlap_vol = 0.0_f64;
+    for (sid, _) in inter_model.solids.iter() {
+        overlap_vol += inter_model.mass_properties(sid, 1.0)?.volume;
+    }
+    Ok(overlap_vol)
+}
+
+fn compute_intersection_volume_mm3(
+    solid_a: &KernelSolid,
+    solid_b: &KernelSolid,
+    instance_b_id: InstanceId,
+    volume_tol_mm3: f64,
+) -> Result<f64, AssemblyError> {
+    match solid_intersection_volume_mm3(solid_a, solid_b) {
+        Ok(vol) => Ok(vol),
+        Err(orig_err @ BrepError::BooleanError(_)) => {
+            // Flush/coplanar or tangent-bore contacts can cause deterministic ray-cast parity
+            // grazing in `boolean_solids`. Probe all 8 octants with a sub-micron (~0.3 um)
+            // translation so coplanar/coaxial coincidences break cleanly; any separating octant
+            // proves zero volumetric overlap, while genuine interference remains > volume_tol_mm3.
+            const PERTURB_OFFSETS: [[f64; 3]; 8] = [
+                [2.3e-4, 2.9e-4, 3.1e-4],
+                [-2.3e-4, -2.9e-4, -3.1e-4],
+                [2.3e-4, -2.9e-4, 3.1e-4],
+                [-2.3e-4, 2.9e-4, -3.1e-4],
+                [2.3e-4, 2.9e-4, -3.1e-4],
+                [-2.3e-4, -2.9e-4, 3.1e-4],
+                [2.3e-4, -2.9e-4, -3.1e-4],
+                [-2.3e-4, 2.9e-4, 3.1e-4],
+            ];
+            let mut min_vol: Option<f64> = None;
+            for delta in PERTURB_OFFSETS {
+                let xform = Se3::translation(delta).to_kernel_transform()?;
+                let (shifted_b, _) =
+                    transform_solid(solid_b, &xform, OriginFeature::new(instance_b_id.0, 0))?;
+                if let Ok(vol) = solid_intersection_volume_mm3(solid_a, &shifted_b) {
+                    if vol <= volume_tol_mm3 {
+                        return Ok(0.0);
+                    }
+                    min_vol = Some(min_vol.map_or(vol, |cur| cur.min(vol)));
+                }
+            }
+            match min_vol {
+                Some(vol) => Ok(vol),
+                None => Err(orig_err.into()),
+            }
+        }
+        Err(other) => Err(other.into()),
+    }
 }
 
 fn transform_tessellated_mesh(local: &TessellatedMesh, world: &Se3) -> WorldTriMesh {

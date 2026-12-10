@@ -289,7 +289,16 @@ fn GlobalShortcutsHost() -> Element {
             match &key_event.logical_key {
                 Key::Named(NamedKey::Escape) => {
                     let mut app = state.write();
-                    app.dismiss_overlays();
+                    let has_transient_popup = app.active_gizmo_drag.is_some()
+                        || app.command_palette.is_some()
+                        || app.context_menu.is_some()
+                        || app.dim_hud.is_some()
+                        || app.file_prompt.is_some()
+                        || app.dirty_close_prompt
+                        || app.show_start_hub;
+                    if has_transient_popup || !app.cancel_sketch_draw_or_tool() {
+                        app.dismiss_overlays();
+                    }
                     sync_bridge(&bridge.read(), &app);
                 }
                 Key::Named(NamedKey::Tab) if !input_focused => {

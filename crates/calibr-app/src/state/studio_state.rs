@@ -201,6 +201,8 @@ pub struct StudioState {
     pub active_gizmo_drag: Option<ActiveGizmoDrag>,
     /// First-click 2D anchor point `[u, v]` for interactive canvas sketching.
     pub sketch_draw_anchor: Option<[f64; 2]>,
+    /// Live 2D cursor hover coordinate `[u, v]` on the active sketch plane for snap crosshair and rubber-band preview.
+    pub sketch_hover_point: Option<[f64; 2]>,
     /// Accumulated freehand stylus/pointer stroke samples `[u, v]` for `fit_scribble_nurbs`.
     pub sketch_scribble_points: Vec<[f64; 2]>,
     /// Editable half-edge triangle meshes keyed by imported mesh [`BodyId`].
@@ -367,6 +369,7 @@ impl Default for StudioState {
             active_gizmo_handles: Vec::new(),
             active_gizmo_drag: None,
             sketch_draw_anchor: None,
+            sketch_hover_point: None,
             sketch_scribble_points: Vec::new(),
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),

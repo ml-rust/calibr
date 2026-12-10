@@ -2,13 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use cadr::brep::LocalRole;
+use cadr::brep::{LocalRole, Profile2d, ProfileSegment2d, Surface};
 use calibr::assembly::InstanceId;
 use calibr::model::{
-    BodyId, CstItem, Dimension, Expr, ModelError, ParameterTable, Quantity, Unit, to_unit,
+    BodyId, CstItem, CstPatch, Dimension, Expr, FeatureDecl, FeatureId, ModelError, ParameterTable,
+    PatchOp, Quantity, Unit, to_unit,
 };
+use calibr::sketch::extract_profiles;
 
-use super::{DimHudState, InspectorPanel, StudioState, explode_axis_from_label};
+use super::{
+    DimHudState, FeatureBuilderKind, FeatureBuilderState, InspectorPanel, StudioState,
+    WorkspaceMode, explode_axis_from_label,
+};
 use crate::error::AppError;
 
 impl StudioState {
@@ -53,6 +58,758 @@ impl StudioState {
                 ("Merge".to_string(), true),
             ],
         };
+    }
+
+    /// Opens `InspectorPanel::FeatureBuilder` pre-populated with sensible defaults and a live
+    /// target summary for `kind`.
+    pub fn open_feature_builder(&mut self, kind: FeatureBuilderKind) {
+        self.text_input_focused = false;
+        if self.exploded_view || self.inspector == InspectorPanel::ExplodedView {
+            self.close_explode_panel();
+        }
+        let has_body = !self.scene.bodies.is_empty()
+            || !self.bodies.is_empty()
+            || !self.history.doc.features().is_empty();
+        let target_body = self.active_body_id();
+        let sketch_profile_count = self
+            .active_sketch
+            .as_ref()
+            .and_then(|(sk, _)| extract_profiles(sk).ok())
+            .map_or(0, |p| p.len());
+        let selected_edges = self.scene.selection.selected_edges.len();
+
+        let target_summary = match kind {
+            FeatureBuilderKind::Extrude => {
+                if sketch_profile_count > 0 {
+                    format!(
+                        "Target: Active sketch ({sketch_profile_count} closed profile{})",
+                        if sketch_profile_count == 1 { "" } else { "s" }
+                    )
+                } else if has_body {
+                    format!("Target: Body #{} (boss extrusion)", target_body.0)
+                } else {
+                    "Blank document — creates starter block (or sketch a profile first)".to_string()
+                }
+            }
+            FeatureBuilderKind::Cut => {
+                if !has_body {
+                    "No body yet — sketch & extrude a solid first".to_string()
+                } else if sketch_profile_count > 0 {
+                    format!(
+                        "Target: Body #{} · Active sketch ({sketch_profile_count} closed profile{})",
+                        target_body.0,
+                        if sketch_profile_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Target: Body #{} (pocket cut)", target_body.0)
+                }
+            }
+            FeatureBuilderKind::Revolve => {
+                if sketch_profile_count > 0 {
+                    format!(
+                        "Target: Active sketch ({sketch_profile_count} closed profile{})",
+                        if sketch_profile_count == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Target: New revolved solid".to_string()
+                }
+            }
+            FeatureBuilderKind::Hole => {
+                if !has_body {
+                    "No body yet — sketch & extrude a solid first".to_string()
+                } else {
+                    format!("Target: Body #{} · Top face center", target_body.0)
+                }
+            }
+            FeatureBuilderKind::Fillet | FeatureBuilderKind::Chamfer => {
+                if !has_body {
+                    "No body yet — sketch & extrude a solid first".to_string()
+                } else if selected_edges > 0 {
+                    format!(
+                        "Target: Body #{} · {selected_edges} selected edge{}",
+                        target_body.0,
+                        if selected_edges == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Target: Body #{} · Sharp edges", target_body.0)
+                }
+            }
+            FeatureBuilderKind::Shell => {
+                if !has_body {
+                    "No body yet — sketch & extrude a solid first".to_string()
+                } else {
+                    format!("Target: Body #{} · Top open face", target_body.0)
+                }
+            }
+            FeatureBuilderKind::Draft => {
+                if !has_body {
+                    "No body yet — sketch & extrude a solid first".to_string()
+                } else {
+                    format!("Target: Body #{} · Pull +Z", target_body.0)
+                }
+            }
+        };
+
+        let default_edge_mode = if selected_edges > 0 {
+            "selected".to_string()
+        } else {
+            "sharp".to_string()
+        };
+
+        let (primary_value, secondary_value, tertiary_value, symmetric) = match kind {
+            FeatureBuilderKind::Extrude => (
+                "20.0 mm".to_string(),
+                "40.0 mm".to_string(),
+                "30.0 mm".to_string(),
+                false,
+            ),
+            FeatureBuilderKind::Cut => ("10.0 mm".to_string(), String::new(), String::new(), false),
+            FeatureBuilderKind::Revolve => (
+                "360.0 deg".to_string(),
+                "12.0 mm".to_string(),
+                "24.0 mm".to_string(),
+                false,
+            ),
+            FeatureBuilderKind::Hole => (
+                "8.0 mm".to_string(),
+                "through".to_string(),
+                String::new(),
+                true,
+            ),
+            FeatureBuilderKind::Fillet => {
+                let r = self.safe_default_edge_blend_mm(target_body, 2.0);
+                (format!("{r:.1} mm"), String::new(), String::new(), false)
+            }
+            FeatureBuilderKind::Chamfer => {
+                let d = self.safe_default_edge_blend_mm(target_body, 1.5);
+                (format!("{d:.1} mm"), String::new(), String::new(), false)
+            }
+            FeatureBuilderKind::Shell => {
+                ("2.0 mm".to_string(), String::new(), String::new(), false)
+            }
+            FeatureBuilderKind::Draft => {
+                ("2.0 deg".to_string(), String::new(), String::new(), false)
+            }
+        };
+
+        self.active_tool = Some(kind.icon());
+        self.inspector = InspectorPanel::FeatureBuilder(FeatureBuilderState {
+            kind,
+            primary_value,
+            secondary_value,
+            tertiary_value,
+            symmetric,
+            edge_mode: default_edge_mode,
+            target_summary,
+        });
+        self.toast = Some((
+            false,
+            format!(
+                "{} builder open — adjust parameters and click Apply",
+                kind.title()
+            ),
+        ));
+    }
+
+    /// Closes `InspectorPanel::FeatureBuilder` and resets focus/tool state without mutating the CST.
+    pub fn close_feature_builder(&mut self) {
+        if matches!(self.inspector, InspectorPanel::FeatureBuilder(_)) {
+            self.inspector = InspectorPanel::Hidden;
+        }
+        self.active_tool = None;
+        self.text_input_focused = false;
+    }
+
+    /// Evaluates and commits the currently open [`InspectorPanel::FeatureBuilder`] into the live
+    /// CST document, updating the 3D B-Rep scene and closing the builder on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no feature builder is open, an input expression is invalid, a
+    /// required target body is missing, or parametric B-Rep evaluation fails.
+    pub fn apply_feature_builder(&mut self) -> Result<FeatureId, AppError> {
+        let builder = match &self.inspector {
+            InspectorPanel::FeatureBuilder(fb) => fb.clone(),
+            _ => {
+                return Err(AppError::Cli(
+                    "No active Feature Builder inspector is open".to_string(),
+                ));
+            }
+        };
+
+        let has_body = !self.scene.bodies.is_empty()
+            || !self.bodies.is_empty()
+            || !self.history.doc.features().is_empty();
+        let target_body = self.active_body_id();
+
+        let fid = match builder.kind {
+            FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut => {
+                let cut = builder.kind == FeatureBuilderKind::Cut;
+                let depth_mm = self.eval_inline_length_mm(&builder.primary_value)?;
+                if !depth_mm.is_finite() || depth_mm <= 0.0 {
+                    return Err(AppError::Cli(format!(
+                        "Extrude depth must be positive, got {depth_mm}"
+                    )));
+                }
+                if cut && !has_body {
+                    let msg = "Cut Extrude requires an existing solid body — sketch & extrude a solid first".to_string();
+                    self.toast = Some((true, msg.clone()));
+                    return Err(AppError::Cli(msg));
+                }
+
+                let sketch_profile = self
+                    .active_sketch
+                    .as_ref()
+                    .and_then(|(sk, _)| extract_profiles(sk).ok())
+                    .and_then(|mut profiles| {
+                        profiles.sort_by(|a, b| b.area.total_cmp(&a.area));
+                        profiles.into_iter().next().map(|ep| ep.profile)
+                    });
+
+                if let Some(profile) = sketch_profile {
+                    let fid = self.next_feature_id();
+                    let mut params = BTreeMap::new();
+                    encode_profile_to_cst_params(&profile, &mut params)?;
+                    params.insert("distance".to_string(), format!("{depth_mm:.3} mm"));
+                    if builder.symmetric {
+                        params.insert("symmetric".to_string(), "true".to_string());
+                    }
+                    if cut {
+                        params.insert("cut".to_string(), "true".to_string());
+                    }
+
+                    let label = if cut {
+                        format!("Cut Sketch {}", fid.0)
+                    } else {
+                        format!("Extrude Sketch {}", fid.0)
+                    };
+
+                    let (patch_ops, bid) = if cut {
+                        let deps: Vec<FeatureId> = self
+                            .latest_feature_id_for_body(target_body)
+                            .into_iter()
+                            .collect();
+                        let mut decl = FeatureDecl::new(fid, "extrude", label.clone())
+                            .with_deps(deps)
+                            .with_params(params);
+                        decl.body = Some(target_body);
+                        (
+                            vec![PatchOp::InsertFeature {
+                                before: None,
+                                feature: Box::new(decl),
+                            }],
+                            target_body,
+                        )
+                    } else {
+                        let bid = if has_body {
+                            self.next_body_id()
+                        } else {
+                            BodyId(1)
+                        };
+                        let mut decl =
+                            FeatureDecl::new(fid, "extrude", label.clone()).with_params(params);
+                        decl.body = Some(bid);
+                        (
+                            vec![
+                                PatchOp::UpsertBody {
+                                    id: bid,
+                                    name: format!("Body {}", bid.0),
+                                },
+                                PatchOp::InsertFeature {
+                                    before: None,
+                                    feature: Box::new(decl),
+                                },
+                            ],
+                            bid,
+                        )
+                    };
+
+                    self.apply_cst_patch(CstPatch::new(patch_ops), format!("Add {label}"))?;
+                    self.active_sketch = None;
+                    self.sketch_draw_anchor = None;
+                    self.sketch_hover_point = None;
+                    self.sketch_scribble_points.clear();
+                    self.workspace = WorkspaceMode::Part;
+                    self.bump_sketch_revision();
+                    if !has_body {
+                        let _ = self.fit_all();
+                    }
+                    self.toast = Some((
+                        false,
+                        format!(
+                            "{} Body #{} ({depth_mm:.1} mm)",
+                            if cut { "Cut" } else { "Extruded" },
+                            bid.0
+                        ),
+                    ));
+                    fid
+                } else if !cut && !has_body {
+                    let width_mm = self
+                        .eval_inline_length_mm(&builder.secondary_value)
+                        .unwrap_or(40.0)
+                        .max(1.0);
+                    let length_mm = self
+                        .eval_inline_length_mm(&builder.tertiary_value)
+                        .unwrap_or(30.0)
+                        .max(1.0);
+                    let fid = self.next_feature_id();
+                    let bid = BodyId(1);
+                    let label = format!("Extrude Block {}", fid.0);
+                    let mut params = BTreeMap::new();
+                    let z0 = if builder.symmetric {
+                        -0.5 * depth_mm
+                    } else {
+                        0.0
+                    };
+                    params.insert("origin".to_string(), format!("[0 mm, 0 mm, {z0:.3} mm]"));
+                    params.insert("width".to_string(), format!("{width_mm:.3} mm"));
+                    params.insert("depth".to_string(), format!("{length_mm:.3} mm"));
+                    params.insert("height".to_string(), format!("{depth_mm:.3} mm"));
+                    let mut decl = FeatureDecl::new(fid, "box", label.clone()).with_params(params);
+                    decl.body = Some(bid);
+                    let patch = CstPatch::new(vec![
+                        PatchOp::UpsertBody {
+                            id: bid,
+                            name: "Body 1".to_string(),
+                        },
+                        PatchOp::InsertFeature {
+                            before: None,
+                            feature: Box::new(decl),
+                        },
+                    ]);
+                    self.apply_cst_patch(patch, format!("Add {label}"))?;
+                    self.workspace = WorkspaceMode::Part;
+                    let _ = self.fit_all();
+                    self.toast = Some((
+                        false,
+                        format!("Created {width_mm:.1}×{length_mm:.1}×{depth_mm:.1} mm solid"),
+                    ));
+                    fid
+                } else {
+                    let fid = self.next_feature_id();
+                    let (bmin, bmax) = self
+                        .scene
+                        .bounding_box()
+                        .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+                    let cx = 0.5 * (bmin[0] + bmax[0]);
+                    let cy = 0.5 * (bmin[1] + bmax[1]);
+                    let sx = ((bmax[0] - bmin[0]) * 0.35).clamp(8.0, 30.0);
+                    let sy = ((bmax[1] - bmin[1]) * 0.35).clamp(8.0, 24.0);
+                    let z0 = if cut {
+                        bmax[2] - depth_mm + 0.5
+                    } else {
+                        bmax[2]
+                    };
+                    let label = if cut {
+                        format!("Cut Extrude {}", fid.0)
+                    } else {
+                        format!("Boss Extrude {}", fid.0)
+                    };
+                    let deps: Vec<FeatureId> = self
+                        .latest_feature_id_for_body(target_body)
+                        .into_iter()
+                        .collect();
+                    let mut params = BTreeMap::new();
+                    params.insert(
+                        "origin".to_string(),
+                        format!(
+                            "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                            cx - 0.5 * sx,
+                            cy - 0.5 * sy,
+                            z0
+                        ),
+                    );
+                    params.insert("width".to_string(), format!("{sx:.2} mm"));
+                    params.insert("depth".to_string(), format!("{sy:.2} mm"));
+                    params.insert("height".to_string(), format!("{depth_mm:.2} mm"));
+                    if cut {
+                        params.insert("cut".to_string(), "true".to_string());
+                    }
+                    let mut decl = FeatureDecl::new(fid, "box", label.clone())
+                        .with_deps(deps)
+                        .with_params(params);
+                    decl.body = Some(target_body);
+                    self.apply_cst_patch(
+                        CstPatch::single(PatchOp::InsertFeature {
+                            before: None,
+                            feature: Box::new(decl),
+                        }),
+                        format!("Add {label}"),
+                    )?;
+                    self.workspace = WorkspaceMode::Part;
+                    self.toast = Some((false, format!("Added {label} ({depth_mm:.1} mm)")));
+                    fid
+                }
+            }
+            FeatureBuilderKind::Revolve => {
+                let angle_deg = parse_angle_deg(&builder.primary_value, 360.0)?;
+                let sketch_profile = self
+                    .active_sketch
+                    .as_ref()
+                    .and_then(|(sk, _)| extract_profiles(sk).ok())
+                    .and_then(|mut profiles| {
+                        profiles.sort_by(|a, b| b.area.total_cmp(&a.area));
+                        profiles.into_iter().next().map(|ep| ep.profile)
+                    });
+
+                if let Some(profile) = sketch_profile {
+                    let fid = self.next_feature_id();
+                    let bid = if has_body {
+                        self.next_body_id()
+                    } else {
+                        BodyId(1)
+                    };
+                    let label = format!("Revolve {}", fid.0);
+                    let mut params = BTreeMap::new();
+                    encode_profile_to_cst_params(&profile, &mut params)?;
+                    let min_u = profile_min_u(&profile);
+                    let axis_u = if min_u > 0.5 { 0.0 } else { min_u - 1.0 };
+                    let axis_origin = [
+                        profile.plane_origin[0] + profile.u_axis[0] * axis_u,
+                        profile.plane_origin[1] + profile.u_axis[1] * axis_u,
+                        profile.plane_origin[2] + profile.u_axis[2] * axis_u,
+                    ];
+                    params.insert("angle".to_string(), format!("{angle_deg:.2} deg"));
+                    params.insert(
+                        "axis_origin".to_string(),
+                        format!(
+                            "[{:.3} mm, {:.3} mm, {:.3} mm]",
+                            axis_origin[0], axis_origin[1], axis_origin[2]
+                        ),
+                    );
+                    params.insert(
+                        "axis_dir".to_string(),
+                        format!(
+                            "[{:.6}, {:.6}, {:.6}]",
+                            profile.v_axis[0], profile.v_axis[1], profile.v_axis[2]
+                        ),
+                    );
+                    let mut decl =
+                        FeatureDecl::new(fid, "revolve", label.clone()).with_params(params);
+                    decl.body = Some(bid);
+                    self.apply_cst_patch(
+                        CstPatch::new(vec![
+                            PatchOp::UpsertBody {
+                                id: bid,
+                                name: label.clone(),
+                            },
+                            PatchOp::InsertFeature {
+                                before: None,
+                                feature: Box::new(decl),
+                            },
+                        ]),
+                        format!("Add {label}"),
+                    )?;
+                    self.active_sketch = None;
+                    self.sketch_draw_anchor = None;
+                    self.sketch_hover_point = None;
+                    self.sketch_scribble_points.clear();
+                    self.workspace = WorkspaceMode::Part;
+                    self.bump_sketch_revision();
+                    if !has_body {
+                        let _ = self.fit_all();
+                    }
+                    self.toast = Some((false, format!("Revolved sketch ({angle_deg:.1}°)")));
+                    fid
+                } else {
+                    let radius_mm = self
+                        .eval_inline_length_mm(&builder.secondary_value)
+                        .unwrap_or(12.0)
+                        .max(1.0);
+                    let height_mm = self
+                        .eval_inline_length_mm(&builder.tertiary_value)
+                        .unwrap_or(24.0)
+                        .max(1.0);
+                    let fid = self.next_feature_id();
+                    let bid = if has_body {
+                        self.next_body_id()
+                    } else {
+                        BodyId(1)
+                    };
+                    let label = format!("Revolve {}", fid.0);
+                    let origin = if has_body {
+                        let (bmin, bmax) = self
+                            .scene
+                            .bounding_box()
+                            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+                        [
+                            bmax[0] + radius_mm + 4.0,
+                            0.5 * (bmin[1] + bmax[1]),
+                            bmin[2],
+                        ]
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let mut params = BTreeMap::new();
+                    params.insert(
+                        "origin".to_string(),
+                        format!(
+                            "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                            origin[0], origin[1], origin[2]
+                        ),
+                    );
+                    params.insert("radius".to_string(), format!("{radius_mm:.2} mm"));
+                    params.insert("height".to_string(), format!("{height_mm:.2} mm"));
+                    let mut decl =
+                        FeatureDecl::new(fid, "cylinder", label.clone()).with_params(params);
+                    decl.body = Some(bid);
+                    self.apply_cst_patch(
+                        CstPatch::new(vec![
+                            PatchOp::UpsertBody {
+                                id: bid,
+                                name: label.clone(),
+                            },
+                            PatchOp::InsertFeature {
+                                before: None,
+                                feature: Box::new(decl),
+                            },
+                        ]),
+                        format!("Add {label}"),
+                    )?;
+                    self.workspace = WorkspaceMode::Part;
+                    if !has_body {
+                        let _ = self.fit_all();
+                    }
+                    self.toast = Some((
+                        false,
+                        format!("Added {label} (R{radius_mm:.1} × {height_mm:.1} mm)"),
+                    ));
+                    fid
+                }
+            }
+            FeatureBuilderKind::Hole => {
+                if !has_body {
+                    let msg =
+                        "Hole requires an existing solid body — create or extrude a solid first"
+                            .to_string();
+                    self.toast = Some((true, msg.clone()));
+                    return Err(AppError::Cli(msg));
+                }
+                let diameter_mm = self.eval_inline_length_mm(&builder.primary_value)?;
+                if !diameter_mm.is_finite() || diameter_mm <= 0.0 {
+                    return Err(AppError::Cli(format!(
+                        "Hole diameter must be positive, got {diameter_mm}"
+                    )));
+                }
+                let depth_str = if builder.symmetric
+                    || builder.secondary_value.trim().is_empty()
+                    || builder
+                        .secondary_value
+                        .trim()
+                        .eq_ignore_ascii_case("through")
+                {
+                    "through".to_string()
+                } else {
+                    let d = self.eval_inline_length_mm(&builder.secondary_value)?;
+                    format!("{d:.2} mm")
+                };
+                let fid = self.next_feature_id();
+                let (bmin, bmax) = self
+                    .scene
+                    .bounding_box()
+                    .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+                let cx = 0.5 * (bmin[0] + bmax[0]);
+                let cy = 0.5 * (bmin[1] + bmax[1]);
+                let top_z = bmax[2];
+                let label = format!("Hole D{diameter_mm:.1} #{}", fid.0);
+                let deps: Vec<FeatureId> = self
+                    .latest_feature_id_for_body(target_body)
+                    .into_iter()
+                    .collect();
+                let mut params = BTreeMap::new();
+                params.insert("diameter".to_string(), format!("{diameter_mm:.2} mm"));
+                params.insert("depth".to_string(), depth_str);
+                params.insert(
+                    "entry_point".to_string(),
+                    format!("[{cx:.2} mm, {cy:.2} mm, {top_z:.2} mm]"),
+                );
+                params.insert("direction".to_string(), "[0, 0, -1]".to_string());
+                let mut decl = FeatureDecl::new(fid, "hole", label.clone())
+                    .with_deps(deps)
+                    .with_params(params);
+                decl.body = Some(target_body);
+                self.apply_cst_patch(
+                    CstPatch::single(PatchOp::InsertFeature {
+                        before: None,
+                        feature: Box::new(decl),
+                    }),
+                    format!("Add {label}"),
+                )?;
+                self.toast = Some((false, format!("Added {label}")));
+                fid
+            }
+            FeatureBuilderKind::Fillet => {
+                if !has_body {
+                    let msg =
+                        "Fillet requires an existing solid body — create or extrude a solid first"
+                            .to_string();
+                    self.toast = Some((true, msg.clone()));
+                    return Err(AppError::Cli(msg));
+                }
+                let radius_mm = self.eval_inline_length_mm(&builder.primary_value)?;
+                if !radius_mm.is_finite() || radius_mm <= 0.0 {
+                    return Err(AppError::Cli(format!(
+                        "Fillet radius must be positive, got {radius_mm}"
+                    )));
+                }
+                let edges_param = self.resolve_builder_edges_param(target_body, &builder.edge_mode);
+                let fid = self.next_feature_id();
+                let label = format!("Fillet R{radius_mm:.1} #{}", fid.0);
+                let deps: Vec<FeatureId> = self
+                    .latest_feature_id_for_body(target_body)
+                    .into_iter()
+                    .collect();
+                let mut params = BTreeMap::new();
+                params.insert("radius".to_string(), format!("{radius_mm:.3} mm"));
+                params.insert("edges".to_string(), edges_param);
+                let mut decl = FeatureDecl::new(fid, "fillet", label.clone())
+                    .with_deps(deps)
+                    .with_params(params);
+                decl.body = Some(target_body);
+                self.apply_cst_patch(
+                    CstPatch::single(PatchOp::InsertFeature {
+                        before: None,
+                        feature: Box::new(decl),
+                    }),
+                    format!("Add {label}"),
+                )?;
+                self.toast = Some((false, format!("Added {label}")));
+                fid
+            }
+            FeatureBuilderKind::Chamfer => {
+                if !has_body {
+                    let msg =
+                        "Chamfer requires an existing solid body — create or extrude a solid first"
+                            .to_string();
+                    self.toast = Some((true, msg.clone()));
+                    return Err(AppError::Cli(msg));
+                }
+                let d1_mm = self.eval_inline_length_mm(&builder.primary_value)?;
+                if !d1_mm.is_finite() || d1_mm <= 0.0 {
+                    return Err(AppError::Cli(format!(
+                        "Chamfer distance must be positive, got {d1_mm}"
+                    )));
+                }
+                let edges_param = self.resolve_builder_edges_param(target_body, &builder.edge_mode);
+                let fid = self.next_feature_id();
+                let label = format!("Chamfer C{d1_mm:.1} #{}", fid.0);
+                let deps: Vec<FeatureId> = self
+                    .latest_feature_id_for_body(target_body)
+                    .into_iter()
+                    .collect();
+                let mut params = BTreeMap::new();
+                if !builder.secondary_value.trim().is_empty() {
+                    let d2_mm = self.eval_inline_length_mm(&builder.secondary_value)?;
+                    params.insert("d1".to_string(), format!("{d1_mm:.3} mm"));
+                    params.insert("d2".to_string(), format!("{d2_mm:.3} mm"));
+                } else {
+                    params.insert("distance".to_string(), format!("{d1_mm:.3} mm"));
+                }
+                params.insert("edges".to_string(), edges_param);
+                let mut decl = FeatureDecl::new(fid, "chamfer", label.clone())
+                    .with_deps(deps)
+                    .with_params(params);
+                decl.body = Some(target_body);
+                self.apply_cst_patch(
+                    CstPatch::single(PatchOp::InsertFeature {
+                        before: None,
+                        feature: Box::new(decl),
+                    }),
+                    format!("Add {label}"),
+                )?;
+                self.toast = Some((false, format!("Added {label}")));
+                fid
+            }
+            FeatureBuilderKind::Shell => {
+                if !has_body {
+                    let msg =
+                        "Shell requires an existing solid body — create or extrude a solid first"
+                            .to_string();
+                    self.toast = Some((true, msg.clone()));
+                    return Err(AppError::Cli(msg));
+                }
+                let thickness_mm = self.eval_inline_length_mm(&builder.primary_value)?;
+                self.append_shell_feature(thickness_mm)?
+            }
+            FeatureBuilderKind::Draft => {
+                if !has_body {
+                    let msg =
+                        "Draft requires an existing solid body — create or extrude a solid first"
+                            .to_string();
+                    self.toast = Some((true, msg.clone()));
+                    return Err(AppError::Cli(msg));
+                }
+                let angle_deg = parse_angle_deg(&builder.primary_value, 2.0)?;
+                self.append_draft_feature(angle_deg)?
+            }
+        };
+
+        self.close_feature_builder();
+        Ok(fid)
+    }
+
+    fn safe_default_edge_blend_mm(&self, target_body: BodyId, nominal_mm: f64) -> f64 {
+        let Some(eval) = self.last_eval.as_ref() else {
+            return nominal_mm;
+        };
+        let Some(body_state) = eval.bodies.get(&target_body) else {
+            return nominal_mm;
+        };
+        let mut min_cyl_r = f64::INFINITY;
+        for fid in body_state.solid.face_ids() {
+            if let Some(face) = body_state.solid.model.faces.get(fid)
+                && let Surface::Cylinder { radius, .. } = face.surface
+                && radius.is_finite()
+                && radius > 0.0
+            {
+                min_cyl_r = min_cyl_r.min(radius);
+            }
+        }
+        if min_cyl_r.is_finite() && min_cyl_r * 0.25 < nominal_mm {
+            let safe = (min_cyl_r * 0.25).clamp(0.4, nominal_mm);
+            (safe * 10.0).floor() / 10.0
+        } else {
+            nominal_mm
+        }
+    }
+
+    fn resolve_builder_edges_param(&self, target_body: BodyId, edge_mode: &str) -> String {
+        let mode = edge_mode.trim().to_ascii_lowercase();
+        if mode == "selected" {
+            let anchors = self.selected_edge_anchors_for_body(target_body);
+            if !anchors.is_empty() {
+                return format!("[{}]", anchors.join(", "));
+            }
+            return "sharp".to_string();
+        }
+        if mode == "all" {
+            return "all".to_string();
+        }
+        "sharp".to_string()
+    }
+
+    fn selected_edge_anchors_for_body(&self, target_body: BodyId) -> Vec<String> {
+        let Some(eval) = self.last_eval.as_ref() else {
+            return Vec::new();
+        };
+        let Some(body_state) = eval.bodies.get(&target_body) else {
+            return Vec::new();
+        };
+        let mut anchors = Vec::new();
+        for &(bid, eid) in &self.scene.selection.selected_edges {
+            if bid != target_body {
+                continue;
+            }
+            if let Some(pref) = body_state
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.edge_result_ref(eid))
+            {
+                anchors.push(format_persistent_ref_anchor(&pref));
+            }
+        }
+        anchors
     }
 
     /// Opens the floating viewport numeric/expression HUD from active inspector or parameter rows.
@@ -405,4 +1162,183 @@ pub(super) fn format_persistent_ref_anchor(pref: &cadr::brep::PersistentRef) -> 
         "{kind_str}:{}:{}:{role_str}:{}",
         pref.origin.feature_id, pref.origin.step, pref.split_index
     )
+}
+
+fn parse_angle_deg(raw: &str, default_deg: f64) -> Result<f64, AppError> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("deg")
+        .trim_end_matches('°')
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(default_deg);
+    }
+    let val = trimmed
+        .parse::<f64>()
+        .map_err(|_| AppError::Cli(format!("invalid angle expression `{raw}`")))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(AppError::Cli(format!(
+            "angle must be finite and positive, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
+fn encode_profile_to_cst_params(
+    profile: &Profile2d,
+    params: &mut BTreeMap<String, String>,
+) -> Result<(), AppError> {
+    let u = profile.u_axis;
+    let v = profile.v_axis;
+    let o = profile.plane_origin;
+    let near = |a: [f64; 3], b: [f64; 3]| {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6 && (a[2] - b[2]).abs() < 1e-6
+    };
+    if near(u, [1.0, 0.0, 0.0])
+        && near(v, [0.0, 1.0, 0.0])
+        && o[0].abs() < 1e-6
+        && o[1].abs() < 1e-6
+    {
+        if o[2].abs() < 1e-6 {
+            params.insert("plane".to_string(), "xy".to_string());
+        } else {
+            params.insert("plane".to_string(), format!("xy@{:.4} mm", o[2]));
+        }
+    } else if near(u, [1.0, 0.0, 0.0])
+        && near(v, [0.0, 0.0, 1.0])
+        && o[0].abs() < 1e-6
+        && o[2].abs() < 1e-6
+    {
+        if o[1].abs() < 1e-6 {
+            params.insert("plane".to_string(), "xz".to_string());
+        } else {
+            params.insert("plane".to_string(), format!("xz@{:.4} mm", o[1]));
+        }
+    } else if near(u, [0.0, 1.0, 0.0])
+        && near(v, [0.0, 0.0, 1.0])
+        && o[1].abs() < 1e-6
+        && o[2].abs() < 1e-6
+    {
+        if o[0].abs() < 1e-6 {
+            params.insert("plane".to_string(), "yz".to_string());
+        } else {
+            params.insert("plane".to_string(), format!("yz@{:.4} mm", o[0]));
+        }
+    } else {
+        params.insert(
+            "plane_origin".to_string(),
+            format!("[{:.4} mm, {:.4} mm, {:.4} mm]", o[0], o[1], o[2]),
+        );
+        params.insert(
+            "u_axis".to_string(),
+            format!("[{:.6}, {:.6}, {:.6}]", u[0], u[1], u[2]),
+        );
+        params.insert(
+            "v_axis".to_string(),
+            format!("[{:.6}, {:.6}, {:.6}]", v[0], v[1], v[2]),
+        );
+    }
+
+    if let [ProfileSegment2d::Circle { center, radius, .. }] = profile.outer.segments.as_slice() {
+        params.insert(
+            "center".to_string(),
+            format!("[{:.4} mm, {:.4} mm]", center[0], center[1]),
+        );
+        params.insert("radius".to_string(), format!("{radius:.4} mm"));
+        return Ok(());
+    }
+
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for seg in &profile.outer.segments {
+        match seg {
+            ProfileSegment2d::Line { start, .. } => push_unique_pt2(&mut pts, *start),
+            ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let steps = 8_usize;
+                for i in 0..steps {
+                    let ang = start_angle + sweep * (i as f64) / (steps as f64);
+                    push_unique_pt2(
+                        &mut pts,
+                        [
+                            center[0] + radius * ang.cos(),
+                            center[1] + radius * ang.sin(),
+                        ],
+                    );
+                }
+            }
+            ProfileSegment2d::Circle { center, radius, .. } => {
+                let steps = 24_usize;
+                for i in 0..steps {
+                    let ang = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                    push_unique_pt2(
+                        &mut pts,
+                        [
+                            center[0] + radius * ang.cos(),
+                            center[1] + radius * ang.sin(),
+                        ],
+                    );
+                }
+            }
+            ProfileSegment2d::Nurbs(nc) => {
+                let (t0, t1) = nc.domain();
+                let steps = 8_usize;
+                for i in 0..steps {
+                    let t = t0 + (t1 - t0) * (i as f64) / (steps as f64);
+                    if let Ok(p) = seg.eval(t) {
+                        push_unique_pt2(&mut pts, p);
+                    }
+                }
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return Err(AppError::Cli(
+            "Sketch profile has fewer than 3 distinct boundary vertices".to_string(),
+        ));
+    }
+    let serialized = pts
+        .iter()
+        .map(|p| format!("[{:.4} mm, {:.4} mm]", p[0], p[1]))
+        .collect::<Vec<_>>()
+        .join(", ");
+    params.insert("points".to_string(), format!("[{serialized}]"));
+    Ok(())
+}
+
+fn push_unique_pt2(pts: &mut Vec<[f64; 2]>, pt: [f64; 2]) {
+    if pts
+        .last()
+        .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-6)
+    {
+        pts.push(pt);
+    }
+}
+
+fn profile_min_u(profile: &Profile2d) -> f64 {
+    let mut min_u = f64::INFINITY;
+    for seg in &profile.outer.segments {
+        match seg {
+            ProfileSegment2d::Line { start, end } => {
+                min_u = min_u.min(start[0]).min(end[0]);
+            }
+            ProfileSegment2d::Circle { center, radius, .. }
+            | ProfileSegment2d::Arc { center, radius, .. } => {
+                min_u = min_u.min(center[0] - radius);
+            }
+            ProfileSegment2d::Nurbs(nc) => {
+                let (t0, t1) = nc.domain();
+                for i in 0..=8 {
+                    let t = t0 + (t1 - t0) * (i as f64) / 8.0;
+                    if let Ok(p) = seg.eval(t) {
+                        min_u = min_u.min(p[0]);
+                    }
+                }
+            }
+        }
+    }
+    if min_u.is_finite() { min_u } else { 0.0 }
 }

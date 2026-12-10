@@ -397,6 +397,7 @@ impl StudioState {
         self.active_gizmo_handles.clear();
         self.active_gizmo_drag = None;
         self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
         self.scene.scalar_legend = None;
         self.scene.drawing_sheet = None;

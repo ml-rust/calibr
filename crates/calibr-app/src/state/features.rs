@@ -341,7 +341,7 @@ impl StudioState {
             .collect();
         let mut params = BTreeMap::new();
         params.insert("radius".to_string(), format!("{radius_mm:.2} mm"));
-        params.insert("edges".to_string(), "all".to_string());
+        params.insert("edges".to_string(), "sharp".to_string());
         let mut decl = FeatureDecl::new(fid, "fillet", label.clone())
             .with_deps(deps)
             .with_params(params);
@@ -370,7 +370,7 @@ impl StudioState {
             .collect();
         let mut params = BTreeMap::new();
         params.insert("distance".to_string(), format!("{distance_mm:.2} mm"));
-        params.insert("edges".to_string(), "all".to_string());
+        params.insert("edges".to_string(), "sharp".to_string());
         let mut decl = FeatureDecl::new(fid, "chamfer", label.clone())
             .with_deps(deps)
             .with_params(params);

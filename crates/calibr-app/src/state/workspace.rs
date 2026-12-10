@@ -254,6 +254,78 @@ pub fn compute_layout(state: &StudioState, width: u32, height: u32) -> LayoutMet
     }
 }
 
+/// Kind of 3D parametric feature configured inside [`InspectorPanel::FeatureBuilder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FeatureBuilderKind {
+    /// Linear boss extrusion from an active sketch profile or starter parametric block.
+    Extrude,
+    /// Subtractive linear cut extrusion from an active sketch profile or target body pocket.
+    Cut,
+    /// Parametric solid revolution around an axis.
+    Revolve,
+    /// Parametric drilled or through-all hole feature.
+    Hole,
+    /// Rolling-ball edge fillet (`edges = "sharp"` by default).
+    Fillet,
+    /// Edge chamfer (`edges = "sharp"` by default).
+    Chamfer,
+    /// Thin-wall solid shelling operation.
+    Shell,
+    /// Planar side-face draft taper operation.
+    Draft,
+}
+
+impl FeatureBuilderKind {
+    /// Returns the inspector header title for this feature builder kind.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Extrude => "Extrude Boss",
+            Self::Cut => "Cut Extrude",
+            Self::Revolve => "Revolve",
+            Self::Hole => "Hole",
+            Self::Fillet => "Fillet",
+            Self::Chamfer => "Chamfer",
+            Self::Shell => "Shell",
+            Self::Draft => "Draft",
+        }
+    }
+
+    /// Returns the primary toolbar [`CadIcon`] associated with this feature builder kind.
+    #[must_use]
+    pub const fn icon(self) -> CadIcon {
+        match self {
+            Self::Extrude => CadIcon::Extrude,
+            Self::Cut => CadIcon::CutExtrude,
+            Self::Revolve => CadIcon::Revolve,
+            Self::Hole => CadIcon::Hole,
+            Self::Fillet => CadIcon::Fillet,
+            Self::Chamfer => CadIcon::Chamfer,
+            Self::Shell => CadIcon::Shell,
+            Self::Draft => CadIcon::MoveFace,
+        }
+    }
+}
+
+/// Interactive right-inspector state for configuring and applying a new 3D parametric feature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeatureBuilderState {
+    /// Feature family being configured.
+    pub kind: FeatureBuilderKind,
+    /// Primary numeric/expression input text (depth, radius, distance, diameter, thickness, or angle).
+    pub primary_value: String,
+    /// Optional secondary numeric/expression input text (starter width, hole depth, chamfer D2, or revolve radius).
+    pub secondary_value: String,
+    /// Optional tertiary numeric/expression input text (starter length or revolve height).
+    pub tertiary_value: String,
+    /// Symmetric toggle for `Extrude`/`Cut` or through-all toggle for `Hole`.
+    pub symmetric: bool,
+    /// Edge selection mode for `Fillet`/`Chamfer` (`"sharp"`, `"selected"`, or `"all"`).
+    pub edge_mode: String,
+    /// Live target summary displayed inside the Feature Builder card.
+    pub target_summary: String,
+}
+
 /// Contextual right inspector panel state (`Hidden` and `ExportModal` consume `0 px` dock width).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum InspectorPanel {
@@ -269,6 +341,8 @@ pub enum InspectorPanel {
         /// Toggle chips `(label, is_active)` (for example `Symmetric`, `Cut`, `Merge`).
         mode_chips: Vec<(String, bool)>,
     },
+    /// Interactive 3D feature creation builder (`Extrude`, `Cut`, `Revolve`, `Hole`, `Fillet`, `Chamfer`, `Shell`, `Draft`).
+    FeatureBuilder(FeatureBuilderState),
     /// Active direct-edit operation panel showing PTN preservation status.
     DirectEdit {
         /// Direct edit panel title.

@@ -11,7 +11,7 @@ use calibr::sketch::{
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
-use super::{StudioState, WorkspaceMode};
+use super::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
 
@@ -460,6 +460,7 @@ impl StudioState {
         self.active_sketch = Some((sketch, IconCullConfig::default()));
         self.workspace = WorkspaceMode::Sketch;
         self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
         self.refresh_sketch_dof();
         self.toast = Some((
@@ -517,83 +518,233 @@ impl StudioState {
         )
     }
 
-    /// Handles pointer-down in Sketch mode for interactive `Line`, `Rect`, `Circle`, `Arc`, and
-    /// freehand `Spline` drawing.
+    /// Returns `true` when the active workspace/profile is in 2D sketch mode and an interactive
+    /// sketch draw tool (`Line`, `Rectangle`, `Circle`, `Arc`, or `Spline`) is selected.
+    #[must_use]
+    pub const fn is_sketch_draw_tool_active(&self) -> bool {
+        let in_2d = matches!(self.workspace, WorkspaceMode::Sketch)
+            || matches!(self.active_profile, WorkspaceProfile::Drafting2d);
+        in_2d
+            && matches!(
+                self.active_tool,
+                Some(
+                    CadIcon::Line
+                        | CadIcon::Rectangle
+                        | CadIcon::Circle
+                        | CadIcon::Arc
+                        | CadIcon::Spline
+                )
+            )
+    }
+
+    /// Enters interactive canvas sketch draw mode for `icon` (`Line`, `Rectangle`, `Circle`,
+    /// `Arc`, or `Spline`) without inserting hardcoded geometry.
+    pub fn enter_sketch_tool(&mut self, icon: CadIcon) {
+        let _ = self.ensure_active_sketch();
+        self.active_tool = Some(icon);
+        self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
+        self.sketch_scribble_points.clear();
+        if self.workspace != WorkspaceMode::Sketch
+            && self.active_profile != WorkspaceProfile::Drafting2d
+        {
+            self.workspace = WorkspaceMode::Sketch;
+        }
+        self.refresh_sketch_dof();
+        let prompt = match icon {
+            CadIcon::Line => "Line tool: click start and end points on the canvas (Esc to exit)",
+            CadIcon::Rectangle => "Rect tool: click opposite corners on the canvas (Esc to exit)",
+            CadIcon::Circle => {
+                "Circle tool: click center then perimeter point on the canvas (Esc to exit)"
+            }
+            CadIcon::Arc => {
+                "Arc tool: click center then start/radius point on the canvas (Esc to exit)"
+            }
+            CadIcon::Spline => {
+                "Spline tool: press and drag on the canvas to sketch a curve (Esc to exit)"
+            }
+            _ => "Sketch tool active (Esc to exit)",
+        };
+        self.toast = Some((false, prompt.to_string()));
+    }
+
+    /// Cancels an in-progress sketch draw anchor/scribble stroke, or exits the active sketch draw
+    /// tool if no anchor is currently placed. Returns `true` when an active sketch state was cleared.
+    pub fn cancel_sketch_draw_or_tool(&mut self) -> bool {
+        if self.sketch_draw_anchor.is_some() || !self.sketch_scribble_points.is_empty() {
+            self.sketch_draw_anchor = None;
+            self.sketch_scribble_points.clear();
+            self.bump_sketch_revision();
+            self.toast = Some((false, "Canceled active sketch segment".to_string()));
+            return true;
+        }
+        if self.is_sketch_draw_tool_active() {
+            self.active_tool = None;
+            self.sketch_hover_point = None;
+            self.bump_sketch_revision();
+            self.toast = Some((false, "Exited sketch draw tool".to_string()));
+            return true;
+        }
+        false
+    }
+
+    /// Handles pointer-down in Sketch or Drafting2D mode for interactive `Line`, `Rect`, `Circle`,
+    /// `Arc`, and freehand `Spline` drawing.
     pub fn sketch_pointer_down(&mut self, px: f64, py: f64) -> bool {
-        if self.workspace != WorkspaceMode::Sketch {
+        if !self.is_sketch_draw_tool_active() {
             return false;
         }
         let Some(tool) = self.active_tool else {
             return false;
         };
-        if !matches!(
-            tool,
-            CadIcon::Line | CadIcon::Rectangle | CadIcon::Circle | CadIcon::Arc | CadIcon::Spline
-        ) {
-            return false;
-        }
         let _ = self.ensure_active_sketch();
         let Some(pt) = self.project_screen_to_sketch_2d(px, py) else {
             return false;
         };
+        self.sketch_hover_point = Some(pt);
         if tool == CadIcon::Spline {
             self.sketch_scribble_points.clear();
             self.sketch_scribble_points.push(pt);
             self.sketch_draw_anchor = Some(pt);
+            self.bump_sketch_revision();
+            self.toast = Some((
+                false,
+                "Spline: drag on canvas and release to fit curve".to_string(),
+            ));
             return true;
         }
-        if let Some(anchor) = self.sketch_draw_anchor.take() {
+        if let Some(anchor) = self.sketch_draw_anchor {
             let dx = pt[0] - anchor[0];
             let dy = pt[1] - anchor[1];
             let dist = dx.hypot(dy);
-            if dist > 0.5 {
+            if tool == CadIcon::Rectangle && (dx.abs() <= 0.25 || dy.abs() <= 0.25) {
+                self.toast = Some((
+                    false,
+                    "Rect: move pointer diagonally to set non-zero width and height".to_string(),
+                ));
+                self.bump_sketch_revision();
+                return true;
+            }
+            if dist <= 0.5 {
+                self.toast = Some((
+                    false,
+                    "Move pointer away from start point to finish segment".to_string(),
+                ));
+                self.bump_sketch_revision();
+                return true;
+            }
+            self.sketch_draw_anchor = None;
+            let msg = {
                 let sketch = self.ensure_active_sketch();
-                let _ = match tool {
-                    CadIcon::Line => sketch.add_line(anchor, pt, false, false).map(|_| ()),
+                match tool {
+                    CadIcon::Line => {
+                        let _ = sketch.add_line(anchor, pt, false, false);
+                        format!("Sketch: line drawn ({dist:.1} mm)")
+                    }
                     CadIcon::Rectangle => {
                         let p0 = anchor;
                         let p1 = [pt[0], anchor[1]];
                         let p2 = pt;
                         let p3 = [anchor[0], pt[1]];
-                        let _ = sketch.add_line(p0, p1, false, false);
-                        let _ = sketch.add_line(p1, p2, false, false);
-                        let _ = sketch.add_line(p2, p3, false, false);
-                        sketch.add_line(p3, p0, false, false).map(|_| ())
+                        if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
+                            sketch.add_line(p0, p1, false, false),
+                            sketch.add_line(p1, p2, false, false),
+                            sketch.add_line(p2, p3, false, false),
+                            sketch.add_line(p3, p0, false, false),
+                        ) {
+                            let _ = sketch.add_constraint(SketchConstraint::Horizontal(s0));
+                            let _ = sketch.add_constraint(SketchConstraint::Vertical(s1));
+                            let _ = sketch.add_constraint(SketchConstraint::Horizontal(s2));
+                            let _ = sketch.add_constraint(SketchConstraint::Vertical(s3));
+                        }
+                        format!(
+                            "Sketch: rectangle drawn ({:.1}×{:.1} mm)",
+                            dx.abs(),
+                            dy.abs()
+                        )
                     }
-                    CadIcon::Circle => sketch.add_circle(anchor, dist, false, false).map(|_| ()),
+                    CadIcon::Circle => {
+                        let _ = sketch.add_circle(anchor, dist, false, false);
+                        format!("Sketch: circle drawn (R{dist:.1} mm)")
+                    }
                     CadIcon::Arc => {
                         let start_ang = dy.atan2(dx);
-                        sketch
-                            .add_arc(
-                                anchor,
-                                dist,
-                                start_ang,
-                                std::f64::consts::FRAC_PI_2,
-                                false,
-                                false,
-                            )
-                            .map(|_| ())
+                        let _ = sketch.add_arc(
+                            anchor,
+                            dist,
+                            start_ang,
+                            std::f64::consts::FRAC_PI_2,
+                            false,
+                            false,
+                        );
+                        format!("Sketch: 90° arc drawn (R{dist:.1} mm)")
                     }
-                    _ => Ok(()),
-                };
-                self.refresh_sketch_dof();
-            }
+                    _ => "Sketch updated".to_string(),
+                }
+            };
+            self.refresh_sketch_dof();
+            self.toast = Some((false, msg));
         } else {
             self.sketch_draw_anchor = Some(pt);
+            self.bump_sketch_revision();
+            let prompt = match tool {
+                CadIcon::Line => format!(
+                    "Line start ({:.1}, {:.1}) — click end point (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
+                CadIcon::Rectangle => format!(
+                    "Rect corner ({:.1}, {:.1}) — click opposite corner (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
+                CadIcon::Circle => format!(
+                    "Circle center ({:.1}, {:.1}) — click perimeter point (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
+                CadIcon::Arc => format!(
+                    "Arc center ({:.1}, {:.1}) — click start/radius point (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
+                _ => "Click next point (Esc to cancel)".to_string(),
+            };
+            self.toast = Some((false, prompt));
         }
         true
     }
 
-    /// Accumulates freehand stylus/pointer stroke points when drawing a `Spline` in Sketch mode.
+    /// Updates `sketch_hover_point` for live snap crosshair / rubber-band preview and accumulates
+    /// freehand stroke samples when drawing a `Spline` in Sketch or Drafting2D mode.
     pub fn sketch_pointer_move(&mut self, px: f64, py: f64) -> bool {
-        if self.workspace != WorkspaceMode::Sketch
-            || self.active_tool != Some(CadIcon::Spline)
-            || self.sketch_scribble_points.is_empty()
-        {
+        if !self.is_sketch_draw_tool_active() {
             return false;
         }
-        if let Some(pt) = self.project_screen_to_sketch_2d(px, py) {
-            self.sketch_scribble_points.push(pt);
+        let _ = self.ensure_active_sketch();
+        let Some(pt) = self.project_screen_to_sketch_2d(px, py) else {
+            if self.sketch_hover_point.take().is_some() {
+                self.bump_sketch_revision();
+                return true;
+            }
+            return false;
+        };
+
+        let hover_changed = self
+            .sketch_hover_point
+            .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4);
+        self.sketch_hover_point = Some(pt);
+
+        let mut scribble_appended = false;
+        if self.active_tool == Some(CadIcon::Spline) && !self.sketch_scribble_points.is_empty() {
+            let far_enough = self
+                .sketch_scribble_points
+                .last()
+                .is_none_or(|last| (last[0] - pt[0]).hypot(last[1] - pt[1]) > 0.25);
+            if far_enough {
+                self.sketch_scribble_points.push(pt);
+                scribble_appended = true;
+            }
+        }
+
+        if hover_changed || scribble_appended {
+            self.bump_sketch_revision();
             return true;
         }
         false
@@ -601,14 +752,20 @@ impl StudioState {
 
     /// Completes a freehand `Spline` stroke by fitting a clamped cubic NURBS via [`fit_scribble_nurbs`].
     pub fn sketch_pointer_up(&mut self) -> bool {
-        if self.workspace != WorkspaceMode::Sketch
+        let in_2d = self.workspace == WorkspaceMode::Sketch
+            || self.active_profile == WorkspaceProfile::Drafting2d;
+        if !in_2d
             || self.active_tool != Some(CadIcon::Spline)
-            || self.sketch_scribble_points.len() < 2
+            || self.sketch_scribble_points.is_empty()
         {
             return false;
         }
         let pts = std::mem::take(&mut self.sketch_scribble_points);
         self.sketch_draw_anchor = None;
+        if pts.len() < 2 {
+            self.bump_sketch_revision();
+            return false;
+        }
         if let Ok(nurbs) = fit_scribble_nurbs(&pts, 0.25, false) {
             let sketch = self.ensure_active_sketch();
             let _ = sketch.add_segment(SketchSegmentKind::Nurbs(nurbs), false, false);
@@ -619,6 +776,7 @@ impl StudioState {
             ));
             return true;
         }
+        self.bump_sketch_revision();
         false
     }
 }

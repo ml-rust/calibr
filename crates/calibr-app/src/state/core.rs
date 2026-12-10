@@ -363,6 +363,7 @@ impl StudioState {
 
         let _ = self.cancel_gizmo_drag();
         self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
         self.command_palette = None;
         self.active_mode_pill_open = false;
@@ -383,6 +384,10 @@ impl StudioState {
         }
         if !had_modal_or_transient && self.inspector == InspectorPanel::ExplodedView {
             self.close_explode_panel();
+        } else if !had_modal_or_transient
+            && matches!(self.inspector, InspectorPanel::FeatureBuilder(_))
+        {
+            self.close_feature_builder();
         } else if !had_modal_or_transient && self.copilot.open {
             self.copilot.open = false;
             self.copilot.popup.open = false;

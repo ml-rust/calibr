@@ -16,8 +16,8 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::state::{
-    InspectorPanel, SimSetupState, SimStudyKind, StudioState, explode_axis_from_label,
-    explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, SimSetupState, SimStudyKind, StudioState,
+    explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -70,6 +70,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::FeatureEdit { title, .. }
         | InspectorPanel::DirectEdit { title, .. }
         | InspectorPanel::ErrorDetail { title, .. } => title.clone(),
+        InspectorPanel::FeatureBuilder(fb) => fb.kind.title().to_string(),
         InspectorPanel::HealReport(_) => "STEP Healing Report".to_string(),
         InspectorPanel::Measure(_) => "Measurement Probe".to_string(),
         InspectorPanel::CstDiff { .. } => "CST Revision Diff".to_string(),
@@ -96,6 +97,8 @@ pub fn Inspector() -> Element {
                         let mut app = state.write();
                         if app.inspector == InspectorPanel::ExplodedView {
                             app.close_explode_panel();
+                        } else if matches!(app.inspector, InspectorPanel::FeatureBuilder(_)) {
+                            app.close_feature_builder();
                         } else {
                             app.inspector = InspectorPanel::Hidden;
                             app.text_input_focused = false;
@@ -195,6 +198,209 @@ pub fn Inspector() -> Element {
                                             sync_bridge(&bridge.read(), &app);
                                         },
                                         "{chip_label}"
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    InspectorPanel::FeatureBuilder(fb) => {
+                        let primary_label = match fb.kind {
+                            FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut => "Depth",
+                            FeatureBuilderKind::Revolve | FeatureBuilderKind::Draft => "Angle",
+                            FeatureBuilderKind::Hole => "Diameter",
+                            FeatureBuilderKind::Fillet => "Radius",
+                            FeatureBuilderKind::Chamfer => "Distance",
+                            FeatureBuilderKind::Shell => "Thickness",
+                        };
+                        let show_blank_dims = fb.kind == FeatureBuilderKind::Extrude
+                            && fb.target_summary.starts_with("Blank document");
+                        let show_revolve_dims = fb.kind == FeatureBuilderKind::Revolve
+                            && !fb.target_summary.contains("Active sketch");
+                        let show_hole_depth = fb.kind == FeatureBuilderKind::Hole && !fb.symmetric;
+                        let show_chamfer_d2 = fb.kind == FeatureBuilderKind::Chamfer;
+                        let show_edge_modes = matches!(
+                            fb.kind,
+                            FeatureBuilderKind::Fillet | FeatureBuilderKind::Chamfer
+                        );
+                        let show_symmetric = matches!(
+                            fb.kind,
+                            FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut
+                        );
+                        let show_through_all = fb.kind == FeatureBuilderKind::Hole;
+                        let edge_mode = fb.edge_mode.clone();
+
+                        rsx! {
+                            div { class: "inspector-card",
+                                div {
+                                    class: "field-label",
+                                    style: "margin-bottom: 6px; line-height: 1.35;",
+                                    "{fb.target_summary}"
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "{primary_label}" }
+                                    input {
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{fb.primary_value}",
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
+                                        oninput: move |evt: FormEvent| {
+                                            let next_val = evt.value();
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(b) =
+                                                &mut app.inspector
+                                            {
+                                                b.primary_value = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if show_blank_dims || show_revolve_dims || show_hole_depth || show_chamfer_d2 {
+                                    div { class: "field-row",
+                                        span { class: "field-label",
+                                            if show_blank_dims {
+                                                "Width"
+                                            } else if show_revolve_dims {
+                                                "Radius"
+                                            } else if show_hole_depth {
+                                                "Depth"
+                                            } else {
+                                                "Setback D2"
+                                            }
+                                        }
+                                        input {
+                                            class: "field-input",
+                                            r#type: "text",
+                                            value: "{fb.secondary_value}",
+                                            onfocus: move |_| {
+                                                state.write().text_input_focused = true;
+                                            },
+                                            onblur: move |_| {
+                                                state.write().text_input_focused = false;
+                                            },
+                                            oninput: move |evt: FormEvent| {
+                                                let next_val = evt.value();
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(b) =
+                                                    &mut app.inspector
+                                                {
+                                                    b.secondary_value = next_val;
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if show_blank_dims || show_revolve_dims {
+                                    div { class: "field-row",
+                                        span { class: "field-label",
+                                            if show_blank_dims { "Length" } else { "Height" }
+                                        }
+                                        input {
+                                            class: "field-input",
+                                            r#type: "text",
+                                            value: "{fb.tertiary_value}",
+                                            onfocus: move |_| {
+                                                state.write().text_input_focused = true;
+                                            },
+                                            onblur: move |_| {
+                                                state.write().text_input_focused = false;
+                                            },
+                                            oninput: move |evt: FormEvent| {
+                                                let next_val = evt.value();
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(b) =
+                                                    &mut app.inspector
+                                                {
+                                                    b.tertiary_value = next_val;
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if show_symmetric {
+                                    div { class: "chip-row",
+                                        button {
+                                            class: if fb.symmetric { "mode-chip active" } else { "mode-chip" },
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(b) =
+                                                    &mut app.inspector
+                                                {
+                                                    b.symmetric = !b.symmetric;
+                                                }
+                                            },
+                                            "Symmetric"
+                                        }
+                                    }
+                                }
+                                if show_through_all {
+                                    div { class: "chip-row",
+                                        button {
+                                            class: if fb.symmetric { "mode-chip active" } else { "mode-chip" },
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(b) =
+                                                    &mut app.inspector
+                                                {
+                                                    b.symmetric = !b.symmetric;
+                                                }
+                                            },
+                                            "Through All"
+                                        }
+                                    }
+                                }
+                                if show_edge_modes {
+                                    div { class: "chip-row",
+                                        for (mode_key, mode_label) in [
+                                            ("sharp", "Sharp Edges"),
+                                            ("selected", "Selected"),
+                                            ("all", "All Edges"),
+                                        ] {
+                                            button {
+                                                key: "edge-mode-{mode_key}",
+                                                class: if edge_mode.eq_ignore_ascii_case(mode_key) {
+                                                    "mode-chip active"
+                                                } else {
+                                                    "mode-chip"
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(b) =
+                                                        &mut app.inspector
+                                                    {
+                                                        b.edge_mode = mode_key.to_string();
+                                                    }
+                                                },
+                                                "{mode_label}"
+                                            }
+                                        }
+                                    }
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 8px;",
+                                    button {
+                                        class: "secondary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.close_feature_builder();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Cancel"
+                                    }
+                                    button {
+                                        class: "primary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.apply_feature_builder() {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Apply"
                                     }
                                 }
                             }

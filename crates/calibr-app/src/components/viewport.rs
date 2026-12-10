@@ -384,12 +384,18 @@ pub fn Viewport() -> Element {
                 },
                 onmousemove: move |evt| {
                     let coords = evt.element_coordinates();
+                    let cur = *drag.read();
                     let gizmo_or_sketch_active = {
                         let app = state.read();
-                        app.active_gizmo_drag.is_some() || !app.sketch_scribble_points.is_empty()
+                        app.active_gizmo_drag.is_some()
+                            || !app.sketch_scribble_points.is_empty()
+                            || (cur.action.is_none() && app.is_sketch_draw_tool_active())
                     };
                     if gizmo_or_sketch_active {
                         let mut app = state.write();
+                        if let Some((w, h)) = bridge_size(&bridge.read()) {
+                            app.set_viewport_size(w, h);
+                        }
                         if app.active_gizmo_drag.is_some() {
                             app.update_gizmo_drag(coords.x, coords.y);
                             sync_bridge(&bridge.read(), &app);
@@ -399,8 +405,10 @@ pub fn Viewport() -> Element {
                             sync_bridge(&bridge.read(), &app);
                             return;
                         }
+                        if app.is_sketch_draw_tool_active() {
+                            return;
+                        }
                     }
-                    let cur = *drag.read();
                     if let Some(action) = cur.action {
                         let dx = coords.x - cur.last_x;
                         let dy = coords.y - cur.last_y;

@@ -6,7 +6,7 @@ use cadr::brep::{BrepModel, TessellationLod};
 use calibr::assembly::{InstanceId, JointId, KinematicJoint};
 use calibr::model::{BodyId, ConfigId, PatchOp};
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind, extract_profiles};
-use calibr::view::{DisplayMaterial, GizmoKind, NavPreset};
+use calibr::view::{DisplayMaterial, GizmoKind, NavPreset, ProjectionMode, StandardView};
 
 use crate::components::icons::CadIcon;
 use crate::document::compute_scene_mass_props;
@@ -14,9 +14,10 @@ use crate::error::AppError;
 use crate::state::fea_solve::mesh_aabb;
 use crate::state::part_types::explode_axis_index;
 use crate::state::{
-    BodyTreeRow, DimHudState, DraftingCommand, InspectorPanel, MakerShapeKind, StudioState,
-    WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+    BodyTreeRow, DimHudState, DraftingCommand, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
+    StudioState, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
 };
+use crate::viewport_bridge::{ViewportSnapshot, build_overlay_3d_lines};
 
 use super::support::sample_box_state;
 
@@ -284,12 +285,22 @@ fn toolbar_actions_sketch_assembly_drawing_sheetmetal_inspect_and_sim_execute_re
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
 
-    // Sketch toolbar actions mutate active_sketch + DOF label + overlay
+    // Sketch toolbar actions enter interactive draw mode and commit segments via canvas clicks
     state.set_workspace(WorkspaceMode::Sketch);
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.snap_view(StandardView::Top);
     execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    assert!(state.sketch_pointer_down(320.0, 260.0));
+    assert!(state.sketch_pointer_down(480.0, 260.0));
     execute_toolbar_action(&mut state, "Rect", CadIcon::Rectangle)?;
+    assert!(state.sketch_pointer_down(340.0, 300.0));
+    assert!(state.sketch_pointer_down(500.0, 420.0));
     execute_toolbar_action(&mut state, "Circle", CadIcon::Circle)?;
+    assert!(state.sketch_pointer_down(620.0, 320.0));
+    assert!(state.sketch_pointer_down(700.0, 320.0));
     execute_toolbar_action(&mut state, "Arc", CadIcon::Arc)?;
+    assert!(state.sketch_pointer_down(760.0, 320.0));
+    assert!(state.sketch_pointer_down(820.0, 320.0));
     execute_toolbar_action(&mut state, "Dimension", CadIcon::Measure)?;
     execute_toolbar_action(&mut state, "Constraint", CadIcon::Constraint)?;
     let (sk, _) = state
@@ -1178,6 +1189,192 @@ fn step_kinematic_joint_rotates_and_resets_child_scene_body() -> Result<(), AppE
         (reset_centroid[0] - initial_centroid[0]).abs() < 1e-4
             && (reset_centroid[1] - initial_centroid[1]).abs() < 1e-4
             && (reset_centroid[2] - initial_centroid[2]).abs() < 1e-4
+    );
+    Ok(())
+}
+
+#[test]
+fn interactive_sketch_click_click_and_rubber_band_preview_lines() -> Result<(), AppError> {
+    use crate::components::tool_strip::execute_toolbar_action;
+
+    let mut state = StudioState::blank();
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.snap_view(StandardView::Top);
+
+    // Clicking Line enters interactive mode without dumping hardcoded geometry.
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    assert_eq!(state.workspace, WorkspaceMode::Sketch);
+    assert_eq!(state.active_tool, Some(CadIcon::Line));
+    assert!(
+        state
+            .active_sketch
+            .as_ref()
+            .is_some_and(|(sk, _)| sk.segments.is_empty())
+    );
+
+    // Moving pointer before first click updates hover point and emits 2 crosshair lines.
+    assert!(state.sketch_pointer_move(400.0, 300.0));
+    assert!(state.sketch_hover_point.is_some());
+    let hover_lines = build_overlay_3d_lines(&ViewportSnapshot::from_state(&state));
+    assert_eq!(hover_lines.len(), 2);
+
+    // Click 1 sets anchor; moving emits amber rubber-band preview line; Click 2 commits Line.
+    assert!(state.sketch_pointer_down(400.0, 300.0));
+    assert!(state.sketch_draw_anchor.is_some());
+    assert!(state.sketch_pointer_move(600.0, 300.0));
+    let preview_lines = build_overlay_3d_lines(&ViewportSnapshot::from_state(&state));
+    let amber = [1.0_f32, 0.62, 0.18, 1.0];
+    assert_eq!(
+        preview_lines.iter().filter(|l| l.color == amber).count(),
+        1,
+        "expected 1 amber rubber-band line preview"
+    );
+    assert!(state.sketch_pointer_down(600.0, 300.0));
+    assert!(state.sketch_draw_anchor.is_none());
+    assert_eq!(
+        state
+            .active_sketch
+            .as_ref()
+            .map_or(0, |(sk, _)| sk.segments.len()),
+        1
+    );
+
+    // Rect tool emits 4 amber rubber-band sides and commits 4 segments on second click.
+    execute_toolbar_action(&mut state, "Rect", CadIcon::Rectangle)?;
+    assert!(state.sketch_pointer_down(300.0, 220.0));
+    assert!(state.sketch_pointer_move(520.0, 380.0));
+    let rect_preview = build_overlay_3d_lines(&ViewportSnapshot::from_state(&state));
+    assert_eq!(
+        rect_preview.iter().filter(|l| l.color == amber).count(),
+        4,
+        "expected 4 amber rubber-band lines for rectangle preview"
+    );
+    assert!(state.sketch_pointer_down(520.0, 380.0));
+    assert_eq!(
+        state
+            .active_sketch
+            .as_ref()
+            .map_or(0, |(sk, _)| sk.segments.len()),
+        5
+    );
+
+    // Circle tool emits 32-seg ring + 1 radius line in amber and commits circle on second click.
+    execute_toolbar_action(&mut state, "Circle", CadIcon::Circle)?;
+    assert!(state.sketch_pointer_down(650.0, 300.0));
+    assert!(state.sketch_pointer_move(730.0, 300.0));
+    let circle_preview = build_overlay_3d_lines(&ViewportSnapshot::from_state(&state));
+    assert_eq!(
+        circle_preview.iter().filter(|l| l.color == amber).count(),
+        33,
+        "expected 32 ring + 1 radius amber preview lines for circle"
+    );
+    assert!(state.sketch_pointer_down(730.0, 300.0));
+    assert_eq!(
+        state
+            .active_sketch
+            .as_ref()
+            .map_or(0, |(sk, _)| sk.segments.len()),
+        6
+    );
+
+    // First Esc cancels anchor; second Esc exits draw tool.
+    assert!(state.sketch_pointer_down(650.0, 300.0));
+    assert!(state.sketch_draw_anchor.is_some());
+    assert!(state.cancel_sketch_draw_or_tool());
+    assert!(state.sketch_draw_anchor.is_none());
+    assert_eq!(state.active_tool, Some(CadIcon::Circle));
+    assert!(state.cancel_sketch_draw_or_tool());
+    assert_eq!(state.active_tool, None);
+    Ok(())
+}
+
+#[test]
+fn blank_doc_sketch_rect_extrude_feature_builder_creates_solid_body() -> Result<(), AppError> {
+    use crate::components::tool_strip::execute_toolbar_action;
+
+    let mut state = StudioState::blank();
+    assert!(state.scene.bodies.is_empty());
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.snap_view(StandardView::Top);
+
+    // Draw a closed rectangle interactively on XY.
+    execute_toolbar_action(&mut state, "Rect", CadIcon::Rectangle)?;
+    assert!(state.sketch_pointer_down(340.0, 260.0));
+    assert!(state.sketch_pointer_down(640.0, 460.0));
+    let profiles = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active sketch".to_string()))
+        .and_then(|(sk, _)| extract_profiles(sk).map_err(AppError::from))?;
+    assert_eq!(profiles.len(), 1);
+
+    // Open Extrude FeatureBuilder -> target summary detects closed sketch profile.
+    execute_toolbar_action(&mut state, "Extrude", CadIcon::Extrude)?;
+    match &state.inspector {
+        InspectorPanel::FeatureBuilder(fb) => {
+            assert_eq!(fb.kind, FeatureBuilderKind::Extrude);
+            assert!(fb.target_summary.contains("Active sketch"));
+            assert!(fb.target_summary.contains("1 closed profile"));
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected FeatureBuilder(Extrude), got {other:?}"
+            )));
+        }
+    }
+
+    // Apply builder -> clears sketch, switches to Part workspace, produces a real 3D solid.
+    let _fid = state.apply_feature_builder()?;
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    assert_eq!(state.workspace, WorkspaceMode::Part);
+    assert!(state.active_sketch.is_none());
+    assert_eq!(state.scene.bodies.len(), 1);
+    let (vol_cm3, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(
+        vol_cm3 > 0.1,
+        "expected positive extruded 3D solid volume, got {vol_cm3} cm^3"
+    );
+    Ok(())
+}
+
+#[test]
+fn bracket_fillet_feature_builder_uses_sharp_edges_without_smooth_tangent_error()
+-> Result<(), AppError> {
+    use crate::components::tool_strip::execute_toolbar_action;
+
+    let mut state = crate::scenes::default_launch_state();
+    let (vol_before, _, _) = compute_scene_mass_props(&state.scene);
+
+    execute_toolbar_action(&mut state, "Fillet", CadIcon::Fillet)?;
+    match &state.inspector {
+        InspectorPanel::FeatureBuilder(fb) => {
+            assert_eq!(fb.kind, FeatureBuilderKind::Fillet);
+            assert_eq!(fb.edge_mode, "sharp");
+            assert!(fb.target_summary.contains("Sharp edges"));
+        }
+        other => {
+            return Err(AppError::Render(format!(
+                "expected FeatureBuilder(Fillet), got {other:?}"
+            )));
+        }
+    }
+
+    let fid = state.apply_feature_builder()?;
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    let added = state
+        .history
+        .doc
+        .features()
+        .into_iter()
+        .find(|f| f.id == fid)
+        .ok_or_else(|| AppError::Render("missing added fillet feature".to_string()))?;
+    assert_eq!(added.kind, "fillet");
+    assert_eq!(added.params.get("edges").map(String::as_str), Some("sharp"));
+
+    let (vol_after, _, _) = compute_scene_mass_props(&state.scene);
+    assert!(
+        vol_after > 0.0 && vol_after < vol_before,
+        "expected bracket fillet to preserve valid solid and reduce volume ({vol_after} vs {vol_before})"
     );
     Ok(())
 }

@@ -679,6 +679,9 @@ impl StudioState {
         let open_panel = match &self.inspector {
             InspectorPanel::Hidden => None,
             InspectorPanel::FeatureEdit { title, .. } => Some(format!("FeatureEdit:{title}")),
+            InspectorPanel::FeatureBuilder(fb) => {
+                Some(format!("FeatureBuilder:{}", fb.kind.title()))
+            }
             InspectorPanel::DirectEdit { op_name, .. } => Some(format!("DirectEdit:{op_name}")),
             InspectorPanel::HealReport(_) => Some("HealReport".to_owned()),
             InspectorPanel::Measure(_) => Some("Measure".to_owned()),

@@ -20,6 +20,7 @@ use numr::runtime::wgpu::{WgpuClient, WgpuError};
 use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler};
 use wgpu_context::DeviceHandle;
 
+use crate::components::icons::CadIcon;
 use crate::state::{StudioState, WorldCallout};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [17, 20, 25, 255];
@@ -70,6 +71,14 @@ pub struct ViewportSnapshot {
     pub lifecycle: LifecycleState,
     /// Optional live `Sketch2d` projected onto the viewport.
     pub active_sketch: Option<(Sketch2d, IconCullConfig)>,
+    /// Active toolbar icon used for live sketch crosshair and rubber-band preview rendering.
+    pub active_tool: Option<CadIcon>,
+    /// First-click 2D anchor point `[u, v]` for interactive sketch rubber-band preview.
+    pub sketch_draw_anchor: Option<[f64; 2]>,
+    /// Live 2D cursor hover coordinate `[u, v]` on the active sketch plane.
+    pub sketch_hover_point: Option<[f64; 2]>,
+    /// Accumulated freehand spline stroke samples `[u, v]` during live drag.
+    pub sketch_scribble_points: Vec<[f64; 2]>,
     /// Optional 3D measurement probes projected onto the viewport.
     pub active_measures: Vec<(MeasureResult, MeasurePrecision)>,
     /// Optional world-space direct-edit triad anchor.
@@ -105,6 +114,10 @@ impl ViewportSnapshot {
             theme: state.theme,
             lifecycle: state.lifecycle,
             active_sketch: state.active_sketch.clone(),
+            active_tool: state.active_tool,
+            sketch_draw_anchor: state.sketch_draw_anchor,
+            sketch_hover_point: state.sketch_hover_point,
+            sketch_scribble_points: state.sketch_scribble_points.clone(),
             active_measures: state.active_measures.clone(),
             world_triad_anchor: state.world_triad_anchor,
             world_callouts: state.world_callouts.clone(),
@@ -311,7 +324,7 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
 
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
 /// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overlay`.
-fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
+pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
     let mut lines = snap.overlay_3d_lines.clone();
 
     for &(wa, wb, color) in &snap.witness_lines {
@@ -384,6 +397,120 @@ fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        if let Some(tool) = snap.active_tool
+            && matches!(
+                tool,
+                CadIcon::Line
+                    | CadIcon::Rectangle
+                    | CadIcon::Circle
+                    | CadIcon::Arc
+                    | CadIcon::Spline
+            )
+        {
+            if let Some(hover) = snap.sketch_hover_point {
+                let dx = snap.scene.camera.eye[0] - snap.scene.camera.target[0];
+                let dy = snap.scene.camera.eye[1] - snap.scene.camera.target[1];
+                let dz = snap.scene.camera.eye[2] - snap.scene.camera.target[2];
+                let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let arm = (cam_dist * 0.015).clamp(1.2, 6.0);
+                let cross_col = [0.65, 0.88, 1.0, 0.85];
+                lines.push(GpuOverlayLine3d {
+                    start: sketch.plane.lift_point([hover[0] - arm, hover[1]]),
+                    end: sketch.plane.lift_point([hover[0] + arm, hover[1]]),
+                    color: cross_col,
+                });
+                lines.push(GpuOverlayLine3d {
+                    start: sketch.plane.lift_point([hover[0], hover[1] - arm]),
+                    end: sketch.plane.lift_point([hover[0], hover[1] + arm]),
+                    color: cross_col,
+                });
+            }
+
+            let preview_col = [1.0, 0.62, 0.18, 1.0];
+            if tool == CadIcon::Spline {
+                for pair in snap.sketch_scribble_points.windows(2) {
+                    lines.push(GpuOverlayLine3d {
+                        start: sketch.plane.lift_point(pair[0]),
+                        end: sketch.plane.lift_point(pair[1]),
+                        color: preview_col,
+                    });
+                }
+            } else if let (Some(anchor), Some(hover)) =
+                (snap.sketch_draw_anchor, snap.sketch_hover_point)
+            {
+                match tool {
+                    CadIcon::Line => {
+                        lines.push(GpuOverlayLine3d {
+                            start: sketch.plane.lift_point(anchor),
+                            end: sketch.plane.lift_point(hover),
+                            color: preview_col,
+                        });
+                    }
+                    CadIcon::Rectangle => {
+                        let p0 = anchor;
+                        let p1 = [hover[0], anchor[1]];
+                        let p2 = hover;
+                        let p3 = [anchor[0], hover[1]];
+                        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+                            lines.push(GpuOverlayLine3d {
+                                start: sketch.plane.lift_point(a),
+                                end: sketch.plane.lift_point(b),
+                                color: preview_col,
+                            });
+                        }
+                    }
+                    CadIcon::Circle => {
+                        let radius = (hover[0] - anchor[0]).hypot(hover[1] - anchor[1]);
+                        if radius > 1e-6 {
+                            let steps = 32_usize;
+                            for i in 0..steps {
+                                let t0 = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                                let t1 = std::f64::consts::TAU * ((i + 1) as f64) / (steps as f64);
+                                let p0 =
+                                    [anchor[0] + radius * t0.cos(), anchor[1] + radius * t0.sin()];
+                                let p1 =
+                                    [anchor[0] + radius * t1.cos(), anchor[1] + radius * t1.sin()];
+                                lines.push(GpuOverlayLine3d {
+                                    start: sketch.plane.lift_point(p0),
+                                    end: sketch.plane.lift_point(p1),
+                                    color: preview_col,
+                                });
+                            }
+                            lines.push(GpuOverlayLine3d {
+                                start: sketch.plane.lift_point(anchor),
+                                end: sketch.plane.lift_point(hover),
+                                color: preview_col,
+                            });
+                        }
+                    }
+                    CadIcon::Arc => {
+                        let dx = hover[0] - anchor[0];
+                        let dy = hover[1] - anchor[1];
+                        let radius = dx.hypot(dy);
+                        if radius > 1e-6 {
+                            let start_angle = dy.atan2(dx);
+                            let sweep = std::f64::consts::FRAC_PI_2;
+                            let steps = 16_usize;
+                            for i in 0..steps {
+                                let t0 = start_angle + sweep * (i as f64) / (steps as f64);
+                                let t1 = start_angle + sweep * ((i + 1) as f64) / (steps as f64);
+                                let p0 =
+                                    [anchor[0] + radius * t0.cos(), anchor[1] + radius * t0.sin()];
+                                let p1 =
+                                    [anchor[0] + radius * t1.cos(), anchor[1] + radius * t1.sin()];
+                                lines.push(GpuOverlayLine3d {
+                                    start: sketch.plane.lift_point(p0),
+                                    end: sketch.plane.lift_point(p1),
+                                    color: preview_col,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }

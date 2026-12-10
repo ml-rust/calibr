@@ -3,7 +3,7 @@
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
-use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
+use crate::state::{FeatureBuilderKind, StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// One button descriptor inside the Row 2 context-sensitive tool strip.
@@ -835,33 +835,33 @@ pub fn execute_toolbar_action(
 
         // --- Part & Maker ---
         "Extrude" | "Add" => {
-            let _ = app.append_extrude_feature(false)?;
+            app.open_feature_builder(FeatureBuilderKind::Extrude);
         }
         "Cut" | "Cutout" => {
-            let _ = app.append_extrude_feature(true)?;
+            app.open_feature_builder(FeatureBuilderKind::Cut);
         }
         "Revolve" => {
-            let _ = app.append_revolve_feature()?;
+            app.open_feature_builder(FeatureBuilderKind::Revolve);
         }
         "Hole" => {
             if app.active_profile == WorkspaceProfile::Maker {
                 let _ = app.toggle_active_body_hole_role()?;
             } else {
-                let _ = app.append_hole_feature(8.0)?;
+                app.open_feature_builder(FeatureBuilderKind::Hole);
             }
         }
         "Fillet" | "Round" | "Bevel" => {
             if is_2d {
                 app.sketch_fillet_2d(3.0)?;
             } else {
-                let _ = app.append_fillet_feature(2.0)?;
+                app.open_feature_builder(FeatureBuilderKind::Fillet);
             }
         }
         "Chamfer" => {
-            let _ = app.append_chamfer_feature(1.5)?;
+            app.open_feature_builder(FeatureBuilderKind::Chamfer);
         }
         "Shell" | "Hollow" => {
-            let _ = app.append_shell_feature(2.0)?;
+            app.open_feature_builder(FeatureBuilderKind::Shell);
         }
         "Pattern" | "Array" => {
             let _ = app.append_linear_pattern_feature()?;
@@ -873,7 +873,7 @@ pub fn execute_toolbar_action(
             let _ = app.group_maker_selection()?;
         }
         "Draft" => {
-            let _ = app.append_draft_feature(2.0)?;
+            app.open_feature_builder(FeatureBuilderKind::Draft);
         }
         "Direct Edit" => {
             app.start_direct_edit();
@@ -954,20 +954,8 @@ pub fn execute_toolbar_action(
         }
 
         // --- Sketch & Drafting 2D ---
-        "Line" => {
-            app.sketch_add_line(30.0)?;
-        }
-        "Rect" => {
-            app.sketch_add_rect(30.0, 20.0)?;
-        }
-        "Circle" => {
-            app.sketch_add_circle(12.0)?;
-        }
-        "Arc" => {
-            app.sketch_add_arc(14.0)?;
-        }
-        "Spline" => {
-            app.sketch_add_spline()?;
+        "Line" | "Rect" | "Circle" | "Arc" | "Spline" => {
+            app.enter_sketch_tool(icon);
         }
         "Trim" => {
             if app.workspace == WorkspaceMode::Surface {

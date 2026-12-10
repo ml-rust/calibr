@@ -322,6 +322,11 @@ impl StudioState {
             }
             self.toast = Some((false, format!("Appearance: {name}")));
             self.bump_scene_revision();
+        } else {
+            self.toast = Some((
+                false,
+                "Appearances: create or open a solid body first".to_string(),
+            ));
         }
     }
 

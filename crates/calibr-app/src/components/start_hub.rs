@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
@@ -85,7 +86,9 @@ pub fn StartHub() -> Element {
                         button {
                             class: "primary-btn",
                             onclick: move |_| {
-                                state.write().dismiss_start_hub();
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(&StudioAction::HubDismiss);
+                                sync_bridge(&bridge.read(), &app);
                             },
                             "Continue to Workspace"
                         }
@@ -143,7 +146,9 @@ pub fn StartHub() -> Element {
                                     class: "start-hub-card",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        app.create_new_document_for_mode(mode);
+                                        let _ = app.dispatch_human_action(&StudioAction::DocNew {
+                                            workspace: mode.label().to_owned(),
+                                        });
                                         sync_bridge(&bridge.read(), &app);
                                     },
                                     div { class: "start-hub-card-icon",
@@ -172,8 +177,15 @@ pub fn StartHub() -> Element {
                                             class: "start-hub-sample-card",
                                             onclick: move |_| {
                                                 let mut app = state.write();
-                                                if let Err(err) = app.open_sample(sample_id) {
-                                                    app.toast = Some((true, format!("Sample load failed: {err}")));
+                                                if let Err(err) = app.dispatch_human_action(
+                                                    &StudioAction::DocOpenSample {
+                                                        sample_id: sample_id.to_owned(),
+                                                    },
+                                                ) {
+                                                    app.toast = Some((
+                                                        true,
+                                                        format!("Sample load failed: {err}"),
+                                                    ));
                                                 }
                                                 sync_bridge(&bridge.read(), &app);
                                             },

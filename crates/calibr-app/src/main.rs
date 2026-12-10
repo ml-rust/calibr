@@ -6,25 +6,31 @@ use calibr_app::{
     DetachedAssistantRoot, InitialStudioState, StudioRoot, StudioState, build_bundled_font_ctx,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use calibr_app::{is_automation_enabled, start_automation_server};
+use calibr_app::{
+    is_automation_enabled, register_live_action_receiver, start_live_automation_server,
+};
 #[cfg(not(target_arch = "wasm32"))]
-use calibr_axp::ActivityBus;
+use calibr_axp::{ActivityBus, LiveStudioController};
 use dioxus_native::prelude::*;
 use dioxus_native::{Config, LogicalSize, WindowAttributes, launch_cfg};
 
 static DETACHED_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static SHARED_ACTIVITY_BUS: OnceLock<Arc<ActivityBus>> = OnceLock::new();
-
+#[cfg(not(target_arch = "wasm32"))]
+static SHARED_LIVE_CONTROLLER: OnceLock<LiveStudioController> = OnceLock::new();
 #[component]
 fn InteractiveLaunchApp() -> Element {
     let initial = use_hook(|| {
         let mut s = StudioState::with_start_hub();
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(bus) = SHARED_ACTIVITY_BUS.get() {
-            s.activity_bus = Arc::clone(bus);
-            s.automation_enabled = true;
-            s.sync_automation();
+        {
+            s.live_controller = SHARED_LIVE_CONTROLLER.get().cloned();
+            if let Some(bus) = SHARED_ACTIVITY_BUS.get() {
+                s.activity_bus = Arc::clone(bus);
+                s.automation_enabled = true;
+                s.sync_automation();
+            }
         }
         InitialStudioState(Arc::new(s))
     });
@@ -87,25 +93,31 @@ fn main() {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    let _automation_guard = if is_automation_enabled(launch_args.automation) {
-        let bus = Arc::new(ActivityBus::new());
-        let _ = SHARED_ACTIVITY_BUS.set(Arc::clone(&bus));
-        match start_automation_server(bus) {
-            Ok(guard) => {
-                eprintln!(
-                    "calibr-app: automation loopback server listening at {} (manifest: {})",
-                    guard.manifest().url,
-                    guard.pid_manifest_path().display()
-                );
-                Some(guard)
+    let _automation_guard = {
+        let (controller, rx) = LiveStudioController::channel();
+        let _ = SHARED_LIVE_CONTROLLER.set(controller.clone());
+        register_live_action_receiver(rx);
+
+        if is_automation_enabled(launch_args.automation) {
+            let bus = Arc::new(ActivityBus::new());
+            let _ = SHARED_ACTIVITY_BUS.set(Arc::clone(&bus));
+            match start_live_automation_server(bus, controller) {
+                Ok(guard) => {
+                    eprintln!(
+                        "calibr-app: automation loopback server listening at {} (manifest: {})",
+                        guard.manifest().url,
+                        guard.pid_manifest_path().display()
+                    );
+                    Some(guard)
+                }
+                Err(err) => {
+                    eprintln!("calibr-app: failed to start automation loopback server: {err}");
+                    None
+                }
             }
-            Err(err) => {
-                eprintln!("calibr-app: failed to start automation loopback server: {err}");
-                None
-            }
+        } else {
+            None
         }
-    } else {
-        None
     };
 
     let window_attrs = WindowAttributes::default()

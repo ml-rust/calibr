@@ -61,6 +61,7 @@ pub(crate) fn friendly_tool_label(tool: &str) -> &'static str {
         "calibr.io.export" => "Exporting 3D files",
         "calibr.io.import" => "Importing CAD file",
         "calibr.view.camera" => "Adjusted camera view",
+        "calibr.ui.action" => "Updating workspace",
         "calibr.doc.history" | "calibr.fs.list_files" | "read_state" => "Checking project",
         "calibr.hygiene.audit"
         | "calibr.review.tooling"
@@ -1105,6 +1106,7 @@ async fn ensure_persistent_runtime(
     doc_cst: String,
     workspace_root: std::path::PathBuf,
     active_view: calibr_axp::ActiveViewSnapshot,
+    live_controller: Option<calibr_axp::LiveStudioController>,
 ) -> Result<&mut crate::state::PersistentAssistantRuntime, String> {
     use axp_proto::EnforcementTier;
     use calibr_axp::{AssistantHarness, CalibrAxpHost};
@@ -1161,6 +1163,7 @@ async fn ensure_persistent_runtime(
     let rt_state = guard
         .as_mut()
         .ok_or_else(|| "Assistant runtime initialization failed".to_owned())?;
+    rt_state.host.attach_live_controller(live_controller);
     rt_state.host.set_active_view(active_view).await;
     Ok(rt_state)
 }
@@ -1201,6 +1204,7 @@ fn dispatch_assistant_turn(
         active_sketch,
         drawing_sheet,
         context_header,
+        live_controller,
     ) = {
         let mut app = state.write();
         let context_header = app.assistant_active_context_summary();
@@ -1242,6 +1246,7 @@ fn dispatch_assistant_turn(
             crate::document::build_hlr_drawing_sheet_from_eval(ev, &app.doc_title).ok()
         });
         let doc_cst = app.history.doc.to_canonical_text();
+        let live_controller = app.live_controller.clone();
         (
             Arc::clone(&app.assistant_runtime),
             app.history.doc.clone(),
@@ -1253,6 +1258,7 @@ fn dispatch_assistant_turn(
             sk,
             sheet,
             context_header,
+            live_controller,
         )
     };
     let contextualized_prompt = format!("{context_header}\n\n[User Request]\n{prompt}");
@@ -1296,16 +1302,22 @@ fn dispatch_assistant_turn(
     let worker_cancel = Arc::clone(&cancel_flag);
     rt.spawn(async move {
         let mut guard = assistant_runtime.lock().await;
-        let rt_state =
-            match ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root, active_view)
-                .await
-            {
-                Ok(rt_state) => rt_state,
-                Err(err) => {
-                    let _ = tx.send(CopilotStreamEvent::Error(err));
-                    return;
-                }
-            };
+        let rt_state = match ensure_persistent_runtime(
+            &mut guard,
+            doc,
+            doc_cst,
+            workspace_root,
+            active_view,
+            live_controller,
+        )
+        .await
+        {
+            Ok(rt_state) => rt_state,
+            Err(err) => {
+                let _ = tx.send(CopilotStreamEvent::Error(err));
+                return;
+            }
+        };
 
         rt_state.host.engine().set_selection(selection).await;
         if let Some(sk) = active_sketch {
@@ -1609,7 +1621,8 @@ fn dispatch_assistant_turn(
                     app.toast = Some((true, format!("CAD sync failed: {err}")));
                 }
             }
-            if app.copilot.settings.allow_assistant_camera_control
+            if app.live_controller.is_none()
+                && app.copilot.settings.allow_assistant_camera_control
                 && !sync.camera_commands.is_empty()
             {
                 for cmd in &sync.camera_commands {
@@ -1662,7 +1675,7 @@ fn dispatch_assistant_turn(
 /// without blocking the Dioxus UI thread and persists `default.rkyv`.
 #[cfg(not(target_arch = "wasm32"))]
 fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
-    let (assistant_runtime, doc, doc_cst, workspace_root, active_view, config) = {
+    let (assistant_runtime, doc, doc_cst, workspace_root, active_view, config, live_controller) = {
         let mut app = state.write();
         if app.copilot.is_running || app.copilot.is_compacting {
             return;
@@ -1672,6 +1685,7 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
         let workspace_root = app.assistant_workspace_root();
         let active_view = app.build_axp_active_view_snapshot();
         let doc_cst = app.history.doc.to_canonical_text();
+        let live_controller = app.live_controller.clone();
         (
             Arc::clone(&app.assistant_runtime),
             app.history.doc.clone(),
@@ -1679,6 +1693,7 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
             workspace_root,
             active_view,
             cfg,
+            live_controller,
         )
     };
 
@@ -1704,9 +1719,15 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
     rt.spawn(async move {
         let mut guard = assistant_runtime.lock().await;
         let outcome = async {
-            let rt_state =
-                ensure_persistent_runtime(&mut guard, doc, doc_cst, workspace_root, active_view)
-                    .await?;
+            let rt_state = ensure_persistent_runtime(
+                &mut guard,
+                doc,
+                doc_cst,
+                workspace_root,
+                active_view,
+                live_controller,
+            )
+            .await?;
             let report = rt_state
                 .harness
                 .compact_now(&config)

@@ -28,6 +28,27 @@ const TOKENS_CSS: &str = include_str!("../../assets/tokens.css");
 const LAYOUT_CSS: &str = include_str!("../../assets/layout.css");
 const THEME_CSS: &str = include_str!("../../assets/theme.css");
 
+#[cfg(not(target_arch = "wasm32"))]
+static LIVE_ACTION_RECEIVER: std::sync::Mutex<Option<calibr_axp::LiveActionReceiver>> =
+    std::sync::Mutex::new(None);
+
+/// Registers a [`calibr_axp::LiveActionReceiver`] to be consumed once by [`StudioRoot`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn register_live_action_receiver(rx: calibr_axp::LiveActionReceiver) {
+    let mut guard = LIVE_ACTION_RECEIVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(rx);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_live_action_receiver() -> Option<calibr_axp::LiveActionReceiver> {
+    let mut guard = LIVE_ACTION_RECEIVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.take()
+}
+
 /// Props for [`StudioRoot`], enabling deterministic headless screenshot capture from any [`StudioState`].
 #[derive(Props, Clone, PartialEq)]
 pub struct StudioRootProps {
@@ -48,14 +69,48 @@ pub fn RootApp() -> Element {
 #[component]
 pub fn StudioRoot(props: StudioRootProps) -> Element {
     let initial_state = props.initial_state.0.clone();
+    let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
-    let mut state = use_context_provider(|| Signal::new((*initial_state).clone()));
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut pending_live_rx: Option<calibr_axp::LiveActionReceiver> = None;
+
+    let mut state = use_context_provider(|| {
+        let mut s = (*initial_state).clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(rx) = take_live_action_receiver() {
+                pending_live_rx = Some(rx);
+            } else if has_window && s.live_controller.is_none() {
+                let (ctrl, rx) = calibr_axp::LiveStudioController::channel();
+                s.live_controller = Some(ctrl);
+                pending_live_rx = Some(rx);
+            }
+        }
+        Signal::new(s)
+    });
     let bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
     });
 
-    let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    use_hook(move || {
+        if let Some(mut rx) = pending_live_rx {
+            dioxus_native::prelude::spawn(async move {
+                while let Some(env) = rx.recv().await {
+                    let reply = {
+                        let mut app = state.write();
+                        let res = app
+                            .dispatch_action(&env.action)
+                            .map_err(|err| err.to_string());
+                        sync_bridge(&bridge.read(), &app);
+                        res
+                    };
+                    let _ = env.reply_tx.send(reply);
+                }
+            });
+        }
+    });
 
     let (theme, zen_mode, left_open, right_open, show_start_hub, active_tutorial) = {
         let app = state.read();

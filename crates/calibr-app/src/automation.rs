@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use calibr_axp::{
-    ActivityBus, StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
-    build_automation_router, now_unix_ms,
+    ActivityBus, LiveStudioController, StudioAutomationState, UiElementRect, UiTreeSnapshot,
+    WindowGeometry, build_live_automation_router, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 
@@ -222,20 +222,14 @@ pub fn prune_stale_manifests(run_dir: &Path) {
     }
 }
 
-/// Starts the opt-in loopback automation HTTP server bound to `127.0.0.1:0` on
-/// `shared_axp_tokio_rt()`, writes `0600` manifests to `run_dir`, and returns an RAII guard.
-///
-/// # Errors
-///
-/// Returns [`AppError`] if binding loopback, building the router, spawning on Tokio,
-/// or writing the manifest fails.
-pub fn start_automation_server_in(
+fn start_automation_server_inner(
     bus: Arc<ActivityBus>,
+    controller: Option<LiveStudioController>,
     run_dir: &Path,
 ) -> Result<AutomationServerGuard, AppError> {
     prune_stale_manifests(run_dir);
     let token = generate_random_hex_token();
-    let router = build_automation_router(bus, &token)
+    let router = build_live_automation_router(bus, controller, &token)
         .map_err(|err| AppError::Render(format!("automation router init failed: {err}")))?;
 
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -277,6 +271,19 @@ pub fn start_automation_server_in(
         abort_handle,
     })
 }
+/// Starts the opt-in loopback automation HTTP server bound to `127.0.0.1:0` on
+/// `shared_axp_tokio_rt()`, writes `0600` manifests to `run_dir`, and returns an RAII guard.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if binding loopback, building the router, spawning on Tokio,
+/// or writing the manifest fails.
+pub fn start_automation_server_in(
+    bus: Arc<ActivityBus>,
+    run_dir: &Path,
+) -> Result<AutomationServerGuard, AppError> {
+    start_automation_server_inner(bus, None, run_dir)
+}
 
 /// Starts the opt-in loopback automation HTTP server using the default [`automation_run_dir`].
 ///
@@ -286,6 +293,36 @@ pub fn start_automation_server_in(
 pub fn start_automation_server(bus: Arc<ActivityBus>) -> Result<AutomationServerGuard, AppError> {
     let run_dir = automation_run_dir();
     start_automation_server_in(bus, &run_dir)
+}
+
+/// Starts the opt-in loopback automation HTTP server with a live [`LiveStudioController`]
+/// (exposing `POST /v1/action`) bound to `127.0.0.1:0` on `shared_axp_tokio_rt()`, writes
+/// `0600` manifests to `run_dir`, and returns an RAII guard.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if binding loopback, building the router, spawning on Tokio,
+/// or writing the manifest fails.
+pub fn start_live_automation_server_in(
+    bus: Arc<ActivityBus>,
+    controller: LiveStudioController,
+    run_dir: &Path,
+) -> Result<AutomationServerGuard, AppError> {
+    start_automation_server_inner(bus, Some(controller), run_dir)
+}
+
+/// Starts the opt-in loopback automation HTTP server with a live [`LiveStudioController`]
+/// using the default [`automation_run_dir`].
+///
+/// # Errors
+///
+/// Returns [`AppError`] if startup or manifest creation fails.
+pub fn start_live_automation_server(
+    bus: Arc<ActivityBus>,
+    controller: LiveStudioController,
+) -> Result<AutomationServerGuard, AppError> {
+    let run_dir = automation_run_dir();
+    start_live_automation_server_in(bus, controller, &run_dir)
 }
 
 /// Builds a [`StudioAutomationState`] snapshot from the current [`StudioState`].

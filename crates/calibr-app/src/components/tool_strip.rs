@@ -1,5 +1,6 @@
 //! Row 2 Context-Sensitive CAD Tool Strip (`36 px`) with inline 18px SVG icons and flyout carets.
 
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
@@ -350,6 +351,59 @@ pub fn visible_tool_labels(profile: WorkspaceProfile, mode: WorkspaceMode) -> Ve
         .iter()
         .flat_map(|group| group.iter().map(|spec| spec.label))
         .collect()
+}
+
+/// Resolves a Row 2 toolbar button [`ToolSpec`] by label, prioritizing the active strip
+/// for `(profile, workspace, has_mesh_bodies)` before searching all known tool descriptors.
+#[must_use]
+pub fn resolve_toolbar_spec(
+    profile: WorkspaceProfile,
+    workspace: WorkspaceMode,
+    has_mesh_bodies: bool,
+    label: &str,
+) -> Option<ToolSpec> {
+    let target = label.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let active_groups = if has_mesh_bodies && workspace == WorkspaceMode::Part {
+        MESH_TOOLS
+    } else {
+        tools_for_profile_and_workspace(profile, workspace)
+    };
+    if let Some(spec) = active_groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .find(|s| s.label.eq_ignore_ascii_case(target))
+    {
+        return Some(*spec);
+    }
+    for &groups in &[
+        MESH_TOOLS,
+        DIRECT_TOOLS,
+        MAKER_TOOLS,
+        DRAFTING_2D_TOOLS,
+        SIM_CAM_TOOLS,
+        VIZ_TOOLS,
+    ] {
+        if let Some(spec) = groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .find(|s| s.label.eq_ignore_ascii_case(target))
+        {
+            return Some(*spec);
+        }
+    }
+    for mode in WorkspaceMode::ALL {
+        if let Some(spec) = tools_for_workspace(mode)
+            .iter()
+            .flat_map(|g| g.iter())
+            .find(|s| s.label.eq_ignore_ascii_case(target))
+        {
+            return Some(*spec);
+        }
+    }
+    None
 }
 
 fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
@@ -805,10 +859,7 @@ pub fn execute_toolbar_action(
 
     match label {
         // --- Sim & Sim/CAM ---
-        "Run FEA" | "Von Mises"
-            if app.workspace == WorkspaceMode::Sim
-                || app.active_profile == WorkspaceProfile::SimCam =>
-        {
+        "Run FEA" | "Von Mises" => {
             let _ = app.run_live_fea()?;
         }
         "Mesh" => {
@@ -922,28 +973,28 @@ pub fn execute_toolbar_action(
         }
 
         // --- Mesh / Scan-to-CAD Toolbar ---
-        "Move" if !app.mesh_bodies.is_empty() => {
+        "Move" => {
             app.mesh_move([10.0, 0.0, 0.0])?;
         }
-        "Copy" if !app.mesh_bodies.is_empty() => {
+        "Copy" => {
             let _ = app.mesh_copy()?;
         }
-        "Scale" if !app.mesh_bodies.is_empty() => {
+        "Scale" => {
             app.mesh_scale([1.1, 1.1, 1.1])?;
         }
-        "Plane Cut" if !app.mesh_bodies.is_empty() => {
+        "Plane Cut" => {
             app.mesh_plane_cut([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?;
         }
-        "Smooth" if !app.mesh_bodies.is_empty() => {
+        "Smooth" => {
             app.mesh_smooth(3)?;
         }
-        "Repair" if !app.mesh_bodies.is_empty() => {
+        "Repair" => {
             let _ = app.mesh_repair()?;
         }
-        "Decimate" if !app.mesh_bodies.is_empty() => {
+        "Decimate" => {
             let _ = app.mesh_decimate(0.5)?;
         }
-        "Convert to B-Rep" if !app.mesh_bodies.is_empty() => {
+        "Convert to B-Rep" => {
             let _ = app.mesh_convert_to_brep()?;
         }
 
@@ -1080,10 +1131,8 @@ pub fn execute_toolbar_action(
         // --- Export variants ---
         _ if icon == CadIcon::Export => {
             app.open_export_modal();
-            if let crate::state::InspectorPanel::ExportModal {
-                ref mut active_format,
-                ..
-            } = app.inspector
+            if let crate::state::InspectorPanel::ExportModal { active_format, .. } =
+                &mut app.inspector
             {
                 if label.contains("3MF") {
                     *active_format = "3MF".to_string();
@@ -1097,7 +1146,11 @@ pub fn execute_toolbar_action(
                 }
             }
         }
-        _ => {}
+        other => {
+            return Err(crate::error::AppError::Cli(format!(
+                "unhandled toolbar action: '{other}'"
+            )));
+        }
     }
     Ok(())
 }
@@ -1141,7 +1194,9 @@ pub fn ToolStrip() -> Element {
                             onclick: move |_| {
                                 let mut app = state.write();
                                 if let Err(err) =
-                                    execute_toolbar_action(&mut app, tool.label, tool.icon)
+                                    app.dispatch_human_action(&StudioAction::ToolInvoke {
+                                        label: tool.label.to_owned(),
+                                    })
                                 {
                                     app.toast = Some((true, format!("{err}")));
                                 }

@@ -1,5 +1,6 @@
 //! Declarative Studio workbench state driving layout, inspectors, overlays, and 3D scene composition.
 
+mod actions;
 mod analysis;
 mod assembly;
 mod assistant;

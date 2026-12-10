@@ -5,9 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use calibr::view::{
-    NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode, StandardView,
-};
+use calibr::view::{NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode};
+use calibr_axp::StudioAction;
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::*;
@@ -874,7 +873,7 @@ pub fn Viewport() -> Element {
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
-                            app.toggle_projection();
+                            let _ = app.dispatch_human_action(&StudioAction::ViewProjectionToggle);
                             sync_bridge(&bridge.read(), &app);
                         },
                         "{proj_label}"
@@ -884,7 +883,7 @@ pub fn Viewport() -> Element {
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
-                            let _ = app.fit_all();
+                            let _ = app.dispatch_human_action(&StudioAction::ViewFit);
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Fit"
@@ -894,7 +893,9 @@ pub fn Viewport() -> Element {
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
-                            app.snap_view(StandardView::Isometric);
+                            let _ = app.dispatch_human_action(&StudioAction::ViewStandard {
+                                view: "iso".to_owned(),
+                            });
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Iso"
@@ -916,7 +917,9 @@ pub fn Viewport() -> Element {
                                 onmousedown: move |evt| evt.stop_propagation(),
                                 onclick: move |_| {
                                     let mut app = state.write();
-                                    app.set_shading_mode(mode);
+                                    let _ = app.dispatch_human_action(&StudioAction::ViewShading {
+                                        mode: format!("{mode:?}"),
+                                    });
                                     sync_bridge(&bridge.read(), &app);
                                 },
                                 span { "{shading_label(mode)}" }

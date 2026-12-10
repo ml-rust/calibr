@@ -345,7 +345,7 @@ impl StudioState {
         let mut params = BTreeMap::new();
         params.insert(
             "boundary_curves".to_string(),
-            "[[0 mm, 0 mm, 0 mm], [30 mm, 0 mm, 0 mm]] | [[0 mm, 30 mm, 0 mm], [30 mm, 30 mm, 0 mm]]".to_string(),
+            "[[0 mm, 0 mm, 0 mm], [30 mm, 0 mm, 0 mm]] | [[30 mm, 0 mm, 0 mm], [30 mm, 30 mm, 0 mm]] | [[30 mm, 30 mm, 0 mm], [0 mm, 30 mm, 0 mm]] | [[0 mm, 30 mm, 0 mm], [0 mm, 0 mm, 0 mm]]".to_string(),
         );
         let mut decl = FeatureDecl::new(fid, "boundary_surface", label.clone()).with_params(params);
         decl.body = Some(bid);

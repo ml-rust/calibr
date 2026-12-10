@@ -25,8 +25,11 @@ pub use assembly_diag::{
 pub use automation::{
     AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
     compute_ui_tree, is_automation_enabled, latest_manifest_path, start_automation_server,
-    start_automation_server_in, sync_automation_snapshots,
+    start_automation_server_in, start_live_automation_server, start_live_automation_server_in,
+    sync_automation_snapshots,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use components::register_live_action_receiver;
 pub use components::{
     BrandMark, CadIcon, CadIconSvg, CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot,
     RootApp, StartHub, StudioRoot, StudioRootProps,

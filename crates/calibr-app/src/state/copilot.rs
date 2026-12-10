@@ -44,6 +44,9 @@ impl StudioState {
 
         let host = CalibrAxpHost::new(doc, None)
             .map_err(|err| AppError::Render(format!("Assistant AXP host init failed: {err}")))?;
+        if let Some(ctrl) = self.live_controller.clone() {
+            host.attach_live_controller(ctrl);
+        }
         let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
             .map_err(|err| AppError::Render(format!("Assistant loopback router failed: {err}")))?;
 

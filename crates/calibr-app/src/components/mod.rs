@@ -18,5 +18,7 @@ pub mod viewport;
 
 pub use assistant::{CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot};
 pub use icons::{BrandMark, CadIcon, CadIconSvg};
+#[cfg(not(target_arch = "wasm32"))]
+pub use root::register_live_action_receiver;
 pub use root::{RootApp, StudioRoot, StudioRootProps};
 pub use start_hub::StartHub;

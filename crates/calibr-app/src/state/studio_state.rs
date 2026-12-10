@@ -15,7 +15,7 @@ use calibr::view::{
     OverlayScene, PickHit, SceneBvh, ThemeMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use calibr_axp::ActivityBus;
+use calibr_axp::{ActivityBus, LiveStudioController};
 
 use super::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
@@ -217,6 +217,9 @@ pub struct StudioState {
     /// In-process real-time activity bus (exposed over loopback only when `--automation` / `CALIBR_AUTOMATION=1` is active).
     #[cfg(not(target_arch = "wasm32"))]
     pub activity_bus: Arc<ActivityBus>,
+    /// Optional live Studio controller handle forwarded to in-process AXP hosts and loopback servers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub live_controller: Option<LiveStudioController>,
     /// `true` only when `--automation` or `CALIBR_AUTOMATION=1` is active.
     pub automation_enabled: bool,
     /// Cached desktop window geometry for zero-allocation automation snapshot updates.
@@ -378,6 +381,8 @@ impl Default for StudioState {
             assistant_runtime: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             activity_bus: Arc::new(ActivityBus::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            live_controller: None,
             automation_enabled: false,
             #[cfg(not(target_arch = "wasm32"))]
             automation_window_geometry: Arc::new(std::sync::Mutex::new(None)),

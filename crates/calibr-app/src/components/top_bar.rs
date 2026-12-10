@@ -3,6 +3,7 @@
 
 use calibr::model::LifecycleState;
 use calibr::view::ThemeMode;
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
@@ -75,7 +76,7 @@ pub fn TopBar() -> Element {
                     class: "config-pill",
                     onclick: move |_| {
                         let mut app = state.write();
-                        if let Err(err) = app.cycle_active_config() {
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::ConfigCycle) {
                             app.toast = Some((true, format!("Config switch failed: {err}")));
                         }
                         sync_bridge(&bridge.read(), &app);
@@ -95,7 +96,7 @@ pub fn TopBar() -> Element {
                     title: "Switch Workspace Profile (MCAD / Direct / Maker / Drafting 2D / Sim/CAM / Viz)",
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.cycle_profile();
+                        let _ = app.dispatch_human_action(&StudioAction::ProfileCycle);
                         sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Cube, size: 12 }
@@ -112,7 +113,9 @@ pub fn TopBar() -> Element {
                             class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
                             onclick: move |_| {
                                 let mut app = state.write();
-                                app.set_workspace(mode);
+                                let _ = app.dispatch_human_action(&StudioAction::WorkspaceSet {
+                                    workspace: mode.label().to_owned(),
+                                });
                                 sync_bridge(&bridge.read(), &app);
                             },
                             CadIconSvg { icon: mode.icon(), size: 12 }
@@ -128,18 +131,21 @@ pub fn TopBar() -> Element {
                     title: "Toggle Start / Home Hub",
                     onclick: move |_| {
                         let mut app = state.write();
-                        if app.show_start_hub {
-                            app.dismiss_start_hub();
+                        let action = if app.show_start_hub {
+                            StudioAction::HubDismiss
                         } else {
-                            app.open_start_hub();
-                        }
+                            StudioAction::HubOpen
+                        };
+                        let _ = app.dispatch_human_action(&action);
+                        sync_bridge(&bridge.read(), &app);
                     },
                     span { "Home" }
                 }
                 button {
                     class: "cmd-pill cmd-trigger",
                     onclick: move |_| {
-                        state.write().toggle_command_palette();
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::PaletteToggle);
                     },
                     CadIconSvg { icon: CadIcon::Search, size: 12 }
                     span { class: "cmd-trigger-label", "Search..." }
@@ -149,7 +155,8 @@ pub fn TopBar() -> Element {
                     class: if copilot_open { "cmd-pill active" } else { "cmd-pill" },
                     title: "Toggle Assistant (Ctrl+Shift+A)",
                     onclick: move |_| {
-                        state.write().toggle_copilot();
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::CopilotToggle);
                     },
                     span { "Assistant" }
                 }
@@ -158,7 +165,7 @@ pub fn TopBar() -> Element {
                     title: "Undo (Ctrl+Z)",
                     onclick: move |_| {
                         let mut app = state.write();
-                        if let Err(err) = app.undo() {
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::DocUndo) {
                             app.toast = Some((true, format!("Undo failed: {err}")));
                         }
                         sync_bridge(&bridge.read(), &app);
@@ -170,7 +177,7 @@ pub fn TopBar() -> Element {
                     title: "Redo (Ctrl+Y)",
                     onclick: move |_| {
                         let mut app = state.write();
-                        if let Err(err) = app.redo() {
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::DocRedo) {
                             app.toast = Some((true, format!("Redo failed: {err}")));
                         }
                         sync_bridge(&bridge.read(), &app);
@@ -182,7 +189,7 @@ pub fn TopBar() -> Element {
                     title: "Toggle Zen Mode (Z)",
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.toggle_zen_mode();
+                        let _ = app.dispatch_human_action(&StudioAction::ZenToggle);
                         sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Zen, size: 15 }
@@ -192,7 +199,7 @@ pub fn TopBar() -> Element {
                     title: "Toggle Theme",
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.toggle_theme();
+                        let _ = app.dispatch_human_action(&StudioAction::ThemeToggle);
                         sync_bridge(&bridge.read(), &app);
                     },
                     if theme == ThemeMode::Dark {

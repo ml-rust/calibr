@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use calibr::sim::ElementOrder;
 use calibr::view::FeaPlotMode;
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::design_study_panel::DesignStudyPanel;
@@ -95,14 +96,7 @@ pub fn Inspector() -> Element {
                     title: "Close Inspector",
                     onclick: move |_| {
                         let mut app = state.write();
-                        if app.inspector == InspectorPanel::ExplodedView {
-                            app.close_explode_panel();
-                        } else if matches!(app.inspector, InspectorPanel::FeatureBuilder(_)) {
-                            app.close_feature_builder();
-                        } else {
-                            app.inspector = InspectorPanel::Hidden;
-                            app.text_input_focused = false;
-                        }
+                        let _ = app.dispatch_human_action(&StudioAction::InspectorClose);
                         sync_bridge(&bridge.read(), &app);
                     },
                     "×"
@@ -386,7 +380,9 @@ pub fn Inspector() -> Element {
                                         class: "secondary-btn",
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            app.close_feature_builder();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::FeatureBuilderClose,
+                                            );
                                             sync_bridge(&bridge.read(), &app);
                                         },
                                         "Cancel"
@@ -395,7 +391,9 @@ pub fn Inspector() -> Element {
                                         class: "primary-btn",
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            if let Err(err) = app.apply_feature_builder() {
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::FeatureBuilderApply,
+                                            ) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);

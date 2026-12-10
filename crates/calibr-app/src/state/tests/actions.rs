@@ -1,0 +1,585 @@
+//! Exhaustive unified `StudioAction` matrix and live AXP + HTTP integration tests.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use axp_proto::{EnforcementTier, JobStatusProto};
+use calibr::view::{ProjectionMode, ShadingMode};
+use calibr_axp::{
+    ActivityBus, CalibrAxpHost, LiveStudioController, StudioAction, StudioActionResult,
+    StudioAutomationState, build_live_automation_router,
+};
+use serde_json::json;
+
+use crate::components::tool_strip::{resolve_toolbar_spec, visible_tool_labels};
+use crate::document::blank_cst_document;
+use crate::error::AppError;
+use crate::state::{
+    FeatureBuilderKind, InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile,
+};
+
+fn profile_action_name(profile: WorkspaceProfile) -> &'static str {
+    match profile {
+        WorkspaceProfile::Mcad => "mcad",
+        WorkspaceProfile::Direct => "direct",
+        WorkspaceProfile::Maker => "maker",
+        WorkspaceProfile::Drafting2d => "drafting2d",
+        WorkspaceProfile::SimCam => "simcam",
+        WorkspaceProfile::Viz => "viz",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ObservableState {
+    active_tool: Option<crate::components::icons::CadIcon>,
+    inspector_tag: String,
+    toast: Option<(bool, String)>,
+    scene_revision: u64,
+    geometry_revision: u64,
+    sketch_revision: u64,
+    body_count: usize,
+    feature_count: usize,
+    shading: ShadingMode,
+    section_count: usize,
+    has_file_prompt: bool,
+    has_sketch: bool,
+    sketch_segments: usize,
+    layer_count: usize,
+    block_count: usize,
+    xref_count: usize,
+    has_drawing_sheet: bool,
+    sim_fixed: String,
+    sim_load: String,
+    has_scalar_legend: bool,
+    show_combs: bool,
+}
+
+impl ObservableState {
+    fn capture(state: &StudioState) -> Self {
+        Self {
+            active_tool: state.active_tool,
+            inspector_tag: format!("{:?}", std::mem::discriminant(&state.inspector)),
+            toast: state.toast.clone(),
+            scene_revision: state.scene_revision,
+            geometry_revision: state.geometry_revision,
+            sketch_revision: state.sketch_revision,
+            body_count: state.bodies.len(),
+            feature_count: state.features.len(),
+            shading: state.scene.shading,
+            section_count: state.scene.section.planes.len(),
+            has_file_prompt: state.file_prompt.is_some(),
+            has_sketch: state.active_sketch.is_some(),
+            sketch_segments: state
+                .active_sketch
+                .as_ref()
+                .map_or(0, |(sk, _)| sk.segments.len()),
+            layer_count: state.drafting_layers.len(),
+            block_count: state.drafting_blocks.len(),
+            xref_count: state.drafting_xrefs.len(),
+            has_drawing_sheet: state.scene.drawing_sheet.is_some(),
+            sim_fixed: state.sim_setup.fixed_set.clone(),
+            sim_load: state.sim_setup.load_set.clone(),
+            has_scalar_legend: state.scene.scalar_legend.is_some(),
+            show_combs: state.show_curvature_combs,
+        }
+    }
+}
+
+fn is_heavy_eval_tool(label: &str) -> bool {
+    matches!(
+        label,
+        "Run FEA"
+            | "Von Mises"
+            | "Mesh"
+            | "DFM"
+            | "Mold Draft"
+            | "Base View"
+            | "Section View"
+            | "Dimension"
+            | "Title Block"
+            | "Interference"
+            | "Send to Slicer"
+    )
+}
+
+#[test]
+fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus()
+-> Result<(), AppError> {
+    // 1. Every WorkspaceMode::ALL (9 tabs) and WorkspaceProfile::ALL (6 profiles) dispatches cleanly.
+    let mut nav_state = StudioState::blank();
+    nav_state.automation_enabled = true;
+
+    for mode in WorkspaceMode::ALL {
+        let res = nav_state.dispatch_action(&StudioAction::WorkspaceSet {
+            workspace: mode.label().to_owned(),
+        })?;
+        assert!(res.ok, "WorkspaceSet failed for {mode:?}");
+        assert_eq!(nav_state.workspace, mode);
+        assert!(res.state.is_some());
+    }
+
+    for profile in WorkspaceProfile::ALL {
+        let res = nav_state.dispatch_action(&StudioAction::ProfileSet {
+            profile: profile_action_name(profile).to_owned(),
+        })?;
+        assert!(res.ok, "ProfileSet failed for {profile:?}");
+        assert_eq!(nav_state.active_profile, profile);
+        assert_eq!(nav_state.nav_preset, profile.default_nav_preset());
+    }
+
+    // Cycling profile walks cleanly across all 6 profiles and wraps around.
+    nav_state.dispatch_action(&StudioAction::ProfileSet {
+        profile: "mcad".to_owned(),
+    })?;
+    let mut cycled = Vec::new();
+    for _ in 0..WorkspaceProfile::ALL.len() {
+        nav_state.dispatch_action(&StudioAction::ProfileCycle)?;
+        cycled.push(nav_state.active_profile);
+    }
+    assert_eq!(cycled.len(), 6);
+    assert_eq!(nav_state.active_profile, WorkspaceProfile::Mcad);
+
+    // Unknown tool label MUST return an error (no silent no-op).
+    let unknown_err = nav_state.dispatch_action(&StudioAction::ToolInvoke {
+        label: "NonExistentBogusToolbarButton".to_owned(),
+    });
+    assert!(
+        unknown_err.is_err(),
+        "unknown toolbar tool must return an explicit error"
+    );
+
+    // 2. Build reusable base fixtures once for fast exhaustive button verification.
+    let mut blank_base = StudioState::blank();
+    blank_base.automation_enabled = true;
+
+    let mut bracket_base = StudioState::blank();
+    bracket_base.automation_enabled = true;
+    bracket_base.dispatch_action(&StudioAction::DocOpenSample {
+        sample_id: "mounting-bracket".to_owned(),
+    })?;
+    assert!(!bracket_base.bodies.is_empty());
+
+    let mut fea_bracket_base = StudioState::blank();
+    fea_bracket_base.automation_enabled = true;
+    fea_bracket_base.dispatch_action(&StudioAction::DocOpenSample {
+        sample_id: "fea-l-bracket".to_owned(),
+    })?;
+    assert!(!fea_bracket_base.bodies.is_empty());
+
+    let mut surface_base = StudioState::blank();
+    surface_base.automation_enabled = true;
+    surface_base.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "surface".to_owned(),
+    })?;
+    surface_base.dispatch_action(&StudioAction::ToolInvoke {
+        label: "Loft Surface".to_owned(),
+    })?;
+    assert!(surface_base.bodies.iter().any(|b| b.is_open_surface));
+
+    let mut sketch_regions_base = StudioState::blank();
+    sketch_regions_base.automation_enabled = true;
+    sketch_regions_base.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "sketch".to_owned(),
+    })?;
+    sketch_regions_base.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [0.0, 0.0],
+        max: [24.0, 20.0],
+    })?;
+    sketch_regions_base.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [12.0, 6.0],
+        max: [36.0, 26.0],
+    })?;
+
+    // 3. Exhaustively test every visible Row 2 toolbar button across all 6 profiles x 9 workspaces.
+    let mut tested_heavy_non_part: BTreeSet<(WorkspaceMode, &'static str)> = BTreeSet::new();
+    let mut total_button_checks = 0_usize;
+
+    for profile in WorkspaceProfile::ALL {
+        for mode in WorkspaceMode::ALL {
+            let labels = visible_tool_labels(profile, mode);
+            assert!(
+                !labels.is_empty(),
+                "expected visible tools for ({profile:?}, {mode:?})"
+            );
+
+            for label in labels {
+                assert!(
+                    resolve_toolbar_spec(profile, mode, false, label).is_some(),
+                    "resolve_toolbar_spec missed visible button '{label}' for ({profile:?}, {mode:?})"
+                );
+
+                // Non-Part workspaces share identical tool strips across profiles; avoid redundant
+                // repeated heavy FEA/HLR/DFM solves while still executing every unique button.
+                if mode != WorkspaceMode::Part
+                    && is_heavy_eval_tool(label)
+                    && !tested_heavy_non_part.insert((mode, label))
+                {
+                    continue;
+                }
+
+                // Attempt from blank first.
+                let mut blank_st = blank_base.clone();
+                blank_st.dispatch_action(&StudioAction::ProfileSet {
+                    profile: profile_action_name(profile).to_owned(),
+                })?;
+                blank_st.dispatch_action(&StudioAction::WorkspaceSet {
+                    workspace: mode.label().to_owned(),
+                })?;
+                blank_st.toast = None;
+                let before_blank = ObservableState::capture(&blank_st);
+                let blank_outcome = blank_st.dispatch_action(&StudioAction::ToolInvoke {
+                    label: label.to_owned(),
+                });
+
+                match blank_outcome {
+                    Ok(res) => {
+                        assert!(
+                            res.ok,
+                            "button '{label}' ({profile:?}, {mode:?}) returned !ok"
+                        );
+                        let after_blank = ObservableState::capture(&blank_st);
+                        assert_ne!(
+                            before_blank, after_blank,
+                            "button '{label}' ({profile:?}, {mode:?}) produced no observable state change on blank doc"
+                        );
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        assert!(
+                            !msg.contains("unhandled toolbar action")
+                                && !msg.contains("unknown toolbar tool"),
+                            "button '{label}' ({profile:?}, {mode:?}) fell through unhandled: {msg}"
+                        );
+
+                        // Retry on the appropriate geometry-populated fixture.
+                        let mut geo_st = if matches!(
+                            label,
+                            "Region Union" | "Region Cut" | "Region Intersect"
+                        ) {
+                            sketch_regions_base.clone()
+                        } else if mode == WorkspaceMode::Surface
+                            && matches!(label, "Extend" | "Thicken")
+                        {
+                            surface_base.clone()
+                        } else if matches!(label, "Mesh" | "Run FEA" | "Von Mises" | "Boolean") {
+                            fea_bracket_base.clone()
+                        } else {
+                            bracket_base.clone()
+                        };
+
+                        geo_st.dispatch_action(&StudioAction::ProfileSet {
+                            profile: profile_action_name(profile).to_owned(),
+                        })?;
+                        geo_st.dispatch_action(&StudioAction::WorkspaceSet {
+                            workspace: mode.label().to_owned(),
+                        })?;
+                        geo_st.toast = None;
+                        let before_geo = ObservableState::capture(&geo_st);
+                        let res = geo_st
+                            .dispatch_action(&StudioAction::ToolInvoke {
+                                label: label.to_owned(),
+                            })
+                            .map_err(|geo_err| {
+                                AppError::Render(format!(
+                                    "button '{label}' ({profile:?}, {mode:?}) failed even on geometry fixture: {geo_err}"
+                                ))
+                            })?;
+                        assert!(res.ok);
+                        let after_geo = ObservableState::capture(&geo_st);
+                        assert_ne!(
+                            before_geo, after_geo,
+                            "button '{label}' ({profile:?}, {mode:?}) produced no observable state change on geometry fixture"
+                        );
+                    }
+                }
+                total_button_checks += 1;
+            }
+        }
+    }
+
+    assert!(
+        total_button_checks >= 100,
+        "expected >= 100 toolbar button matrix checks, ran {total_button_checks}"
+    );
+    let _ = std::fs::remove_file(std::env::temp_dir().join("calibr_slicer_export.3mf"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bus = Arc::new(ActivityBus::new());
+    let (controller, mut rx) = LiveStudioController::channel();
+
+    let mut initial_state = StudioState::blank();
+    initial_state.activity_bus = Arc::clone(&bus);
+    initial_state.automation_enabled = true;
+    initial_state.live_controller = Some(controller.clone());
+    initial_state.sync_automation();
+
+    let live_state = Arc::new(tokio::sync::Mutex::new(initial_state));
+    let pump_state = Arc::clone(&live_state);
+    let pump_handle = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let reply = {
+                let mut st = pump_state.lock().await;
+                st.dispatch_action(&env.action)
+                    .map_err(|err| err.to_string())
+            };
+            let _ = env.reply_tx.send(reply);
+        }
+    });
+
+    // 1. Mount live HTTP automation router (POST /v1/action + GET /v1/state).
+    let token = "test-live-studio-bearer-token-9876543210";
+    let router = build_live_automation_router(Arc::clone(&bus), Some(controller.clone()), token)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // 2. Create in-process CalibrAxpHost wired to the same LiveStudioController.
+    let host = CalibrAxpHost::with_live_controller(blank_cst_document(), None, controller.clone())?;
+    let (sid, _) = host
+        .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let http = reqwest::Client::new();
+    let auth_header = format!("Bearer {token}");
+
+    let post_action = |action: StudioAction| {
+        let http = http.clone();
+        let url = format!("{base_url}/v1/action");
+        let auth = auth_header.clone();
+        async move {
+            let resp = http
+                .post(url)
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .json(&action)
+                .send()
+                .await?;
+            let status = resp.status();
+            let parsed: StudioActionResult = resp.json().await?;
+            Ok::<_, Box<dyn std::error::Error>>((status, parsed))
+        }
+    };
+
+    // Start state: blank document with zero bodies and zero features.
+    {
+        let st = live_state.lock().await;
+        assert!(st.bodies.is_empty());
+        assert!(st.features.is_empty());
+    }
+
+    // Step 1 (HTTP): Switch to Sketch workspace.
+    let (status, res) = post_action(StudioAction::WorkspaceSet {
+        workspace: "sketch".to_owned(),
+    })
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    {
+        let st = live_state.lock().await;
+        assert_eq!(st.workspace, WorkspaceMode::Sketch);
+        assert!(st.active_sketch.is_some());
+    }
+
+    // Step 2 (AXP calibr.ui.action): Draw a closed 40x30 mm rectangle in the live sketch.
+    let draw_job = host
+        .run_tool(
+            &sid,
+            "calibr.ui.action",
+            json!({
+                "action": "sketch_draw_rect",
+                "min": [0.0, 0.0],
+                "max": [40.0, 30.0]
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(draw_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    {
+        let st = live_state.lock().await;
+        let seg_count = st
+            .active_sketch
+            .as_ref()
+            .map_or(0, |(sk, _)| sk.segments.len());
+        assert_eq!(seg_count, 4);
+    }
+
+    // Step 3 (HTTP): Open Extrude FeatureBuilder and set depth = 20 mm.
+    let (status, res) = post_action(StudioAction::FeatureBuilderOpen {
+        kind: "extrude".to_owned(),
+    })
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    let (status, res) = post_action(StudioAction::FeatureBuilderSetParam {
+        key: "primary".to_owned(),
+        value: "20 mm".to_owned(),
+    })
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    {
+        let st = live_state.lock().await;
+        match &st.inspector {
+            InspectorPanel::FeatureBuilder(fb) => {
+                assert_eq!(fb.kind, FeatureBuilderKind::Extrude);
+                assert_eq!(fb.primary_value, "20 mm");
+            }
+            other => {
+                return Err(format!("expected Extrude FeatureBuilder, got {other:?}").into());
+            }
+        }
+    }
+
+    // Step 4 (AXP calibr.ui.action): Apply Extrude FeatureBuilder -> produces live 3D solid Body 1!
+    let extrude_job = host
+        .run_tool(
+            &sid,
+            "calibr.ui.action",
+            json!({ "action": "feature_builder_apply" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(extrude_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    {
+        let st = live_state.lock().await;
+        assert_eq!(st.bodies.len(), 1);
+        assert_eq!(st.features.len(), 1);
+        assert_eq!(st.workspace, WorkspaceMode::Part);
+        assert_eq!(st.inspector, InspectorPanel::Hidden);
+    }
+
+    // Step 5 (HTTP): Open Fillet FeatureBuilder, set radius = 2 mm, and Apply!
+    let (status, res) = post_action(StudioAction::FeatureBuilderOpen {
+        kind: "fillet".to_owned(),
+    })
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    let (status, res) = post_action(StudioAction::FeatureBuilderSetParam {
+        key: "primary".to_owned(),
+        value: "2 mm".to_owned(),
+    })
+    .await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    let (status, res) = post_action(StudioAction::FeatureBuilderApply).await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    {
+        let st = live_state.lock().await;
+        assert_eq!(st.bodies.len(), 1);
+        assert_eq!(st.features.len(), 2);
+        assert_eq!(st.inspector, InspectorPanel::Hidden);
+    }
+
+    // Step 6 (AXP calibr.param.set): Mutates engine AND immediately reflects in live StudioState!
+    let param_job = host
+        .run_tool(
+            &sid,
+            "calibr.param.set",
+            json!({ "name": "flange_t", "value": "12 mm" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(param_job.status, Some(JobStatusProto::Exited { code: 0 }));
+    {
+        let st = live_state.lock().await;
+        assert!(
+            st.params
+                .iter()
+                .any(|p| p.name == "flange_t" && p.expr == "12 mm"),
+            "expected calibr.param.set to reflect in live StudioState.params"
+        );
+    }
+
+    // Step 7 (HTTP): Toggle projection & view camera -> verifies live viewport state mutations.
+    let (status, res) = post_action(StudioAction::ViewProjectionToggle).await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(res.ok);
+    {
+        let st = live_state.lock().await;
+        assert_eq!(st.scene.camera.projection, ProjectionMode::Orthographic);
+    }
+
+    // Step 8 (AXP calibr.doc.undo #1): Reverts calibr.param.set in both engine and live StudioState.
+    let undo_param_job = host
+        .run_tool(
+            &sid,
+            "calibr.doc.undo",
+            json!({}),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(
+        undo_param_job.status,
+        Some(JobStatusProto::Exited { code: 0 })
+    );
+    {
+        let st = live_state.lock().await;
+        assert!(
+            !st.history.doc.to_text().contains("flange_t"),
+            "expected first calibr.doc.undo to revert flange_t in live StudioState"
+        );
+        assert_eq!(st.features.len(), 2);
+    }
+
+    // Step 9 (AXP calibr.doc.undo #2): Reverts Fillet on live StudioState via LiveStudioController!
+    let undo_fillet_job = host
+        .run_tool(
+            &sid,
+            "calibr.doc.undo",
+            json!({}),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(
+        undo_fillet_job.status,
+        Some(JobStatusProto::Exited { code: 0 })
+    );
+    {
+        let st = live_state.lock().await;
+        assert_eq!(
+            st.features.len(),
+            1,
+            "expected second calibr.doc.undo to revert Fillet feature in live StudioState"
+        );
+        assert_eq!(st.bodies.len(), 1);
+    }
+
+    // Step 10 (HTTP GET /v1/state): Live automation snapshot matches mutated StudioState!
+    let state_resp = http
+        .get(format!("{base_url}/v1/state"))
+        .header(reqwest::header::AUTHORIZATION, &auth_header)
+        .send()
+        .await?;
+    assert_eq!(state_resp.status(), reqwest::StatusCode::OK);
+    let snap: StudioAutomationState = state_resp.json().await?;
+    assert_eq!(snap.body_count, 1);
+    assert_eq!(snap.active_view.workspace, "Modeling");
+    assert_eq!(snap.active_view.projection, "Orthographic");
+    assert!(
+        !bus.replay_since(0).is_empty(),
+        "expected dispatched actions to publish ActivityEvents on ActivityBus"
+    );
+
+    let _ = host.close_session(&sid);
+    server_handle.abort();
+    pump_handle.abort();
+    Ok(())
+}

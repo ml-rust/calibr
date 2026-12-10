@@ -2,11 +2,13 @@
 
 .mono {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
 }
 
 .tabular {
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
 }
 
 /* Top Bar Elements */
@@ -355,7 +357,8 @@
 
 .tree-count-badge {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
   font-size: 10px;
   line-height: 1;
   padding: 1px 4px;
@@ -506,7 +509,8 @@
 
 .param-val {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
   font-size: 12.5px;
   color: var(--accent);
 }
@@ -600,7 +604,8 @@
 
 .field-value {
   font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
   font-size: 11px;
   font-weight: 500;
   color: var(--text-primary);
@@ -1342,6 +1347,8 @@
   background-color: var(--bg-app);
   color: var(--text-primary);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings: "tnum" 1, "zero" 1;
   font-size: 11px;
   text-align: right;
 }

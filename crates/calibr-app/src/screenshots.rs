@@ -335,10 +335,9 @@ pub fn bench_shots_to_dual_theme(specs: &[BenchShotSpec]) -> Vec<BenchRenderedSh
     out
 }
 
-const GEIST_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
-const GEIST_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
-const GEIST_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-SemiBold.ttf");
-const GEIST_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
+const ORLO_SANS_VARIABLE_TTF: &[u8] = include_bytes!("../assets/fonts/OrloSans[opsz,wght].ttf");
+const ORLO_SANS_ITALIC_VARIABLE_TTF: &[u8] =
+    include_bytes!("../assets/fonts/OrloSans-Italic[opsz,wght].ttf");
 const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
 /// Returns an optional CSS rule overriding `--font-sans` when `CALIBR_FONT_FAMILY` is set.
@@ -350,13 +349,13 @@ pub fn font_override_css() -> Option<String> {
         return None;
     }
     Some(format!(
-        ":root, [data-theme=\"dark\"], [data-theme=\"light\"] {{ --font-sans: \"{family}\", \"Geist\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }}"
+        ":root, [data-theme=\"dark\"], [data-theme=\"light\"] {{ --font-sans: \"{family}\", \"Orlo Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }}"
     ))
 }
 
-/// Builds a Parley [`blitz_dom::FontContext`] preloaded with Blitz's `BULLET_FONT`, bundled Geist
-/// (400/500/600/700), and JetBrains Mono, or custom UI weights (`400.ttf`, `500.ttf`, `600.ttf`,
-/// `700.ttf`) when `CALIBR_FONT_DIR` is set.
+/// Builds a Parley [`blitz_dom::FontContext`] preloaded with Blitz's `BULLET_FONT`, bundled Orlo
+/// Sans variable upright & italic (`opsz,wght`), and JetBrains Mono, or custom UI weights
+/// (`400.ttf`, `500.ttf`, `600.ttf`, `700.ttf`) when `CALIBR_FONT_DIR` is set.
 pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
     let mut font_ctx = blitz_dom::FontContext::new();
     font_ctx
@@ -382,12 +381,7 @@ pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
     }
 
     if !loaded_custom {
-        for bytes in [
-            GEIST_REGULAR_TTF,
-            GEIST_MEDIUM_TTF,
-            GEIST_SEMIBOLD_TTF,
-            GEIST_BOLD_TTF,
-        ] {
+        for bytes in [ORLO_SANS_VARIABLE_TTF, ORLO_SANS_ITALIC_VARIABLE_TTF] {
             font_ctx
                 .collection
                 .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
@@ -486,6 +480,84 @@ pub fn inspect_rendered_dom_rects(
         }
     }
     Ok(rects)
+}
+
+/// Summary of font families and missing glyphs actually shaped by Blitz/Parley for a rendered screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderedFontAudit {
+    /// Number of shaped text runs resolved to bundled Orlo Sans upright variable font.
+    pub orlo_upright_runs: usize,
+    /// Number of shaped text runs resolved to bundled Orlo Sans italic variable font.
+    pub orlo_italic_runs: usize,
+    /// Number of shaped text runs resolved to bundled JetBrains Mono.
+    pub mono_runs: usize,
+    /// Number of shaped text runs resolved to Blitz's bundled `BULLET_FONT`.
+    pub bullet_runs: usize,
+    /// Any shaped text runs that fell back outside the bundled fonts (`"snippet (N bytes)"`).
+    pub fallback_runs: Vec<String>,
+    /// Any shaped glyph clusters that emitted `.notdef` (`glyph.id == 0`).
+    pub missing_glyphs: Vec<String>,
+}
+
+/// Settles a headless `DioxusDocument` for `state` and audits every shaped Parley glyph run to
+/// verify bundled fonts are used without falling back to OS/system fonts or emitting `.notdef`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if dimensions or `scale` are invalid or exceed `u16::MAX`.
+pub fn audit_rendered_font_usage(
+    state: &StudioState,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<RenderedFontAudit, AppError> {
+    let (doc, _phys_w, _phys_h, _metrics) =
+        build_settled_dioxus_document(state, width, height, scale)?;
+    let inner = doc.inner.borrow();
+    let mut audit = RenderedFontAudit::default();
+
+    inner.visit(|_id, node| {
+        let Some(el) = node.element_data() else {
+            return;
+        };
+        let Some(text_layout) = el.inline_layout_data.as_ref() else {
+            return;
+        };
+        for line in text_layout.layout.lines() {
+            for run in line.runs() {
+                let snippet = text_layout.text.get(run.text_range()).unwrap_or("").trim();
+                if snippet.is_empty() {
+                    continue;
+                }
+                let font_bytes: &[u8] = run.font().data.as_ref();
+                if font_bytes == ORLO_SANS_VARIABLE_TTF {
+                    audit.orlo_upright_runs += 1;
+                } else if font_bytes == ORLO_SANS_ITALIC_VARIABLE_TTF {
+                    audit.orlo_italic_runs += 1;
+                } else if font_bytes == JETBRAINS_MONO_TTF {
+                    audit.mono_runs += 1;
+                } else if font_bytes == blitz_dom::BULLET_FONT {
+                    audit.bullet_runs += 1;
+                } else {
+                    audit.fallback_runs.push(format!(
+                        "{snippet:?} (fallback font {} bytes)",
+                        font_bytes.len()
+                    ));
+                }
+                for cluster in run.clusters() {
+                    if cluster.glyphs().any(|g| g.id == 0) {
+                        let c_text = text_layout
+                            .text
+                            .get(cluster.text_range())
+                            .unwrap_or(snippet);
+                        audit.missing_glyphs.push(format!("{c_text:?}"));
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(audit)
 }
 
 /// Renders `state` headlessly at `scale` through `DioxusDocument` + `VelloCpuImageRenderer`
@@ -674,8 +746,12 @@ mod tests {
         let mut font_ctx = build_bundled_font_ctx();
         let family_count = font_ctx.collection.family_names().count();
         assert!(
-            family_count >= 2,
-            "expected bundled UI + mono + bullet fonts to register, got {family_count} families"
+            family_count >= 3,
+            "expected bundled Orlo Sans + JetBrains Mono + bullet fonts to register, got {family_count} families"
+        );
+        assert!(
+            font_ctx.collection.family_id("Orlo Sans").is_some(),
+            "expected Orlo Sans to be registered in bundled FontContext"
         );
         assert!(
             font_ctx.collection.family_id("JetBrains Mono").is_some(),
@@ -842,6 +918,49 @@ mod tests {
             assert_positive_rects(&ws_rects, &wanted_refs, &ctx);
         }
 
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn bundled_orlo_font_used_without_system_fallback_across_studio_screens() -> Result<(), AppError>
+    {
+        use super::{
+            DEFAULT_SHOT_HEIGHT, DEFAULT_SHOT_WIDTH, StudioState, all_shots,
+            audit_rendered_font_usage,
+        };
+
+        let mut screens: Vec<(&str, StudioState)> = vec![
+            ("start_hub", StudioState::with_start_hub()),
+            ("default_bracket", crate::scenes::default_launch_state()),
+        ];
+        for shot in all_shots()? {
+            if matches!(
+                shot.id,
+                "A03_light_sketch" | "A11_light_drawing" | "A16_dark_mold_draft"
+            ) {
+                screens.push((shot.id, shot.state));
+            }
+        }
+
+        for (name, state) in screens {
+            let audit =
+                audit_rendered_font_usage(&state, DEFAULT_SHOT_WIDTH, DEFAULT_SHOT_HEIGHT, 1.0)?;
+            assert!(
+                audit.orlo_upright_runs > 0,
+                "screen '{name}' shaped zero Orlo Sans runs (audit: {audit:?})"
+            );
+            assert!(
+                audit.fallback_runs.is_empty(),
+                "screen '{name}' fell back to non-bundled system font(s): {:?}",
+                audit.fallback_runs
+            );
+            assert!(
+                audit.missing_glyphs.is_empty(),
+                "screen '{name}' emitted .notdef missing glyph(s): {:?}",
+                audit.missing_glyphs
+            );
+        }
         Ok(())
     }
 }

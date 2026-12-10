@@ -18,6 +18,13 @@ body {
   color: var(--text-primary);
 }
 
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
 .studio-shell {
   display: grid;
   grid-template-rows: 38px 36px 1fr 28px;

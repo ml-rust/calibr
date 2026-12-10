@@ -75,6 +75,11 @@ fn parse_launch_args() -> LaunchArgs {
         automation,
     }
 }
+fn desktop_launch_config(window_attrs: WindowAttributes) -> Config {
+    Config::new()
+        .with_window_attributes(window_attrs)
+        .with_font_ctx(build_bundled_font_ctx())
+}
 
 fn main() {
     let launch_args = parse_launch_args();
@@ -85,9 +90,7 @@ fn main() {
             .with_surface_size(LogicalSize::new(440.0, 700.0))
             .with_resizable(true)
             .with_decorations(true);
-        let config = Config::new()
-            .with_window_attributes(window_attrs)
-            .with_font_ctx(build_bundled_font_ctx());
+        let config = desktop_launch_config(window_attrs);
         launch_cfg(DetachedAssistantApp, Vec::new(), vec![Box::new(config)]);
         return;
     }
@@ -123,8 +126,19 @@ fn main() {
     let window_attrs = WindowAttributes::default()
         .with_title("Calibr Studio — Parametric B-Rep CAD")
         .with_surface_size(LogicalSize::new(1440.0, 900.0));
-    let config = Config::new()
-        .with_window_attributes(window_attrs)
-        .with_font_ctx(build_bundled_font_ctx());
+    let config = desktop_launch_config(window_attrs);
     launch_cfg(InteractiveLaunchApp, Vec::new(), vec![Box::new(config)]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_launch_config_uses_bundled_orlo_font_ctx() {
+        let mut font_ctx = build_bundled_font_ctx();
+        assert!(font_ctx.collection.family_id("Orlo Sans").is_some());
+        assert!(font_ctx.collection.family_id("JetBrains Mono").is_some());
+        let _config = desktop_launch_config(WindowAttributes::default());
+    }
 }

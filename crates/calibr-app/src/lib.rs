@@ -48,7 +48,8 @@ pub use render_studio::{
 };
 pub use scenes::{ShotSpec, all_shots, default_launch_state};
 pub use screenshots::{
-    build_bundled_font_ctx, inspect_rendered_dom_rects, render_state_png, render_state_rgba8,
+    RenderedFontAudit, audit_rendered_font_usage, build_bundled_font_ctx,
+    inspect_rendered_dom_rects, render_state_png, render_state_rgba8,
 };
 pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,

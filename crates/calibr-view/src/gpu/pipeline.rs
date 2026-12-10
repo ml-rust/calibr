@@ -678,7 +678,11 @@ impl WgpuViewportPipeline {
         let overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("calibr_cad_overlay_bgl"),
             entries: &[
-                uniform_bgl_entry(0, wgpu::ShaderStages::VERTEX, uniform_size),
+                uniform_bgl_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    uniform_size,
+                ),
                 uniform_bgl_entry(1, wgpu::ShaderStages::VERTEX, overlay_uniform_size),
             ],
         });

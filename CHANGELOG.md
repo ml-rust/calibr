@@ -7,6 +7,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-10
+
+### Fixed
+
+- `viewer`: Calibr Studio no longer crashes at startup on Windows with a `wgpu` validation error. Download 0.10.1 to replace 0.10.0.
+
 ## [0.10.0] - 2026-12-10
 
 ### Added
@@ -215,7 +221,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - First release: parametric modeling, sketching, assemblies, 2D drawings, STEP and mesh import and export, and simulation.
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/ml-rust/calibr/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/ml-rust/calibr/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/calibr/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/ml-rust/calibr/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ml-rust/calibr/compare/v0.6.0...v0.7.0

@@ -20,14 +20,14 @@ impl StudioState {
     // Sketch & Drafting2D Workspace Actions
     // -------------------------------------------------------------------------
 
-    fn ensure_active_sketch(&mut self) -> &mut Sketch2d {
+    pub(super) fn ensure_active_sketch(&mut self) -> &mut Sketch2d {
         &mut self
             .active_sketch
             .get_or_insert_with(|| (Sketch2d::new(SketchPlane::xy()), IconCullConfig::default()))
             .0
     }
 
-    fn refresh_sketch_dof(&mut self) {
+    pub(super) fn refresh_sketch_dof(&mut self) {
         if let Some((ref sketch, _)) = self.active_sketch {
             let remaining = analyze_sketch(sketch, 1e-6).map_or(0, |diag| diag.dof.remaining);
             let seg_count = sketch.segments.len();

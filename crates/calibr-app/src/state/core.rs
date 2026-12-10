@@ -167,6 +167,10 @@ impl StudioState {
         }
         self.workspace = mode;
         self.active_tool = None;
+        if mode == WorkspaceMode::Sketch && self.active_sketch.is_none() {
+            let _ = self.ensure_active_sketch();
+            self.refresh_sketch_dof();
+        }
         if mode == WorkspaceMode::Render {
             self.inspector = InspectorPanel::RenderStudio;
             self.scene.shading = ShadingMode::RealisticPbr;

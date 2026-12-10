@@ -321,11 +321,18 @@ const VIZ_TOOLS: &[&[ToolSpec]] = &[
 ];
 
 /// Returns the profile-filtered tool groups for `profile` and `mode`.
+///
+/// Non-`Part` workspace tabs always take precedence over non-MCAD profiles so switching to
+/// `Sketch`, `Surface`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, or `Render`
+/// displays that workspace's dedicated tools.
 #[must_use]
 pub fn tools_for_profile_and_workspace(
     profile: WorkspaceProfile,
     mode: WorkspaceMode,
 ) -> &'static [&'static [ToolSpec]] {
+    if mode != WorkspaceMode::Part {
+        return tools_for_workspace(mode);
+    }
     match profile {
         WorkspaceProfile::Mcad => tools_for_workspace(mode),
         WorkspaceProfile::Direct => DIRECT_TOOLS,
@@ -1234,5 +1241,29 @@ mod tests {
         assert!(sketch_labels.contains(&"Region Union"));
         assert!(sketch_labels.contains(&"Region Cut"));
         assert!(sketch_labels.contains(&"Region Intersect"));
+    }
+
+    #[test]
+    fn workspace_tab_takes_precedence_over_non_mcad_profile_outside_part_mode() {
+        let viz_sketch = visible_tool_labels(WorkspaceProfile::Viz, WorkspaceMode::Sketch);
+        assert!(viz_sketch.contains(&"Line"));
+        assert!(viz_sketch.contains(&"Rect"));
+        assert!(viz_sketch.contains(&"Circle"));
+        assert!(!viz_sketch.contains(&"Zebra"));
+        assert!(!viz_sketch.contains(&"Appearances"));
+
+        for mode in WorkspaceMode::ALL {
+            if mode == WorkspaceMode::Part {
+                continue;
+            }
+            let mcad_labels = visible_tool_labels(WorkspaceProfile::Mcad, mode);
+            for profile in WorkspaceProfile::ALL {
+                assert_eq!(
+                    visible_tool_labels(profile, mode),
+                    mcad_labels,
+                    "expected workspace tab {mode:?} to take precedence over profile {profile:?}"
+                );
+            }
+        }
     }
 }

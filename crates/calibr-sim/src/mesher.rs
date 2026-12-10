@@ -2533,7 +2533,7 @@ impl Delaunay3d {
             let cur_missing = missing_indices.len();
             if cur_missing > prev_split_missing {
                 growing_split_rounds += 1;
-                if growing_split_rounds >= 3 {
+                if should_abort_face_recovery_divergence(growing_split_rounds, cur_missing) {
                     return Err(SimError::MeshQuality(format!(
                         "boundary face recovery diverged ({cur_missing} unrecovered faces)"
                     )));
@@ -2732,6 +2732,7 @@ impl Delaunay3d {
             if !split_map.is_empty() || !centroid_splits.is_empty() {
                 self.apply_surface_splits(&split_map, &centroid_splits);
                 failed_flip_keys.clear();
+                seen_flip_states.clear();
             }
             if budget_exhausted {
                 return Err(SimError::MeshQuality(format!(
@@ -4440,4 +4441,37 @@ fn segment_crosses_triangle(
     let o2 = fea_orient(b, c, u, v)?;
     let o3 = fea_orient(c, a, u, v)?;
     Ok(o1 == o2 && o2 == o3 && o1 != Orientation::Zero)
+}
+
+/// Returns `true` when boundary face recovery is genuinely diverging.
+///
+/// Conforming edge splits on a small local cluster (`<= 32` missing faces)
+/// legitimately increase `cur_missing` across several consecutive rounds when
+/// splitting shared edges with already-recovered neighbors. True blow-up grows
+/// unboundedly past 32 unrecovered faces across many consecutive growth rounds;
+/// `max_rounds` and `max_pts` still bound termination in all cases.
+fn should_abort_face_recovery_divergence(growing_split_rounds: usize, cur_missing: usize) -> bool {
+    growing_split_rounds >= 8 && cur_missing > 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_abort_face_recovery_divergence;
+
+    #[test]
+    fn face_recovery_divergence_guard_allows_small_clusters_and_aborts_blowup() {
+        assert!(!should_abort_face_recovery_divergence(3, 8));
+        assert!(!should_abort_face_recovery_divergence(8, 8));
+        assert!(!should_abort_face_recovery_divergence(16, 8));
+        assert!(!should_abort_face_recovery_divergence(8, 32));
+        assert!(!should_abort_face_recovery_divergence(16, 32));
+
+        assert!(!should_abort_face_recovery_divergence(3, 33));
+        assert!(!should_abort_face_recovery_divergence(7, 33));
+        assert!(!should_abort_face_recovery_divergence(7, 100));
+
+        assert!(should_abort_face_recovery_divergence(8, 33));
+        assert!(should_abort_face_recovery_divergence(8, 100));
+        assert!(should_abort_face_recovery_divergence(12, 64));
+    }
 }

@@ -177,3 +177,31 @@ fn impeller_step2_cae_fast() -> Result<(), BenchError> {
 
     Ok(())
 }
+
+#[test]
+#[ignore = "Step 3 stress-upgrade impeller mesh-only regression gate"]
+fn impeller_step3_meshes_cleanly() -> Result<(), BenchError> {
+    use calibr::sim::{ElementOrder, generate_tet_mesh_from_solid};
+    use calibr_bench::projects::impeller::geometry::build_and_evaluate_impeller;
+    use calibr_bench::projects::impeller::params::ImpellerParams;
+
+    let step3_params = ImpellerParams::baseline().with_stress_upgrade();
+    let imp_step3 = build_and_evaluate_impeller(&step3_params)?;
+    let mesh = generate_tet_mesh_from_solid(
+        &imp_step3.body.solid.model,
+        imp_step3.body.solid.solid,
+        6.0,
+        ElementOrder::Tet10Straight,
+    )?;
+
+    check(
+        !mesh.elements.is_empty() && !mesh.nodes.is_empty(),
+        format!(
+            "expected non-empty Step 3 mesh, got {} elements and {} nodes",
+            mesh.elements.len(),
+            mesh.nodes.len()
+        ),
+    )?;
+
+    Ok(())
+}

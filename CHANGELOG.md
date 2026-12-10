@@ -7,6 +7,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `meshing`: Boundary face recovery no longer aborts early on small local clusters of unrecovered triangles during conforming edge splits. Remesh models that failed with a boundary face recovery divergence error.
+
 ## [0.10.1] - 2026-12-10
 
 ### Fixed

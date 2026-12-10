@@ -76,4 +76,4 @@ jobs:
           tool: nextest
 
       - name: Run tests
-        run: cargo nextest run --workspace --all-targets --no-fail-fast
+        run: cargo nextest run --workspace --all-targets --exclude calibr-bench --no-fail-fast

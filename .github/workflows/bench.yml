@@ -1,0 +1,64 @@
+name: Benchmark
+
+run-name: Benchmark ${{ inputs.ref }} (${{ inputs.os }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag, branch or commit to benchmark, e.g. v0.10.0"
+        required: true
+        type: string
+      os:
+        description: "Runner"
+        type: choice
+        default: ubuntu-latest
+        options:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ inputs.ref }}-${{ inputs.os }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  impeller:
+    name: Impeller end-to-end (${{ inputs.os }})
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Linux GUI dev libs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: bench
+
+      - name: Run impeller benchmark
+        shell: bash
+        env:
+          CALIBR_BENCH_OUT_DIR: ${{ runner.temp }}/calibr-bench
+        run: cargo test --release -p calibr-bench --test impeller_bench -- --nocapture
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibr-bench-${{ inputs.os }}
+          path: ${{ runner.temp }}/calibr-bench
+          if-no-files-found: ignore

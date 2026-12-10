@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use calibr_features::{
-    EvaluatorConfig, FeatureError, FeatureOp, PartEvaluation, ProfileSource, evaluate_document,
-    parse_feature_op,
+    EvaluatorConfig, FeatureError, FeatureOp, PartEvaluation, ProfileHoleSpec, ProfileSource,
+    evaluate_document, parse_feature_op,
 };
 use calibr_model::{
     BodyId, ConfigId, ContentHash, CstDocument, CstPatch, FamilyTable, FeatureDecl, FeatureId,
@@ -439,6 +439,30 @@ fn profile_source_to_sketch(source: &ProfileSource) -> Result<Option<Sketch2d>, 
                 let a = points_uv_mm[idx];
                 let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
                 sk.add_line(a, b, true, false).map_err(FeatureError::from)?;
+            }
+            Ok(Some(sk))
+        }
+        ProfileSource::WithHoles { outer, holes } => {
+            let Some(mut sk) = profile_source_to_sketch(outer)? else {
+                return Ok(None);
+            };
+            for hole in holes {
+                match hole {
+                    ProfileHoleSpec::Circle {
+                        center_uv_mm,
+                        radius_mm,
+                    } => {
+                        sk.add_circle(*center_uv_mm, *radius_mm, true, false)
+                            .map_err(FeatureError::from)?;
+                    }
+                    ProfileHoleSpec::Polygon { points_uv_mm } => {
+                        for idx in 0..points_uv_mm.len() {
+                            let a = points_uv_mm[idx];
+                            let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
+                            sk.add_line(a, b, true, false).map_err(FeatureError::from)?;
+                        }
+                    }
+                }
             }
             Ok(Some(sk))
         }

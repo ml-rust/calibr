@@ -130,6 +130,23 @@ impl SketchPlaneSpec {
     }
 }
 
+/// Inner cutout loop inside an inline 2D [`ProfileSource`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ProfileHoleSpec {
+    /// Circular inner hole loop in sketch `(u, v)` coordinates.
+    Circle {
+        /// Hole center `[u, v]` in millimeters.
+        center_uv_mm: [f64; 2],
+        /// Hole radius in millimeters (`> 0`).
+        radius_mm: f64,
+    },
+    /// Polygonal inner hole loop in sketch `(u, v)` coordinates.
+    Polygon {
+        /// Ordered vertex coordinates `[u, v]` in millimeters (minimum 3 distinct vertices).
+        points_uv_mm: Vec<[f64; 2]>,
+    },
+}
+
 /// Source specification producing a closed [`Profile2d`] for 3D extrusion or revolution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProfileSource {
@@ -167,9 +184,26 @@ pub enum ProfileSource {
         /// Ordered vertex coordinates `[u, v]` in millimeters (minimum 3 distinct vertices).
         points_uv_mm: Vec<[f64; 2]>,
     },
+    /// Inline outer profile combined with one or more inner [`ProfileHoleSpec`] cutout loops.
+    WithHoles {
+        /// Outer boundary profile (`Rect`, `Circle`, or `Polygon`).
+        outer: Box<Self>,
+        /// Inner cutout loops carved inside `outer` on the same sketch plane.
+        holes: Vec<ProfileHoleSpec>,
+    },
 }
 
 impl ProfileSource {
+    fn inline_plane(&self) -> Option<&SketchPlaneSpec> {
+        match self {
+            Self::Sketch { .. } => None,
+            Self::Rect { plane, .. } | Self::Circle { plane, .. } | Self::Polygon { plane, .. } => {
+                Some(plane)
+            }
+            Self::WithHoles { outer, .. } => outer.inline_plane(),
+        }
+    }
+
     /// Extracts a validated [`Profile2d`] from external `sketches` or inline geometry.
     pub fn to_profile(
         &self,
@@ -191,66 +225,114 @@ impl ProfileSource {
                         ))
                     })
             }
-            Self::Rect {
-                plane,
-                origin_uv_mm,
-                width_mm,
-                height_mm,
-            } => {
-                if !width_mm.is_finite()
-                    || !height_mm.is_finite()
-                    || *width_mm <= 0.0
-                    || *height_mm <= 0.0
-                {
-                    return Err(FeatureError::InvalidParameter(format!(
-                        "rectangle width ({width_mm}) and height ({height_mm}) must be positive"
-                    )));
-                }
+            Self::Rect { .. }
+            | Self::Circle { .. }
+            | Self::Polygon { .. }
+            | Self::WithHoles { .. } => {
+                let plane = self.inline_plane().ok_or_else(|| {
+                    FeatureError::InvalidParameter(
+                        "inline profile with holes requires an inline outer profile plane"
+                            .to_string(),
+                    )
+                })?;
                 let sp = plane.to_sketch_plane()?;
                 let mut sk = Sketch2d::new(sp);
-                let [u0, v0] = *origin_uv_mm;
-                let u1 = u0 + width_mm;
-                let v1 = v0 + height_mm;
-                sk.add_line([u0, v0], [u1, v0], true, false)?;
-                sk.add_line([u1, v0], [u1, v1], true, false)?;
-                sk.add_line([u1, v1], [u0, v1], true, false)?;
-                sk.add_line([u0, v1], [u0, v0], true, false)?;
-                extract_single_profile(&sk)
-            }
-            Self::Circle {
-                plane,
-                center_uv_mm,
-                radius_mm,
-            } => {
-                if !radius_mm.is_finite() || *radius_mm <= 0.0 {
-                    return Err(FeatureError::InvalidParameter(format!(
-                        "circle radius must be positive, got {radius_mm}"
-                    )));
-                }
-                let sp = plane.to_sketch_plane()?;
-                let mut sk = Sketch2d::new(sp);
-                sk.add_circle(*center_uv_mm, *radius_mm, true, false)?;
-                extract_single_profile(&sk)
-            }
-            Self::Polygon {
-                plane,
-                points_uv_mm,
-            } => {
-                if points_uv_mm.len() < 3 {
-                    return Err(FeatureError::InvalidParameter(
-                        "polygon profile requires at least 3 vertices".to_string(),
-                    ));
-                }
-                let sp = plane.to_sketch_plane()?;
-                let mut sk = Sketch2d::new(sp);
-                for idx in 0..points_uv_mm.len() {
-                    let a = points_uv_mm[idx];
-                    let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
-                    sk.add_line(a, b, true, false)?;
-                }
+                populate_inline_profile_sketch(self, &mut sk)?;
                 extract_single_profile(&sk)
             }
         }
+    }
+}
+
+fn populate_inline_profile_sketch(
+    src: &ProfileSource,
+    sk: &mut Sketch2d,
+) -> Result<(), FeatureError> {
+    match src {
+        ProfileSource::Rect {
+            origin_uv_mm,
+            width_mm,
+            height_mm,
+            ..
+        } => {
+            if !width_mm.is_finite()
+                || !height_mm.is_finite()
+                || *width_mm <= 0.0
+                || *height_mm <= 0.0
+            {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "rectangle width ({width_mm}) and height ({height_mm}) must be positive"
+                )));
+            }
+            let [u0, v0] = *origin_uv_mm;
+            let u1 = u0 + width_mm;
+            let v1 = v0 + height_mm;
+            sk.add_line([u0, v0], [u1, v0], true, false)?;
+            sk.add_line([u1, v0], [u1, v1], true, false)?;
+            sk.add_line([u1, v1], [u0, v1], true, false)?;
+            sk.add_line([u0, v1], [u0, v0], true, false)?;
+            Ok(())
+        }
+        ProfileSource::Circle {
+            center_uv_mm,
+            radius_mm,
+            ..
+        } => {
+            if !radius_mm.is_finite() || *radius_mm <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "circle radius must be positive, got {radius_mm}"
+                )));
+            }
+            sk.add_circle(*center_uv_mm, *radius_mm, true, false)?;
+            Ok(())
+        }
+        ProfileSource::Polygon { points_uv_mm, .. } => {
+            if points_uv_mm.len() < 3 {
+                return Err(FeatureError::InvalidParameter(
+                    "polygon profile requires at least 3 vertices".to_string(),
+                ));
+            }
+            for idx in 0..points_uv_mm.len() {
+                let a = points_uv_mm[idx];
+                let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
+                sk.add_line(a, b, true, false)?;
+            }
+            Ok(())
+        }
+        ProfileSource::WithHoles { outer, holes } => {
+            populate_inline_profile_sketch(outer, sk)?;
+            for hole in holes {
+                match hole {
+                    ProfileHoleSpec::Circle {
+                        center_uv_mm,
+                        radius_mm,
+                    } => {
+                        if !radius_mm.is_finite() || *radius_mm <= 0.0 {
+                            return Err(FeatureError::InvalidParameter(format!(
+                                "hole circle radius must be positive, got {radius_mm}"
+                            )));
+                        }
+                        sk.add_circle(*center_uv_mm, *radius_mm, true, false)?;
+                    }
+                    ProfileHoleSpec::Polygon { points_uv_mm } => {
+                        if points_uv_mm.len() < 3 {
+                            return Err(FeatureError::InvalidParameter(
+                                "hole polygon requires at least 3 vertices".to_string(),
+                            ));
+                        }
+                        for idx in 0..points_uv_mm.len() {
+                            let a = points_uv_mm[idx];
+                            let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
+                            sk.add_line(a, b, true, false)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        ProfileSource::Sketch { .. } => Err(FeatureError::InvalidParameter(
+            "named Sketch source cannot be embedded inside ProfileSource::WithHoles".to_string(),
+        )),
     }
 }
 
@@ -4237,13 +4319,24 @@ fn parse_profile_source(
         let region_index = opt_usize(decl, params, &["region", "region_index"])?.unwrap_or(0);
         return Ok(ProfileSource::Sketch { name, region_index });
     }
+    let holes = parse_profile_holes(decl, params)?;
+    let wrap_holes = |base: ProfileSource| -> ProfileSource {
+        if holes.is_empty() {
+            base
+        } else {
+            ProfileSource::WithHoles {
+                outer: Box::new(base),
+                holes,
+            }
+        }
+    };
     if let Some(raw_pts) = opt_string(decl, "points") {
         let plane = parse_plane_spec(decl, params)?;
         let points_uv_mm = parse_len_points2(&raw_pts, params)?;
-        return Ok(ProfileSource::Polygon {
+        return Ok(wrap_holes(ProfileSource::Polygon {
             plane,
             points_uv_mm,
-        });
+        }));
     }
     if decl.params.contains_key("radius") || decl.params.contains_key("diameter") {
         let plane = parse_plane_spec(decl, params)?;
@@ -4254,23 +4347,23 @@ fn parse_profile_source(
         };
         let center_uv_mm =
             opt_len_vec2(decl, params, &["center", "center_uv"])?.unwrap_or([0.0, 0.0]);
-        return Ok(ProfileSource::Circle {
+        return Ok(wrap_holes(ProfileSource::Circle {
             plane,
             center_uv_mm,
             radius_mm,
-        });
+        }));
     }
     if decl.params.contains_key("width") && decl.params.contains_key("height") {
         let plane = parse_plane_spec(decl, params)?;
         let width_mm = req_len(decl, params, &["width"])?;
         let height_mm = req_len(decl, params, &["height"])?;
         let origin_uv_mm = opt_len_vec2(decl, params, &["origin_uv", "uv0"])?.unwrap_or([0.0, 0.0]);
-        return Ok(ProfileSource::Rect {
+        return Ok(wrap_holes(ProfileSource::Rect {
             plane,
             origin_uv_mm,
             width_mm,
             height_mm,
-        });
+        }));
     }
     if let Some(name) = fallback_sketch_name {
         let region_index = opt_usize(decl, params, &["region", "region_index"])?.unwrap_or(0);
@@ -4280,6 +4373,120 @@ fn parse_profile_source(
         "feature {} `{}` missing profile source (`sketch`, `points`, `radius`, or `width`/`height`)",
         decl.id, decl.name
     )))
+}
+
+fn parse_profile_holes(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<Vec<ProfileHoleSpec>, FeatureError> {
+    let mut out = Vec::new();
+    if let Some(raw_circles) =
+        opt_string(decl, "hole_circles").or_else(|| opt_string(decl, "holes"))
+    {
+        out.extend(parse_hole_circles(&raw_circles, params)?);
+    }
+    if let Some(raw_polys) =
+        opt_string(decl, "hole_polygons").or_else(|| opt_string(decl, "inner_loops"))
+    {
+        out.extend(parse_hole_polygons(&raw_polys, params)?);
+    }
+    Ok(out)
+}
+
+fn parse_hole_circles(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<Vec<ProfileHoleSpec>, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let inner = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean)
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<&str> = if !inner.starts_with('[') && !inner.starts_with('(') {
+        vec![clean]
+    } else {
+        let by_semi = split_top_level_items(inner, ';');
+        if by_semi.len() > 1 {
+            by_semi
+        } else {
+            let by_pipe = split_top_level_items(inner, '|');
+            if by_pipe.len() > 1 {
+                by_pipe
+            } else {
+                split_top_level_items(inner, ',')
+            }
+        }
+    };
+    let mut holes = Vec::with_capacity(items.len());
+    for item in items {
+        if item.trim().is_empty() {
+            continue;
+        }
+        let parts = parse_bracket_items(item);
+        if parts.len() != 3 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude hole circle expects `[x, y, radius]`, got `{item}`"
+            )));
+        }
+        let cx = eval_len_expr(parts[0], params)?;
+        let cy = eval_len_expr(parts[1], params)?;
+        let r = eval_len_expr(parts[2], params)?;
+        if !r.is_finite() || r <= 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude hole circle radius must be positive, got {r}"
+            )));
+        }
+        holes.push(ProfileHoleSpec::Circle {
+            center_uv_mm: [cx, cy],
+            radius_mm: r,
+        });
+    }
+    Ok(holes)
+}
+
+fn parse_hole_polygons(
+    raw: &str,
+    params: &ParameterTable,
+) -> Result<Vec<ProfileHoleSpec>, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let inner = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean)
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let by_semi = split_top_level_items(inner, ';');
+    let items = if by_semi.len() > 1 {
+        by_semi
+    } else {
+        let by_pipe = split_top_level_items(inner, '|');
+        if by_pipe.len() > 1 {
+            by_pipe
+        } else {
+            split_top_level_items(inner, ',')
+        }
+    };
+    let mut holes = Vec::with_capacity(items.len());
+    for item in items {
+        if item.trim().is_empty() {
+            continue;
+        }
+        let points_uv_mm = parse_len_points2(item, params)?;
+        if points_uv_mm.len() < 3 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude hole polygon requires at least 3 vertices, got {}",
+                points_uv_mm.len()
+            )));
+        }
+        holes.push(ProfileHoleSpec::Polygon { points_uv_mm });
+    }
+    Ok(holes)
 }
 
 fn parse_plane_spec(

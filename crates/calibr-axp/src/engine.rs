@@ -14,7 +14,8 @@ use calibr::ai::{
 };
 use calibr::draw::DrawingSheet;
 use calibr::features::{
-    EvaluatorConfig, FeatureOp, PartEvaluation, ProfileSource, evaluate_document, parse_feature_op,
+    EvaluatorConfig, FeatureOp, PartEvaluation, ProfileHoleSpec, ProfileSource, evaluate_document,
+    parse_feature_op,
 };
 use calibr::io::{IoMesh, ThreeMfConfig, export_3mf, export_obj, export_stl_binary};
 use calibr::model::{
@@ -1990,6 +1991,27 @@ fn profile_to_sketch(source: &ProfileSource) -> Option<Sketch2d> {
                 let a = points_uv_mm[idx];
                 let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
                 let _ = sk.add_line(a, b, true, false);
+            }
+            Some(sk)
+        }
+        ProfileSource::WithHoles { outer, holes } => {
+            let mut sk = profile_to_sketch(outer)?;
+            for hole in holes {
+                match hole {
+                    ProfileHoleSpec::Circle {
+                        center_uv_mm,
+                        radius_mm,
+                    } => {
+                        let _ = sk.add_circle(*center_uv_mm, *radius_mm, true, false);
+                    }
+                    ProfileHoleSpec::Polygon { points_uv_mm } => {
+                        for idx in 0..points_uv_mm.len() {
+                            let a = points_uv_mm[idx];
+                            let b = points_uv_mm[(idx + 1) % points_uv_mm.len()];
+                            let _ = sk.add_line(a, b, true, false);
+                        }
+                    }
+                }
             }
             Some(sk)
         }

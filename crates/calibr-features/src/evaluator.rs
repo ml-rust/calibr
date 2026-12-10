@@ -3433,37 +3433,48 @@ fn resolve_profile(
         src
     };
 
-    let resolved_src = match effective {
+    let resolved_src = resolve_profile_source_planes(effective, datums)?;
+    resolved_src.to_profile(sketches)
+}
+
+fn resolve_profile_source_planes(
+    src: &ProfileSource,
+    datums: &DatumRegistry,
+) -> Result<ProfileSource, FeatureError> {
+    match src {
         ProfileSource::Rect {
             plane,
             origin_uv_mm,
             width_mm,
             height_mm,
-        } => ProfileSource::Rect {
+        } => Ok(ProfileSource::Rect {
             plane: resolve_sketch_plane(plane, datums)?,
             origin_uv_mm: *origin_uv_mm,
             width_mm: *width_mm,
             height_mm: *height_mm,
-        },
+        }),
         ProfileSource::Circle {
             plane,
             center_uv_mm,
             radius_mm,
-        } => ProfileSource::Circle {
+        } => Ok(ProfileSource::Circle {
             plane: resolve_sketch_plane(plane, datums)?,
             center_uv_mm: *center_uv_mm,
             radius_mm: *radius_mm,
-        },
+        }),
         ProfileSource::Polygon {
             plane,
             points_uv_mm,
-        } => ProfileSource::Polygon {
+        } => Ok(ProfileSource::Polygon {
             plane: resolve_sketch_plane(plane, datums)?,
             points_uv_mm: points_uv_mm.clone(),
-        },
-        ProfileSource::Sketch { .. } => effective.clone(),
-    };
-    resolved_src.to_profile(sketches)
+        }),
+        ProfileSource::WithHoles { outer, holes } => Ok(ProfileSource::WithHoles {
+            outer: Box::new(resolve_profile_source_planes(outer, datums)?),
+            holes: holes.clone(),
+        }),
+        ProfileSource::Sketch { .. } => Ok(src.clone()),
+    }
 }
 
 fn resolve_edge_selection(
@@ -4560,6 +4571,50 @@ mod tests {
                 &EvaluatorConfig::default()
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extrude_cst_with_circular_and_polygonal_inner_holes_subtracts_exact_volume()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"PlateWithCircleHole\"\n",
+            "body 2 \"PlateWithPolyHole\"\n",
+            "feature 1 extrude \"CircleHolePlate\" body=1 {\n",
+            "    plane = xy\n",
+            "    points = [[0 mm, 0 mm], [60 mm, 0 mm], [60 mm, 40 mm], [0 mm, 40 mm]]\n",
+            "    hole_circles = [[30 mm, 20 mm, 8 mm]]\n",
+            "    distance = 20 mm\n",
+            "}\n",
+            "feature 2 extrude \"PolyHolePlate\" body=2 {\n",
+            "    plane = xy\n",
+            "    width = 60 mm\n",
+            "    height = 40 mm\n",
+            "    hole_polygons = [[[20 mm, 10 mm], [40 mm, 10 mm], [40 mm, 30 mm], [20 mm, 30 mm]]]\n",
+            "    distance = 10 mm\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+
+        let b1 = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+        let expected_circle_vol = (60.0 * 40.0 - std::f64::consts::PI * 8.0 * 8.0) * 20.0;
+        assert!(
+            (b1.mass.volume - expected_circle_vol).abs() / expected_circle_vol < 0.01,
+            "expected circular-hole extrude volume ~{expected_circle_vol:.2} mm^3, got {:.2}",
+            b1.mass.volume
+        );
+
+        let b2 = eval.bodies.get(&BodyId(2)).ok_or("missing body 2")?;
+        let expected_poly_vol = (60.0 * 40.0 - 20.0 * 20.0) * 10.0;
+        assert!(
+            (b2.mass.volume - expected_poly_vol).abs() / expected_poly_vol < 0.01,
+            "expected polygonal-hole extrude volume ~{expected_poly_vol:.2} mm^3, got {:.2}",
+            b2.mass.volume
         );
         Ok(())
     }

@@ -1220,7 +1220,14 @@ pub fn Inspector() -> Element {
                         } else {
                             None
                         };
-                        let axis_pills = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
+                        let axis_pills = [
+                            ("+X", "+X"),
+                            ("−X", "-X"),
+                            ("+Y", "+Y"),
+                            ("−Y", "-Y"),
+                            ("+Z", "+Z"),
+                            ("−Z", "-Z"),
+                        ];
                         rsx! {
                             div { class: "explode-actions",
                                 button {
@@ -1408,7 +1415,7 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                                 div { class: "explode-axis-row",
-                                    for axis_opt in axis_pills {
+                                    for (axis_label, axis_opt) in axis_pills {
                                         button {
                                             key: "explode-axis-{axis_opt}",
                                             class: if explode_draft_axis == axis_opt {
@@ -1419,7 +1426,7 @@ pub fn Inspector() -> Element {
                                             onclick: move |_| {
                                                 state.write().explode_draft_axis = axis_opt.to_string();
                                             },
-                                            "{axis_opt}"
+                                            "{axis_label}"
                                         }
                                     }
                                 }

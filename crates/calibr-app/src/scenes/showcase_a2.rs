@@ -274,7 +274,7 @@ pub(super) fn shot_a07_light_configs() -> Result<ShotSpec, AppError> {
                 ),
                 (
                     "Suppressed Fillets".to_string(),
-                    "Cosmetic R <= 2.5 mm".to_string(),
+                    "Cosmetic R ≤ 2.5 mm".to_string(),
                 ),
                 (
                     "Mass Delta".to_string(),
@@ -543,7 +543,7 @@ pub(super) fn shot_a09_dark_section_measure() -> Result<ShotSpec, AppError> {
 
     let mass_summary = eval.combined_mass.as_ref().map(|mp| {
         format!(
-            "Vol: {:.0} mm3 | Area: {:.0} mm2 | Mass: {:.1} g",
+            "Vol: {:.0} mm³ | Area: {:.0} mm² | Mass: {:.1} g",
             mp.volume,
             mp.surface_area,
             mp.mass * 1000.0

@@ -26,15 +26,15 @@ fn compact_timeline_label(label: &str, max_chars: usize) -> String {
             return base_t.to_string();
         }
     }
-    let budget = max_chars.saturating_sub(3);
+    let budget = max_chars.saturating_sub(1);
     let prefix: String = trimmed.chars().take(budget).collect();
     // Prefer breaking on a word boundary when near the end.
     let cut = prefix
         .rfind(' ')
         .filter(|&i| i >= budget / 2)
         .map_or(prefix.as_str(), |i| &prefix[..i])
-        .trim_end();
-    format!("{cut}...")
+        .trim_end_matches([' ', '(', '-']);
+    format!("{cut}…")
 }
 
 /// Bottom studio status strip (`28 px`).
@@ -91,6 +91,11 @@ pub fn StatusBar() -> Element {
             || workspace == WorkspaceMode::Sketch
             || (active_profile == WorkspaceProfile::Drafting2d
                 && workspace != WorkspaceMode::Drawing));
+    let (max_timeline_chips, label_budget) = if show_dof_chip && dof_label.chars().count() > 18 {
+        (3, 12)
+    } else {
+        (4, 14)
+    };
 
     let render_time_label = bridge_render_ms(&bridge.read())
         .or(state_render_ms)
@@ -153,7 +158,7 @@ pub fn StatusBar() -> Element {
             }
 
             div { class: "status-center",
-                for feat in features.iter().take(4) {
+                for feat in features.iter().take(max_timeline_chips) {
                     span {
                         key: "tl-{feat.id}",
                         class: {
@@ -168,14 +173,14 @@ pub fn StatusBar() -> Element {
                         },
                         title: "{feat.label}",
                         CadIconSvg { icon: feat.icon, size: 11 }
-                        span { class: "timeline-chip-label", "{compact_timeline_label(&feat.label, 14)}" }
+                        span { class: "timeline-chip-label", "{compact_timeline_label(&feat.label, label_budget)}" }
                     }
                 }
-                if features.len() > 4 {
+                if features.len() > max_timeline_chips {
                     span {
                         class: "timeline-chip mono",
                         title: "{features.len()} total features",
-                        "+{features.len() - 4}"
+                        "+{features.len() - max_timeline_chips}"
                     }
                 }
             }
@@ -227,5 +232,29 @@ pub fn StatusBar() -> Element {
                 span { class: "status-chip mono", "{selection_label}" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_timeline_label;
+
+    #[test]
+    fn compact_timeline_label_uses_ellipsis_and_trims_trailing_punct() {
+        assert_eq!(compact_timeline_label("Shaft B", 12), "Shaft B");
+        assert_eq!(
+            compact_timeline_label("Clamp Mount A (M6)", 14),
+            "Clamp Mount A"
+        );
+        assert_eq!(
+            compact_timeline_label("Shaft B Bearing Housing", 12),
+            "Shaft B…"
+        );
+        assert_eq!(compact_timeline_label("Extrude(Boss)", 9), "Extrude…");
+        assert_eq!(compact_timeline_label("Fillet - Outer Edge", 9), "Fillet…");
+        assert_eq!(
+            compact_timeline_label("Counterbore12345", 12),
+            "Counterbore…"
+        );
     }
 }

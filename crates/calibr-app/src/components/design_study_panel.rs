@@ -329,7 +329,7 @@ fn objectives_and_actions_card(
                 }
             }
             div { class: "field-row",
-                span { class: "field-label", "Min FOS >=" }
+                span { class: "field-label", "Min FOS ≥" }
                 input {
                     class: "field-input",
                     r#type: "text",
@@ -361,7 +361,7 @@ fn objectives_and_actions_card(
                 }
             }
             div { class: "field-row field-stacked",
-                span { class: "field-label", "Max Disp (mm) <=" }
+                span { class: "field-label", "Max Disp (mm) ≤" }
                 input {
                     class: "field-input",
                     r#type: "text",

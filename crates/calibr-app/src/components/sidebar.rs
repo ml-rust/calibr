@@ -375,7 +375,7 @@ pub fn Sidebar() -> Element {
                                         span {
                                             class: "tree-row-label",
                                             title: "{body.label}",
-                                            {truncate_sidebar_label(&body.label, if child_count > 0 { 9 } else { 12 })}
+                                            {truncate_sidebar_label(&body.label, if child_count > 0 { 8 } else { 12 })}
                                         }
                                         if body.is_open_surface {
                                             span { class: "body-kind-chip", "Surface" }

@@ -298,9 +298,9 @@
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 2.2rem;
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   color: var(--text-primary);
@@ -376,6 +376,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  padding-right: 2px;
 }
 
 .tree-badge-err {
@@ -1275,17 +1276,22 @@
   align-items: center;
   gap: 3px;
   height: 2rem;
+  min-width: 0;
   padding: 0 5px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
   font-size: 1.2rem;
+  overflow: hidden;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .timeline-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

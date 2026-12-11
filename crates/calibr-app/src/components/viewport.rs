@@ -972,7 +972,7 @@ pub fn Viewport() -> Element {
                     }
                     div { class: "contrast-row",
                         span { class: "contrast-swatch", style: "background-color: var(--text-primary);" }
-                        span { "Ink Primary · >=7:1" }
+                        span { "Ink Primary · ≥7:1" }
                     }
                 }
             }

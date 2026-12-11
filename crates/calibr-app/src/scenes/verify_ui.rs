@@ -37,7 +37,7 @@ pub(super) fn shot_b01_startup(
 
 pub(super) fn shot_b02_zen_mode() -> Result<ShotSpec, AppError> {
     let mut state = bracket_state(ThemeMode::Dark, true)?;
-    state.selection_label = "Zen Canvas >= 90%".to_string();
+    state.selection_label = "Zen Canvas ≥ 90%".to_string();
     Ok(ShotSpec {
         id: "B02_zen_mode",
         part: "B",

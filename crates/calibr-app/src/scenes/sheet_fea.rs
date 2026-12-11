@@ -549,7 +549,7 @@ pub(super) fn shot_a13_dark_sim_fea() -> Result<ShotSpec, AppError> {
         ],
         mode_chips: vec![
             ("Von Mises".to_string(), true),
-            ("SF >= 2.0".to_string(), true),
+            ("SF ≥ 2.0".to_string(), true),
             ("DFM PASS".to_string(), true),
         ],
     };

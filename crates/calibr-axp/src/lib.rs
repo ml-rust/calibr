@@ -40,7 +40,8 @@ pub use activity::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use controller::{
-    LiveActionEnvelope, LiveActionReceiver, LiveStudioController, StudioAction, StudioActionResult,
+    LiveActionEnvelope, LiveActionReceiver, LiveStudioController, SketchPointRef, StudioAction,
+    StudioActionResult,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::{
@@ -88,3 +89,5 @@ pub use review::{
 pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{CALIBR_CAD_PROFILE, MAX_AXP_HTTP_BODY_BYTES, build_loopback_router};
+#[cfg(not(target_arch = "wasm32"))]
+pub use workflows::{compute_cam_for_eval, compute_cfd_for_eval, compute_mbd_for_eval};

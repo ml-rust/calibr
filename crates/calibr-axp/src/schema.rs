@@ -61,11 +61,23 @@ fn vec3_schema() -> Value {
     })
 }
 
+fn sketch_point_ref_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "properties": {
+            "segment_id": { "type": ["integer", "null"], "minimum": 0 },
+            "point_id": { "type": ["integer", "null"], "minimum": 0 },
+            "handle": { "type": ["string", "null"], "enum": ["start", "end", "center"] }
+        },
+        "additionalProperties": false
+    })
+}
+
 fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 96-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 111-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -792,6 +804,224 @@ pub(crate) fn studio_action_input_schema() -> Value {
             ]),
             &[],
         ),
+        branch(
+            "sketch_start",
+            "Start or reset an interactive 2D sketch on a standard plane or planar B-Rep face.",
+            props(&[
+                (
+                    "plane",
+                    json!({ "type": ["string", "null"], "enum": ["xy", "xz", "yz", "selected_face"] }),
+                ),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "face_index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+            ]),
+            &[],
+        ),
+        branch(
+            "sketch_add_constraint",
+            "Add a parametric geometric or dimensional constraint to the active 2D sketch and solve.",
+            props(&[
+                (
+                    "kind",
+                    json!({
+                        "type": "string",
+                        "enum": ["horizontal", "vertical", "coincident", "tangent", "equal", "distance", "radius"]
+                    }),
+                ),
+                (
+                    "segment_a",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                (
+                    "segment_b",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                ("point_a", sketch_point_ref_schema()),
+                ("point_b", sketch_point_ref_schema()),
+                (
+                    "value_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+            ]),
+            &["kind"],
+        ),
+        branch(
+            "sketch_trim",
+            "Trim a sketch segment at the sub-span closest to pick [u, v] in mm.",
+            props(&[
+                ("segment_id", json!({ "type": "integer", "minimum": 0 })),
+                ("pick", vec2_schema()),
+            ]),
+            &["segment_id", "pick"],
+        ),
+        branch(
+            "sketch_offset",
+            "Create parallel offset copies of sketch segments by distance_mm.",
+            props(&[
+                (
+                    "segment_ids",
+                    json!({
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 0 },
+                        "minItems": 1
+                    }),
+                ),
+                ("distance_mm", json!({ "type": "number" })),
+            ]),
+            &["segment_ids", "distance_mm"],
+        ),
+        branch(
+            "sketch_fillet",
+            "Fillet the corner between two intersecting sketch line segments.",
+            props(&[
+                ("seg_a", json!({ "type": "integer", "minimum": 0 })),
+                ("seg_b", json!({ "type": "integer", "minimum": 0 })),
+                (
+                    "radius_mm",
+                    json!({ "type": "number", "exclusiveMinimum": 0 }),
+                ),
+            ]),
+            &["seg_a", "seg_b", "radius_mm"],
+        ),
+        branch(
+            "sketch_region_boolean",
+            "Apply a 2D planar Boolean (union, cut, intersect) to closed sketch profiles.",
+            props(&[(
+                "op",
+                json!({ "type": "string", "enum": ["union", "cut", "intersect"] }),
+            )]),
+            &["op"],
+        ),
+        branch(
+            "sketch_finish",
+            "Finish (solve and stage profiles) or discard the active 2D sketch.",
+            props(&[("discard", json!({ "type": "boolean" }))]),
+            &[],
+        ),
+        branch(
+            "assembly_insert",
+            "Insert a new assembly component body into the active document.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "assembly_add_mate",
+            "Create and solve an assembly mate between two parts.",
+            props(&[
+                ("part_a", json!({ "type": ["string", "null"] })),
+                ("part_b", json!({ "type": ["string", "null"] })),
+                (
+                    "mate_kind",
+                    json!({
+                        "type": ["string", "null"],
+                        "enum": ["coincident", "concentric", "distance", "parallel", "perpendicular"]
+                    }),
+                ),
+                ("offset_mm", json!({ "type": ["number", "null"] })),
+            ]),
+            &[],
+        ),
+        branch(
+            "assembly_check_interference",
+            "Run exact B-Rep clearance and volumetric interference checks across active bodies.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "assembly_step_joint",
+            "Drive a kinematic assembly joint to target_value (rad or m).",
+            props(&[
+                ("joint_id", json!({ "type": "integer", "minimum": 0 })),
+                ("target_value", json!({ "type": "number" })),
+            ]),
+            &["joint_id", "target_value"],
+        ),
+        branch(
+            "drawing_generate",
+            "Rebuild the live 2D HLR drawing sheet and optionally export SVG, DXF, or PDF.",
+            props(&[
+                ("include_section", json!({ "type": "boolean" })),
+                ("include_dims", json!({ "type": ["boolean", "null"] })),
+                ("show_title_block", json!({ "type": ["boolean", "null"] })),
+                (
+                    "export_format",
+                    json!({ "type": ["string", "null"], "enum": ["svg", "dxf", "pdf"] }),
+                ),
+                ("export_path", json!({ "type": ["string", "null"] })),
+            ]),
+            &[],
+        ),
+        branch(
+            "cam_generate",
+            "Generate 2.5D roughing and 3-axis finishing CNC toolpaths and Fanuc G-code.",
+            props(&[
+                (
+                    "tool_diameter_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "stepdown_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "feed_mm_min",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                ("output_path", json!({ "type": ["string", "null"] })),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_run_cfd",
+            "Run cfdr fluid dynamics analysis (pipe, aero, or thermal) on active model bounds.",
+            props(&[
+                (
+                    "mode",
+                    json!({ "type": ["string", "null"], "enum": ["pipe", "aero", "thermal"] }),
+                ),
+                (
+                    "inlet_velocity_m_s",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "fluid",
+                    json!({
+                        "type": ["string", "null"],
+                        "enum": [
+                            "water",
+                            "air",
+                            "oil",
+                            "hydraulic_oil",
+                            "glycol",
+                            "coolant",
+                            "water_20c",
+                            "air_20c",
+                            "oil_iso_vg46",
+                            "glycol_50_50"
+                        ]
+                    }),
+                ),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_run_mbd",
+            "Run calibr-mbd rigid-body dynamics simulation on active evaluated bodies.",
+            props(&[
+                (
+                    "duration_s",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 60 }),
+                ),
+                ("gravity_m_s2", json!({ "type": ["number", "null"] })),
+            ]),
+            &[],
+        ),
     ];
 
     json!({
@@ -1194,6 +1424,37 @@ fn validate_property_value(
                     "capability `{capability_name}` parameter `{key}` must be <= {max}"
                 ),
             });
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        let disallow_additional = prop_schema
+            .get("additionalProperties")
+            .and_then(Value::as_bool)
+            == Some(false);
+        let child_props = prop_schema.get("properties").and_then(Value::as_object);
+        for (child_key, child_val) in obj {
+            if let Some(props_map) = child_props {
+                if let Some(child_schema) = props_map.get(child_key) {
+                    validate_property_value(
+                        capability_name,
+                        &format!("{key}.{child_key}"),
+                        child_val,
+                        child_schema,
+                    )?;
+                } else if disallow_additional {
+                    return Err(AxpError::InvalidParams {
+                        reason: format!(
+                            "capability `{capability_name}` parameter `{key}` has unknown property `{child_key}`"
+                        ),
+                    });
+                }
+            } else if disallow_additional {
+                return Err(AxpError::InvalidParams {
+                    reason: format!(
+                        "capability `{capability_name}` parameter `{key}` has unknown property `{child_key}`"
+                    ),
+                });
+            }
         }
     }
 

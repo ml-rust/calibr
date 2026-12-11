@@ -291,6 +291,159 @@ impl StudioState {
         Ok(())
     }
 
+    /// Creates and solves an assembly mate between optional `part_a` and `part_b`
+    /// (`"coincident"`, `"concentric"`, `"distance"`, `"parallel"`, `"perpendicular"`),
+    /// committing solved `Se3` poses back into `self.scene`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if fewer than two parts exist, a part name is unknown, or solving fails.
+    pub fn assembly_add_mate_between(
+        &mut self,
+        part_a: Option<&str>,
+        part_b: Option<&str>,
+        mate_kind: Option<&str>,
+        offset_mm: Option<f64>,
+    ) -> Result<serde_json::Value, AppError> {
+        if self.scene.bodies.len() < 2 {
+            let _ = self.assembly_insert_part()?;
+        }
+        let mut asm = self.build_assembly_scene_from_eval()?;
+        let ids: Vec<InstanceId> = asm.instances.keys().copied().collect();
+        if ids.len() < 2 {
+            return Err(AppError::Render(
+                "at least two assembly instances are required for mating".to_string(),
+            ));
+        }
+
+        let mut lookup: BTreeMap<String, InstanceId> = BTreeMap::new();
+        for (&iid, inst) in &asm.instances {
+            lookup.insert(inst.name.to_ascii_lowercase(), iid);
+            lookup.insert(iid.0.to_string(), iid);
+        }
+        let inst_a = match part_a {
+            Some(raw) => *lookup
+                .get(&raw.trim().to_ascii_lowercase())
+                .ok_or_else(|| AppError::Cli(format!("unknown assembly part_a `{raw}`")))?,
+            None => ids[0],
+        };
+        let inst_b = match part_b {
+            Some(raw) => *lookup
+                .get(&raw.trim().to_ascii_lowercase())
+                .ok_or_else(|| AppError::Cli(format!("unknown assembly part_b `{raw}`")))?,
+            None => ids
+                .iter()
+                .copied()
+                .find(|&id| id != inst_a)
+                .ok_or_else(|| AppError::Render("missing second assembly instance".to_string()))?,
+        };
+        if inst_a == inst_b {
+            return Err(AppError::Cli(
+                "assembly mate requires two distinct parts".to_string(),
+            ));
+        }
+
+        let kind_label = mate_kind
+            .unwrap_or("coincident")
+            .trim()
+            .to_ascii_lowercase();
+        let kind = match kind_label.as_str() {
+            "coincident" => MateKind::Coincident { flipped: false },
+            "concentric" => MateKind::Concentric { aligned: true },
+            "distance" => MateKind::Distance {
+                distance_mm: offset_mm.unwrap_or(0.0),
+                flipped: false,
+            },
+            "parallel" => MateKind::Parallel,
+            "perpendicular" => MateKind::Perpendicular,
+            other => {
+                return Err(AppError::Cli(format!(
+                    "unsupported mate_kind `{other}`; expected coincident, concentric, distance, parallel, or perpendicular"
+                )));
+            }
+        };
+
+        let bbox_a = asm
+            .components
+            .get(&ComponentId(inst_a.0))
+            .map(|c| c.local_bbox)
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let bbox_b = asm
+            .components
+            .get(&ComponentId(inst_b.0))
+            .map(|c| c.local_bbox)
+            .unwrap_or(([95.0, 0.0, 0.0], [125.0, 30.0, 16.0]));
+        let anchor_a = [
+            bbox_a.1[0],
+            0.5 * (bbox_a.0[1] + bbox_a.1[1]),
+            0.5 * (bbox_a.0[2] + bbox_a.1[2]),
+        ];
+        let anchor_b = [
+            bbox_b.0[0],
+            0.5 * (bbox_b.0[1] + bbox_b.1[1]),
+            0.5 * (bbox_b.0[2] + bbox_b.1[2]),
+        ];
+        let frame_a = MateFrame::new(anchor_a, [1.0, 0.0, 0.0])
+            .map_err(|e| AppError::Render(format!("mate frame A failed: {e}")))?;
+        let frame_b = MateFrame::new(anchor_b, [1.0, 0.0, 0.0])
+            .map_err(|e| AppError::Render(format!("mate frame B failed: {e}")))?;
+        let mate_id = MateId((self.assembly_mates.len() as u64) + 1);
+        let mate_spec = MateSpec {
+            id: mate_id,
+            name: format!("{kind_label} mate"),
+            instance_a: inst_a,
+            frame_a,
+            instance_b: inst_b,
+            frame_b,
+            kind,
+            enabled: true,
+        };
+        asm.add_mate(mate_spec.clone());
+        self.assembly_mates.push(mate_spec);
+        let cpu = CpuClient::new(CpuDevice::new());
+        let report =
+            solve_assembly::<CpuRuntime>(&mut asm, &cpu, DType::F64, &MateSolverConfig::default())
+                .map_err(|e| AppError::Render(format!("assembly mate solve failed: {e}")))?;
+
+        let mut moved_bodies = 0_usize;
+        for (&iid, inst) in &asm.instances {
+            let pose = inst.local_se3;
+            let is_identity = pose.trans.iter().all(|v| v.abs() <= 1e-9)
+                && (pose.rot[0][0] - 1.0).abs() <= 1e-9
+                && (pose.rot[1][1] - 1.0).abs() <= 1e-9
+                && (pose.rot[2][2] - 1.0).abs() <= 1e-9;
+            if is_identity {
+                continue;
+            }
+            let bid = BodyId(iid.0);
+            if self.transform_scene_body_se3(bid, pose) {
+                moved_bodies += 1;
+            }
+        }
+        self.sketch_dof_label = format!(
+            "Mate solved · residual {:.2e} ({} iters, {moved_bodies} moved)",
+            report.residual_norm, report.iterations
+        );
+        self.kinematic_base_meshes.clear();
+        self.toast = Some((
+            false,
+            format!(
+                "Mate solved: {kind_label} ({} iters, residual {:.2e}, {moved_bodies} bodies moved)",
+                report.iterations, report.residual_norm
+            ),
+        ));
+        self.bump_geometry_revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
+        Ok(serde_json::json!({
+            "mate_id": mate_id.0,
+            "mate_kind": kind_label,
+            "iterations": report.iterations,
+            "residual_norm": report.residual_norm,
+            "moved_bodies": moved_bodies,
+        }))
+    }
+
     fn transform_scene_body_se3(&mut self, bid: BodyId, pose: Se3) -> bool {
         let Some(body) = self.scene.bodies.get_mut(&bid) else {
             return false;

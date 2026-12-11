@@ -5,6 +5,8 @@ use std::path::{Component, PathBuf};
 
 use std::sync::Arc;
 
+use calibr::assembly::JointId;
+use calibr::draw::{export_sheet_dxf, export_sheet_pdfa2b, export_sheet_svg};
 use calibr::model::{BodyId, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::sketch::SketchConstraint;
 use calibr::view::{NavPreset, ShadingMode, StandardView};
@@ -20,6 +22,7 @@ use super::{
 use crate::automation::build_studio_automation_state;
 use crate::components::icons::CadIcon;
 use crate::components::tool_strip::{execute_toolbar_action, resolve_toolbar_spec};
+use crate::document::build_hlr_drawing_sheet_from_eval;
 use crate::document::export_scene_with_eval_and_meshes;
 use crate::error::AppError;
 use crate::render_studio::{RenderQualityPreset, execute_path_trace_render};
@@ -2040,6 +2043,356 @@ impl StudioState {
                         "load_force_n": self.sim_setup.load_force_n,
                     }),
                 )
+            }
+            StudioAction::SketchStart {
+                plane,
+                body_id,
+                face_index,
+            } => {
+                let body_face = match (body_id, face_index) {
+                    (Some(b), Some(f)) => Some((*b, *f)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(AppError::Cli(
+                            "sketch_start requires both body_id and face_index".to_owned(),
+                        ));
+                    }
+                };
+                self.sketch_start(plane.as_deref(), body_face)?;
+                let (seg_count, con_count, dof_label) = self.active_sketch.as_ref().map_or(
+                    (0, 0, self.sketch_dof_label.clone()),
+                    |(sk, _)| {
+                        (
+                            sk.segments.len(),
+                            sk.constraints.len(),
+                            self.sketch_dof_label.clone(),
+                        )
+                    },
+                );
+                (
+                    "Started 2D sketch".to_owned(),
+                    json!({
+                        "workspace": self.workspace.label(),
+                        "plane": plane,
+                        "segment_count": seg_count,
+                        "constraint_count": con_count,
+                        "dof": dof_label,
+                    }),
+                )
+            }
+            StudioAction::SketchAddConstraint {
+                kind,
+                segment_a,
+                segment_b,
+                point_a,
+                point_b,
+                value_mm,
+            } => {
+                let con_count = self.sketch_add_constraint_spec(
+                    kind,
+                    *segment_a,
+                    *segment_b,
+                    point_a.as_ref(),
+                    point_b.as_ref(),
+                    *value_mm,
+                )?;
+                let seg_count = self
+                    .active_sketch
+                    .as_ref()
+                    .map_or(0, |(sk, _)| sk.segments.len());
+                (
+                    format!("Added {kind} sketch constraint"),
+                    json!({
+                        "kind": kind,
+                        "segment_count": seg_count,
+                        "constraint_count": con_count,
+                        "dof": self.sketch_dof_label,
+                    }),
+                )
+            }
+            StudioAction::SketchTrim { segment_id, pick } => {
+                self.sketch_trim_at(*segment_id, *pick)?;
+                let seg_count = self
+                    .active_sketch
+                    .as_ref()
+                    .map_or(0, |(sk, _)| sk.segments.len());
+                (
+                    format!("Trimmed sketch segment #{segment_id}"),
+                    json!({
+                        "segment_id": segment_id,
+                        "segment_count": seg_count,
+                        "dof": self.sketch_dof_label,
+                    }),
+                )
+            }
+            StudioAction::SketchOffset {
+                segment_ids,
+                distance_mm,
+            } => {
+                let added = self.sketch_offset_segments(segment_ids, *distance_mm)?;
+                let seg_count = self
+                    .active_sketch
+                    .as_ref()
+                    .map_or(0, |(sk, _)| sk.segments.len());
+                (
+                    format!("Offset {added} sketch segments by {distance_mm:.1} mm"),
+                    json!({
+                        "added_count": added,
+                        "segment_count": seg_count,
+                        "dof": self.sketch_dof_label,
+                    }),
+                )
+            }
+            StudioAction::SketchFillet {
+                seg_a,
+                seg_b,
+                radius_mm,
+            } => {
+                self.sketch_fillet_corner(*seg_a, *seg_b, *radius_mm)?;
+                let seg_count = self
+                    .active_sketch
+                    .as_ref()
+                    .map_or(0, |(sk, _)| sk.segments.len());
+                (
+                    format!("Filleted sketch corner R{radius_mm:.1} mm"),
+                    json!({
+                        "segment_count": seg_count,
+                        "dof": self.sketch_dof_label,
+                    }),
+                )
+            }
+            StudioAction::SketchRegionBoolean { op } => {
+                let boundary_segs = self.sketch_region_boolean_op(op)?;
+                let seg_count = self
+                    .active_sketch
+                    .as_ref()
+                    .map_or(0, |(sk, _)| sk.segments.len());
+                (
+                    format!("Applied sketch region boolean `{op}` ({boundary_segs} segs)"),
+                    json!({
+                        "op": op,
+                        "boundary_segments": boundary_segs,
+                        "segment_count": seg_count,
+                        "dof": self.sketch_dof_label,
+                    }),
+                )
+            }
+            StudioAction::SketchFinish { discard } => {
+                let profile_count = self.sketch_finish(*discard)?;
+                (
+                    if *discard {
+                        "Discarded active sketch".to_owned()
+                    } else {
+                        format!("Finished sketch ({profile_count} profiles staged)")
+                    },
+                    json!({
+                        "discarded": discard,
+                        "profile_count": profile_count,
+                        "workspace": self.workspace.label(),
+                    }),
+                )
+            }
+            StudioAction::AssemblyInsert => {
+                let fid = self.assembly_insert_part()?;
+                (
+                    format!("Inserted assembly component (feature #{})", fid.0),
+                    json!({
+                        "feature_id": fid.0,
+                        "body_count": self.bodies.len(),
+                    }),
+                )
+            }
+            StudioAction::AssemblyAddMate {
+                part_a,
+                part_b,
+                mate_kind,
+                offset_mm,
+            } => {
+                let data = self.assembly_add_mate_between(
+                    part_a.as_deref(),
+                    part_b.as_deref(),
+                    mate_kind.as_deref(),
+                    *offset_mm,
+                )?;
+                (
+                    format!(
+                        "Solved assembly mate ({})",
+                        mate_kind.as_deref().unwrap_or("coincident")
+                    ),
+                    data,
+                )
+            }
+            StudioAction::AssemblyCheckInterference => {
+                let report = self.assembly_check_interference()?;
+                (
+                    format!(
+                        "Checked assembly interference ({} hits, {} clearance violations)",
+                        report.interferences.len(),
+                        report.clearance_violations.len()
+                    ),
+                    json!({
+                        "interference_count": report.interferences.len(),
+                        "clearance_violation_count": report.clearance_violations.len(),
+                        "broad_phase_pairs": report.broad_phase_pairs,
+                    }),
+                )
+            }
+            StudioAction::AssemblyStepJoint {
+                joint_id,
+                target_value,
+            } => {
+                self.step_kinematic_joint(JointId(*joint_id), *target_value)?;
+                (
+                    format!("Stepped joint {joint_id} to {target_value:.3}"),
+                    json!({
+                        "joint_id": joint_id,
+                        "target_value": target_value,
+                    }),
+                )
+            }
+            StudioAction::DrawingGenerate {
+                include_section,
+                include_dims,
+                show_title_block,
+                export_format,
+                export_path,
+            } => {
+                let view_count = self.rebuild_drawing_sheet(
+                    *include_section,
+                    include_dims.unwrap_or(true),
+                    show_title_block.unwrap_or(true),
+                )?;
+                self.workspace = WorkspaceMode::Drawing;
+                let mut out_data = json!({
+                    "view_count": view_count,
+                    "workspace": self.workspace.label(),
+                });
+                if let Some(raw_path) = export_path {
+                    let out_path = self.confine_external_output_path(raw_path, actor)?;
+                    let fmt = export_format
+                        .as_deref()
+                        .unwrap_or_else(|| {
+                            out_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("svg")
+                        })
+                        .trim()
+                        .to_ascii_lowercase();
+                    let eval = self.last_eval.as_ref().ok_or_else(|| {
+                        AppError::Render("no evaluated solid for drawing export".to_owned())
+                    })?;
+                    let sheet = build_hlr_drawing_sheet_from_eval(eval, &self.doc_title)?;
+                    let bytes = match fmt.as_str() {
+                        "svg" => export_sheet_svg(&sheet)
+                            .map(String::into_bytes)
+                            .map_err(|err| AppError::Render(err.to_string()))?,
+                        "dxf" => export_sheet_dxf(&sheet)
+                            .map(String::into_bytes)
+                            .map_err(|err| AppError::Render(err.to_string()))?,
+                        "pdf" => export_sheet_pdfa2b(&sheet)
+                            .map_err(|err| AppError::Render(err.to_string()))?,
+                        other => {
+                            return Err(AppError::Cli(format!(
+                                "unsupported drawing export_format `{other}` (expected svg, dxf, or pdf)"
+                            )));
+                        }
+                    };
+                    if let Some(parent) = out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent).map_err(|err| {
+                            AppError::Render(format!(
+                                "failed to create drawing export directory `{}`: {err}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                    std::fs::write(&out_path, &bytes).map_err(|err| {
+                        AppError::Render(format!(
+                            "failed to write drawing `{}`: {err}",
+                            out_path.display()
+                        ))
+                    })?;
+                    out_data["format"] = json!(fmt);
+                    out_data["byte_len"] = json!(bytes.len());
+                    out_data["path"] = json!(out_path.display().to_string());
+                }
+                (
+                    format!("Generated 2D drawing ({view_count} views)"),
+                    out_data,
+                )
+            }
+            StudioAction::CamGenerate {
+                tool_diameter_mm,
+                stepdown_mm,
+                feed_mm_min,
+                output_path,
+            } => {
+                if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                }
+                let confined = match output_path {
+                    Some(raw) => Some(self.confine_external_output_path(raw, actor)?),
+                    None => None,
+                };
+                let eval = self.last_eval.as_deref().ok_or_else(|| {
+                    AppError::Render(
+                        "no evaluated 3D bodies available for CAM generation".to_owned(),
+                    )
+                })?;
+                let data = calibr_axp::compute_cam_for_eval(
+                    eval,
+                    *tool_diameter_mm,
+                    *stepdown_mm,
+                    *feed_mm_min,
+                    confined.as_deref(),
+                )
+                .map_err(|err| AppError::Render(err.to_string()))?;
+                let ops = data["operation_count"].as_u64().unwrap_or(0);
+                let moves = data["move_count"].as_u64().unwrap_or(0);
+                let summary = format!("Generated CAM toolpaths ({ops} ops, {moves} moves)");
+                self.toast = Some((false, summary.clone()));
+                (summary, data)
+            }
+            StudioAction::SimRunCfd {
+                mode,
+                inlet_velocity_m_s,
+                fluid,
+            } => {
+                if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                }
+                let data = calibr_axp::compute_cfd_for_eval(
+                    self.last_eval.as_deref(),
+                    mode.as_deref(),
+                    *inlet_velocity_m_s,
+                    fluid.as_deref(),
+                )
+                .map_err(|err| AppError::Render(err.to_string()))?;
+                let mode_label = data["mode"].as_str().unwrap_or("pipe");
+                let summary = format!("CFD simulation complete ({mode_label})");
+                self.toast = Some((false, summary.clone()));
+                (summary, data)
+            }
+            StudioAction::SimRunMbd {
+                duration_s,
+                gravity_m_s2,
+            } => {
+                if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+                    let _ = self.evaluate_and_sync_scene()?;
+                }
+                let eval = self.last_eval.as_deref().ok_or_else(|| {
+                    AppError::Render(
+                        "no evaluated 3D bodies available for MBD simulation".to_owned(),
+                    )
+                })?;
+                let data = calibr_axp::compute_mbd_for_eval(eval, *duration_s, *gravity_m_s2)
+                    .map_err(|err| AppError::Render(err.to_string()))?;
+                let steps = data["steps"].as_u64().unwrap_or(0);
+                let summary = format!("MBD simulation complete ({steps} steps)");
+                self.toast = Some((false, summary.clone()));
+                (summary, data)
             }
         };
 

@@ -1682,3 +1682,249 @@ fn select_face_edge_body_and_fea_face_load_roundtrip() -> Result<(), Box<dyn std
 
     Ok(())
 }
+
+#[test]
+fn sketch_start_constraint_ops_finish_and_extrude() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::default();
+    let start_res = state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        body_id: None,
+        face_index: None,
+    })?;
+    assert!(start_res.ok);
+    assert_eq!(start_res.data["workspace"], json!("Sketch"));
+
+    // Draw 4 lines forming a 40x20 rectangle with slightly skewed endpoints, then constrain & solve.
+    let l0 = state.dispatch_action(&StudioAction::SketchDrawLine {
+        start: [0.0, 0.0],
+        end: [40.0, 1.0],
+    })?;
+    let l1 = state.dispatch_action(&StudioAction::SketchDrawLine {
+        start: [40.0, 0.0],
+        end: [41.0, 20.0],
+    })?;
+    let l2 = state.dispatch_action(&StudioAction::SketchDrawLine {
+        start: [40.0, 20.0],
+        end: [0.0, 20.0],
+    })?;
+    let l3 = state.dispatch_action(&StudioAction::SketchDrawLine {
+        start: [0.0, 20.0],
+        end: [0.0, 0.0],
+    })?;
+    let s0 = u32::try_from(l0.data["segment_id"].as_u64().ok_or("missing s0")?)?;
+    let s1 = u32::try_from(l1.data["segment_id"].as_u64().ok_or("missing s1")?)?;
+    let s2 = u32::try_from(l2.data["segment_id"].as_u64().ok_or("missing s2")?)?;
+    let s3 = u32::try_from(l3.data["segment_id"].as_u64().ok_or("missing s3")?)?;
+
+    let _ = state.dispatch_action(&StudioAction::SketchAddConstraint {
+        kind: "horizontal".to_owned(),
+        segment_a: Some(s0),
+        segment_b: None,
+        point_a: None,
+        point_b: None,
+        value_mm: None,
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchAddConstraint {
+        kind: "vertical".to_owned(),
+        segment_a: Some(s1),
+        segment_b: None,
+        point_a: None,
+        point_b: None,
+        value_mm: None,
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchAddConstraint {
+        kind: "coincident".to_owned(),
+        segment_a: None,
+        segment_b: None,
+        point_a: Some(calibr_axp::SketchPointRef {
+            segment_id: Some(s0),
+            point_id: None,
+            handle: Some("end".to_owned()),
+        }),
+        point_b: Some(calibr_axp::SketchPointRef {
+            segment_id: Some(s1),
+            point_id: None,
+            handle: Some("start".to_owned()),
+        }),
+        value_mm: None,
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchAddConstraint {
+        kind: "distance".to_owned(),
+        segment_a: None,
+        segment_b: None,
+        point_a: Some(calibr_axp::SketchPointRef {
+            segment_id: Some(s0),
+            point_id: None,
+            handle: Some("start".to_owned()),
+        }),
+        point_b: Some(calibr_axp::SketchPointRef {
+            segment_id: Some(s0),
+            point_id: None,
+            handle: Some("end".to_owned()),
+        }),
+        value_mm: Some(50.0),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchAddConstraint {
+        kind: "equal".to_owned(),
+        segment_a: Some(s0),
+        segment_b: Some(s2),
+        point_a: None,
+        point_b: None,
+        value_mm: None,
+    })?;
+
+    let c_res = state.dispatch_action(&StudioAction::SketchDrawCircle {
+        center: [25.0, 10.0],
+        radius: 4.0,
+    })?;
+    let sc = u32::try_from(
+        c_res.data["segment_id"]
+            .as_u64()
+            .ok_or("missing circle id")?,
+    )?;
+    let rad_res = state.dispatch_action(&StudioAction::SketchAddConstraint {
+        kind: "radius".to_owned(),
+        segment_a: Some(sc),
+        segment_b: None,
+        point_a: None,
+        point_b: None,
+        value_mm: Some(5.0),
+    })?;
+    assert!(rad_res.ok);
+
+    let off_res = state.dispatch_action(&StudioAction::SketchOffset {
+        segment_ids: vec![s0],
+        distance_mm: 2.0,
+    })?;
+    assert_eq!(off_res.data["added_count"], json!(1));
+
+    let fil_res = state.dispatch_action(&StudioAction::SketchFillet {
+        seg_a: s2,
+        seg_b: s3,
+        radius_mm: 2.0,
+    })?;
+    assert!(fil_res.ok);
+
+    let fin_res = state.dispatch_action(&StudioAction::SketchFinish { discard: false })?;
+    assert!(fin_res.ok);
+    assert_eq!(fin_res.data["workspace"], json!("Part"));
+    assert!(
+        fin_res.data["profile_count"].as_u64().unwrap_or(0) >= 1,
+        "expected at least 1 staged closed profile, got {:?}",
+        fin_res.data
+    );
+
+    let open_fb = state.dispatch_action(&StudioAction::FeatureBuilderOpen {
+        kind: "extrude".to_owned(),
+    })?;
+    assert!(open_fb.ok);
+    let apply_fb = state.dispatch_action(&StudioAction::FeatureBuilderApply)?;
+    assert!(apply_fb.ok);
+    assert!(!state.bodies.is_empty(), "expected extruded 3D body");
+    assert!(state.last_eval.is_some(), "expected evaluated 3D solid");
+    Ok(())
+}
+
+#[test]
+fn assembly_insert_mate_interference_step_joint_live() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::default();
+    let cst = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Base\"\nfeature 1 box \"BaseBox\" body=1 {\n    width = 40 mm\n    depth = 30 mm\n    height = 15 mm\n}\n";
+    let _ = state.dispatch_action(&StudioAction::DocApplyCst {
+        cst_source: cst.to_owned(),
+    })?;
+    assert_eq!(state.bodies.len(), 1);
+
+    let ins = state.dispatch_action(&StudioAction::AssemblyInsert)?;
+    assert!(ins.ok);
+    assert_eq!(ins.data["body_count"], json!(2));
+
+    let mate = state.dispatch_action(&StudioAction::AssemblyAddMate {
+        part_a: None,
+        part_b: None,
+        mate_kind: Some("coincident".to_owned()),
+        offset_mm: None,
+    })?;
+    assert!(mate.ok);
+    assert_eq!(mate.data["mate_kind"], json!("coincident"));
+    assert_eq!(mate.data["mate_id"], json!(1));
+
+    let int_res = state.dispatch_action(&StudioAction::AssemblyCheckInterference)?;
+    assert!(int_res.ok);
+    assert!(int_res.data.get("interference_count").is_some());
+    assert!(int_res.data.get("broad_phase_pairs").is_some());
+
+    let step_err = state.dispatch_action(&StudioAction::AssemblyStepJoint {
+        joint_id: 999,
+        target_value: 0.5,
+    });
+    assert!(
+        step_err.is_err(),
+        "expected error when stepping non-existent joint 999"
+    );
+    Ok(())
+}
+
+#[test]
+fn drawing_cam_cfd_mbd_live_actions_execute_real_computations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("calibr_app_unit05b_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let mut state = StudioState::default();
+    state.history.file_path = Some(dir.join("seed.calibr"));
+    let cst = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Block\"\nfeature 1 box \"BlockBox\" body=1 {\n    width = 50 mm\n    depth = 30 mm\n    height = 12 mm\n}\n";
+    let _ = state.dispatch_action(&StudioAction::DocApplyCst {
+        cst_source: cst.to_owned(),
+    })?;
+
+    let draw_res = state.dispatch_action(&StudioAction::DrawingGenerate {
+        include_section: false,
+        include_dims: Some(true),
+        show_title_block: Some(true),
+        export_format: Some("svg".to_owned()),
+        export_path: Some("out/block.svg".to_owned()),
+    })?;
+    assert!(draw_res.ok);
+    assert!(draw_res.data["view_count"].as_u64().unwrap_or(0) >= 4);
+    assert!(draw_res.data["byte_len"].as_u64().unwrap_or(0) > 0);
+    assert!(dir.join("out/block.svg").is_file());
+
+    let cam_res = state.dispatch_action(&StudioAction::CamGenerate {
+        tool_diameter_mm: Some(6.0),
+        stepdown_mm: Some(3.0),
+        feed_mm_min: Some(800.0),
+        output_path: Some("out/block.nc".to_owned()),
+    })?;
+    assert!(cam_res.ok);
+    assert!(cam_res.data["operation_count"].as_u64().unwrap_or(0) >= 2);
+    assert!(cam_res.data["move_count"].as_u64().unwrap_or(0) > 0);
+    assert!(cam_res.data["gcode_line_count"].as_u64().unwrap_or(0) > 0);
+    assert!(dir.join("out/block.nc").is_file());
+
+    let cfd_res = state.dispatch_action(&StudioAction::SimRunCfd {
+        mode: Some("pipe".to_owned()),
+        inlet_velocity_m_s: Some(2.5),
+        fluid: Some("water".to_owned()),
+    })?;
+    assert!(cfd_res.ok);
+    assert_eq!(cfd_res.data["mode"], json!("pipe"));
+    assert!(cfd_res.data["reynolds_number"].as_f64().unwrap_or(0.0) > 0.0);
+
+    let mbd_res = state.dispatch_action(&StudioAction::SimRunMbd {
+        duration_s: Some(0.2),
+        gravity_m_s2: Some(9.806_65),
+    })?;
+    assert!(mbd_res.ok);
+    assert_eq!(mbd_res.data["steps"], json!(50));
+    assert_eq!(mbd_res.data["body_count"], json!(1));
+    assert!(
+        !mbd_res.data["final_poses"]
+            .as_array()
+            .ok_or("missing final_poses")?
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

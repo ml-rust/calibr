@@ -2,10 +2,13 @@
 //! non-blocking result commitment for heavy CAD, FEA, Design Study, and Render jobs.
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 
+#[cfg(not(target_arch = "wasm32"))]
+use calibr::features::PartEvaluation;
 use calibr::model::ContentHash;
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{ActivityPhase, ActorKind, StudioAction, StudioActionResult};
@@ -48,6 +51,9 @@ pub(crate) enum ComputeJobKind {
     SimRunFea,
     DesignStudyRun,
     RenderStudioRun,
+    CamGenerate,
+    SimRunCfd,
+    SimRunMbd,
 }
 
 /// Self-contained `Send + 'static` heavy compute job prepared on the UI thread
@@ -71,6 +77,27 @@ pub(crate) enum PreparedComputeJob {
         input: RenderJobInput,
         stamp: ComputeRevisionStamp,
     },
+    CamGenerate {
+        eval: Option<Arc<PartEvaluation>>,
+        tool_diameter_mm: Option<f64>,
+        stepdown_mm: Option<f64>,
+        feed_mm_min: Option<f64>,
+        output_path: Option<PathBuf>,
+        stamp: ComputeRevisionStamp,
+    },
+    SimRunCfd {
+        eval: Option<Arc<PartEvaluation>>,
+        mode: Option<String>,
+        inlet_velocity_m_s: Option<f64>,
+        fluid: Option<String>,
+        stamp: ComputeRevisionStamp,
+    },
+    SimRunMbd {
+        eval: Option<Arc<PartEvaluation>>,
+        duration_s: Option<f64>,
+        gravity_m_s2: Option<f64>,
+        stamp: ComputeRevisionStamp,
+    },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +109,9 @@ impl PreparedComputeJob {
             Self::SimRunFea { stamp, .. } => (ComputeJobKind::SimRunFea, *stamp),
             Self::DesignStudyRun { stamp, .. } => (ComputeJobKind::DesignStudyRun, *stamp),
             Self::RenderStudioRun { stamp, .. } => (ComputeJobKind::RenderStudioRun, *stamp),
+            Self::CamGenerate { stamp, .. } => (ComputeJobKind::CamGenerate, *stamp),
+            Self::SimRunCfd { stamp, .. } => (ComputeJobKind::SimRunCfd, *stamp),
+            Self::SimRunMbd { stamp, .. } => (ComputeJobKind::SimRunMbd, *stamp),
         }
     }
 }
@@ -105,6 +135,18 @@ pub(crate) enum ComputeJobOutcome {
     RenderStudioRun {
         stamp: ComputeRevisionStamp,
         result: Result<RenderJobOutput, String>,
+    },
+    CamGenerate {
+        stamp: ComputeRevisionStamp,
+        result: Result<serde_json::Value, AppError>,
+    },
+    SimRunCfd {
+        stamp: ComputeRevisionStamp,
+        result: Result<serde_json::Value, AppError>,
+    },
+    SimRunMbd {
+        stamp: ComputeRevisionStamp,
+        result: Result<serde_json::Value, AppError>,
     },
 }
 
@@ -140,6 +182,68 @@ pub(crate) fn execute_compute_job(job: PreparedComputeJob) -> ComputeJobOutcome 
                 stamp,
                 result: execute_path_trace_render(input),
             }
+        }
+        PreparedComputeJob::CamGenerate {
+            eval,
+            tool_diameter_mm,
+            stepdown_mm,
+            feed_mm_min,
+            output_path,
+            stamp,
+        } => {
+            let result = eval
+                .as_deref()
+                .ok_or_else(|| {
+                    AppError::Render(
+                        "no evaluated 3D bodies available for CAM generation".to_owned(),
+                    )
+                })
+                .and_then(|ev| {
+                    calibr_axp::compute_cam_for_eval(
+                        ev,
+                        tool_diameter_mm,
+                        stepdown_mm,
+                        feed_mm_min,
+                        output_path.as_deref(),
+                    )
+                    .map_err(|err| AppError::Render(err.to_string()))
+                });
+            ComputeJobOutcome::CamGenerate { stamp, result }
+        }
+        PreparedComputeJob::SimRunCfd {
+            eval,
+            mode,
+            inlet_velocity_m_s,
+            fluid,
+            stamp,
+        } => {
+            let result = calibr_axp::compute_cfd_for_eval(
+                eval.as_deref(),
+                mode.as_deref(),
+                inlet_velocity_m_s,
+                fluid.as_deref(),
+            )
+            .map_err(|err| AppError::Render(err.to_string()));
+            ComputeJobOutcome::SimRunCfd { stamp, result }
+        }
+        PreparedComputeJob::SimRunMbd {
+            eval,
+            duration_s,
+            gravity_m_s2,
+            stamp,
+        } => {
+            let result = eval
+                .as_deref()
+                .ok_or_else(|| {
+                    AppError::Render(
+                        "no evaluated 3D bodies available for MBD simulation".to_owned(),
+                    )
+                })
+                .and_then(|ev| {
+                    calibr_axp::compute_mbd_for_eval(ev, duration_s, gravity_m_s2)
+                        .map_err(|err| AppError::Render(err.to_string()))
+                });
+            ComputeJobOutcome::SimRunMbd { stamp, result }
         }
     }
 }
@@ -225,6 +329,83 @@ impl StudioState {
                     Err(err) => PreparedLiveAction::Immediate(Box::new(Err(err))),
                 }
             }
+            StudioAction::CamGenerate {
+                tool_diameter_mm,
+                stepdown_mm,
+                feed_mm_min,
+                output_path,
+            } => {
+                if self.last_eval.is_none()
+                    && !self.history.doc.features().is_empty()
+                    && let Err(err) = self.evaluate_and_sync_scene()
+                {
+                    return PreparedLiveAction::Immediate(Box::new(Err(err.to_string())));
+                }
+                let confined = match output_path {
+                    Some(raw) => {
+                        match self.confine_external_output_path(raw, ActorKind::ExternalController)
+                        {
+                            Ok(path) => Some(path),
+                            Err(err) => {
+                                return PreparedLiveAction::Immediate(Box::new(Err(
+                                    err.to_string()
+                                )));
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let eval = self.last_eval.clone();
+                let stamp = self.next_compute_stamp();
+                PreparedLiveAction::Offloaded(Box::new(PreparedComputeJob::CamGenerate {
+                    eval,
+                    tool_diameter_mm: *tool_diameter_mm,
+                    stepdown_mm: *stepdown_mm,
+                    feed_mm_min: *feed_mm_min,
+                    output_path: confined,
+                    stamp,
+                }))
+            }
+            StudioAction::SimRunCfd {
+                mode,
+                inlet_velocity_m_s,
+                fluid,
+            } => {
+                if self.last_eval.is_none()
+                    && !self.history.doc.features().is_empty()
+                    && let Err(err) = self.evaluate_and_sync_scene()
+                {
+                    return PreparedLiveAction::Immediate(Box::new(Err(err.to_string())));
+                }
+                let eval = self.last_eval.clone();
+                let stamp = self.next_compute_stamp();
+                PreparedLiveAction::Offloaded(Box::new(PreparedComputeJob::SimRunCfd {
+                    eval,
+                    mode: mode.clone(),
+                    inlet_velocity_m_s: *inlet_velocity_m_s,
+                    fluid: fluid.clone(),
+                    stamp,
+                }))
+            }
+            StudioAction::SimRunMbd {
+                duration_s,
+                gravity_m_s2,
+            } => {
+                if self.last_eval.is_none()
+                    && !self.history.doc.features().is_empty()
+                    && let Err(err) = self.evaluate_and_sync_scene()
+                {
+                    return PreparedLiveAction::Immediate(Box::new(Err(err.to_string())));
+                }
+                let eval = self.last_eval.clone();
+                let stamp = self.next_compute_stamp();
+                PreparedLiveAction::Offloaded(Box::new(PreparedComputeJob::SimRunMbd {
+                    eval,
+                    duration_s: *duration_s,
+                    gravity_m_s2: *gravity_m_s2,
+                    stamp,
+                }))
+            }
             _ => PreparedLiveAction::Immediate(Box::new(
                 self.dispatch_action(action).map_err(|err| err.to_string()),
             )),
@@ -244,6 +425,9 @@ impl StudioState {
             }
             ComputeJobKind::DesignStudyRun => self.fail_design_study_if_active(stamp, err),
             ComputeJobKind::RenderStudioRun => self.fail_render_job_if_active(stamp, err),
+            ComputeJobKind::CamGenerate | ComputeJobKind::SimRunCfd | ComputeJobKind::SimRunMbd => {
+                false
+            }
         }
     }
 
@@ -365,6 +549,58 @@ impl StudioState {
                         "output_path": saved_path,
                     }),
                 )
+            }
+            ComputeJobOutcome::CamGenerate { stamp, result } => {
+                let data = match result {
+                    Ok(val) => val,
+                    Err(err) => {
+                        self.sync_automation();
+                        self.sync_live_axp_engine();
+                        return Err(err);
+                    }
+                };
+                if !self.is_compute_stamp_current(stamp) {
+                    return self.reject_non_committed_compute(true);
+                }
+                let ops = data["operation_count"].as_u64().unwrap_or(0);
+                let moves = data["move_count"].as_u64().unwrap_or(0);
+                let summary = format!("Generated CAM toolpaths ({ops} ops, {moves} moves)");
+                self.toast = Some((false, summary.clone()));
+                ("cam_generate", summary, data)
+            }
+            ComputeJobOutcome::SimRunCfd { stamp, result } => {
+                let data = match result {
+                    Ok(val) => val,
+                    Err(err) => {
+                        self.sync_automation();
+                        self.sync_live_axp_engine();
+                        return Err(err);
+                    }
+                };
+                if !self.is_compute_stamp_current(stamp) {
+                    return self.reject_non_committed_compute(true);
+                }
+                let mode = data["mode"].as_str().unwrap_or("pipe");
+                let summary = format!("CFD simulation complete ({mode})");
+                self.toast = Some((false, summary.clone()));
+                ("sim_run_cfd", summary, data)
+            }
+            ComputeJobOutcome::SimRunMbd { stamp, result } => {
+                let data = match result {
+                    Ok(val) => val,
+                    Err(err) => {
+                        self.sync_automation();
+                        self.sync_live_axp_engine();
+                        return Err(err);
+                    }
+                };
+                if !self.is_compute_stamp_current(stamp) {
+                    return self.reject_non_committed_compute(true);
+                }
+                let steps = data["steps"].as_u64().unwrap_or(0);
+                let summary = format!("MBD simulation complete ({steps} steps)");
+                self.toast = Some((false, summary.clone()));
+                ("sim_run_mbd", summary, data)
             }
         };
 

@@ -1303,6 +1303,28 @@ pub fn build_calibr_provider_with_roots(
                     let part_b = required_string(&params_owned, "part_b")?.to_owned();
                     let mate_kind = required_string(&params_owned, "mate_kind")?.to_owned();
                     let offset_mm = optional_f64(&params_owned, "offset_mm");
+                    if let Some(ctrl) = eng.live_controller() {
+                        let res = ctrl
+                            .dispatch(StudioAction::AssemblyAddMate {
+                                part_a: Some(part_a.clone()),
+                                part_b: Some(part_b.clone()),
+                                mate_kind: Some(mate_kind.clone()),
+                                offset_mm,
+                            })
+                            .await
+                            .map_err(|reason| AxpError::JobSpawn { reason })?;
+                        return output_from_live_data(
+                            json!({
+                                "action": "assembly_add_mate",
+                                "part_a": part_a,
+                                "part_b": part_b,
+                                "mate_kind": mate_kind,
+                                "offset_mm": offset_mm,
+                                "live_synced": true,
+                            }),
+                            &res,
+                        );
+                    }
                     let res = eng
                         .assembly_mate(&part_a, &part_b, &mate_kind, offset_mm)
                         .await
@@ -1331,6 +1353,19 @@ pub fn build_calibr_provider_with_roots(
             move |_params, _ctx| {
                 let eng = eng.clone();
                 Box::pin(async move {
+                    if let Some(ctrl) = eng.live_controller() {
+                        let res = ctrl
+                            .dispatch(StudioAction::AssemblyCheckInterference)
+                            .await
+                            .map_err(|reason| AxpError::JobSpawn { reason })?;
+                        return output_from_live_data(
+                            json!({
+                                "action": "assembly_check_interference",
+                                "live_synced": true,
+                            }),
+                            &res,
+                        );
+                    }
                     let res = eng
                         .assembly_interference()
                         .await
@@ -1447,6 +1482,29 @@ pub fn build_calibr_provider_with_roots(
                         }
                         None => None,
                     };
+                    if let Some(ctrl) = eng.live_controller() {
+                        let export_path = output_path.as_ref().map(|p| p.display().to_string());
+                        let res = ctrl
+                            .dispatch(StudioAction::DrawingGenerate {
+                                include_section: false,
+                                include_dims: None,
+                                show_title_block: None,
+                                export_format: format.clone(),
+                                export_path: export_path.clone(),
+                            })
+                            .await
+                            .map_err(|reason| AxpError::JobSpawn { reason })?;
+                        return output_from_live_data(
+                            json!({
+                                "action": "drawing_generate",
+                                "title": title,
+                                "format": format.unwrap_or_else(|| "svg".to_owned()),
+                                "path": export_path,
+                                "live_synced": true,
+                            }),
+                            &res,
+                        );
+                    }
                     let res = eng
                         .generate_drawing(
                             title.as_deref(),

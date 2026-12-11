@@ -1482,6 +1482,21 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::ClearSelection => "clear_selection",
             StudioAction::SimSetFixedSupport { .. } => "sim_set_fixed_support",
             StudioAction::SimSetLoad { .. } => "sim_set_load",
+            StudioAction::SketchStart { .. } => "sketch_start",
+            StudioAction::SketchAddConstraint { .. } => "sketch_add_constraint",
+            StudioAction::SketchTrim { .. } => "sketch_trim",
+            StudioAction::SketchOffset { .. } => "sketch_offset",
+            StudioAction::SketchFillet { .. } => "sketch_fillet",
+            StudioAction::SketchRegionBoolean { .. } => "sketch_region_boolean",
+            StudioAction::SketchFinish { .. } => "sketch_finish",
+            StudioAction::AssemblyInsert => "assembly_insert",
+            StudioAction::AssemblyAddMate { .. } => "assembly_add_mate",
+            StudioAction::AssemblyCheckInterference => "assembly_check_interference",
+            StudioAction::AssemblyStepJoint { .. } => "assembly_step_joint",
+            StudioAction::DrawingGenerate { .. } => "drawing_generate",
+            StudioAction::CamGenerate { .. } => "cam_generate",
+            StudioAction::SimRunCfd { .. } => "sim_run_cfd",
+            StudioAction::SimRunMbd { .. } => "sim_run_mbd",
         }
     }
 
@@ -1690,8 +1705,80 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             body_id: Some(1),
             face_index: Some(1),
         },
+        StudioAction::SketchStart {
+            plane: Some("xy".to_owned()),
+            body_id: None,
+            face_index: None,
+        },
+        StudioAction::SketchAddConstraint {
+            kind: "distance".to_owned(),
+            segment_a: None,
+            segment_b: None,
+            point_a: Some(crate::SketchPointRef {
+                segment_id: Some(1),
+                point_id: None,
+                handle: Some("start".to_owned()),
+            }),
+            point_b: Some(crate::SketchPointRef {
+                segment_id: Some(1),
+                point_id: None,
+                handle: Some("end".to_owned()),
+            }),
+            value_mm: Some(25.0),
+        },
+        StudioAction::SketchTrim {
+            segment_id: 1,
+            pick: [5.0, 0.0],
+        },
+        StudioAction::SketchOffset {
+            segment_ids: vec![1, 2],
+            distance_mm: 2.5,
+        },
+        StudioAction::SketchFillet {
+            seg_a: 1,
+            seg_b: 2,
+            radius_mm: 3.0,
+        },
+        StudioAction::SketchRegionBoolean {
+            op: "union".to_owned(),
+        },
+        StudioAction::SketchFinish { discard: false },
+        StudioAction::AssemblyInsert,
+        StudioAction::AssemblyAddMate {
+            part_a: Some("Body 1".to_owned()),
+            part_b: Some("Component 2".to_owned()),
+            mate_kind: Some("coincident".to_owned()),
+            offset_mm: None,
+        },
+        StudioAction::AssemblyCheckInterference,
+        StudioAction::AssemblyStepJoint {
+            joint_id: 1,
+            target_value: 0.5,
+        },
+        StudioAction::DrawingGenerate {
+            include_section: false,
+            include_dims: Some(true),
+            show_title_block: Some(true),
+            export_format: Some("svg".to_owned()),
+            export_path: None,
+        },
+        StudioAction::CamGenerate {
+            tool_diameter_mm: Some(6.0),
+            stepdown_mm: Some(2.0),
+            feed_mm_min: Some(800.0),
+            output_path: None,
+        },
+        StudioAction::SimRunCfd {
+            mode: Some("pipe".to_owned()),
+            inlet_velocity_m_s: Some(2.0),
+            fluid: Some("water".to_owned()),
+        },
+        StudioAction::SimRunMbd {
+            duration_s: Some(0.5),
+            gravity_m_s2: Some(9.806_65),
+        },
     ];
-    assert_eq!(samples.len(), 96);
+    assert_eq!(samples.len(), 111);
 
     let schema = studio_action_input_schema();
     let branches = schema
@@ -3065,5 +3152,120 @@ async fn loopback_router_negotiates_v0_2_0_x_calibr_cad_and_resourceless_session
         }
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_live_controller_forwards_assembly_and_drawing() -> TestResult {
+    use crate::{StudioAction, StudioActionResult};
+
+    let dir = tempfile::tempdir()?;
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let (controller, mut rx) = LiveStudioController::channel();
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<StudioAction>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let pump = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let name = env.action.action_name();
+            recorded_clone.lock().await.push(env.action);
+            let _ = env.reply_tx.send(Ok(StudioActionResult {
+                ok: true,
+                summary: format!("dispatched {name}"),
+                toast: None,
+                state: None,
+                data: json!({
+                    "action": name,
+                    "live_synced": true,
+                }),
+            }));
+        }
+    });
+
+    let host = CalibrAxpHost::with_live_controller(doc, None, controller)?;
+    let (sid, _) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let mate_resp = host
+        .run_tool(
+            &sid,
+            "calibr.assembly.mate",
+            json!({
+                "part_a": "base",
+                "part_b": "part2",
+                "mate_kind": "distance",
+                "offset_mm": 5.0
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(mate_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let mate_out = mate_resp
+        .result
+        .ok_or("missing calibr.assembly.mate result")?;
+    assert_eq!(mate_out["live_synced"], json!(true));
+
+    let int_resp = host
+        .run_tool(
+            &sid,
+            "calibr.assembly.interference",
+            json!({}),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(int_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let int_out = int_resp
+        .result
+        .ok_or("missing calibr.assembly.interference result")?;
+    assert_eq!(int_out["live_synced"], json!(true));
+
+    let draw_resp = host
+        .run_tool(
+            &sid,
+            "calibr.drawing.generate",
+            json!({
+                "title": "Bracket",
+                "format": "dxf",
+                "path": "out/bracket.dxf"
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(draw_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let draw_out = draw_resp
+        .result
+        .ok_or("missing calibr.drawing.generate result")?;
+    assert_eq!(draw_out["live_synced"], json!(true));
+
+    let actions = recorded.lock().await;
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0].action_name(), "assembly_add_mate");
+    assert_eq!(actions[1].action_name(), "assembly_check_interference");
+    assert_eq!(actions[2].action_name(), "drawing_generate");
+    if let StudioAction::DrawingGenerate {
+        export_format,
+        export_path,
+        ..
+    } = &actions[2]
+    {
+        assert_eq!(export_format.as_deref(), Some("dxf"));
+        assert!(
+            export_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("bracket.dxf")),
+            "expected confined export_path ending with bracket.dxf, got {export_path:?}"
+        );
+    } else {
+        return Err("expected StudioAction::DrawingGenerate".into());
+    }
+    drop(actions);
+    drop(host);
+    let _ = pump.await;
     Ok(())
 }

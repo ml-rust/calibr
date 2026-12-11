@@ -276,6 +276,431 @@ fn compute_toolpath_metrics(program: &CamProgram) -> (f64, f64) {
     (total_len_mm, total_time_min)
 }
 
+/// Runs synchronous `cfdr` fluid dynamics analysis (`"pipe"`, `"aero"`, or `"thermal"`) using
+/// optional evaluated model bounds and `matlr` fluid properties.
+///
+/// # Errors
+///
+/// Returns [`CalibrAxpError::InvalidInput`] for invalid mode, velocity, or unknown fluid,
+/// or solver errors from `cfdr`.
+pub fn compute_cfd_for_eval(
+    eval: Option<&calibr::features::PartEvaluation>,
+    mode: Option<&str>,
+    inlet_velocity_m_s: Option<f64>,
+    fluid: Option<&str>,
+) -> Result<Value, CalibrAxpError> {
+    let mode_str = mode.unwrap_or("pipe").trim().to_ascii_lowercase();
+    let velocity = inlet_velocity_m_s.unwrap_or(2.0);
+    if !velocity.is_finite() || velocity <= 0.0 {
+        return Err(CalibrAxpError::InvalidInput(
+            "inlet_velocity_m_s must be finite and positive".to_owned(),
+        ));
+    }
+
+    let default_fluid = if mode_str == "aero" {
+        "air_20c"
+    } else {
+        "water_20c"
+    };
+    let fluid_raw = fluid.unwrap_or(default_fluid);
+    let fluid_slug = resolve_fluid_alias(fluid_raw);
+    let registry = MaterialRegistry::with_builtin_presets();
+    let fluid_mat = registry
+        .fluid_by_str(fluid_raw)
+        .or_else(|| registry.fluid_by_str(&fluid_slug))
+        .ok_or_else(|| {
+            let available: Vec<&str> = registry.fluids().keys().map(|k| k.as_str()).collect();
+            CalibrAxpError::InvalidInput(format!(
+                "unknown fluid `{fluid_raw}`; available fluids: {}",
+                available.join(", ")
+            ))
+        })?
+        .clone();
+
+    let (bmin, bmax) = active_model_bounds_mm(eval);
+    let span_x_m = ((bmax[0] - bmin[0]).abs() / 1000.0).max(0.01);
+    let span_y_m = ((bmax[1] - bmin[1]).abs() / 1000.0).max(0.01);
+    let span_z_m = ((bmax[2] - bmin[2]).abs() / 1000.0).max(0.005);
+
+    match mode_str.as_str() {
+        "pipe" => {
+            let length_m = span_x_m.max(span_y_m).max(0.05);
+            let diameter_m = span_y_m.min(span_z_m).max(0.005);
+            let area_m2 = std::f64::consts::FRAC_PI_4 * diameter_m * diameter_m;
+            let flow_m3_s = velocity * area_m2;
+            let nu = fluid_mat.kinematic_viscosity_m2_s();
+            let re = (velocity * diameter_m / nu).max(1.0);
+            let roughness_m = 1.5e-5;
+            let f = colebrook_white_friction_factor(re, roughness_m / diameter_m)?;
+
+            let mut net = PipeNetwork::new();
+            net.fluid_density_kg_m3 = fluid_mat.density_kg_m3;
+            net.kinematic_viscosity_m2_s = nu;
+            net.nodes.push(NetworkNode::FixedHead {
+                head_m: 10.0,
+                elevation_m: 0.0,
+            });
+            net.nodes.push(NetworkNode::Junction {
+                elevation_m: 0.0,
+                demand_m3_s: flow_m3_s,
+            });
+            net.pipes.push(PipeSegment {
+                from: 0,
+                to: 1,
+                length_m,
+                diameter_m,
+                roughness_m,
+                minor_loss_k: 0.5,
+            });
+            let sol = net.solve_steady(1e-9, 100)?;
+            let p_in = sol.pressures_pa.first().copied().unwrap_or(0.0);
+            let p_out = sol.pressures_pa.get(1).copied().unwrap_or(0.0);
+            let pressure_drop_pa = (p_in - p_out).max(0.0);
+            Ok(json!({
+                "mode": "pipe",
+                "fluid": fluid_mat.id.as_str(),
+                "inlet_velocity_m_s": velocity,
+                "pipe_length_m": length_m,
+                "pipe_diameter_m": diameter_m,
+                "flow_rate_m3_s": flow_m3_s,
+                "reynolds_number": re,
+                "friction_factor": f,
+                "pressure_drop_pa": pressure_drop_pa,
+                "iterations": sol.iterations,
+            }))
+        }
+        "aero" => {
+            let wing = WingPlanform {
+                span_m: span_x_m.max(0.1),
+                root_chord_m: span_y_m.max(0.05),
+                tip_chord_m: (span_y_m * 0.8).max(0.04),
+                sweep_deg: 5.0,
+                dihedral_deg: 0.0,
+                twist_deg: -1.0,
+            };
+            let vlm = solve_wing_vlm(&wing, 4.0, velocity, fluid_mat.density_kg_m3)?;
+            let q_dyn = 0.5 * fluid_mat.density_kg_m3 * velocity * velocity;
+            let drag_n = q_dyn * wing.reference_area_m2() * vlm.cd_induced;
+            Ok(json!({
+                "mode": "aero",
+                "fluid": fluid_mat.id.as_str(),
+                "inlet_velocity_m_s": velocity,
+                "span_m": wing.span_m,
+                "reference_area_m2": wing.reference_area_m2(),
+                "cl": vlm.cl,
+                "cd_induced": vlm.cd_induced,
+                "cm_pitch": vlm.cm_pitch,
+                "lift_n": vlm.lift_n,
+                "drag_n": drag_n,
+            }))
+        }
+        "thermal" => {
+            let cfg = ThermalChannelConfig {
+                dims: [8, 8, 4],
+                viscosity: 0.1,
+                thermal_diffusivity: 0.08,
+                body_force: [(velocity * 1e-4).min(1e-3), 0.0, 0.0],
+                t_bottom: 350.0,
+                t_top: 300.0,
+                n_steps: 40,
+            };
+            let res = solve_thermal_channel_lbm(cfg)?;
+            let peak_temp_k = res
+                .temperature
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let mean_temp_k = if res.temperature.is_empty() {
+                0.0
+            } else {
+                res.temperature.iter().sum::<f64>() / (res.temperature.len() as f64)
+            };
+            let max_vel = res
+                .velocity_x_profile
+                .iter()
+                .copied()
+                .map(f64::abs)
+                .fold(0.0_f64, f64::max);
+            Ok(json!({
+                "mode": "thermal",
+                "fluid": fluid_mat.id.as_str(),
+                "inlet_velocity_m_s": velocity,
+                "peak_temperature_k": peak_temp_k,
+                "mean_temperature_k": mean_temp_k,
+                "max_velocity_lattice": max_vel,
+                "steps_completed": res.steps_completed,
+            }))
+        }
+        other => Err(CalibrAxpError::InvalidInput(format!(
+            "unsupported CFD mode `{other}`; expected pipe, aero, or thermal"
+        ))),
+    }
+}
+
+/// Runs synchronous `calibr-mbd` rigid-body dynamics simulation on evaluated 3D bodies.
+///
+/// # Errors
+///
+/// Returns [`CalibrAxpError::InvalidInput`] if `eval` has no bodies or parameters are invalid,
+/// or solver errors from `calibr-mbd`.
+pub fn compute_mbd_for_eval(
+    eval: &calibr::features::PartEvaluation,
+    duration_s: Option<f64>,
+    gravity_m_s2: Option<f64>,
+) -> Result<Value, CalibrAxpError> {
+    let duration = duration_s.unwrap_or(0.5);
+    let gravity = gravity_m_s2.unwrap_or(9.806_65);
+    if !duration.is_finite() || duration <= 0.0 || duration > 60.0 {
+        return Err(CalibrAxpError::InvalidInput(
+            "duration_s must be finite and in (0, 60]".to_owned(),
+        ));
+    }
+    if !gravity.is_finite() {
+        return Err(CalibrAxpError::InvalidInput(
+            "gravity_m_s2 must be finite".to_owned(),
+        ));
+    }
+    if eval.bodies.is_empty() {
+        return Err(CalibrAxpError::InvalidInput(
+            "no evaluated 3D bodies available for MBD simulation".to_owned(),
+        ));
+    }
+
+    let mut bodies = Vec::with_capacity(eval.bodies.len());
+    let mut body_names = Vec::with_capacity(eval.bodies.len());
+    for body in eval.bodies.values() {
+        let mass_kg = body.mass.mass.max(1e-3);
+        let (bmin, bmax) = body.mass.bounding_box;
+        let lx = ((bmax[0] - bmin[0]).abs() / 1000.0).max(1e-3);
+        let ly = ((bmax[1] - bmin[1]).abs() / 1000.0).max(1e-3);
+        let lz = ((bmax[2] - bmin[2]).abs() / 1000.0).max(1e-3);
+        let ixx = (mass_kg / 12.0) * (ly * ly + lz * lz);
+        let iyy = (mass_kg / 12.0) * (lx * lx + lz * lz);
+        let izz = (mass_kg / 12.0) * (lx * lx + ly * ly);
+        let com_m = [
+            body.mass.centroid[0] / 1000.0,
+            body.mass.centroid[1] / 1000.0,
+            body.mass.centroid[2] / 1000.0,
+        ];
+        let pose = Se3::translation(com_m);
+        bodies.push(RigidBodySpec::new_diagonal(
+            body.name.clone(),
+            mass_kg,
+            [ixx.max(1e-6), iyy.max(1e-6), izz.max(1e-6)],
+            pose,
+        ));
+        body_names.push(body.name.clone());
+    }
+
+    let system = MbdSystem {
+        bodies,
+        joints: Vec::new(),
+        gravity_m_s2: [0.0, 0.0, -gravity.abs()],
+    };
+    let steps = 50_usize;
+    let dt_s = duration / (steps as f64);
+    let res = simulate_mbd(&system, dt_s, steps)?;
+
+    let mut peak_velocity_m_s = 0.0_f64;
+    for step in &res.steps {
+        for v in &step.linear_velocities_m_s {
+            let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if speed > peak_velocity_m_s {
+                peak_velocity_m_s = speed;
+            }
+        }
+    }
+
+    let final_poses: Vec<Value> = res
+        .steps
+        .last()
+        .map(|last| {
+            last.poses
+                .iter()
+                .enumerate()
+                .map(|(idx, pose)| {
+                    json!({
+                        "body": body_names.get(idx).cloned().unwrap_or_default(),
+                        "position_m": pose.trans,
+                        "rotation": pose.rot,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let contact_count = res
+        .steps
+        .last()
+        .map_or(0, |last| last.joint_reactions.len());
+
+    Ok(json!({
+        "body_count": body_names.len(),
+        "duration_s": duration,
+        "gravity_m_s2": gravity,
+        "steps": steps,
+        "final_poses": final_poses,
+        "peak_velocity_m_s": peak_velocity_m_s,
+        "contact_count": contact_count,
+        "max_energy_drift_j": res.max_energy_drift_j,
+    }))
+}
+
+/// Generates synchronous 2.5D contour roughing and 3-axis parallel surface finishing toolpaths
+/// on the first evaluated body, optionally writing Fanuc G-code to `output_path`.
+///
+/// # Errors
+///
+/// Returns [`CalibrAxpError::InvalidInput`] if `eval` has no bodies or parameters are invalid,
+/// or CAM/filesystem errors.
+pub fn compute_cam_for_eval(
+    eval: &calibr::features::PartEvaluation,
+    tool_diameter_mm: Option<f64>,
+    stepdown_mm: Option<f64>,
+    feed_mm_min: Option<f64>,
+    output_path: Option<&Path>,
+) -> Result<Value, CalibrAxpError> {
+    let tool_d = tool_diameter_mm.unwrap_or(6.0);
+    let stepdown = stepdown_mm.unwrap_or(2.0);
+    let feed = feed_mm_min.unwrap_or(800.0);
+    if !tool_d.is_finite() || tool_d <= 0.0 {
+        return Err(CalibrAxpError::InvalidInput(
+            "tool_diameter_mm must be finite and positive".to_owned(),
+        ));
+    }
+    if !stepdown.is_finite() || stepdown <= 0.0 {
+        return Err(CalibrAxpError::InvalidInput(
+            "stepdown_mm must be finite and positive".to_owned(),
+        ));
+    }
+    if !feed.is_finite() || feed <= 0.0 {
+        return Err(CalibrAxpError::InvalidInput(
+            "feed_mm_min must be finite and positive".to_owned(),
+        ));
+    }
+
+    let body_state = eval.bodies.values().next().ok_or_else(|| {
+        CalibrAxpError::InvalidInput(
+            "no evaluated 3D bodies available for CAM generation".to_owned(),
+        )
+    })?;
+
+    let (bmin, bmax) = body_state.mass.bounding_box;
+    let z_top = bmax[2];
+    let z_bottom = bmin[2].min(z_top - 0.5);
+    let safe_z = z_top + 10.0;
+    let profile_xy = vec![
+        [bmin[0], bmin[1]],
+        [bmax[0], bmin[1]],
+        [bmax[0], bmax[1]],
+        [bmin[0], bmax[1]],
+    ];
+
+    let flat_tool = ToolSpec::flat_endmill(
+        1,
+        tool_d,
+        (z_top - z_bottom).max(tool_d * 2.0),
+        12_000.0,
+        feed,
+        (feed * 0.35).max(100.0),
+    );
+    let contour_op = generate_contour_2d(
+        &flat_tool,
+        &Contour2dConfig {
+            name: "2.5D Outer Contour Roughing".to_owned(),
+            profile_xy,
+            side: ContourSide::Outer,
+            top_z_mm: z_top,
+            bottom_z_mm: z_bottom,
+            safe_z_mm: safe_z,
+            stepdown_mm: stepdown,
+            lead_radius_mm: (tool_d * 0.5).max(1.0),
+            stock_to_leave_mm: 0.2,
+        },
+    )?;
+
+    let surface = TriangleSurface::from_brep_solid(
+        &body_state.solid.model,
+        body_state.solid.solid,
+        TessellationLod::Fine,
+    )?;
+    let ball_tool = ToolSpec::ball_endmill(
+        2,
+        tool_d,
+        (z_top - z_bottom).max(tool_d * 2.0),
+        14_000.0,
+        feed,
+        (feed * 0.35).max(100.0),
+    );
+    let span_xy = (bmax[0] - bmin[0])
+        .abs()
+        .max((bmax[1] - bmin[1]).abs())
+        .max(1.0);
+    let stepover = (tool_d * 0.4).max(span_xy / 12.0).max(1.0);
+    let finish_op = generate_parallel_surface_finish(
+        &ball_tool,
+        &surface,
+        &ParallelFinishConfig {
+            name: "3-Axis Parallel Finish".to_owned(),
+            stepover_mm: stepover,
+            sample_step_mm: (span_xy / 16.0).max(1.0),
+            scan_angle_deg: 0.0,
+            safe_z_mm: safe_z,
+            stock_to_leave_mm: 0.0,
+            lead_angle_deg: 0.0,
+            tilt_angle_deg: 0.0,
+            five_axis_normal_follow: false,
+            min_z_mm: Some(z_bottom),
+        },
+    )?;
+
+    let stock = StockSpec::BoxStock {
+        min_mm: [bmin[0] - 2.0, bmin[1] - 2.0, z_bottom - 1.0],
+        max_mm: [bmax[0] + 2.0, bmax[1] + 2.0, z_top + 1.0],
+    };
+    let program = CamProgram {
+        program_number: 1001,
+        name: format!("CALIBR_{}", body_state.name),
+        wcs: WorkCoordinateSystem::default(),
+        stock,
+        operations: vec![contour_op, finish_op],
+    };
+
+    let (toolpath_length_mm, estimated_cycle_time_min) = compute_toolpath_metrics(&program);
+    let move_count = program.total_move_count();
+    let gcode = post_process_gcode(&program, PostDialect::Fanuc)?;
+    let summary = validate_gcode(&gcode)?;
+
+    if let Some(out_path) = output_path {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CalibrAxpError::Filesystem(format!(
+                    "failed to create directory `{}`: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::write(out_path, gcode.as_bytes()).map_err(|err| {
+            CalibrAxpError::Filesystem(format!(
+                "failed to write G-code `{}`: {err}",
+                out_path.display()
+            ))
+        })?;
+    }
+
+    Ok(json!({
+        "operation_count": program.operations.len(),
+        "move_count": move_count,
+        "toolpath_length_mm": toolpath_length_mm,
+        "estimated_cycle_time_min": estimated_cycle_time_min,
+        "gcode_line_count": summary.line_count,
+        "byte_len": gcode.len(),
+        "path": output_path.map(|p| p.display().to_string()),
+    }))
+}
+
 impl CadSessionEngine {
     /// Parses and evaluates a complete `.calibr` CST document.
     ///
@@ -665,157 +1090,19 @@ impl CadSessionEngine {
         inlet_velocity_m_s: Option<f64>,
         fluid: Option<&str>,
     ) -> Result<Value, CalibrAxpError> {
-        let mode_str = mode.unwrap_or("pipe").trim().to_ascii_lowercase();
-        let velocity = inlet_velocity_m_s.unwrap_or(2.0);
-        if !velocity.is_finite() || velocity <= 0.0 {
-            return Err(CalibrAxpError::InvalidInput(
-                "inlet_velocity_m_s must be finite and positive".to_owned(),
-            ));
-        }
-
-        let default_fluid = if mode_str == "aero" {
-            "air_20c"
-        } else {
-            "water_20c"
-        };
-        let fluid_raw = fluid.unwrap_or(default_fluid);
-        let fluid_slug = resolve_fluid_alias(fluid_raw);
-        let registry = MaterialRegistry::with_builtin_presets();
-        let fluid_mat = registry
-            .fluid_by_str(fluid_raw)
-            .or_else(|| registry.fluid_by_str(&fluid_slug))
-            .ok_or_else(|| {
-                let available: Vec<&str> = registry.fluids().keys().map(|k| k.as_str()).collect();
-                CalibrAxpError::InvalidInput(format!(
-                    "unknown fluid `{fluid_raw}`; available fluids: {}",
-                    available.join(", ")
-                ))
-            })?
-            .clone();
-
+        let mode_owned = mode.map(str::to_owned);
+        let fluid_owned = fluid.map(str::to_owned);
         let eval = {
             let guard = self.read_inner();
             guard.evaluation.clone()
         };
-        let (bmin, bmax) = active_model_bounds_mm(eval.as_deref());
-        let span_x_m = ((bmax[0] - bmin[0]).abs() / 1000.0).max(0.01);
-        let span_y_m = ((bmax[1] - bmin[1]).abs() / 1000.0).max(0.01);
-        let span_z_m = ((bmax[2] - bmin[2]).abs() / 1000.0).max(0.005);
-
-        tokio::task::spawn_blocking(move || -> Result<Value, CalibrAxpError> {
-            match mode_str.as_str() {
-                "pipe" => {
-                    let length_m = span_x_m.max(span_y_m).max(0.05);
-                    let diameter_m = span_y_m.min(span_z_m).max(0.005);
-                    let area_m2 = std::f64::consts::FRAC_PI_4 * diameter_m * diameter_m;
-                    let flow_m3_s = velocity * area_m2;
-                    let nu = fluid_mat.kinematic_viscosity_m2_s();
-                    let re = (velocity * diameter_m / nu).max(1.0);
-                    let roughness_m = 1.5e-5;
-                    let f = colebrook_white_friction_factor(re, roughness_m / diameter_m)?;
-
-                    let mut net = PipeNetwork::new();
-                    net.fluid_density_kg_m3 = fluid_mat.density_kg_m3;
-                    net.kinematic_viscosity_m2_s = nu;
-                    net.nodes.push(NetworkNode::FixedHead {
-                        head_m: 10.0,
-                        elevation_m: 0.0,
-                    });
-                    net.nodes.push(NetworkNode::Junction {
-                        elevation_m: 0.0,
-                        demand_m3_s: flow_m3_s,
-                    });
-                    net.pipes.push(PipeSegment {
-                        from: 0,
-                        to: 1,
-                        length_m,
-                        diameter_m,
-                        roughness_m,
-                        minor_loss_k: 0.5,
-                    });
-                    let sol = net.solve_steady(1e-9, 100)?;
-                    let p_in = sol.pressures_pa.first().copied().unwrap_or(0.0);
-                    let p_out = sol.pressures_pa.get(1).copied().unwrap_or(0.0);
-                    let pressure_drop_pa = (p_in - p_out).max(0.0);
-                    Ok(json!({
-                        "mode": "pipe",
-                        "fluid": fluid_mat.id.as_str(),
-                        "inlet_velocity_m_s": velocity,
-                        "pipe_length_m": length_m,
-                        "pipe_diameter_m": diameter_m,
-                        "flow_rate_m3_s": flow_m3_s,
-                        "reynolds_number": re,
-                        "friction_factor": f,
-                        "pressure_drop_pa": pressure_drop_pa,
-                        "iterations": sol.iterations,
-                    }))
-                }
-                "aero" => {
-                    let wing = WingPlanform {
-                        span_m: span_x_m.max(0.1),
-                        root_chord_m: span_y_m.max(0.05),
-                        tip_chord_m: (span_y_m * 0.8).max(0.04),
-                        sweep_deg: 5.0,
-                        dihedral_deg: 0.0,
-                        twist_deg: -1.0,
-                    };
-                    let vlm = solve_wing_vlm(&wing, 4.0, velocity, fluid_mat.density_kg_m3)?;
-                    let q_dyn = 0.5 * fluid_mat.density_kg_m3 * velocity * velocity;
-                    let drag_n = q_dyn * wing.reference_area_m2() * vlm.cd_induced;
-                    Ok(json!({
-                        "mode": "aero",
-                        "fluid": fluid_mat.id.as_str(),
-                        "inlet_velocity_m_s": velocity,
-                        "span_m": wing.span_m,
-                        "reference_area_m2": wing.reference_area_m2(),
-                        "cl": vlm.cl,
-                        "cd_induced": vlm.cd_induced,
-                        "cm_pitch": vlm.cm_pitch,
-                        "lift_n": vlm.lift_n,
-                        "drag_n": drag_n,
-                    }))
-                }
-                "thermal" => {
-                    let cfg = ThermalChannelConfig {
-                        dims: [8, 8, 4],
-                        viscosity: 0.1,
-                        thermal_diffusivity: 0.08,
-                        body_force: [(velocity * 1e-4).min(1e-3), 0.0, 0.0],
-                        t_bottom: 350.0,
-                        t_top: 300.0,
-                        n_steps: 40,
-                    };
-                    let res = solve_thermal_channel_lbm(cfg)?;
-                    let peak_temp_k = res
-                        .temperature
-                        .iter()
-                        .copied()
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let mean_temp_k = if res.temperature.is_empty() {
-                        0.0
-                    } else {
-                        res.temperature.iter().sum::<f64>() / (res.temperature.len() as f64)
-                    };
-                    let max_vel = res
-                        .velocity_x_profile
-                        .iter()
-                        .copied()
-                        .map(f64::abs)
-                        .fold(0.0_f64, f64::max);
-                    Ok(json!({
-                        "mode": "thermal",
-                        "fluid": fluid_mat.id.as_str(),
-                        "inlet_velocity_m_s": velocity,
-                        "peak_temperature_k": peak_temp_k,
-                        "mean_temperature_k": mean_temp_k,
-                        "max_velocity_lattice": max_vel,
-                        "steps_completed": res.steps_completed,
-                    }))
-                }
-                other => Err(CalibrAxpError::InvalidInput(format!(
-                    "unsupported CFD mode `{other}`; expected pipe, aero, or thermal"
-                ))),
-            }
+        tokio::task::spawn_blocking(move || {
+            compute_cfd_for_eval(
+                eval.as_deref(),
+                mode_owned.as_deref(),
+                inlet_velocity_m_s,
+                fluid_owned.as_deref(),
+            )
         })
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
@@ -827,19 +1114,6 @@ impl CadSessionEngine {
         duration_s: Option<f64>,
         gravity_m_s2: Option<f64>,
     ) -> Result<Value, CalibrAxpError> {
-        let duration = duration_s.unwrap_or(0.5);
-        let gravity = gravity_m_s2.unwrap_or(9.806_65);
-        if !duration.is_finite() || duration <= 0.0 || duration > 60.0 {
-            return Err(CalibrAxpError::InvalidInput(
-                "duration_s must be finite and in (0, 60]".to_owned(),
-            ));
-        }
-        if !gravity.is_finite() {
-            return Err(CalibrAxpError::InvalidInput(
-                "gravity_m_s2 must be finite".to_owned(),
-            ));
-        }
-
         let eval = {
             let guard = self.read_inner();
             guard.evaluation.clone().ok_or_else(|| {
@@ -848,94 +1122,9 @@ impl CadSessionEngine {
                 )
             })?
         };
-        if eval.bodies.is_empty() {
-            return Err(CalibrAxpError::InvalidInput(
-                "no evaluated 3D bodies available for MBD simulation".to_owned(),
-            ));
-        }
-
-        tokio::task::spawn_blocking(move || -> Result<Value, CalibrAxpError> {
-            let mut bodies = Vec::with_capacity(eval.bodies.len());
-            let mut body_names = Vec::with_capacity(eval.bodies.len());
-            for body in eval.bodies.values() {
-                let mass_kg = body.mass.mass.max(1e-3);
-                let (bmin, bmax) = body.mass.bounding_box;
-                let lx = ((bmax[0] - bmin[0]).abs() / 1000.0).max(1e-3);
-                let ly = ((bmax[1] - bmin[1]).abs() / 1000.0).max(1e-3);
-                let lz = ((bmax[2] - bmin[2]).abs() / 1000.0).max(1e-3);
-                let ixx = (mass_kg / 12.0) * (ly * ly + lz * lz);
-                let iyy = (mass_kg / 12.0) * (lx * lx + lz * lz);
-                let izz = (mass_kg / 12.0) * (lx * lx + ly * ly);
-                let com_m = [
-                    body.mass.centroid[0] / 1000.0,
-                    body.mass.centroid[1] / 1000.0,
-                    body.mass.centroid[2] / 1000.0,
-                ];
-                let pose = Se3::translation(com_m);
-                bodies.push(RigidBodySpec::new_diagonal(
-                    body.name.clone(),
-                    mass_kg,
-                    [ixx.max(1e-6), iyy.max(1e-6), izz.max(1e-6)],
-                    pose,
-                ));
-                body_names.push(body.name.clone());
-            }
-
-            let system = MbdSystem {
-                bodies,
-                joints: Vec::new(),
-                gravity_m_s2: [0.0, 0.0, -gravity.abs()],
-            };
-            let steps = 50_usize;
-            let dt_s = duration / (steps as f64);
-            let res = simulate_mbd(&system, dt_s, steps)?;
-
-            let mut peak_velocity_m_s = 0.0_f64;
-            for step in &res.steps {
-                for v in &step.linear_velocities_m_s {
-                    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                    if speed > peak_velocity_m_s {
-                        peak_velocity_m_s = speed;
-                    }
-                }
-            }
-
-            let final_poses: Vec<Value> = res
-                .steps
-                .last()
-                .map(|last| {
-                    last.poses
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, pose)| {
-                            json!({
-                                "body": body_names.get(idx).cloned().unwrap_or_default(),
-                                "position_m": pose.trans,
-                                "rotation": pose.rot,
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let contact_count = res
-                .steps
-                .last()
-                .map_or(0, |last| last.joint_reactions.len());
-
-            Ok(json!({
-                "body_count": body_names.len(),
-                "duration_s": duration,
-                "gravity_m_s2": gravity,
-                "steps": steps,
-                "final_poses": final_poses,
-                "peak_velocity_m_s": peak_velocity_m_s,
-                "contact_count": contact_count,
-                "max_energy_drift_j": res.max_energy_drift_j,
-            }))
-        })
-        .await
-        .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
+        tokio::task::spawn_blocking(move || compute_mbd_for_eval(&eval, duration_s, gravity_m_s2))
+            .await
+            .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?
     }
 
     /// Projects orthographic + isometric views using `calibr-draw`, attaches the
@@ -1118,156 +1307,23 @@ impl CadSessionEngine {
         feed_mm_min: Option<f64>,
         output_path: Option<&Path>,
     ) -> Result<Value, CalibrAxpError> {
-        let tool_d = tool_diameter_mm.unwrap_or(6.0);
-        let stepdown = stepdown_mm.unwrap_or(2.0);
-        let feed = feed_mm_min.unwrap_or(800.0);
-        if !tool_d.is_finite() || tool_d <= 0.0 {
-            return Err(CalibrAxpError::InvalidInput(
-                "tool_diameter_mm must be finite and positive".to_owned(),
-            ));
-        }
-        if !stepdown.is_finite() || stepdown <= 0.0 {
-            return Err(CalibrAxpError::InvalidInput(
-                "stepdown_mm must be finite and positive".to_owned(),
-            ));
-        }
-        if !feed.is_finite() || feed <= 0.0 {
-            return Err(CalibrAxpError::InvalidInput(
-                "feed_mm_min must be finite and positive".to_owned(),
-            ));
-        }
-
-        let body_state = {
+        let eval = {
             let guard = self.read_inner();
-            let eval = guard.evaluation.as_ref().ok_or_else(|| {
-                CalibrAxpError::InvalidInput(
-                    "no evaluated 3D bodies available for CAM generation".to_owned(),
-                )
-            })?;
-            eval.bodies.values().next().cloned().ok_or_else(|| {
+            guard.evaluation.clone().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available for CAM generation".to_owned(),
                 )
             })?
         };
-
         let path_opt = output_path.map(Path::to_path_buf);
-
-        tokio::task::spawn_blocking(move || -> Result<Value, CalibrAxpError> {
-            let (bmin, bmax) = body_state.mass.bounding_box;
-            let z_top = bmax[2];
-            let z_bottom = bmin[2].min(z_top - 0.5);
-            let safe_z = z_top + 10.0;
-            let profile_xy = vec![
-                [bmin[0], bmin[1]],
-                [bmax[0], bmin[1]],
-                [bmax[0], bmax[1]],
-                [bmin[0], bmax[1]],
-            ];
-
-            let flat_tool = ToolSpec::flat_endmill(
-                1,
-                tool_d,
-                (z_top - z_bottom).max(tool_d * 2.0),
-                12_000.0,
-                feed,
-                (feed * 0.35).max(100.0),
-            );
-            let contour_op = generate_contour_2d(
-                &flat_tool,
-                &Contour2dConfig {
-                    name: "2.5D Outer Contour Roughing".to_owned(),
-                    profile_xy,
-                    side: ContourSide::Outer,
-                    top_z_mm: z_top,
-                    bottom_z_mm: z_bottom,
-                    safe_z_mm: safe_z,
-                    stepdown_mm: stepdown,
-                    lead_radius_mm: (tool_d * 0.5).max(1.0),
-                    stock_to_leave_mm: 0.2,
-                },
-            )?;
-
-            let surface = TriangleSurface::from_brep_solid(
-                &body_state.solid.model,
-                body_state.solid.solid,
-                TessellationLod::Fine,
-            )?;
-            let ball_tool = ToolSpec::ball_endmill(
-                2,
-                tool_d,
-                (z_top - z_bottom).max(tool_d * 2.0),
-                14_000.0,
-                feed,
-                (feed * 0.35).max(100.0),
-            );
-            let span_xy = (bmax[0] - bmin[0])
-                .abs()
-                .max((bmax[1] - bmin[1]).abs())
-                .max(1.0);
-            let stepover = (tool_d * 0.4).max(span_xy / 12.0).max(1.0);
-            let finish_op = generate_parallel_surface_finish(
-                &ball_tool,
-                &surface,
-                &ParallelFinishConfig {
-                    name: "3-Axis Parallel Finish".to_owned(),
-                    stepover_mm: stepover,
-                    sample_step_mm: (span_xy / 16.0).max(1.0),
-                    scan_angle_deg: 0.0,
-                    safe_z_mm: safe_z,
-                    stock_to_leave_mm: 0.0,
-                    lead_angle_deg: 0.0,
-                    tilt_angle_deg: 0.0,
-                    five_axis_normal_follow: false,
-                    min_z_mm: Some(z_bottom),
-                },
-            )?;
-
-            let stock = StockSpec::BoxStock {
-                min_mm: [bmin[0] - 2.0, bmin[1] - 2.0, z_bottom - 1.0],
-                max_mm: [bmax[0] + 2.0, bmax[1] + 2.0, z_top + 1.0],
-            };
-            let program = CamProgram {
-                program_number: 1001,
-                name: format!("CALIBR_{}", body_state.name),
-                wcs: WorkCoordinateSystem::default(),
-                stock,
-                operations: vec![contour_op, finish_op],
-            };
-
-            let (toolpath_length_mm, estimated_cycle_time_min) = compute_toolpath_metrics(&program);
-            let move_count = program.total_move_count();
-            let gcode = post_process_gcode(&program, PostDialect::Fanuc)?;
-            let summary = validate_gcode(&gcode)?;
-
-            if let Some(ref out_path) = path_opt {
-                if let Some(parent) = out_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    std::fs::create_dir_all(parent).map_err(|err| {
-                        CalibrAxpError::Filesystem(format!(
-                            "failed to create directory `{}`: {err}",
-                            parent.display()
-                        ))
-                    })?;
-                }
-                std::fs::write(out_path, gcode.as_bytes()).map_err(|err| {
-                    CalibrAxpError::Filesystem(format!(
-                        "failed to write G-code `{}`: {err}",
-                        out_path.display()
-                    ))
-                })?;
-            }
-
-            Ok(json!({
-                "operation_count": program.operations.len(),
-                "move_count": move_count,
-                "toolpath_length_mm": toolpath_length_mm,
-                "estimated_cycle_time_min": estimated_cycle_time_min,
-                "gcode_line_count": summary.line_count,
-                "byte_len": gcode.len(),
-                "path": path_opt.as_ref().map(|p| p.display().to_string()),
-            }))
+        tokio::task::spawn_blocking(move || {
+            compute_cam_for_eval(
+                &eval,
+                tool_diameter_mm,
+                stepdown_mm,
+                feed_mm_min,
+                path_opt.as_deref(),
+            )
         })
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?

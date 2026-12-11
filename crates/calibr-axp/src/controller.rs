@@ -10,6 +10,21 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::activity::StudioAutomationState;
 
+/// Reference to a 2D sketch point by standalone point ID or segment endpoint/center handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SketchPointRef {
+    /// Owning sketch segment identifier when addressing a segment endpoint or center.
+    #[serde(default)]
+    pub segment_id: Option<u32>,
+    /// Standalone sketch point identifier.
+    #[serde(default)]
+    pub point_id: Option<u32>,
+    /// Segment point handle (`"start"`, `"end"`, or `"center"`).
+    #[serde(default)]
+    pub handle: Option<String>,
+}
+
 /// Exhaustive, serializable Studio GUI and modeling action protocol dispatched
 /// over AXP `calibr.ui.action` and desktop UI controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -425,6 +440,153 @@ pub enum StudioAction {
         #[serde(default)]
         face_index: Option<u32>,
     },
+    /// Starts or resets an interactive 2D sketch on a standard plane (`"xy"`, `"xz"`, `"yz"`),
+    /// `"selected_face"`, or an explicit `(body_id, face_index)` planar face.
+    SketchStart {
+        /// Optional plane name (`"xy"`, `"xz"`, `"yz"`, or `"selected_face"`).
+        #[serde(default)]
+        plane: Option<String>,
+        /// Optional target body identifier when sketching on a planar B-Rep face.
+        #[serde(default)]
+        body_id: Option<u64>,
+        /// Optional target face index when sketching on a planar B-Rep face.
+        #[serde(default)]
+        face_index: Option<u32>,
+    },
+    /// Adds a parametric geometric or dimensional constraint to the active 2D sketch and solves.
+    SketchAddConstraint {
+        /// Constraint kind (`"horizontal"`, `"vertical"`, `"coincident"`, `"tangent"`, `"equal"`, `"distance"`, `"radius"`).
+        kind: String,
+        /// Primary segment identifier (for `horizontal`, `vertical`, `tangent`, `equal`, `radius`).
+        #[serde(default)]
+        segment_a: Option<u32>,
+        /// Secondary segment identifier (for `tangent`, `equal`).
+        #[serde(default)]
+        segment_b: Option<u32>,
+        /// Primary point reference (for `coincident`, `distance`).
+        #[serde(default)]
+        point_a: Option<SketchPointRef>,
+        /// Secondary point reference (for `coincident`, `distance`).
+        #[serde(default)]
+        point_b: Option<SketchPointRef>,
+        /// Dimensional value in millimeters (for `distance`, `radius`).
+        #[serde(default)]
+        value_mm: Option<f64>,
+    },
+    /// Trims a sketch segment at the sub-span closest to `pick` (`[u, v]` mm).
+    SketchTrim {
+        /// Target segment identifier to trim.
+        segment_id: u32,
+        /// Pick point `[u, v]` in sketch plane millimeters.
+        pick: [f64; 2],
+    },
+    /// Creates parallel offset copies of `segment_ids` by `distance_mm`.
+    SketchOffset {
+        /// Segment identifiers to offset.
+        segment_ids: Vec<u32>,
+        /// Signed offset distance in millimeters.
+        distance_mm: f64,
+    },
+    /// Fillets the corner between two intersecting line segments with `radius_mm`.
+    SketchFillet {
+        /// First line segment identifier.
+        seg_a: u32,
+        /// Second line segment identifier.
+        seg_b: u32,
+        /// Positive fillet radius in millimeters.
+        radius_mm: f64,
+    },
+    /// Applies a 2D planar Boolean (`"union"`, `"cut"`, `"intersect"`) to closed sketch profiles.
+    SketchRegionBoolean {
+        /// Boolean operation kind (`"union"`, `"cut"`, `"intersect"`).
+        op: String,
+    },
+    /// Finishes (solves and stages profiles) or discards the active 2D sketch and returns to 3D Part mode.
+    SketchFinish {
+        /// When `true`, discards the active sketch instead of solving and staging profiles.
+        #[serde(default)]
+        discard: bool,
+    },
+    /// Inserts a new assembly component body into the active document.
+    AssemblyInsert,
+    /// Creates and solves an assembly mate between two parts (`coincident`, `concentric`, `distance`, `parallel`, `perpendicular`).
+    AssemblyAddMate {
+        /// First part name or numeric body ID (defaults to first instance).
+        #[serde(default)]
+        part_a: Option<String>,
+        /// Second part name or numeric body ID (defaults to second instance).
+        #[serde(default)]
+        part_b: Option<String>,
+        /// Mate kind (`"coincident"`, `"concentric"`, `"distance"`, `"parallel"`, `"perpendicular"`).
+        #[serde(default)]
+        mate_kind: Option<String>,
+        /// Optional offset distance in millimeters (for `"distance"` mates).
+        #[serde(default)]
+        offset_mm: Option<f64>,
+    },
+    /// Runs exact B-Rep clearance and volumetric interference checks across active assembly bodies.
+    AssemblyCheckInterference,
+    /// Drives a kinematic assembly joint to `target_value` (`rad` or `m`).
+    AssemblyStepJoint {
+        /// Kinematic joint identifier.
+        joint_id: u64,
+        /// Target joint value (`rad` for revolute/continuous, `m` for prismatic).
+        target_value: f64,
+    },
+    /// Rebuilds the live 2D HLR drawing sheet and optionally exports SVG/DXF/PDF.
+    DrawingGenerate {
+        /// Include a projected section view.
+        #[serde(default)]
+        include_section: bool,
+        /// Include projected dimension annotations (default `true`).
+        #[serde(default)]
+        include_dims: Option<bool>,
+        /// Show engineering title block (default `true`).
+        #[serde(default)]
+        show_title_block: Option<bool>,
+        /// Optional export format (`"svg"`, `"dxf"`, or `"pdf"`).
+        #[serde(default)]
+        export_format: Option<String>,
+        /// Optional confined output file path for export.
+        #[serde(default)]
+        export_path: Option<String>,
+    },
+    /// Generates 2.5D roughing and 3-axis parallel finishing CNC toolpaths and Fanuc G-code.
+    CamGenerate {
+        /// Optional cutter diameter in millimeters (default `6.0`).
+        #[serde(default)]
+        tool_diameter_mm: Option<f64>,
+        /// Optional axial stepdown in millimeters (default `2.0`).
+        #[serde(default)]
+        stepdown_mm: Option<f64>,
+        /// Optional cutting feedrate in mm/min (default `800.0`).
+        #[serde(default)]
+        feed_mm_min: Option<f64>,
+        /// Optional confined `.nc` G-code output file path.
+        #[serde(default)]
+        output_path: Option<String>,
+    },
+    /// Runs `cfdr` fluid dynamics analysis (`"pipe"`, `"aero"`, or `"thermal"`) on active model bounds.
+    SimRunCfd {
+        /// CFD solver mode (`"pipe"`, `"aero"`, or `"thermal"`).
+        #[serde(default)]
+        mode: Option<String>,
+        /// Positive inlet flow velocity in m/s (default `2.0`).
+        #[serde(default)]
+        inlet_velocity_m_s: Option<f64>,
+        /// Fluid preset slug or alias (for example `"water"` or `"air"`).
+        #[serde(default)]
+        fluid: Option<String>,
+    },
+    /// Runs `calibr-mbd` rigid-body dynamics simulation on active evaluated bodies.
+    SimRunMbd {
+        /// Simulation duration in seconds in `(0, 60]` (default `0.5`).
+        #[serde(default)]
+        duration_s: Option<f64>,
+        /// Gravitational acceleration magnitude in m/s^2 (default `9.80665`).
+        #[serde(default)]
+        gravity_m_s2: Option<f64>,
+    },
 }
 
 impl StudioAction {
@@ -528,6 +690,21 @@ impl StudioAction {
             Self::ClearSelection => "clear_selection",
             Self::SimSetFixedSupport { .. } => "sim_set_fixed_support",
             Self::SimSetLoad { .. } => "sim_set_load",
+            Self::SketchStart { .. } => "sketch_start",
+            Self::SketchAddConstraint { .. } => "sketch_add_constraint",
+            Self::SketchTrim { .. } => "sketch_trim",
+            Self::SketchOffset { .. } => "sketch_offset",
+            Self::SketchFillet { .. } => "sketch_fillet",
+            Self::SketchRegionBoolean { .. } => "sketch_region_boolean",
+            Self::SketchFinish { .. } => "sketch_finish",
+            Self::AssemblyInsert => "assembly_insert",
+            Self::AssemblyAddMate { .. } => "assembly_add_mate",
+            Self::AssemblyCheckInterference => "assembly_check_interference",
+            Self::AssemblyStepJoint { .. } => "assembly_step_joint",
+            Self::DrawingGenerate { .. } => "drawing_generate",
+            Self::CamGenerate { .. } => "cam_generate",
+            Self::SimRunCfd { .. } => "sim_run_cfd",
+            Self::SimRunMbd { .. } => "sim_run_mbd",
         }
     }
 }

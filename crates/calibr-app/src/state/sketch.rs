@@ -4,10 +4,14 @@ use cadr::brep::BooleanOp;
 use calibr::model::{EntityKindDto, LocalRoleDto, OriginFeatureDto, PersistentRefDto};
 use calibr::sketch::{
     IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef,
-    SketchPlane, SketchSegmentKind, SketchSolverConfig, analyze_sketch,
-    apply_profile_boolean_to_sketch, extract_profiles, fillet_corner, fit_scribble_nurbs,
-    offset_segments, project_brep_edge, snap_cursor_2d, solve_sketch, trim_segment,
+    SketchError, SketchPlane, SketchPointId, SketchSegmentId, SketchSegmentKind,
+    SketchSolverConfig, analyze_sketch, apply_profile_boolean_to_sketch, extract_profiles,
+    fillet_corner, fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d,
+    solve_sketch, trim_segment,
 };
+use calibr::view::StandardView;
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_axp::SketchPointRef;
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
@@ -779,4 +783,368 @@ impl StudioState {
         self.bump_sketch_revision();
         false
     }
+
+    /// Starts or resets an interactive 2D sketch on a standard plane (`"xy"`, `"xz"`, `"yz"`),
+    /// `"selected_face"`, or explicit `(body_id, face_index)` planar B-Rep face.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `plane` is unknown or selecting the target face fails.
+    pub fn sketch_start(
+        &mut self,
+        plane: Option<&str>,
+        body_face: Option<(u64, u32)>,
+    ) -> Result<(), AppError> {
+        if let Some((body_id, face_index)) = body_face {
+            self.select_face(body_id, face_index, false)?;
+            let _ = self.start_sketch_on_selected_face()?;
+            return Ok(());
+        }
+        let norm = plane.map(|s| s.trim().to_ascii_lowercase());
+        let (sketch_plane, view, label) = match norm.as_deref() {
+            None | Some("xy") => (SketchPlane::xy(), StandardView::Top, "XY"),
+            Some("xz") => (SketchPlane::xz(), StandardView::Front, "XZ"),
+            Some("yz") => (SketchPlane::yz(), StandardView::Right, "YZ"),
+            Some("selected_face") => {
+                let _ = self.start_sketch_on_selected_face()?;
+                return Ok(());
+            }
+            Some(other) => {
+                return Err(AppError::Cli(format!(
+                    "unknown sketch plane `{other}` (expected xy, xz, yz, or selected_face)"
+                )));
+            }
+        };
+        self.active_sketch = Some((Sketch2d::new(sketch_plane), IconCullConfig::default()));
+        self.workspace = WorkspaceMode::Sketch;
+        self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
+        self.sketch_scribble_points.clear();
+        self.snap_view(view);
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch started on {label} plane")));
+        Ok(())
+    }
+
+    /// Adds a parameterized geometric or dimensional constraint to the active 2D sketch,
+    /// solves via [`solve_sketch`], updates DOF, and returns total constraint count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists, entity references are invalid, or
+    /// constraint addition/solving fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sketch_add_constraint_spec(
+        &mut self,
+        kind: &str,
+        segment_a: Option<u32>,
+        segment_b: Option<u32>,
+        point_a: Option<&SketchPointRef>,
+        point_b: Option<&SketchPointRef>,
+        value_mm: Option<f64>,
+    ) -> Result<usize, AppError> {
+        let con_count = {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            let constraint = match kind.trim().to_ascii_lowercase().as_str() {
+                "horizontal" => {
+                    let sid = segment_a.ok_or_else(|| {
+                        AppError::Cli("horizontal constraint requires segment_a".to_owned())
+                    })?;
+                    let seg_id = SketchSegmentId(sid);
+                    let _ = sketch.get_segment(seg_id)?;
+                    SketchConstraint::Horizontal(seg_id)
+                }
+                "vertical" => {
+                    let sid = segment_a.ok_or_else(|| {
+                        AppError::Cli("vertical constraint requires segment_a".to_owned())
+                    })?;
+                    let seg_id = SketchSegmentId(sid);
+                    let _ = sketch.get_segment(seg_id)?;
+                    SketchConstraint::Vertical(seg_id)
+                }
+                "coincident" => {
+                    let ha = resolve_sketch_point_ref(sketch, point_a, "point_a")?;
+                    let hb = resolve_sketch_point_ref(sketch, point_b, "point_b")?;
+                    SketchConstraint::Coincident(ha, hb)
+                }
+                "tangent" => {
+                    let sa = segment_a.ok_or_else(|| {
+                        AppError::Cli("tangent constraint requires segment_a".to_owned())
+                    })?;
+                    let sb = segment_b.ok_or_else(|| {
+                        AppError::Cli("tangent constraint requires segment_b".to_owned())
+                    })?;
+                    let id_a = SketchSegmentId(sa);
+                    let id_b = SketchSegmentId(sb);
+                    let _ = sketch.get_segment(id_a)?;
+                    let _ = sketch.get_segment(id_b)?;
+                    SketchConstraint::Tangent(id_a, id_b)
+                }
+                "equal" => {
+                    let sa = segment_a.ok_or_else(|| {
+                        AppError::Cli("equal constraint requires segment_a".to_owned())
+                    })?;
+                    let sb = segment_b.ok_or_else(|| {
+                        AppError::Cli("equal constraint requires segment_b".to_owned())
+                    })?;
+                    let id_a = SketchSegmentId(sa);
+                    let id_b = SketchSegmentId(sb);
+                    let seg_a = sketch.get_segment(id_a)?;
+                    let seg_b = sketch.get_segment(id_b)?;
+                    if matches!(
+                        seg_a.kind,
+                        SketchSegmentKind::Circle { .. } | SketchSegmentKind::Arc { .. }
+                    ) && matches!(
+                        seg_b.kind,
+                        SketchSegmentKind::Circle { .. } | SketchSegmentKind::Arc { .. }
+                    ) {
+                        SketchConstraint::EqualRadius(id_a, id_b)
+                    } else {
+                        SketchConstraint::EqualLength(id_a, id_b)
+                    }
+                }
+                "distance" => {
+                    let ha = resolve_sketch_point_ref(sketch, point_a, "point_a")?;
+                    let hb = resolve_sketch_point_ref(sketch, point_b, "point_b")?;
+                    let val = value_mm.ok_or_else(|| {
+                        AppError::Cli("distance constraint requires value_mm".to_owned())
+                    })?;
+                    if !val.is_finite() || val <= 0.0 {
+                        return Err(AppError::Cli(
+                            "distance constraint value_mm must be finite and positive".to_owned(),
+                        ));
+                    }
+                    SketchConstraint::Distance(ha, hb, val)
+                }
+                "radius" => {
+                    let sa = segment_a.ok_or_else(|| {
+                        AppError::Cli("radius constraint requires segment_a".to_owned())
+                    })?;
+                    let val = value_mm.ok_or_else(|| {
+                        AppError::Cli("radius constraint requires value_mm".to_owned())
+                    })?;
+                    if !val.is_finite() || val <= 0.0 {
+                        return Err(AppError::Cli(
+                            "radius constraint value_mm must be finite and positive".to_owned(),
+                        ));
+                    }
+                    let id_a = SketchSegmentId(sa);
+                    let _ = sketch.get_segment(id_a)?;
+                    SketchConstraint::Radius(id_a, val)
+                }
+                other => {
+                    return Err(AppError::Cli(format!(
+                        "unsupported sketch constraint kind `{other}`"
+                    )));
+                }
+            };
+            let _ = sketch.add_constraint(constraint)?;
+            let cpu = CpuClient::new(CpuDevice::new());
+            let _ = solve_sketch::<CpuRuntime>(
+                sketch,
+                &cpu,
+                DType::F64,
+                &SketchSolverConfig::default(),
+            )?;
+            sketch.constraints.len()
+        };
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: added {kind} constraint & solved")));
+        Ok(con_count)
+    }
+
+    /// Trims `segment_id` at the sub-span closest to `pick` (`[u, v]` mm) via [`trim_segment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists, `pick` is non-finite, or trimming fails.
+    pub fn sketch_trim_at(&mut self, segment_id: u32, pick: [f64; 2]) -> Result<(), AppError> {
+        if !pick.iter().all(|v| v.is_finite()) {
+            return Err(AppError::Cli("SketchTrim pick must be finite".to_owned()));
+        }
+        {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            trim_segment(sketch, SketchSegmentId(segment_id), pick)?;
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: trimmed segment #{segment_id}")));
+        Ok(())
+    }
+
+    /// Offsets `segment_ids` by signed `distance_mm` via [`offset_segments`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists or offsetting fails.
+    pub fn sketch_offset_segments(
+        &mut self,
+        segment_ids: &[u32],
+        distance_mm: f64,
+    ) -> Result<usize, AppError> {
+        if segment_ids.is_empty() {
+            return Err(AppError::Cli(
+                "SketchOffset requires at least one segment_id".to_owned(),
+            ));
+        }
+        let added_len = {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            let ids: Vec<SketchSegmentId> =
+                segment_ids.iter().copied().map(SketchSegmentId).collect();
+            offset_segments(sketch, &ids, distance_mm)?.len()
+        };
+        self.refresh_sketch_dof();
+        self.toast = Some((
+            false,
+            format!("Sketch: offset {added_len} segments by {distance_mm:.1} mm"),
+        ));
+        Ok(added_len)
+    }
+
+    /// Fillets the corner between `seg_a` and `seg_b` with `radius_mm` via [`fillet_corner`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists or filleting fails.
+    pub fn sketch_fillet_corner(
+        &mut self,
+        seg_a: u32,
+        seg_b: u32,
+        radius_mm: f64,
+    ) -> Result<(), AppError> {
+        {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            let _ = fillet_corner(
+                sketch,
+                SketchSegmentId(seg_a),
+                SketchSegmentId(seg_b),
+                radius_mm,
+            )?;
+        }
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Sketch: 2D fillet R{radius_mm:.1} mm")));
+        Ok(())
+    }
+
+    /// Applies a 2D planar Boolean (`"union"`, `"cut"`, or `"intersect"`) to the active sketch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `op` is unknown or Boolean evaluation fails.
+    pub fn sketch_region_boolean_op(&mut self, op: &str) -> Result<usize, AppError> {
+        let bool_op = match op.trim().to_ascii_lowercase().as_str() {
+            "union" => BooleanOp::Union,
+            "cut" | "difference" => BooleanOp::Difference,
+            "intersect" | "intersection" => BooleanOp::Intersection,
+            other => {
+                return Err(AppError::Cli(format!(
+                    "unknown sketch region boolean op `{other}` (expected union, cut, or intersect)"
+                )));
+            }
+        };
+        self.apply_sketch_region_boolean(bool_op)
+    }
+
+    /// Finishes (solves and stages closed profiles) or discards the active 2D sketch and returns
+    /// to 3D `Part` workspace mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `discard` is `false` and no active sketch exists or solving fails.
+    pub fn sketch_finish(&mut self, discard: bool) -> Result<usize, AppError> {
+        if discard {
+            self.active_sketch = None;
+            self.active_tool = None;
+            self.sketch_draw_anchor = None;
+            self.sketch_hover_point = None;
+            self.sketch_scribble_points.clear();
+            self.sketch_dof_label.clear();
+            self.workspace = WorkspaceMode::Part;
+            self.snap_view(StandardView::Isometric);
+            self.bump_sketch_revision();
+            self.toast = Some((false, "Sketch discarded".to_owned()));
+            return Ok(0);
+        }
+        let profile_count = {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch to finish".to_owned(),
+                )));
+            };
+            if !sketch.constraints.is_empty() {
+                let cpu = CpuClient::new(CpuDevice::new());
+                let _ = solve_sketch::<CpuRuntime>(
+                    sketch,
+                    &cpu,
+                    DType::F64,
+                    &SketchSolverConfig::default(),
+                )?;
+            }
+            extract_profiles(sketch).map_or(0, |p| p.len())
+        };
+        self.active_tool = None;
+        self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
+        self.sketch_scribble_points.clear();
+        self.refresh_sketch_dof();
+        self.workspace = WorkspaceMode::Part;
+        self.snap_view(StandardView::Isometric);
+        self.toast = Some((
+            false,
+            format!("Sketch finished ({profile_count} closed profile(s) staged)"),
+        ));
+        Ok(profile_count)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_sketch_point_ref(
+    sketch: &Sketch2d,
+    pref: Option<&SketchPointRef>,
+    label: &str,
+) -> Result<PointHandle, AppError> {
+    let pref =
+        pref.ok_or_else(|| AppError::Cli(format!("sketch_add_constraint requires {label}")))?;
+    if let Some(pid) = pref.point_id {
+        let pt_id = SketchPointId(pid);
+        let _ = sketch.get_point(pt_id)?;
+        return Ok(PointHandle::Point(pt_id));
+    }
+    if let Some(sid) = pref.segment_id {
+        let seg_id = SketchSegmentId(sid);
+        let _ = sketch.get_segment(seg_id)?;
+        return match pref
+            .handle
+            .as_deref()
+            .unwrap_or("start")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "start" => Ok(PointHandle::SegmentStart(seg_id)),
+            "end" => Ok(PointHandle::SegmentEnd(seg_id)),
+            "center" => Ok(PointHandle::SegmentCenter(seg_id)),
+            other => Err(AppError::Cli(format!(
+                "unknown sketch point handle `{other}` (expected start, end, or center)"
+            ))),
+        };
+    }
+    Err(AppError::Cli(format!(
+        "{label} must specify point_id or segment_id"
+    )))
 }

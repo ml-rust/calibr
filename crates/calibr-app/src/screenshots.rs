@@ -1066,6 +1066,76 @@ mod tests {
             heights
         );
 
+        let mut state_125 = StudioState::blank();
+        state_125.ui_zoom_percent = 125;
+        let tab_ids = [
+            "workspace.part",
+            "workspace.surface",
+            "workspace.sketch",
+            "workspace.assembly",
+            "workspace.drawing",
+            "workspace.sheetmetal",
+            "workspace.sim",
+            "workspace.inspect",
+            "workspace.render",
+        ];
+        let mut wanted_125 = Vec::with_capacity(tab_ids.len() + 1);
+        wanted_125.extend_from_slice(&tab_ids);
+        wanted_125.push("status.ui-zoom");
+        let rects_125 = inspect_rendered_dom_rects(&state_125, 1280, 720, 1.0, &wanted_125)?;
+        for &tab_id in &tab_ids {
+            let Some(r) = rects_125.get(tab_id) else {
+                return Err(AppError::Cli(format!(
+                    "1280x720@125%: missing workspace tab '{tab_id}'"
+                )));
+            };
+            assert!(
+                r[0].is_finite()
+                    && r[1].is_finite()
+                    && r[2].is_finite()
+                    && r[3].is_finite()
+                    && r[2] > 0.0
+                    && r[3] > 0.0,
+                "1280x720@125%: expected positive finite rect for '{tab_id}', got {r:?}"
+            );
+            assert!(
+                r[0] + r[2] <= 1280.0 + 1.0,
+                "1280x720@125%: workspace tab '{tab_id}' overflowed 1280px width: {r:?}"
+            );
+        }
+        let Some(zoom_rect) = rects_125.get("status.ui-zoom") else {
+            return Err(AppError::Cli(
+                "1280x720@125%: missing 'status.ui-zoom'".to_owned(),
+            ));
+        };
+        assert!(
+            zoom_rect[2].is_finite()
+                && zoom_rect[3].is_finite()
+                && zoom_rect[2] > 0.0
+                && zoom_rect[3] >= 24.0,
+            "1280x720@125%: expected status.ui-zoom height >= 24.0, got {zoom_rect:?}"
+        );
+
+        let compact_wanted = ["status.ui-zoom", "workspace.part", "hud.fit"];
+        let rects_compact =
+            inspect_rendered_dom_rects(&state_125, 1024, 640, 1.0, &compact_wanted)?;
+        for &id in &compact_wanted {
+            let Some(r) = rects_compact.get(id) else {
+                return Err(AppError::Cli(format!(
+                    "1024x640@125%: missing semantic element '{id}'"
+                )));
+            };
+            assert!(
+                r[0].is_finite()
+                    && r[1].is_finite()
+                    && r[2].is_finite()
+                    && r[3].is_finite()
+                    && r[2] > 0.0
+                    && r[3] > 0.0,
+                "1024x640@125%: expected positive finite rect for '{id}', got {r:?}"
+            );
+        }
+
         Ok(())
     }
 }

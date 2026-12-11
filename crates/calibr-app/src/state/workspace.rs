@@ -207,28 +207,43 @@ pub struct LayoutMetrics {
     pub viewport_area_ratio: f64,
 }
 
+/// Scales a baseline `100%` logical-pixel chrome dimension by `ui_zoom_percent`.
+#[must_use]
+pub(crate) fn scale_chrome_px(px: u32, ui_zoom_percent: u16) -> u32 {
+    let normalized = crate::settings::normalize_ui_zoom_percent(ui_zoom_percent);
+    if normalized == 100 {
+        px
+    } else {
+        ((f64::from(px) * f64::from(normalized)) / 100.0)
+            .round()
+            .max(1.0) as u32
+    }
+}
+
 /// Computes deterministic CSS-matching [`LayoutMetrics`] for `state` at `width x height`.
 #[must_use]
 pub fn compute_layout(state: &StudioState, width: u32, height: u32) -> LayoutMetrics {
+    let row1_px = scale_chrome_px(TOP_BAR_ROW1_PX, state.ui_zoom_percent);
+    let row2_px = scale_chrome_px(TOOL_STRIP_ROW2_PX, state.ui_zoom_percent);
     let top_bar_px = if state.zen_mode {
-        TOP_BAR_ROW1_PX
+        row1_px
     } else {
-        TOP_BAR_ROW1_PX + TOOL_STRIP_ROW2_PX
+        row1_px + row2_px
     };
     let bottom_bar_px = if state.zen_mode {
         0
     } else {
-        STATUS_BAR_HEIGHT_PX
+        scale_chrome_px(STATUS_BAR_HEIGHT_PX, state.ui_zoom_percent)
     };
     let left_dock_px = if state.zen_mode || !state.left_dock_open {
         0
     } else {
-        LEFT_DOCK_WIDTH_PX
+        scale_chrome_px(LEFT_DOCK_WIDTH_PX, state.ui_zoom_percent)
     };
     let right_inspector_px = if state.zen_mode || !state.inspector.is_docked() {
         0
     } else {
-        RIGHT_INSPECTOR_WIDTH_PX
+        scale_chrome_px(RIGHT_INSPECTOR_WIDTH_PX, state.ui_zoom_percent)
     };
 
     let vp_w = width
@@ -632,5 +647,26 @@ pub struct InitialStudioState(pub Arc<StudioState>);
 impl PartialEq for InitialStudioState {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_layout_scales_chrome_with_ui_zoom_percent() {
+        let mut state = StudioState::blank();
+        state.ui_zoom_percent = 100;
+        let m100 = compute_layout(&state, 1280, 720);
+        assert_eq!(m100.top_bar_px, TOP_BAR_ROW1_PX + TOOL_STRIP_ROW2_PX);
+        assert_eq!(m100.left_dock_px, LEFT_DOCK_WIDTH_PX);
+        assert_eq!(m100.bottom_bar_px, STATUS_BAR_HEIGHT_PX);
+
+        state.ui_zoom_percent = 125;
+        let m125 = compute_layout(&state, 1280, 720);
+        assert_eq!(m125.top_bar_px, 93);
+        assert_eq!(m125.left_dock_px, 245);
+        assert_eq!(m125.bottom_bar_px, 35);
     }
 }

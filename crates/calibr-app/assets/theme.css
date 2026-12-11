@@ -158,7 +158,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
+  height: 2.4rem;
   padding: 0 6px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
@@ -183,7 +183,7 @@
 }
 
 .cmd-trigger {
-  width: 112px;
+  width: 11.2rem;
   justify-content: space-between;
   padding: 0 6px;
   flex-shrink: 0;
@@ -211,8 +211,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 2.2rem;
+  height: 2.2rem;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
@@ -237,7 +237,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  height: 2.6rem;
   padding: 0 8px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
@@ -329,8 +329,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 16px;
+  width: 1.4rem;
+  height: 1.6rem;
   padding: 0;
   border: none;
   background-color: transparent;
@@ -464,8 +464,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 17px;
-  height: 17px;
+  width: 1.7rem;
+  height: 1.7rem;
   padding: 0;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
@@ -539,7 +539,7 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  height: 32px;
+  height: 3.2rem;
   padding: 0 8px;
   border-bottom: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
@@ -649,7 +649,7 @@
 
 .explode-action-btn {
   flex: 1;
-  height: 26px;
+  height: 2.6rem;
   padding: 0 6px;
   font-size: 1.2rem;
   white-space: nowrap;
@@ -721,7 +721,7 @@
 }
 
 .explode-slider-tick {
-  height: 18px;
+  height: 1.8rem;
   padding: 0;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
@@ -815,8 +815,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 1.6rem;
+  height: 1.6rem;
   padding: 0;
   border: none;
   border-radius: 3px;
@@ -846,8 +846,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 1.6rem;
+  height: 1.6rem;
   padding: 0;
   border-radius: 3px;
   border: 1px solid var(--border-subtle);
@@ -966,7 +966,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
+  height: 2.6rem;
   padding: 0 9px;
   border-radius: var(--radius-sm);
   background-color: var(--bg-hud);
@@ -1004,7 +1004,7 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  height: 24px;
+  height: 2.4rem;
   padding: 0 8px;
   border-radius: var(--radius-xs);
   border: none;
@@ -1247,7 +1247,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 20px;
+  height: 2rem;
   padding: 0 5px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
@@ -1299,7 +1299,7 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 28px;
+  height: 2.8rem;
   padding: 0 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--accent-border);
@@ -1319,7 +1319,7 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 28px;
+  height: 2.8rem;
   padding: 0 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
@@ -1340,7 +1340,7 @@
   flex: 1;
   min-width: 0;
   width: auto;
-  height: 20px;
+  height: 2rem;
   padding: 0 5px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
@@ -1381,7 +1381,7 @@
 .context-menu-item {
   display: flex;
   align-items: center;
-  height: 26px;
+  height: 2.6rem;
   padding: 0 10px;
   border: none;
   border-radius: var(--radius-xs);
@@ -1477,7 +1477,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 22px;
+  height: 2.2rem;
   padding: 0 5px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
@@ -1901,8 +1901,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 2.4rem;
+  height: 2.4rem;
   padding: 0;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
@@ -2094,8 +2094,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 14px;
-  height: 14px;
+  width: 1.4rem;
+  height: 1.4rem;
   padding: 0;
   border: none;
   border-radius: var(--radius-pill);
@@ -2607,8 +2607,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 2.2rem;
+  height: 2.2rem;
   padding: 0;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);

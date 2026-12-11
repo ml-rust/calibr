@@ -258,6 +258,16 @@ fn build_overlay_scene(
     }
     let scale = sanitize_scale(f64::from(dpi_scale)) as f32;
     let scale_strokes = (scale - 1.0).abs() > 1e-4;
+    let scale_prim = |prim: &mut OverlayPrimitive| match prim {
+        OverlayPrimitive::Circle { radius, width, .. } => {
+            *radius *= scale;
+            *width *= scale;
+        }
+        OverlayPrimitive::Line { width, .. } | OverlayPrimitive::Polyline { width, .. } => {
+            *width *= scale;
+        }
+        _ => {}
+    };
     let mut combined = OverlayScene::new();
 
     if let Some((sketch, icon_cfg)) = &snap.active_sketch
@@ -275,11 +285,7 @@ fn build_overlay_scene(
         combined.primitives.extend(sk_ov.primitives);
         if scale_strokes {
             for prim in combined.primitives.iter_mut().skip(before) {
-                match prim {
-                    OverlayPrimitive::Circle { radius, .. } => *radius *= scale,
-                    OverlayPrimitive::Line { width, .. } => *width *= scale,
-                    _ => {}
-                }
+                scale_prim(prim);
             }
         }
     }
@@ -294,11 +300,7 @@ fn build_overlay_scene(
                 *label = format!("Min Gap: {label}");
             }
             if scale_strokes {
-                match prim {
-                    OverlayPrimitive::Circle { radius, .. } => *radius *= scale,
-                    OverlayPrimitive::Line { width, .. } => *width *= scale,
-                    _ => {}
-                }
+                scale_prim(prim);
             }
         }
     }

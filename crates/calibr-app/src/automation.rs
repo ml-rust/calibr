@@ -16,8 +16,9 @@ use calibr_axp::{
 use crate::components::tool_strip::active_tool_groups;
 use crate::error::AppError;
 use crate::state::{
-    CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, StudioState, TOOL_STRIP_ROW2_PX,
-    TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout, shared_axp_tokio_rt,
+    CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, StudioState,
+    TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout, scale_chrome_px,
+    shared_axp_tokio_rt,
 };
 
 /// Local AXP run-directory application slug used for manifest publication and discovery.
@@ -268,6 +269,10 @@ pub fn compute_ui_tree(
     let vp_y = layout.viewport_rect[1] as f32;
     let vp_w = layout.viewport_rect[2] as f32;
     let vp_h = layout.viewport_rect[3] as f32;
+    let row1_h = scale_chrome_px(TOP_BAR_ROW1_PX, state.ui_zoom_percent) as f32;
+    let row2_h = scale_chrome_px(TOOL_STRIP_ROW2_PX, state.ui_zoom_percent) as f32;
+    let status_h = scale_chrome_px(STATUS_BAR_HEIGHT_PX, state.ui_zoom_percent) as f32;
+    let right_w = scale_chrome_px(RIGHT_INSPECTOR_WIDTH_PX, state.ui_zoom_percent) as f32;
 
     let mut elements = Vec::with_capacity(24);
     let in_workspace = !state.show_start_hub;
@@ -323,7 +328,7 @@ pub fn compute_ui_tree(
         let total_w: f32 = tab_specs.iter().map(|(_, _, w)| *w).sum::<f32>() + tab_gap * 8.0;
         let mut cursor_x = ((win_w - total_w) * 0.5).max(220.0);
         let tab_h = 26.0;
-        let tab_y = ((TOP_BAR_ROW1_PX as f32) - tab_h) * 0.5;
+        let tab_y = (row1_h - tab_h) * 0.5;
         for (id, _mode, w) in tab_specs {
             elements.push(UiElementRect {
                 id: id.to_owned(),
@@ -340,7 +345,7 @@ pub fn compute_ui_tree(
     {
         let btn_w = 74.0;
         let btn_h = 26.0;
-        let btn_y = ((TOP_BAR_ROW1_PX as f32) - btn_h) * 0.5;
+        let btn_y = (row1_h - btn_h) * 0.5;
         // 4 right-side icon buttons (Undo, Redo, Zen, Theme) + gaps + right padding ~ 138px
         let btn_x = (win_w - 138.0 - btn_w).max(0.0);
         elements.push(UiElementRect {
@@ -359,8 +364,8 @@ pub fn compute_ui_tree(
             state.workspace,
             !state.mesh_bodies.is_empty(),
         );
-        let row2_y = (TOP_BAR_ROW1_PX as f32) + 4.0;
-        let btn_h = ((TOOL_STRIP_ROW2_PX as f32) - 8.0).max(16.0);
+        let row2_y = row1_h + 4.0;
+        let btn_h = (row2_h - 8.0).max(16.0);
         let mut cursor_x = 12.0_f32;
         for (g_idx, group) in groups.iter().enumerate() {
             if g_idx > 0 {
@@ -420,7 +425,7 @@ pub fn compute_ui_tree(
     // 4b. FeatureBuilder right-inspector Apply / Cancel controls
     if matches!(state.inspector, InspectorPanel::FeatureBuilder(_)) {
         let fb_visible = in_workspace && !state.zen_mode;
-        let insp_w = RIGHT_INSPECTOR_WIDTH_PX as f32;
+        let insp_w = right_w;
         let insp_x = (win_w - insp_w).max(0.0);
         let btn_h = 26.0_f32;
         let btn_y = (vp_y + 240.0).min((vp_y + vp_h - btn_h - 12.0).max(vp_y + 40.0));
@@ -519,9 +524,9 @@ pub fn compute_ui_tree(
         rect_physical: resolve_rect("viewport.canvas", vp_x, vp_y, vp_w, vp_h),
     });
 
-    // 7. Bottom Status Bar interactive toggles (`status.osnap`, `status.ortho`, `status.nav-preset`)
+    // 7. Bottom Status Bar interactive toggles (`status.osnap`, `status.ortho`, `status.nav-preset`, `status.ui-zoom`)
     if !state.zen_mode && in_workspace {
-        let status_y = (win_h - 26.0).max(0.0);
+        let status_y = (win_h - (status_h - 2.0)).max(0.0);
         elements.push(UiElementRect {
             id: "status.osnap".to_owned(),
             role: "button".to_owned(),
@@ -546,6 +551,19 @@ pub fn compute_ui_tree(
                 (win_w - 220.0).max(320.0),
                 status_y,
                 104.0,
+                22.0,
+            ),
+        });
+        elements.push(UiElementRect {
+            id: "status.ui-zoom".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "status.ui-zoom",
+                (win_w - 110.0).max(430.0),
+                status_y,
+                88.0,
                 22.0,
             ),
         });

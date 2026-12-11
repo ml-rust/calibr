@@ -2,12 +2,12 @@
 
 use std::sync::{Arc, OnceLock};
 
-#[cfg(not(target_arch = "wasm32"))]
-use calibr_app::settings::UserSettings;
 use calibr_app::settings::{
     ASSISTANT_WINDOW_MIN_HEIGHT, ASSISTANT_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
     MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_app::settings::{DEFAULT_UI_ZOOM_PERCENT, UserSettings};
 use calibr_app::{
     DetachedAssistantRoot, InitialStudioState, StudioRoot, StudioState, build_bundled_font_ctx,
 };
@@ -35,6 +35,7 @@ fn InteractiveLaunchApp() -> Element {
             if let Some(bus) = SHARED_ACTIVITY_BUS.get() {
                 s.activity_bus = Arc::clone(bus);
                 s.automation_enabled = true;
+                s.ui_zoom_percent = DEFAULT_UI_ZOOM_PERCENT;
                 s.sync_automation();
             }
         }

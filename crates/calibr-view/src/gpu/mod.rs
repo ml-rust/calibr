@@ -26,6 +26,6 @@ pub use pipeline::{
 };
 pub use types::{
     GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d, GpuSectionCapVertex,
-    GpuVertex, build_overlay_2d_geometry, build_scene_overlays_gpu,
-    build_scene_overlays_gpu_with_rte, build_section_cap_geometry,
+    GpuVertex, build_overlay_2d_geometry, build_overlay_2d_geometry_scaled,
+    build_scene_overlays_gpu, build_scene_overlays_gpu_with_rte, build_section_cap_geometry,
 };

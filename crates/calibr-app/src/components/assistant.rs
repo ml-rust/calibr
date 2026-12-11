@@ -136,18 +136,7 @@ pub fn DetachedAssistantRoot(props: DetachedAssistantProps) -> Element {
         ThemeMode::Light => "light",
     };
 
-    let ui_zoom_percent = use_hook(|| {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            crate::settings::UserSettings::load_default()
-                .studio
-                .ui_zoom_percent
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            crate::settings::DEFAULT_UI_ZOOM_PERCENT
-        }
-    });
+    let ui_zoom_percent = state.read().ui_zoom_percent;
     let ui_zoom_css = crate::settings::ui_zoom_root_font_size_css(ui_zoom_percent);
     let font_override = crate::screenshots::font_override_css();
 

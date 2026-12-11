@@ -238,6 +238,30 @@ pub fn compute_ui_tree(
             (lh * safe_scale).round().max(1.0) as i32,
         ]
     };
+    let live_rects: std::collections::BTreeMap<String, [f32; 4]> = state
+        .live_dom_rects
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let resolve_rect = |id: &str,
+                        fallback_lx: f32,
+                        fallback_ly: f32,
+                        fallback_lw: f32,
+                        fallback_lh: f32|
+     -> [i32; 4] {
+        if let Some(&[mx, my, mw, mh]) = live_rects.get(id)
+            && mx.is_finite()
+            && my.is_finite()
+            && mw.is_finite()
+            && mh.is_finite()
+            && mw > 0.5
+            && mh > 0.5
+        {
+            to_phys_rect(mx, my, mw, mh)
+        } else {
+            to_phys_rect(fallback_lx, fallback_ly, fallback_lw, fallback_lh)
+        }
+    };
 
     let layout = compute_layout(state, win_w.round() as u32, win_h.round() as u32);
     let vp_x = layout.viewport_rect[0] as f32;
@@ -277,7 +301,7 @@ pub fn compute_ui_tree(
                 role: "button".to_owned(),
                 enabled: state.show_start_hub,
                 visible: state.show_start_hub,
-                rect_physical: to_phys_rect(cx, cards_y, card_w, card_h),
+                rect_physical: resolve_rect(id, cx, cards_y, card_w, card_h),
             });
         }
     }
@@ -306,7 +330,7 @@ pub fn compute_ui_tree(
                 role: "tab".to_owned(),
                 enabled: in_workspace,
                 visible: in_workspace,
-                rect_physical: to_phys_rect(cursor_x, tab_y, w, tab_h),
+                rect_physical: resolve_rect(id, cursor_x, tab_y, w, tab_h),
             });
             cursor_x += w + tab_gap;
         }
@@ -324,7 +348,7 @@ pub fn compute_ui_tree(
             role: "button".to_owned(),
             enabled: in_workspace,
             visible: in_workspace,
-            rect_physical: to_phys_rect(btn_x, btn_y, btn_w, btn_h),
+            rect_physical: resolve_rect("assistant.toggle", btn_x, btn_y, btn_w, btn_h),
         });
     }
 
@@ -346,12 +370,14 @@ pub fn compute_ui_tree(
                 let btn_w =
                     (34.0 + (tool.label.len() as f32) * 6.8 + if tool.flyout { 12.0 } else { 0.0 })
                         .max(48.0);
+                let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
+                let rect_physical = resolve_rect(&tool_id, cursor_x, row2_y, btn_w, btn_h);
                 elements.push(UiElementRect {
-                    id: format!("tool.{}", ui_semantic_slug(tool.label)),
+                    id: tool_id,
                     role: "button".to_owned(),
                     enabled: true,
                     visible: true,
-                    rect_physical: to_phys_rect(cursor_x, row2_y, btn_w, btn_h),
+                    rect_physical,
                 });
                 cursor_x += btn_w + 4.0;
             }
@@ -386,7 +412,7 @@ pub fn compute_ui_tree(
                 role: "button".to_owned(),
                 enabled: in_workspace,
                 visible: in_workspace,
-                rect_physical: to_phys_rect(x, hud_y, w, hud_h),
+                rect_physical: resolve_rect(id, x, hud_y, w, hud_h),
             });
         }
     }
@@ -407,14 +433,14 @@ pub fn compute_ui_tree(
             role: "button".to_owned(),
             enabled: fb_visible,
             visible: fb_visible,
-            rect_physical: to_phys_rect(cancel_x, btn_y, cancel_w, btn_h),
+            rect_physical: resolve_rect("feature.close", cancel_x, btn_y, cancel_w, btn_h),
         });
         elements.push(UiElementRect {
             id: "feature.apply".to_owned(),
             role: "button".to_owned(),
             enabled: fb_visible,
             visible: fb_visible,
-            rect_physical: to_phys_rect(apply_x, btn_y, apply_w, btn_h),
+            rect_physical: resolve_rect("feature.apply", apply_x, btn_y, apply_w, btn_h),
         });
     }
 
@@ -439,14 +465,20 @@ pub fn compute_ui_tree(
         role: "tab".to_owned(),
         enabled: assistant_visible,
         visible: assistant_visible,
-        rect_physical: to_phys_rect(pop_x + 96.0, pop_y + 8.0, 46.0, 24.0),
+        rect_physical: resolve_rect("assistant.tab.chat", pop_x + 96.0, pop_y + 8.0, 46.0, 24.0),
     });
     elements.push(UiElementRect {
         id: "assistant.tab.settings".to_owned(),
         role: "tab".to_owned(),
         enabled: assistant_visible,
         visible: assistant_visible,
-        rect_physical: to_phys_rect(pop_x + 216.0, pop_y + 8.0, 60.0, 24.0),
+        rect_physical: resolve_rect(
+            "assistant.tab.settings",
+            pop_x + 216.0,
+            pop_y + 8.0,
+            60.0,
+            24.0,
+        ),
     });
 
     // Multi-line composer textarea & Send button at bottom of popup
@@ -456,7 +488,8 @@ pub fn compute_ui_tree(
         role: "textbox".to_owned(),
         enabled: chat_visible,
         visible: chat_visible,
-        rect_physical: to_phys_rect(
+        rect_physical: resolve_rect(
+            "assistant.input",
             pop_x + 12.0,
             composer_top + 10.0,
             (pop_w - 24.0).max(40.0),
@@ -468,7 +501,8 @@ pub fn compute_ui_tree(
         role: "button".to_owned(),
         enabled: chat_visible && !state.copilot.is_running,
         visible: chat_visible,
-        rect_physical: to_phys_rect(
+        rect_physical: resolve_rect(
+            "assistant.send",
             (pop_x + pop_w - 72.0).max(pop_x + 12.0),
             (pop_y + pop_h - 42.0).max(pop_y + 44.0),
             54.0,
@@ -482,7 +516,7 @@ pub fn compute_ui_tree(
         role: "canvas".to_owned(),
         enabled: in_workspace,
         visible: in_workspace,
-        rect_physical: to_phys_rect(vp_x, vp_y, vp_w, vp_h),
+        rect_physical: resolve_rect("viewport.canvas", vp_x, vp_y, vp_w, vp_h),
     });
 
     let (safe_lx, safe_ly) = if assistant_visible {
@@ -675,6 +709,28 @@ mod tests {
             !zen_tree.elements.iter().any(|e| e.id.starts_with("tool.")),
             "Row 2 toolbar buttons should not be emitted in Zen mode"
         );
+    }
+
+    #[test]
+    fn compute_ui_tree_prefers_measured_live_dom_rects_over_synthetic_fallback() {
+        let state = StudioState::blank();
+        if let Ok(mut rects) = state.live_dom_rects.lock() {
+            rects.insert("workspace.drawing".to_owned(), [712.0, 6.0, 82.0, 26.0]);
+        }
+        let tree = compute_ui_tree(&state, (100, 50), (1440, 900), 1.5);
+        let drawing = tree.elements.iter().find(|e| e.id == "workspace.drawing");
+        assert!(drawing.is_some());
+        if let Some(el) = drawing {
+            assert_eq!(
+                el.rect_physical,
+                [
+                    100 + (712.0_f32 * 1.5).round() as i32,
+                    50 + (6.0_f32 * 1.5).round() as i32,
+                    (82.0_f32 * 1.5).round() as i32,
+                    (26.0_f32 * 1.5).round() as i32,
+                ]
+            );
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::components::ergo_panel::ErgoPanel;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::state::{
     FeatureBuilderKind, InspectorPanel, SimSetupState, SimStudyKind, StudioState,
     explode_axis_from_label, explode_axis_label,
@@ -27,6 +28,7 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
     let mut slider_dragging = use_signal(|| false);
     let (
         panel,
@@ -94,6 +96,9 @@ pub fn Inspector() -> Element {
                 button {
                     id: "inspector.close",
                     class: "icon-btn",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "inspector.close", evt.data());
+                    },
                     title: "Close Inspector",
                     onclick: move |_| {
                         let mut app = state.write();
@@ -379,6 +384,14 @@ pub fn Inspector() -> Element {
                                     button {
                                         id: "feature.close",
                                         class: "secondary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "feature.close",
+                                                evt.data(),
+                                            );
+                                        },
                                         onclick: move |_| {
                                             let mut app = state.write();
                                             let _ = app.dispatch_human_action(
@@ -391,6 +404,14 @@ pub fn Inspector() -> Element {
                                     button {
                                         id: "feature.apply",
                                         class: "primary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "feature.apply",
+                                                evt.data(),
+                                            );
+                                        },
                                         onclick: move |_| {
                                             let mut app = state.write();
                                             if let Err(err) = app.dispatch_human_action(

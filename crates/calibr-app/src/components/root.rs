@@ -1,5 +1,7 @@
 //! Root Calibr Studio Dioxus Native shell (`RootApp` + props-driven `StudioRoot` + headless-safe `GlobalShortcutsHost`).
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use calibr::view::ThemeMode;
@@ -49,6 +51,80 @@ fn take_live_action_receiver() -> Option<calibr_axp::LiveActionReceiver> {
     guard.take()
 }
 
+/// Live registry of mounted Blitz DOM element handles keyed by semantic UI element ID.
+#[derive(Clone, Copy)]
+pub struct LiveMountedNodes {
+    /// Semantic ID -> mounted Blitz DOM element handle map.
+    pub nodes: CopyValue<BTreeMap<String, Rc<MountedData>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rect_differs(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() > 0.5
+        || (a[1] - b[1]).abs() > 0.5
+        || (a[2] - b[2]).abs() > 0.5
+        || (a[3] - b[3]).abs() > 0.5
+}
+
+/// Registers a mounted Blitz DOM node under `id` and refreshes its measured logical client rect
+/// inside [`StudioState::live_dom_rects`] when automation is enabled.
+pub fn register_mounted_node(
+    mut mounted_nodes: LiveMountedNodes,
+    state: Signal<StudioState>,
+    id: impl Into<String>,
+    data: Rc<MountedData>,
+) {
+    let key = id.into();
+    mounted_nodes
+        .nodes
+        .write()
+        .insert(key.clone(), data.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (automation_enabled, rects_arc) = {
+            let app = state.peek();
+            (app.automation_enabled, app.live_dom_rects.clone())
+        };
+        if !automation_enabled {
+            return;
+        }
+        dioxus_native::prelude::spawn(async move {
+            if let Ok(rect) = data.get_client_rect().await {
+                let measured = [
+                    rect.origin.x as f32,
+                    rect.origin.y as f32,
+                    rect.size.width as f32,
+                    rect.size.height as f32,
+                ];
+                if measured[0].is_finite()
+                    && measured[1].is_finite()
+                    && measured[2].is_finite()
+                    && measured[3].is_finite()
+                    && measured[2] > 0.5
+                    && measured[3] > 0.5
+                {
+                    let changed = if let Ok(mut guard) = rects_arc.lock() {
+                        let differs = guard
+                            .get(&key)
+                            .is_none_or(|prev| rect_differs(*prev, measured));
+                        if differs {
+                            guard.insert(key, measured);
+                        }
+                        differs
+                    } else {
+                        false
+                    };
+                    if changed {
+                        state.peek().sync_automation();
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = state;
+}
+
 /// Props for [`StudioRoot`], enabling deterministic headless screenshot capture from any [`StudioState`].
 #[derive(Props, Clone, PartialEq)]
 pub struct StudioRootProps {
@@ -91,6 +167,98 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
+    });
+    let mounted_nodes = use_context_provider(|| LiveMountedNodes {
+        nodes: CopyValue::new(BTreeMap::new()),
+    });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use_effect(move || {
+        if !has_window {
+            return;
+        }
+        let (automation_enabled, rects_arc) = {
+            let app = state.read();
+            let _layout_trigger = (
+                app.doc_title.len(),
+                app.workspace,
+                app.active_profile,
+                app.show_start_hub,
+                std::mem::discriminant(&app.inspector),
+                app.zen_mode,
+                app.left_dock_open,
+                app.viewport_size,
+                app.scene_revision,
+            );
+            (app.automation_enabled, app.live_dom_rects.clone())
+        };
+        if !automation_enabled {
+            return;
+        }
+        let mut nodes_cv = mounted_nodes.nodes;
+        dioxus_native::prelude::spawn(async move {
+            let snapshot: Vec<(String, Rc<MountedData>)> = nodes_cv
+                .read()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if snapshot.is_empty() {
+                return;
+            }
+            let mut stale_keys: Vec<String> = Vec::new();
+            let mut measured_entries: Vec<(String, [f32; 4])> = Vec::with_capacity(snapshot.len());
+            for (id, handle) in snapshot {
+                match handle.get_client_rect().await {
+                    Ok(rect) => {
+                        let r = [
+                            rect.origin.x as f32,
+                            rect.origin.y as f32,
+                            rect.size.width as f32,
+                            rect.size.height as f32,
+                        ];
+                        if r[0].is_finite()
+                            && r[1].is_finite()
+                            && r[2].is_finite()
+                            && r[3].is_finite()
+                            && r[2] > 0.5
+                            && r[3] > 0.5
+                        {
+                            measured_entries.push((id, r));
+                        }
+                    }
+                    Err(_) => {
+                        stale_keys.push(id);
+                    }
+                }
+            }
+            if !stale_keys.is_empty() {
+                let mut map = nodes_cv.write();
+                for key in &stale_keys {
+                    map.remove(key);
+                }
+            }
+            let changed = if let Ok(mut guard) = rects_arc.lock() {
+                let mut any_changed = false;
+                for key in &stale_keys {
+                    if guard.remove(key).is_some() {
+                        any_changed = true;
+                    }
+                }
+                for (id, rect) in measured_entries {
+                    let differs = guard.get(&id).is_none_or(|prev| rect_differs(*prev, rect));
+                    if differs {
+                        guard.insert(id, rect);
+                        any_changed = true;
+                    }
+                }
+                any_changed
+            } else {
+                false
+            };
+            if changed {
+                state.peek().sync_automation();
+            }
+        });
     });
 
     #[cfg(not(target_arch = "wasm32"))]

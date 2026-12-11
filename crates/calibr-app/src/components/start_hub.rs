@@ -6,6 +6,7 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::viewport::dispatch_open_file;
 use crate::state::{
     FilePromptMode, FilePromptState, StudioState, WorkspaceMode, start_hub_samples,
@@ -18,6 +19,7 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn StartHub() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
 
     let (wal_available, wal_count, recent_files, active_tutorial) = {
         let app = state.read();
@@ -157,6 +159,14 @@ pub fn StartHub() -> Element {
                                     key: "new-{slug}",
                                     id: "hub.new.{slug}",
                                     class: "start-hub-card",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            format!("hub.new.{slug}"),
+                                            evt.data(),
+                                        );
+                                    },
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         let _ = app.dispatch_human_action(&StudioAction::DocNew {

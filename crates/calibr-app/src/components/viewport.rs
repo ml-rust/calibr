@@ -14,6 +14,7 @@ use dioxus_native::winit::window::Window;
 
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
@@ -194,6 +195,7 @@ const ALL_SHADING_MODES: [ShadingMode; 7] = [
 pub fn Viewport() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
     let mut drag = use_signal(PointerDragState::default);
     let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
@@ -863,6 +865,9 @@ pub fn Viewport() -> Element {
                     button {
                         id: "hud.shading",
                         class: "hud-pill",
+                        onmounted: move |evt| {
+                            register_mounted_node(mounted_nodes, state, "hud.shading", evt.data());
+                        },
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
@@ -875,6 +880,14 @@ pub fn Viewport() -> Element {
                     button {
                         id: "hud.projection",
                         class: "hud-pill mono",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "hud.projection",
+                                evt.data(),
+                            );
+                        },
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
@@ -886,6 +899,9 @@ pub fn Viewport() -> Element {
                     button {
                         id: "hud.fit",
                         class: "hud-pill",
+                        onmounted: move |evt| {
+                            register_mounted_node(mounted_nodes, state, "hud.fit", evt.data());
+                        },
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();
@@ -897,6 +913,9 @@ pub fn Viewport() -> Element {
                     button {
                         id: "hud.iso",
                         class: "hud-pill",
+                        onmounted: move |evt| {
+                            register_mounted_node(mounted_nodes, state, "hud.iso", evt.data());
+                        },
                         onmousedown: move |evt| evt.stop_propagation(),
                         onclick: move |_| {
                             let mut app = state.write();

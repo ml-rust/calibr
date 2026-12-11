@@ -5,6 +5,7 @@ use dioxus_native::prelude::*;
 
 use crate::automation::ui_semantic_slug;
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::state::{FeatureBuilderKind, StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -1172,6 +1173,7 @@ pub fn execute_toolbar_action(
 pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
     let (workspace, active_profile, active_tool, has_mesh_bodies) = {
         let app = state.read();
         (
@@ -1192,29 +1194,43 @@ pub fn ToolStrip() -> Element {
                 }
                 div { class: "tool-group",
                     for tool in *group {
-                        button {
-                            key: "{tool.label}",
-                            id: format!("tool.{}", ui_semantic_slug(tool.label)),
-                            class: if active_tool == Some(tool.icon) {
-                                "tool-btn active"
-                            } else {
-                                "tool-btn"
-                            },
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                if let Err(err) =
-                                    app.dispatch_human_action(&StudioAction::ToolInvoke {
-                                        label: tool.label.to_owned(),
-                                    })
-                                {
-                                    app.toast = Some((true, format!("{err}")));
+                        {
+                            let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
+                            let tool_id_mount = tool_id.clone();
+                            rsx! {
+                                button {
+                                    key: "{tool.label}",
+                                    id: "{tool_id}",
+                                    class: if active_tool == Some(tool.icon) {
+                                        "tool-btn active"
+                                    } else {
+                                        "tool-btn"
+                                    },
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            tool_id_mount.clone(),
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::ToolInvoke {
+                                                label: tool.label.to_owned(),
+                                            },
+                                        ) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    CadIconSvg { icon: tool.icon, size: 17 }
+                                    span { "{tool.label}" }
+                                    if tool.flyout {
+                                        span { class: "tool-caret", "▾" }
+                                    }
                                 }
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            CadIconSvg { icon: tool.icon, size: 17 }
-                            span { "{tool.label}" }
-                            if tool.flyout {
-                                span { class: "tool-caret", "▾" }
                             }
                         }
                     }

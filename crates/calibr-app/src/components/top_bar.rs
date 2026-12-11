@@ -8,6 +8,7 @@ use dioxus_native::prelude::*;
 
 use crate::automation::ui_semantic_slug;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -16,6 +17,7 @@ use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 pub fn TopBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
 
     let (
         doc_title,
@@ -90,6 +92,9 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     id: "topbar.profile",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "topbar.profile", evt.data());
+                    },
                     class: if active_profile == WorkspaceProfile::Mcad {
                         "profile-pill"
                     } else {
@@ -110,19 +115,35 @@ pub fn TopBar() -> Element {
             div { class: "top-bar-center",
                 nav { class: "workspace-tabs",
                     for mode in WorkspaceMode::ALL {
-                        button {
-                            key: "{mode.label()}",
-                            id: format!("workspace.{}", ui_semantic_slug(mode.label())),
-                            class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                let _ = app.dispatch_human_action(&StudioAction::WorkspaceSet {
-                                    workspace: mode.label().to_owned(),
-                                });
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            CadIconSvg { icon: mode.icon(), size: 12 }
-                            span { "{mode.label()}" }
+                        {
+                            let ws_id = format!("workspace.{}", ui_semantic_slug(mode.label()));
+                            let ws_id_mount = ws_id.clone();
+                            rsx! {
+                                button {
+                                    key: "{mode.label()}",
+                                    id: "{ws_id}",
+                                    class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            ws_id_mount.clone(),
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(
+                                            &StudioAction::WorkspaceSet {
+                                                workspace: mode.label().to_owned(),
+                                            },
+                                        );
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    CadIconSvg { icon: mode.icon(), size: 12 }
+                                    span { "{mode.label()}" }
+                                }
+                            }
                         }
                     }
                 }
@@ -131,6 +152,9 @@ pub fn TopBar() -> Element {
             div { class: "top-bar-right",
                 button {
                     id: "topbar.home",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "topbar.home", evt.data());
+                    },
                     class: if show_start_hub { "cmd-pill active" } else { "cmd-pill" },
                     title: "Toggle Start / Home Hub",
                     onclick: move |_| {
@@ -147,6 +171,9 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     id: "topbar.search",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "topbar.search", evt.data());
+                    },
                     class: "cmd-pill cmd-trigger",
                     onclick: move |_| {
                         let mut app = state.write();
@@ -158,6 +185,11 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     id: "topbar.assistant",
+                    onmounted: move |evt| {
+                        let data = evt.data();
+                        register_mounted_node(mounted_nodes, state, "topbar.assistant", data.clone());
+                        register_mounted_node(mounted_nodes, state, "assistant.toggle", data);
+                    },
                     class: if copilot_open { "cmd-pill active" } else { "cmd-pill" },
                     title: "Toggle Assistant (Ctrl+Shift+A)",
                     onclick: move |_| {
@@ -168,6 +200,9 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     id: "topbar.undo",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "topbar.undo", evt.data());
+                    },
                     class: "icon-btn",
                     title: "Undo (Ctrl+Z)",
                     onclick: move |_| {
@@ -181,6 +216,9 @@ pub fn TopBar() -> Element {
                 }
                 button {
                     id: "topbar.redo",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "topbar.redo", evt.data());
+                    },
                     class: "icon-btn",
                     title: "Redo (Ctrl+Y)",
                     onclick: move |_| {

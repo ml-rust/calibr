@@ -225,6 +225,10 @@ pub struct StudioState {
     /// Cached desktop window geometry for zero-allocation automation snapshot updates.
     #[cfg(not(target_arch = "wasm32"))]
     pub automation_window_geometry: Arc<std::sync::Mutex<Option<calibr_axp::WindowGeometry>>>,
+    /// Measured Blitz DOM client bounding rects `[x, y, w, h]` in logical CSS pixels keyed by
+    /// semantic UI element ID (e.g., `"workspace.drawing"`, `"tool.extrude"`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub live_dom_rects: Arc<std::sync::Mutex<BTreeMap<String, [f32; 4]>>>,
     /// Cached `(sketch_revision, remaining_dof)` for `build_axp_active_view_snapshot`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) cached_sketch_dof: SketchDofCache,
@@ -386,6 +390,8 @@ impl Default for StudioState {
             automation_enabled: false,
             #[cfg(not(target_arch = "wasm32"))]
             automation_window_geometry: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            live_dom_rects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             #[cfg(not(target_arch = "wasm32"))]
             cached_sketch_dof: Arc::new(std::sync::Mutex::new(None)),
             sidebar_drag_item: None,

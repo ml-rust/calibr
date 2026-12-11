@@ -694,7 +694,7 @@ impl StudioState {
         } else {
             ActivityPhase::ViewportUpdated {
                 view_label: snapshot.active_view.view_label.clone(),
-                body_count: snapshot.body_count,
+                entity_count: snapshot.body_count,
             }
         };
         let detail = Some(format!("{}: {summary}", action.action_name()));

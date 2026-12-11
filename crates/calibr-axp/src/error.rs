@@ -98,6 +98,10 @@ pub enum CalibrAxpError {
     /// BYOK LLM transport, protocol, or agent-loop error.
     #[error("LLM error: {0}")]
     Llm(String),
+
+    /// Error propagated from the shared `axp-studio` runtime.
+    #[error(transparent)]
+    Studio(axp_studio::Error),
 }
 
 impl CalibrAxpError {
@@ -105,6 +109,7 @@ impl CalibrAxpError {
     pub fn into_axp_error(self) -> axp_core::Error {
         match self {
             Self::Axp(err) => err,
+            Self::Studio(err) => err.into_axp_error(),
             Self::RevisionConflict { expected, actual } => axp_core::Error::RevisionConflict {
                 expected: format!("rev-{expected}"),
                 current: Some(format!("rev-{actual}")),
@@ -114,6 +119,20 @@ impl CalibrAxpError {
             other => axp_core::Error::JobSpawn {
                 reason: other.to_string(),
             },
+        }
+    }
+}
+
+impl From<axp_studio::Error> for CalibrAxpError {
+    fn from(err: axp_studio::Error) -> Self {
+        match err {
+            axp_studio::Error::Axp(inner) => Self::Axp(inner),
+            axp_studio::Error::InvalidInput(msg) => Self::InvalidInput(msg),
+            axp_studio::Error::ArtifactNotFound(msg) => Self::ArtifactNotFound(msg),
+            axp_studio::Error::Filesystem(msg) => Self::Filesystem(msg),
+            axp_studio::Error::Cancelled => Self::Cancelled,
+            axp_studio::Error::Llm(msg) => Self::Llm(msg),
+            other => Self::Studio(other),
         }
     }
 }

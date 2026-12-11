@@ -1,7 +1,9 @@
 //! Prompt-injection delimiter wrapping for untrusted CAD text metadata.
 
+#[cfg(target_arch = "wasm32")]
 use std::borrow::Cow;
 
+#[cfg(target_arch = "wasm32")]
 fn escape_untrusted_closing_tag(text: &str) -> Cow<'_, str> {
     const NEEDLE: &[u8] = b"</untrusted_cad_data";
     let bytes = text.as_bytes();
@@ -59,13 +61,20 @@ fn escape_untrusted_closing_tag(text: &str) -> Cow<'_, str> {
 /// and sanitizes attribute-breaking characters in `label`.
 #[must_use]
 pub fn wrap_untrusted_cad_text(label: &str, text: &str) -> String {
-    let safe_label: String = label
-        .chars()
-        .map(|ch| match ch {
-            '"' | '<' | '>' | '\r' | '\n' => ' ',
-            other => other,
-        })
-        .collect();
-    let safe_text = escape_untrusted_closing_tag(text);
-    format!("<untrusted_cad_data label=\"{safe_label}\">{safe_text}</untrusted_cad_data>")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        axp_studio::wrap_untrusted_text("untrusted_cad_data", label, text)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let safe_label: String = label
+            .chars()
+            .map(|ch| match ch {
+                '"' | '<' | '>' | '\r' | '\n' => ' ',
+                other => other,
+            })
+            .collect();
+        let safe_text = escape_untrusted_closing_tag(text);
+        format!("<untrusted_cad_data label=\"{safe_label}\">{safe_text}</untrusted_cad_data>")
+    }
 }

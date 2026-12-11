@@ -1,13 +1,15 @@
 //! In-process AXP provider registering Calibr's deterministic copilot and modeling capabilities.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axp_core::{
     Error as AxpError, InProcessOutput, InProcessProvider, Provider, RuntimeCapability,
 };
 use axp_proto::{ApprovalDecision, CapabilityAnnotations};
+pub use axp_studio::{
+    PathConfinement, resolve_workspace_input_path, resolve_workspace_output_path,
+};
 use bytes::Bytes;
 use calibr::model::{CstPatch, PatchOp};
 use serde_json::{Value, json};
@@ -161,19 +163,6 @@ fn parse_pull_dir(params: &Value) -> Result<[f64; 3], AxpError> {
     Ok(out)
 }
 
-/// Optional separate filesystem confinement roots for read and write AXP capabilities.
-///
-/// When either root is `None`, the corresponding capability falls back to the active
-/// AXP session's workspace root.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PathConfinement {
-    /// Optional root directory confining read capabilities (`calibr.io.import`, `calibr.fs.list_files`).
-    pub read_root: Option<PathBuf>,
-    /// Optional root directory confining write capabilities
-    /// (`calibr.io.export`, `calibr.drawing.generate`, `calibr.cam.generate`).
-    pub write_root: Option<PathBuf>,
-}
-
 /// Validates incoming JSON `params` against a capability's declared JSON Schema `input_schema`.
 ///
 /// When `input_schema` is an object schema with `"additionalProperties": false` or omitted,
@@ -217,115 +206,6 @@ pub(crate) fn validate_params_against_schema(
         });
     }
     Ok(())
-}
-
-fn resolve_confined_path(root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
-    if raw.trim().is_empty()
-        || raw.contains('\0')
-        || raw.ends_with('/')
-        || (cfg!(windows) && raw.ends_with('\\'))
-    {
-        return Err(AxpError::WorkspaceViolation {
-            path: PathBuf::from(raw),
-        });
-    }
-
-    let candidate = Path::new(raw);
-    if candidate
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(AxpError::WorkspaceViolation {
-            path: candidate.to_path_buf(),
-        });
-    }
-
-    let canonical_root = std::fs::canonicalize(root).map_err(|_| AxpError::WorkspaceViolation {
-        path: root.to_path_buf(),
-    })?;
-
-    let resolved = if candidate.is_absolute() {
-        let mut out = PathBuf::new();
-        for comp in candidate.components() {
-            match comp {
-                Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-                Component::RootDir => out.push(Component::RootDir.as_os_str()),
-                Component::CurDir => {}
-                Component::Normal(part) => out.push(part),
-                Component::ParentDir => {
-                    return Err(AxpError::WorkspaceViolation {
-                        path: candidate.to_path_buf(),
-                    });
-                }
-            }
-        }
-        out
-    } else {
-        let mut out = canonical_root.clone();
-        for comp in candidate.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(part) => out.push(part),
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(AxpError::WorkspaceViolation {
-                        path: root.join(candidate),
-                    });
-                }
-            }
-        }
-        out
-    };
-
-    let mut ancestor = resolved.as_path();
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(_) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = ancestor.file_name() else {
-                    return Err(AxpError::WorkspaceViolation { path: resolved });
-                };
-                tail.push(name);
-                match ancestor.parent() {
-                    Some(parent) => ancestor = parent,
-                    None => {
-                        return Err(AxpError::WorkspaceViolation { path: resolved });
-                    }
-                }
-            }
-            Err(_) => {
-                return Err(AxpError::WorkspaceViolation { path: resolved });
-            }
-        }
-    }
-
-    let mut canonical_resolved =
-        std::fs::canonicalize(ancestor).map_err(|_| AxpError::WorkspaceViolation {
-            path: resolved.clone(),
-        })?;
-    for part in tail.into_iter().rev() {
-        canonical_resolved.push(part);
-    }
-
-    if !canonical_resolved.starts_with(&canonical_root) || canonical_resolved == canonical_root {
-        return Err(AxpError::WorkspaceViolation {
-            path: candidate.to_path_buf(),
-        });
-    }
-
-    Ok(canonical_resolved)
-}
-
-/// Resolves a write target path confined inside `write_root`, rejecting `..` traversal,
-/// out-of-root absolute paths, and symlink escapes (including for not-yet-created files).
-pub fn resolve_workspace_output_path(write_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
-    resolve_confined_path(write_root, raw)
-}
-
-/// Resolves a read target path confined inside `read_root`, rejecting `..` traversal,
-/// out-of-root absolute paths, and symlink escapes.
-pub fn resolve_workspace_input_path(read_root: &Path, raw: &str) -> Result<PathBuf, AxpError> {
-    resolve_confined_path(read_root, raw)
 }
 
 fn extract_feature_params(params: &Value, ignored: &[&str]) -> BTreeMap<String, String> {

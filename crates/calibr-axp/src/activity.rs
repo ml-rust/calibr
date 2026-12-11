@@ -1,14 +1,16 @@
 //! Real-time activity stream, presence snapshot, semantic UI tree, and studio
 //! automation state types for Calibr's loopback automation protocol.
 
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
 
 use axp_core::{HostStateStore, StateProvider};
 pub use axp_proto::{HOST_PRESENCE_URI, HostActor, HostPresence};
 use axp_proto::{StateEntry, StateSummary};
+pub use axp_studio::{
+    ACTIVITY_RING_CAPACITY, ActivityPhase, HUMAN_ACTIVE_TTL_MS, UiElementRect, UiTreeSnapshot,
+    WindowGeometry, now_unix_ms,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -22,15 +24,6 @@ pub const STATE_URI_STUDIO_UI_TREE: &str = "state://studio/ui-tree";
 
 /// Well-known host state URI for the real-time [`ActivitySnapshot`].
 pub const STATE_URI_STUDIO_ACTIVITY: &str = "state://studio/activity";
-
-/// Default capacity of the in-memory [`ActivityEvent`] ring buffer used for SSE replay.
-pub const ACTIVITY_RING_CAPACITY: usize = 256;
-
-/// Default inactivity expiry window in milliseconds for `ActorKind::Human` presence.
-pub const HUMAN_ACTIVE_TTL_MS: u64 = 2_000;
-
-/// Broadcast channel capacity for live SSE subscribers.
-const BROADCAST_CHANNEL_CAPACITY: usize = 256;
 
 /// Actor emitting a studio activity event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -65,181 +58,24 @@ impl ActorKind {
     }
 }
 
-/// Structured lifecycle phase carried by an [`ActivityEvent`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ActivityPhase {
-    /// Actor is idle with no active work.
-    Idle,
-    /// Human user is typing into a semantic UI target.
-    Typing {
-        /// Semantic UI element identifier receiving text input.
-        target_id: String,
-    },
-    /// Human user is dragging or clicking inside the viewport or UI.
-    PointerActive {
-        /// Short action label (for example `"orbit"`, `"pan"`, `"pick"`).
-        action: String,
-    },
-    /// Assistant or worker is reasoning or awaiting an LLM step.
-    Thinking {
-        /// Human-readable status label for the current step.
-        step: String,
-        /// Elapsed wall-clock seconds for the current turn.
-        elapsed_s: u64,
-    },
-    /// Assistant or worker is executing a deterministic CAD/AXP tool.
-    ToolRunning {
-        /// Internal tool identifier (for example `"calibr.feature.extrude"`).
-        tool: String,
-        /// Friendly human-readable activity label.
-        label: String,
-    },
-    /// Assistant is streaming a reply payload.
-    StreamingReply,
-    /// Assistant completed a turn and synchronized CAD mutations.
-    Responded {
-        /// Resulting document revision label (for example `"rev-4"`).
-        rev: String,
-        /// Number of tool or worker actions executed in the turn.
-        actions: usize,
-        /// Total turn duration in milliseconds.
-        elapsed_ms: u64,
-    },
-    /// Viewport scene or camera state updated.
-    ViewportUpdated {
-        /// Active camera orientation label (for example `"Isometric"`).
-        view_label: String,
-        /// Number of active bodies in the scene.
-        body_count: usize,
-    },
-    /// Turn or tool terminated with an error.
-    Error {
-        /// Human-readable error message.
-        message: String,
-    },
-}
+impl axp_studio::StudioActor for ActorKind {
+    const HUMAN: Self = Self::Human;
+    const ASSISTANT: Self = Self::Assistant;
 
-impl ActivityPhase {
-    /// Returns `true` when this phase represents ongoing work (not idle or terminal).
-    #[must_use]
-    pub const fn is_active(&self) -> bool {
-        matches!(
-            self,
-            Self::Typing { .. }
-                | Self::PointerActive { .. }
-                | Self::Thinking { .. }
-                | Self::ToolRunning { .. }
-                | Self::StreamingReply
-        )
+    fn is_ai(self) -> bool {
+        Self::is_ai(self)
     }
 
-    /// Returns a concise human-readable step description when the phase is active.
-    #[must_use]
-    pub fn step_label(&self) -> Option<String> {
-        match self {
-            Self::Thinking { step, .. } => Some(step.clone()),
-            Self::ToolRunning { label, .. } => Some(label.clone()),
-            Self::StreamingReply => Some("Streaming reply".to_owned()),
-            Self::Typing { target_id } => Some(format!("Typing in {target_id}")),
-            Self::PointerActive { action } => Some(format!("Pointer {action}")),
-            Self::Idle
-            | Self::Responded { .. }
-            | Self::ViewportUpdated { .. }
-            | Self::Error { .. } => None,
-        }
+    fn is_worker(self) -> bool {
+        Self::is_worker(self)
     }
 }
 
 /// Monotonically sequenced real-time activity event published on [`ActivityBus`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityEvent {
-    /// Monotonically increasing event sequence number (starting at `1`).
-    pub seq: u64,
-    /// Event timestamp in milliseconds since the Unix epoch.
-    pub ts_ms: u64,
-    /// Actor that produced this event.
-    pub actor: ActorKind,
-    /// Structured phase transition or status payload.
-    pub phase: ActivityPhase,
-    /// Optional supplementary context string.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-/// Outer desktop window position, physical/logical size, and DPI scale factor.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct WindowGeometry {
-    /// Window origin X coordinate in physical screen pixels.
-    pub x: i32,
-    /// Window origin Y coordinate in physical screen pixels.
-    pub y: i32,
-    /// Window width in physical screen pixels.
-    pub w: u32,
-    /// Window height in physical screen pixels.
-    pub h: u32,
-    /// Display DPI scale factor (`1.0` = 100%).
-    pub scale: f32,
-}
-
-impl Default for WindowGeometry {
-    fn default() -> Self {
-        Self {
-            x: 0,
-            y: 0,
-            w: 1440,
-            h: 900,
-            scale: 1.0,
-        }
-    }
-}
+pub type ActivityEvent = axp_studio::ActivityEvent<ActorKind>;
 
 /// Point-in-time presence and activity summary served at `state://studio/activity`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActivitySnapshot {
-    /// `true` when either a human user or any AI actor is actively working.
-    pub any_active: bool,
-    /// `true` when `ActorKind::Human` emitted input within the inactivity window.
-    pub human_active: bool,
-    /// `true` when the Assistant or any delegated AI worker is actively running.
-    pub ai_active: bool,
-    /// Ordered list of delegated AI workers currently active.
-    pub active_workers: Vec<ActorKind>,
-    /// Most recent active step label from the Assistant or active worker, if any.
-    pub current_step: Option<String>,
-    /// Elapsed milliseconds since the most recent published [`ActivityEvent`].
-    pub silent_ms: u64,
-    /// Sequence number of the most recent published [`ActivityEvent`] (`0` if none).
-    pub last_seq: u64,
-    /// Latest reported desktop window geometry, when available.
-    pub window_geometry: Option<WindowGeometry>,
-}
-
-/// Semantic UI element bounds in physical screen coordinates `[x, y, w, h]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiElementRect {
-    /// Stable semantic identifier (for example `"assistant.input"` or `"hud.iso"`).
-    pub id: String,
-    /// Semantic UI role (for example `"button"`, `"textbox"`, `"canvas"`, `"tab"`).
-    pub role: String,
-    /// Whether the element is currently interactive and enabled.
-    pub enabled: bool,
-    /// Whether the element is currently visible on screen.
-    pub visible: bool,
-    /// Physical screen bounding box `[x, y, w, h]`.
-    pub rect_physical: [i32; 4],
-}
-
-/// Live semantic UI geometry tree served at `state://studio/ui-tree`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct UiTreeSnapshot {
-    /// Desktop window geometry used to project logical rects to physical screen space.
-    pub window_geometry: WindowGeometry,
-    /// Unobstructed physical screen point `[x, y]` inside the 3D viewport safe for orbit/pan drags.
-    pub safe_open_center: [i32; 2],
-    /// Semantic UI elements with their current visibility, enabled state, and physical bounds.
-    pub elements: Vec<UiElementRect>,
-}
+pub type ActivitySnapshot = axp_studio::ActivitySnapshot<ActorKind>;
 
 /// High-level studio automation state snapshot served at `state://studio/state`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -262,30 +98,11 @@ pub struct StudioAutomationState {
     pub toast: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct ActorRecord {
-    phase: ActivityPhase,
-    ts_ms: u64,
-}
-
-#[derive(Debug, Default)]
-struct ActivityBusState {
-    ring: VecDeque<ActivityEvent>,
-    actors: BTreeMap<ActorKind, ActorRecord>,
-    last_event_ms: u64,
-    window_geometry: Option<WindowGeometry>,
-    ui_tree: UiTreeSnapshot,
-    studio_state: StudioAutomationState,
-}
-
 /// Thread-safe in-process activity event bus with bounded SSE replay ring,
 /// presence tracking, semantic UI tree storage, and studio state snapshots.
 #[derive(Debug)]
 pub struct ActivityBus {
-    seq: AtomicU64,
-    tx: broadcast::Sender<ActivityEvent>,
-    state: Mutex<ActivityBusState>,
-    human_ttl_ms: u64,
+    inner: axp_studio::ActivityBus<ActorKind, StudioAutomationState>,
     state_store: RwLock<Option<HostStateStore>>,
     studio_state_rev: AtomicU64,
     ui_tree_rev: AtomicU64,
@@ -309,12 +126,8 @@ impl ActivityBus {
     /// Creates a new [`ActivityBus`] with a custom human inactivity expiry window in milliseconds.
     #[must_use]
     pub fn with_human_ttl_ms(human_ttl_ms: u64) -> Self {
-        let (tx, _rx) = broadcast::channel(BROADCAST_CHANNEL_CAPACITY);
         Self {
-            seq: AtomicU64::new(0),
-            tx,
-            state: Mutex::new(ActivityBusState::default()),
-            human_ttl_ms,
+            inner: axp_studio::ActivityBus::with_human_ttl_ms(human_ttl_ms),
             state_store: RwLock::new(None),
             studio_state_rev: AtomicU64::new(1),
             ui_tree_rev: AtomicU64::new(1),
@@ -363,38 +176,7 @@ impl ActivityBus {
         detail: Option<String>,
         ts_ms: u64,
     ) -> ActivityEvent {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let event = ActivityEvent {
-            seq,
-            ts_ms,
-            actor,
-            phase: phase.clone(),
-            detail,
-        };
-
-        if guard.ring.len() >= ACTIVITY_RING_CAPACITY {
-            let _ = guard.ring.pop_front();
-        }
-        guard.ring.push_back(event.clone());
-        guard.last_event_ms = guard.last_event_ms.max(ts_ms);
-
-        // `ViewportUpdated` is an informational frame update and must not clear an
-        // in-flight AI Thinking/ToolRunning/StreamingReply phase.
-        let preserve_active = matches!(phase, ActivityPhase::ViewportUpdated { .. })
-            && guard
-                .actors
-                .get(&actor)
-                .is_some_and(|rec| rec.phase.is_active());
-        if !preserve_active {
-            guard.actors.insert(actor, ActorRecord { phase, ts_ms });
-        }
-
-        let _ = self.tx.send(event.clone());
-        drop(guard);
+        let event = self.inner.publish_at(actor, phase, detail, ts_ms);
         let activity_rev = self.activity_rev.fetch_add(1, Ordering::AcqRel) + 1;
         let presence_rev = self.presence_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.notify_state(STATE_URI_STUDIO_ACTIVITY, activity_rev);
@@ -405,91 +187,31 @@ impl ActivityBus {
     /// Subscribes to live [`ActivityEvent`] broadcasts.
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<ActivityEvent> {
-        self.tx.subscribe()
+        self.inner.subscribe()
     }
 
     /// Returns all buffered events with `event.seq > last_seq` in ascending sequence order.
     #[must_use]
     pub fn replay_since(&self, last_seq: u64) -> Vec<ActivityEvent> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .ring
-            .iter()
-            .filter(|ev| ev.seq > last_seq)
-            .cloned()
-            .collect()
+        self.inner.replay_since(last_seq)
+    }
+
+    /// Returns the sequence number of the most recent published event (`0` if none).
+    #[must_use]
+    pub fn last_seq(&self) -> u64 {
+        self.inner.last_seq()
     }
 
     /// Computes a live [`ActivitySnapshot`] evaluated at the current wall-clock time.
     #[must_use]
     pub fn snapshot(&self) -> ActivitySnapshot {
-        self.snapshot_at(now_unix_ms())
+        self.inner.snapshot()
     }
 
     /// Computes an [`ActivitySnapshot`] evaluated at an explicit Unix millisecond timestamp `now_ms`.
     #[must_use]
     pub fn snapshot_at(&self, now_ms: u64) -> ActivitySnapshot {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let last_seq = self.seq.load(Ordering::Acquire);
-
-        let human_active = guard.actors.get(&ActorKind::Human).is_some_and(|rec| {
-            rec.phase.is_active() && now_ms.saturating_sub(rec.ts_ms) < self.human_ttl_ms
-        });
-
-        let mut ai_active = false;
-        let mut active_workers = Vec::new();
-        let mut latest_ai_step: Option<(u64, String)> = None;
-
-        for (&actor, rec) in &guard.actors {
-            if actor.is_ai() && rec.phase.is_active() {
-                ai_active = true;
-                if actor.is_worker() {
-                    active_workers.push(actor);
-                }
-                if let Some(label) = rec.phase.step_label() {
-                    let replace = latest_ai_step
-                        .as_ref()
-                        .is_none_or(|(prev_ts, _)| rec.ts_ms >= *prev_ts);
-                    if replace {
-                        latest_ai_step = Some((rec.ts_ms, label));
-                    }
-                }
-            }
-        }
-
-        let current_step = latest_ai_step.map(|(_, label)| label).or_else(|| {
-            if human_active {
-                guard
-                    .actors
-                    .get(&ActorKind::Human)
-                    .and_then(|rec| rec.phase.step_label())
-            } else {
-                None
-            }
-        });
-
-        let silent_ms = if guard.last_event_ms == 0 {
-            0
-        } else {
-            now_ms.saturating_sub(guard.last_event_ms)
-        };
-
-        ActivitySnapshot {
-            any_active: human_active || ai_active,
-            human_active,
-            ai_active,
-            active_workers,
-            current_step,
-            silent_ms,
-            last_seq,
-            window_geometry: guard.window_geometry,
-        }
+        self.inner.snapshot_at(now_ms)
     }
 
     /// Computes a cooperative [`HostPresence`] snapshot evaluated at the current wall-clock time.
@@ -519,24 +241,12 @@ impl ActivityBus {
 
     /// Updates the stored desktop [`WindowGeometry`].
     pub fn set_window_geometry(&self, geom: WindowGeometry) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.window_geometry = Some(geom);
-        guard.ui_tree.window_geometry = geom;
+        self.inner.set_window_geometry(geom);
     }
 
     /// Replaces the stored semantic [`UiTreeSnapshot`] and synchronizes `window_geometry`.
     pub fn set_ui_tree(&self, tree: UiTreeSnapshot) {
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.window_geometry = Some(tree.window_geometry);
-            guard.ui_tree = tree;
-        }
+        self.inner.set_ui_tree(tree);
         let rev = self.ui_tree_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.notify_state(STATE_URI_STUDIO_UI_TREE, rev);
     }
@@ -544,22 +254,12 @@ impl ActivityBus {
     /// Returns the latest semantic [`UiTreeSnapshot`].
     #[must_use]
     pub fn ui_tree(&self) -> UiTreeSnapshot {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ui_tree
-            .clone()
+        self.inner.ui_tree()
     }
 
     /// Replaces the stored [`StudioAutomationState`].
     pub fn set_studio_state(&self, studio_state: StudioAutomationState) {
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.studio_state = studio_state;
-        }
+        self.inner.set_studio_state(studio_state);
         let rev = self.studio_state_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.notify_state(STATE_URI_STUDIO_STATE, rev);
     }
@@ -567,11 +267,13 @@ impl ActivityBus {
     /// Returns the latest [`StudioAutomationState`].
     #[must_use]
     pub fn studio_state(&self) -> StudioAutomationState {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .studio_state
-            .clone()
+        self.inner.studio_state()
+    }
+}
+
+impl axp_studio::ActivitySink<ActorKind> for ActivityBus {
+    fn publish_activity(&self, actor: ActorKind, phase: ActivityPhase, detail: Option<String>) {
+        let _ = self.publish(actor, phase, detail);
     }
 }
 
@@ -653,12 +355,4 @@ impl StateProvider for StudioActivityStateProvider {
             value,
         })
     }
-}
-
-/// Returns the current wall-clock time in milliseconds since the Unix epoch.
-#[must_use]
-pub fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }

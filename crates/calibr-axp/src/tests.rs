@@ -2974,7 +2974,7 @@ fn activity_bus_ring_replay_and_human_ttl_expiry() {
             ActorKind::ExternalController,
             ActivityPhase::ViewportUpdated {
                 view_label: "Isometric".to_owned(),
-                body_count: i,
+                entity_count: i,
             },
             None,
             1_000 + i as u64,
@@ -3051,7 +3051,7 @@ fn activity_bus_ring_replay_and_human_ttl_expiry() {
         ActorKind::Assistant,
         ActivityPhase::ViewportUpdated {
             view_label: "Isometric".to_owned(),
-            body_count: 1,
+            entity_count: 1,
         },
         None,
         t0 + 2_250,

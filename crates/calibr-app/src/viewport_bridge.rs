@@ -192,7 +192,7 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             calibr_axp::ActorKind::ExternalController,
             calibr_axp::ActivityPhase::ViewportUpdated {
                 view_label: view.view_label,
-                body_count,
+                entity_count: body_count,
             },
             None,
         );

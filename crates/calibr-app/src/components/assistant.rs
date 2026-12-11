@@ -1639,13 +1639,13 @@ fn dispatch_assistant_turn(
                         .update_context_budget(after_tokens, limit, next_count);
                     let note = if turns_folded > 0 {
                         format!(
-                            "Compacted {} -> {} tokens ({turns_folded} turns folded)",
+                            "Compacted {} → {} tokens ({turns_folded} turns folded)",
                             format_token_count(before_tokens),
                             format_token_count(after_tokens),
                         )
                     } else {
                         format!(
-                            "Compacted {} -> {} tokens",
+                            "Compacted {} → {} tokens",
                             format_token_count(before_tokens),
                             format_token_count(after_tokens),
                         )
@@ -1864,7 +1864,7 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
                     app.copilot.context_note = Some("Nothing to compact yet.".to_owned());
                 } else {
                     app.copilot.context_note = Some(format!(
-                        "Compacted {} -> {} tokens",
+                        "Compacted {} → {} tokens",
                         format_token_count(report.before_tokens),
                         format_token_count(report.after_tokens),
                     ));

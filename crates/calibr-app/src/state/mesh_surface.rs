@@ -106,7 +106,7 @@ impl StudioState {
         let new_bid = self.next_body_id();
         self.mesh_bodies.insert(new_bid, copy);
         self.sync_mesh_body_to_scene(new_bid, Some(format!("Mesh Copy {}", new_bid.0)))?;
-        self.toast = Some((false, format!("Duplicated mesh -> Body {}", new_bid.0)));
+        self.toast = Some((false, format!("Duplicated mesh → Body {}", new_bid.0)));
         Ok(new_bid)
     }
 
@@ -214,7 +214,7 @@ impl StudioState {
         let out_tris = decimated.face_count();
         self.mesh_bodies.insert(bid, decimated);
         self.sync_mesh_body_to_scene(bid, None)?;
-        self.toast = Some((false, format!("QEM decimated mesh -> {out_tris} tris")));
+        self.toast = Some((false, format!("QEM decimated mesh → {out_tris} tris")));
         Ok(out_tris)
     }
 
@@ -256,7 +256,7 @@ impl StudioState {
         self.toast = Some((
             false,
             format!(
-                "Converted mesh -> B-Rep ({total_faces} faces, watertight={})",
+                "Converted mesh → B-Rep ({total_faces} faces, watertight={})",
                 report.watertight
             ),
         ));
@@ -484,7 +484,7 @@ impl StudioState {
         self.apply_cst_patch(patch, format!("Add {label}"))?;
         self.toast = Some((
             false,
-            format!("Thickened open surface -> solid ({thickness_mm:.1} mm)"),
+            format!("Thickened open surface → solid ({thickness_mm:.1} mm)"),
         ));
         Ok(fid)
     }

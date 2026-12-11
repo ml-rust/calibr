@@ -110,11 +110,13 @@ pub enum CadIcon {
     Layers,
     /// Zen full-viewport focus toggle icon.
     Zen,
+    /// Mention/reference item in Assistant chat (`@`).
+    Mention,
 }
 
 impl CadIcon {
-    /// All 52 vector CAD icons in deterministic display order.
-    pub const ALL: [Self; 52] = [
+    /// All 53 vector CAD icons in deterministic display order.
+    pub const ALL: [Self; 53] = [
         Self::Part,
         Self::Sketch,
         Self::Assembly,
@@ -167,6 +169,7 @@ impl CadIcon {
         Self::Diff,
         Self::Layers,
         Self::Zen,
+        Self::Mention,
     ];
 
     /// Human-readable command label for tooltips and menus.
@@ -225,6 +228,7 @@ impl CadIcon {
             Self::Diff => "CST Diff",
             Self::Layers => "Configurations",
             Self::Zen => "Zen Mode",
+            Self::Mention => "Mention",
         }
     }
 
@@ -271,6 +275,7 @@ impl CadIcon {
             Self::Diff => "Compare parametric CST revisions with physical mass deltas.",
             Self::Export => "Export exact STEP AP242, mesh, or 2D true-arc vector files.",
             Self::Zen => "Collapse chrome docks for maximum 3D viewport focus.",
+            Self::Mention => "Reference this item in the Assistant chat.",
             _ => "Calibr Studio parametric CAD command.",
         }
     }
@@ -342,12 +347,12 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                 CadIcon::Sketch => rsx! {
                     rect { x: "3", y: "3", width: "12", height: "12", rx: "1.5" }
                     line { x1: "3", y1: "12", x2: "15", y2: "6" }
-                    circle { cx: "6", cy: "10.5", r: "1.2", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "12", cy: "7.5", r: "1.2", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "6", cy: "10.5", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "12", cy: "7.5", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Assembly => rsx! {
                     polygon { points: "6,2.5 10.5,5 10.5,10 6,12.5 1.5,10 1.5,5" }
-                    polygon { points: "12,6 16.5,8.5 16.5,13.5 12,16 7.5,13.5 7.5,8.5", stroke: "var(--accent)" }
+                    polygon { points: "12,6 16.5,8.5 16.5,13.5 12,16 7.5,13.5 7.5,8.5", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Drawing => rsx! {
                     rect { x: "2.5", y: "3", width: "13", height: "12", rx: "1" }
@@ -357,33 +362,33 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                 },
                 CadIcon::SheetMetal => rsx! {
                     polyline { points: "2.5,13 7.5,13 10.5,5 15.5,5" }
-                    line { x1: "7.5", y1: "13", x2: "7.5", y2: "15.5", stroke: "var(--accent)" }
-                    line { x1: "10.5", y1: "2.5", x2: "10.5", y2: "5", stroke: "var(--accent)" }
+                    line { x1: "7.5", y1: "13", x2: "7.5", y2: "15.5", class: "svg-accent", stroke: "currentColor" }
+                    line { x1: "10.5", y1: "2.5", x2: "10.5", y2: "5", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Sim => rsx! {
                     polygon { points: "9,2.5 15.5,14 2.5,14" }
                     line { x1: "9", y1: "2.5", x2: "9", y2: "14" }
-                    line { x1: "5.8", y1: "8.2", x2: "12.2", y2: "8.2", stroke: "var(--accent)" }
+                    line { x1: "5.8", y1: "8.2", x2: "12.2", y2: "8.2", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Inspect => rsx! {
                     circle { cx: "8", cy: "8", r: "4.8" }
                     line { x1: "11.6", y1: "11.6", x2: "15.5", y2: "15.5" }
-                    line { x1: "6", y1: "8", x2: "10", y2: "8", stroke: "var(--accent)" }
-                    line { x1: "8", y1: "6", x2: "8", y2: "10", stroke: "var(--accent)" }
+                    line { x1: "6", y1: "8", x2: "10", y2: "8", class: "svg-accent", stroke: "currentColor" }
+                    line { x1: "8", y1: "6", x2: "8", y2: "10", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Extrude => rsx! {
                     rect { x: "3", y: "10.5", width: "12", height: "4.5", rx: "1" }
-                    line { x1: "9", y1: "10.5", x2: "9", y2: "3", stroke: "var(--accent)" }
-                    polyline { points: "6,5.8 9,2.8 12,5.8", stroke: "var(--accent)" }
+                    line { x1: "9", y1: "10.5", x2: "9", y2: "3", class: "svg-accent", stroke: "currentColor" }
+                    polyline { points: "6,5.8 9,2.8 12,5.8", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::CutExtrude => rsx! {
                     rect { x: "3", y: "3.5", width: "12", height: "11", rx: "1" }
-                    line { x1: "9", y1: "4.5", x2: "9", y2: "12", stroke: "var(--cut-coral)" }
-                    polyline { points: "6.2,9.2 9,12.2 11.8,9.2", stroke: "var(--cut-coral)" }
+                    line { x1: "9", y1: "4.5", x2: "9", y2: "12", class: "svg-cut", stroke: "currentColor" }
+                    polyline { points: "6.2,9.2 9,12.2 11.8,9.2", class: "svg-cut", stroke: "currentColor" }
                 },
                 CadIcon::Revolve => rsx! {
                     line { x1: "4", y1: "2.5", x2: "4", y2: "15.5", stroke_dasharray: "2 2" }
-                    path { d: "M6.5 4.5 C12.5 4.5 14.5 7 14.5 9 C14.5 11 12.5 13.5 6.5 13.5", stroke: "var(--accent)" }
+                    path { d: "M6.5 4.5 C12.5 4.5 14.5 7 14.5 9 C14.5 11 12.5 13.5 6.5 13.5", class: "svg-accent", stroke: "currentColor" }
                     polyline { points: "8.5,11.5 6.3,13.5 8.8,15" }
                 },
                 CadIcon::Hole => rsx! {
@@ -394,100 +399,100 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                 },
                 CadIcon::Fillet | CadIcon::Fillet2d => rsx! {
                     path { d: "M3 14.5 L3 8.5 A5.5 5.5 0 0 1 8.5 3 L14.5 3" }
-                    path { d: "M3 8.5 A5.5 5.5 0 0 1 8.5 3", stroke: "var(--accent)" }
+                    path { d: "M3 8.5 A5.5 5.5 0 0 1 8.5 3", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Chamfer => rsx! {
                     polyline { points: "3,14.5 3,8 8,3 14.5,3" }
-                    line { x1: "3", y1: "8", x2: "8", y2: "3", stroke: "var(--accent)" }
+                    line { x1: "3", y1: "8", x2: "8", y2: "3", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Shell => rsx! {
                     rect { x: "2.5", y: "3", width: "13", height: "12", rx: "1.5" }
-                    rect { x: "5.5", y: "6", width: "7", height: "6", rx: "0.8", stroke: "var(--accent)" }
+                    rect { x: "5.5", y: "6", width: "7", height: "6", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::PatternLinear => rsx! {
                     rect { x: "2.5", y: "3", width: "4.5", height: "4.5", rx: "0.8" }
-                    rect { x: "11", y: "3", width: "4.5", height: "4.5", rx: "0.8", stroke: "var(--accent)" }
-                    rect { x: "2.5", y: "10.5", width: "4.5", height: "4.5", rx: "0.8", stroke: "var(--accent)" }
-                    rect { x: "11", y: "10.5", width: "4.5", height: "4.5", rx: "0.8", stroke: "var(--accent)" }
+                    rect { x: "11", y: "3", width: "4.5", height: "4.5", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
+                    rect { x: "2.5", y: "10.5", width: "4.5", height: "4.5", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
+                    rect { x: "11", y: "10.5", width: "4.5", height: "4.5", rx: "0.8", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::PatternCircular => rsx! {
                     circle { cx: "9", cy: "9", r: "5.5", stroke_dasharray: "2 2" }
                     circle { cx: "9", cy: "3.5", r: "1.5", fill: "currentColor" }
-                    circle { cx: "14.5", cy: "9", r: "1.5", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "9", cy: "14.5", r: "1.5", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "3.5", cy: "9", r: "1.5", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "14.5", cy: "9", r: "1.5", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "9", cy: "14.5", r: "1.5", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "3.5", cy: "9", r: "1.5", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Mirror => rsx! {
                     line { x1: "9", y1: "2.5", x2: "9", y2: "15.5", stroke_dasharray: "2 2" }
                     polygon { points: "3,5 7,9 3,13" }
-                    polygon { points: "15,5 11,9 15,13", stroke: "var(--accent)" }
+                    polygon { points: "15,5 11,9 15,13", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::MoveFace => rsx! {
                     rect { x: "3", y: "4", width: "6", height: "10", rx: "1" }
-                    line { x1: "9.5", y1: "9", x2: "15.2", y2: "9", stroke: "var(--accent)" }
-                    polyline { points: "12.8,6.5 15.3,9 12.8,11.5", stroke: "var(--accent)" }
+                    line { x1: "9.5", y1: "9", x2: "15.2", y2: "9", class: "svg-accent", stroke: "currentColor" }
+                    polyline { points: "12.8,6.5 15.3,9 12.8,11.5", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::OffsetFace => rsx! {
                     rect { x: "4.5", y: "5", width: "9", height: "8", rx: "1" }
-                    rect { x: "2.2", y: "2.8", width: "13.6", height: "12.4", rx: "1.5", stroke: "var(--accent)", stroke_dasharray: "2.5 2" }
+                    rect { x: "2.2", y: "2.8", width: "13.6", height: "12.4", rx: "1.5", class: "svg-accent", stroke: "currentColor", stroke_dasharray: "2.5 2" }
                 },
                 CadIcon::DeleteFace => rsx! {
                     rect { x: "3", y: "3.5", width: "12", height: "11", rx: "1" }
-                    line { x1: "6.5", y1: "6.5", x2: "11.5", y2: "11.5", stroke: "var(--danger)" }
-                    line { x1: "11.5", y1: "6.5", x2: "6.5", y2: "11.5", stroke: "var(--danger)" }
+                    line { x1: "6.5", y1: "6.5", x2: "11.5", y2: "11.5", class: "svg-danger", stroke: "currentColor" }
+                    line { x1: "11.5", y1: "6.5", x2: "6.5", y2: "11.5", class: "svg-danger", stroke: "currentColor" }
                 },
                 CadIcon::Line => rsx! {
                     line { x1: "3.5", y1: "14.5", x2: "14.5", y2: "3.5" }
-                    circle { cx: "3.5", cy: "14.5", r: "1.5", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "14.5", cy: "3.5", r: "1.5", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "3.5", cy: "14.5", r: "1.5", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "14.5", cy: "3.5", r: "1.5", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Arc => rsx! {
                     path { d: "M3.5 14 A10.5 10.5 0 0 1 14 3.5" }
-                    circle { cx: "3.5", cy: "14", r: "1.4", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "14", cy: "3.5", r: "1.4", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "3.5", cy: "14", r: "1.4", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "14", cy: "3.5", r: "1.4", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Circle => rsx! {
                     circle { cx: "9", cy: "9", r: "5.8" }
-                    circle { cx: "9", cy: "9", r: "1.3", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "9", cy: "9", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Rectangle => rsx! {
                     rect { x: "3", y: "4", width: "12", height: "10", rx: "1" }
-                    circle { cx: "3", cy: "4", r: "1.3", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "15", cy: "14", r: "1.3", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "3", cy: "4", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "15", cy: "14", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Spline => rsx! {
                     path { d: "M3 14 C6 3, 12 15, 15 4" }
-                    circle { cx: "3", cy: "14", r: "1.3", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "9", cy: "9", r: "1.3", fill: "var(--accent)", stroke: "none" }
-                    circle { cx: "15", cy: "4", r: "1.3", fill: "var(--accent)", stroke: "none" }
+                    circle { cx: "3", cy: "14", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "9", cy: "9", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "15", cy: "4", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Trim => rsx! {
                     line { x1: "3", y1: "14", x2: "14", y2: "3" }
-                    line { x1: "4", y1: "4", x2: "9", y2: "9", stroke: "var(--danger)", stroke_dasharray: "2 2" }
+                    line { x1: "4", y1: "4", x2: "9", y2: "9", class: "svg-danger", stroke: "currentColor", stroke_dasharray: "2 2" }
                     line { x1: "9", y1: "9", x2: "14.5", y2: "14.5" }
                 },
                 CadIcon::Extend => rsx! {
                     line { x1: "13.5", y1: "3", x2: "13.5", y2: "15" }
                     line { x1: "3", y1: "9", x2: "9", y2: "9" }
-                    line { x1: "9", y1: "9", x2: "13.5", y2: "9", stroke: "var(--accent)", stroke_dasharray: "2 2" }
+                    line { x1: "9", y1: "9", x2: "13.5", y2: "9", class: "svg-accent", stroke: "currentColor", stroke_dasharray: "2 2" }
                 },
                 CadIcon::Offset2d => rsx! {
                     path { d: "M3 13 L3 5 L11 5" }
-                    path { d: "M6.5 14.5 L6.5 8.5 L14.5 8.5", stroke: "var(--accent)" }
+                    path { d: "M6.5 14.5 L6.5 8.5 L14.5 8.5", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Constraint => rsx! {
                     line { x1: "3.5", y1: "14.5", x2: "14.5", y2: "14.5" }
                     line { x1: "3.5", y1: "3.5", x2: "3.5", y2: "14.5" }
-                    rect { x: "3.5", y: "10.5", width: "4", height: "4", stroke: "var(--accent)" }
+                    rect { x: "3.5", y: "10.5", width: "4", height: "4", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Measure => rsx! {
                     line { x1: "3", y1: "13", x2: "15", y2: "5" }
-                    line { x1: "3", y1: "10.5", x2: "3", y2: "15.5", stroke: "var(--accent)" }
-                    line { x1: "15", y1: "2.5", x2: "15", y2: "7.5", stroke: "var(--accent)" }
+                    line { x1: "3", y1: "10.5", x2: "3", y2: "15.5", class: "svg-accent", stroke: "currentColor" }
+                    line { x1: "15", y1: "2.5", x2: "15", y2: "7.5", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Section => rsx! {
                     rect { x: "3", y: "3", width: "12", height: "12", rx: "1" }
-                    line { x1: "2", y1: "9", x2: "16", y2: "9", stroke: "var(--accent)" }
+                    line { x1: "2", y1: "9", x2: "16", y2: "9", class: "svg-accent", stroke: "currentColor" }
                     line { x1: "5", y1: "12", x2: "8", y2: "9" }
                     line { x1: "9", y1: "12", x2: "12", y2: "9" }
                 },
@@ -515,38 +520,38 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                 },
                 CadIcon::Export => rsx! {
                     path { d: "M3 11.5 V14.5 H15 V11.5" }
-                    line { x1: "9", y1: "11.5", x2: "9", y2: "3.5", stroke: "var(--accent)" }
-                    polyline { points: "6,6.5 9,3.5 12,6.5", stroke: "var(--accent)" }
+                    line { x1: "9", y1: "11.5", x2: "9", y2: "3.5", class: "svg-accent", stroke: "currentColor" }
+                    polyline { points: "6,6.5 9,3.5 12,6.5", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Heal => rsx! {
                     path { d: "M9 3 L14.5 5.5 V9.5 C14.5 12.8 12 14.8 9 15.8 C6 14.8 3.5 12.8 3.5 9.5 V5.5 Z" }
-                    line { x1: "9", y1: "6.5", x2: "9", y2: "12", stroke: "var(--accent)" }
-                    line { x1: "6.2", y1: "9.2", x2: "11.8", y2: "9.2", stroke: "var(--accent)" }
+                    line { x1: "9", y1: "6.5", x2: "9", y2: "12", class: "svg-accent", stroke: "currentColor" }
+                    line { x1: "6.2", y1: "9.2", x2: "11.8", y2: "9.2", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Lock => rsx! {
                     rect { x: "4", y: "8.2", width: "10", height: "6.8", rx: "1.2" }
                     path { d: "M6.2 8.2 V6 A2.8 2.8 0 0 1 11.8 6 V8.2" }
                 },
                 CadIcon::Eye => rsx! {
-                    path { d: "M2 9 C4.2 5.2 13.8 5.2 16 9 C13.8 12.8 4.2 12.8 2 9 Z" }
-                    circle { cx: "9", cy: "9", r: "2" }
+                    path { d: "M1.5 9 C3.5 3.2 14.5 3.2 16.5 9 C14.5 14.8 3.5 14.8 1.5 9 Z" }
+                    circle { cx: "9", cy: "9", r: "2.25" }
                 },
                 CadIcon::EyeOff => rsx! {
-                    path { d: "M2.5 9 C4.8 5.5 13.2 5.5 15.5 9" }
+                    path { d: "M1.5 9 C3.5 3.8 14.5 3.8 16.5 9" }
                     line { x1: "3", y1: "14.5", x2: "15", y2: "3.5" }
                 },
                 CadIcon::Check => rsx! {
-                    polyline { points: "3.5,9.5 7.2,13.2 14.8,5", stroke: "var(--success)" }
+                    polyline { points: "3.5,9.5 7.2,13.2 14.8,5", class: "svg-success", stroke: "currentColor" }
                 },
                 CadIcon::Warning => rsx! {
-                    polygon { points: "9,2.8 15.8,14.8 2.2,14.8", stroke: "var(--warning)" }
-                    line { x1: "9", y1: "7", x2: "9", y2: "10.8", stroke: "var(--warning)" }
-                    circle { cx: "9", cy: "12.8", r: "0.8", fill: "var(--warning)", stroke: "none" }
+                    polygon { points: "9,2.8 15.8,14.8 2.2,14.8", class: "svg-warning", stroke: "currentColor" }
+                    line { x1: "9", y1: "7", x2: "9", y2: "10.8", class: "svg-warning", stroke: "currentColor" }
+                    circle { cx: "9", cy: "12.8", r: "0.8", class: "svg-warning", fill: "currentColor", stroke: "none" }
                 },
                 CadIcon::Error => rsx! {
-                    circle { cx: "9", cy: "9", r: "6.2", stroke: "var(--danger)" }
-                    line { x1: "6.5", y1: "6.5", x2: "11.5", y2: "11.5", stroke: "var(--danger)" }
-                    line { x1: "11.5", y1: "6.5", x2: "6.5", y2: "11.5", stroke: "var(--danger)" }
+                    circle { cx: "9", cy: "9", r: "6.2", class: "svg-danger", stroke: "currentColor" }
+                    line { x1: "6.5", y1: "6.5", x2: "11.5", y2: "11.5", class: "svg-danger", stroke: "currentColor" }
+                    line { x1: "11.5", y1: "6.5", x2: "6.5", y2: "11.5", class: "svg-danger", stroke: "currentColor" }
                 },
                 CadIcon::Folder => rsx! {
                     path { d: "M2.5 5 H7 L8.5 6.8 H15.5 V14 H2.5 Z" }
@@ -559,18 +564,22 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                 },
                 CadIcon::Diff => rsx! {
                     rect { x: "2.5", y: "3.5", width: "5.5", height: "11", rx: "1" }
-                    rect { x: "10", y: "3.5", width: "5.5", height: "11", rx: "1", stroke: "var(--accent)" }
+                    rect { x: "10", y: "3.5", width: "5.5", height: "11", rx: "1", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Layers => rsx! {
                     polygon { points: "9,3 15.5,6.5 9,10 2.5,6.5" }
                     polyline { points: "2.5,10 9,13.5 15.5,10" }
-                    polyline { points: "2.5,13 9,16.5 15.5,13", stroke: "var(--accent)" }
+                    polyline { points: "2.5,13 9,16.5 15.5,13", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Zen => rsx! {
                     polyline { points: "3,6.5 3,3 6.5,3" }
                     polyline { points: "11.5,3 15,3 15,6.5" }
                     polyline { points: "15,11.5 15,15 11.5,15" }
                     polyline { points: "6.5,15 3,15 3,11.5" }
+                },
+                CadIcon::Mention => rsx! {
+                    circle { cx: "9", cy: "9", r: "2.6" }
+                    path { d: "M11.6 9 V10.2 A1.8 1.8 0 0 0 15.2 10.2 V9 A6.2 6.2 0 1 0 12.2 14.3" }
                 },
             }
         }

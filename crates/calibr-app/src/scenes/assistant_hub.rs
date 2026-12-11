@@ -55,12 +55,12 @@ pub(super) fn shot_a18_dark_assistant_chat() -> Result<ShotSpec, AppError> {
     }
     state.copilot.pending_patch = Some(CopilotPendingPatch {
         title: "Reinforce Mounting Flange".to_owned(),
-        summary: "Update flange_h from 16.0 mm -> 18.0 mm (1 Ctrl+Z step)".to_owned(),
+        summary: "Update flange_h from 16.0 mm → 18.0 mm (1 Ctrl+Z step)".to_owned(),
         patch: upsert_param_patch("height", "18 mm"),
         volume_delta_mm3: 6420.5,
         mass_delta_g: 17.34,
         dfm_delta: "0 warnings · min wall 4.0 mm".to_owned(),
-        sf_delta: "SF 2.4 -> 3.1 (+29%)".to_owned(),
+        sf_delta: "SF 2.4 → 3.1 (+29%)".to_owned(),
         doc_revision: state.scene_revision,
         expected_doc_hash: state.history.doc.content_hash().to_hex(),
         revision_conflict: false,

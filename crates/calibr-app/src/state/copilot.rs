@@ -586,10 +586,10 @@ impl StudioState {
                     let patch = upsert_param_patch("height", format!("{reinforced:.2} mm"));
                     let _ = self.copilot_stage_dry_run_patch(
                         "Reinforce Height (+25%)",
-                        format!("Increase height {cur:.1} -> {reinforced:.1} mm"),
+                        format!("Increase height {cur:.1} → {reinforced:.1} mm"),
                         patch,
                         "DFM PASS",
-                        format!("SF {sf:.2} -> ~{:.2}", sf * 1.35),
+                        format!("SF {sf:.2} → ~{:.2}", sf * 1.35),
                     );
                 }
                 format!(
@@ -610,7 +610,7 @@ impl StudioState {
                         + brep.torus_count
                         + brep.nurbs_count;
                     format!(
-                        "Clean Scan -> B-Rep: {} welded, {total_faces} faces fitted (watertight={}). Ready for STEP/IGES export.",
+                        "Clean Scan → B-Rep: {} welded, {total_faces} faces fitted (watertight={}). Ready for STEP/IGES export.",
                         prep.welded_vertices, brep.watertight
                     )
                 }
@@ -628,7 +628,7 @@ impl StudioState {
                 let out_path = std::env::temp_dir().join("calibr_slicer_export.3mf");
                 let bytes = self.send_to_slicer_3mf(&out_path)?;
                 format!(
-                    "Send to 3D Printer: auto bed-face drop + multi-body 3MF ({bytes} B) -> {}",
+                    "Send to 3D Printer: auto bed-face drop + multi-body 3MF ({bytes} B) → {}",
                     out_path.display()
                 )
             }

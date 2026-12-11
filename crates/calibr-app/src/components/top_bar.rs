@@ -12,6 +12,11 @@ use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
+#[cfg(target_os = "macos")]
+const SEARCH_SHORTCUT_CHIP: &str = "⌃K";
+#[cfg(not(target_os = "macos"))]
+const SEARCH_SHORTCUT_CHIP: &str = "Ctrl K";
+
 /// Top-level studio header bar (`38 px`).
 #[component]
 pub fn TopBar() -> Element {
@@ -181,7 +186,7 @@ pub fn TopBar() -> Element {
                     },
                     CadIconSvg { icon: CadIcon::Search, size: 12 }
                     span { class: "cmd-trigger-label", "Search..." }
-                    span { class: "kbd-chip", "^K" }
+                    span { class: "kbd-chip", "{SEARCH_SHORTCUT_CHIP}" }
                 }
                 button {
                     id: "topbar.assistant",

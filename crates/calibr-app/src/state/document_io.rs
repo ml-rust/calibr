@@ -61,7 +61,7 @@ impl StudioState {
         self.inspector = InspectorPanel::Hidden;
         self.toast = Some((
             false,
-            format!("Exported {fmt} ({bytes} B) -> {}", path.display()),
+            format!("Exported {fmt} ({bytes} B) → {}", path.display()),
         ));
         Ok(bytes)
     }
@@ -426,7 +426,7 @@ impl StudioState {
         )?;
         self.toast = Some((
             false,
-            format!("Sent to Slicer (3MF, {bytes} B) -> {}", path.display()),
+            format!("Sent to Slicer (3MF, {bytes} B) → {}", path.display()),
         ));
         Ok(bytes)
     }

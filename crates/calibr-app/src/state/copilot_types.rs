@@ -154,7 +154,7 @@ impl CopilotPlaybookKind {
             Self::ToolingReview => "Tooling Review",
             Self::DfmCheckAndFix => "DFM Check & Fix",
             Self::RunFeaAndReinforce => "Run FEA & Reinforce",
-            Self::CleanScanStlToBrep => "Clean Scan STL -> STEP/IGES",
+            Self::CleanScanStlToBrep => "Clean Scan STL → STEP/IGES",
             Self::KnitSurfaceToSolid => "Knit Surface to Solid",
             Self::SendTo3dPrinter => "Send to 3D Printer (3MF)",
         }

@@ -1050,10 +1050,7 @@ impl StudioState {
                     &out_path,
                 )?;
                 self.inspector = InspectorPanel::Hidden;
-                self.toast = Some((
-                    false,
-                    format!("Exported {fmt} ({bytes} B) -> {out_display}"),
-                ));
+                self.toast = Some((false, format!("Exported {fmt} ({bytes} B) → {out_display}")));
                 (
                     format!("Exported {fmt} ({bytes} B)"),
                     json!({

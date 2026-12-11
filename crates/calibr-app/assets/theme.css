@@ -183,7 +183,8 @@
 }
 
 .cmd-trigger {
-  width: 11.2rem;
+  min-width: 11.2rem;
+  width: auto;
   justify-content: space-between;
   padding: 0 6px;
   flex-shrink: 0;
@@ -3199,3 +3200,10 @@
   color: #0369a1;
   border-color: #0369a1;
 }
+
+/* Inline SVG semantic color helpers (blitz-dom resolves currentColor via computed CSS color) */
+.svg-accent { color: var(--accent); }
+.svg-cut { color: var(--cut-coral); }
+.svg-success { color: var(--success); }
+.svg-warning { color: var(--warning); }
+.svg-danger { color: var(--danger); }

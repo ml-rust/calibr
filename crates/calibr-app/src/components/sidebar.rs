@@ -212,7 +212,11 @@ pub fn Sidebar() -> Element {
                                     "⋮⋮"
                                 }
                                 CadIconSvg { icon: feat.icon, size: 14 }
-                                span { class: "tree-row-label", "{feat.label}" }
+                                span {
+                                    class: "tree-row-label",
+                                    title: "{feat.label}",
+                                    "{truncate_sidebar_label(&feat.label, 15)}"
+                                }
                                 if feat.has_error {
                                     span { class: "tree-badge-err", "ERR" }
                                 }
@@ -233,7 +237,7 @@ pub fn Sidebar() -> Element {
                                             );
                                         }
                                     },
-                                    "@"
+                                    CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                 }
                                 button {
                                     class: "icon-btn",
@@ -368,7 +372,11 @@ pub fn Sidebar() -> Element {
                                                 body.color_hex[0], body.color_hex[1], body.color_hex[2]
                                             ),
                                         }
-                                        span { class: "tree-row-label", "{body.label}" }
+                                        span {
+                                            class: "tree-row-label",
+                                            title: "{body.label}",
+                                            {truncate_sidebar_label(&body.label, if child_count > 0 { 9 } else { 12 })}
+                                        }
                                         if body.is_open_surface {
                                             span { class: "body-kind-chip", "Surface" }
                                         }
@@ -394,7 +402,7 @@ pub fn Sidebar() -> Element {
                                                     );
                                                 }
                                             },
-                                            "@"
+                                            CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                         }
                                         if body.visible {
                                             CadIconSvg { icon: CadIcon::Eye, size: 13 }
@@ -459,7 +467,11 @@ pub fn Sidebar() -> Element {
                                                     "⋮⋮"
                                                 }
                                                 CadIconSvg { icon: feat.icon, size: 13 }
-                                                span { class: "tree-row-label", "{feat.label}" }
+                                                span {
+                                                    class: "tree-row-label",
+                                                    title: "{feat.label}",
+                                                    "{truncate_sidebar_label(&feat.label, 11)}"
+                                                }
                                                 if feat.has_error {
                                                     span { class: "tree-badge-err", "ERR" }
                                                 }
@@ -480,7 +492,7 @@ pub fn Sidebar() -> Element {
                                                             );
                                                         }
                                                     },
-                                                    "@"
+                                                    CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                                 }
                                                 button {
                                                     class: "icon-btn",
@@ -609,7 +621,7 @@ pub fn Sidebar() -> Element {
                                             );
                                         }
                                     },
-                                    "@"
+                                    CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                 }
                                 if let Some(err) = &param.error {
                                     span { class: "param-err-text", "{err}" }
@@ -629,5 +641,28 @@ pub fn Sidebar() -> Element {
                 }
             }
         }
+    }
+}
+
+fn truncate_sidebar_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = label.chars().take(keep).collect();
+    let trimmed = prefix.trim_end_matches([' ', '(', '-']);
+    format!("{trimmed}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_sidebar_label;
+
+    #[test]
+    fn truncate_sidebar_label_preserves_short_and_trims_trailing_punct() {
+        assert_eq!(truncate_sidebar_label("Body 1", 13), "Body 1");
+        assert_eq!(truncate_sidebar_label("Extrude1 (Boss)", 10), "Extrude1…");
+        assert_eq!(truncate_sidebar_label("Fillet - Outer Edge", 9), "Fillet…");
+        assert_eq!(truncate_sidebar_label("BaseSketch12345", 10), "BaseSketc…");
     }
 }

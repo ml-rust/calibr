@@ -20,11 +20,13 @@ use crate::uniforms::{
     GroundShadowUniforms, NO_ENTITY_ID, OverlayUniforms, SsaoUniforms,
 };
 
+#[cfg(test)]
+use super::types::build_overlay_2d_geometry;
 use super::types::{
     EDGE_VERTEX_ATTRS, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d,
     GpuSectionCapVertex, GpuVertex, OVERLAY_2D_VERTEX_ATTRS, OVERLAY_3D_VERTEX_ATTRS,
-    SECTION_CAP_VERTEX_ATTRS, SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry,
-    build_section_cap_geometry,
+    SECTION_CAP_VERTEX_ATTRS, SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry_scaled,
+    build_section_cap_geometry, sanitize_dpi_scale,
 };
 
 /// Main CAD surface, sharp B-Rep crease edge, and infinite metric grid WGSL shader source.
@@ -543,6 +545,7 @@ pub struct WgpuViewportPipeline {
     overlay_3d_vbo: DynamicVertexBuffer,
     hud_quad_vbo: DynamicVertexBuffer,
     hud_line_vbo: DynamicVertexBuffer,
+    dpi_scale: f32,
 }
 
 impl WgpuViewportPipeline {
@@ -1028,7 +1031,13 @@ impl WgpuViewportPipeline {
             overlay_3d_vbo: DynamicVertexBuffer::new(),
             hud_quad_vbo: DynamicVertexBuffer::new(),
             hud_line_vbo: DynamicVertexBuffer::new(),
+            dpi_scale: 1.0,
         }
+    }
+
+    /// Sets the HiDPI/UI scale factor applied to screen-space 2D HUD overlays (ViewCube, triad, colorbar, labels).
+    pub fn set_dpi_scale(&mut self, scale: f32) {
+        self.dpi_scale = sanitize_dpi_scale(scale);
     }
 
     fn create_bind_group(
@@ -1495,7 +1504,7 @@ impl WgpuViewportPipeline {
 
         // Upload 2D HUD scalar colorbar legend and overlay primitive buffers.
         let (hud_quads, hud_lines) =
-            build_overlay_2d_geometry(scene, overlay, width, height, theme);
+            build_overlay_2d_geometry_scaled(scene, overlay, width, height, theme, self.dpi_scale);
         let hud_quad_count = if hud_quads.is_empty() {
             0
         } else {

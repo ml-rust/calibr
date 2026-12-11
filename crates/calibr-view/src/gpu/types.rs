@@ -348,7 +348,7 @@ pub fn build_section_cap_geometry(
 }
 
 /// Builds 2D GPU HUD quad triangles and line segments for the optional FEA scalar colorbar
-/// legend and any active [`OverlayScene`] primitives.
+/// legend and any active [`OverlayScene`] primitives at `1.0` DPI scale.
 #[must_use]
 pub fn build_overlay_2d_geometry(
     scene: &CadScene,
@@ -357,6 +357,31 @@ pub fn build_overlay_2d_geometry(
     height: u32,
     theme: ThemeMode,
 ) -> (Vec<GpuOverlayVertex2d>, Vec<GpuOverlayVertex2d>) {
+    build_overlay_2d_geometry_scaled(scene, overlay, width, height, theme, 1.0)
+}
+
+#[inline]
+pub(crate) fn sanitize_dpi_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Builds 2D GPU HUD quad triangles and line segments for the optional FEA scalar colorbar
+/// legend and any active [`OverlayScene`] primitives, scaling fixed-pixel HUD elements by
+/// `dpi_scale` while keeping projected primitive coordinates in physical viewport pixels.
+#[must_use]
+pub fn build_overlay_2d_geometry_scaled(
+    scene: &CadScene,
+    overlay: Option<&OverlayScene>,
+    width: u32,
+    height: u32,
+    theme: ThemeMode,
+    dpi_scale: f32,
+) -> (Vec<GpuOverlayVertex2d>, Vec<GpuOverlayVertex2d>) {
+    let scale = sanitize_dpi_scale(dpi_scale);
     let mut quads = Vec::new();
     let mut lines = Vec::new();
 
@@ -446,7 +471,7 @@ pub fn build_overlay_2d_geometry(
                 } => {
                     push_2d_line(&mut lines, *anchor_a, *anchor_b, *color);
                     if !label.is_empty() {
-                        push_2d_bitmap_text(&mut quads, label, *text_pos, *color, 1.0);
+                        push_2d_bitmap_text(&mut quads, label, *text_pos, *color, scale);
                     }
                 }
                 OverlayPrimitive::TriadGizmo {
@@ -460,7 +485,7 @@ pub fn build_overlay_2d_geometry(
                     push_2d_line(&mut lines, *origin, *z_tip, [0.25, 0.58, 0.98, 1.0]);
                 }
                 OverlayPrimitive::Badge { pos, color, .. } => {
-                    let r = 6.0_f32;
+                    let r = 6.0_f32 * scale;
                     push_2d_rect_quad(
                         &mut quads,
                         pos[0] - r,
@@ -475,7 +500,15 @@ pub fn build_overlay_2d_geometry(
     }
 
     // 2. Corner triad, ViewCube wireframe badge, and FEA Scalar Colorbar Legend with 5x7 text.
-    append_scene_hud_2d(&mut quads, scene, &scene.camera, width, height, theme);
+    append_scene_hud_2d(
+        &mut quads,
+        scene,
+        &scene.camera,
+        width,
+        height,
+        theme,
+        scale,
+    );
 
     (quads, lines)
 }
@@ -524,7 +557,15 @@ pub fn build_scene_overlays_gpu_with_rte(
 
     let mut verts_2d = Vec::new();
     if width > 0 && height > 0 {
-        append_scene_hud_2d(&mut verts_2d, scene, camera, width, height, scene.theme);
+        append_scene_hud_2d(
+            &mut verts_2d,
+            scene,
+            camera,
+            width,
+            height,
+            scene.theme,
+            1.0,
+        );
     }
 
     (verts_3d, verts_2d)
@@ -537,12 +578,13 @@ fn append_scene_hud_2d(
     width: u32,
     height: u32,
     theme: ThemeMode,
+    dpi_scale: f32,
 ) {
     if scene.show_triad {
-        append_corner_triad_2d(quads, camera, width, height, theme);
+        append_corner_triad_2d(quads, camera, width, height, theme, dpi_scale);
     }
     if scene.show_viewcube {
-        append_viewcube_2d(quads, camera, width, height, theme);
+        append_viewcube_2d(quads, camera, width, height, theme, dpi_scale);
     }
     if let Some(legend) = scene.scalar_legend.as_ref() {
         append_scalar_colorbar_2d(
@@ -550,9 +592,9 @@ fn append_scene_hud_2d(
             legend,
             &scene.fea_post,
             scene.show_viewcube,
-            width,
-            height,
+            (width, height),
             theme,
+            dpi_scale,
         );
     }
 }
@@ -563,15 +605,16 @@ fn append_corner_triad_2d(
     width: u32,
     height: u32,
     theme: ThemeMode,
+    dpi_scale: f32,
 ) {
     let logical_w = width as f32;
     let logical_h = height as f32;
-    if logical_w < 96.0 || logical_h < 96.0 {
+    if logical_w < 96.0 * dpi_scale || logical_h < 96.0 * dpi_scale {
         return;
     }
 
-    let origin = [46.0_f32, logical_h - 46.0];
-    let axis_len_px = 28.0_f32;
+    let origin = [46.0_f32 * dpi_scale, logical_h - 46.0 * dpi_scale];
+    let axis_len_px = 28.0_f32 * dpi_scale;
     let (s, u, f) = camera.basis();
     let (col_x, col_y, col_z, center_col) = match theme {
         ThemeMode::Dark => (
@@ -602,7 +645,7 @@ fn append_corner_triad_2d(
         let dx = sx * axis_len_px;
         let dy = -sy * axis_len_px;
         let proj_len = dx.hypot(dy);
-        if is_z && camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 {
+        if is_z && camera.projection == ProjectionMode::Orthographic && proj_len < 4.0 * dpi_scale {
             continue;
         }
         let depth = dot3(axis, scale3(f, -1.0));
@@ -611,26 +654,30 @@ fn append_corner_triad_2d(
     axes.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     // Center hub quad.
+    let hub_r = 2.2 * dpi_scale;
     push_2d_rect_quad(
         quads,
-        origin[0] - 2.2,
-        origin[1] - 2.2,
-        origin[0] + 2.2,
-        origin[1] + 2.2,
+        origin[0] - hub_r,
+        origin[1] - hub_r,
+        origin[0] + hub_r,
+        origin[1] + hub_r,
         center_col,
     );
 
     for (_, dx, dy, proj_len, col, lbl) in axes {
         let tip = [origin[0] + dx, origin[1] + dy];
-        push_2d_stroke_quad(quads, origin, tip, 2.0, col);
-        let (lx, ly) = if proj_len > 0.5 {
+        push_2d_stroke_quad(quads, origin, tip, 2.0 * dpi_scale, col);
+        let (lx, ly) = if proj_len > 0.5 * dpi_scale {
             let ux = dx / proj_len;
             let uy = dy / proj_len;
-            (tip[0] + ux * 6.5 - 2.5, tip[1] + uy * 6.5 - 3.5)
+            (
+                tip[0] + ux * (6.5 * dpi_scale) - 2.5 * dpi_scale,
+                tip[1] + uy * (6.5 * dpi_scale) - 3.5 * dpi_scale,
+            )
         } else {
-            (origin[0] + 5.0, origin[1] - 11.0)
+            (origin[0] + 5.0 * dpi_scale, origin[1] - 11.0 * dpi_scale)
         };
-        push_2d_bitmap_text(quads, lbl, [lx, ly], col, 1.0);
+        push_2d_bitmap_text(quads, lbl, [lx, ly], col, dpi_scale);
     }
 }
 
@@ -640,9 +687,10 @@ fn append_viewcube_2d(
     width: u32,
     height: u32,
     theme: ThemeMode,
+    dpi_scale: f32,
 ) {
-    let size = 76.0_f32;
-    let margin = 12.0_f32;
+    let size = 76.0_f32 * dpi_scale;
+    let margin = 12.0_f32 * dpi_scale;
     let logical_w = width as f32;
     let logical_h = height as f32;
     if logical_w < size + margin * 2.0 || logical_h < size + margin * 2.0 {
@@ -712,13 +760,19 @@ fn append_viewcube_2d(
         quads.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
 
         for k in 0..4 {
-            push_2d_stroke_quad(quads, q[k], q[(k + 1) % 4], 1.1, border_col);
+            push_2d_stroke_quad(quads, q[k], q[(k + 1) % 4], 1.1 * dpi_scale, border_col);
         }
 
         if facing > 0.25 {
             let q_cx = 0.25 * (q[0][0] + q[1][0] + q[2][0] + q[3][0]);
             let q_cy = 0.25 * (q[0][1] + q[1][1] + q[2][1] + q[3][1]);
-            push_2d_bitmap_text(quads, lbl, [q_cx - 2.5, q_cy - 3.5], palette.text_fg, 1.0);
+            push_2d_bitmap_text(
+                quads,
+                lbl,
+                [q_cx - 2.5 * dpi_scale, q_cy - 3.5 * dpi_scale],
+                palette.text_fg,
+                dpi_scale,
+            );
         }
     }
 }
@@ -728,30 +782,29 @@ fn append_scalar_colorbar_2d(
     legend: &ScalarColorbar,
     fea_post: &FeaPostConfig,
     has_viewcube: bool,
-    width: u32,
-    height: u32,
+    vp: (u32, u32),
     theme: ThemeMode,
+    dpi_scale: f32,
 ) {
-    let logical_w = width as f32;
-    let logical_h = height as f32;
-    if logical_w < 200.0 || logical_h < 240.0 {
+    let logical_w = vp.0 as f32;
+    let logical_h = vp.1 as f32;
+    if logical_w < 200.0 * dpi_scale || logical_h < 240.0 * dpi_scale {
         return;
     }
 
-    let card_w = 154.0_f32;
-    let card_h = if legend.safety_factor.is_some() {
+    let card_w = 154.0_f32 * dpi_scale;
+    let card_h = (if legend.safety_factor.is_some() {
         264.0_f32
     } else {
         238.0_f32
-    };
-    let x0 = (logical_w - card_w - 14.0).max(10.0);
-    let y0 = if has_viewcube { 102.0 } else { 48.0 };
+    }) * dpi_scale;
+    let x0 = (logical_w - card_w - 14.0 * dpi_scale).max(10.0 * dpi_scale);
+    let y0 = (if has_viewcube { 102.0 } else { 48.0 }) * dpi_scale;
     let x1 = x0 + card_w;
-    let y1 = (y0 + card_h).min(logical_h - 14.0);
-    if y1 - y0 < 150.0 {
+    let y1 = (y0 + card_h).min(logical_h - 14.0 * dpi_scale);
+    if y1 - y0 < 150.0 * dpi_scale {
         return;
     }
-
     let (bg_col, border_col, fg_col, muted_col) = match theme {
         ThemeMode::Dark => (
             [0.09_f32, 0.11, 0.14, 0.90],
@@ -769,23 +822,29 @@ fn append_scalar_colorbar_2d(
 
     // Card background & crisp border.
     push_2d_rect_quad(quads, x0, y0, x1, y1, bg_col);
-    push_2d_quad_outline(quads, x0, y0, x1, y1, 1.0, border_col);
+    push_2d_quad_outline(quads, x0, y0, x1, y1, 1.0 * dpi_scale, border_col);
 
     // Header text (e.g. "VON MISES (MPa)").
     let header = format!("{} ({})", legend.title, legend.unit);
-    push_2d_bitmap_text(quads, &header, [x0 + 8.0, y0 + 9.0], fg_col, 1.35);
+    push_2d_bitmap_text(
+        quads,
+        &header,
+        [x0 + 8.0 * dpi_scale, y0 + 9.0 * dpi_scale],
+        fg_col,
+        1.35 * dpi_scale,
+    );
 
     // Smooth vertical FEA colormap gradient quad (t = 1.0 top -> 0.0 bottom).
-    let bar_x0 = x0 + 12.0;
-    let bar_x1 = bar_x0 + 22.0;
-    let bar_y0 = y0 + 28.0;
+    let bar_x0 = x0 + 12.0 * dpi_scale;
+    let bar_x1 = bar_x0 + 22.0 * dpi_scale;
+    let bar_y0 = y0 + 28.0 * dpi_scale;
     let bar_y1 = y1
-        - if legend.safety_factor.is_some() {
+        - (if legend.safety_factor.is_some() {
             38.0
         } else {
             14.0
-        };
-    let bar_h = (bar_y1 - bar_y0).max(40.0);
+        }) * dpi_scale;
+    let bar_h = (bar_y1 - bar_y0).max(40.0 * dpi_scale);
     let white = [1.0_f32, 1.0, 1.0, 1.0];
     let (top_t, bot_t) = if fea_post.plot_mode == FeaPlotMode::FactorOfSafety {
         let thresh = if fea_post.fos_threshold.is_finite() && fea_post.fos_threshold > 1e-6 {
@@ -821,14 +880,28 @@ fn append_scalar_colorbar_2d(
         scalar_t: bot_t,
     };
     quads.extend_from_slice(&[tl, tr, br, tl, br, bl]);
-    push_2d_quad_outline(quads, bar_x0, bar_y0, bar_x1, bar_y1, 1.0, border_col);
+    push_2d_quad_outline(
+        quads,
+        bar_x0,
+        bar_y0,
+        bar_x1,
+        bar_y1,
+        1.0 * dpi_scale,
+        border_col,
+    );
 
     // 5 tick marks + numeric values + MAX/MIN badges.
     for i in 0..=4 {
         let frac = (i as f32) / 4.0;
         let ty = bar_y0 + frac * bar_h;
         let val = legend.max_val - frac * (legend.max_val - legend.min_val);
-        push_2d_stroke_quad(quads, [bar_x1, ty], [bar_x1 + 4.0, ty], 1.0, muted_col);
+        push_2d_stroke_quad(
+            quads,
+            [bar_x1, ty],
+            [bar_x1 + 4.0 * dpi_scale, ty],
+            1.0 * dpi_scale,
+            muted_col,
+        );
 
         let tick_lbl = if i == 0 {
             format!("{val:.1} MAX")
@@ -844,37 +917,43 @@ fn append_scalar_colorbar_2d(
         } else {
             fg_col
         };
-        push_2d_bitmap_text(quads, &tick_lbl, [bar_x1 + 8.0, ty - 5.0], tick_col, 1.25);
+        push_2d_bitmap_text(
+            quads,
+            &tick_lbl,
+            [bar_x1 + 8.0 * dpi_scale, ty - 5.0 * dpi_scale],
+            tick_col,
+            1.25 * dpi_scale,
+        );
     }
 
     // Optional SF badge card + label at bottom.
     if let Some(sf) = legend.safety_factor {
-        let badge_y0 = bar_y1 + 10.0;
-        let badge_y1 = badge_y0 + 20.0;
+        let badge_y0 = bar_y1 + 10.0 * dpi_scale;
+        let badge_y1 = badge_y0 + 20.0 * dpi_scale;
         push_2d_rect_quad(
             quads,
-            x0 + 8.0,
+            x0 + 8.0 * dpi_scale,
             badge_y0,
-            x1 - 8.0,
+            x1 - 8.0 * dpi_scale,
             badge_y1,
             [0.10, 0.42, 0.26, 0.85],
         );
         push_2d_quad_outline(
             quads,
-            x0 + 8.0,
+            x0 + 8.0 * dpi_scale,
             badge_y0,
-            x1 - 8.0,
+            x1 - 8.0 * dpi_scale,
             badge_y1,
-            1.0,
+            1.0 * dpi_scale,
             [0.24, 0.82, 0.52, 0.95],
         );
         let sf_lbl = format!("SF: {sf:.2} PASS");
         push_2d_bitmap_text(
             quads,
             &sf_lbl,
-            [x0 + 16.0, badge_y0 + 5.0],
+            [x0 + 16.0 * dpi_scale, badge_y0 + 5.0 * dpi_scale],
             [0.92, 0.98, 0.95, 1.0],
-            1.25,
+            1.25 * dpi_scale,
         );
     }
 }
@@ -1141,4 +1220,66 @@ fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
     let has_neg = (c1 < -1e-12) || (c2 < -1e-12) || (c3 < -1e-12);
     let has_pos = (c1 > 1e-12) || (c2 > 1e-12) || (c3 > 1e-12);
     !(has_neg && has_pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quad_span(verts: &[GpuOverlayVertex2d]) -> (f32, f32) {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for v in verts {
+            min_x = min_x.min(v.pos_px[0]);
+            max_x = max_x.max(v.pos_px[0]);
+            min_y = min_y.min(v.pos_px[1]);
+            max_y = max_y.max(v.pos_px[1]);
+        }
+        (max_x - min_x, max_y - min_y)
+    }
+
+    #[test]
+    fn hud_2d_scales_viewcube_and_triad_with_dpi_scale() {
+        let mut viewcube_scene = CadScene::new();
+        viewcube_scene.show_viewcube = true;
+        viewcube_scene.show_triad = false;
+        let (vc_1x, _) = build_overlay_2d_geometry_scaled(
+            &viewcube_scene,
+            None,
+            1280,
+            720,
+            ThemeMode::Dark,
+            1.0,
+        );
+        let (vc_2x, _) = build_overlay_2d_geometry_scaled(
+            &viewcube_scene,
+            None,
+            1280,
+            720,
+            ThemeMode::Dark,
+            2.0,
+        );
+        assert!(!vc_1x.is_empty());
+        assert!(!vc_2x.is_empty());
+        let (vc_w1, vc_h1) = quad_span(&vc_1x);
+        let (vc_w2, vc_h2) = quad_span(&vc_2x);
+        assert!(vc_w2 > vc_w1 * 1.8);
+        assert!(vc_h2 > vc_h1 * 1.8);
+
+        let mut triad_scene = CadScene::new();
+        triad_scene.show_viewcube = false;
+        triad_scene.show_triad = true;
+        let (tr_1x, _) =
+            build_overlay_2d_geometry_scaled(&triad_scene, None, 1280, 720, ThemeMode::Dark, 1.0);
+        let (tr_2x, _) =
+            build_overlay_2d_geometry_scaled(&triad_scene, None, 1280, 720, ThemeMode::Dark, 2.0);
+        assert!(!tr_1x.is_empty());
+        assert!(!tr_2x.is_empty());
+        let (tr_w1, tr_h1) = quad_span(&tr_1x);
+        let (tr_w2, tr_h2) = quad_span(&tr_2x);
+        assert!(tr_w2 > tr_w1 * 1.8);
+        assert!(tr_h2 > tr_h1 * 1.8);
+    }
 }

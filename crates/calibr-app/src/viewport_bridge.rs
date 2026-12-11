@@ -140,13 +140,40 @@ impl ViewportSnapshot {
     }
 }
 
+/// Sanitizes a HiDPI / UI-zoom scale factor, returning `1.0` for non-finite or non-positive values.
+#[inline]
+#[must_use]
+pub(crate) fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Converts physical framebuffer pixel dimensions `(width, height)` into CSS logical dimensions
+/// using `scale`, clamping non-zero dimensions to at least `1`.
+#[inline]
+#[must_use]
+pub(crate) fn physical_to_logical_size(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let s = sanitize_scale(scale);
+    let lw = (f64::from(width) / s).round().max(1.0) as u32;
+    let lh = (f64::from(height) / s).round().max(1.0) as u32;
+    (lw, lh)
+}
+
 /// Thread-safe shared state between Dioxus reactive components and [`CalibrViewportWidget`].
 #[derive(Debug)]
 pub struct ViewportBridgeState {
     /// Latest synchronized [`ViewportSnapshot`] stored behind `Arc` to eliminate per-frame clones.
     pub latest: Arc<ViewportSnapshot>,
-    /// Last painted physical pixel dimensions `(width, height)` reported by Blitz layout.
+    /// Last painted CSS logical dimensions `(width, height)` matching DOM pointer coordinates.
     pub last_size: (u32, u32),
+    /// Active HiDPI / UI-zoom scale factor reported by Blitz layout.
+    pub last_scale: f64,
     /// Whether a redraw is pending for the next paint cycle.
     pub dirty: bool,
     /// Real measured duration of the most recent viewport render in milliseconds.
@@ -162,6 +189,7 @@ pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: Arc::new(ViewportSnapshot::from_state(state)),
         last_size: state.viewport_size,
+        last_scale: 1.0,
         dirty: true,
         last_render_ms: state.last_render_ms,
     }))
@@ -206,17 +234,30 @@ pub fn bridge_size(bridge: &SharedViewportBridge) -> Option<(u32, u32)> {
     bridge.lock().ok().map(|guard| guard.last_size)
 }
 
+/// Reads the last painted HiDPI / UI-zoom scale factor from `bridge`.
+#[must_use]
+pub fn bridge_scale(bridge: &SharedViewportBridge) -> Option<f64> {
+    bridge.lock().ok().map(|guard| guard.last_scale)
+}
+
 /// Reads the last measured viewport render time in milliseconds from `bridge`.
 #[must_use]
 pub fn bridge_render_ms(bridge: &SharedViewportBridge) -> Option<f64> {
     bridge.lock().ok().and_then(|guard| guard.last_render_ms)
 }
 
-/// Builds the combined screen-space [`OverlayScene`] for `snap` at `vp_w x vp_h`.
-fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> OverlayScene {
+/// Builds the combined screen-space [`OverlayScene`] for `snap` at `vp_w x vp_h` with `dpi_scale`.
+fn build_overlay_scene(
+    snap: &ViewportSnapshot,
+    vp_w: u32,
+    vp_h: u32,
+    dpi_scale: f32,
+) -> OverlayScene {
     if snap.scene.drawing_sheet.is_some() {
         return OverlayScene::new();
     }
+    let scale = sanitize_scale(f64::from(dpi_scale)) as f32;
+    let scale_strokes = (scale - 1.0).abs() > 1e-4;
     let mut combined = OverlayScene::new();
 
     if let Some((sketch, icon_cfg)) = &snap.active_sketch
@@ -230,16 +271,33 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
             icon_cfg,
         )
     {
+        let before = combined.primitives.len();
         combined.primitives.extend(sk_ov.primitives);
+        if scale_strokes {
+            for prim in combined.primitives.iter_mut().skip(before) {
+                match prim {
+                    OverlayPrimitive::Circle { radius, .. } => *radius *= scale,
+                    OverlayPrimitive::Line { width, .. } => *width *= scale,
+                    _ => {}
+                }
+            }
+        }
     }
 
     for &(res, prec) in &snap.active_measures {
         let before = combined.primitives.len();
         combined.push_measure_callout(&res, prec, &snap.scene.camera, vp_w, vp_h, snap.theme);
-        if res.center_distance_mm.is_some() {
-            for prim in combined.primitives.iter_mut().skip(before) {
-                if let OverlayPrimitive::DimensionCallout { label, .. } = prim {
-                    *label = format!("Min Gap: {label}");
+        for prim in combined.primitives.iter_mut().skip(before) {
+            if res.center_distance_mm.is_some()
+                && let OverlayPrimitive::DimensionCallout { label, .. } = prim
+            {
+                *label = format!("Min Gap: {label}");
+            }
+            if scale_strokes {
+                match prim {
+                    OverlayPrimitive::Circle { radius, .. } => *radius *= scale,
+                    OverlayPrimitive::Line { width, .. } => *width *= scale,
+                    _ => {}
                 }
             }
         }
@@ -248,7 +306,7 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
     if let Some(anchor) = snap.world_triad_anchor
         && let Some(px) = snap.scene.camera.project_point(anchor, vp_w, vp_h)
     {
-        combined.push_triad(&snap.scene.camera, [px[0], px[1]], 44.0);
+        combined.push_triad(&snap.scene.camera, [px[0], px[1]], 44.0 * scale);
     }
 
     let vp_pal = ThemePalette::for_mode(snap.theme);
@@ -261,7 +319,7 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
                 start: [pa[0], pa[1]],
                 end: [pb[0], pb[1]],
                 color: *col,
-                width: 1.0,
+                width: 1.0 * scale,
                 dashed: true,
             });
         }
@@ -276,7 +334,7 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
                 start: [pa[0], pa[1]],
                 end: [pb[0], pb[1]],
                 color: g_line.color,
-                width: 2.0,
+                width: 2.0 * scale,
                 dashed: false,
             });
         }
@@ -291,7 +349,7 @@ fn build_overlay_scene(snap: &ViewportSnapshot, vp_w: u32, vp_h: u32) -> Overlay
                 start: [pa[0], pa[1]],
                 end: [pb[0], pb[1]],
                 color: o_line.color,
-                width: 1.8,
+                width: 1.8 * scale,
                 dashed: false,
             });
         }
@@ -541,7 +599,7 @@ pub fn render_snapshot_rgba8(
     if width == 0 || height == 0 {
         return None;
     }
-    let overlay = build_overlay_scene(snap, width, height);
+    let overlay = build_overlay_scene(snap, width, height, 1.0);
     render_snapshot_rgba8_with_overlay(snap, &overlay, width, height, supersample)
 }
 
@@ -580,6 +638,7 @@ struct GpuTextureTarget {
     rendered_revision: u64,
     rendered_sketch_revision: u64,
     rendered_theme: ThemeMode,
+    rendered_scale_bits: u32,
 }
 
 impl GpuTextureTarget {
@@ -626,6 +685,7 @@ impl GpuTextureTarget {
             rendered_revision: 0,
             rendered_sketch_revision: 0,
             rendered_theme: ThemeMode::Dark,
+            rendered_scale_bits: 0,
         })
     }
 
@@ -661,15 +721,17 @@ impl GpuTextureTarget {
         self.height = height;
         self.rendered_revision = 0;
         self.rendered_sketch_revision = 0;
+        self.rendered_scale_bits = 0;
         Some(())
     }
 }
 
-/// Cached screen-space overlay keyed by `(sketch_revision, scene_revision, width, height)`.
+/// Cached screen-space overlay keyed by `(sketch_revision, scene_revision, width, height, scale_bits)`.
 struct CachedOverlay {
     sketch_revision: u64,
     scene_revision: u64,
     size: (u32, u32),
+    scale_bits: u32,
     overlay: OverlayScene,
 }
 
@@ -682,6 +744,7 @@ pub struct CalibrViewportWidget {
     last_frame_revision: u64,
     last_sketch_revision: u64,
     last_frame_size: (u32, u32),
+    last_frame_scale_bits: u32,
     last_frame_theme: ThemeMode,
     last_frame_is_drawing: bool,
     cached_blob: Option<Blob<u8>>,
@@ -699,6 +762,7 @@ impl CalibrViewportWidget {
             last_frame_revision: 0,
             last_sketch_revision: 0,
             last_frame_size: (0, 0),
+            last_frame_scale_bits: 1.0_f32.to_bits(),
             last_frame_theme: ThemeMode::Dark,
             last_frame_is_drawing: false,
             cached_blob: None,
@@ -706,10 +770,17 @@ impl CalibrViewportWidget {
         }
     }
 
-    fn is_cache_valid(&self, snap: &ViewportSnapshot, width: u32, height: u32) -> bool {
+    fn is_cache_valid(
+        &self,
+        snap: &ViewportSnapshot,
+        width: u32,
+        height: u32,
+        scale_bits: u32,
+    ) -> bool {
         self.cached_blob.is_some()
             && self.last_frame_revision == snap.scene_revision
             && self.last_frame_size == (width, height)
+            && self.last_frame_scale_bits == scale_bits
             && self.last_frame_theme == snap.theme
             && self.last_frame_is_drawing == snap.scene.drawing_sheet.is_some()
     }
@@ -719,18 +790,22 @@ impl CalibrViewportWidget {
         snap: &ViewportSnapshot,
         width: u32,
         height: u32,
+        dpi_scale: f32,
     ) -> OverlayScene {
+        let scale_bits = dpi_scale.to_bits();
         let valid = self.cached_overlay.as_ref().is_some_and(|c| {
             c.sketch_revision == snap.sketch_revision
                 && c.scene_revision == snap.scene_revision
                 && c.size == (width, height)
+                && c.scale_bits == scale_bits
         });
         if !valid {
-            let overlay = build_overlay_scene(snap, width, height);
+            let overlay = build_overlay_scene(snap, width, height, dpi_scale);
             self.cached_overlay = Some(CachedOverlay {
                 sketch_revision: snap.sketch_revision,
                 scene_revision: snap.scene_revision,
                 size: (width, height),
+                scale_bits,
                 overlay,
             });
         }
@@ -746,6 +821,7 @@ impl CalibrViewportWidget {
         snap: &ViewportSnapshot,
         width: u32,
         height: u32,
+        dpi_scale: f32,
     ) -> Option<(ResourceId, Option<f64>)> {
         if self.gpu_target.is_none() {
             let ctx_any = render_ctx.renderer_specific_context()?;
@@ -758,14 +834,16 @@ impl CalibrViewportWidget {
             target.resize(render_ctx, width, height)?;
         }
 
+        let scale_bits = dpi_scale.to_bits();
         let needs_gpu_render = self.gpu_target.as_ref().is_some_and(|t| {
             t.rendered_revision != snap.scene_revision
                 || t.rendered_sketch_revision != snap.sketch_revision
                 || t.rendered_theme != snap.theme
+                || t.rendered_scale_bits != scale_bits
         });
         let gpu_overlay = if needs_gpu_render {
             Some((
-                self.get_or_build_overlay(snap, width, height),
+                self.get_or_build_overlay(snap, width, height, dpi_scale),
                 build_overlay_3d_lines(snap),
             ))
         } else {
@@ -776,6 +854,7 @@ impl CalibrViewportWidget {
         let mut measured_ms = None;
         if let Some((overlay, overlay_3d)) = gpu_overlay {
             let t0 = Instant::now();
+            target.pipeline.set_dpi_scale(dpi_scale);
             target
                 .pipeline
                 .render_to_texture_view_with_overlay(
@@ -793,11 +872,13 @@ impl CalibrViewportWidget {
             target.rendered_revision = snap.scene_revision;
             target.rendered_sketch_revision = snap.sketch_revision;
             target.rendered_theme = snap.theme;
+            target.rendered_scale_bits = scale_bits;
             measured_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
         self.last_frame_revision = snap.scene_revision;
         self.last_sketch_revision = snap.sketch_revision;
         self.last_frame_size = (width, height);
+        self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = false;
         Some((target.resource_id, measured_ms))
@@ -808,21 +889,24 @@ impl CalibrViewportWidget {
         snap: &ViewportSnapshot,
         width: u32,
         height: u32,
+        dpi_scale: f32,
     ) -> Option<(Blob<u8>, Option<f64>)> {
         if width == 0 || height == 0 {
             return None;
         }
-        if self.is_cache_valid(snap, width, height) {
+        let scale_bits = dpi_scale.to_bits();
+        if self.is_cache_valid(snap, width, height, scale_bits) {
             return self.cached_blob.clone().map(|b| (b, None));
         }
         let t0 = Instant::now();
-        let overlay_clone = self.get_or_build_overlay(snap, width, height);
+        let overlay_clone = self.get_or_build_overlay(snap, width, height, dpi_scale);
         let rgba = render_snapshot_rgba8_with_overlay(snap, &overlay_clone, width, height, 2)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let blob = Blob::from(rgba);
         self.cached_blob = Some(blob.clone());
         self.last_frame_revision = snap.scene_revision;
         self.last_frame_size = (width, height);
+        self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = snap.scene.drawing_sheet.is_some();
         Some((blob, Some(elapsed_ms)))
@@ -854,7 +938,7 @@ impl Widget for CalibrViewportWidget {
         _styles: &ComputedStyles,
         width: u32,
         height: u32,
-        _scale: f64,
+        scale: f64,
     ) -> Scene {
         for old_id in self.pending_unregister.drain(..) {
             render_ctx.unregister_resource(old_id);
@@ -865,10 +949,15 @@ impl Widget for CalibrViewportWidget {
             return out;
         }
 
+        let scale_f = sanitize_scale(scale);
+        let logical_size = physical_to_logical_size(width, height, scale_f);
+        let dpi_scale = scale_f as f32;
+
         // O(1) Arc clone instead of cloning the full CadScene on every paint.
         let snap = match self.bridge.lock() {
             Ok(mut guard) => {
-                guard.last_size = (width, height);
+                guard.last_size = logical_size;
+                guard.last_scale = scale_f;
                 guard.dirty = false;
                 Arc::clone(&guard.latest)
             }
@@ -880,7 +969,7 @@ impl Widget for CalibrViewportWidget {
         let use_gpu = snap.scene.drawing_sheet.is_none();
         if use_gpu
             && let Some((resource_id, measured_ms)) =
-                self.render_gpu_resource(render_ctx, &snap, width, height)
+                self.render_gpu_resource(render_ctx, &snap, width, height, dpi_scale)
         {
             if let Some(ms) = measured_ms
                 && let Ok(mut guard) = self.bridge.lock()
@@ -902,7 +991,7 @@ impl Widget for CalibrViewportWidget {
         }
 
         // Headless CPU fallback (used only when `renderer_specific_context()` is `None`).
-        if let Some((data, measured_ms)) = self.render_cpu_frame(&snap, width, height) {
+        if let Some((data, measured_ms)) = self.render_cpu_frame(&snap, width, height, dpi_scale) {
             if let Some(ms) = measured_ms
                 && let Ok(mut guard) = self.bridge.lock()
             {
@@ -940,5 +1029,87 @@ impl Widget for CalibrViewportWidget {
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_scale_handles_valid_and_invalid_values() {
+        assert!((sanitize_scale(1.0) - 1.0).abs() < 1e-12);
+        assert!((sanitize_scale(1.5) - 1.5).abs() < 1e-12);
+        assert!((sanitize_scale(2.0) - 2.0).abs() < 1e-12);
+        assert!((sanitize_scale(0.0) - 1.0).abs() < 1e-12);
+        assert!((sanitize_scale(-1.0) - 1.0).abs() < 1e-12);
+        assert!((sanitize_scale(f64::NAN) - 1.0).abs() < 1e-12);
+        assert!((sanitize_scale(f64::INFINITY) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn physical_to_logical_size_divides_and_clamps() {
+        assert_eq!(physical_to_logical_size(1280, 720, 1.0), (1280, 720));
+        assert_eq!(physical_to_logical_size(1280, 720, 1.25), (1024, 576));
+        assert_eq!(physical_to_logical_size(1500, 900, 1.5), (1000, 600));
+        assert_eq!(physical_to_logical_size(1920, 1080, 2.0), (960, 540));
+        assert_eq!(physical_to_logical_size(0, 720, 2.0), (0, 0));
+        assert_eq!(physical_to_logical_size(1280, 0, 2.0), (0, 0));
+        assert_eq!(physical_to_logical_size(0, 0, 2.0), (0, 0));
+        assert_eq!(physical_to_logical_size(1, 1, 4.0), (1, 1));
+    }
+
+    #[test]
+    fn new_shared_bridge_defaults_size_and_scale() {
+        let state = StudioState::default();
+        let bridge = new_shared_bridge(&state);
+        assert_eq!(bridge_size(&bridge), Some(state.viewport_size));
+        assert_eq!(bridge_scale(&bridge), Some(1.0));
+    }
+
+    #[test]
+    fn build_overlay_scene_scales_triad_and_line_widths() {
+        let state = StudioState {
+            world_triad_anchor: Some([0.0, 0.0, 0.0]),
+            witness_lines: vec![([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0])],
+            ..StudioState::default()
+        };
+        let snap = ViewportSnapshot::from_state(&state);
+
+        let ov_1x = build_overlay_scene(&snap, 1280, 720, 1.0);
+        let ov_2x = build_overlay_scene(&snap, 1280, 720, 2.0);
+
+        let triad_len = |ov: &OverlayScene| -> Option<f32> {
+            ov.primitives.iter().find_map(|p| match p {
+                OverlayPrimitive::TriadGizmo { origin, x_tip, .. } => {
+                    Some((x_tip[0] - origin[0]).hypot(x_tip[1] - origin[1]))
+                }
+                _ => None,
+            })
+        };
+        let line_width = |ov: &OverlayScene| -> Option<f32> {
+            ov.primitives.iter().find_map(|p| match p {
+                OverlayPrimitive::Line { width, .. } => Some(*width),
+                _ => None,
+            })
+        };
+
+        let len_1x = triad_len(&ov_1x);
+        let len_2x = triad_len(&ov_2x);
+        assert!(len_1x.is_some());
+        assert!(len_2x.is_some());
+        if let (Some(l1), Some(l2)) = (len_1x, len_2x) {
+            assert!(l1 > 0.0);
+            assert!((l2 - l1 * 2.0).abs() < 1e-3);
+        }
+
+        let w_1x = line_width(&ov_1x);
+        let w_2x = line_width(&ov_2x);
+        assert!(w_1x.is_some());
+        assert!(w_2x.is_some());
+        if let (Some(w1), Some(w2)) = (w_1x, w_2x) {
+            assert!((w1 - 1.0).abs() < 1e-4);
+            assert!((w2 - 2.0).abs() < 1e-4);
+        }
     }
 }

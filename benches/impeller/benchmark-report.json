@@ -1,0 +1,261 @@
+{
+  "project_slug": "impeller",
+  "project_title": "Centrifugal Pump Impeller & Bolted Volute Housing Benchmark",
+  "all_passed": true,
+  "total_duration_ms": 1407606.589448,
+  "timings": [
+    {
+      "stage": "step1_cad_impeller",
+      "duration_ms": 53000.191889
+    },
+    {
+      "stage": "step1_assembly",
+      "duration_ms": 15968.529127
+    },
+    {
+      "stage": "step1_associative_drawing",
+      "duration_ms": 101749.001141
+    },
+    {
+      "stage": "step1_cam_3plus2",
+      "duration_ms": 53244.939422
+    },
+    {
+      "stage": "step2_cae_tet10_static",
+      "duration_ms": 183861.785593
+    },
+    {
+      "stage": "step2_cae_tet10_modal",
+      "duration_ms": 415719.723282
+    },
+    {
+      "stage": "step2_cae_bolted_flange_contact",
+      "duration_ms": 573.4490519999999
+    },
+    {
+      "stage": "step3_cad_stress_upgrade",
+      "duration_ms": 74865.069228
+    },
+    {
+      "stage": "step3_drawing_ptn",
+      "duration_ms": 6112.497812
+    },
+    {
+      "stage": "step3_cae_tet10_static",
+      "duration_ms": 196266.43068800002
+    },
+    {
+      "stage": "step4_cad_assoc_regen",
+      "duration_ms": 94547.263585
+    },
+    {
+      "stage": "step4_drawing_export",
+      "duration_ms": 6152.440242
+    },
+    {
+      "stage": "step4_cam_regen_7ch",
+      "duration_ms": 182377.22140100002
+    },
+    {
+      "stage": "shots_and_scene_build",
+      "duration_ms": 23167.250283
+    }
+  ],
+  "assertions": [
+    {
+      "name": "step1_impeller_watertight",
+      "passed": true,
+      "actual": "open_brep=0, open_mesh=0, genus=1, vol=169472.5 mm^3",
+      "threshold": "open_brep == 0 && open_mesh == 0 && vol > 0",
+      "notes": "V=50 E=75 F=34 chi=0"
+    },
+    {
+      "name": "step1_assembly_mates_and_interference",
+      "passed": true,
+      "actual": "converged=true, dof=0, interferences=0, residual=6.38e-14",
+      "threshold": "converged == true && remaining_dof == 0 && interferences == 0",
+      "notes": "7 eBOM lines"
+    },
+    {
+      "name": "step1_drawing_ptn_and_housing_bore",
+      "passed": true,
+      "actual": "dangling=0, bore=`Ø24 H7/g6 (+0.021/0 | -0.007/-0.020)`, bearing=`Ø52 H7/g6 (+0.030/0 | -0.010/-0.029)`",
+      "threshold": "0 dangling anchors + Ø24 H7/g6 & Ø52 H7 resolved",
+      "notes": "4 dims, 3 GDT frames"
+    },
+    {
+      "name": "step1_cam_gouge_collision_and_lint",
+      "passed": true,
+      "actual": "max_gouge=0.0000 mm, gouge_cells=0, collisions=0, lint_ok=true",
+      "threshold": "max_gouge <= 0.05 mm && cells == 0 && collisions == 0 && lint == true",
+      "notes": "impeller_ops=12, housing_ops=3"
+    },
+    {
+      "name": "step2_static_equilibrium_and_fos",
+      "passed": true,
+      "actual": "peak_vm=57.58 MPa, min_fos=4.56, rel_dF=2.734e-10, rel_dM=3.464e-10",
+      "threshold": "rel_dF < 0.01 && rel_dM < 0.01 && min_fos >= 1.5",
+      "notes": "Tet10 elems=26942, pressure_tris=2509"
+    },
+    {
+      "name": "step2_modal_frequencies_and_doublet",
+      "passed": true,
+      "actual": "f1=2436.1 Hz, min_doublet_split=0.266%",
+      "threshold": "6 modes, f1 in [2000, 6500] Hz, symmetric doublet < 1.5%",
+      "notes": "f1..f6=[2436.0796988813495, 2442.5717992801483, 2526.1497232390525, 2957.571891825619, 3005.659103955232, 4611.775219305722]"
+    },
+    {
+      "name": "step2_bolted_flange_clamp_and_oring_seal",
+      "passed": true,
+      "actual": "separated=false, residual_clamp=86689.5 N, oring_gap=0.000000 mm",
+      "threshold": "!flange_separated && clamp > 0 && oring_gap <= 1e-4 mm",
+      "notes": "96 kN total preload vs 10602.9 N axial thrust"
+    },
+    {
+      "name": "step3_stress_reduction_and_ptn_survival",
+      "passed": true,
+      "actual": "peak_step1=57.58 MPa -> peak_step3=49.68 MPa (ratio=0.863), dangling=0",
+      "threshold": "peak_step3 <= 0.90 * peak_step1 && 0 dangling && 0 open edges",
+      "notes": "blade root peak 57.58 -> 49.68 MPa"
+    },
+    {
+      "name": "step4_assoc_regen_6to7_blades_and_bore_26",
+      "passed": true,
+      "actual": "open_edges=0/0, dangling=0, bore=`Ø26 H7/g6 (+0.021/0 | -0.007/-0.020)`, ops7=14, gouge=0.0000 mm, coll=0, pdf=true, dxf=true",
+      "threshold": "0 open, 0 dangling, Ø26 H7/g6, 14 impeller ops, 0 gouges/collisions, PDF+DXF ok",
+      "notes": "Verified end-to-end CAD -> 2D PTN -> CAM regen after 6->7 blade mutation"
+    },
+    {
+      "name": "viewport_11_shots_constructed",
+      "passed": true,
+      "actual": "11 shots",
+      "threshold": "== 11",
+      "notes": "All 11 CAD, Assembly, Drawing, FEA, CAM, and Regen Diff shots ready"
+    }
+  ],
+  "metrics": {
+    "step1_mass_kg": "0.457602",
+    "step1_max_von_mises_mpa": "57.577",
+    "step1_min_fos": "4.562",
+    "step1_volume_mm3": "169472.506",
+    "step2_bolted_residual_clamp_n": "86689.47",
+    "step2_modal_doublet_rel_diff": "0.002665",
+    "step2_modal_f1_hz": "2436.08",
+    "step2_oring_max_gap_mm": "0.000000",
+    "step3_max_von_mises_mpa": "49.682",
+    "step3_stress_reduction_ratio": "0.8629",
+    "step4_bore_callout": "Ø26 H7/g6 (+0.021/0 | -0.007/-0.020)",
+    "step4_cam_impeller_ops": "14",
+    "step4_cam_max_gouge_mm": "0.00000"
+  },
+  "artifacts": {
+    "drawing_dxf": "/mnt/tmp/calibr-impeller-shots/impeller-a3-7b.dxf",
+    "drawing_pdfa2b": "/mnt/tmp/calibr-impeller-shots/impeller-a3-7b.pdf",
+    "gcode_housing_step1": "/mnt/tmp/calibr-impeller-shots/housing-step1.nc",
+    "gcode_housing_step4": "/mnt/tmp/calibr-impeller-shots/housing-step4.nc",
+    "gcode_impeller_step1": "/mnt/tmp/calibr-impeller-shots/impeller-step1.nc",
+    "gcode_impeller_step4": "/mnt/tmp/calibr-impeller-shots/impeller-step4.nc",
+    "report_json": "/mnt/tmp/calibr-impeller-shots/benchmark-report.json",
+    "report_markdown": "/mnt/tmp/calibr-impeller-shots/benchmark-report.md"
+  },
+  "scorecard": {
+    "cad_points": 30.0,
+    "cam_points": 28.75,
+    "cae_points": 25.0,
+    "workflow_points": 15.0,
+    "total_points": 98.75,
+    "criteria": [
+      {
+        "category": "CAD",
+        "criterion": "Multi-Section NURBS Blade & Watertight Manifold",
+        "max_points": 10.0,
+        "score": 10.0,
+        "rationale": "Revolve + G2-smooth NURBS loft blade + shroud cut + bore/keyway verified with 0 open B-Rep/mesh edges."
+      },
+      {
+        "category": "CAD",
+        "criterion": "Provenance Root Fillet & Circular Pattern",
+        "max_points": 8.0,
+        "score": 8.0,
+        "rationale": "Rolling-ball concave root fillet selected via `ByFeatureOrigin` survives blade thickness, fillet radius, and 6->7 blade pattern edits."
+      },
+      {
+        "category": "CAD",
+        "criterion": "Multi-Part Assembly Mates & Interference",
+        "max_points": 6.0,
+        "score": 6.0,
+        "rationale": "Impeller, volute housing, cover plate, 6205 bearing, DIN 6885 key, O-ring, and 8xM8 bolts converged with 0 DOF and 0 volumetric interference."
+      },
+      {
+        "category": "CAD",
+        "criterion": "Associative A3 Drawing, GD&T & PDF/DXF Export",
+        "max_points": 6.0,
+        "score": 6.0,
+        "rationale": "Third-angle A3 Top/FullSection/Front/Detail views with ISO H7/g6 fits, GD&T FCFs, datum targets, PDF/A-2b, and DXF export."
+      },
+      {
+        "category": "CAM",
+        "criterion": "Adaptive Channel Roughing & Groove/Drill",
+        "max_points": 10.0,
+        "score": 10.0,
+        "rationale": "T1 adaptive channel clearing, T3 O-ring contour, T4 8xM8 peck drill, and flipped rear bearing bore pass `numr` dexel gouge checks with 0 gouge cells."
+      },
+      {
+        "category": "CAM",
+        "criterion": "Narrow-Channel & Multi-Axis Finishing (3+2 Cap <= 4/5)",
+        "max_points": 5.0,
+        "score": 3.75,
+        "rationale": "Capped honestly at 3.75/5: uses tilted 3+2 indexed ball finishing (`b=8 deg`) across all channels; simultaneous continuous 5-axis blade-flank SWARF is out of scope."
+      },
+      {
+        "category": "CAM",
+        "criterion": "Tool, Shank, Holder & Rapid Collision Verification",
+        "max_points": 8.0,
+        "score": 8.0,
+        "rationale": "Exact world-space `check_indexed_collisions` across clearance-sphere transitions reports 0 shank, holder, and rapid collisions."
+      },
+      {
+        "category": "CAM",
+        "criterion": "Haas G-Code Post-Processing & Safety Linting",
+        "max_points": 7.0,
+        "score": 7.0,
+        "rationale": "Balanced `G68.2`/`G69` indexed blocks, zero NaN/Inf literals, and safe rapid retracts verified via `lint_gcode_safety`."
+      },
+      {
+        "category": "CAE",
+        "criterion": "Tet10 Static Stress, Equilibrium & Design Reduction",
+        "max_points": 9.0,
+        "score": 9.0,
+        "rationale": "12,000 RPM centrifugal + 0.35 MPa hydraulic pressure + 12 N*m torque achieves <1% reaction imbalance and <=0.90x peak stress after Step 3 upgrade."
+      },
+      {
+        "category": "CAE",
+        "criterion": "Tet10 Modal Vibration & Cyclic Mode Pairing",
+        "max_points": 8.0,
+        "score": 8.0,
+        "rationale": "LOBPCG generalized symmetric modal solve produces 6 natural frequencies with f1 in [2000, 6500] Hz and symmetric doublets within 1.5%."
+      },
+      {
+        "category": "CAE",
+        "criterion": "Multi-Material Bolt Preload & O-Ring Flange Contact",
+        "max_points": 8.0,
+        "score": 8.0,
+        "rationale": "Al 6061-T6 flanges + 8xM8 Class 8.8 steel bolts (96 kN preload) retain positive clamping under 0.60 MPa pressure with 0.0 mm O-ring gap."
+      },
+      {
+        "category": "Workflow",
+        "criterion": "End-to-End Parameter Mutation (6->7 Blades, Ø24->26)",
+        "max_points": 8.0,
+        "score": 8.0,
+        "rationale": "Single parameter edit regenerates watertight CAD, resolves all 2D PTN anchors with 0 dangling refs, and rebuilds 7-channel 3+2 CAM."
+      },
+      {
+        "category": "Workflow",
+        "criterion": "Deterministic Outputs, Viewport Shots & Artifacts",
+        "max_points": 7.0,
+        "score": 7.0,
+        "rationale": "Deterministic `BTreeMap`/`BTreeSet` pipeline emitting JSON, Markdown, PDF/A-2b, DXF, Haas NC files, and 11 `BenchShotSpec`s."
+      }
+    ]
+  }
+}

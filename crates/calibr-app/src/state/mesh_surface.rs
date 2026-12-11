@@ -532,16 +532,49 @@ impl StudioState {
             .first()
             .copied()
             .unwrap_or_else(|| self.active_body_id());
-        let tool_body = if open_ids.len() >= 2 {
-            open_ids[1]
+        let target_bbox = self.body_bounding_box(target_body);
+        let existing_tool = self.last_eval.as_ref().and_then(|eval| {
+            let target_solid = &eval.bodies.get(&target_body)?.solid;
+            open_ids.iter().skip(1).copied().find(|&cand| {
+                let Some(tool_body) = eval.bodies.get(&cand) else {
+                    return false;
+                };
+                let probe_spec = calibr::features::SurfaceTrimSpec {
+                    target_body,
+                    tool_body: cand,
+                    keep_target_positive: true,
+                    keep_tool_positive: true,
+                    keep_tool: false,
+                    consume_tool: true,
+                    tolerance_mm: 0.01,
+                };
+                calibr::features::kernel_surface_trim(
+                    target_solid,
+                    &tool_body.solid,
+                    &probe_spec,
+                    cadr::brep::OriginFeature::new(0, 0),
+                )
+                .is_ok()
+            })
+        });
+        let tool_body = if let Some(cand) = existing_tool {
+            cand
         } else {
             let tool_fid = self.next_feature_id();
             let tool_bid = self.next_body_id();
             let tool_label = format!("Trim Tool Surface {}", tool_fid.0);
+            let (bmin, bmax) = target_bbox.unwrap_or(([0.0, 0.0, 0.0], [40.0, 30.0, 0.0]));
+            let mx = 0.5 * (bmin[0] + bmax[0]);
+            let y0 = bmin[1] - 10.0;
+            let y1 = bmax[1] + 10.0;
+            let z0 = bmin[2] - 15.0;
+            let z1 = bmax[2] + 15.0;
             let mut tool_params = BTreeMap::new();
             tool_params.insert(
                 "sections".to_string(),
-                "[[20 mm, -10 mm, -15 mm], [20 mm, 40 mm, -15 mm]] | [[20 mm, -10 mm, 15 mm], [20 mm, 40 mm, 15 mm]]".to_string(),
+                format!(
+                    "[[{mx:.2} mm, {y0:.2} mm, {z0:.2} mm], [{mx:.2} mm, {y1:.2} mm, {z0:.2} mm]] | [[{mx:.2} mm, {y0:.2} mm, {z1:.2} mm], [{mx:.2} mm, {y1:.2} mm, {z1:.2} mm]]"
+                ),
             );
             let mut tool_decl = FeatureDecl::new(tool_fid, "loft_surface", tool_label.clone())
                 .with_params(tool_params);

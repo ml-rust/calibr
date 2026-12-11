@@ -450,4 +450,25 @@ impl StudioState {
             self.copilot.settings.copilot_popup = self.copilot.popup;
         }
     }
+
+    /// Computes the world-space axis-aligned bounding box of `body_id` from its tessellated mesh.
+    #[must_use]
+    pub(super) fn body_bounding_box(&self, body_id: BodyId) -> Option<([f64; 3], [f64; 3])> {
+        let body = self.scene.bodies.get(&body_id)?;
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut any = false;
+        for &p in &body.mesh.welded_positions {
+            any = true;
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+        if any && bmin[0].is_finite() && bmax[0].is_finite() {
+            Some((bmin, bmax))
+        } else {
+            None
+        }
+    }
 }

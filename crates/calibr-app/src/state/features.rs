@@ -443,9 +443,20 @@ impl StudioState {
             .latest_feature_id_for_body(target_body)
             .into_iter()
             .collect();
+        let (bmin, bmax) = self
+            .body_bounding_box(target_body)
+            .or_else(|| self.scene.bounding_box())
+            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+        let cx = 0.5 * (bmin[0] + bmax[0]);
+        let cy = 0.5 * (bmin[1] + bmax[1]);
+        let top_z = bmax[2];
         let mut params = BTreeMap::new();
         params.insert("thickness".to_string(), format!("{thickness_mm:.2} mm"));
-        params.insert("open_faces".to_string(), "[top]".to_string());
+        params.insert(
+            "open_faces".to_string(),
+            format!("near:[{cx:.2} mm, {cy:.2} mm, {top_z:.2} mm]"),
+        );
+        params.insert("face_tol".to_string(), "1.0 mm".to_string());
         let mut decl = FeatureDecl::new(fid, "shell", label.clone())
             .with_deps(deps)
             .with_params(params);

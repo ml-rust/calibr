@@ -394,8 +394,8 @@ impl StudioState {
                 } else {
                     let fid = self.next_feature_id();
                     let (bmin, bmax) = self
-                        .scene
-                        .bounding_box()
+                        .body_bounding_box(target_body)
+                        .or_else(|| self.scene.bounding_box())
                         .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
                     let cx = 0.5 * (bmin[0] + bmax[0]);
                     let cy = 0.5 * (bmin[1] + bmax[1]);
@@ -612,8 +612,8 @@ impl StudioState {
                 };
                 let fid = self.next_feature_id();
                 let (bmin, bmax) = self
-                    .scene
-                    .bounding_box()
+                    .body_bounding_box(target_body)
+                    .or_else(|| self.scene.bounding_box())
                     .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
                 let cx = 0.5 * (bmin[0] + bmax[0]);
                 let cy = 0.5 * (bmin[1] + bmax[1]);

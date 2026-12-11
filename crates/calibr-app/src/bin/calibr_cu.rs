@@ -405,12 +405,49 @@ impl CuClient {
     }
 
     async fn open_session(&self) -> Result<CuSession, String> {
-        let req = SessionOpenRequest::default();
+        let mut profiles = std::collections::BTreeMap::new();
+        for profile in [
+            "axp.core",
+            "axp.execution",
+            "axp.state",
+            calibr_axp::CALIBR_CAD_PROFILE,
+        ] {
+            profiles.insert(profile.to_owned(), vec!["0.2".to_owned()]);
+        }
+        let req = SessionOpenRequest {
+            protocol_version: Some(axp_proto::PROTOCOL_VERSION.to_owned()),
+            resources: Some(Vec::new()),
+            profiles: Some(profiles),
+            required_profiles: Some(vec![
+                "axp.core".to_owned(),
+                "axp.execution".to_owned(),
+                "axp.state".to_owned(),
+                calibr_axp::CALIBR_CAD_PROFILE.to_owned(),
+            ]),
+            ..SessionOpenRequest::default()
+        };
         let opened = match self.manifest.bootstrap_token.as_deref() {
             Some(token) => self.client.open_session_with_token(&req, token).await,
             None => self.client.open_session(&req).await,
         }
         .map_err(|err| format!("session.open failed against {}: {err}", self.manifest.url))?;
+        if opened.protocol_version.as_deref() != Some(axp_proto::PROTOCOL_VERSION) {
+            return Err(format!(
+                "session.open negotiated unsupported protocol_version {:?}, expected {:?}",
+                opened.protocol_version,
+                axp_proto::PROTOCOL_VERSION
+            ));
+        }
+        if !opened
+            .profiles
+            .as_ref()
+            .is_some_and(|p| p.contains_key(calibr_axp::CALIBR_CAD_PROFILE))
+        {
+            return Err(format!(
+                "session.open did not negotiate required profile `{}`",
+                calibr_axp::CALIBR_CAD_PROFILE
+            ));
+        }
         Ok(CuSession {
             client: self.client.clone(),
             session_id: opened.session_id,
@@ -546,7 +583,7 @@ impl CuSession {
                     ))
                 }
             }
-            Some(JobStatusProto::Failed { reason }) => {
+            Some(JobStatusProto::Failed { reason, .. }) => {
                 Err(format!("calibr.ui.action failed: {reason}"))
             }
             Some(JobStatusProto::Killed) => Err("calibr.ui.action job was killed".to_owned()),

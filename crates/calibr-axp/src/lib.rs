@@ -82,4 +82,4 @@ pub use review::{
 };
 pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{MAX_AXP_HTTP_BODY_BYTES, build_loopback_router};
+pub use server::{CALIBR_CAD_PROFILE, MAX_AXP_HTTP_BODY_BYTES, build_loopback_router};

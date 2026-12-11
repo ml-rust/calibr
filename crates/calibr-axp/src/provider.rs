@@ -1,6 +1,7 @@
 //! In-process AXP provider registering Calibr's deterministic copilot and modeling capabilities.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axp_core::{
@@ -577,12 +578,13 @@ pub fn build_calibr_provider_with_roots(
                         focus_body_id: optional_u64(&params_owned, "focus_body_id"),
                         reason: optional_str(&params_owned, "reason").map(str::to_owned),
                     };
+                    let initial_view = eng.active_view().await;
                     let res = eng
                         .apply_camera_command(cmd.clone())
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     if let Some(ctrl) = eng.live_controller() {
-                        let mut forwarded = false;
+                        let mut base_view = initial_view;
                         if let Some(preset) = &cmd.preset {
                             let action = if preset.eq_ignore_ascii_case("fit") {
                                 StudioAction::ViewFit
@@ -591,30 +593,39 @@ pub fn build_calibr_provider_with_roots(
                                     view: preset.clone(),
                                 }
                             };
-                            let _ = ctrl
+                            let preset_res = ctrl
                                 .dispatch(action)
                                 .await
                                 .map_err(|reason| AxpError::JobSpawn { reason })?;
-                            forwarded = true;
+                            if let Some(state) = &preset_res.state {
+                                base_view = state.active_view.clone();
+                            } else if !preset.eq_ignore_ascii_case("fit") {
+                                snap_view_for_preset(&mut base_view, preset);
+                            }
                         }
-                        if !forwarded
-                            || cmd.orbit_yaw_deg.is_some()
+                        if cmd.orbit_yaw_deg.is_some()
                             || cmd.orbit_pitch_deg.is_some()
                             || cmd.zoom_factor.is_some()
                         {
-                            let view = eng.active_view().await;
                             let (eye, target) = compute_orbited_camera(
-                                view.eye_mm,
-                                view.target_mm,
+                                base_view.eye_mm,
+                                base_view.target_mm,
                                 cmd.orbit_yaw_deg,
                                 cmd.orbit_pitch_deg,
                                 cmd.zoom_factor,
                             );
-                            let _ = ctrl
+                            let cam_res = ctrl
                                 .dispatch(StudioAction::ViewCamera { eye, target })
                                 .await
                                 .map_err(|reason| AxpError::JobSpawn { reason })?;
+                            if let Some(state) = &cam_res.state {
+                                base_view = state.active_view.clone();
+                            } else {
+                                base_view.eye_mm = eye;
+                                base_view.target_mm = target;
+                            }
                         }
+                        eng.set_active_view(base_view).await;
                     }
                     InProcessOutput::json(&res)
                 })
@@ -1010,10 +1021,11 @@ pub fn build_calibr_provider_with_roots(
                     let format = required_string(&params_owned, "format")?.to_owned();
                     let raw_path = required_string(&params_owned, "path")?.to_owned();
                     let body_id = optional_u64(&params_owned, "body_id");
-                    let write_root = write_root_override
-                        .as_deref()
-                        .unwrap_or_else(|| ctx.workspace.root());
-                    let output_path = resolve_workspace_output_path(write_root, &raw_path)?;
+                    let write_root = resolve_workspace_root(
+                        write_root_override.as_deref(),
+                        ctx.workspace.as_ref(),
+                    )?;
+                    let output_path = resolve_workspace_output_path(&write_root, &raw_path)?;
                     let summary = eng
                         .export_file(&format, &output_path, body_id)
                         .await
@@ -1372,11 +1384,14 @@ pub fn build_calibr_provider_with_roots(
                 Box::pin(async move {
                     let title = optional_str(&params_owned, "title").map(str::to_owned);
                     let format = optional_str(&params_owned, "format").map(str::to_owned);
-                    let write_root = write_root_override
-                        .as_deref()
-                        .unwrap_or_else(|| ctx.workspace.root());
                     let output_path = match optional_str(&params_owned, "path") {
-                        Some(raw) => Some(resolve_workspace_output_path(write_root, raw)?),
+                        Some(raw) => {
+                            let write_root = resolve_workspace_root(
+                                write_root_override.as_deref(),
+                                ctx.workspace.as_ref(),
+                            )?;
+                            Some(resolve_workspace_output_path(&write_root, raw)?)
+                        }
                         None => None,
                     };
                     let res = eng
@@ -1426,11 +1441,14 @@ pub fn build_calibr_provider_with_roots(
                     let tool_d = optional_f64(&params_owned, "tool_diameter_mm");
                     let stepdown = optional_f64(&params_owned, "stepdown_mm");
                     let feed = optional_f64(&params_owned, "feed_mm_min");
-                    let write_root = write_root_override
-                        .as_deref()
-                        .unwrap_or_else(|| ctx.workspace.root());
                     let output_path = match optional_str(&params_owned, "path") {
-                        Some(raw) => Some(resolve_workspace_output_path(write_root, raw)?),
+                        Some(raw) => {
+                            let write_root = resolve_workspace_root(
+                                write_root_override.as_deref(),
+                                ctx.workspace.as_ref(),
+                            )?;
+                            Some(resolve_workspace_output_path(&write_root, raw)?)
+                        }
                         None => None,
                     };
                     let res = eng
@@ -1468,10 +1486,11 @@ pub fn build_calibr_provider_with_roots(
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let raw_path = required_string(&params_owned, "path")?;
-                    let read_root = read_root_override
-                        .as_deref()
-                        .unwrap_or_else(|| ctx.workspace.root());
-                    let input_path = resolve_workspace_input_path(read_root, raw_path)?;
+                    let read_root = resolve_workspace_root(
+                        read_root_override.as_deref(),
+                        ctx.workspace.as_ref(),
+                    )?;
+                    let input_path = resolve_workspace_input_path(&read_root, raw_path)?;
                     let res = eng
                         .import_file(&input_path)
                         .await
@@ -1510,11 +1529,12 @@ pub fn build_calibr_provider_with_roots(
                 let params_owned = params.clone();
                 Box::pin(async move {
                     let subdir = optional_str(&params_owned, "subdir").map(str::to_owned);
-                    let read_root = read_root_override
-                        .as_deref()
-                        .unwrap_or_else(|| ctx.workspace.root());
+                    let read_root = resolve_workspace_root(
+                        read_root_override.as_deref(),
+                        ctx.workspace.as_ref(),
+                    )?;
                     let res = eng
-                        .list_files(read_root, subdir.as_deref())
+                        .list_files(&read_root, subdir.as_deref())
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     InProcessOutput::json(&res)
@@ -1607,4 +1627,43 @@ fn compute_orbited_camera(
         target[2] + radius * phi.sin(),
     ];
     (new_eye, target)
+}
+
+fn resolve_workspace_root(
+    override_root: Option<&Path>,
+    workspace: Option<&axp_core::Workspace>,
+) -> Result<PathBuf, AxpError> {
+    override_root
+        .or_else(|| workspace.map(axp_core::Workspace::root))
+        .map(Path::to_path_buf)
+        .ok_or(AxpError::WorkspaceRequired)
+}
+
+fn snap_view_for_preset(view: &mut crate::engine::ActiveViewSnapshot, preset: &str) {
+    let dir = match preset.to_ascii_lowercase().as_str() {
+        "front" => [0.0_f64, -1.0, 0.0],
+        "back" => [0.0, 1.0, 0.0],
+        "left" => [-1.0, 0.0, 0.0],
+        "right" => [1.0, 0.0, 0.0],
+        "top" => [0.0, 0.0, 1.0],
+        "bottom" => [0.0, 0.0, -1.0],
+        "iso" | "isometric" => {
+            let inv = 1.0_f64 / 3.0_f64.sqrt();
+            [inv, -inv, inv]
+        }
+        _ => return,
+    };
+    let offset = [
+        view.eye_mm[0] - view.target_mm[0],
+        view.eye_mm[1] - view.target_mm[1],
+        view.eye_mm[2] - view.target_mm[2],
+    ];
+    let radius = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+        .sqrt()
+        .max(1.0);
+    view.eye_mm = [
+        view.target_mm[0] + dir[0] * radius,
+        view.target_mm[1] + dir[1] * radius,
+        view.target_mm[2] + dir[2] * radius,
+    ];
 }

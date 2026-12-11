@@ -10,6 +10,9 @@ use axp_studio::server::{build_loopback_router_with_policy, default_loopback_pol
 use crate::error::CalibrAxpError;
 use crate::provider::all_calibr_session_capabilities;
 
+/// Vendor AXP profile identifier for Calibr CAD studio capabilities.
+pub const CALIBR_CAD_PROFILE: &str = "x-calibr.cad";
+
 /// Builds a security-hardened loopback [`axum::Router`] backed by `runtime`, enforcing
 /// bearer bootstrap token authentication, workspace root confinement, L0 discovery metadata,
 /// default session policy for in-process Calibr capabilities, inbound MCP edge, and an explicit
@@ -21,6 +24,13 @@ pub fn build_loopback_router(
 ) -> Result<axum::Router, CalibrAxpError> {
     let root = workspace_root.as_ref();
     let policy = default_loopback_policy(token, root)?
+        .with_enabled_profiles([
+            "axp.core",
+            "axp.execution",
+            "axp.state",
+            "axp.artifact",
+            CALIBR_CAD_PROFILE,
+        ])
         .with_allow_dev_none(true)
         .with_default_workspace_shared(root)?
         .with_default_sandbox_tier(EnforcementTier::DevNone)

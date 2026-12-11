@@ -1676,7 +1676,7 @@ async fn loopback_router_rejects_unauthorized_session_open_and_headless_ui_actio
         serde_json::from_slice(&axum::body::to_bytes(job_resp.into_body(), usize::MAX).await?)?;
     let start_resp: JobStartResponse = serde_json::from_value(job_json["result"].clone())?;
     match start_resp.status {
-        Some(JobStatusProto::Failed { reason }) => {
+        Some(JobStatusProto::Failed { reason, .. }) => {
             assert!(
                 reason.contains("LiveStudioController"),
                 "expected informative LiveStudioController failure reason, got: {reason}"
@@ -2278,5 +2278,300 @@ async fn all_calibr_capability_descriptions_within_axp_proto_bounds() -> TestRes
             axp_proto::MAX_CAPABILITY_DESC_LEN,
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn calibr_view_camera_preset_plus_orbit_preserves_preset_frame_with_live_controller()
+-> TestResult {
+    use crate::{
+        ActiveViewSnapshot, LiveStudioController, StudioAction, StudioActionResult,
+        StudioAutomationState,
+    };
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let (controller, mut rx) = LiveStudioController::channel();
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<StudioAction>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let pump = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            recorded_clone.lock().await.push(env.action.clone());
+            let res = match &env.action {
+                StudioAction::ViewStandard { view } => StudioActionResult {
+                    ok: true,
+                    summary: format!("snapped to {view}"),
+                    toast: None,
+                    state: Some(StudioAutomationState {
+                        active_view: ActiveViewSnapshot {
+                            eye_mm: [0.0, -100.0, 0.0],
+                            target_mm: [0.0, 0.0, 0.0],
+                            view_label: "Front".to_owned(),
+                            ..ActiveViewSnapshot::default()
+                        },
+                        ..StudioAutomationState::default()
+                    }),
+                    data: serde_json::Value::Null,
+                },
+                StudioAction::ViewCamera { eye, target } => StudioActionResult {
+                    ok: true,
+                    summary: "updated camera".to_owned(),
+                    toast: None,
+                    state: Some(StudioAutomationState {
+                        active_view: ActiveViewSnapshot {
+                            eye_mm: *eye,
+                            target_mm: *target,
+                            view_label: "Custom".to_owned(),
+                            ..ActiveViewSnapshot::default()
+                        },
+                        ..StudioAutomationState::default()
+                    }),
+                    data: serde_json::Value::Null,
+                },
+                other => StudioActionResult {
+                    ok: true,
+                    summary: format!("dispatched {other:?}"),
+                    toast: None,
+                    state: None,
+                    data: serde_json::Value::Null,
+                },
+            };
+            let _ = env.reply_tx.send(Ok(res));
+        }
+    });
+
+    let host = CalibrAxpHost::with_live_controller(doc, None, controller)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let resp1 = host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({
+                "preset": "front",
+                "orbit_yaw_deg": 20.0
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(resp1.status, Some(JobStatusProto::Exited { code: 0 }));
+    let out1 = resp1.result.ok_or("missing calibr.view.camera result 1")?;
+    assert_eq!(out1["applied"], json!(true));
+
+    let resp2 = host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({
+                "orbit_yaw_deg": 20.0
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(resp2.status, Some(JobStatusProto::Exited { code: 0 }));
+    let out2 = resp2.result.ok_or("missing calibr.view.camera result 2")?;
+    assert_eq!(out2["applied"], json!(true));
+
+    let resp3 = host
+        .run_tool(
+            &sid,
+            "calibr.view.camera",
+            json!({
+                "focus_body_id": 1
+            }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(resp3.status, Some(JobStatusProto::Exited { code: 0 }));
+    let out3 = resp3.result.ok_or("missing calibr.view.camera result 3")?;
+    assert_eq!(out3["applied"], json!(true));
+    let actions = recorded.lock().await.clone();
+    assert_eq!(
+        actions.len(),
+        3,
+        "expected ViewStandard + 2 ViewCamera, got {actions:?}"
+    );
+    assert_eq!(
+        actions[0],
+        StudioAction::ViewStandard {
+            view: "front".to_owned(),
+        }
+    );
+    match actions[1] {
+        StudioAction::ViewCamera { eye, .. } => {
+            assert!(eye[1] < 0.0, "expected front-orbited y < 0, got {eye:?}");
+            assert!(eye[0] > 0.0, "expected +20deg yaw x > 0, got {eye:?}");
+            assert!(
+                eye[2].abs() < 1e-6,
+                "expected z ~ 0 from front, got {eye:?}"
+            );
+        }
+        ref other => return Err(format!("expected ViewCamera, got {other:?}").into()),
+    }
+    match actions[2] {
+        StudioAction::ViewCamera { eye, .. } => {
+            assert!(
+                eye[0] > 50.0,
+                "expected consecutive +20deg yaw x > 50, got {eye:?}"
+            );
+        }
+        ref other => return Err(format!("expected consecutive ViewCamera, got {other:?}").into()),
+    }
+
+    pump.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_router_negotiates_v0_2_0_x_calibr_cad_and_resourceless_session() -> TestResult {
+    use axp_proto::{JobStartResponse, JobStatusProto, SessionOpenResponse};
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
+
+    let open_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session.open",
+        "params": {
+            "protocol_version": axp_proto::PROTOCOL_VERSION,
+            "resources": [],
+            "profiles": {
+                "axp.core": ["0.2"],
+                "axp.execution": ["0.2"],
+                "axp.state": ["0.2"],
+                crate::CALIBR_CAD_PROFILE: ["0.2"]
+            },
+            "required_profiles": ["axp.execution", crate::CALIBR_CAD_PROFILE]
+        }
+    })
+    .to_string();
+    let open_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(open_body))?,
+        )
+        .await?;
+    assert_eq!(open_resp.status(), StatusCode::OK);
+    let open_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(open_resp.into_body(), usize::MAX).await?)?;
+    let opened: SessionOpenResponse = serde_json::from_value(open_json["result"].clone())?;
+    assert_eq!(
+        opened.protocol_version.as_deref(),
+        Some(axp_proto::PROTOCOL_VERSION)
+    );
+    assert!(
+        opened
+            .profiles
+            .as_ref()
+            .is_some_and(|p| p.contains_key(crate::CALIBR_CAD_PROFILE)),
+        "expected negotiated x-calibr.cad profile, got {:?}",
+        opened.profiles
+    );
+
+    let cam_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "job.start",
+        "params": {
+            "session_id": opened.session_id,
+            "cap_token": opened.cap_token,
+            "kind": "capability",
+            "name": "calibr.view.camera",
+            "params": { "preset": "front" },
+            "wait_ms": 5_000
+        }
+    })
+    .to_string();
+    let cam_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cam_body))?,
+        )
+        .await?;
+    assert_eq!(cam_resp.status(), StatusCode::OK);
+    let cam_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(cam_resp.into_body(), usize::MAX).await?)?;
+    if cam_json["result"].is_null() {
+        return Err(format!("calibr.view.camera job.start returned error: {cam_json}").into());
+    }
+    let cam_start: JobStartResponse = serde_json::from_value(cam_json["result"].clone())?;
+    assert_eq!(cam_start.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let fs_body = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "job.start",
+        "params": {
+            "session_id": opened.session_id,
+            "cap_token": opened.cap_token,
+            "kind": "capability",
+            "name": "calibr.fs.list_files",
+            "params": {},
+            "wait_ms": 5_000
+        }
+    })
+    .to_string();
+    let fs_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(fs_body))?,
+        )
+        .await?;
+    assert_eq!(fs_resp.status(), StatusCode::OK);
+    let fs_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(fs_resp.into_body(), usize::MAX).await?)?;
+    if let Some(err_obj) = fs_json.get("error") {
+        let msg = err_obj.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("workspace"),
+            "expected workspace required error, got: {err_obj}"
+        );
+    } else {
+        let fs_start: JobStartResponse = serde_json::from_value(fs_json["result"].clone())?;
+        match fs_start.status {
+            Some(JobStatusProto::Failed { reason, .. }) => {
+                assert!(
+                    reason.to_ascii_lowercase().contains("workspace"),
+                    "expected workspace required failure, got: {reason}"
+                );
+            }
+            other => {
+                return Err(format!(
+                    "expected Failed status for resource-less fs.list_files, got {other:?}"
+                )
+                .into());
+            }
+        }
+    }
+
     Ok(())
 }

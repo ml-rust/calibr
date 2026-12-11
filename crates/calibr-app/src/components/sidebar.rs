@@ -240,7 +240,7 @@ pub fn Sidebar() -> Element {
                                     CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                 }
                                 button {
-                                    class: "icon-btn",
+                                    class: "sidebar-action-btn",
                                     title: "Set Rollback Here",
                                     onclick: {
                                         let fid = feat.id;
@@ -259,7 +259,7 @@ pub fn Sidebar() -> Element {
                                             sync_bridge(&bridge.read(), &app);
                                         }
                                     },
-                                    "⤓"
+                                    CadIconSvg { icon: CadIcon::Rollback, size: 13 }
                                 }
                             }
                             if rollback_index == Some(idx) {
@@ -404,10 +404,13 @@ pub fn Sidebar() -> Element {
                                             },
                                             CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                         }
-                                        if body.visible {
-                                            CadIconSvg { icon: CadIcon::Eye, size: 13 }
-                                        } else {
-                                            CadIconSvg { icon: CadIcon::EyeOff, size: 13 }
+                                        span {
+                                            class: "sidebar-action-btn",
+                                            if body.visible {
+                                                CadIconSvg { icon: CadIcon::Eye, size: 13 }
+                                            } else {
+                                                CadIconSvg { icon: CadIcon::EyeOff, size: 13 }
+                                            }
                                         }
                                     }
                                     if is_expanded {
@@ -495,7 +498,7 @@ pub fn Sidebar() -> Element {
                                                     CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                                 }
                                                 button {
-                                                    class: "icon-btn",
+                                                    class: "sidebar-action-btn",
                                                     title: "Set Rollback Here",
                                                     onclick: {
                                                         let fid = feat.id;
@@ -516,7 +519,7 @@ pub fn Sidebar() -> Element {
                                                             sync_bridge(&bridge.read(), &app);
                                                         }
                                                     },
-                                                    "⤓"
+                                                    CadIconSvg { icon: CadIcon::Rollback, size: 13 }
                                                 }
                                             }
                                         }

@@ -112,11 +112,13 @@ pub enum CadIcon {
     Zen,
     /// Mention/reference item in Assistant chat (`@`).
     Mention,
+    /// Feature tree rollback marker icon (arrow to horizontal bar).
+    Rollback,
 }
 
 impl CadIcon {
-    /// All 53 vector CAD icons in deterministic display order.
-    pub const ALL: [Self; 53] = [
+    /// All 54 vector CAD icons in deterministic display order.
+    pub const ALL: [Self; 54] = [
         Self::Part,
         Self::Sketch,
         Self::Assembly,
@@ -170,6 +172,7 @@ impl CadIcon {
         Self::Layers,
         Self::Zen,
         Self::Mention,
+        Self::Rollback,
     ];
 
     /// Human-readable command label for tooltips and menus.
@@ -229,6 +232,7 @@ impl CadIcon {
             Self::Layers => "Configurations",
             Self::Zen => "Zen Mode",
             Self::Mention => "Mention",
+            Self::Rollback => "Rollback",
         }
     }
 
@@ -276,6 +280,7 @@ impl CadIcon {
             Self::Export => "Export exact STEP AP242, mesh, or 2D true-arc vector files.",
             Self::Zen => "Collapse chrome docks for maximum 3D viewport focus.",
             Self::Mention => "Reference this item in the Assistant chat.",
+            Self::Rollback => "Roll back feature history to this feature.",
             _ => "Calibr Studio parametric CAD command.",
         }
     }
@@ -580,6 +585,11 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                 CadIcon::Mention => rsx! {
                     circle { cx: "9", cy: "9", r: "2.6" }
                     path { d: "M11.6 9 V10.2 A1.8 1.8 0 0 0 15.2 10.2 V9 A6.2 6.2 0 1 0 12.2 14.3" }
+                },
+                CadIcon::Rollback => rsx! {
+                    line { x1: "9", y1: "3.2", x2: "9", y2: "11.6" }
+                    polyline { points: "5.8,8.4 9,11.6 12.2,8.4" }
+                    line { x1: "3.5", y1: "14.8", x2: "14.5", y2: "14.8" }
                 },
             }
         }

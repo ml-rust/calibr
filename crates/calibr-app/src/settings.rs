@@ -373,7 +373,8 @@ impl UserSettings {
             model: profile.model.clone(),
             max_tool_rounds: profile.max_tool_rounds,
             temperature: profile.temperature,
-            context_window_tokens: profile.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS),
+            context_limit_tokens: profile.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS),
+            allow_camera_control: self.allow_assistant_camera_control,
             api_key_from_env: key_from_env,
         };
         (config, key_from_env)
@@ -500,7 +501,7 @@ impl UserSettings {
                 profile.temperature = legacy.temperature;
                 profile.max_tool_rounds = legacy.max_tool_rounds;
                 profile.context_window_tokens =
-                    legacy.context_window_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
+                    legacy.context_limit_tokens.max(MIN_CONTEXT_WINDOW_TOKENS);
             }
             settings.active_profile_id = target_id.to_owned();
             if settings
@@ -946,7 +947,8 @@ mod tests {
             model: "gpt-4.1".to_owned(),
             max_tool_rounds: 6,
             temperature: 0.1,
-            context_window_tokens: default_context_window_for_preset(LlmProviderPreset::OpenAi),
+            context_limit_tokens: default_context_window_for_preset(LlmProviderPreset::OpenAi),
+            allow_camera_control: true,
             api_key_from_env: false,
         };
         let encoded = serde_json::to_string_pretty(&legacy)

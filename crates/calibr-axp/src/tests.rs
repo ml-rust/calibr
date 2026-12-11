@@ -21,20 +21,21 @@ use calibr::sketch::{PointHandle, Sketch2d, SketchConstraint, SketchPlane};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::llm::{IncomingToolCall, axp_meta_tools_schema, resolve_tool_call_id};
 use crate::{
-    ActiveViewSnapshot, AssistantHarness, CALIBR_CAPABILITY_NAMES, CalibrAxpError, CalibrAxpHost,
-    CameraCommand, ChatTurn, CopilotStreamEvent, DrawingFindingCategory, DrawingReviewReport,
-    LlmConfig, LlmProviderPreset, LlmUsage, NarrativeMemory, PersistedSession, PersistedTurn,
-    PinnedFacts, RedactedSecret, STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY,
-    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
-    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
-    ToolingReviewReport, TutorDiagnosisReport, WorkerKind, build_blackboard_context,
-    build_loopback_router, capability_to_openai_name, estimate_tokens, load_persisted_session_rkyv,
+    ActiveViewSnapshot, AssistantHarness, CALIBR_ASSISTANT_PROFILE, CALIBR_CAPABILITY_NAMES,
+    CalibrAxpError, CalibrAxpHost, CalibrDomain, CameraCommand, ChatTurn, CopilotStreamEvent,
+    DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset, LlmUsage,
+    NarrativeMemory, PersistedSession, PersistedTurn, PinnedFacts, RedactedSecret, SESSION_MAGIC,
+    STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
+    STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
+    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW,
+    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, ToolingReviewReport, TurnIo,
+    TutorDiagnosisReport, WorkerKind, build_blackboard_context, build_loopback_router,
+    capability_to_openai_name, estimate_tokens, load_persisted_session_rkyv,
     openai_to_capability_name, project_capabilities_to_openai_tools, save_persisted_session_rkyv,
     select_direct_tools_for_prompt, test_connection, validate_base_url,
 };
+use axp_studio::{ToolCall, meta_tools_schema, resolve_tool_call_id};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -757,7 +758,8 @@ async fn byok_llm_loop_executes_axp_meta_tools_and_returns_final_reply() -> Test
         model: "deepseek-v4.1-flash:cloud".to_owned(),
         max_tool_rounds: 8,
         temperature: 0.2,
-        context_window_tokens: 32_768,
+        context_limit_tokens: 32_768,
+        allow_camera_control: true,
         api_key_from_env: false,
     };
 
@@ -796,7 +798,7 @@ fn llm_config_env_and_disk_roundtrip_selects_ollama_cloud_preset() -> TestResult
         "OLLAMA_API_KEY".to_owned(),
         "test-ollama-cloud-key".to_owned(),
     );
-    let cfg = LlmConfig::from_env_lookup(|k| env_map.get(k).cloned());
+    let cfg = LlmConfig::from_env_lookup("CALIBR", |k| env_map.get(k).cloned());
 
     assert_eq!(cfg.preset, LlmProviderPreset::OllamaCloud);
     assert_eq!(cfg.base_url, "https://ollama.com/v1");
@@ -810,13 +812,13 @@ fn llm_config_env_and_disk_roundtrip_selects_ollama_cloud_preset() -> TestResult
 
     // Override model and check OpenAI / Local fallbacks.
     env_map.insert("CALIBR_LLM_MODEL".to_owned(), "qwen3-coder:30b".to_owned());
-    let overridden = LlmConfig::from_env_lookup(|k| env_map.get(k).cloned());
+    let overridden = LlmConfig::from_env_lookup("CALIBR", |k| env_map.get(k).cloned());
     assert_eq!(overridden.preset, LlmProviderPreset::OllamaCloud);
     assert_eq!(overridden.model, "qwen3-coder:30b");
 
     let mut openai_env = BTreeMap::new();
     openai_env.insert("OPENAI_API_KEY".to_owned(), "sk-test-key".to_owned());
-    let openai_cfg = LlmConfig::from_env_lookup(|k| openai_env.get(k).cloned());
+    let openai_cfg = LlmConfig::from_env_lookup("CALIBR", |k| openai_env.get(k).cloned());
     assert_eq!(openai_cfg.preset, LlmProviderPreset::OpenAi);
     assert_eq!(openai_cfg.base_url, "https://api.openai.com/v1");
     assert_eq!(openai_cfg.model, "gpt-4o");
@@ -834,21 +836,21 @@ fn llm_config_env_and_disk_roundtrip_selects_ollama_cloud_preset() -> TestResult
     );
     scoped_env.insert("OLLAMA_API_KEY".to_owned(), "ollama-only".to_owned());
     scoped_env.insert("OPENAI_API_KEY".to_owned(), "openai-only".to_owned());
-    let blazr_cfg = LlmConfig::from_env_lookup(|k| scoped_env.get(k).cloned());
+    let blazr_cfg = LlmConfig::from_env_lookup("CALIBR", |k| scoped_env.get(k).cloned());
     assert_eq!(blazr_cfg.preset, LlmProviderPreset::BlazrLocal);
     assert!(blazr_cfg.api_key.is_none());
     assert!(!blazr_cfg.api_key_from_env);
 
     // Explicit CALIBR_LLM_API_KEY applies to any active preset.
     scoped_env.insert("CALIBR_LLM_API_KEY".to_owned(), "explicit-key".to_owned());
-    let blazr_override = LlmConfig::from_env_lookup(|k| scoped_env.get(k).cloned());
+    let blazr_override = LlmConfig::from_env_lookup("CALIBR", |k| scoped_env.get(k).cloned());
     assert_eq!(
         blazr_override.api_key.as_ref().map(RedactedSecret::expose),
         Some("explicit-key")
     );
     assert!(blazr_override.api_key_from_env);
 
-    let empty_cfg = LlmConfig::from_env_lookup(|_| None);
+    let empty_cfg = LlmConfig::from_env_lookup("CALIBR", |_| None);
     assert_eq!(empty_cfg.preset, LlmProviderPreset::OllamaLocal);
     assert_eq!(empty_cfg.base_url, "http://localhost:11434/v1");
     assert_eq!(empty_cfg.model, "qwen2.5-coder:14b");
@@ -898,19 +900,19 @@ fn redacted_secret_hides_value_in_debug_and_display() {
 #[test]
 fn validate_base_url_enforces_https_for_remote_and_allows_loopback_http() -> TestResult {
     assert_eq!(
-        validate_base_url("https://ollama.com/v1/")?,
+        validate_base_url("https://ollama.com/v1/")?.as_str(),
         "https://ollama.com/v1"
     );
     assert_eq!(
-        validate_base_url("http://127.0.0.1:11434/v1")?,
+        validate_base_url("http://127.0.0.1:11434/v1")?.as_str(),
         "http://127.0.0.1:11434/v1"
     );
     assert_eq!(
-        validate_base_url("http://localhost:11434/v1")?,
+        validate_base_url("http://localhost:11434/v1")?.as_str(),
         "http://localhost:11434/v1"
     );
     assert_eq!(
-        validate_base_url("http://[::1]:11434/v1")?,
+        validate_base_url("http://[::1]:11434/v1")?.as_str(),
         "http://[::1]:11434/v1"
     );
 
@@ -925,7 +927,7 @@ fn validate_base_url_enforces_https_for_remote_and_allows_loopback_http() -> Tes
 
 #[test]
 fn incoming_tool_call_with_omitted_id_generates_deterministic_synthetic_id() -> TestResult {
-    let omitted: IncomingToolCall = serde_json::from_value(json!({
+    let omitted: ToolCall = serde_json::from_value(json!({
         "type": "function",
         "function": {
             "name": "read_state",
@@ -938,7 +940,7 @@ fn incoming_tool_call_with_omitted_id_generates_deterministic_synthetic_id() -> 
         "call_2_1"
     );
 
-    let blank: IncomingToolCall = serde_json::from_value(json!({
+    let blank: ToolCall = serde_json::from_value(json!({
         "id": "   ",
         "function": {
             "name": "find_tools",
@@ -947,7 +949,7 @@ fn incoming_tool_call_with_omitted_id_generates_deterministic_synthetic_id() -> 
     }))?;
     assert_eq!(resolve_tool_call_id(blank.id.as_deref(), 0, 0), "call_0_0");
 
-    let explicit: IncomingToolCall = serde_json::from_value(json!({
+    let explicit: ToolCall = serde_json::from_value(json!({
         "id": "call_abc123",
         "function": {
             "name": "find_tools",
@@ -1012,7 +1014,8 @@ async fn test_connection_handles_ok_unauthorized_and_ollama_tags_fallback() -> T
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
-        context_window_tokens: 8_192,
+        context_limit_tokens: 8_192,
+        allow_camera_control: true,
         api_key_from_env: false,
     };
     let ok_res = test_connection(&ok_cfg).await?;
@@ -1039,7 +1042,8 @@ async fn test_connection_handles_ok_unauthorized_and_ollama_tags_fallback() -> T
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
-        context_window_tokens: 8_192,
+        context_limit_tokens: 8_192,
+        allow_camera_control: true,
         api_key_from_env: false,
     };
     let fallback_res = test_connection(&fallback_cfg).await?;
@@ -1132,7 +1136,8 @@ async fn chat_with_byok_llm_stream_emits_events_and_respects_cancel() -> TestRes
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
-        context_window_tokens: 8_192,
+        context_limit_tokens: 8_192,
+        allow_camera_control: true,
         api_key_from_env: false,
     };
 
@@ -1642,13 +1647,20 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
                 }
             }
         });
+        let domain = CalibrDomain::new(&host);
         let resp = harness
-            .chat_turn(&host, &sid, &cfg, user_msg, &cancel, Some(&tx))
+            .chat_turn(
+                &domain,
+                &sid,
+                &cfg,
+                user_msg,
+                TurnIo::new(&cancel).with_events(&tx),
+            )
             .await;
         drop(tx);
         let _ = printer.await;
         let resp = resp?;
-        let budget = harness.context_usage(&cfg);
+        let budget = harness.context_usage(&CALIBR_ASSISTANT_PROFILE, &cfg);
         eprintln!(
             "  [CONTEXT   ] {}/{} tokens ({}%) | pinned_rev={} | exported={:?}",
             budget.used_tokens,
@@ -1659,16 +1671,17 @@ async fn live_ollama_cloud_a_to_z_demo() -> TestResult {
         );
         eprintln!("ASSISTANT: {}", resp.reply);
         assert!(!resp.reply.trim().is_empty());
-        harness.save_session_rkyv(&session_rkyv_path)?;
+        harness.save_session_rkyv(&CALIBR_ASSISTANT_PROFILE, &session_rkyv_path)?;
     }
 
     // Verify zero-copy rkyv session reload preserves all turns and pinned facts.
-    let reloaded = AssistantHarness::load_session_rkyv(&session_rkyv_path)?;
+    let reloaded =
+        AssistantHarness::load_session_rkyv(&CALIBR_ASSISTANT_PROFILE, &session_rkyv_path)?;
     eprintln!(
         "\n[RKYV SESSION] Reloaded {} turns, rev={}, material={:?}, exported={:?}, file_bytes={}",
         reloaded.turns.len(),
         reloaded.memory.pinned.revision_tag,
-        reloaded.memory.pinned.material,
+        reloaded.memory.pinned.slot("material"),
         reloaded.memory.pinned.exported_paths,
         std::fs::metadata(&session_rkyv_path)?.len()
     );
@@ -1704,14 +1717,16 @@ async fn direct_typed_tool_projection_and_no_approve_job_in_llm_schemas() -> Tes
         "calibr_param_set"
     );
     assert_eq!(
-        openai_to_capability_name("calibr_param_set"),
+        openai_to_capability_name(&CALIBR_ASSISTANT_PROFILE, "calibr_param_set"),
         Some("calibr.param.set")
     );
-    assert_eq!(openai_to_capability_name("calibr_doc_reset"), None);
+    assert_eq!(
+        openai_to_capability_name(&CALIBR_ASSISTANT_PROFILE, "calibr_doc_reset"),
+        None
+    );
 
     // 2. Built-in meta-tools never expose `approve_job`.
-    let meta_schemas = axp_meta_tools_schema();
-    assert_eq!(meta_schemas.len(), 5);
+    let meta_schemas = meta_tools_schema("calibr");
     assert!(
         !meta_schemas
             .iter()
@@ -1727,9 +1742,11 @@ async fn direct_typed_tool_projection_and_no_approve_job_in_llm_schemas() -> Tes
         .await?;
 
     let projected = project_capabilities_to_openai_tools(
-        &host,
+        host.studio_host(),
+        &CALIBR_ASSISTANT_PROFILE,
         &sid,
         &["calibr.param.set", "calibr.doc.reset", "calibr.sim.fea"],
+        false,
     )?;
     assert_eq!(projected.len(), 2);
     assert_eq!(
@@ -1876,23 +1893,23 @@ async fn usage_parsing_token_estimator_and_compaction_hysteresis_preserve_pinned
 -> TestResult {
     // 1. Default context window sizes by preset.
     assert_eq!(
-        LlmConfig::from_preset(LlmProviderPreset::OllamaCloud).context_window_tokens,
+        LlmConfig::from_preset(LlmProviderPreset::OllamaCloud).context_limit_tokens,
         128_000
     );
     assert_eq!(
-        LlmConfig::from_preset(LlmProviderPreset::Custom).context_window_tokens,
+        LlmConfig::from_preset(LlmProviderPreset::Custom).context_limit_tokens,
         128_000
     );
     assert_eq!(
-        LlmConfig::from_preset(LlmProviderPreset::OllamaLocal).context_window_tokens,
+        LlmConfig::from_preset(LlmProviderPreset::OllamaLocal).context_limit_tokens,
         8_192
     );
     assert_eq!(
-        LlmConfig::from_preset(LlmProviderPreset::BlazrLocal).context_window_tokens,
+        LlmConfig::from_preset(LlmProviderPreset::BlazrLocal).context_limit_tokens,
         8_192
     );
     assert_eq!(
-        LlmConfig::from_preset(LlmProviderPreset::OpenAi).context_window_tokens,
+        LlmConfig::from_preset(LlmProviderPreset::OpenAi).context_limit_tokens,
         128_000
     );
 
@@ -1910,9 +1927,11 @@ async fn usage_parsing_token_estimator_and_compaction_hysteresis_preserve_pinned
     let mut harness = AssistantHarness::new();
     harness.memory.pinned = PinnedFacts {
         revision_tag: "rev-7".to_owned(),
-        active_body: Some("body:1".to_owned()),
-        active_feature: Some("feature:2".to_owned()),
-        material: Some("al_6061_t6".to_owned()),
+        slots: BTreeMap::from([
+            ("body".to_owned(), "body:1".to_owned()),
+            ("feature".to_owned(), "feature:2".to_owned()),
+            ("material".to_owned(), "al_6061_t6".to_owned()),
+        ]),
         exported_paths: vec!["out/bracket.step".to_owned()],
         artifact_ids: vec!["sha256:deadbeef".to_owned()],
     };
@@ -1933,21 +1952,21 @@ async fn usage_parsing_token_estimator_and_compaction_hysteresis_preserve_pinned
     // Use an unreachable loopback port so compaction exercises its deterministic fallback cleanly.
     let mut cfg = LlmConfig::from_preset(LlmProviderPreset::OllamaLocal);
     cfg.base_url = "http://127.0.0.1:1/v1".to_owned();
-    cfg.context_window_tokens = 2_000;
+    cfg.context_limit_tokens = 2_000;
 
-    let before = harness.context_usage(&cfg);
+    let before = harness.context_usage(&CALIBR_ASSISTANT_PROFILE, &cfg);
     assert!(
         before.percent >= 80,
         "expected >= 80% before compaction, got {}%",
         before.percent
     );
 
-    let report = harness.compact_now(&cfg).await?;
+    let report = harness.compact_now(&CALIBR_ASSISTANT_PROFILE, &cfg).await;
     assert!(!report.skipped);
     assert!(report.turns_folded > 0);
     assert!(report.after_tokens < report.before_tokens);
 
-    let after = harness.context_usage(&cfg);
+    let after = harness.context_usage(&CALIBR_ASSISTANT_PROFILE, &cfg);
     assert!(
         after.percent <= 55,
         "expected <= 55% after compaction, got {}% ({}/{})",
@@ -1982,7 +2001,12 @@ async fn usage_parsing_token_estimator_and_compaction_hysteresis_preserve_pinned
         completion_tokens: 50,
         total_tokens: 1_950,
     });
-    assert_eq!(harness.context_usage(&cfg).used_tokens, 1_900);
+    assert_eq!(
+        harness
+            .context_usage(&CALIBR_ASSISTANT_PROFILE, &cfg)
+            .used_tokens,
+        1_900
+    );
 
     Ok(())
 }
@@ -1996,9 +2020,11 @@ fn rkyv_session_persistence_roundtrip_and_corrupt_magic_rejection() -> TestResul
         version: crate::PERSISTED_SESSION_VERSION,
         pinned: PinnedFacts {
             revision_tag: "rev-4".to_owned(),
-            active_body: Some("body:1".to_owned()),
-            active_feature: Some("feature:3".to_owned()),
-            material: Some("ti_6al_4v".to_owned()),
+            slots: BTreeMap::from([
+                ("body".to_owned(), "body:1".to_owned()),
+                ("feature".to_owned(), "feature:3".to_owned()),
+                ("material".to_owned(), "ti_6al_4v".to_owned()),
+            ]),
             exported_paths: vec!["out/bracket.step".to_owned(), "out/bracket.svg".to_owned()],
             artifact_ids: vec!["art-1234".to_owned()],
         },
@@ -2008,20 +2034,14 @@ fn rkyv_session_persistence_roundtrip_and_corrupt_magic_rejection() -> TestResul
             decisions: vec!["Assigned ti_6al_4v and verified FEA".to_owned()],
         },
         turns: vec![
-            PersistedTurn {
-                role: "user".to_owned(),
-                content: "Set height to 20 mm".to_owned(),
-            },
-            PersistedTurn {
-                role: "assistant".to_owned(),
-                content: "Updated h = 20 mm at rev-4.".to_owned(),
-            },
+            PersistedTurn::text("user", "Set height to 20 mm"),
+            PersistedTurn::text("assistant", "Updated h = 20 mm at rev-4."),
         ],
         last_prompt_tokens: 1450,
         compacted_count: 2,
     };
 
-    save_persisted_session_rkyv(&persisted, &session_path)?;
+    save_persisted_session_rkyv(&persisted, SESSION_MAGIC, &session_path)?;
     assert!(session_path.is_file());
 
     #[cfg(unix)]
@@ -2031,29 +2051,32 @@ fn rkyv_session_persistence_roundtrip_and_corrupt_magic_rejection() -> TestResul
         assert_eq!(mode, 0o600);
     }
 
-    let loaded = load_persisted_session_rkyv(&session_path)?;
+    let loaded = load_persisted_session_rkyv(SESSION_MAGIC, &session_path)?;
     assert_eq!(loaded, persisted);
 
     // AssistantHarness wrapper round-trip.
     let harness = AssistantHarness::from_persisted_session(persisted.clone());
     let harness_path = dir.path().join("harness.rkyv");
-    harness.save_session_rkyv(&harness_path)?;
-    let reloaded = AssistantHarness::load_session_rkyv(&harness_path)?;
+    harness.save_session_rkyv(&CALIBR_ASSISTANT_PROFILE, &harness_path)?;
+    let reloaded = AssistantHarness::load_session_rkyv(&CALIBR_ASSISTANT_PROFILE, &harness_path)?;
     assert_eq!(reloaded.to_persisted_session(), persisted);
 
     // Corrupt magic rejection.
     let bad_magic_path = dir.path().join("corrupt_magic.rkyv");
     std::fs::write(&bad_magic_path, b"BADMAGIC1234567890")?;
-    let err = load_persisted_session_rkyv(&bad_magic_path);
-    assert!(matches!(err, Err(CalibrAxpError::InvalidInput(_))));
+    let err = load_persisted_session_rkyv(SESSION_MAGIC, &bad_magic_path);
+    assert!(matches!(err, Err(axp_studio::Error::InvalidInput(_))));
 
     // Valid magic with corrupt rkyv payload is rejected by bytecheck.
     let bad_payload_path = dir.path().join("corrupt_payload.rkyv");
-    let mut bad_bytes = Vec::from(crate::SESSION_MAGIC.as_slice());
+    let mut bad_bytes = Vec::from(SESSION_MAGIC.as_slice());
     bad_bytes.extend_from_slice(&[0xFF_u8; 32]);
     std::fs::write(&bad_payload_path, bad_bytes)?;
-    let err_payload = load_persisted_session_rkyv(&bad_payload_path);
-    assert!(matches!(err_payload, Err(CalibrAxpError::InvalidInput(_))));
+    let err_payload = load_persisted_session_rkyv(SESSION_MAGIC, &bad_payload_path);
+    assert!(matches!(
+        err_payload,
+        Err(axp_studio::Error::InvalidInput(_))
+    ));
 
     Ok(())
 }
@@ -2222,15 +2245,15 @@ async fn offline_mock_harness_fast_direct_path_delegate_worker_and_cancel() -> T
     let cancel = AtomicBool::new(false);
 
     // 1. Fast direct path finishes in 2 HTTP calls, bumps revision to 1, parses usage.
+    let domain = CalibrDomain::new(&host);
     let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
     let resp1 = harness
         .chat_turn(
-            &host,
+            &domain,
             &sid,
             &cfg,
             "Change parameter h to 25 mm",
-            &cancel,
-            Some(&tx1),
+            TurnIo::new(&cancel).with_events(&tx1),
         )
         .await?;
     assert_eq!(resp1.revision, 1);
@@ -2256,12 +2279,11 @@ async fn offline_mock_harness_fast_direct_path_delegate_worker_and_cancel() -> T
     let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
     let resp2 = harness
         .chat_turn(
-            &host,
+            &domain,
             &sid,
             &cfg,
-            "Delegate a hygiene audit check",
-            &cancel,
-            Some(&tx2),
+            "Proceed and delegate a hygiene audit check",
+            TurnIo::new(&cancel).with_events(&tx2),
         )
         .await?;
     assert_eq!(resp2.reply, "Worker verified part hygiene cleanly.");
@@ -2293,15 +2315,14 @@ async fn offline_mock_harness_fast_direct_path_delegate_worker_and_cancel() -> T
     let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel();
     let cancel_res = harness
         .chat_turn(
-            &host,
+            &domain,
             &sid,
             &cfg,
             "This should cancel immediately",
-            &cancelled_flag,
-            Some(&tx3),
+            TurnIo::new(&cancelled_flag).with_events(&tx3),
         )
         .await;
-    assert!(matches!(cancel_res, Err(CalibrAxpError::Cancelled)));
+    assert!(matches!(cancel_res, Err(axp_studio::Error::Cancelled)));
     assert_eq!(rx3.try_recv().ok(), Some(CopilotStreamEvent::Cancelled));
 
     server.abort();
@@ -2398,7 +2419,8 @@ async fn harness_one_retry_guard_nudges_prose_cst_into_live_apply_cst() -> TestR
         model: "mock-model".to_owned(),
         max_tool_rounds: 6,
         temperature: 0.2,
-        context_window_tokens: 32_768,
+        context_limit_tokens: 32_768,
+        allow_camera_control: true,
         api_key_from_env: false,
     };
 
@@ -2406,12 +2428,11 @@ async fn harness_one_retry_guard_nudges_prose_cst_into_live_apply_cst() -> TestR
     let cancel = AtomicBool::new(false);
     let resp = harness
         .chat_turn(
-            &host,
+            &CalibrDomain::new(&host),
             &sid,
             &cfg,
             "Build an 80 x 40 x 10 mm rectangular plate",
-            &cancel,
-            None,
+            TurnIo::new(&cancel),
         )
         .await?;
 
@@ -2687,7 +2708,7 @@ async fn active_view_snapshot_syncs_to_blackboard_and_state_store() -> TestResul
     let roundtrip: ActiveViewSnapshot = serde_json::from_value(entry.value.clone())?;
     assert_eq!(roundtrip, snapshot);
 
-    let blackboard = build_blackboard_context(&host, &sid);
+    let blackboard = build_blackboard_context(&CalibrDomain::new(&host), &sid);
     assert!(blackboard.contains(STATE_URI_VIEWPORT_CAMERA));
     assert!(blackboard.contains("\"Assembly\""));
     assert!(blackboard.contains("\"Wireframe\""));
@@ -2772,36 +2793,32 @@ async fn calibr_view_camera_queues_clamps_updates_view_label_and_drains() -> Tes
 fn system_one_intent_gate_classifies_consult_analyze_and_write() {
     use crate::{TurnIntent, classify_turn_intent};
 
+    let classify = |prompt| classify_turn_intent(prompt, &CALIBR_ASSISTANT_PROFILE.lexicon);
     assert_eq!(
-        classify_turn_intent(
+        classify(
             "[Active Context]\nDoc: untitled\n\n[User Request]\nI want to 3D print a simple desk phone stand. Can you build one for me?"
         ),
         TurnIntent::ConsultOnly
     );
     assert_eq!(
-        classify_turn_intent("What plastic should I use for a phone stand?"),
+        classify("What plastic should I use for a phone stand?"),
         TurnIntent::ConsultOnly
     );
     assert_eq!(
-        classify_turn_intent(
-            "What plastic should I print this with, and is it strong enough to hold a phone?"
-        ),
+        classify("What plastic should I print this with, and is it strong enough to hold a phone?"),
         TurnIntent::AnalyzeReadOnly
     );
     assert_eq!(
-        classify_turn_intent(
+        classify(
             "Around 70 degrees, fits an iPhone with a case, and add a charging cable cutout in the back."
         ),
         TurnIntent::ExecuteWrite
     );
     assert_eq!(
-        classify_turn_intent("Great, switch it to PETG and export STL and 3MF for my slicer."),
+        classify("Great, switch it to PETG and export STL and 3MF for my slicer."),
         TurnIntent::ExecuteWrite
     );
-    assert_eq!(
-        classify_turn_intent("Sounds good, go ahead!"),
-        TurnIntent::ExecuteWrite
-    );
+    assert_eq!(classify("Sounds good, go ahead!"), TurnIntent::ExecuteWrite);
 }
 
 #[tokio::test]
@@ -2907,7 +2924,8 @@ async fn sse_streaming_emits_status_updates_and_accumulates_tool_calls_and_conte
         model: "qwen2.5-coder:14b".to_owned(),
         max_tool_rounds: 4,
         temperature: 0.2,
-        context_window_tokens: 8_192,
+        context_limit_tokens: 8_192,
+        allow_camera_control: true,
         api_key_from_env: false,
     };
 
@@ -2916,12 +2934,11 @@ async fn sse_streaming_emits_status_updates_and_accumulates_tool_calls_and_conte
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let resp = harness
         .chat_turn(
-            &host,
+            &CalibrDomain::new(&host),
             &sid,
             &cfg,
             "Set width w to 90 mm",
-            &cancel,
-            Some(&tx),
+            TurnIo::new(&cancel).with_events(&tx),
         )
         .await?;
 
@@ -3189,47 +3206,27 @@ async fn export_rejects_absolute_parent_traversal_creates_nested_dirs_and_export
 fn system_one_intent_gate_word_boundaries_and_bahasa_malaysia() {
     use crate::{TurnIntent, classify_turn_intent};
 
+    let classify = |prompt| classify_turn_intent(prompt, &CALIBR_ASSISTANT_PROFILE.lexicon);
     // False-positive regressions: substrings inside other words or non-CAD numbers.
+    assert_eq!(classify("What material is best?"), TurnIntent::ConsultOnly);
+    assert_eq!(classify("Is this okay?"), TurnIntent::ConsultOnly);
     assert_eq!(
-        classify_turn_intent("What material is best?"),
+        classify("Not sure if PLA works here"),
         TurnIntent::ConsultOnly
     );
+    assert_eq!(classify("6061-T6 strength?"), TurnIntent::AnalyzeReadOnly);
+    assert_eq!(classify("important gearbox steps"), TurnIntent::ConsultOnly);
     assert_eq!(
-        classify_turn_intent("Is this okay?"),
-        TurnIntent::ConsultOnly
-    );
-    assert_eq!(
-        classify_turn_intent("Not sure if PLA works here"),
-        TurnIntent::ConsultOnly
-    );
-    assert_eq!(
-        classify_turn_intent("6061-T6 strength?"),
-        TurnIntent::AnalyzeReadOnly
-    );
-    assert_eq!(
-        classify_turn_intent("important gearbox steps"),
-        TurnIntent::ConsultOnly
-    );
-    assert_eq!(
-        classify_turn_intent("whole camera setup in 2026"),
+        classify("whole camera setup in 2026"),
         TurnIntent::ConsultOnly
     );
 
     // Bahasa Malaysia write/confirm and analysis intents.
+    assert_eq!(classify("Tambah lubang 8 mm"), TurnIntent::ExecuteWrite);
+    assert_eq!(classify("Ya, teruskan"), TurnIntent::ExecuteWrite);
+    assert_eq!(classify("Cukup kuat ke?"), TurnIntent::AnalyzeReadOnly);
     assert_eq!(
-        classify_turn_intent("Tambah lubang 8 mm"),
-        TurnIntent::ExecuteWrite
-    );
-    assert_eq!(
-        classify_turn_intent("Ya, teruskan"),
-        TurnIntent::ExecuteWrite
-    );
-    assert_eq!(
-        classify_turn_intent("Cukup kuat ke?"),
-        TurnIntent::AnalyzeReadOnly
-    );
-    assert_eq!(
-        classify_turn_intent("Semak ketebalan dinding"),
+        classify("Semak ketebalan dinding"),
         TurnIntent::AnalyzeReadOnly
     );
 }
@@ -3296,7 +3293,7 @@ async fn sse_mid_stream_error_and_premature_eof_return_llm_error() -> TestResult
         .chat_with_byok_llm_stream(&sid, &cfg_eof, &[], "Hello", &cancel, Some(&tx2))
         .await;
     assert!(
-        matches!(res_eof, Err(CalibrAxpError::Llm(ref msg)) if msg.contains("prematurely")),
+        matches!(&res_eof, Err(CalibrAxpError::Llm(msg)) if msg.contains("before [DONE]")),
         "expected premature EOF Llm error, got {res_eof:?}"
     );
 

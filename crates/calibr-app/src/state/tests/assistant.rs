@@ -306,7 +306,7 @@ fn context_meter_formatting_and_window_limit_updates() -> Result<(), AppError> {
         MIN_CONTEXT_WINDOW_TOKENS
     );
     let (cfg, _) = state.copilot.settings.effective_llm_config();
-    assert_eq!(cfg.context_window_tokens, MIN_CONTEXT_WINDOW_TOKENS);
+    assert_eq!(cfg.context_limit_tokens, MIN_CONTEXT_WINDOW_TOKENS);
 
     // Bidirectional CAD sync applies CST edits and skips no-op syncs.
     let _ = state.evaluate_and_sync_scene()?;

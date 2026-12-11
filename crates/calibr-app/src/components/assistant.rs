@@ -1109,7 +1109,10 @@ async fn ensure_persistent_runtime(
     live_controller: Option<calibr_axp::LiveStudioController>,
 ) -> Result<&mut crate::state::PersistentAssistantRuntime, String> {
     use axp_proto::EnforcementTier;
-    use calibr_axp::{AssistantHarness, CalibrAxpHost};
+    use calibr_axp::{
+        AssistantHarness, CALIBR_ASSISTANT_PROFILE, CalibrAxpHost, CalibrDomain,
+        refresh_pinned_facts,
+    };
 
     if guard.is_none() {
         let host =
@@ -1120,7 +1123,7 @@ async fn ensure_persistent_runtime(
             .map_err(|err| format!("AXP session failed: {err}"))?;
         let session_path = crate::settings::default_session_rkyv_path();
         let harness = if session_path.exists() {
-            AssistantHarness::load_session_rkyv(&session_path)
+            AssistantHarness::load_session_rkyv(&CALIBR_ASSISTANT_PROFILE, &session_path)
                 .unwrap_or_else(|_| AssistantHarness::new())
         } else {
             AssistantHarness::new()
@@ -1152,11 +1155,11 @@ async fn ensure_persistent_runtime(
             rt_state.host = host;
             rt_state.session_id = session_id;
             rt_state.last_synced_cst = doc_cst;
-            rt_state
-                .harness
-                .memory
-                .pinned
-                .refresh_from_blackboard(&rt_state.host, &rt_state.session_id);
+            refresh_pinned_facts(
+                &CalibrDomain::new(&rt_state.host),
+                &rt_state.session_id,
+                &mut rt_state.harness.memory.pinned,
+            );
         }
     }
 
@@ -1189,7 +1192,10 @@ fn dispatch_assistant_turn(
     mut elapsed_secs: Signal<u64>,
     prompt: String,
 ) {
-    use calibr_axp::{ActivityPhase, ActorKind, CopilotStreamEvent};
+    use calibr_axp::{
+        ActivityPhase, ActorKind, CALIBR_ASSISTANT_PROFILE, CalibrDomain, CopilotStreamEvent,
+        TurnIo,
+    };
 
     let turn_started = std::time::Instant::now();
     elapsed_secs.set(0);
@@ -1329,20 +1335,24 @@ fn dispatch_assistant_turn(
             .set_drawing_sheet(drawing_sheet)
             .await;
 
+        let domain = CalibrDomain::new(&rt_state.host);
         let _ = rt_state
             .harness
             .chat_turn(
-                &rt_state.host,
+                &domain,
                 &rt_state.session_id,
                 &config,
                 &contextualized_prompt,
-                &worker_cancel,
-                Some(&tx),
+                TurnIo::new(&worker_cancel).with_events(&tx),
             )
             .await;
 
-        let _ = rt_state.harness.save_session_rkyv(&rt_state.session_path);
-        let budget = rt_state.harness.context_usage(&config);
+        let _ = rt_state
+            .harness
+            .save_session_rkyv(&CALIBR_ASSISTANT_PROFILE, &rt_state.session_path);
+        let budget = rt_state
+            .harness
+            .context_usage(&CALIBR_ASSISTANT_PROFILE, &config);
         let updated_cst = rt_state.host.current_cst_source().await;
         let camera_commands = rt_state.host.drain_camera_commands();
         rt_state.last_synced_cst = updated_cst.clone();
@@ -1400,6 +1410,7 @@ fn dispatch_assistant_turn(
                         None,
                     );
                 }
+                CopilotStreamEvent::TokenDelta { .. } => {}
                 CopilotStreamEvent::ToolStarted { tool, detail } => {
                     action_count = action_count.saturating_add(1);
                     let friendly = friendly_tool_label(&tool).to_owned();
@@ -1730,11 +1741,15 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
             .await?;
             let report = rt_state
                 .harness
-                .compact_now(&config)
-                .await
-                .map_err(|err| err.to_string())?;
-            let _ = rt_state.harness.save_session_rkyv(&rt_state.session_path);
-            let budget = rt_state.harness.context_usage(&config);
+                .compact_now(&calibr_axp::CALIBR_ASSISTANT_PROFILE, &config)
+                .await;
+            let _ = rt_state.harness.save_session_rkyv(
+                &calibr_axp::CALIBR_ASSISTANT_PROFILE,
+                &rt_state.session_path,
+            );
+            let budget = rt_state
+                .harness
+                .context_usage(&calibr_axp::CALIBR_ASSISTANT_PROFILE, &config);
             Ok((budget, report))
         }
         .await;

@@ -51,14 +51,15 @@ pub use engine::{
 pub use error::CalibrAxpError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use harness::{
-    ANALYST_AND_MFG_CAPABILITIES, AssistantHarness, COMPACTION_TARGET_PERCENT,
-    COMPACTION_TRIGGER_PERCENT, CompactionReport, ContextBudgetStatus, MODELER_CAPABILITIES,
-    NarrativeMemory, PERSISTED_SESSION_VERSION, PersistedSession, PersistedTurn, PinnedFacts,
-    SESSION_MAGIC, SHARED_TURN_TOOL_BUDGET, SessionMemory, TurnIntent, WORKER_MAX_ROUNDS,
-    WorkerKind, build_blackboard_context, capability_to_openai_name, classify_turn_intent,
+    ANALYST_AND_MFG_CAPABILITIES, AssistantHarness, AssistantProfile, CALIBR_ASSISTANT_PROFILE,
+    CALIBR_CAD_SKILL, COMPACTION_TARGET_PERCENT, COMPACTION_TRIGGER_PERCENT, CalibrDomain,
+    CompactionReport, ContextBudgetStatus, MODELER_CAPABILITIES, NarrativeMemory,
+    PERSISTED_SESSION_VERSION, PersistedSession, PersistedTurn, PinnedFacts, SESSION_MAGIC,
+    SHARED_TURN_TOOL_BUDGET, SessionMemory, TurnIntent, TurnIo, WORKER_MAX_ROUNDS, WorkerKind,
+    build_blackboard_context, capability_to_openai_name, classify_turn_intent,
     delegate_worker_tool_schema, estimate_tokens, load_persisted_session_rkyv,
-    openai_to_capability_name, project_capabilities_to_openai_tools, save_persisted_session_rkyv,
-    select_direct_tools_for_prompt,
+    openai_to_capability_name, project_capabilities_to_openai_tools, refresh_pinned_facts,
+    save_persisted_session_rkyv, select_direct_tools_for_prompt,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use llm::{

@@ -1498,3 +1498,95 @@ fn entering_drawing_workspace_auto_builds_sheet_hides_drafting_bar_and_3d_overla
     assert!(part_snap.scene.drawing_sheet.is_none());
     Ok(())
 }
+
+#[test]
+fn zoom_wheel_scroll_up_zooms_in_ignores_zero_and_honors_invert() {
+    let mut state = StudioState::blank();
+    let dist = |s: &StudioState| {
+        let e = s.scene.camera.eye;
+        let t = s.scene.camera.target;
+        ((e[0] - t[0]).powi(2) + (e[1] - t[1]).powi(2) + (e[2] - t[2]).powi(2)).sqrt()
+    };
+
+    let d0 = dist(&state);
+    let rev0 = state.scene_revision;
+
+    // Zero vertical delta (e.g. horizontal trackpad swipe) is a no-op.
+    state.zoom_wheel(0.0, 0.0, 0.0);
+    assert_eq!(state.scene_revision, rev0);
+    assert!((dist(&state) - d0).abs() < 1e-12);
+
+    // Positive winit wheel delta (scroll up / forward) zooms IN (smaller camera distance).
+    state.zoom_wheel(1.0, 0.0, 0.0);
+    let d_in = dist(&state);
+    assert!(
+        d_in < d0,
+        "expected scroll-up (delta_y > 0) to zoom in: before={d0}, after={d_in}"
+    );
+
+    // Negative winit wheel delta (scroll down / backward) zooms OUT back to baseline.
+    state.zoom_wheel(-1.0, 0.0, 0.0);
+    let d_back = dist(&state);
+    assert!(
+        (d_back - d0).abs() < 1e-6,
+        "expected scroll-down to zoom out back to baseline: d0={d0}, d_back={d_back}"
+    );
+
+    // Inverted preference flips polarity: scroll-up zooms OUT.
+    state.automation_enabled = true;
+    state.set_invert_scroll_zoom(true);
+    state.zoom_wheel(1.0, 0.0, 0.0);
+    let d_inv = dist(&state);
+    assert!(
+        d_inv > d0,
+        "expected inverted scroll-up to zoom out: before={d0}, after={d_inv}"
+    );
+}
+
+#[test]
+fn orbit_by_and_pan_by_follow_grab_object_screen_directions() {
+    let mut state = StudioState::blank();
+    state.scene.camera.target = [0.0, 0.0, 0.0];
+    state.scene.camera.eye = [0.0, -100.0, 0.0];
+    state.scene.camera.up = [0.0, 0.0, 1.0];
+
+    // Dragging right (dx > 0) turns front of part right -> camera orbits left (-X).
+    state.orbit_by(50.0, 0.0);
+    assert!(
+        state.scene.camera.eye[0] < -1.0,
+        "expected right-drag orbit to move camera left (-X), got eye={:?}",
+        state.scene.camera.eye
+    );
+
+    // Reset; dragging down (dy > 0) tilts top of part toward viewer -> camera orbits up (+Z).
+    state.scene.camera.eye = [0.0, -100.0, 0.0];
+    state.scene.camera.up = [0.0, 0.0, 1.0];
+    state.orbit_by(0.0, 50.0);
+    assert!(
+        state.scene.camera.eye[2] > 1.0,
+        "expected down-drag orbit to move camera up (+Z), got eye={:?}",
+        state.scene.camera.eye
+    );
+
+    // Reset; dragging right (dx > 0) pans geometry right -> camera shifts left (-X).
+    state.scene.camera.target = [0.0, 0.0, 0.0];
+    state.scene.camera.eye = [0.0, -100.0, 0.0];
+    state.scene.camera.up = [0.0, 0.0, 1.0];
+    state.pan_by(80.0, 0.0);
+    assert!(
+        state.scene.camera.target[0] < -1.0,
+        "expected right-drag pan to shift camera left (-X), got target={:?}",
+        state.scene.camera.target
+    );
+
+    // Reset; dragging down (dy > 0) pans geometry down -> camera shifts up (+Z).
+    state.scene.camera.target = [0.0, 0.0, 0.0];
+    state.scene.camera.eye = [0.0, -100.0, 0.0];
+    state.scene.camera.up = [0.0, 0.0, 1.0];
+    state.pan_by(0.0, 80.0);
+    assert!(
+        state.scene.camera.target[2] > 1.0,
+        "expected down-drag pan to shift camera up (+Z), got target={:?}",
+        state.scene.camera.target
+    );
+}

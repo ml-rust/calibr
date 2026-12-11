@@ -98,6 +98,8 @@ pub struct StudioState {
     pub sketch_dof_label: String,
     /// Active mouse/trackpad viewport navigation binding preset.
     pub nav_preset: NavPreset,
+    /// Inverts scroll-wheel zoom direction when `true` (default `false`: scroll up zooms in).
+    pub invert_scroll_zoom: bool,
     /// Measured viewport render timing readout rendered in the status strip.
     pub fps_label: String,
     /// Active selection summary rendered on the right of the status strip.
@@ -327,6 +329,7 @@ impl Default for StudioState {
             params: Vec::new(),
             sketch_dof_label: "Manifold Ready".to_string(),
             nav_preset: NavPreset::Calibr,
+            invert_scroll_zoom: false,
             fps_label: "-- ms".to_string(),
             selection_label: "0 selected".to_string(),
             unit_label: "mm".to_string(),

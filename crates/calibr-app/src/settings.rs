@@ -581,6 +581,9 @@ pub struct StudioPreferences {
     /// Persisted Studio UI interface size percentage (`90`, `100`, `110`, or `125`).
     #[serde(default = "default_ui_zoom_percent")]
     pub ui_zoom_percent: u16,
+    /// Inverts scroll-wheel zoom direction when `true` (default `false`: scroll up zooms in).
+    #[serde(default)]
+    pub invert_scroll_zoom: bool,
 }
 
 impl Default for StudioPreferences {
@@ -593,6 +596,7 @@ impl Default for StudioPreferences {
             prompt_history: Vec::new(),
             window: None,
             ui_zoom_percent: default_ui_zoom_percent(),
+            invert_scroll_zoom: false,
         }
     }
 }
@@ -1737,6 +1741,15 @@ mod tests {
         let decoded: StudioPreferences =
             serde_json::from_str(&encoded).map_err(|err| err.to_string())?;
         assert_eq!(decoded.ui_zoom_percent, 125);
+        assert!(!parsed.invert_scroll_zoom);
+        let inverted = StudioPreferences {
+            invert_scroll_zoom: true,
+            ..StudioPreferences::default()
+        };
+        let inv_json = serde_json::to_string(&inverted).map_err(|err| err.to_string())?;
+        let inv_decoded: StudioPreferences =
+            serde_json::from_str(&inv_json).map_err(|err| err.to_string())?;
+        assert!(inv_decoded.invert_scroll_zoom);
         Ok(())
     }
 }

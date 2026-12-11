@@ -24,6 +24,8 @@ use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
 };
 
+const RIGHT_CLICK_DRAG_DEADZONE_PX: f64 = 4.0;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PointerDragState {
     action: Option<NavAction>,
@@ -31,6 +33,7 @@ struct PointerDragState {
     last_x: f64,
     last_y: f64,
     moved_px: f64,
+    drag_engaged: bool,
 }
 
 fn map_mouse_button(btn: Option<MouseButton>) -> Option<NavMouseButton> {
@@ -382,6 +385,7 @@ pub fn Viewport() -> Element {
                             last_x: coords.x,
                             last_y: coords.y,
                             moved_px: 0.0,
+                            drag_engaged: btn != Some(MouseButton::Secondary),
                         });
                     }
                 },
@@ -415,14 +419,20 @@ pub fn Viewport() -> Element {
                     if let Some(action) = cur.action {
                         let dx = coords.x - cur.last_x;
                         let dy = coords.y - cur.last_y;
-                        let step = dx.hypot(dy);
+                        let next_moved = cur.moved_px + dx.hypot(dy);
+                        let engaged =
+                            cur.drag_engaged || next_moved >= RIGHT_CLICK_DRAG_DEADZONE_PX;
                         drag.set(PointerDragState {
                             action: cur.action,
                             button: cur.button,
                             last_x: coords.x,
                             last_y: coords.y,
-                            moved_px: cur.moved_px + step,
+                            moved_px: next_moved,
+                            drag_engaged: engaged,
                         });
+                        if !engaged {
+                            return;
+                        }
 
                         let mut app = state.write();
                         let action_label = match action {
@@ -471,6 +481,7 @@ pub fn Viewport() -> Element {
                             last_x: coords.x,
                             last_y: coords.y,
                             moved_px: cur.moved_px + dx.hypot(dy),
+                            drag_engaged: cur.drag_engaged,
                         });
                     }
                 },
@@ -491,7 +502,7 @@ pub fn Viewport() -> Element {
                             return;
                         }
                     }
-                    if cur.moved_px < 4.0 {
+                    if cur.moved_px < RIGHT_CLICK_DRAG_DEADZONE_PX {
                         let coords = evt.element_coordinates();
                         if cur.button == Some(MouseButton::Primary) {
                             let mut app = state.write();
@@ -573,14 +584,14 @@ pub fn Viewport() -> Element {
                     }
                     // Route two-finger trackpad scroll deltas to pan when Trackpad preset is active.
                     if app.nav_preset.bindings().two_finger_pan && !ctrl && !alt {
-                        app.pan_by(-delta_x, -delta_y);
+                        app.pan_by(delta_x, -delta_y);
                         sync_bridge(&bridge.read(), &app);
                         return;
                     }
                     let (w, h) = app.viewport_size;
                     let ndc_x = (coords.x / f64::from(w.max(1))) * 2.0 - 1.0;
                     let ndc_y = 1.0 - (coords.y / f64::from(h.max(1))) * 2.0;
-                    app.zoom_by(delta_y, ndc_x, ndc_y);
+                    app.zoom_wheel(delta_y, ndc_x, ndc_y);
                     sync_bridge(&bridge.read(), &app);
                 },
                 object {

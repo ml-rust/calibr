@@ -492,6 +492,37 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             }
                         }
                     }
+                    div { class: "assistant-section-label", "Scroll Zoom" }
+                    div { class: "assistant-profile-pills",
+                        button {
+                            key: "scroll-zoom-standard",
+                            class: if !state.read().invert_scroll_zoom {
+                                "mode-chip active"
+                            } else {
+                                "mode-chip"
+                            },
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.set_invert_scroll_zoom(false);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Standard"
+                        }
+                        button {
+                            key: "scroll-zoom-inverted",
+                            class: if state.read().invert_scroll_zoom {
+                                "mode-chip active"
+                            } else {
+                                "mode-chip"
+                            },
+                            onclick: move |_| {
+                                let mut app = state.write();
+                                app.set_invert_scroll_zoom(true);
+                                sync_bridge(&bridge.read(), &app);
+                            },
+                            "Inverted"
+                        }
+                    }
                     div { class: "assistant-section-label", "Provider Profile" }
                     div { class: "assistant-profile-pills",
                         for pid in PROFILE_ORDER {

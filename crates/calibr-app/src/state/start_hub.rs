@@ -344,6 +344,7 @@ impl StudioState {
         let normalized_zoom = normalize_ui_zoom_percent(settings.studio.ui_zoom_percent);
         settings.studio.ui_zoom_percent = normalized_zoom;
         state.ui_zoom_percent = normalized_zoom;
+        state.invert_scroll_zoom = settings.studio.invert_scroll_zoom;
         if !settings.studio.dark_theme {
             state.theme = ThemeMode::Light;
             state.scene.theme = ThemeMode::Light;

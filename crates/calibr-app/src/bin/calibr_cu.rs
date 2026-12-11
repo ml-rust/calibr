@@ -665,14 +665,14 @@ fn resolve_nav_drag_binding(
 ) -> (&'static str, Option<&'static str>) {
     if is_pan {
         match nav_preset {
-            "RightDrag" | "ShiftMiddleOrbit" => ("2", None),
+            "Calibr" | "RightDrag" | "ShiftMiddleOrbit" => ("2", None),
             "ClassicCad" => ("2", Some("Control_L")),
             "AltLeftOrbit" => ("2", Some("Alt_L")),
             _ => ("2", Some("Shift_L")),
         }
     } else {
         match nav_preset {
-            "RightDrag" => ("3", None),
+            "Calibr" | "RightDrag" => ("3", None),
             "ShiftMiddleOrbit" => ("2", Some("Shift_L")),
             "AltLeftOrbit" => ("1", Some("Alt_L")),
             _ => ("2", None),

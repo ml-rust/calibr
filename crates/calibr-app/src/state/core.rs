@@ -75,22 +75,40 @@ impl StudioState {
     /// Orbits the active 3D camera by pixel deltas `(dx, dy)` without rebuilding any meshes.
     pub fn orbit_by(&mut self, dx: f64, dy: f64) {
         let scale = 0.008;
-        self.scene.camera.orbit(-dx * scale, -dy * scale);
+        self.scene.camera.orbit(dx * scale, dy * scale);
         self.bump_scene_revision();
     }
 
-    /// Pans the active 3D camera by pixel deltas `(dx, dy)`.
+    /// Pans the active 3D camera by pixel deltas `(dx, dy)` so geometry tracks the pointer 1:1.
     pub fn pan_by(&mut self, dx: f64, dy: f64) {
         let h = f64::from(self.viewport_size.1.max(1));
-        self.scene.camera.pan(-dx / h, dy / h);
+        self.scene.camera.pan(dx / h, dy / h);
         self.bump_scene_revision();
     }
 
     /// Zooms the active 3D camera toward normalized cursor coordinates `(ndc_x, ndc_y)`.
+    ///
+    /// Positive `delta_y` zooms out (`factor > 1.0`), negative `delta_y` zooms in (`factor < 1.0`),
+    /// and zero / non-finite deltas are ignored.
     pub fn zoom_by(&mut self, delta_y: f64, ndc_x: f64, ndc_y: f64) {
+        if !delta_y.is_finite() || delta_y.abs() <= f64::EPSILON {
+            return;
+        }
         let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
         self.scene.camera.zoom_toward_cursor(ndc_x, ndc_y, factor);
         self.bump_scene_revision();
+    }
+
+    /// Zooms the active 3D camera from a native `winit`/`dioxus-native` wheel delta where
+    /// positive `wheel_delta_y` is scroll-up (zoom in by default, reversed when
+    /// `invert_scroll_zoom` is enabled).
+    pub fn zoom_wheel(&mut self, wheel_delta_y: f64, ndc_x: f64, ndc_y: f64) {
+        let signed = if self.invert_scroll_zoom {
+            wheel_delta_y
+        } else {
+            -wheel_delta_y
+        };
+        self.zoom_by(signed, ndc_x, ndc_y);
     }
 
     /// Fits all visible bodies into the active viewport without rebuilding meshes.
@@ -490,5 +508,24 @@ impl StudioState {
     pub fn cycle_ui_zoom_percent(&mut self) -> u16 {
         let next = crate::settings::next_ui_zoom_percent(self.ui_zoom_percent);
         self.set_ui_zoom_percent(next)
+    }
+
+    /// Updates scroll-wheel zoom inversion and persists the preference when interactive.
+    pub fn set_invert_scroll_zoom(&mut self, invert: bool) -> bool {
+        self.invert_scroll_zoom = invert;
+        self.copilot.settings.studio.invert_scroll_zoom = invert;
+        self.toast = Some((
+            false,
+            if invert {
+                "Scroll zoom: Inverted".to_string()
+            } else {
+                "Scroll zoom: Standard".to_string()
+            },
+        ));
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.automation_enabled {
+            let _ = self.copilot.settings.save_default();
+        }
+        invert
     }
 }

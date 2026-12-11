@@ -144,8 +144,11 @@ impl NavChord {
 pub struct NavBindings {
     /// Chord that orbits the camera.
     pub orbit: NavChord,
-    /// Chord that pans the camera.
+    /// Primary chord that pans the camera.
     pub pan: NavChord,
+    /// Optional secondary chord that also pans the camera (for example bare RMB drag).
+    #[serde(default)]
+    pub pan_alt: Option<NavChord>,
     /// Optional drag chord that zooms the camera.
     pub zoom_drag: Option<NavChord>,
     /// Enables scroll-wheel cursor zoom when `true`.
@@ -159,7 +162,7 @@ pub struct NavBindings {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub enum NavPreset {
-    /// Default viewport bindings (middle-drag orbit, shift+middle pan, wheel cursor zoom).
+    /// Default viewport bindings (right-drag orbit, middle-drag or shift+middle pan, wheel cursor zoom).
     #[default]
     Calibr,
     /// Classic mechanical CAD middle-drag orbit with ctrl+middle zoom and shift+middle pan.
@@ -218,8 +221,9 @@ impl NavPreset {
     pub const fn bindings(self) -> NavBindings {
         match self {
             Self::Calibr => NavBindings {
-                orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
-                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::shift()),
+                orbit: NavChord::new(NavMouseButton::Right, NavModifiers::none()),
+                pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan_alt: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::shift())),
                 zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -227,6 +231,7 @@ impl NavPreset {
             Self::ClassicCad => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::shift())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -234,6 +239,7 @@ impl NavPreset {
             Self::Trackpad => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Left, NavModifiers::shift()),
                 pan: NavChord::new(NavMouseButton::Left, NavModifiers::alt()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Left, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: true,
@@ -241,6 +247,7 @@ impl NavPreset {
             Self::RightDrag => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Right, NavModifiers::none()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Right, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -248,6 +255,7 @@ impl NavPreset {
             Self::MiddleOrbit => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::alt()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -255,6 +263,7 @@ impl NavPreset {
             Self::ShiftMiddlePan => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Right, NavModifiers::none()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::shift()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -262,6 +271,7 @@ impl NavPreset {
             Self::ShiftMiddleOrbit => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Middle, NavModifiers::shift()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -269,6 +279,7 @@ impl NavPreset {
             Self::AltLeftOrbit => NavBindings {
                 orbit: NavChord::new(NavMouseButton::Left, NavModifiers::alt()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::alt()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Right, NavModifiers::alt())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -276,6 +287,7 @@ impl NavPreset {
             Self::MiddleRightChordOrbit => NavBindings {
                 orbit: NavChord::new(NavMouseButton::MiddleRightChord, NavModifiers::none()),
                 pan: NavChord::new(NavMouseButton::Middle, NavModifiers::none()),
+                pan_alt: None,
                 zoom_drag: Some(NavChord::new(NavMouseButton::Middle, NavModifiers::ctrl())),
                 wheel_zoom: true,
                 two_finger_pan: false,
@@ -293,7 +305,12 @@ impl NavPreset {
         let b = self.bindings();
         if b.orbit.matches(button, modifiers) {
             Some(NavAction::Orbit)
-        } else if b.pan.matches(button, modifiers) {
+        } else if b.pan.matches(button, modifiers)
+            || match b.pan_alt {
+                Some(alt) => alt.matches(button, modifiers),
+                None => false,
+            }
+        {
             Some(NavAction::Pan)
         } else if let Some(zoom) = b.zoom_drag
             && zoom.matches(button, modifiers)
@@ -1150,9 +1167,20 @@ mod tests {
                 preset.resolve_drag(b.pan.button, b.pan.modifiers),
                 Some(NavAction::Pan)
             );
+            if let Some(pan_alt) = b.pan_alt {
+                assert_ne!(pan_alt, b.orbit);
+                assert_ne!(pan_alt, b.pan);
+                assert_eq!(
+                    preset.resolve_drag(pan_alt.button, pan_alt.modifiers),
+                    Some(NavAction::Pan)
+                );
+            }
             if let Some(zoom) = b.zoom_drag {
                 assert_ne!(zoom, b.orbit);
                 assert_ne!(zoom, b.pan);
+                if let Some(pan_alt) = b.pan_alt {
+                    assert_ne!(zoom, pan_alt);
+                }
                 assert_eq!(
                     preset.resolve_drag(zoom.button, zoom.modifiers),
                     Some(NavAction::Zoom)
@@ -1189,6 +1217,26 @@ mod tests {
         );
         assert!(NavPreset::Trackpad.bindings().two_finger_pan);
         assert!(!NavPreset::Calibr.bindings().two_finger_pan);
+        assert_eq!(
+            NavPreset::Calibr.resolve_drag(NavMouseButton::Right, NavModifiers::none()),
+            Some(NavAction::Orbit)
+        );
+        assert_eq!(
+            NavPreset::Calibr.resolve_drag(NavMouseButton::Middle, NavModifiers::none()),
+            Some(NavAction::Pan)
+        );
+        assert_eq!(
+            NavPreset::Calibr.resolve_drag(NavMouseButton::Middle, NavModifiers::shift()),
+            Some(NavAction::Pan)
+        );
+        assert_eq!(
+            NavPreset::RightDrag.resolve_drag(NavMouseButton::Right, NavModifiers::none()),
+            Some(NavAction::Orbit)
+        );
+        assert_eq!(
+            NavPreset::RightDrag.resolve_drag(NavMouseButton::Middle, NavModifiers::none()),
+            Some(NavAction::Pan)
+        );
     }
 
     #[test]

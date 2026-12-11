@@ -41,6 +41,9 @@ ALL_CASES: tuple[str, ...] = (
     "templates",
     "samples",
     "workspaces_and_profiles",
+    "feature_builders",
+    "chrome_sidebar_assistant_exports",
+    "specialized_panels",
     "x11_interaction",
 )
 
@@ -1364,14 +1367,19 @@ def case_samples(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
 
 
 def case_workspaces_and_profiles(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
-    """Audit all 9 workspaces, Assembly Interference, Viz+Sketch precedence, and 6 Part profiles."""
-    ctx.step("Loading mounting-bracket fixture")
-    r_sample = harness.action(["--sample", "mounting-bracket"])
-    ctx.check("fixture_sample_ok", r_sample.get("ok") is True, f"result={r_sample!r}")
+    """Audit all 9 workspaces (and their Row 2 tools), Viz+Sketch precedence, and 6 Part profiles."""
+    workspace_fixtures: dict[str, str] = {
+        "sheetmetal": "sheet-metal-u-bracket",
+        "sim": "fea-l-bracket",
+    }
+    invoked_tools_count = 0
 
-    # 1. Switch through all 9 workspaces and verify ui-tree workspace.<slug> + tool.* buttons
+    # 1. Switch through all 9 workspaces, verify ui-tree workspace.<slug> + tool.*, and invoke every non-file-modal Row 2 tool
     for ws_arg, ws_label, ws_ui_id in WORKSPACES:
-        ctx.step(f"Auditing workspace '{ws_label}'")
+        fixture_sample = workspace_fixtures.get(ws_arg, "mounting-bracket")
+        ctx.step(f"Auditing workspace '{ws_label}' (fixture={fixture_sample})")
+        r_fix = harness.action(["--sample", fixture_sample])
+        ctx.check(f"ws_{ws_arg}_fixture_ok", r_fix.get("ok") is True, f"result={r_fix!r}")
         r_ws = harness.action(["--workspace", ws_arg])
         ctx.check(f"ws_{ws_arg}_ok", r_ws.get("ok") is True, f"result={r_ws!r}")
         actual_ws = (r_ws.get("state") or {}).get("active_view", {}).get("workspace")
@@ -1388,7 +1396,7 @@ def case_workspaces_and_profiles(harness: CalibrLiveHarness, ctx: CaseContext) -
             f"element={ws_elem!r}",
         )
         visible_tools = [
-            e.get("id")
+            e["id"]
             for e in elements
             if isinstance(e, dict)
             and isinstance(e.get("id"), str)
@@ -1400,17 +1408,38 @@ def case_workspaces_and_profiles(harness: CalibrLiveHarness, ctx: CaseContext) -
             len(visible_tools) >= 1,
             f"visible_tools={visible_tools!r}",
         )
-        if ws_arg == "render":
-            harness.action_json({"action": "inspector_close"})
 
-    # 2. Assembly -> Interference
-    ctx.step("Testing Assembly -> Interference")
-    r_asm = harness.action(["--workspace", "assembly"])
-    ctx.check("assembly_ws_ok", r_asm.get("ok") is True, f"result={r_asm!r}")
-    r_int = harness.action(["--tool", "Interference"])
-    ctx.check("assembly_interference_ok", r_int.get("ok") is True, f"result={r_int!r}")
+        # Invoke every visible non-file-modal Row 2 tool on non-Part workspaces (Part is covered across all 6 profiles below)
+        if ws_arg != "part":
+            if ws_arg == "sketch":
+                # Seed two overlapping closed profiles so Region Union/Cut/Intersect, Trim, Extend, Offset, Fillet, Constraint, and Dimension operate on live geometry.
+                harness.action_json({"action": "sketch_draw_rect", "min": [0.0, 0.0], "max": [24.0, 20.0]})
+                harness.action_json({"action": "sketch_draw_rect", "min": [12.0, 6.0], "max": [36.0, 26.0]})
+            for tool_id in visible_tools:
+                if tool_id in FILE_MODAL_TOOL_SLUGS:
+                    continue
+                label = TOOL_SLUG_TO_LABEL.get(tool_id)
+                ctx.check(
+                    f"ws_{ws_arg}_known_slug:{tool_id}",
+                    label is not None,
+                    f"unmapped ui-tree tool id {tool_id!r}",
+                )
+                assert label is not None
+                r_tool = harness.action(["--tool", label])
+                ctx.check(
+                    f"ws_{ws_arg}_tool:{label}",
+                    r_tool.get("ok") is True,
+                    f"result={r_tool!r}",
+                )
+                invoked_tools_count += 1
+                r_close = harness.action_json({"action": "inspector_close"})
+                ctx.check(
+                    f"ws_{ws_arg}_inspector_close_after:{label}",
+                    r_close.get("ok") is True,
+                    f"result={r_close!r}",
+                )
 
-    # 3. ProfileSet("viz") + WorkspaceSet("sketch") -> tool.line visible (Sketch takes precedence!)
+    # 2. ProfileSet("viz") + WorkspaceSet("sketch") -> tool.line visible (Sketch takes precedence!)
     ctx.step("Testing Viz profile + Sketch workspace precedence")
     r_viz = harness.action(["--profile", "viz"])
     ctx.check("viz_profile_ok", r_viz.get("ok") is True, f"result={r_viz!r}")
@@ -1428,8 +1457,7 @@ def case_workspaces_and_profiles(harness: CalibrLiveHarness, ctx: CaseContext) -
         f"visible_tool_ids={sorted(t for t in sk_tool_ids if isinstance(t, str) and t.startswith('tool.'))!r}",
     )
 
-    # 4. All 6 profiles on Part + dynamic Row 2 non-file-modal toolbar audit
-    invoked_tools_count = 0
+    # 3. All 6 profiles on Part + dynamic Row 2 non-file-modal toolbar audit
     for profile_arg, marker_tool_id, fixture_sample in PROFILES_ON_PART:
         ctx.step(f"Auditing Part profile '{profile_arg}' (fixture={fixture_sample})")
         harness.action(["--sample", fixture_sample])
@@ -1592,6 +1620,345 @@ def case_x11_interaction(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
         pan_delta > 1e-3,
         f"eye_before={eye_after_orbit!r}, eye_after={eye_after_pan!r}, delta={pan_delta:.4f}",
     )
+    # 4. Real X11 click-click interactive Line drawing on blank Sketch canvas
+    ctx.step("Drawing a 2D line via two real X11 mouse clicks on blank Sketch canvas")
+    r_sk_new = harness.action(["--force", "--new", "sketch"])
+    ctx.check("x11_sketch_new_ok", r_sk_new.get("ok") is True, f"result={r_sk_new!r}")
+    r_line_tool = harness.action(["--force", "--tool", "Line"])
+    ctx.check("x11_sketch_line_tool_ok", r_line_tool.get("ok") is True, f"result={r_line_tool!r}")
+
+    sk_tree = harness.run_cu(["ui-tree"])
+    center = sk_tree.get("safe_open_center", [harness.width // 2, harness.height // 2])
+    cx, cy = int(center[0]), int(center[1])
+    p1 = (cx - 90, cy)
+    p2 = (cx + 90, cy)
+    for idx, (px, py) in enumerate((p1, p2), start=1):
+        proc = subprocess.run(
+            ["xdotool", "mousemove", "--sync", str(px), str(py), "click", "1"],
+            env=harness.child_env(),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        ctx.check(
+            f"x11_sketch_click_{idx}_ok",
+            proc.returncode == 0,
+            f"exit={proc.returncode}, stderr={proc.stderr.strip()!r}",
+        )
+        time.sleep(0.2)
+
+    sk_after: dict[str, Any] = {}
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        sk_after = harness.run_cu(["state"])
+        dof = sk_after.get("active_view", {}).get("active_sketch_dof")
+        if isinstance(dof, int) and dof > 0:
+            break
+        time.sleep(0.15)
+
+    sk_dof = sk_after.get("active_view", {}).get("active_sketch_dof")
+    ctx.metrics["x11_sketch_dof_after_clicks"] = sk_dof
+    ctx.check(
+        "x11_sketch_clicks_created_line",
+        isinstance(sk_dof, int) and sk_dof > 0,
+        f"active_sketch_dof={sk_dof!r}",
+    )
+    png_sk, stats_sk = harness.capture_screenshot("x11_sketch_drawn.png")
+    ctx.record_artifact(png_sk, stats_sk)
+    if stats_sk is not None:
+        ctx.check(
+            "x11_sketch_png_non_blank",
+            stats_sk.is_non_blank,
+            f"colors={stats_sk.distinct_colors}, spread={stats_sk.channel_spread}",
+        )
+
+
+def case_feature_builders(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
+    """Apply all 8 FeatureBuilder operations live (extrude, cut, revolve, hole, fillet, chamfer, shell, draft)."""
+    def _make_clean_block(tag: str) -> None:
+        r_new = harness.action(["--new", "sketch"])
+        ctx.check(f"{tag}_new_sketch_ok", r_new.get("ok") is True, f"result={r_new!r}")
+        r_rect = harness.action_json({"action": "sketch_draw_rect", "min": [0.0, 0.0], "max": [60.0, 40.0]})
+        ctx.check(f"{tag}_rect_ok", r_rect.get("ok") is True, f"result={r_rect!r}")
+        r_ws = harness.action(["--workspace", "part"])
+        ctx.check(f"{tag}_part_ws_ok", r_ws.get("ok") is True, f"result={r_ws!r}")
+        r_open = harness.action(["--feature", "extrude"])
+        ctx.check(f"{tag}_extrude_open_ok", r_open.get("ok") is True, f"result={r_open!r}")
+        r_param = harness.action_json({"action": "feature_builder_set_param", "key": "primary", "value": "20 mm"})
+        ctx.check(f"{tag}_extrude_param_ok", r_param.get("ok") is True, f"result={r_param!r}")
+        r_apply = harness.action(["--feature-apply"])
+        ctx.check(f"{tag}_extrude_apply_ok", r_apply.get("ok") is True, f"result={r_apply!r}")
+
+    # 1. Extrude (from blank sketch with inner circle) + Cut + Revolve + Hole + Fillet
+    ctx.step("Applying Extrude, Cut, Revolve, and Hole builders")
+    _make_clean_block("base")
+    for kind in ("cut", "revolve", "hole"):
+        r_open = harness.action(["--feature", kind])
+        ctx.check(f"fb_{kind}_open_ok", r_open.get("ok") is True, f"result={r_open!r}")
+        r_apply = harness.action(["--feature-apply"])
+        ctx.check(f"fb_{kind}_apply_ok", r_apply.get("ok") is True, f"result={r_apply!r}")
+
+    # 2. Fillet, Chamfer, Shell, and Draft each on a clean extruded solid
+    for kind in ("fillet", "chamfer", "shell", "draft"):
+        ctx.step(f"Applying {kind.title()} builder on clean block")
+        _make_clean_block(kind)
+        r_open = harness.action(["--feature", kind])
+        ctx.check(f"fb_{kind}_open_ok", r_open.get("ok") is True, f"result={r_open!r}")
+        r_apply = harness.action(["--feature-apply"])
+        ctx.check(f"fb_{kind}_apply_ok", r_apply.get("ok") is True, f"result={r_apply!r}")
+
+    ctx.metrics["builders_applied"] = 8
+
+
+def case_chrome_sidebar_assistant_exports(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
+    """Exercise TopBar chrome, Sidebar, StatusBar, Overlays, real file Exports, Tutorials, and Assistant."""
+    ctx.step("Loading mounting-bracket fixture")
+    r_sample = harness.action(["--sample", "mounting-bracket"])
+    ctx.check("unit1_sample_ok", r_sample.get("ok") is True, f"result={r_sample!r}")
+
+    # 1. TopBar chrome: Theme toggle (+ visual PNG diff), Zen toggle, Config cycle, Palette execute
+    ctx.step("Testing TopBar Theme toggle, Zen toggle, Config cycle, and Command Palette")
+    png_theme_a, _ = harness.capture_screenshot("theme_before.png")
+    r_theme1 = harness.action_json({"action": "theme_toggle"})
+    ctx.check("theme_toggle_1_ok", r_theme1.get("ok") is True, f"result={r_theme1!r}")
+    png_theme_b, stats_theme_b = harness.capture_screenshot("theme_after.png")
+    ctx.record_artifact(png_theme_b, stats_theme_b)
+    if png_theme_a is not None and png_theme_b is not None:
+        diff_theme = png_diff_fraction(png_theme_a, png_theme_b)
+        ctx.metrics["theme_toggle_diff"] = round(diff_theme, 4)
+        ctx.check("theme_toggle_visual_change", diff_theme > 0.1, f"diff={diff_theme:.4f}")
+    r_theme2 = harness.action_json({"action": "theme_toggle"})
+    ctx.check("theme_toggle_restore_ok", r_theme2.get("ok") is True, f"result={r_theme2!r}")
+
+    r_zen1 = harness.action_json({"action": "zen_toggle"})
+    ctx.check("zen_toggle_on_ok", r_zen1.get("ok") is True, f"result={r_zen1!r}")
+    r_zen2 = harness.action_json({"action": "zen_toggle"})
+    ctx.check("zen_toggle_off_ok", r_zen2.get("ok") is True, f"result={r_zen2!r}")
+
+    r_cfg = harness.action_json({"action": "config_cycle"})
+    ctx.check("config_cycle_ok", r_cfg.get("ok") is True, f"result={r_cfg!r}")
+
+    r_pal_open = harness.action_json({"action": "palette_toggle"})
+    ctx.check("palette_toggle_open_ok", r_pal_open.get("ok") is True, f"result={r_pal_open!r}")
+    r_pal_exec = harness.action_json({"action": "palette_execute", "label": "Extrude Boss"})
+    ctx.check("palette_execute_ok", r_pal_exec.get("ok") is True, f"result={r_pal_exec!r}")
+    harness.action_json({"action": "inspector_close"})
+
+    # 2. Sidebar: select, rollback, expand, visibility, isolate, apply_config, Maker shape actions
+    ctx.step("Testing Sidebar feature/body/config/Maker actions")
+    harness.action(["--sample", "mounting-bracket"])
+    for name, payload in (
+        ("sidebar_select_feature", {"action": "sidebar_select_feature", "feature_id": 1}),
+        ("sidebar_set_rollback", {"action": "sidebar_set_rollback", "feature_id": 1}),
+        ("sidebar_clear_rollback", {"action": "sidebar_set_rollback", "feature_id": None}),
+        ("sidebar_toggle_body_expanded", {"action": "sidebar_toggle_body_expanded", "body_id": 1}),
+        ("sidebar_toggle_body_visibility_off", {"action": "sidebar_toggle_body_visibility", "body_id": 1}),
+        ("sidebar_toggle_body_visibility_on", {"action": "sidebar_toggle_body_visibility", "body_id": 1}),
+        ("sidebar_isolate_body", {"action": "sidebar_isolate_body", "body_id": 1}),
+        ("sidebar_unisolate_body", {"action": "sidebar_isolate_body", "body_id": None}),
+        ("sidebar_apply_config", {"action": "sidebar_apply_config", "name": "Production"}),
+    ):
+        res = harness.action_json(payload)
+        ctx.check(f"{name}_ok", res.get("ok") is True, f"result={res!r}")
+
+    for name, payload in (
+        ("maker_append_box", {"action": "sidebar_append_maker_shape", "shape": "box"}),
+        ("maker_append_cylinder", {"action": "sidebar_append_maker_shape", "shape": "cylinder"}),
+        ("maker_toggle_hole", {"action": "sidebar_maker_toggle_hole"}),
+        ("maker_drop_workplane", {"action": "sidebar_maker_drop_to_workplane"}),
+        ("maker_align", {"action": "sidebar_maker_align"}),
+        ("maker_group", {"action": "sidebar_maker_group"}),
+    ):
+        res = harness.action_json(payload)
+        ctx.check(f"{name}_ok", res.get("ok") is True, f"result={res!r}")
+
+    # 3. Status Bar: ui-tree positive rects + OSNAP / ORTHO / NavPreset toggles
+    ctx.step("Testing StatusBar toggles and ui-tree rects")
+    tree = harness.run_cu(["ui-tree"])
+    elem_by_id = {e.get("id"): e for e in tree.get("elements", []) if isinstance(e, dict)}
+    for sid in ("status.osnap", "status.ortho", "status.nav-preset"):
+        el = elem_by_id.get(sid)
+        rect = (el or {}).get("rect_physical") or [0, 0, 0, 0]
+        ctx.check(
+            f"ui_tree_{sid}_positive",
+            isinstance(el, dict) and el.get("visible") is True and rect[2] > 0 and rect[3] > 0,
+            f"element={el!r}",
+        )
+    for act in ("status_toggle_osnap", "status_toggle_ortho", "status_cycle_nav_preset"):
+        res = harness.action_json({"action": act})
+        ctx.check(f"{act}_ok", res.get("ok") is True, f"result={res!r}")
+
+    # 4. Viewport Overlays: 2D> drafting commands + PaperSheet add/select
+    ctx.step("Testing 2D> drafting commands and Drawing PaperSheet tabs")
+    harness.action(["--new", "sketch"])
+    for cmd in ("LINE 25", "CIRCLE 10", "DIM"):
+        res = harness.action(["--drafting", cmd])
+        ctx.check(f"drafting_{cmd.split()[0].lower()}_ok", res.get("ok") is True, f"result={res!r}")
+
+    harness.action(["--sample", "mounting-bracket"])
+    harness.action(["--workspace", "drawing"])
+    r_add_sheet = harness.action_json({"action": "paper_sheet_add"})
+    ctx.check("paper_sheet_add_ok", r_add_sheet.get("ok") is True, f"result={r_add_sheet!r}")
+    r_sel_sheet = harness.action_json({"action": "paper_sheet_select", "index": 0})
+    ctx.check("paper_sheet_select_ok", r_sel_sheet.get("ok") is True, f"result={r_sel_sheet!r}")
+
+    # 5. Real File Exports: STEP, STL, 3MF, DXF
+    ctx.step("Testing real STEP, STL, 3MF, and DXF file exports")
+    export_dir = harness.out_dir / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    exported_count = 0
+    for fmt, ext in (("STEP", "step"), ("STL", "stl"), ("3MF", "3mf"), ("DXF", "dxf")):
+        out_file = export_dir / f"bracket.{ext}"
+        if out_file.exists():
+            out_file.unlink()
+        res = harness.action_json({"action": "export_execute", "format": fmt, "path": str(out_file)})
+        ctx.check(f"export_{ext}_ok", res.get("ok") is True, f"result={res!r}")
+        bytes_written = int((res.get("data") or {}).get("bytes_written") or 0)
+        ctx.check(
+            f"export_{ext}_file_non_empty",
+            out_file.is_file() and out_file.stat().st_size > 100 and bytes_written > 100,
+            f"exists={out_file.is_file()}, bytes={bytes_written}",
+        )
+        exported_count += 1
+
+    # 6. Start Hub Tutorials: open hub -> start -> advance -> dismiss
+    ctx.step("Testing Start Hub tutorial flow")
+    r_hub = harness.action(["--hub-open"])
+    ctx.check("tutorial_hub_open_ok", r_hub.get("ok") is True, f"result={r_hub!r}")
+    r_tstart = harness.action_json({"action": "tutorial_start", "tutorial_id": "sketch-extrude"})
+    ctx.check("tutorial_start_ok", r_tstart.get("ok") is True, f"result={r_tstart!r}")
+    r_tadv = harness.action_json({"action": "tutorial_advance"})
+    ctx.check("tutorial_advance_ok", r_tadv.get("ok") is True, f"result={r_tadv!r}")
+    r_tdism = harness.action_json({"action": "tutorial_dismiss"})
+    ctx.check("tutorial_dismiss_ok", r_tdism.get("ok") is True, f"result={r_tdism!r}")
+
+    # 7. Assistant Drawer: open, tabs, deterministic playbooks, patch discard, new thread, close
+    ctx.step("Testing Assistant drawer tabs, built-in playbooks, and thread management")
+    r_cop_open = harness.action_json({"action": "copilot_toggle"})
+    ctx.check("assistant_open_ok", r_cop_open.get("ok") is True, f"result={r_cop_open!r}")
+    for tab in ("playbooks", "settings", "chat"):
+        r_tab = harness.action_json({"action": "assistant_set_tab", "tab": tab})
+        ctx.check(f"assistant_tab_{tab}_ok", r_tab.get("ok") is True, f"result={r_tab!r}")
+
+    playbooks_run = 0
+    for pb in ("drawing_review", "sketch_tutor", "hygiene_audit", "tooling_review"):
+        r_pb = harness.action_json({"action": "assistant_run_playbook", "playbook": pb})
+        ctx.check(f"assistant_playbook_{pb}_ok", r_pb.get("ok") is True, f"result={r_pb!r}")
+        report_text = (r_pb.get("data") or {}).get("playbook_report", "")
+        ctx.check(f"assistant_playbook_{pb}_has_report", bool(report_text), f"report={report_text!r}")
+        playbooks_run += 1
+
+    r_disc = harness.action_json({"action": "assistant_discard_pending_patch"})
+    ctx.check("assistant_discard_patch_ok", r_disc.get("ok") is True, f"result={r_disc!r}")
+    r_new_t = harness.action_json({"action": "assistant_new_thread"})
+    ctx.check("assistant_new_thread_ok", r_new_t.get("ok") is True, f"result={r_new_t!r}")
+    r_cop_close = harness.action_json({"action": "copilot_toggle"})
+    ctx.check("assistant_close_ok", r_cop_close.get("ok") is True, f"result={r_cop_close!r}")
+
+    ctx.metrics["exports_verified"] = exported_count
+    ctx.metrics["playbooks_verified"] = playbooks_run
+
+
+def case_specialized_panels(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
+    """Exercise all specialized inspector panels live (DirectEdit, Mold, Explode, DesignStudy, Ergo, Print, Render, Sim, Surface)."""
+    # 1. Mounting bracket: DirectEdit, Mold, Explode, DesignStudy, Ergo, PrintPreflight, RenderStudio
+    ctx.step("Testing DirectEdit, Mold, Explode, DesignStudy, Ergo, PrintPreflight, and RenderStudio on mounting-bracket")
+    harness.action(["--sample", "mounting-bracket"])
+    harness.action(["--workspace", "part"])
+
+    r_de_open = harness.action(["--tool", "Direct Edit"])
+    ctx.check("direct_edit_open_ok", r_de_open.get("ok") is True, f"result={r_de_open!r}")
+    r_de_apply = harness.action_json({"action": "direct_edit_apply"})
+    ctx.check("direct_edit_apply_ok", r_de_apply.get("ok") is True, f"result={r_de_apply!r}")
+
+    r_mold_dir = harness.action_json({"action": "mold_set_pull_dir", "dir": [1.0, 0.0, 0.0]})
+    ctx.check("mold_pull_dir_ok", r_mold_dir.get("ok") is True, f"result={r_mold_dir!r}")
+    r_mold_deg = harness.action_json({"action": "mold_set_min_draft_deg", "deg": 2.5})
+    ctx.check("mold_min_draft_ok", r_mold_deg.get("ok") is True, f"result={r_mold_deg!r}")
+
+    r_exp_auto = harness.action_json({"action": "explode_auto"})
+    ctx.check("explode_auto_ok", r_exp_auto.get("ok") is True, f"result={r_exp_auto!r}")
+    ctx.check_eq("explode_auto_pct", (r_exp_auto.get("data") or {}).get("exploded_pct"), 100.0)
+    r_exp_half = harness.action_json({"action": "explode_set_factor", "factor": 0.5})
+    ctx.check("explode_half_ok", r_exp_half.get("ok") is True, f"result={r_exp_half!r}")
+    r_exp_col = harness.action_json({"action": "explode_collapse"})
+    ctx.check("explode_collapse_ok", r_exp_col.get("ok") is True, f"result={r_exp_col!r}")
+    ctx.check_eq("explode_collapse_pct", (r_exp_col.get("data") or {}).get("exploded_pct"), 0.0)
+
+    r_ds_ref = harness.action_json({"action": "design_study_refresh"})
+    ctx.check("design_study_refresh_ok", r_ds_ref.get("ok") is True, f"result={r_ds_ref!r}")
+    r_ds_run = harness.action_json({"action": "design_study_run"}, timeout_s=60.0)
+    ctx.check("design_study_run_ok", r_ds_run.get("ok") is True, f"result={r_ds_run!r}")
+    ctx.check(
+        "design_study_evals_positive",
+        int((r_ds_run.get("data") or {}).get("eval_count") or 0) > 0,
+        f"data={r_ds_run.get('data')!r}",
+    )
+
+    r_ergo_p = harness.action_json({"action": "ergo_set_posture", "posture": "seated"})
+    ctx.check("ergo_set_posture_ok", r_ergo_p.get("ok") is True, f"result={r_ergo_p!r}")
+    r_ergo_r = harness.action_json({"action": "ergo_recompute"})
+    ctx.check("ergo_recompute_ok", r_ergo_r.get("ok") is True, f"result={r_ergo_r!r}")
+    ctx.check(
+        "ergo_has_rula_reba",
+        (r_ergo_r.get("data") or {}).get("rula_score") is not None
+        and (r_ergo_r.get("data") or {}).get("reba_score") is not None,
+        f"data={r_ergo_r.get('data')!r}",
+    )
+
+    r_pp_r = harness.action_json({"action": "print_preflight_recompute"})
+    ctx.check("print_preflight_recompute_ok", r_pp_r.get("ok") is True, f"result={r_pp_r!r}")
+    r_pp_c = harness.action_json({"action": "print_preflight_clear_highlights"})
+    ctx.check("print_preflight_clear_ok", r_pp_c.get("ok") is True, f"result={r_pp_c!r}")
+
+    render_png = harness.out_dir / "render_studio_preview.png"
+    if render_png.exists():
+        render_png.unlink()
+    r_rs_q = harness.action_json({"action": "render_studio_set_quality", "preset": "draft"})
+    ctx.check("render_studio_quality_ok", r_rs_q.get("ok") is True, f"result={r_rs_q!r}")
+    r_rs_run = harness.action_json(
+        {"action": "render_studio_run", "output_path": str(render_png)},
+        timeout_s=60.0,
+    )
+    ctx.check("render_studio_run_ok", r_rs_run.get("ok") is True, f"result={r_rs_run!r}")
+    ctx.check("render_studio_png_exists", render_png.is_file() and render_png.stat().st_size > 100, f"path={render_png}")
+    if render_png.is_file():
+        rs_stats = png_stats(render_png)
+        ctx.record_artifact(render_png, rs_stats)
+        ctx.check(
+            "render_studio_png_non_blank",
+            rs_stats.is_non_blank,
+            f"colors={rs_stats.distinct_colors}, spread={rs_stats.channel_spread}",
+        )
+    harness.action_json({"action": "inspector_close"})
+
+    # 2. FEA L-Bracket: SimApplyMaterial, SimGenerateMesh, SimRunFea
+    ctx.step("Testing SimSetup material, mesh, and live FEA solve on fea-l-bracket")
+    harness.action(["--sample", "fea-l-bracket"])
+    harness.action(["--workspace", "sim"])
+    r_mat = harness.action_json({"action": "sim_apply_material", "slug": "steel_1045"})
+    ctx.check("sim_apply_material_ok", r_mat.get("ok") is True, f"result={r_mat!r}")
+    r_mesh = harness.action_json({"action": "sim_generate_mesh"})
+    ctx.check("sim_generate_mesh_ok", r_mesh.get("ok") is True, f"result={r_mesh!r}")
+    r_fea = harness.action_json({"action": "sim_run_fea"}, timeout_s=60.0)
+    ctx.check("sim_run_fea_ok", r_fea.get("ok") is True, f"result={r_fea!r}")
+    vm_mpa = float((r_fea.get("data") or {}).get("von_mises_mpa") or 0.0)
+    ctx.metrics["fea_von_mises_mpa"] = round(vm_mpa, 3)
+    ctx.check("sim_run_fea_positive_stress", vm_mpa > 0.0, f"von_mises_mpa={vm_mpa}")
+
+    # 3. Surface Knit & Thicken on Loft Surface
+    ctx.step("Testing SurfaceKnitApply and SurfaceThickenApply on Loft Surface")
+    harness.action(["--sample", "mounting-bracket"])
+    harness.action(["--workspace", "surface"])
+    harness.action(["--tool", "Loft Surface"])
+    r_knit = harness.action_json({"action": "surface_knit_apply", "tolerance_mm": 0.05})
+    ctx.check("surface_knit_apply_ok", r_knit.get("ok") is True, f"result={r_knit!r}")
+    harness.action(["--tool", "Loft Surface"])
+    r_thick = harness.action_json({"action": "surface_thicken_apply", "thickness_mm": 2.0})
+    ctx.check("surface_thicken_apply_ok", r_thick.get("ok") is True, f"result={r_thick!r}")
+    harness.action_json({"action": "inspector_close"})
+    ctx.metrics["panels_verified"] = 9
 
 
 CASE_REGISTRY: dict[str, Callable[[CalibrLiveHarness, CaseContext], None]] = {
@@ -1601,6 +1968,9 @@ CASE_REGISTRY: dict[str, Callable[[CalibrLiveHarness, CaseContext], None]] = {
     "templates": case_templates,
     "samples": case_samples,
     "workspaces_and_profiles": case_workspaces_and_profiles,
+    "feature_builders": case_feature_builders,
+    "chrome_sidebar_assistant_exports": case_chrome_sidebar_assistant_exports,
+    "specialized_panels": case_specialized_panels,
     "x11_interaction": case_x11_interaction,
 }
 

@@ -338,8 +338,9 @@ pub fn bench_shots_to_dual_theme(specs: &[BenchShotSpec]) -> Vec<BenchRenderedSh
 const ORLO_SANS_VARIABLE_TTF: &[u8] = include_bytes!("../assets/fonts/OrloSans[opsz,wght].ttf");
 const ORLO_SANS_ITALIC_VARIABLE_TTF: &[u8] =
     include_bytes!("../assets/fonts/OrloSans-Italic[opsz,wght].ttf");
-const JETBRAINS_MONO_TTF: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-
+const ORLO_MONO_VARIABLE_TTF: &[u8] = include_bytes!("../assets/fonts/OrloMono[wght].ttf");
+const ORLO_MONO_ITALIC_VARIABLE_TTF: &[u8] =
+    include_bytes!("../assets/fonts/OrloMono-Italic[wght].ttf");
 /// Returns an optional CSS rule overriding `--font-sans` when `CALIBR_FONT_FAMILY` is set.
 #[must_use]
 pub fn font_override_css() -> Option<String> {
@@ -349,13 +350,14 @@ pub fn font_override_css() -> Option<String> {
         return None;
     }
     Some(format!(
-        ":root, [data-theme=\"dark\"], [data-theme=\"light\"] {{ --font-sans: \"{family}\", \"Orlo Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }}"
+        ":root, [data-theme=\"dark\"], [data-theme=\"light\"] {{ --font-sans: \"{family}\", \"Orlo Sans\"; }}"
     ))
 }
 
 /// Builds a Parley [`blitz_dom::FontContext`] preloaded with Blitz's `BULLET_FONT`, bundled Orlo
-/// Sans variable upright & italic (`opsz,wght`), and JetBrains Mono, or custom UI weights
-/// (`400.ttf`, `500.ttf`, `600.ttf`, `700.ttf`) when `CALIBR_FONT_DIR` is set.
+/// Sans variable upright & italic (`opsz,wght`), and bundled Orlo Mono variable upright & italic
+/// (`wght`), or custom UI weights (`400.ttf`, `500.ttf`, `600.ttf`, `700.ttf`) when
+/// `CALIBR_FONT_DIR` is set.
 pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
     let mut font_ctx = blitz_dom::FontContext::new();
     font_ctx
@@ -387,9 +389,11 @@ pub fn build_bundled_font_ctx() -> blitz_dom::FontContext {
                 .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
         }
     }
-    font_ctx
-        .collection
-        .register_fonts(peniko::Blob::new(Arc::new(JETBRAINS_MONO_TTF)), None);
+    for bytes in [ORLO_MONO_VARIABLE_TTF, ORLO_MONO_ITALIC_VARIABLE_TTF] {
+        font_ctx
+            .collection
+            .register_fonts(peniko::Blob::new(Arc::new(bytes)), None);
+    }
     font_ctx
 }
 
@@ -489,7 +493,7 @@ pub struct RenderedFontAudit {
     pub orlo_upright_runs: usize,
     /// Number of shaped text runs resolved to bundled Orlo Sans italic variable font.
     pub orlo_italic_runs: usize,
-    /// Number of shaped text runs resolved to bundled JetBrains Mono.
+    /// Number of shaped text runs resolved to bundled Orlo Mono variable upright or italic font.
     pub mono_runs: usize,
     /// Number of shaped text runs resolved to Blitz's bundled `BULLET_FONT`.
     pub bullet_runs: usize,
@@ -534,7 +538,9 @@ pub fn audit_rendered_font_usage(
                     audit.orlo_upright_runs += 1;
                 } else if font_bytes == ORLO_SANS_ITALIC_VARIABLE_TTF {
                     audit.orlo_italic_runs += 1;
-                } else if font_bytes == JETBRAINS_MONO_TTF {
+                } else if font_bytes == ORLO_MONO_VARIABLE_TTF
+                    || font_bytes == ORLO_MONO_ITALIC_VARIABLE_TTF
+                {
                     audit.mono_runs += 1;
                 } else if font_bytes == blitz_dom::BULLET_FONT {
                     audit.bullet_runs += 1;
@@ -747,15 +753,19 @@ mod tests {
         let family_count = font_ctx.collection.family_names().count();
         assert!(
             family_count >= 3,
-            "expected bundled Orlo Sans + JetBrains Mono + bullet fonts to register, got {family_count} families"
+            "expected bundled Orlo Sans + Orlo Mono + bullet fonts to register, got {family_count} families"
         );
         assert!(
             font_ctx.collection.family_id("Orlo Sans").is_some(),
             "expected Orlo Sans to be registered in bundled FontContext"
         );
         assert!(
-            font_ctx.collection.family_id("JetBrains Mono").is_some(),
-            "expected JetBrains Mono to be registered in bundled FontContext"
+            font_ctx.collection.family_id("Orlo Mono").is_some(),
+            "expected Orlo Mono to be registered in bundled FontContext"
+        );
+        assert!(
+            font_ctx.collection.family_id("JetBrains Mono").is_none(),
+            "JetBrains Mono should no longer be bundled"
         );
     }
 
@@ -937,15 +947,20 @@ mod tests {
         for shot in all_shots()? {
             if matches!(
                 shot.id,
-                "A03_light_sketch" | "A11_light_drawing" | "A16_dark_mold_draft"
+                "A03_light_sketch"
+                    | "A11_light_drawing"
+                    | "A16_dark_mold_draft"
+                    | "A18_dark_assistant_chat"
             ) {
                 screens.push((shot.id, shot.state));
             }
         }
 
+        let mut total_mono_runs = 0_usize;
         for (name, state) in screens {
             let audit =
                 audit_rendered_font_usage(&state, DEFAULT_SHOT_WIDTH, DEFAULT_SHOT_HEIGHT, 1.0)?;
+            total_mono_runs += audit.mono_runs;
             assert!(
                 audit.orlo_upright_runs > 0,
                 "screen '{name}' shaped zero Orlo Sans runs (audit: {audit:?})"
@@ -961,6 +976,10 @@ mod tests {
                 audit.missing_glyphs
             );
         }
+        assert!(
+            total_mono_runs > 0,
+            "expected bundled Orlo Mono to shape monospace runs across audited studio screens"
+        );
         Ok(())
     }
 

@@ -179,7 +179,8 @@ mod tests {
     fn desktop_launch_config_uses_bundled_orlo_font_ctx() {
         let mut font_ctx = build_bundled_font_ctx();
         assert!(font_ctx.collection.family_id("Orlo Sans").is_some());
-        assert!(font_ctx.collection.family_id("JetBrains Mono").is_some());
+        assert!(font_ctx.collection.family_id("Orlo Mono").is_some());
+        assert!(font_ctx.collection.family_id("JetBrains Mono").is_none());
         let _config = desktop_launch_config(WindowAttributes::default());
     }
 }

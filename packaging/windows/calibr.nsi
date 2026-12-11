@@ -74,7 +74,6 @@ Section "Calibr Studio (required)" SecMain
   File "${REPO_ROOT}\LICENSE"
   File "${REPO_ROOT}\README.md"
   File "${REPO_ROOT}\crates\calibr-app\assets\fonts\ORLO-OFL.txt"
-  File "${REPO_ROOT}\crates\calibr-app\assets\fonts\JETBRAINSMONO-OFL.txt"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -112,7 +111,6 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\ORLO-OFL.txt"
-  Delete "$INSTDIR\JETBRAINSMONO-OFL.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

@@ -1,4 +1,4 @@
-//! Closed-loop computer-use CLI (`calibr-cu`) speaking pure AXP `0.2.0-beta.1`
+//! Closed-loop computer-use CLI (`calibr-cu`) speaking pure AXP `0.2.0`
 //! (`GET /` discovery, `POST /` JSON-RPC 2.0, `GET /state/subscribe` SSE, and
 //! `calibr.ui.action` 1-RTT jobs) against a running `calibr-app --automation` instance.
 
@@ -9,9 +9,8 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use axp_proto::{
-    DiscoveryDocument, JobPayload, JobStartRequest, JobStatusProto, JobStatusRequest,
-    LocalEndpointManifest, SessionCloseRequest, SessionId, SessionOpenRequest, StateReadRequest,
-    StateSubscribeRequest,
+    DiscoveryDocument, JobStatusProto, LocalEndpointManifest, SessionCloseRequest, SessionId,
+    SessionOpenRequest, StateReadRequest, StateSubscribeRequest,
 };
 use calibr_app::CALIBR_LOCAL_APP_NAME;
 use calibr_axp::{
@@ -512,35 +511,28 @@ impl CuSession {
     async fn post_action(&self, action: &StudioAction) -> Result<StudioActionResult, String> {
         let params = serde_json::to_value(action)
             .map_err(|err| format!("failed to serialize StudioAction: {err}"))?;
-        let start_resp = self
+        let resp = self
             .client
-            .start_job(&JobStartRequest {
-                session_id: self.session_id.clone(),
-                cap_token: self.cap_token.clone(),
-                payload: JobPayload::Capability {
-                    name: "calibr.ui.action".to_owned(),
-                    params,
-                },
-                cwd: None,
-                capabilities: Vec::new(),
-                idempotency_key: None,
-                dry_run: false,
-                expected_revision: None,
-                wait_ms: Some(15_000),
-            })
+            .run_tool_sync(
+                &self.session_id,
+                &self.cap_token,
+                "calibr.ui.action",
+                params,
+                15_000,
+            )
             .await
             .map_err(|err| format!("job.start calibr.ui.action failed: {err}"))?;
 
-        match start_resp.status {
+        match resp.status {
             Some(JobStatusProto::Exited { code: 0 }) => {
-                let value = start_resp.result.ok_or_else(|| {
+                let value = resp.result.ok_or_else(|| {
                     "calibr.ui.action exited cleanly without structured result".to_owned()
                 })?;
                 serde_json::from_value::<StudioActionResult>(value)
                     .map_err(|err| format!("failed to decode StudioActionResult: {err}"))
             }
             Some(JobStatusProto::Exited { code }) => {
-                let detail = start_resp
+                let detail = resp
                     .result
                     .as_ref()
                     .and_then(|v| serde_json::from_value::<StudioActionResult>(v.clone()).ok())
@@ -564,57 +556,9 @@ impl CuSession {
             }) => Err(format!(
                 "calibr.ui.action awaiting approval ({approval_id}): {summary}"
             )),
-            None | Some(JobStatusProto::Pending | JobStatusProto::Running) => {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                loop {
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "timed out waiting for calibr.ui.action job {}",
-                            start_resp.job_id.as_str()
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    let status_resp = self
-                        .client
-                        .job_status(&JobStatusRequest {
-                            session_id: self.session_id.clone(),
-                            cap_token: self.cap_token.clone(),
-                            job_id: start_resp.job_id.clone(),
-                        })
-                        .await
-                        .map_err(|err| format!("job.status failed: {err}"))?;
-                    match status_resp.status {
-                        JobStatusProto::Pending | JobStatusProto::Running => {}
-                        JobStatusProto::Exited { code: 0 } => {
-                            let state = self.state().await.ok();
-                            return Ok(StudioActionResult {
-                                ok: true,
-                                summary: format!("dispatched {}", action.action_name()),
-                                toast: None,
-                                state,
-                                data: json!({ "job_id": start_resp.job_id.as_str() }),
-                            });
-                        }
-                        JobStatusProto::Exited { code } => {
-                            return Err(format!("calibr.ui.action exited with code {code}"));
-                        }
-                        JobStatusProto::Failed { reason } => {
-                            return Err(format!("calibr.ui.action failed: {reason}"));
-                        }
-                        JobStatusProto::Killed => {
-                            return Err("calibr.ui.action job was killed".to_owned());
-                        }
-                        JobStatusProto::AwaitingApproval {
-                            approval_id,
-                            summary,
-                        } => {
-                            return Err(format!(
-                                "calibr.ui.action awaiting approval ({approval_id}): {summary}"
-                            ));
-                        }
-                    }
-                }
-            }
+            other => Err(format!(
+                "unexpected non-terminal status for calibr.ui.action: {other:?}"
+            )),
         }
     }
 }

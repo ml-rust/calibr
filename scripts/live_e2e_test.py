@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained live E2E test runner for Calibr Studio over AXP 0.2.0-beta.1.
+"""Self-contained live E2E test runner for Calibr Studio over AXP 0.2.0.
 
 Drives a real `calibr-app --automation` process inside an isolated headless `Xvfb`
 display with an isolated temporary `AXP_RUNTIME_DIR`, exercising `calibr-cu`, raw

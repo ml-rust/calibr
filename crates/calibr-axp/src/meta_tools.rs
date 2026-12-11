@@ -82,8 +82,8 @@ impl CalibrAxpHost {
         let store = self.host.runtime().state().clone();
         bus.attach_state_store(store.clone());
         store.register_provider(
-            "calibr.studio.activity",
-            Arc::new(StudioActivityStateProvider::new(bus)),
+            axp_studio::ACTIVITY_STATE_PROVIDER_ID,
+            Arc::new(StudioActivityStateProvider::from_bus(&bus)),
         );
     }
 

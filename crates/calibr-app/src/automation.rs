@@ -519,6 +519,38 @@ pub fn compute_ui_tree(
         rect_physical: resolve_rect("viewport.canvas", vp_x, vp_y, vp_w, vp_h),
     });
 
+    // 7. Bottom Status Bar interactive toggles (`status.osnap`, `status.ortho`, `status.nav-preset`)
+    if !state.zen_mode && in_workspace {
+        let status_y = (win_h - 26.0).max(0.0);
+        elements.push(UiElementRect {
+            id: "status.osnap".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect("status.osnap", 150.0, status_y, 72.0, 22.0),
+        });
+        elements.push(UiElementRect {
+            id: "status.ortho".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect("status.ortho", 228.0, status_y, 72.0, 22.0),
+        });
+        elements.push(UiElementRect {
+            id: "status.nav-preset".to_owned(),
+            role: "button".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: resolve_rect(
+                "status.nav-preset",
+                (win_w - 220.0).max(320.0),
+                status_y,
+                104.0,
+                22.0,
+            ),
+        });
+    }
+
     let (safe_lx, safe_ly) = if assistant_visible {
         let left_free_w = (pop_x - vp_x).max(0.0);
         let right_free_w = ((vp_x + vp_w) - (pop_x + pop_w)).max(0.0);

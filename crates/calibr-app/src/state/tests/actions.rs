@@ -617,3 +617,168 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     pump_handle.abort();
     Ok(())
 }
+
+#[test]
+fn closing_unit1_sidebar_status_overlays_tutorials_and_assistant_actions_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::blank();
+    state.dispatch_action(&StudioAction::DocOpenSample {
+        sample_id: "mounting-bracket".to_owned(),
+    })?;
+    assert!(!state.features.is_empty(), "sample should seed features");
+    assert!(!state.bodies.is_empty(), "sample should seed bodies");
+
+    // 1. Sidebar: rollback, body expand, body visibility, body isolate, config apply
+    let first_fid = state.features[0].id;
+    let rb_res = state.dispatch_action(&StudioAction::SidebarSetRollback {
+        feature_id: Some(first_fid),
+    })?;
+    assert_eq!(rb_res.data["rollback_index"], json!(0));
+    assert_eq!(state.rollback_index, Some(0));
+
+    let rb_clear = state.dispatch_action(&StudioAction::SidebarSetRollback { feature_id: None })?;
+    assert!(rb_clear.data["rollback_index"].is_null());
+    assert_eq!(state.rollback_index, None);
+
+    let first_bid = state.bodies[0].id;
+    let exp_res =
+        state.dispatch_action(&StudioAction::SidebarToggleBodyExpanded { body_id: first_bid })?;
+    assert_eq!(exp_res.data["expanded"], json!(false));
+    assert!(state.collapsed_bodies.contains(&first_bid));
+
+    let vis_res =
+        state.dispatch_action(&StudioAction::SidebarToggleBodyVisibility { body_id: first_bid })?;
+    assert_eq!(vis_res.data["visible"], json!(false));
+    let vis_res2 =
+        state.dispatch_action(&StudioAction::SidebarToggleBodyVisibility { body_id: first_bid })?;
+    assert_eq!(vis_res2.data["visible"], json!(true));
+
+    let iso_res = state.dispatch_action(&StudioAction::SidebarIsolateBody {
+        body_id: Some(first_bid),
+    })?;
+    assert_eq!(iso_res.data["isolated_body"], json!(first_bid));
+    let iso_clear = state.dispatch_action(&StudioAction::SidebarIsolateBody { body_id: None })?;
+    assert!(iso_clear.data["isolated_body"].is_null());
+
+    let cfg_name = state.active_config.clone();
+    let cfg_res = state.dispatch_action(&StudioAction::SidebarApplyConfig {
+        name: cfg_name.clone(),
+    })?;
+    assert_eq!(cfg_res.data["active_config"], json!(cfg_name));
+
+    // 2. Sidebar Maker actions
+    let box_res = state.dispatch_action(&StudioAction::SidebarAppendMakerShape {
+        shape: "box".to_owned(),
+    })?;
+    assert_eq!(box_res.data["shape"], json!("Box"));
+    let cyl_res = state.dispatch_action(&StudioAction::SidebarAppendMakerShape {
+        shape: "cylinder".to_owned(),
+    })?;
+    assert_eq!(cyl_res.data["shape"], json!("Cylinder"));
+    let hole_res = state.dispatch_action(&StudioAction::SidebarMakerToggleHole)?;
+    assert!(hole_res.data["is_hole"].is_boolean());
+    let _ = state.dispatch_action(&StudioAction::SidebarMakerDropToWorkplane)?;
+
+    // 3. Status Bar: OSNAP, ORTHO, NavPreset
+    let prev_osnap = state.osnap_enabled;
+    let osnap_res = state.dispatch_action(&StudioAction::StatusToggleOsnap)?;
+    assert_eq!(osnap_res.data["osnap"], json!(!prev_osnap));
+    assert_eq!(state.osnap_enabled, !prev_osnap);
+
+    let prev_ortho = state.ortho_enabled;
+    let ortho_res = state.dispatch_action(&StudioAction::StatusToggleOrtho)?;
+    assert_eq!(ortho_res.data["ortho"], json!(!prev_ortho));
+    assert_eq!(state.ortho_enabled, !prev_ortho);
+
+    let prev_nav = state.nav_preset;
+    let nav_res = state.dispatch_action(&StudioAction::StatusCycleNavPreset)?;
+    assert_ne!(state.nav_preset, prev_nav);
+    assert_eq!(nav_res.data["nav_preset"], json!(state.nav_preset.label()));
+
+    // 4. Viewport Overlays: PaperSheetAdd/Select, PaletteExecute, ExportExecute (STEP + STL)
+    let initial_sheets = state.paper_sheets.len();
+    let add_sheet = state.dispatch_action(&StudioAction::PaperSheetAdd)?;
+    assert_eq!(state.paper_sheets.len(), initial_sheets + 1);
+    assert_eq!(add_sheet.data["sheet_count"], json!(initial_sheets + 1));
+    let sel_sheet = state.dispatch_action(&StudioAction::PaperSheetSelect { index: 0 })?;
+    assert_eq!(state.active_sheet_index, 0);
+    assert_eq!(sel_sheet.data["active_sheet"], json!(0));
+
+    let pal_res = state.dispatch_action(&StudioAction::PaletteExecute {
+        label: "Extrude Boss".to_owned(),
+    })?;
+    assert!(pal_res.ok);
+    assert_eq!(pal_res.data["message"], json!("Extrude Boss"));
+
+    let tmp_dir = std::env::temp_dir().join(format!("calibr_export_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let step_path = tmp_dir.join("unit1_export.step");
+    let step_res = state.dispatch_action(&StudioAction::ExportExecute {
+        format: "STEP".to_owned(),
+        path: step_path.display().to_string(),
+    })?;
+    assert!(step_path.is_file(), "STEP export file should exist");
+    assert!(
+        step_res.data["bytes_written"].as_u64().unwrap_or(0) > 0,
+        "STEP export should write non-empty bytes"
+    );
+
+    let stl_path = tmp_dir.join("unit1_export.stl");
+    let stl_res = state.dispatch_action(&StudioAction::ExportExecute {
+        format: "STL".to_owned(),
+        path: stl_path.display().to_string(),
+    })?;
+    assert!(stl_path.is_file(), "STL export file should exist");
+    assert!(
+        stl_res.data["bytes_written"].as_u64().unwrap_or(0) > 0,
+        "STL export should write non-empty bytes"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 5. Tutorials: TutorialStart, TutorialAdvance, TutorialDismiss
+    let tut_id = crate::state::start_hub_tutorials()[0].id.to_owned();
+    let tut_start = state.dispatch_action(&StudioAction::TutorialStart {
+        tutorial_id: tut_id.clone(),
+    })?;
+    assert_eq!(tut_start.data["tutorial_step"], json!(0));
+    assert!(state.active_tutorial.is_some());
+
+    let tut_adv = state.dispatch_action(&StudioAction::TutorialAdvance)?;
+    assert_eq!(tut_adv.data["active"], json!(true));
+    assert_eq!(tut_adv.data["tutorial_step"], json!(1));
+
+    let tut_dismiss = state.dispatch_action(&StudioAction::TutorialDismiss)?;
+    assert_eq!(tut_dismiss.data["active"], json!(false));
+    assert!(state.active_tutorial.is_none());
+
+    // 6. Assistant Drawer: AssistantSetTab, AssistantRunPlaybook, AssistantNewThread, PendingPatch
+    let tab_res = state.dispatch_action(&StudioAction::AssistantSetTab {
+        tab: "playbooks".to_owned(),
+    })?;
+    assert_eq!(tab_res.data["tab"], json!("Playbooks"));
+    assert_eq!(
+        state.copilot.active_tab,
+        crate::state::CopilotTab::Playbooks
+    );
+
+    let pb_res = state.dispatch_action(&StudioAction::AssistantRunPlaybook {
+        playbook: "hygiene_audit".to_owned(),
+    })?;
+    assert_eq!(pb_res.data["playbook"], json!("Hygiene Audit"));
+    assert!(pb_res.data["playbook_report"].is_string());
+
+    let err_pb = state.dispatch_action(&StudioAction::AssistantRunPlaybook {
+        playbook: "nonexistent_playbook".to_owned(),
+    });
+    assert!(err_pb.is_err(), "unknown playbook must return Err");
+
+    let new_thread = state.dispatch_action(&StudioAction::AssistantNewThread)?;
+    assert!(new_thread.ok);
+
+    let approve_none = state.dispatch_action(&StudioAction::AssistantApprovePendingPatch)?;
+    assert_eq!(approve_none.data["applied"], json!(false));
+    let discard_none = state.dispatch_action(&StudioAction::AssistantDiscardPendingPatch)?;
+    assert_eq!(discard_none.data["has_pending_patch"], json!(false));
+
+    Ok(())
+}

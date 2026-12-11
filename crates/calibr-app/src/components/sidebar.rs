@@ -2,6 +2,7 @@
 //! Parameters & Configs table, and Release/Store footer.
 
 use calibr::model::LifecycleState;
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
@@ -65,7 +66,11 @@ pub fn Sidebar() -> Element {
                                     class: "maker-shape-btn",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        if let Err(err) = app.append_maker_shape(shape) {
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::SidebarAppendMakerShape {
+                                                shape: shape.label().to_owned(),
+                                            },
+                                        ) {
                                             app.toast = Some((true, format!("Add shape failed: {err}")));
                                         }
                                         sync_bridge(&bridge.read(), &app);
@@ -85,7 +90,9 @@ pub fn Sidebar() -> Element {
                                 title: "Toggle Solid / Hole role (H)",
                                 onclick: move |_| {
                                     let mut app = state.write();
-                                    if let Err(err) = app.toggle_active_body_hole_role() {
+                                    if let Err(err) = app.dispatch_human_action(
+                                        &StudioAction::SidebarMakerToggleHole,
+                                    ) {
                                         app.toast = Some((true, format!("Role toggle failed: {err}")));
                                     }
                                     sync_bridge(&bridge.read(), &app);
@@ -97,7 +104,9 @@ pub fn Sidebar() -> Element {
                                 title: "Group active selection (Ctrl+G)",
                                 onclick: move |_| {
                                     let mut app = state.write();
-                                    if let Err(err) = app.group_maker_selection() {
+                                    if let Err(err) = app.dispatch_human_action(
+                                        &StudioAction::SidebarMakerGroup,
+                                    ) {
                                         app.toast = Some((true, format!("Group failed: {err}")));
                                     }
                                     sync_bridge(&bridge.read(), &app);
@@ -109,7 +118,9 @@ pub fn Sidebar() -> Element {
                                 title: "Align selected shapes",
                                 onclick: move |_| {
                                     let mut app = state.write();
-                                    if let Err(err) = app.align_maker_selection() {
+                                    if let Err(err) = app.dispatch_human_action(
+                                        &StudioAction::SidebarMakerAlign,
+                                    ) {
                                         app.toast = Some((true, format!("Align failed: {err}")));
                                     }
                                     sync_bridge(&bridge.read(), &app);
@@ -121,7 +132,9 @@ pub fn Sidebar() -> Element {
                                 title: "Drop active body to XY workplane (D)",
                                 onclick: move |_| {
                                     let mut app = state.write();
-                                    if let Err(err) = app.drop_to_workplane() {
+                                    if let Err(err) = app.dispatch_human_action(
+                                        &StudioAction::SidebarMakerDropToWorkplane,
+                                    ) {
                                         app.toast = Some((true, format!("Drop failed: {err}")));
                                     }
                                     sync_bridge(&bridge.read(), &app);
@@ -173,10 +186,12 @@ pub fn Sidebar() -> Element {
                                             );
                                             return;
                                         }
-                                        for row in &mut app.features {
-                                            row.is_selected = row.id == target_id;
-                                        }
-                                        app.selection_label = format!("Feature: {target_label}");
+                                        let _ = app.dispatch_human_action(
+                                            &StudioAction::SidebarSelectFeature {
+                                                feature_id: target_id,
+                                            },
+                                        );
+                                        sync_bridge(&bridge.read(), &app);
                                     }
                                 },
                                 span {
@@ -224,13 +239,17 @@ pub fn Sidebar() -> Element {
                                     class: "icon-btn",
                                     title: "Set Rollback Here",
                                     onclick: {
-                                        let fid = calibr::model::FeatureId(feat.id);
+                                        let fid = feat.id;
                                         let is_here = rollback_index == Some(idx);
                                         move |evt| {
                                             evt.stop_propagation();
                                             let mut app = state.write();
                                             let target = if is_here { None } else { Some(fid) };
-                                            if let Err(err) = app.set_rollback_cursor(target) {
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::SidebarSetRollback {
+                                                    feature_id: target,
+                                                },
+                                            ) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);
@@ -245,7 +264,9 @@ pub fn Sidebar() -> Element {
                                     title: "Click to clear rollback cursor",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        if let Err(err) = app.set_rollback_cursor(None) {
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::SidebarSetRollback { feature_id: None },
+                                        ) {
                                             app.toast = Some((true, format!("{err}")));
                                         }
                                         sync_bridge(&bridge.read(), &app);
@@ -296,20 +317,11 @@ pub fn Sidebar() -> Element {
                                                     );
                                                     return;
                                                 }
-                                                if let Some(b) =
-                                                    app.bodies.iter_mut().find(|row| row.id == body_id)
-                                                {
-                                                    b.visible = !b.visible;
-                                                    let vis = b.visible;
-                                                    if let Some(sb) = app
-                                                        .scene
-                                                        .bodies
-                                                        .get_mut(&calibr::model::BodyId(body_id))
-                                                    {
-                                                        sb.visible = vis;
-                                                    }
-                                                }
-                                                app.bump_scene_revision();
+                                                let _ = app.dispatch_human_action(
+                                                    &StudioAction::SidebarToggleBodyVisibility {
+                                                        body_id,
+                                                    },
+                                                );
                                                 sync_bridge(&bridge.read(), &app);
                                             }
                                         },
@@ -323,7 +335,13 @@ pub fn Sidebar() -> Element {
                                             onmousedown: move |evt| evt.stop_propagation(),
                                             onclick: move |evt| {
                                                 evt.stop_propagation();
-                                                state.write().toggle_body_expanded(body_id);
+                                                let mut app = state.write();
+                                                let _ = app.dispatch_human_action(
+                                                    &StudioAction::SidebarToggleBodyExpanded {
+                                                        body_id,
+                                                    },
+                                                );
+                                                sync_bridge(&bridge.read(), &app);
                                             },
                                             if is_expanded { "▾" } else { "▸" }
                                         }
@@ -415,11 +433,12 @@ pub fn Sidebar() -> Element {
                                                             );
                                                             return;
                                                         }
-                                                        for row in &mut app.features {
-                                                            row.is_selected = row.id == target_id;
-                                                        }
-                                                        app.selection_label =
-                                                            format!("Feature: {target_label}");
+                                                        let _ = app.dispatch_human_action(
+                                                            &StudioAction::SidebarSelectFeature {
+                                                                feature_id: target_id,
+                                                            },
+                                                        );
+                                                        sync_bridge(&bridge.read(), &app);
                                                     }
                                                 },
                                                 span {
@@ -467,16 +486,18 @@ pub fn Sidebar() -> Element {
                                                     class: "icon-btn",
                                                     title: "Set Rollback Here",
                                                     onclick: {
-                                                        let fid = calibr::model::FeatureId(feat.id);
+                                                        let fid = feat.id;
                                                         let is_here = rollback_index == Some(feat_idx);
                                                         move |evt| {
                                                             evt.stop_propagation();
                                                             let mut app = state.write();
                                                             let target =
                                                                 if is_here { None } else { Some(fid) };
-                                                            if let Err(err) =
-                                                                app.set_rollback_cursor(target)
-                                                            {
+                                                            if let Err(err) = app.dispatch_human_action(
+                                                                &StudioAction::SidebarSetRollback {
+                                                                    feature_id: target,
+                                                                },
+                                                            ) {
                                                                 app.toast =
                                                                     Some((true, format!("{err}")));
                                                             }
@@ -514,7 +535,11 @@ pub fn Sidebar() -> Element {
                                         let cfg_name = cfg.clone();
                                         move |_| {
                                             let mut app = state.write();
-                                            if let Err(err) = app.apply_config(&cfg_name) {
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::SidebarApplyConfig {
+                                                    name: cfg_name.clone(),
+                                                },
+                                            ) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);

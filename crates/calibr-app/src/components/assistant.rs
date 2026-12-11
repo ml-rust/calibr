@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use calibr::view::ThemeMode;
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{Key as KbKey, NamedKey};
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 
 use crate::components::markdown::render_markdown_blocks;
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::state::{
     ConnectionStatus, CopilotMessage, CopilotPlaybookKind, CopilotTab, PopupDragMode,
     PopupDragState, StudioState, ToolTraceEntry, format_token_count,
@@ -161,6 +163,7 @@ struct AssistantSurfaceProps {
 fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = try_consume_context::<LiveMountedNodes>();
     let mut popup_drag = try_consume_context::<Signal<Option<PopupDragState>>>();
     let active_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
     let elapsed_secs: Signal<u64> = use_signal(|| 0);
@@ -283,35 +286,80 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         class: "assistant-seg-tabs",
                         onmousedown: move |evt| evt.stop_propagation(),
                         button {
+                            id: "assistant.tab.chat",
                             class: if copilot.active_tab == CopilotTab::Chat {
                                 "assistant-seg-tab active"
                             } else {
                                 "assistant-seg-tab"
                             },
+                            onmounted: move |evt| {
+                                if let Some(mounted) = mounted_nodes {
+                                    register_mounted_node(
+                                        mounted,
+                                        state,
+                                        "assistant.tab.chat",
+                                        evt.data(),
+                                    );
+                                }
+                            },
                             onclick: move |_| {
-                                state.write().copilot.active_tab = CopilotTab::Chat;
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(&StudioAction::AssistantSetTab {
+                                    tab: "chat".to_owned(),
+                                });
+                                sync_bridge(&bridge.read(), &app);
                             },
                             "Chat"
                         }
                         button {
+                            id: "assistant.tab.playbooks",
                             class: if copilot.active_tab == CopilotTab::Playbooks {
                                 "assistant-seg-tab active"
                             } else {
                                 "assistant-seg-tab"
                             },
+                            onmounted: move |evt| {
+                                if let Some(mounted) = mounted_nodes {
+                                    register_mounted_node(
+                                        mounted,
+                                        state,
+                                        "assistant.tab.playbooks",
+                                        evt.data(),
+                                    );
+                                }
+                            },
                             onclick: move |_| {
-                                state.write().copilot.active_tab = CopilotTab::Playbooks;
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(&StudioAction::AssistantSetTab {
+                                    tab: "playbooks".to_owned(),
+                                });
+                                sync_bridge(&bridge.read(), &app);
                             },
                             "Playbooks"
                         }
                         button {
+                            id: "assistant.tab.settings",
                             class: if copilot.active_tab == CopilotTab::Settings {
                                 "assistant-seg-tab active"
                             } else {
                                 "assistant-seg-tab"
                             },
+                            onmounted: move |evt| {
+                                if let Some(mounted) = mounted_nodes {
+                                    register_mounted_node(
+                                        mounted,
+                                        state,
+                                        "assistant.tab.settings",
+                                        evt.data(),
+                                    );
+                                }
+                            },
                             onclick: move |_| {
-                                state.write().copilot.active_tab = CopilotTab::Settings;
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(&StudioAction::AssistantSetTab {
+                                    tab: "settings".to_owned(),
+                                });
+                                sync_bridge(&bridge.read(), &app);
                             },
                             "Settings"
                         }
@@ -321,11 +369,22 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     class: "assistant-title-actions",
                     onmousedown: move |evt| evt.stop_propagation(),
                     button {
+                        id: "assistant.new",
                         class: "assistant-icon-btn",
                         title: "New Thread",
+                        onmounted: move |evt| {
+                            if let Some(mounted) = mounted_nodes {
+                                register_mounted_node(
+                                    mounted,
+                                    state,
+                                    "assistant.new",
+                                    evt.data(),
+                                );
+                            }
+                        },
                         onclick: move |_| {
                             let mut app = state.write();
-                            app.assistant_new_thread();
+                            let _ = app.dispatch_human_action(&StudioAction::AssistantNewThread);
                             app.copilot.active_tab = CopilotTab::Chat;
                             sync_bridge(&bridge.read(), &app);
                         },
@@ -391,7 +450,11 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                             class: "playbook-card",
                             onclick: move |_| {
                                 let mut app = state.write();
-                                if let Err(err) = app.copilot_run_playbook(pb) {
+                                if let Err(err) = app.dispatch_human_action(
+                                    &StudioAction::AssistantRunPlaybook {
+                                        playbook: pb.title().to_owned(),
+                                    },
+                                ) {
                                     app.toast = Some((true, format!("{err}")));
                                 } else {
                                     app.copilot.active_tab = CopilotTab::Chat;
@@ -809,7 +872,9 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                         class: "secondary-btn",
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            app.copilot_discard_pending_patch();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::AssistantDiscardPendingPatch,
+                                            );
                                             sync_bridge(&bridge.read(), &app);
                                         },
                                         "Discard"
@@ -818,7 +883,9 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                         class: "secondary-btn",
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            if let Err(err) = app.copilot_repreview_pending_patch() {
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::AssistantRepreviewPendingPatch,
+                                            ) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);
@@ -830,7 +897,9 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                             class: "primary-btn",
                                             onclick: move |_| {
                                                 let mut app = state.write();
-                                                if let Err(err) = app.copilot_approve_pending_patch() {
+                                                if let Err(err) = app.dispatch_human_action(
+                                                    &StudioAction::AssistantApprovePendingPatch,
+                                                ) {
                                                     app.toast = Some((true, format!("{err}")));
                                                 }
                                                 sync_bridge(&bridge.read(), &app);

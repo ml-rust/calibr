@@ -2,23 +2,18 @@
 //! real measured render time (`ms`), navigation preset, and selection counter.
 
 use calibr::view::NavPreset;
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::CadIconSvg;
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::document::compute_scene_mass_props;
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
-use crate::viewport_bridge::{SharedViewportBridge, bridge_render_ms};
+use crate::viewport_bridge::{SharedViewportBridge, bridge_render_ms, sync_bridge};
 
 fn nav_preset_label(preset: NavPreset) -> String {
     format!("Nav: {}", preset.label())
 }
-
-fn next_nav_preset(current: NavPreset) -> NavPreset {
-    let all = NavPreset::all();
-    let idx = all.iter().position(|&p| p == current).unwrap_or(0);
-    all[(idx + 1) % all.len()]
-}
-
 fn compact_timeline_label(label: &str, max_chars: usize) -> String {
     let trimmed = label.trim();
     if trimmed.chars().count() <= max_chars {
@@ -47,6 +42,7 @@ fn compact_timeline_label(label: &str, max_chars: usize) -> String {
 pub fn StatusBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
 
     let (
         features,
@@ -117,26 +113,38 @@ pub fn StatusBar() -> Element {
                     span { class: "status-chip", "{dof_label}" }
                 }
                 button {
+                    id: "status.osnap",
                     class: if osnap_enabled {
                         "status-chip status-toggle active mono"
                     } else {
                         "status-chip status-toggle mono"
                     },
                     title: "Toggle Object Snap (F3)",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "status.osnap", evt.data());
+                    },
                     onclick: move |_| {
-                        state.write().toggle_osnap();
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::StatusToggleOsnap);
+                        sync_bridge(&bridge.read(), &app);
                     },
                     "F3 OSNAP"
                 }
                 button {
+                    id: "status.ortho",
                     class: if ortho_enabled {
                         "status-chip status-toggle active mono"
                     } else {
                         "status-chip status-toggle mono"
                     },
                     title: "Toggle Orthogonal Lock (F8)",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "status.ortho", evt.data());
+                    },
                     onclick: move |_| {
-                        state.write().toggle_ortho();
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::StatusToggleOrtho);
+                        sync_bridge(&bridge.read(), &app);
                     },
                     "F8 ORTHO"
                 }
@@ -176,10 +184,20 @@ pub fn StatusBar() -> Element {
                 span { class: "status-chip mono", "{render_time_label}" }
                 div { class: "status-sep" }
                 button {
+                    id: "status.nav-preset",
                     class: "status-chip",
+                    onmounted: move |evt| {
+                        register_mounted_node(
+                            mounted_nodes,
+                            state,
+                            "status.nav-preset",
+                            evt.data(),
+                        );
+                    },
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.nav_preset = next_nav_preset(app.nav_preset);
+                        let _ = app.dispatch_human_action(&StudioAction::StatusCycleNavPreset);
+                        sync_bridge(&bridge.read(), &app);
                     },
                     "{nav_label}"
                 }

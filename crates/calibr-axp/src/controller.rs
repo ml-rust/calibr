@@ -170,6 +170,91 @@ pub enum StudioAction {
         /// Numeric body identifier.
         body_id: u64,
     },
+    /// Moves the Left Sidebar feature rollback cursor to `feature_id`, or clears rollback when `None`.
+    SidebarSetRollback {
+        /// Target rollback feature identifier, or `None` to roll forward to the end.
+        feature_id: Option<u64>,
+    },
+    /// Toggles the expanded/collapsed state of a body row in the Left Sidebar by `body_id`.
+    SidebarToggleBodyExpanded {
+        /// Numeric body identifier.
+        body_id: u64,
+    },
+    /// Isolates a body in the viewport by `body_id`, or exits isolate mode when `None`.
+    SidebarIsolateBody {
+        /// Target body identifier to isolate, or `None` to restore visibility.
+        body_id: Option<u64>,
+    },
+    /// Applies a named FamilyTable configuration from the Left Sidebar.
+    SidebarApplyConfig {
+        /// Configuration name (for example `"Default"` or `"Long"`).
+        name: String,
+    },
+    /// Appends a Maker shape library primitive (`"box"|"cylinder"|"sphere"|"cone"|"torus"|"wedge"|"prism"|"text3d"`).
+    SidebarAppendMakerShape {
+        /// Primitive shape identifier.
+        shape: String,
+    },
+    /// Toggles the active Maker body between Solid and Hole boolean role.
+    SidebarMakerToggleHole,
+    /// Groups the current Maker selection via boolean union/difference.
+    SidebarMakerGroup,
+    /// Aligns the current Maker selection along the active alignment rule.
+    SidebarMakerAlign,
+    /// Drops the active Maker body onto the `Z = 0` workplane.
+    SidebarMakerDropToWorkplane,
+    /// Toggles Object Snap (`F3 OSNAP`) in the bottom Status Bar.
+    StatusToggleOsnap,
+    /// Toggles Orthogonal Lock (`F8 ORTHO`) in the bottom Status Bar.
+    StatusToggleOrtho,
+    /// Cycles the active 3D viewport navigation preset in the bottom Status Bar.
+    StatusCycleNavPreset,
+    /// Executes a Command Palette item by its command identifier or display label.
+    PaletteExecute {
+        /// Command palette entry identifier or label.
+        label: String,
+    },
+    /// Appends a new 2D paper-space drawing sheet and activates it.
+    PaperSheetAdd,
+    /// Selects a 2D paper-space drawing sheet by zero-based `index`.
+    PaperSheetSelect {
+        /// Zero-based paper sheet index.
+        index: usize,
+    },
+    /// Exports the current scene/document in `format` (`"STEP"|"IGES"|"STL"|"3MF"|"OBJ"|"GLB"|"DXF"|"SVG"`) to `path`.
+    ExportExecute {
+        /// Export format name (for example `"STEP"`, `"STEP AP242"`, `"STL"`, `"3MF"`).
+        format: String,
+        /// Output filesystem path.
+        path: String,
+    },
+    /// Starts an interactive onboarding tutorial by `tutorial_id`.
+    TutorialStart {
+        /// Tutorial identifier from the Start Hub catalog.
+        tutorial_id: String,
+    },
+    /// Advances the active onboarding tutorial to the next step (or completes it).
+    TutorialAdvance,
+    /// Dismisses the active onboarding tutorial HUD.
+    TutorialDismiss,
+    /// Switches the active Assistant drawer tab (`"chat"|"playbooks"|"settings"`).
+    AssistantSetTab {
+        /// Target Assistant tab identifier.
+        tab: String,
+    },
+    /// Runs a deterministic built-in Assistant playbook by slug or title.
+    AssistantRunPlaybook {
+        /// Playbook slug or display title.
+        playbook: String,
+    },
+    /// Starts a fresh Assistant conversation thread.
+    AssistantNewThread,
+    /// Approves and commits the staged Assistant `dry_run` pending patch.
+    AssistantApprovePendingPatch,
+    /// Discards the staged Assistant `dry_run` pending patch.
+    AssistantDiscardPendingPatch,
+    /// Re-previews the staged Assistant `dry_run` pending patch as a 3D ghost diff.
+    AssistantRepreviewPendingPatch,
 }
 
 impl StudioAction {
@@ -214,6 +299,31 @@ impl StudioAction {
             Self::DraftingCommand { .. } => "drafting_command",
             Self::SidebarSelectFeature { .. } => "sidebar_select_feature",
             Self::SidebarToggleBodyVisibility { .. } => "sidebar_toggle_body_visibility",
+            Self::SidebarSetRollback { .. } => "sidebar_set_rollback",
+            Self::SidebarToggleBodyExpanded { .. } => "sidebar_toggle_body_expanded",
+            Self::SidebarIsolateBody { .. } => "sidebar_isolate_body",
+            Self::SidebarApplyConfig { .. } => "sidebar_apply_config",
+            Self::SidebarAppendMakerShape { .. } => "sidebar_append_maker_shape",
+            Self::SidebarMakerToggleHole => "sidebar_maker_toggle_hole",
+            Self::SidebarMakerGroup => "sidebar_maker_group",
+            Self::SidebarMakerAlign => "sidebar_maker_align",
+            Self::SidebarMakerDropToWorkplane => "sidebar_maker_drop_to_workplane",
+            Self::StatusToggleOsnap => "status_toggle_osnap",
+            Self::StatusToggleOrtho => "status_toggle_ortho",
+            Self::StatusCycleNavPreset => "status_cycle_nav_preset",
+            Self::PaletteExecute { .. } => "palette_execute",
+            Self::PaperSheetAdd => "paper_sheet_add",
+            Self::PaperSheetSelect { .. } => "paper_sheet_select",
+            Self::ExportExecute { .. } => "export_execute",
+            Self::TutorialStart { .. } => "tutorial_start",
+            Self::TutorialAdvance => "tutorial_advance",
+            Self::TutorialDismiss => "tutorial_dismiss",
+            Self::AssistantSetTab { .. } => "assistant_set_tab",
+            Self::AssistantRunPlaybook { .. } => "assistant_run_playbook",
+            Self::AssistantNewThread => "assistant_new_thread",
+            Self::AssistantApprovePendingPatch => "assistant_approve_pending_patch",
+            Self::AssistantDiscardPendingPatch => "assistant_discard_pending_patch",
+            Self::AssistantRepreviewPendingPatch => "assistant_repreview_pending_patch",
         }
     }
 }

@@ -1018,7 +1018,11 @@ pub fn Viewport() -> Element {
                                     let cmd_label = label.clone();
                                     move |_| {
                                         let mut app = state.write();
-                                        if let Err(err) = app.execute_palette_command(&cmd_label) {
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &calibr_axp::StudioAction::PaletteExecute {
+                                                label: cmd_label.clone(),
+                                            },
+                                        ) {
                                             app.toast = Some((true, format!("{err}")));
                                         }
                                         sync_bridge(&bridge.read(), &app);
@@ -1364,9 +1368,21 @@ pub fn Viewport() -> Element {
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         let out_path = app.export_path.clone();
-                                        if let Err(err) = app.export_to_disk(Path::new(&out_path)) {
+                                        let fmt = match &app.inspector {
+                                            InspectorPanel::ExportModal { active_format, .. } => {
+                                                active_format.clone()
+                                            }
+                                            _ => "STEP AP242".to_owned(),
+                                        };
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &calibr_axp::StudioAction::ExportExecute {
+                                                format: fmt,
+                                                path: out_path,
+                                            },
+                                        ) {
                                             app.toast = Some((true, format!("Export failed: {err}")));
                                         }
+                                        sync_bridge(&bridge.read(), &app);
                                     },
                                     "Export"
                                 }
@@ -1436,16 +1452,33 @@ pub fn Viewport() -> Element {
                                 "sheet-tab"
                             },
                             onclick: move |_| {
-                                state.write().select_paper_sheet(idx);
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(
+                                    &calibr_axp::StudioAction::PaperSheetSelect { index: idx },
+                                );
+                                sync_bridge(&bridge.read(), &app);
                             },
                             "{sheet_name}"
                         }
                     }
                     button {
+                        id: "paper.sheet.add",
                         class: "sheet-tab add-sheet",
                         title: "Add Paper-Space Layout Sheet",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "paper.sheet.add",
+                                evt.data(),
+                            );
+                        },
                         onclick: move |_| {
-                            state.write().add_paper_sheet();
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(
+                                &calibr_axp::StudioAction::PaperSheetAdd,
+                            );
+                            sync_bridge(&bridge.read(), &app);
                         },
                         "+ Sheet"
                     }
@@ -1466,7 +1499,11 @@ pub fn Viewport() -> Element {
                                 },
                                 onclick: move |_| {
                                     let mut app = state.write();
-                                    if let Err(err) = app.dispatch_drafting_command(cmd.keyword()) {
+                                    if let Err(err) = app.dispatch_human_action(
+                                        &calibr_axp::StudioAction::DraftingCommand {
+                                            command: cmd.keyword().to_owned(),
+                                        },
+                                    ) {
                                         app.toast = Some((true, format!("{err}")));
                                     }
                                     sync_bridge(&bridge.read(), &app);
@@ -1491,7 +1528,9 @@ pub fn Viewport() -> Element {
                             onclick: move |_| {
                                 let mut app = state.write();
                                 let raw = app.drafting_command_input.clone();
-                                if let Err(err) = app.dispatch_drafting_command(&raw) {
+                                if let Err(err) = app.dispatch_human_action(
+                                    &calibr_axp::StudioAction::DraftingCommand { command: raw },
+                                ) {
                                     app.toast = Some((true, format!("{err}")));
                                 }
                                 sync_bridge(&bridge.read(), &app);

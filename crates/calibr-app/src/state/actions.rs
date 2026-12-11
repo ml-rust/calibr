@@ -1,18 +1,23 @@
 //! Unified [`StudioAction`] dispatcher on [`StudioState`] serving interactive GUI widgets,
 //! loopback AXP clients, and in-process AXP capabilities (`calibr.ui.action`).
 
-use calibr::model::BodyId;
+use std::path::Path;
+
+use calibr::model::{BodyId, FeatureId};
 use calibr::sketch::SketchConstraint;
-use calibr::view::{ShadingMode, StandardView};
+use calibr::view::{NavPreset, ShadingMode, StandardView};
 use calibr_axp::{ActivityPhase, ActorKind, StudioAction, StudioActionResult};
 use serde_json::json;
 
-use super::{FeatureBuilderKind, InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile};
+use super::{
+    CopilotPlaybookKind, CopilotTab, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
+    StudioState, WorkspaceMode, WorkspaceProfile,
+};
 use crate::automation::build_studio_automation_state;
 use crate::components::icons::CadIcon;
 use crate::components::tool_strip::{execute_toolbar_action, resolve_toolbar_spec};
+use crate::document::export_scene_with_eval_and_meshes;
 use crate::error::AppError;
-
 fn parse_workspace_mode(raw: &str) -> Result<WorkspaceMode, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "part" | "modeling" => Ok(WorkspaceMode::Part),
@@ -71,6 +76,86 @@ fn parse_feature_builder_kind(raw: &str) -> Result<FeatureBuilderKind, AppError>
         "draft" => Ok(FeatureBuilderKind::Draft),
         other => Err(AppError::Cli(format!(
             "unknown feature builder kind '{other}'; expected extrude, cut, revolve, hole, fillet, chamfer, shell, or draft"
+        ))),
+    }
+}
+
+fn parse_maker_shape(raw: &str) -> Result<MakerShapeKind, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "box" => Ok(MakerShapeKind::Box),
+        "cylinder" => Ok(MakerShapeKind::Cylinder),
+        "sphere" => Ok(MakerShapeKind::Sphere),
+        "cone" => Ok(MakerShapeKind::Cone),
+        "torus" => Ok(MakerShapeKind::Torus),
+        "wedge" => Ok(MakerShapeKind::Wedge),
+        "prism" => Ok(MakerShapeKind::Prism),
+        "text3d" | "text_3d" | "text-3d" | "text 3d" => Ok(MakerShapeKind::Text3d),
+        other => Err(AppError::Cli(format!(
+            "unknown maker shape '{other}'; expected box, cylinder, sphere, cone, torus, wedge, prism, or text3d"
+        ))),
+    }
+}
+
+fn parse_copilot_tab(raw: &str) -> Result<CopilotTab, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chat" => Ok(CopilotTab::Chat),
+        "playbooks" | "playbook" | "library" => Ok(CopilotTab::Playbooks),
+        "settings" => Ok(CopilotTab::Settings),
+        other => Err(AppError::Cli(format!(
+            "unknown assistant tab '{other}'; expected chat, playbooks, or settings"
+        ))),
+    }
+}
+
+fn parse_copilot_playbook(raw: &str) -> Result<CopilotPlaybookKind, AppError> {
+    let norm = raw.trim().to_ascii_lowercase();
+    for kind in CopilotPlaybookKind::ALL {
+        if kind.title().to_ascii_lowercase() == norm {
+            return Ok(kind);
+        }
+    }
+    let slug: String = norm
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    match slug.trim_matches('_') {
+        "pre_release_drawing_review" | "drawing_review" => {
+            Ok(CopilotPlaybookKind::PreReleaseDrawingReview)
+        }
+        "sketch_and_rebuild_tutor" | "sketch_rebuild_tutor" | "sketch_tutor" => {
+            Ok(CopilotPlaybookKind::SketchAndRebuildTutor)
+        }
+        "hygiene_audit" | "hygiene" => Ok(CopilotPlaybookKind::HygieneAudit),
+        "tooling_review" | "tooling" => Ok(CopilotPlaybookKind::ToolingReview),
+        "dfm_check_and_fix" | "dfm_check_fix" | "dfm" => Ok(CopilotPlaybookKind::DfmCheckAndFix),
+        "run_fea_and_reinforce" | "fea_and_reinforce" | "fea" => {
+            Ok(CopilotPlaybookKind::RunFeaAndReinforce)
+        }
+        "clean_scan_stl_to_brep" | "clean_scan_stl" | "scan_to_brep" => {
+            Ok(CopilotPlaybookKind::CleanScanStlToBrep)
+        }
+        "knit_surface_to_solid" | "knit_surface" => Ok(CopilotPlaybookKind::KnitSurfaceToSolid),
+        "send_to_3d_printer" | "send_to_slicer" | "3d_printer" => {
+            Ok(CopilotPlaybookKind::SendTo3dPrinter)
+        }
+        other => Err(AppError::Cli(format!(
+            "unknown assistant playbook '{other}'; expected one of pre_release_drawing_review, sketch_and_rebuild_tutor, hygiene_audit, tooling_review, dfm_check_and_fix, run_fea_and_reinforce, clean_scan_stl_to_brep, knit_surface_to_solid, or send_to_3d_printer"
+        ))),
+    }
+}
+
+fn canonical_export_format(raw: &str) -> Result<&'static str, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "step" | "stp" | "step ap242" | "step_ap242" | "step-ap242" => Ok("STEP AP242"),
+        "iges" | "igs" => Ok("IGES"),
+        "stl" => Ok("STL"),
+        "3mf" => Ok("3MF"),
+        "obj" => Ok("OBJ"),
+        "glb" | "gltf" => Ok("GLB"),
+        "dxf" => Ok("DXF"),
+        "svg" => Ok("SVG"),
+        other => Err(AppError::Cli(format!(
+            "unknown export format '{other}'; expected STEP, IGES, STL, 3MF, OBJ, GLB, DXF, or SVG"
         ))),
     }
 }
@@ -681,6 +766,276 @@ impl StudioState {
                 (
                     format!("Body #{body_id} visibility: {next_visible}"),
                     json!({ "body_id": body_id, "visible": next_visible }),
+                )
+            }
+            StudioAction::SidebarSetRollback { feature_id } => {
+                let target = feature_id.map(FeatureId);
+                self.set_rollback_cursor(target)?;
+                (
+                    match feature_id {
+                        Some(fid) => format!("Rolled back to feature #{fid}"),
+                        None => "Cleared feature rollback cursor".to_owned(),
+                    },
+                    json!({
+                        "feature_id": feature_id,
+                        "rollback_index": self.rollback_index,
+                    }),
+                )
+            }
+            StudioAction::SidebarToggleBodyExpanded { body_id } => {
+                self.toggle_body_expanded(*body_id);
+                let collapsed = self.collapsed_bodies.contains(body_id);
+                (
+                    format!("Body #{body_id} expanded: {}", !collapsed),
+                    json!({ "body_id": body_id, "expanded": !collapsed }),
+                )
+            }
+            StudioAction::SidebarIsolateBody { body_id } => {
+                match body_id {
+                    Some(id) => {
+                        self.toggle_isolate_body(BodyId(*id));
+                    }
+                    None => {
+                        if let Some(current) = self.isolated_body {
+                            self.toggle_isolate_body(current);
+                        }
+                    }
+                }
+                let isolated = self.isolated_body.map(|b| b.0);
+                (
+                    match isolated {
+                        Some(id) => format!("Isolated body #{id}"),
+                        None => "Exited body isolate mode".to_owned(),
+                    },
+                    json!({ "isolated_body": isolated }),
+                )
+            }
+            StudioAction::SidebarApplyConfig { name } => {
+                let applied = self.apply_config(name)?;
+                (
+                    format!("Applied configuration '{applied}'"),
+                    json!({ "active_config": applied }),
+                )
+            }
+            StudioAction::SidebarAppendMakerShape { shape } => {
+                let kind = parse_maker_shape(shape)?;
+                let fid = self.append_maker_shape(kind)?;
+                (
+                    format!("Appended Maker shape {}", kind.label()),
+                    json!({ "shape": kind.label(), "feature_id": fid.0 }),
+                )
+            }
+            StudioAction::SidebarMakerToggleHole => {
+                let is_hole = self.toggle_active_body_hole_role()?;
+                (
+                    if is_hole {
+                        "Active Maker body set to Hole".to_owned()
+                    } else {
+                        "Active Maker body set to Solid".to_owned()
+                    },
+                    json!({ "is_hole": is_hole }),
+                )
+            }
+            StudioAction::SidebarMakerGroup => {
+                let fid = self.group_maker_selection()?;
+                (
+                    format!("Grouped Maker selection (feature #{})", fid.0),
+                    json!({ "feature_id": fid.0 }),
+                )
+            }
+            StudioAction::SidebarMakerAlign => {
+                let fid = self.align_maker_selection()?;
+                (
+                    format!("Aligned Maker selection (feature #{})", fid.0),
+                    json!({ "feature_id": fid.0 }),
+                )
+            }
+            StudioAction::SidebarMakerDropToWorkplane => {
+                let fid = self.drop_to_workplane()?;
+                (
+                    format!("Dropped Maker body to workplane (feature #{})", fid.0),
+                    json!({ "feature_id": fid.0 }),
+                )
+            }
+            StudioAction::StatusToggleOsnap => {
+                let enabled = self.toggle_osnap();
+                (
+                    format!("OSNAP {}", if enabled { "ON" } else { "OFF" }),
+                    json!({ "osnap": enabled }),
+                )
+            }
+            StudioAction::StatusToggleOrtho => {
+                let enabled = self.toggle_ortho();
+                (
+                    format!("ORTHO {}", if enabled { "ON" } else { "OFF" }),
+                    json!({ "ortho": enabled }),
+                )
+            }
+            StudioAction::StatusCycleNavPreset => {
+                let all = NavPreset::all();
+                let idx = all.iter().position(|&p| p == self.nav_preset).unwrap_or(0);
+                self.nav_preset = all[(idx + 1) % all.len()];
+                let preset = self.nav_preset.label();
+                (
+                    format!("Navigation preset: {preset}"),
+                    json!({ "nav_preset": preset }),
+                )
+            }
+            StudioAction::PaletteExecute { label } => {
+                let msg = self.execute_palette_command(label)?;
+                self.command_palette = None;
+                (
+                    format!("Executed palette command: {msg}"),
+                    json!({ "label": label, "message": msg }),
+                )
+            }
+            StudioAction::PaperSheetAdd => {
+                let idx = self.add_paper_sheet();
+                let sheet_name = self.active_sheet_name().to_owned();
+                (
+                    format!("Added paper sheet '{sheet_name}'"),
+                    json!({
+                        "sheet_count": self.paper_sheets.len(),
+                        "active_sheet": idx,
+                        "sheet_name": sheet_name,
+                    }),
+                )
+            }
+            StudioAction::PaperSheetSelect { index } => {
+                if *index >= self.paper_sheets.len() {
+                    return Err(AppError::Cli(format!(
+                        "paper sheet index {index} out of bounds (count {})",
+                        self.paper_sheets.len()
+                    )));
+                }
+                self.select_paper_sheet(*index);
+                let sheet_name = self.active_sheet_name().to_owned();
+                (
+                    format!("Selected paper sheet '{sheet_name}'"),
+                    json!({
+                        "sheet_count": self.paper_sheets.len(),
+                        "active_sheet": self.active_sheet_index,
+                        "sheet_name": sheet_name,
+                    }),
+                )
+            }
+            StudioAction::ExportExecute { format, path } => {
+                let fmt = canonical_export_format(format)?;
+                let trimmed_path = path.trim();
+                if trimmed_path.is_empty() {
+                    return Err(AppError::Cli("export path must not be empty".to_owned()));
+                }
+                let out_path = Path::new(trimmed_path);
+                self.export_path = trimmed_path.to_owned();
+                let bytes = export_scene_with_eval_and_meshes(
+                    &self.scene,
+                    self.last_eval.as_deref(),
+                    &self.mesh_bodies,
+                    &self.converted_brep_bodies,
+                    fmt,
+                    &self.unit_label,
+                    out_path,
+                )?;
+                self.inspector = InspectorPanel::Hidden;
+                self.toast = Some((
+                    false,
+                    format!("Exported {fmt} ({bytes} B) -> {}", out_path.display()),
+                ));
+                (
+                    format!("Exported {fmt} ({bytes} B)"),
+                    json!({
+                        "format": fmt,
+                        "exported_path": trimmed_path,
+                        "bytes_written": bytes,
+                    }),
+                )
+            }
+            StudioAction::TutorialStart { tutorial_id } => {
+                if !self.start_tutorial(tutorial_id) {
+                    return Err(AppError::Cli(format!("unknown tutorial '{tutorial_id}'")));
+                }
+                let step = self.active_tutorial.as_ref().map_or(0, |t| t.current_step);
+                let total = self.active_tutorial.as_ref().map_or(0, |t| t.steps.len());
+                (
+                    format!("Started tutorial '{tutorial_id}'"),
+                    json!({
+                        "tutorial_id": tutorial_id,
+                        "tutorial_step": step,
+                        "total_steps": total,
+                    }),
+                )
+            }
+            StudioAction::TutorialAdvance => {
+                let active = self.advance_tutorial_step();
+                let step = self.active_tutorial.as_ref().map(|t| t.current_step);
+                (
+                    if active {
+                        "Advanced tutorial to next step".to_owned()
+                    } else {
+                        "Completed or dismissed tutorial".to_owned()
+                    },
+                    json!({
+                        "active": active,
+                        "tutorial_step": step,
+                    }),
+                )
+            }
+            StudioAction::TutorialDismiss => {
+                self.active_tutorial = None;
+                (
+                    "Dismissed tutorial HUD".to_owned(),
+                    json!({ "active": false }),
+                )
+            }
+            StudioAction::AssistantSetTab { tab } => {
+                let parsed = parse_copilot_tab(tab)?;
+                self.copilot.active_tab = parsed;
+                (
+                    format!("Assistant tab set to {parsed:?}"),
+                    json!({ "tab": format!("{parsed:?}") }),
+                )
+            }
+            StudioAction::AssistantRunPlaybook { playbook } => {
+                let kind = parse_copilot_playbook(playbook)?;
+                let report = self.copilot_run_playbook(kind)?;
+                (
+                    format!("Ran playbook '{}'", kind.title()),
+                    json!({
+                        "playbook": kind.title(),
+                        "playbook_report": report,
+                    }),
+                )
+            }
+            StudioAction::AssistantNewThread => {
+                self.assistant_new_thread();
+                (
+                    "Started new Assistant thread".to_owned(),
+                    json!({ "message_count": self.copilot.messages.len() }),
+                )
+            }
+            StudioAction::AssistantApprovePendingPatch => {
+                let applied = self.copilot_approve_pending_patch()?;
+                (
+                    if applied {
+                        "Approved and applied pending Assistant patch".to_owned()
+                    } else {
+                        "No pending Assistant patch to approve".to_owned()
+                    },
+                    json!({ "applied": applied }),
+                )
+            }
+            StudioAction::AssistantDiscardPendingPatch => {
+                self.copilot_discard_pending_patch();
+                (
+                    "Discarded pending Assistant patch".to_owned(),
+                    json!({ "has_pending_patch": self.copilot.pending_patch.is_some() }),
+                )
+            }
+            StudioAction::AssistantRepreviewPendingPatch => {
+                self.copilot_repreview_pending_patch()?;
+                (
+                    "Re-previewed pending Assistant patch".to_owned(),
+                    json!({ "has_pending_patch": self.copilot.pending_patch.is_some() }),
                 )
             }
         };

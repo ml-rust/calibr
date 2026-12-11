@@ -381,17 +381,43 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             span { class: "start-hub-progress-badge", "{tut.title} · {step_num}/{total}" }
                             span { class: "tutorial-hud-text", "{step_text}" }
                             button {
+                                id: "tutorial.advance",
                                 class: "primary-btn",
+                                onmounted: move |evt| {
+                                    register_mounted_node(
+                                        mounted_nodes,
+                                        state,
+                                        "tutorial.advance",
+                                        evt.data(),
+                                    );
+                                },
                                 onclick: move |_| {
-                                    state.write().advance_tutorial_step();
+                                    let mut app = state.write();
+                                    let _ = app.dispatch_human_action(
+                                        &calibr_axp::StudioAction::TutorialAdvance,
+                                    );
+                                    sync_bridge(&bridge.read(), &app);
                                 },
                                 if is_last { "Finish" } else { "Next Step" }
                             }
                             button {
+                                id: "tutorial.dismiss",
                                 class: "icon-btn",
                                 title: "Close Tutorial",
+                                onmounted: move |evt| {
+                                    register_mounted_node(
+                                        mounted_nodes,
+                                        state,
+                                        "tutorial.dismiss",
+                                        evt.data(),
+                                    );
+                                },
                                 onclick: move |_| {
-                                    state.write().active_tutorial = None;
+                                    let mut app = state.write();
+                                    let _ = app.dispatch_human_action(
+                                        &calibr_axp::StudioAction::TutorialDismiss,
+                                    );
+                                    sync_bridge(&bridge.read(), &app);
                                 },
                                 "×"
                             }

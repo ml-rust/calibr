@@ -199,6 +199,14 @@ pub fn StartHub() -> Element {
                                             key: "sample-{sample.id}",
                                             id: "hub.sample.{sample.id}",
                                             class: "start-hub-sample-card",
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    format!("hub.sample.{sample_id}"),
+                                                    evt.data(),
+                                                );
+                                            },
                                             onclick: move |_| {
                                                 let mut app = state.write();
                                                 if let Err(err) = app.dispatch_human_action(
@@ -274,14 +282,30 @@ pub fn StartHub() -> Element {
                                                 span { class: "start-hub-card-sub", "{step_preview}" }
                                                 div { class: "start-hub-tutorial-actions",
                                                     button {
+                                                        id: "hub.tutorial.{tut.id}",
                                                         class: "secondary-btn",
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                format!("hub.tutorial.{tut_id}"),
+                                                                evt.data(),
+                                                            );
+                                                        },
                                                         onclick: move |_| {
                                                             let mut app = state.write();
                                                             if is_active {
-                                                                app.advance_tutorial_step();
+                                                                let _ = app.dispatch_human_action(
+                                                                    &StudioAction::TutorialAdvance,
+                                                                );
                                                             } else {
-                                                                app.start_tutorial(tut_id);
+                                                                let _ = app.dispatch_human_action(
+                                                                    &StudioAction::TutorialStart {
+                                                                        tutorial_id: tut_id.to_owned(),
+                                                                    },
+                                                                );
                                                             }
+                                                            sync_bridge(&bridge.read(), &app);
                                                         },
                                                         if is_active { "Next Step" } else { "Start Lesson" }
                                                     }

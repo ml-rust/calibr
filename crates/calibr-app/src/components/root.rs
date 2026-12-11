@@ -276,15 +276,65 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         if let Some(mut rx) = pending_live_rx {
             dioxus_native::prelude::spawn(async move {
                 while let Some(env) = rx.recv().await {
-                    let reply = {
+                    let prep = {
                         let mut app = state.write();
-                        let res = app
-                            .dispatch_action(&env.action)
-                            .map_err(|err| err.to_string());
+                        let prep = app.prepare_live_action(&env.action);
                         sync_bridge(&bridge.read(), &app);
-                        res
+                        prep
                     };
-                    let _ = env.reply_tx.send(reply);
+                    match prep {
+                        crate::state::PreparedLiveAction::Immediate(reply) => {
+                            let _ = env.reply_tx.send(*reply);
+                        }
+                        crate::state::PreparedLiveAction::Offloaded(job) => {
+                            let failure_handle = job.failure_handle();
+                            let rt = match crate::state::shared_axp_tokio_rt() {
+                                Ok(rt) => rt,
+                                Err(err) => {
+                                    let msg = format!("{err}");
+                                    {
+                                        let mut app = state.write();
+                                        let _ =
+                                            app.fail_compute_job_if_active(failure_handle, &msg);
+                                        app.sync_automation();
+                                        app.sync_live_axp_engine();
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                    let _ = env.reply_tx.send(Err(msg));
+                                    continue;
+                                }
+                            };
+                            let (tx, job_rx) = tokio::sync::oneshot::channel();
+                            rt.spawn_blocking(move || {
+                                let _ = tx.send(crate::state::execute_compute_job(*job));
+                            });
+                            dioxus_native::prelude::spawn(async move {
+                                let reply = match job_rx.await {
+                                    Ok(outcome) => {
+                                        let mut app = state.write();
+                                        let res = app
+                                            .apply_compute_result(outcome)
+                                            .map_err(|err| err.to_string());
+                                        sync_bridge(&bridge.read(), &app);
+                                        res
+                                    }
+                                    Err(_) => {
+                                        let msg =
+                                            "background compute worker terminated unexpectedly"
+                                                .to_owned();
+                                        let mut app = state.write();
+                                        let _ =
+                                            app.fail_compute_job_if_active(failure_handle, &msg);
+                                        app.sync_automation();
+                                        app.sync_live_axp_engine();
+                                        sync_bridge(&bridge.read(), &app);
+                                        Err(msg)
+                                    }
+                                };
+                                let _ = env.reply_tx.send(reply);
+                            });
+                        }
+                    }
                 }
             });
         }

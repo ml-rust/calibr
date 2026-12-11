@@ -22,6 +22,9 @@ use clap::{Args, Parser, Subcommand};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
+const DEFAULT_ACTION_TIMEOUT_MS: u64 = 15_000;
+const HEAVY_ACTION_TIMEOUT_MS: u64 = 120_000;
+
 /// Closed-loop computer-use CLI for a running `calibr-app --automation` AXP endpoint.
 #[derive(Debug, Parser)]
 #[command(name = "calibr-cu", version, about)]
@@ -182,6 +185,9 @@ struct ActionArgs {
     /// Bypass the `state://host/presence` human-active safety check.
     #[arg(long, default_value_t = false)]
     force: bool,
+    /// Action execution and HTTP request timeout in milliseconds (defaults to 120000 for heavy compute actions, 15000 otherwise).
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<u64>,
 }
 
 fn resolve_action_args(args: &ActionArgs) -> Result<StudioAction, String> {
@@ -260,6 +266,32 @@ fn resolve_action_args(args: &ActionArgs) -> Result<StudioAction, String> {
         count => Err(format!(
             "action flags are mutually exclusive; received {count} action selectors"
         )),
+    }
+}
+
+const fn is_heavy_compute_action(action: &StudioAction) -> bool {
+    matches!(
+        action,
+        StudioAction::SimGenerateMesh
+            | StudioAction::SimRunFea
+            | StudioAction::DesignStudyRun
+            | StudioAction::RenderStudioRun { .. }
+            | StudioAction::ExportExecute { .. }
+    )
+}
+
+fn resolve_action_timeout_ms(
+    action: &StudioAction,
+    timeout_ms: Option<u64>,
+) -> Result<u64, String> {
+    match timeout_ms {
+        Some(0) => Err("--timeout-ms must be greater than 0".to_owned()),
+        Some(ms) => Ok(ms),
+        None => Ok(if is_heavy_compute_action(action) {
+            HEAVY_ACTION_TIMEOUT_MS
+        } else {
+            DEFAULT_ACTION_TIMEOUT_MS
+        }),
     }
 }
 
@@ -350,14 +382,27 @@ struct CuSession {
 }
 
 impl CuClient {
-    fn from_manifest(manifest: LocalEndpointManifest) -> Result<Self, String> {
+    fn from_manifest_with_timeout(
+        manifest: LocalEndpointManifest,
+        timeout_ms: Option<u64>,
+    ) -> Result<Self, String> {
         validate_manifest(&manifest)?;
-        let client = axp_client::Client::new(&manifest.url)
-            .map_err(|err| format!("failed to build AXP client for '{}': {err}", manifest.url))?;
+        let client = match timeout_ms {
+            Some(ms) => {
+                let http = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_millis(ms.saturating_add(5_000)))
+                    .build()
+                    .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+                axp_client::Client::with_http_client(&manifest.url, http)
+            }
+            None => axp_client::Client::new(&manifest.url),
+        }
+        .map_err(|err| format!("failed to build AXP client for '{}': {err}", manifest.url))?;
         Ok(Self { client, manifest })
     }
 
-    fn from_manifest_path(path: &Path) -> Result<Self, String> {
+    fn from_manifest_path(path: &Path, timeout_ms: Option<u64>) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|err| {
             format!(
                 "failed to read AXP manifest '{}': {err} (is calibr-app running with --automation?)",
@@ -366,16 +411,16 @@ impl CuClient {
         })?;
         let manifest: LocalEndpointManifest = serde_json::from_str(&raw)
             .map_err(|err| format!("failed to parse AXP manifest '{}': {err}", path.display()))?;
-        Self::from_manifest(manifest)
+        Self::from_manifest_with_timeout(manifest, timeout_ms)
     }
 
-    fn discover_default() -> Result<Self, String> {
+    fn discover_default(timeout_ms: Option<u64>) -> Result<Self, String> {
         let manifest = axp_client::discover_local(CALIBR_LOCAL_APP_NAME).map_err(|err| {
             format!(
                 "failed to discover running Calibr AXP endpoint: {err} (is calibr-app running with --automation?)"
             )
         })?;
-        Self::from_manifest(manifest)
+        Self::from_manifest_with_timeout(manifest, timeout_ms)
     }
 
     #[cfg(test)]
@@ -387,13 +432,20 @@ impl CuClient {
                     run_dir.display()
                 )
             })?;
-        Self::from_manifest(manifest)
+        Self::from_manifest_with_timeout(manifest, None)
     }
 
     fn resolve(manifest_path: Option<&Path>) -> Result<Self, String> {
+        Self::resolve_with_timeout(manifest_path, None)
+    }
+
+    fn resolve_with_timeout(
+        manifest_path: Option<&Path>,
+        timeout_ms: Option<u64>,
+    ) -> Result<Self, String> {
         match manifest_path {
-            Some(path) => Self::from_manifest_path(path),
-            None => Self::discover_default(),
+            Some(path) => Self::from_manifest_path(path, timeout_ms),
+            None => Self::discover_default(timeout_ms),
         }
     }
 
@@ -482,7 +534,8 @@ impl CuClient {
     #[cfg(test)]
     async fn post_action(&self, action: &StudioAction) -> Result<StudioActionResult, String> {
         let action = action.clone();
-        self.with_session(|sess| async move { sess.post_action(&action).await })
+        let timeout_ms = resolve_action_timeout_ms(&action, None)?;
+        self.with_session(|sess| async move { sess.post_action(&action, timeout_ms).await })
             .await
     }
 }
@@ -545,7 +598,11 @@ impl CuSession {
             .map_err(|err| format!("state.subscribe failed: {err}"))
     }
 
-    async fn post_action(&self, action: &StudioAction) -> Result<StudioActionResult, String> {
+    async fn post_action(
+        &self,
+        action: &StudioAction,
+        timeout_ms: u64,
+    ) -> Result<StudioActionResult, String> {
         let params = serde_json::to_value(action)
             .map_err(|err| format!("failed to serialize StudioAction: {err}"))?;
         let resp = self
@@ -555,7 +612,7 @@ impl CuSession {
                 &self.cap_token,
                 "calibr.ui.action",
                 params,
-                15_000,
+                timeout_ms,
             )
             .await
             .map_err(|err| format!("job.start calibr.ui.action failed: {err}"))?;
@@ -1078,12 +1135,13 @@ async fn run() -> Result<(), String> {
         }
         Commands::Action(args) => {
             let action = resolve_action_args(&args)?;
-            let client = CuClient::resolve(manifest_opt)?;
+            let timeout_ms = resolve_action_timeout_ms(&action, args.timeout_ms)?;
+            let client = CuClient::resolve_with_timeout(manifest_opt, Some(timeout_ms))?;
             let result = client
                 .with_session(|sess| async move {
                     let presence = sess.presence().await?;
                     ensure_human_idle(&presence, args.force)?;
-                    sess.post_action(&action).await
+                    sess.post_action(&action, timeout_ms).await
                 })
                 .await?;
             print_pretty_json(&result)
@@ -1243,6 +1301,61 @@ mod tests {
             conflict.is_err(),
             "expected error when multiple action flags are passed"
         );
+        Ok(())
+    }
+
+    fn parse_action_with_timeout(argv: &[&str]) -> Result<(StudioAction, u64), String> {
+        let cli = Cli::try_parse_from(argv).map_err(|err| err.to_string())?;
+        match cli.command {
+            Commands::Action(args) => {
+                let action = resolve_action_args(&args)?;
+                let timeout_ms = resolve_action_timeout_ms(&action, args.timeout_ms)?;
+                Ok((action, timeout_ms))
+            }
+            other => Err(format!("expected Action subcommand, got {other:?}")),
+        }
+    }
+
+    #[test]
+    fn action_timeout_ms_parses_rejects_zero_and_uses_action_aware_defaults() -> Result<(), String>
+    {
+        // Standard lightweight actions default to 15_000 ms.
+        let (_, fit_ms) = parse_action_with_timeout(&["calibr-cu", "action", "--fit"])?;
+        assert_eq!(fit_ms, 15_000);
+
+        // Explicit --timeout-ms overrides lightweight default.
+        let (_, custom_fit_ms) =
+            parse_action_with_timeout(&["calibr-cu", "action", "--fit", "--timeout-ms", "45000"])?;
+        assert_eq!(custom_fit_ms, 45_000);
+
+        // Heavy compute actions default to 120_000 ms.
+        for payload in [
+            r#"{"action":"sim_generate_mesh"}"#,
+            r#"{"action":"sim_run_fea"}"#,
+            r#"{"action":"design_study_run"}"#,
+            r#"{"action":"render_studio_run","output_path":null}"#,
+            r#"{"action":"export_execute","format":"STEP","path":"out.step"}"#,
+        ] {
+            let (_, heavy_ms) =
+                parse_action_with_timeout(&["calibr-cu", "action", "--json", payload])?;
+            assert_eq!(heavy_ms, 120_000, "unexpected default for {payload}");
+        }
+
+        // Explicit --timeout-ms overrides heavy default too.
+        let (_, custom_heavy_ms) = parse_action_with_timeout(&[
+            "calibr-cu",
+            "action",
+            "--json",
+            r#"{"action":"sim_run_fea"}"#,
+            "--timeout-ms",
+            "5000",
+        ])?;
+        assert_eq!(custom_heavy_ms, 5_000);
+
+        // --timeout-ms 0 is rejected cleanly.
+        let zero_err =
+            parse_action_with_timeout(&["calibr-cu", "action", "--fit", "--timeout-ms", "0"]);
+        assert!(zero_err.is_err(), "expected --timeout-ms 0 to be rejected");
         Ok(())
     }
 

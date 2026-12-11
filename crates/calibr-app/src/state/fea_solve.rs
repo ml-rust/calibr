@@ -98,6 +98,82 @@ pub(crate) struct FeaSolveOutput {
     pub(crate) setup_snapshot: SimSetupState,
 }
 
+impl FeaSolveOutput {
+    #[must_use]
+    pub(crate) fn peak_metric(&self) -> f32 {
+        if let Some(static_res) = &self.static_result {
+            static_res
+                .nodal_stress_mpa
+                .iter()
+                .map(|&s| von_mises_stress_mpa(s) as f32)
+                .fold(0.0_f32, f32::max)
+        } else {
+            self.nodal_displacement_mag_mm
+                .iter()
+                .map(|&v| v as f32)
+                .fold(0.0_f32, f32::max)
+        }
+    }
+}
+
+/// Self-contained `Send + 'static` input snapshot for synchronous or background tetrahedral meshing.
+#[derive(Debug, Clone)]
+pub(crate) struct SimMeshInput {
+    pub(crate) eval: Arc<PartEvaluation>,
+    pub(crate) target_bid: BodyId,
+    pub(crate) scene_bbox: ([f64; 3], [f64; 3]),
+    pub(crate) element_order: ElementOrder,
+}
+
+/// Pure tetrahedral meshing output returned by [`execute_sim_mesh`] and applied onto [`StudioState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SimMeshOutput {
+    pub(crate) node_count: usize,
+    pub(crate) element_count: usize,
+    pub(crate) order_tag: &'static str,
+}
+
+/// Pure tetrahedral mesh generator shared by synchronous tests and non-blocking background UI dispatch.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if no solid body exists in `input.eval` or tetrahedral meshing fails.
+pub(crate) fn execute_sim_mesh(input: SimMeshInput) -> Result<SimMeshOutput, AppError> {
+    let body_state = input
+        .eval
+        .bodies
+        .get(&input.target_bid)
+        .or_else(|| input.eval.bodies.values().next())
+        .ok_or_else(|| AppError::Render("no solid body in evaluation to mesh".to_string()))?;
+
+    let (bmin, bmax) = input.scene_bbox;
+    let max_ext = (bmax[0] - bmin[0])
+        .max(bmax[1] - bmin[1])
+        .max(bmax[2] - bmin[2])
+        .max(1.0);
+    let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+
+    let tet_mesh = generate_tet_mesh_from_solid(
+        &body_state.solid.model,
+        body_state.solid.solid,
+        target_edge_mm,
+        input.element_order,
+    )
+    .map_err(|e| AppError::Render(format!("tet mesh generation failed: {e}")))?;
+
+    let order_tag = match input.element_order {
+        ElementOrder::Tet4 => "Tet4",
+        ElementOrder::Tet10Straight => "Tet10",
+        ElementOrder::Tet10Curved => "Tet10Curved",
+    };
+
+    Ok(SimMeshOutput {
+        node_count: tet_mesh.nodes.len(),
+        element_count: tet_mesh.elements.len(),
+        order_tag,
+    })
+}
+
 pub(crate) fn build_bcs_and_loads_for_mesh(
     nodes: &[[f64; 3]],
     setup: &SimSetupState,

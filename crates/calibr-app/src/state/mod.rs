@@ -4,6 +4,7 @@ mod actions;
 mod analysis;
 mod assembly;
 mod assistant;
+mod compute;
 mod configs;
 mod copilot;
 mod copilot_types;
@@ -31,6 +32,9 @@ mod studio_state;
 mod tests;
 mod workspace;
 
+pub use compute::ComputeRevisionStamp;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use compute::{PreparedLiveAction, execute_compute_job};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use copilot::shared_axp_tokio_rt;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,8 +44,8 @@ pub use copilot_types::{
     CopilotTab, ToolTraceEntry, format_token_count,
 };
 pub(crate) use fea_solve::{
-    FeaSolveInput, FeaSolveOutput, build_bcs_and_loads_for_mesh, execute_fea_solve,
-    extract_face_boundary_box,
+    FeaSolveInput, FeaSolveOutput, SimMeshInput, SimMeshOutput, build_bcs_and_loads_for_mesh,
+    execute_fea_solve, execute_sim_mesh, extract_face_boundary_box,
 };
 pub use palette::{default_palette_items, palette_items_for_profile};
 pub use part_types::{

@@ -101,6 +101,9 @@ pub struct SimSetupState {
     /// Runtime-only cancellation token for the active background FEA solve.
     #[serde(skip)]
     pub active_cancel: Option<Arc<AtomicBool>>,
+    /// Runtime-only job identifier of the currently active FEA mesh or solve job.
+    #[serde(skip)]
+    pub active_job_id: u64,
     /// Active FEA post-processing scalar plot mode (`VonMises`, `Displacement`, `FactorOfSafety`, `PrincipalMax`).
     #[serde(default)]
     pub plot_mode: FeaPlotMode,
@@ -231,6 +234,7 @@ impl SimSetupState {
             load_force_n: [0.0, 0.0, -1000.0],
             is_solving: false,
             active_cancel: None,
+            active_job_id: 0,
             plot_mode: FeaPlotMode::VonMises,
             fos_threshold: default_fos_threshold(),
             min_fos: None,

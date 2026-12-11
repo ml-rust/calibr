@@ -3,10 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use calibr::sim::{
-    ElementOrder, StressProbeResult, compute_nodal_fos, generate_tet_mesh_from_solid,
-    probe_point_stress,
-};
+use calibr::sim::{StressProbeResult, compute_nodal_fos, probe_point_stress};
 use calibr::view::{FeaPlotMode, GpuOverlayLine3d, ScalarColorbar};
 
 use super::fea_solve::{
@@ -14,8 +11,8 @@ use super::fea_solve::{
     von_mises_stress_mpa,
 };
 use super::{
-    FeaSolveInput, FeaSolveOutput, InspectorPanel, StudioState, execute_fea_solve,
-    extract_face_boundary_box,
+    ComputeRevisionStamp, FeaSolveInput, FeaSolveOutput, InspectorPanel, SimMeshInput,
+    SimMeshOutput, StudioState, execute_fea_solve, execute_sim_mesh, extract_face_boundary_box,
 };
 use crate::error::AppError;
 
@@ -26,10 +23,20 @@ impl StudioState {
     /// # Errors
     ///
     /// Returns [`AppError`] if no evaluated solid exists or evaluation fails.
-    pub(crate) fn prepare_fea_solve_input(
+    pub(crate) fn prepare_fea_solve_input_stamped(
         &mut self,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<FeaSolveInput, AppError> {
+    ) -> Result<(FeaSolveInput, ComputeRevisionStamp), AppError> {
+        let cancel_requested = self
+            .sim_setup
+            .active_cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
+        if self.sim_setup.is_solving && !cancel_requested {
+            return Err(AppError::Render(
+                "an FEA mesh or solve job is already running".to_string(),
+            ));
+        }
         if self.last_eval.is_none() {
             if !self.history.doc.features().is_empty() {
                 let _ = self.evaluate_and_sync_scene()?;
@@ -57,15 +64,25 @@ impl StudioState {
         let fixed_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.fixed_set);
         let load_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.load_set);
 
-        Ok(FeaSolveInput {
-            eval,
-            target_bid,
-            scene_bbox,
-            fixed_face_box,
-            load_face_box,
-            setup: self.sim_setup.clone(),
-            cancel,
-        })
+        let stamp = self.next_compute_stamp();
+        let study_label = self.sim_setup.study_kind.label();
+        self.sim_setup.is_solving = true;
+        self.sim_setup.active_job_id = stamp.job_id;
+        self.sim_setup.active_cancel = cancel.clone();
+        self.toast = Some((false, format!("Running {study_label} FEA (CPU FP64)...")));
+
+        Ok((
+            FeaSolveInput {
+                eval,
+                target_bid,
+                scene_bbox,
+                fixed_face_box,
+                load_face_box,
+                setup: self.sim_setup.clone(),
+                cancel,
+            },
+            stamp,
+        ))
     }
 
     /// Cancels any in-flight asynchronous FEA solve by signalling its atomic cancellation token.
@@ -168,6 +185,49 @@ impl StudioState {
         self.inspector = InspectorPanel::SimSetup;
         self.bump_scene_revision();
         peak_metric
+    }
+
+    /// Applies a completed [`FeaSolveOutput`] only if `stamp` still owns `sim_setup.active_job_id`
+    /// and `(geometry_revision, doc_hash)` have not changed (`scene_revision` changes stay valid).
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result<bool, AppError>` for uniform compute-commit handling.
+    pub(crate) fn try_apply_fea_solve_output(
+        &mut self,
+        output: FeaSolveOutput,
+        stamp: ComputeRevisionStamp,
+    ) -> Result<bool, AppError> {
+        if self.sim_setup.active_job_id != stamp.job_id {
+            return Ok(false);
+        }
+        if !self.is_compute_stamp_current(stamp) {
+            self.sim_setup.is_solving = false;
+            self.sim_setup.active_cancel = None;
+            self.toast = Some((
+                false,
+                "Discarded stale FEA result (document changed)".to_string(),
+            ));
+            return Ok(false);
+        }
+        let _ = self.apply_fea_solve_output(output);
+        Ok(true)
+    }
+
+    /// Clears active FEA busy/cancel state and records `err` only if `stamp.job_id` still owns
+    /// `sim_setup.active_job_id`.
+    pub(crate) fn fail_fea_job_if_active(
+        &mut self,
+        stamp: ComputeRevisionStamp,
+        err: &str,
+    ) -> bool {
+        if self.sim_setup.active_job_id != stamp.job_id {
+            return false;
+        }
+        self.sim_setup.is_solving = false;
+        self.sim_setup.active_cancel = None;
+        self.toast = Some((true, err.to_string()));
+        true
     }
 
     /// Synchronizes `self.scene.fea_post` and re-maps `SceneBody.vertex_scalars` and
@@ -302,9 +362,14 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if no evaluated solid exists, tet meshing fails, or the FEA solver fails.
     pub fn run_live_fea(&mut self) -> Result<f32, AppError> {
-        let input = self.prepare_fea_solve_input(None)?;
-        let output = execute_fea_solve(input)?;
-        Ok(self.apply_fea_solve_output(output))
+        let (input, stamp) = self.prepare_fea_solve_input_stamped(None)?;
+        match execute_fea_solve(input) {
+            Ok(output) => Ok(self.apply_fea_solve_output(output)),
+            Err(err) => {
+                let _ = self.fail_fea_job_if_active(stamp, &err.to_string());
+                Err(err)
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -368,60 +433,130 @@ impl StudioState {
         self.bump_sketch_revision();
     }
 
-    /// Generates a live tetrahedral FEA mesh on the active solid using `self.sim_setup.element_order`
-    /// and reports `(node_count, element_count)`.
+    /// Prepares a self-contained `Send + 'static` [`SimMeshInput`] snapshot for synchronous or
+    /// background tetrahedral meshing and claims `sim_setup.is_solving` under a fresh [`ComputeRevisionStamp`].
     ///
     /// # Errors
     ///
-    /// Returns [`AppError`] if evaluation or tetrahedral meshing fails.
-    pub fn sim_generate_mesh(&mut self) -> Result<(usize, usize), AppError> {
+    /// Returns [`AppError`] if an FEA job is already active, evaluation fails, or no solid exists.
+    pub(crate) fn prepare_sim_mesh_input(
+        &mut self,
+    ) -> Result<(SimMeshInput, ComputeRevisionStamp), AppError> {
+        let cancel_requested = self
+            .sim_setup
+            .active_cancel
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
+        if self.sim_setup.is_solving && !cancel_requested {
+            return Err(AppError::Render(
+                "an FEA mesh or solve job is already running".to_string(),
+            ));
+        }
         if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
             let _ = self.evaluate_and_sync_scene()?;
         }
         let eval = self
             .last_eval
             .as_ref()
-            .ok_or_else(|| AppError::Render("no evaluated solid available to mesh".to_string()))?;
+            .ok_or_else(|| AppError::Render("no evaluated solid available to mesh".to_string()))?
+            .clone();
         let target_bid = self.active_body_id();
-        let body_state = eval
+        if eval
             .bodies
             .get(&target_bid)
             .or_else(|| eval.bodies.values().next())
-            .ok_or_else(|| AppError::Render("no solid body in evaluation to mesh".to_string()))?;
+            .is_none()
+        {
+            return Err(AppError::Render(
+                "no solid body in evaluation to mesh".to_string(),
+            ));
+        }
 
-        let (bmin, bmax) = self
+        let scene_bbox = self
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-        let max_ext = (bmax[0] - bmin[0])
-            .max(bmax[1] - bmin[1])
-            .max(bmax[2] - bmin[2])
-            .max(1.0);
-        let target_edge_mm = (max_ext / 4.0).clamp(4.0, 20.0);
+        let element_order = self.sim_setup.element_order;
+        let stamp = self.next_compute_stamp();
+        self.sim_setup.is_solving = true;
+        self.sim_setup.active_job_id = stamp.job_id;
+        self.sim_setup.active_cancel = None;
+        self.toast = Some((false, "Generating tetrahedral FEA mesh...".to_string()));
 
-        let tet_mesh = generate_tet_mesh_from_solid(
-            &body_state.solid.model,
-            body_state.solid.solid,
-            target_edge_mm,
-            self.sim_setup.element_order,
-        )
-        .map_err(|e| AppError::Render(format!("tet mesh generation failed: {e}")))?;
+        Ok((
+            SimMeshInput {
+                eval,
+                target_bid,
+                scene_bbox,
+                element_order,
+            },
+            stamp,
+        ))
+    }
 
-        let nodes = tet_mesh.nodes.len();
-        let elems = tet_mesh.elements.len();
-        let order_tag = match self.sim_setup.element_order {
-            ElementOrder::Tet4 => "Tet4",
-            ElementOrder::Tet10Straight => "Tet10",
-            ElementOrder::Tet10Curved => "Tet10Curved",
-        };
+    /// Applies a completed [`SimMeshOutput`] onto `self`, clearing `sim_setup.is_solving`
+    /// and returning `(node_count, element_count)`.
+    pub(crate) fn apply_sim_mesh_output(&mut self, output: SimMeshOutput) -> (usize, usize) {
+        self.sim_setup.is_solving = false;
+        self.sim_setup.active_cancel = None;
         self.update_sim_overlay_arrows();
-        self.sketch_dof_label = format!("Mesh ({order_tag}): {nodes} nodes · {elems} elements");
+        self.sketch_dof_label = format!(
+            "Mesh ({}): {} nodes · {} elements",
+            output.order_tag, output.node_count, output.element_count
+        );
         self.toast = Some((
             false,
-            format!("Generated {order_tag} mesh: {nodes} nodes, {elems} elements"),
+            format!(
+                "Generated {} mesh: {} nodes, {} elements",
+                output.order_tag, output.node_count, output.element_count
+            ),
         ));
         self.bump_sketch_revision();
-        Ok((nodes, elems))
+        (output.node_count, output.element_count)
+    }
+
+    /// Applies a completed [`SimMeshOutput`] only if `stamp` still owns `sim_setup.active_job_id`
+    /// and `(geometry_revision, doc_hash)` have not changed (`scene_revision` changes stay valid).
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result<bool, AppError>` for uniform compute-commit handling.
+    pub(crate) fn try_apply_sim_mesh_output(
+        &mut self,
+        output: SimMeshOutput,
+        stamp: ComputeRevisionStamp,
+    ) -> Result<bool, AppError> {
+        if self.sim_setup.active_job_id != stamp.job_id {
+            return Ok(false);
+        }
+        if !self.is_compute_stamp_current(stamp) {
+            self.sim_setup.is_solving = false;
+            self.sim_setup.active_cancel = None;
+            self.toast = Some((
+                false,
+                "Discarded stale FEA mesh result (document changed)".to_string(),
+            ));
+            return Ok(false);
+        }
+        let _ = self.apply_sim_mesh_output(output);
+        Ok(true)
+    }
+
+    /// Generates a live tetrahedral FEA mesh on the active solid using `self.sim_setup.element_order`
+    /// and reports `(node_count, element_count)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if an FEA job is already active, evaluation fails, or tetrahedral meshing fails.
+    pub fn sim_generate_mesh(&mut self) -> Result<(usize, usize), AppError> {
+        let (input, stamp) = self.prepare_sim_mesh_input()?;
+        match execute_sim_mesh(input) {
+            Ok(output) => Ok(self.apply_sim_mesh_output(output)),
+            Err(err) => {
+                let _ = self.fail_fea_job_if_active(stamp, &err.to_string());
+                Err(err)
+            }
+        }
     }
 
     /// Populates 3D world-space green support markers and red force arrows for `self.sim_setup`.

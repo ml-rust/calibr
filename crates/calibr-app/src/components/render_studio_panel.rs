@@ -478,15 +478,15 @@ fn dispatch_path_trace(
     bridge: CopyValue<SharedViewportBridge>,
     output_path: Option<String>,
 ) {
-    let input = {
+    let (input, stamp) = {
         let mut app = state.write();
         if app.render_studio.running {
             return;
         }
-        match app.prepare_render_job_input(output_path) {
-            Ok(input) => {
+        match app.prepare_render_job_input_stamped(output_path) {
+            Ok(pair) => {
                 sync_bridge(&bridge.read(), &app);
-                input
+                pair
             }
             Err(err) => {
                 app.fail_render_job(err);
@@ -500,7 +500,7 @@ fn dispatch_path_trace(
         Ok(rt) => rt,
         Err(err) => {
             let mut app = state.write();
-            app.fail_render_job(format!("{err}"));
+            let _ = app.fail_render_job_if_active(stamp, &format!("{err}"));
             sync_bridge(&bridge.read(), &app);
             return;
         }
@@ -515,10 +515,19 @@ fn dispatch_path_trace(
         let res = rx.await;
         let mut app = state.write();
         match res {
-            Ok(Ok(output)) => app.apply_render_job_output(output),
-            Ok(Err(err)) => app.fail_render_job(err),
+            Ok(Ok(output)) => {
+                if let Err(err) = app.try_apply_render_job_output(output, stamp) {
+                    let _ = app.fail_render_job_if_active(stamp, &format!("{err}"));
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = app.fail_render_job_if_active(stamp, &err);
+            }
             Err(_) => {
-                app.fail_render_job("path-trace render worker terminated unexpectedly".to_string());
+                let _ = app.fail_render_job_if_active(
+                    stamp,
+                    "path-trace render worker terminated unexpectedly",
+                );
             }
         }
         sync_bridge(&bridge.read(), &app);

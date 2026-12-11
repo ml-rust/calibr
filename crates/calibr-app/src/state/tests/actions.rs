@@ -1210,3 +1210,273 @@ fn read_only_playbook_tool_guard_prevents_mutating_block_on()
     assert!(ok.is_ok(), "read-only tool failed: {ok:?}");
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn offloaded_compute_does_not_block_concurrent_lightweight_live_actions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+
+    use crate::state::{PreparedLiveAction, execute_compute_job};
+
+    let bus = Arc::new(ActivityBus::new());
+    let (controller, mut rx) = LiveStudioController::channel();
+
+    let mut initial_state = StudioState::blank();
+    initial_state.activity_bus = Arc::clone(&bus);
+    initial_state.automation_enabled = true;
+    initial_state.live_controller = Some(controller.clone());
+    initial_state.open_sample("mounting-bracket")?;
+    initial_state.dispatch_action(&StudioAction::RenderStudioSetQuality {
+        preset: "studio".to_owned(),
+    })?;
+    let initial_theme = initial_state.theme;
+    initial_state.sync_automation();
+
+    let live_state = Arc::new(tokio::sync::Mutex::new(initial_state));
+    let pump_state = Arc::clone(&live_state);
+    let pump_handle = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let prep = {
+                let mut st = pump_state.lock().await;
+                st.prepare_live_action(&env.action)
+            };
+            match prep {
+                PreparedLiveAction::Immediate(reply) => {
+                    let _ = env.reply_tx.send(*reply);
+                }
+                PreparedLiveAction::Offloaded(job) => {
+                    let failure_handle = job.failure_handle();
+                    let (tx, job_rx) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(execute_compute_job(*job));
+                    });
+                    let commit_state = Arc::clone(&pump_state);
+                    tokio::spawn(async move {
+                        let reply = match job_rx.await {
+                            Ok(outcome) => {
+                                let mut st = commit_state.lock().await;
+                                st.apply_compute_result(outcome)
+                                    .map_err(|err| err.to_string())
+                            }
+                            Err(_) => {
+                                let msg = "background compute worker dropped".to_owned();
+                                let mut st = commit_state.lock().await;
+                                let _ = st.fail_compute_job_if_active(failure_handle, &msg);
+                                Err(msg)
+                            }
+                        };
+                        let _ = env.reply_tx.send(reply);
+                    });
+                }
+            }
+        }
+    });
+
+    let heavy_ctrl = controller.clone();
+    let heavy_task = tokio::spawn(async move {
+        heavy_ctrl
+            .dispatch(StudioAction::RenderStudioRun { output_path: None })
+            .await
+    });
+
+    // Let the pump dequeue and offload RenderStudioRun onto spawn_blocking.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let cam_t0 = Instant::now();
+    let cam_res = controller
+        .dispatch(StudioAction::ViewCamera {
+            eye: [120.0, -90.0, 75.0],
+            target: [0.0, 0.0, 0.0],
+        })
+        .await?;
+    let cam_elapsed = cam_t0.elapsed();
+    assert!(cam_res.ok);
+    assert!(
+        cam_elapsed < Duration::from_millis(50),
+        "ViewCamera blocked behind RenderStudioRun ({cam_elapsed:?})"
+    );
+
+    let theme_t0 = Instant::now();
+    let theme_res = controller.dispatch(StudioAction::ThemeToggle).await?;
+    let theme_elapsed = theme_t0.elapsed();
+    assert!(theme_res.ok);
+    assert!(
+        theme_elapsed < Duration::from_millis(50),
+        "ThemeToggle blocked behind RenderStudioRun ({theme_elapsed:?})"
+    );
+
+    let heavy_res = heavy_task.await??;
+    assert!(heavy_res.ok);
+    {
+        let st = live_state.lock().await;
+        assert_ne!(st.theme, initial_theme);
+        assert!(st.render_studio.last_frame_rgba.is_some());
+        assert!(!st.render_studio.running);
+    }
+
+    drop(controller);
+    pump_handle.abort();
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stale_compute_result_is_discarded_after_geometry_edit_but_kept_after_camera_orbit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::render_studio::{RenderQualityPreset, execute_path_trace_render};
+    use crate::state::compute::ComputeJobOutcome;
+    use crate::state::{execute_fea_solve, execute_sim_mesh};
+
+    let mut state = StudioState::default();
+    state.open_sample("fea-l-bracket")?;
+
+    // 1. Camera orbit (scene_revision only) MUST NOT invalidate an in-flight FEA job.
+    let (fea_in1, fea_stamp1) = state.prepare_fea_solve_input_stamped(None)?;
+    let fea_out1 = execute_fea_solve(fea_in1)?;
+    let prev_scene_rev = state.scene_revision;
+    let prev_geom_rev = state.geometry_revision;
+    state.orbit_by(24.0, -10.0);
+    assert!(state.scene_revision > prev_scene_rev);
+    assert_eq!(state.geometry_revision, prev_geom_rev);
+    assert!(state.try_apply_fea_solve_output(fea_out1, fea_stamp1)?);
+    assert!(!state.sim_setup.is_solving);
+    assert!(state.sim_setup.last_fea_result.is_some());
+    let preserved_min_fos = state.sim_setup.min_fos;
+    let preserved_fea_ptr = state.sim_setup.last_fea_result.as_ref().map(Arc::as_ptr);
+
+    // 2. Geometry mutation (ParamSet -> geometry_revision) MUST discard stale FEA and keep prior result.
+    let (fea_in2, fea_stamp2) = state.prepare_fea_solve_input_stamped(None)?;
+    let fea_out2 = execute_fea_solve(fea_in2)?;
+    state.dispatch_action(&StudioAction::ParamSet {
+        name: "arm_x".to_owned(),
+        value: "90 mm".to_owned(),
+    })?;
+    assert!(state.geometry_revision > fea_stamp2.geometry_revision);
+    assert!(!state.try_apply_fea_solve_output(fea_out2, fea_stamp2)?);
+    assert!(!state.sim_setup.is_solving);
+    assert!(state.sim_setup.active_cancel.is_none());
+    assert_eq!(state.sim_setup.min_fos, preserved_min_fos);
+    assert_eq!(
+        state.sim_setup.last_fea_result.as_ref().map(Arc::as_ptr),
+        preserved_fea_ptr
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(_, msg)| msg.contains("Discarded stale")),
+        "expected stale discard toast, got {:?}",
+        state.toast
+    );
+
+    // 3. RenderStudio: camera orbit keeps result; geometry edit discards & rejects via apply_compute_result.
+    state.render_studio.preset = RenderQualityPreset::Draft;
+    let (r_in1, r_stamp1) = state.prepare_render_job_input_stamped(None)?;
+    let r_out1 = execute_path_trace_render(r_in1)?;
+    state.orbit_by(-15.0, 8.0);
+    assert!(state.try_apply_render_job_output(r_out1, r_stamp1)?);
+    let preserved_frame = state.render_studio.last_frame_rgba.clone();
+    assert!(preserved_frame.is_some());
+
+    let (r_in2, r_stamp2) = state.prepare_render_job_input_stamped(None)?;
+    let r_out2 = execute_path_trace_render(r_in2)?;
+    state.dispatch_action(&StudioAction::ParamSet {
+        name: "arm_x".to_owned(),
+        value: "75 mm".to_owned(),
+    })?;
+    let stale_err = state.apply_compute_result(ComputeJobOutcome::RenderStudioRun {
+        stamp: r_stamp2,
+        result: Ok(r_out2),
+    });
+    assert!(
+        stale_err.is_err(),
+        "expected stale RenderStudioRun commit error"
+    );
+    assert!(!state.render_studio.running);
+    assert!(state.render_studio.cancel_token.is_none());
+    assert_eq!(state.render_studio.last_frame_rgba, preserved_frame);
+
+    // 4. SimGenerateMesh: geometry edit discards stale mesh output and clears is_solving.
+    let (m_in, m_stamp) = state.prepare_sim_mesh_input()?;
+    let m_out = execute_sim_mesh(m_in)?;
+    state.dispatch_action(&StudioAction::ParamSet {
+        name: "arm_x".to_owned(),
+        value: "80 mm".to_owned(),
+    })?;
+    assert!(!state.try_apply_sim_mesh_output(m_out, m_stamp)?);
+    assert!(!state.sim_setup.is_solving);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn superseded_job_id_late_arrival_preserves_active_job_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::render_studio::execute_path_trace_render;
+
+    let mut state = StudioState::default();
+    state.open_sample("fea-l-bracket")?;
+
+    // 1. FEA: start job 1, cancel + supersede with job 2, feed job 1 failure late.
+    let fea_c1 = Arc::new(AtomicBool::new(false));
+    let (_fea_in1, fea_stamp1) = state.prepare_fea_solve_input_stamped(Some(fea_c1))?;
+    state.cancel_active_fea();
+    let fea_c2 = Arc::new(AtomicBool::new(false));
+    let (_fea_in2, fea_stamp2) = state.prepare_fea_solve_input_stamped(Some(fea_c2))?;
+    assert!(fea_stamp2.job_id > fea_stamp1.job_id);
+    assert!(!state.fail_fea_job_if_active(fea_stamp1, "late fea cancel"));
+    assert!(state.sim_setup.is_solving);
+    assert_eq!(state.sim_setup.active_job_id, fea_stamp2.job_id);
+    assert!(
+        state
+            .sim_setup
+            .active_cancel
+            .as_ref()
+            .is_some_and(|c| !c.load(Ordering::Relaxed))
+    );
+    // Clean up FEA job 2 before testing RenderStudio and DesignStudy.
+    assert!(state.fail_fea_job_if_active(fea_stamp2, "done"));
+    assert!(!state.sim_setup.is_solving);
+
+    // 2. RenderStudio: start job 1, cancel + supersede with job 2, feed job 1 output late.
+    let (r_in1, r_stamp1) = state.prepare_render_job_input_stamped(None)?;
+    state.cancel_render_job();
+    let (_r_in2, r_stamp2) = state.prepare_render_job_input_stamped(None)?;
+    assert!(r_stamp2.job_id > r_stamp1.job_id);
+    let r_out1 = execute_path_trace_render(r_in1)?;
+    assert!(!state.try_apply_render_job_output(r_out1, r_stamp1)?);
+    assert!(!state.fail_render_job_if_active(r_stamp1, "late render err"));
+    assert!(state.render_studio.running);
+    assert_eq!(state.render_studio.active_job_id, r_stamp2.job_id);
+    assert!(
+        state
+            .render_studio
+            .cancel_token
+            .as_ref()
+            .is_some_and(|c| !c.load(Ordering::Relaxed))
+    );
+
+    // 3. DesignStudy: start job 1, cancel + supersede with job 2, feed job 1 failure late.
+    state.seed_design_study_variables();
+    let ds_c1 = Arc::new(AtomicBool::new(false));
+    let (_ds_in1, ds_stamp1) = state.prepare_design_study_input_stamped(Some(ds_c1))?;
+    state.cancel_design_study();
+    let ds_c2 = Arc::new(AtomicBool::new(false));
+    let (_ds_in2, ds_stamp2) = state.prepare_design_study_input_stamped(Some(ds_c2))?;
+    assert!(ds_stamp2.job_id > ds_stamp1.job_id);
+    assert!(!state.fail_design_study_if_active(ds_stamp1, "late study err"));
+    assert!(state.design_study.running);
+    assert_eq!(state.design_study.active_job_id, ds_stamp2.job_id);
+    assert!(
+        state
+            .design_study
+            .cancel_token
+            .as_ref()
+            .is_some_and(|c| !c.load(Ordering::Relaxed))
+    );
+
+    Ok(())
+}

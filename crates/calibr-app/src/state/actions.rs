@@ -244,7 +244,7 @@ fn norm3(v: [f64; 3]) -> f64 {
 }
 
 impl StudioState {
-    fn confine_external_output_path(
+    pub(super) fn confine_external_output_path(
         &self,
         raw_path: &str,
         actor: ActorKind,
@@ -1589,10 +1589,16 @@ impl StudioState {
                 if self.design_study.variables.is_empty() {
                     self.refresh_design_study_variables();
                 }
-                let input = self
-                    .prepare_design_study_input(None)
+                let (input, stamp) = self
+                    .prepare_design_study_input_stamped(None)
                     .map_err(AppError::Render)?;
-                let result = execute_design_study(input).map_err(AppError::Render)?;
+                let result = match execute_design_study(input) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = self.fail_design_study_if_active(stamp, &err);
+                        return Err(AppError::Render(err));
+                    }
+                };
                 let eval_count = result.total_evaluations;
                 let pareto_count = result.pareto_front.len();
                 let infeasible_count = result.infeasible_geometry_count;
@@ -1731,13 +1737,13 @@ impl StudioState {
                     ),
                     None => None,
                 };
-                let input = self
-                    .prepare_render_job_input(confined_output)
+                let (input, stamp) = self
+                    .prepare_render_job_input_stamped(confined_output)
                     .map_err(AppError::Render)?;
                 let output = match execute_path_trace_render(input) {
                     Ok(out) => out,
                     Err(err) => {
-                        self.fail_render_job(err.clone());
+                        let _ = self.fail_render_job_if_active(stamp, &err);
                         return Err(AppError::Render(err));
                     }
                 };

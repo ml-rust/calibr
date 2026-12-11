@@ -503,27 +503,15 @@ fn results_section(
 #[cfg(not(target_arch = "wasm32"))]
 fn dispatch_design_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
     let cancel = Arc::new(AtomicBool::new(false));
-    let input = {
+    let (input, stamp) = {
         let mut app = state.write();
         if app.design_study.running {
             return;
         }
-        match app.prepare_design_study_input(Some(Arc::clone(&cancel))) {
-            Ok(input) => {
-                let method_label = app.design_study.method.label();
-                let mode_tag = if input.sim_setup.is_some() {
-                    "CAD+FEA"
-                } else {
-                    "Geometry"
-                };
-                app.design_study.running = true;
-                app.design_study.cancel_token = Some(cancel);
-                app.design_study.error = None;
-                let msg = format!("Running {method_label} ({mode_tag})...");
-                app.design_study.status = Some(msg.clone());
-                app.toast = Some((false, msg));
+        match app.prepare_design_study_input_stamped(Some(cancel)) {
+            Ok(pair) => {
                 sync_bridge(&bridge.read(), &app);
-                input
+                pair
             }
             Err(err) => {
                 app.design_study.cancel_token = None;
@@ -539,11 +527,7 @@ fn dispatch_design_study(mut state: Signal<StudioState>, bridge: CopyValue<Share
         Ok(rt) => rt,
         Err(err) => {
             let mut app = state.write();
-            app.design_study.running = false;
-            app.design_study.cancel_token = None;
-            let msg = format!("{err}");
-            app.design_study.error = Some(msg.clone());
-            app.toast = Some((true, msg));
+            let _ = app.fail_design_study_if_active(stamp, &format!("{err}"));
             sync_bridge(&bridge.read(), &app);
             return;
         }
@@ -559,22 +543,18 @@ fn dispatch_design_study(mut state: Signal<StudioState>, bridge: CopyValue<Share
         let mut app = state.write();
         match res {
             Ok(Ok(study_result)) => {
-                app.apply_design_study_result(study_result);
+                if let Err(err) = app.try_apply_design_study_result(study_result, stamp) {
+                    let _ = app.fail_design_study_if_active(stamp, &format!("{err}"));
+                }
             }
             Ok(Err(err)) => {
-                app.design_study.running = false;
-                app.design_study.cancel_token = None;
-                app.design_study.status = None;
-                app.design_study.error = Some(err.clone());
-                app.toast = Some((true, err));
+                let _ = app.fail_design_study_if_active(stamp, &err);
             }
             Err(_) => {
-                app.design_study.running = false;
-                app.design_study.cancel_token = None;
-                app.design_study.status = None;
-                let msg = "design study worker terminated unexpectedly".to_string();
-                app.design_study.error = Some(msg.clone());
-                app.toast = Some((true, msg));
+                let _ = app.fail_design_study_if_active(
+                    stamp,
+                    "design study worker terminated unexpectedly",
+                );
             }
         }
         sync_bridge(&bridge.read(), &app);

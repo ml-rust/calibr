@@ -291,6 +291,7 @@ pub struct StudioState {
     pub(crate) bvh_build_count: u64,
     pub(crate) mesh_rebuild_count: u64,
     pub(crate) mass_props_cache: Option<MassPropsCache>,
+    pub(crate) next_compute_job_id: u64,
 }
 
 impl Default for StudioState {
@@ -439,6 +440,7 @@ impl Default for StudioState {
             bvh_build_count: 0,
             mesh_rebuild_count: 0,
             mass_props_cache: None,
+            next_compute_job_id: 0,
         }
     }
 }

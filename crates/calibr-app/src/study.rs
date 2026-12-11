@@ -16,8 +16,9 @@ use calibr_study::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::error::AppError;
 use crate::state::{
-    InspectorPanel, SimSetupState, StudioState, build_bcs_and_loads_for_mesh,
+    ComputeRevisionStamp, InspectorPanel, SimSetupState, StudioState, build_bcs_and_loads_for_mesh,
     extract_face_boundary_box,
 };
 
@@ -80,6 +81,9 @@ pub struct DesignStudyState {
     /// Cooperative cancellation token for the active background design study.
     #[serde(skip)]
     pub cancel_token: Option<Arc<AtomicBool>>,
+    /// Runtime-only job identifier of the currently active background design study.
+    #[serde(skip)]
+    pub active_job_id: u64,
     /// Informational status message displayed in the inspector.
     pub status: Option<String>,
     /// Diagnostic error message from the most recent failed or cancelled study.
@@ -120,6 +124,7 @@ impl Default for DesignStudyState {
             include_fea: true,
             running: false,
             cancel_token: None,
+            active_job_id: 0,
             status: None,
             error: None,
             result: None,
@@ -441,14 +446,19 @@ impl StudioState {
     /// # Errors
     ///
     /// Returns an error string if the study specification fails validation.
-    pub fn prepare_design_study_input(
+    pub fn prepare_design_study_input_stamped(
         &mut self,
         cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<DesignStudyInput, String> {
-        self.ensure_history_seeded();
-        if !self.design_study.running {
-            self.design_study.cancel_token = None;
+    ) -> Result<(DesignStudyInput, ComputeRevisionStamp), String> {
+        let cancel_requested = self
+            .design_study
+            .cancel_token
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
+        if self.design_study.running && !cancel_requested {
+            return Err("a design study is already running".to_string());
         }
+        self.ensure_history_seeded();
         if self.design_study.variables.is_empty() {
             self.seed_design_study_variables();
         }
@@ -468,17 +478,48 @@ impl StudioState {
         let fixed_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.fixed_set);
         let load_face_box = extract_face_boundary_box(&self.scene, &self.sim_setup.load_set);
 
-        Ok(DesignStudyInput {
-            spec,
-            doc: self.history.doc.clone(),
-            config_id: self.active_config_id,
-            sketches,
-            sim_setup,
-            scene_bbox,
-            fixed_face_box,
-            load_face_box,
-            cancel,
-        })
+        let stamp = self.next_compute_stamp();
+        let method_label = self.design_study.method.label();
+        let mode_tag = if sim_setup.is_some() {
+            "CAD+FEA"
+        } else {
+            "Geometry"
+        };
+        let msg = format!("Running {method_label} ({mode_tag})...");
+        self.design_study.running = true;
+        self.design_study.active_job_id = stamp.job_id;
+        self.design_study.cancel_token = cancel.clone();
+        self.design_study.error = None;
+        self.design_study.status = Some(msg.clone());
+        self.toast = Some((false, msg));
+
+        Ok((
+            DesignStudyInput {
+                spec,
+                doc: self.history.doc.clone(),
+                config_id: self.active_config_id,
+                sketches,
+                sim_setup,
+                scene_bbox,
+                fixed_face_box,
+                load_face_box,
+                cancel,
+            },
+            stamp,
+        ))
+    }
+
+    /// Prepares a `Send + 'static` [`DesignStudyInput`] snapshot for synchronous or async execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if a study is already running or the specification fails validation.
+    pub fn prepare_design_study_input(
+        &mut self,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<DesignStudyInput, String> {
+        self.prepare_design_study_input_stamped(cancel)
+            .map(|(input, _)| input)
     }
 
     /// Signals cooperative cancellation for an in-flight asynchronous design study.
@@ -505,6 +546,46 @@ impl StudioState {
         self.toast = Some((false, msg));
         self.inspector = InspectorPanel::DesignStudy;
         self.bump_scene_revision();
+    }
+
+    /// Commits a completed [`StudyResult`] only if `stamp` still owns `design_study.active_job_id`
+    /// and `(geometry_revision, doc_hash)` have not changed (`scene_revision` changes stay valid).
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result<bool, AppError>` for uniform compute-commit handling.
+    pub fn try_apply_design_study_result(
+        &mut self,
+        result: StudyResult,
+        stamp: ComputeRevisionStamp,
+    ) -> Result<bool, AppError> {
+        if self.design_study.active_job_id != stamp.job_id {
+            return Ok(false);
+        }
+        if !self.is_compute_stamp_current(stamp) {
+            let msg = "Discarded stale design study result (document changed)".to_string();
+            self.design_study.running = false;
+            self.design_study.cancel_token = None;
+            self.design_study.status = Some(msg.clone());
+            self.toast = Some((false, msg));
+            return Ok(false);
+        }
+        self.apply_design_study_result(result);
+        Ok(true)
+    }
+
+    /// Clears active study busy/cancel state and records `err` only if `stamp.job_id` still owns
+    /// `design_study.active_job_id`.
+    pub fn fail_design_study_if_active(&mut self, stamp: ComputeRevisionStamp, err: &str) -> bool {
+        if self.design_study.active_job_id != stamp.job_id {
+            return false;
+        }
+        self.design_study.running = false;
+        self.design_study.cancel_token = None;
+        self.design_study.status = None;
+        self.design_study.error = Some(err.to_string());
+        self.toast = Some((true, err.to_string()));
+        true
     }
 
     /// Applies the selected candidate from `self.design_study.result` to `self.history.doc`

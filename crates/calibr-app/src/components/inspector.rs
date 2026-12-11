@@ -803,11 +803,7 @@ pub fn Inspector() -> Element {
                                     class: "secondary-btn",
                                     disabled: sim_setup.is_solving,
                                     onclick: move |_| {
-                                        let mut app = state.write();
-                                        if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                        sync_bridge(&bridge.read(), &app);
+                                        dispatch_sim_mesh(state, bridge);
                                     },
                                     "Mesh"
                                 }
@@ -1512,24 +1508,19 @@ pub fn Inspector() -> Element {
     }
 }
 
-/// Dispatches an FP64 structural FEA study asynchronously on the shared Tokio blocking pool
-/// with live atomic cancellation so the Dioxus UI thread never freezes.
+/// Dispatches tetrahedral FEA meshing asynchronously on `shared_axp_tokio_rt()` so the
+/// Dioxus UI thread remains responsive.
 #[cfg(not(target_arch = "wasm32"))]
-fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let input = {
+fn dispatch_sim_mesh(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
+    let (input, stamp) = {
         let mut app = state.write();
         if app.sim_setup.is_solving {
             return;
         }
-        match app.prepare_fea_solve_input(Some(Arc::clone(&cancel))) {
-            Ok(input) => {
-                let study_label = app.sim_setup.study_kind.label();
-                app.sim_setup.is_solving = true;
-                app.sim_setup.active_cancel = Some(cancel);
-                app.toast = Some((false, format!("Running {study_label} FEA (CPU FP64)...")));
+        match app.prepare_sim_mesh_input() {
+            Ok(pair) => {
                 sync_bridge(&bridge.read(), &app);
-                input
+                pair
             }
             Err(err) => {
                 app.toast = Some((true, format!("{err}")));
@@ -1543,9 +1534,75 @@ fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedVi
         Ok(rt) => rt,
         Err(err) => {
             let mut app = state.write();
-            app.sim_setup.is_solving = false;
-            app.sim_setup.active_cancel = None;
-            app.toast = Some((true, format!("{err}")));
+            let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
+            sync_bridge(&bridge.read(), &app);
+            return;
+        }
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn_blocking(move || {
+        let _ = tx.send(crate::state::execute_sim_mesh(input));
+    });
+
+    dioxus_native::prelude::spawn(async move {
+        let res = rx.await;
+        let mut app = state.write();
+        match res {
+            Ok(Ok(output)) => {
+                if let Err(err) = app.try_apply_sim_mesh_output(output, stamp) {
+                    let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
+            }
+            Err(_) => {
+                let _ =
+                    app.fail_fea_job_if_active(stamp, "tet mesh worker terminated unexpectedly");
+            }
+        }
+        sync_bridge(&bridge.read(), &app);
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn dispatch_sim_mesh(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
+    let mut app = state.write();
+    if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {
+        app.toast = Some((true, format!("{err}")));
+    }
+    sync_bridge(&bridge.read(), &app);
+}
+
+/// Dispatches an FP64 structural FEA study asynchronously on the shared Tokio blocking pool
+/// with live atomic cancellation so the Dioxus UI thread never freezes.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedViewportBridge>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (input, stamp) = {
+        let mut app = state.write();
+        if app.sim_setup.is_solving {
+            return;
+        }
+        match app.prepare_fea_solve_input_stamped(Some(cancel)) {
+            Ok(pair) => {
+                sync_bridge(&bridge.read(), &app);
+                pair
+            }
+            Err(err) => {
+                app.toast = Some((true, format!("{err}")));
+                sync_bridge(&bridge.read(), &app);
+                return;
+            }
+        }
+    };
+
+    let rt = match crate::state::shared_axp_tokio_rt() {
+        Ok(rt) => rt,
+        Err(err) => {
+            let mut app = state.write();
+            let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
             sync_bridge(&bridge.read(), &app);
             return;
         }
@@ -1561,16 +1618,15 @@ fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedVi
         let mut app = state.write();
         match res {
             Ok(Ok(output)) => {
-                let _ = app.apply_fea_solve_output(output);
+                if let Err(err) = app.try_apply_fea_solve_output(output, stamp) {
+                    let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
+                }
             }
             Ok(Err(err)) => {
-                app.sim_setup.is_solving = false;
-                app.sim_setup.active_cancel = None;
-                app.toast = Some((true, format!("{err}")));
+                let _ = app.fail_fea_job_if_active(stamp, &format!("{err}"));
             }
             Err(_) => {
-                app.sim_setup.is_solving = false;
-                app.sim_setup.active_cancel = None;
+                let _ = app.fail_fea_job_if_active(stamp, "FEA worker terminated unexpectedly");
             }
         }
         sync_bridge(&bridge.read(), &app);

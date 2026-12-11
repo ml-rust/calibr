@@ -12,7 +12,8 @@ use calibr::view::{
 use matlr::{MaterialRegistry, PbrAppearance};
 use serde::{Deserialize, Serialize};
 
-use crate::state::{InspectorPanel, StudioState, WorkspaceMode};
+use crate::error::AppError;
+use crate::state::{ComputeRevisionStamp, InspectorPanel, StudioState, WorkspaceMode};
 
 /// Whether the opt-in `video-export` Cargo feature is enabled on this native target.
 pub const VIDEO_EXPORT_ENABLED: bool =
@@ -172,6 +173,9 @@ pub struct RenderStudioState {
     /// Cooperative cancellation token for the active background path-trace job.
     #[serde(skip)]
     pub cancel_token: Option<Arc<AtomicBool>>,
+    /// Runtime-only job identifier of the currently active background path-trace render.
+    #[serde(skip)]
+    pub active_job_id: u64,
     /// Filesystem path of the most recently exported PNG render, if any.
     pub last_output_path: Option<String>,
     /// Informational status readout displayed in the Render Studio panel.
@@ -215,6 +219,7 @@ impl Default for RenderStudioState {
             samples_completed: 0,
             target_samples: preset.target_samples(),
             cancel_token: None,
+            active_job_id: 0,
             last_output_path: None,
             status: None,
             error: None,
@@ -921,11 +926,16 @@ impl StudioState {
     /// # Errors
     ///
     /// Returns an error string if a render is already active or the camera is invalid.
-    pub fn prepare_render_job_input(
+    pub fn prepare_render_job_input_stamped(
         &mut self,
         output_path: Option<String>,
-    ) -> Result<RenderJobInput, String> {
-        if self.render_studio.running {
+    ) -> Result<(RenderJobInput, ComputeRevisionStamp), String> {
+        let cancel_requested = self
+            .render_studio
+            .cancel_token
+            .as_deref()
+            .is_some_and(|c| c.load(Ordering::Relaxed));
+        if self.render_studio.running && !cancel_requested {
             return Err("a path-trace render is already running".to_string());
         }
         if let Err(err) = self.scene.camera.validate() {
@@ -940,8 +950,10 @@ impl StudioState {
         let exposure = sanitize_exposure(self.render_studio.exposure);
         let hdri_rotation_rad = sanitize_hdri_rotation_rad(self.render_studio.hdri_rotation_deg);
 
+        let stamp = self.next_compute_stamp();
         let cancel = Arc::new(AtomicBool::new(false));
         self.render_studio.running = true;
+        self.render_studio.active_job_id = stamp.job_id;
         self.render_studio.samples_completed = 0;
         self.render_studio.target_samples = target_samples;
         self.render_studio.cancel_token = Some(Arc::clone(&cancel));
@@ -963,13 +975,30 @@ impl StudioState {
             environment: PathTraceEnv::SceneHdri,
         };
 
-        Ok(RenderJobInput {
-            scene: self.scene.clone(),
-            config,
-            target_samples,
-            output_path,
-            cancel: Some(cancel),
-        })
+        Ok((
+            RenderJobInput {
+                scene: self.scene.clone(),
+                config,
+                target_samples,
+                output_path,
+                cancel: Some(cancel),
+            },
+            stamp,
+        ))
+    }
+
+    /// Captures a self-contained [`RenderJobInput`] snapshot for synchronous or background path tracing
+    /// and arms the cooperative cancellation token on `self.render_studio`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if a render is already active or the camera is invalid.
+    pub fn prepare_render_job_input(
+        &mut self,
+        output_path: Option<String>,
+    ) -> Result<RenderJobInput, String> {
+        self.prepare_render_job_input_stamped(output_path)
+            .map(|(input, _)| input)
     }
 
     /// Signals cooperative cancellation to the active background path-trace job, if any.
@@ -992,6 +1021,16 @@ impl StudioState {
         self.render_studio.status = None;
         self.render_studio.error = Some(err.clone());
         self.toast = Some((true, err));
+    }
+
+    /// Clears active render busy/cancel state and records `err` only if `stamp.job_id` still owns
+    /// `render_studio.active_job_id`.
+    pub fn fail_render_job_if_active(&mut self, stamp: ComputeRevisionStamp, err: &str) -> bool {
+        if self.render_studio.active_job_id != stamp.job_id {
+            return false;
+        }
+        self.fail_render_job(err.to_string());
+        true
     }
 
     /// Commits a completed or cancelled [`RenderJobOutput`] back into `self.render_studio`.
@@ -1027,6 +1066,32 @@ impl StudioState {
         self.render_studio.status = Some(msg.clone());
         self.toast = Some((false, msg));
         self.bump_scene_revision();
+    }
+
+    /// Commits a completed [`RenderJobOutput`] only if `stamp` still owns `render_studio.active_job_id`
+    /// and `(geometry_revision, doc_hash)` have not changed (`scene_revision` changes stay valid).
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible; returns `Result<bool, AppError>` for uniform compute-commit handling.
+    pub fn try_apply_render_job_output(
+        &mut self,
+        output: RenderJobOutput,
+        stamp: ComputeRevisionStamp,
+    ) -> Result<bool, AppError> {
+        if self.render_studio.active_job_id != stamp.job_id {
+            return Ok(false);
+        }
+        if !self.is_compute_stamp_current(stamp) {
+            let msg = "Discarded stale render result (document changed)".to_string();
+            self.render_studio.running = false;
+            self.render_studio.cancel_token = None;
+            self.render_studio.status = Some(msg.clone());
+            self.toast = Some((false, msg));
+            return Ok(false);
+        }
+        self.apply_render_job_output(output);
+        Ok(true)
     }
 }
 

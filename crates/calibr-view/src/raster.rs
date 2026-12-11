@@ -6,7 +6,7 @@ use std::io::BufWriter;
 use cadr::brep::EdgeId;
 use serde::{Deserialize, Serialize};
 
-use crate::bitmap_font::bitmap_glyph_5x7;
+use crate::bitmap_font::{legacy_scale_to_font_px, measure_orlo_mono, rasterize_orlo_mono_pixels};
 use crate::camera::{
     ProjectionMode, add3, dot3, mul_mat4_f64, mul_mat4_vec4, norm3, normalize_or,
     orthonormal_basis, scale3, sub3,
@@ -1975,12 +1975,12 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                     depth_bias: 0.0,
                     depth_mode: DepthTestMode::None,
                 });
-                let callout_scale = if (fb.sh as f32 / fb.ss.max(1.0)) >= 1200.0 {
-                    3.2
+                let hud_scale = if (fb.sh as f32 / fb.ss.max(1.0)) >= 1200.0 {
+                    2.0
                 } else {
-                    1.8
+                    1.0
                 };
-                draw_callout_pill_text(label, *text_pos, *color, callout_scale, fb);
+                draw_callout_pill_text(label, *text_pos, *color, 13.0 * hud_scale, fb);
             }
             OverlayPrimitive::TriadGizmo {
                 origin,
@@ -2357,12 +2357,7 @@ fn fill_screen_quad(quad: &[[f32; 2]; 4], col_lin: [f32; 3], alpha: f32, fb: &mu
 }
 
 fn bitmap_text_width(text: &str, scale: f32) -> f32 {
-    let n = text.chars().count();
-    if n == 0 {
-        0.0
-    } else {
-        ((n - 1) as f32) * 6.0 * scale + 5.0 * scale
-    }
+    measure_orlo_mono(text, legacy_scale_to_font_px(scale)).0
 }
 
 /// Draws a rounded backdrop pill (`rgba(15, 20, 28, 0.78)` with `1px` crisp border)
@@ -2371,18 +2366,16 @@ fn draw_callout_pill_text(
     text: &str,
     pos_px: [f32; 2],
     color: [f32; 4],
-    scale: f32,
+    font_size_px: f32,
     fb: &mut FrameBuffer,
 ) {
     if text.is_empty() {
         return;
     }
-    let txt_w = bitmap_text_width(text, scale);
-    let txt_h = 7.0 * scale;
-    let pad_x = (3.5 * scale).max(6.0);
-    let pad_y = (2.2 * scale).max(4.0);
-    let radius = (2.2 * scale).max(4.0);
-
+    let (txt_w, txt_h) = measure_orlo_mono(text, font_size_px);
+    let pad_x = (0.55 * font_size_px).max(6.0);
+    let pad_y = (0.32 * font_size_px).max(4.0);
+    let radius = (0.35 * font_size_px).max(4.0);
     let x0 = pos_px[0] - pad_x;
     let y0 = pos_px[1] - pad_y;
     let x1 = pos_px[0] + txt_w + pad_x;
@@ -2399,7 +2392,7 @@ fn draw_callout_pill_text(
     } else {
         color
     };
-    draw_bitmap_text(text, pos_px, text_col, scale, fb);
+    draw_orlo_text_px(text, pos_px, text_col, font_size_px, fb);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2464,32 +2457,31 @@ fn draw_bitmap_text(
     scale: f32,
     fb: &mut FrameBuffer,
 ) {
+    draw_orlo_text_px(text, pos_px, color, legacy_scale_to_font_px(scale), fb);
+}
+
+fn draw_orlo_text_px(
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    font_size_px: f32,
+    fb: &mut FrameBuffer,
+) {
     let ss = fb.ss;
     let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
     let alpha = color[3].clamp(0.0, 1.0);
-    let pitch = 6.0 * scale;
-
-    for (ci, ch) in text.chars().enumerate() {
-        let glyph = bitmap_glyph_5x7(ch);
-        let gx0 = pos_px[0] + (ci as f32) * pitch;
-        let gy0 = pos_px[1];
-        for (row, &bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if ((bits >> (4 - col)) & 1) == 0 {
-                    continue;
-                }
-                let rx0 = ((gx0 + (col as f32) * scale) * ss).floor() as isize;
-                let rx1 = ((gx0 + ((col + 1) as f32) * scale) * ss).ceil() as isize;
-                let ry0 = ((gy0 + (row as f32) * scale) * ss).floor() as isize;
-                let ry1 = ((gy0 + ((row + 1) as f32) * scale) * ss).ceil() as isize;
-                for py in ry0.max(0)..ry1.min(fb.sh as isize) {
-                    for px in rx0.max(0)..rx1.min(fb.sw as isize) {
-                        fb.blend_pixel(px as usize, py as usize, col_lin, alpha);
-                    }
-                }
+    let sw = fb.sw as i32;
+    let sh = fb.sh as i32;
+    rasterize_orlo_mono_pixels(
+        text,
+        [pos_px[0] * ss, pos_px[1] * ss],
+        font_size_px * ss,
+        |px, py, cov| {
+            if px >= 0 && px < sw && py >= 0 && py < sh {
+                fb.blend_pixel(px as usize, py as usize, col_lin, alpha * cov);
             }
-        }
-    }
+        },
+    );
 }
 
 fn fill_rect_px(fb: &mut FrameBuffer, x0: f32, y0: f32, x1: f32, y1: f32, color: [f32; 4]) {
@@ -2550,17 +2542,22 @@ fn draw_scalar_colorbar(
         return;
     }
 
-    let card_w = 154.0_f32;
-    let card_h = if legend.safety_factor.is_some() {
-        264.0_f32
+    let hud_scale = if logical_h >= 1200.0 { 2.0 } else { 1.0 };
+    let card_w = 184.0_f32 * hud_scale;
+    let card_h = (if legend.safety_factor.is_some() {
+        286.0_f32
     } else {
-        238.0_f32
+        254.0_f32
+    }) * hud_scale;
+    let x0 = (logical_w - card_w - 14.0 * hud_scale).max(10.0 * hud_scale);
+    let y0 = if has_viewcube {
+        102.0 * hud_scale
+    } else {
+        48.0 * hud_scale
     };
-    let x0 = (logical_w - card_w - 14.0).max(10.0);
-    let y0 = if has_viewcube { 102.0 } else { 48.0 };
     let x1 = x0 + card_w;
-    let y1 = (y0 + card_h).min(logical_h - 14.0);
-    if y1 - y0 < 150.0 {
+    let y1 = (y0 + card_h).min(logical_h - 14.0 * hud_scale);
+    if y1 - y0 < 150.0 * hud_scale {
         return;
     }
 
@@ -2580,21 +2577,27 @@ fn draw_scalar_colorbar(
     };
 
     fill_rect_px(fb, x0, y0, x1, y1, bg_col);
-    stroke_rect_px(fb, x0, y0, x1, y1, border_col, 1.0);
+    stroke_rect_px(fb, x0, y0, x1, y1, border_col, 1.0 * hud_scale);
 
     let header = format!("{} ({})", legend.title, legend.unit);
-    draw_bitmap_text(&header, [x0 + 8.0, y0 + 9.0], fg_col, 1.35, fb);
+    draw_orlo_text_px(
+        &header,
+        [x0 + 10.0 * hud_scale, y0 + 9.0 * hud_scale],
+        fg_col,
+        12.0 * hud_scale,
+        fb,
+    );
 
-    let bar_x0 = x0 + 12.0;
-    let bar_x1 = bar_x0 + 22.0;
-    let bar_y0 = y0 + 28.0;
+    let bar_x0 = x0 + 12.0 * hud_scale;
+    let bar_x1 = bar_x0 + 22.0 * hud_scale;
+    let bar_y0 = y0 + 32.0 * hud_scale;
     let bar_y1 = y1
-        - if legend.safety_factor.is_some() {
-            38.0
+        - (if legend.safety_factor.is_some() {
+            42.0
         } else {
-            14.0
-        };
-    let bar_h = (bar_y1 - bar_y0).max(40.0);
+            16.0
+        }) * hud_scale;
+    let bar_h = (bar_y1 - bar_y0).max(40.0 * hud_scale);
 
     // Smooth vertical gradient bar.
     let iy0 = ((bar_y0 * ss).floor() as isize).max(0) as usize;
@@ -2615,7 +2618,15 @@ fn draw_scalar_colorbar(
             fb.blend_pixel(px, py, col_lin, 1.0);
         }
     }
-    stroke_rect_px(fb, bar_x0, bar_y0, bar_x1, bar_y1, border_col, 1.0);
+    stroke_rect_px(
+        fb,
+        bar_x0,
+        bar_y0,
+        bar_x1,
+        bar_y1,
+        border_col,
+        1.0 * hud_scale,
+    );
 
     // 5 tick marks + numeric values + MAX/MIN badges.
     for i in 0..=4 {
@@ -2624,11 +2635,11 @@ fn draw_scalar_colorbar(
         let val = legend.max_val - frac * (legend.max_val - legend.min_val);
         fb.draw_aa_line(AaLineArgs {
             a: [bar_x1 * ss, ty * ss],
-            b: [(bar_x1 + 4.0) * ss, ty * ss],
+            b: [(bar_x1 + 4.0 * hud_scale) * ss, ty * ss],
             za: None,
             zb: None,
             color: muted_col,
-            width: 1.0,
+            width: 1.0 * hud_scale,
             dashed: false,
             dash_offset_px: 0.0,
             depth_bias: 0.0,
@@ -2648,35 +2659,41 @@ fn draw_scalar_colorbar(
         } else {
             fg_col
         };
-        draw_bitmap_text(&tick_lbl, [bar_x1 + 8.0, ty - 5.0], tick_col, 1.25, fb);
+        draw_orlo_text_px(
+            &tick_lbl,
+            [bar_x1 + 9.0 * hud_scale, ty - 6.0 * hud_scale],
+            tick_col,
+            11.5 * hud_scale,
+            fb,
+        );
     }
 
     if let Some(sf) = legend.safety_factor {
-        let badge_y0 = bar_y1 + 10.0;
-        let badge_y1 = badge_y0 + 20.0;
+        let badge_y0 = bar_y1 + 10.0 * hud_scale;
+        let badge_y1 = badge_y0 + 24.0 * hud_scale;
         fill_rect_px(
             fb,
-            x0 + 8.0,
+            x0 + 8.0 * hud_scale,
             badge_y0,
-            x1 - 8.0,
+            x1 - 8.0 * hud_scale,
             badge_y1,
             [0.10, 0.42, 0.26, 0.85],
         );
         stroke_rect_px(
             fb,
-            x0 + 8.0,
+            x0 + 8.0 * hud_scale,
             badge_y0,
-            x1 - 8.0,
+            x1 - 8.0 * hud_scale,
             badge_y1,
             [0.24, 0.82, 0.52, 0.95],
-            1.0,
+            1.0 * hud_scale,
         );
         let sf_lbl = format!("SF: {sf:.2} PASS");
-        draw_bitmap_text(
+        draw_orlo_text_px(
             &sf_lbl,
-            [x0 + 16.0, badge_y0 + 5.0],
+            [x0 + 16.0 * hud_scale, badge_y0 + 5.0 * hud_scale],
             [0.86, 0.98, 0.90, 1.0],
-            1.35,
+            11.5 * hud_scale,
             fb,
         );
     }

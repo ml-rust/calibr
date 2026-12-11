@@ -18,6 +18,7 @@ pub mod section;
 pub mod theme;
 pub mod uniforms;
 
+pub use bitmap_font::ORLO_MONO_VARIABLE_TTF;
 pub use bvh::{BvhTriangle, PickEntity, PickHit, RayHit, SceneBvh};
 pub use camera::{
     NavAction, NavBindings, NavChord, NavModifiers, NavMouseButton, NavPreset, OrbitCamera,

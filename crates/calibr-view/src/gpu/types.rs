@@ -471,7 +471,33 @@ pub fn build_overlay_2d_geometry_scaled(
                 } => {
                     push_2d_line(&mut lines, *anchor_a, *anchor_b, *color);
                     if !label.is_empty() {
-                        push_2d_bitmap_text(&mut quads, label, *text_pos, *color, 1.8 * scale);
+                        let font_size_px = 13.0 * scale;
+                        let (txt_w, txt_h) =
+                            crate::bitmap_font::measure_orlo_mono(label, font_size_px);
+                        let pad_x = (0.55 * font_size_px).max(6.0);
+                        let pad_y = (0.32 * font_size_px).max(4.0);
+                        let x0 = text_pos[0] - pad_x;
+                        let y0 = text_pos[1] - pad_y;
+                        let x1 = text_pos[0] + txt_w + pad_x;
+                        let y1 = text_pos[1] + txt_h + pad_y;
+                        push_2d_rect_quad(
+                            &mut quads,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            [15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 0.78],
+                        );
+                        push_2d_quad_outline(
+                            &mut quads,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            1.0 * scale,
+                            [0.78, 0.84, 0.92, 0.45],
+                        );
+                        push_2d_orlo_text(&mut quads, label, *text_pos, *color, font_size_px);
                     }
                 }
                 OverlayPrimitive::TriadGizmo {
@@ -792,11 +818,11 @@ fn append_scalar_colorbar_2d(
         return;
     }
 
-    let card_w = 154.0_f32 * dpi_scale;
+    let card_w = 184.0_f32 * dpi_scale;
     let card_h = (if legend.safety_factor.is_some() {
-        264.0_f32
+        286.0_f32
     } else {
-        238.0_f32
+        254.0_f32
     }) * dpi_scale;
     let x0 = (logical_w - card_w - 14.0 * dpi_scale).max(10.0 * dpi_scale);
     let y0 = (if has_viewcube { 102.0 } else { 48.0 }) * dpi_scale;
@@ -826,23 +852,23 @@ fn append_scalar_colorbar_2d(
 
     // Header text (e.g. "VON MISES (MPa)").
     let header = format!("{} ({})", legend.title, legend.unit);
-    push_2d_bitmap_text(
+    push_2d_orlo_text(
         quads,
         &header,
-        [x0 + 8.0 * dpi_scale, y0 + 9.0 * dpi_scale],
+        [x0 + 10.0 * dpi_scale, y0 + 9.0 * dpi_scale],
         fg_col,
-        1.35 * dpi_scale,
+        12.0 * dpi_scale,
     );
 
     // Smooth vertical FEA colormap gradient quad (t = 1.0 top -> 0.0 bottom).
     let bar_x0 = x0 + 12.0 * dpi_scale;
     let bar_x1 = bar_x0 + 22.0 * dpi_scale;
-    let bar_y0 = y0 + 28.0 * dpi_scale;
+    let bar_y0 = y0 + 32.0 * dpi_scale;
     let bar_y1 = y1
         - (if legend.safety_factor.is_some() {
-            38.0
+            42.0
         } else {
-            14.0
+            16.0
         }) * dpi_scale;
     let bar_h = (bar_y1 - bar_y0).max(40.0 * dpi_scale);
     let white = [1.0_f32, 1.0, 1.0, 1.0];
@@ -917,19 +943,19 @@ fn append_scalar_colorbar_2d(
         } else {
             fg_col
         };
-        push_2d_bitmap_text(
+        push_2d_orlo_text(
             quads,
             &tick_lbl,
-            [bar_x1 + 8.0 * dpi_scale, ty - 5.0 * dpi_scale],
+            [bar_x1 + 9.0 * dpi_scale, ty - 6.0 * dpi_scale],
             tick_col,
-            1.25 * dpi_scale,
+            11.5 * dpi_scale,
         );
     }
 
     // Optional SF badge card + label at bottom.
     if let Some(sf) = legend.safety_factor {
         let badge_y0 = bar_y1 + 10.0 * dpi_scale;
-        let badge_y1 = badge_y0 + 20.0 * dpi_scale;
+        let badge_y1 = badge_y0 + 24.0 * dpi_scale;
         push_2d_rect_quad(
             quads,
             x0 + 8.0 * dpi_scale,
@@ -948,12 +974,12 @@ fn append_scalar_colorbar_2d(
             [0.24, 0.82, 0.52, 0.95],
         );
         let sf_lbl = format!("SF: {sf:.2} PASS");
-        push_2d_bitmap_text(
+        push_2d_orlo_text(
             quads,
             &sf_lbl,
             [x0 + 16.0 * dpi_scale, badge_y0 + 5.0 * dpi_scale],
-            [0.92, 0.98, 0.95, 1.0],
-            1.25 * dpi_scale,
+            [0.86, 0.98, 0.90, 1.0],
+            11.5 * dpi_scale,
         );
     }
 }
@@ -965,30 +991,32 @@ fn push_2d_bitmap_text(
     color: [f32; 4],
     scale: f32,
 ) {
-    let pitch = 6.0 * scale;
-    for (ci, ch) in text.chars().enumerate() {
-        let glyph = crate::bitmap_font::bitmap_glyph_5x7(ch);
-        let gx0 = pos_px[0] + (ci as f32) * pitch;
-        let gy0 = pos_px[1];
-        for (row, &bits) in glyph.iter().enumerate() {
-            let mut col = 0usize;
-            while col < 5 {
-                if ((bits >> (4 - col)) & 1) == 0 {
-                    col += 1;
-                    continue;
-                }
-                let start_col = col;
-                while col < 5 && ((bits >> (4 - col)) & 1) != 0 {
-                    col += 1;
-                }
-                let x0 = gx0 + (start_col as f32) * scale;
-                let x1 = gx0 + (col as f32) * scale;
-                let y0 = gy0 + (row as f32) * scale;
-                let y1 = gy0 + ((row + 1) as f32) * scale;
-                push_2d_rect_quad(quads, x0, y0, x1, y1, color);
-            }
-        }
-    }
+    let font_size_px = crate::bitmap_font::legacy_scale_to_font_px(scale);
+    push_2d_orlo_text(quads, text, pos_px, color, font_size_px);
+}
+
+fn push_2d_orlo_text(
+    quads: &mut Vec<GpuOverlayVertex2d>,
+    text: &str,
+    pos_px: [f32; 2],
+    color: [f32; 4],
+    font_size_px: f32,
+) {
+    crate::bitmap_font::rasterize_orlo_mono_runs(
+        text,
+        pos_px,
+        font_size_px,
+        |x0, y0, x1, y1, cov| {
+            push_2d_rect_quad(
+                quads,
+                x0,
+                y0,
+                x1,
+                y1,
+                [color[0], color[1], color[2], color[3] * cov],
+            );
+        },
+    );
 }
 
 fn push_2d_stroke_quad(

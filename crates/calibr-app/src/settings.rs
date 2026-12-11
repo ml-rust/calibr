@@ -304,38 +304,80 @@ impl fmt::Debug for LlmProfile {
     }
 }
 
-/// Persisted main Studio window geometry in logical pixels.
+/// Persisted main Studio window geometry (physical outer position, logical inner size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowGeometry {
-    /// Horizontal outer window position in logical pixels (`None` on platforms like Wayland).
+    /// Horizontal outer window position in physical virtual-desktop pixels
+    /// (matching `winit::Window::outer_position()` / `Position::Physical`; `None` on platforms like Wayland).
     #[serde(default)]
     pub x: Option<i32>,
-    /// Vertical outer window position in logical pixels (`None` on platforms like Wayland).
+    /// Vertical outer window position in physical virtual-desktop pixels
+    /// (matching `winit::Window::outer_position()` / `Position::Physical`; `None` on platforms like Wayland).
     #[serde(default)]
     pub y: Option<i32>,
-    /// Inner surface width in logical pixels.
+    /// Inner surface width in logical pixels (`Size::Logical`).
     pub width: u32,
-    /// Inner surface height in logical pixels.
+    /// Inner surface height in logical pixels (`Size::Logical`).
     pub height: u32,
     /// Whether the window was maximized.
     #[serde(default)]
     pub maximized: bool,
 }
 
-/// Logical-pixel bounding rectangle of a connected display monitor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Physical virtual-desktop bounding rectangle and DPI scale of a connected display monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MonitorRect {
-    /// Monitor left origin in logical pixels.
+    /// Monitor left origin in physical virtual-desktop pixels.
     pub x: i32,
-    /// Monitor top origin in logical pixels.
+    /// Monitor top origin in physical virtual-desktop pixels.
     pub y: i32,
-    /// Monitor width in logical pixels.
+    /// Monitor width in physical pixels.
     pub width: u32,
-    /// Monitor height in logical pixels.
+    /// Monitor height in physical pixels.
     pub height: u32,
+    /// Monitor HiDPI scale factor (`>= 1.0`, sanitized to `1.0` if non-finite or `<= 0.0`).
+    pub scale_factor: f64,
 }
 
-/// Computes the initial main Studio window geometry for the given logical-pixel `monitor`.
+impl MonitorRect {
+    /// Returns a finite, strictly positive DPI scale factor, falling back to `1.0`.
+    #[must_use]
+    pub fn sanitized_scale(self) -> f64 {
+        if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+            self.scale_factor
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns the monitor width converted to logical pixels (`>= 1`).
+    #[must_use]
+    pub fn logical_width(self) -> u32 {
+        (f64::from(self.width) / self.sanitized_scale())
+            .round()
+            .max(1.0) as u32
+    }
+
+    /// Returns the monitor height converted to logical pixels (`>= 1`).
+    #[must_use]
+    pub fn logical_height(self) -> u32 {
+        (f64::from(self.height) / self.sanitized_scale())
+            .round()
+            .max(1.0) as u32
+    }
+
+    /// Converts a logical `(logical_w, logical_h)` size into physical pixels on this monitor.
+    #[must_use]
+    pub fn physical_size_for_logical(self, logical_w: u32, logical_h: u32) -> (u32, u32) {
+        let scale = self.sanitized_scale();
+        (
+            (f64::from(logical_w) * scale).round().max(1.0) as u32,
+            (f64::from(logical_h) * scale).round().max(1.0) as u32,
+        )
+    }
+}
+
+/// Computes the initial main Studio window geometry for the given `monitor`.
 pub fn compute_initial_window_geometry(monitor: Option<MonitorRect>) -> WindowGeometry {
     let Some(m) = monitor else {
         return WindowGeometry {
@@ -346,21 +388,26 @@ pub fn compute_initial_window_geometry(monitor: Option<MonitorRect>) -> WindowGe
             maximized: false,
         };
     };
-    let w = ((f64::from(m.width) * 0.85).round() as u32)
+    let logical_w = m.logical_width();
+    let logical_h = m.logical_height();
+    let w = ((f64::from(logical_w) * 0.85).round() as u32)
         .clamp(
-            MAIN_WINDOW_MIN_WIDTH.min(m.width),
+            MAIN_WINDOW_MIN_WIDTH.min(logical_w),
             MAIN_WINDOW_DEFAULT_WIDTH,
         )
-        .min(m.width);
-    let h = ((f64::from(m.height) * 0.85).round() as u32)
+        .min(logical_w);
+    let h = ((f64::from(logical_h) * 0.85).round() as u32)
         .clamp(
-            MAIN_WINDOW_MIN_HEIGHT.min(m.height),
+            MAIN_WINDOW_MIN_HEIGHT.min(logical_h),
             MAIN_WINDOW_DEFAULT_HEIGHT,
         )
-        .min(m.height);
-    let x = m.x.saturating_add((m.width.saturating_sub(w) / 2) as i32);
-    let y = m.y.saturating_add((m.height.saturating_sub(h) / 2) as i32);
-    let maximized = m.width < 1280 || m.height < 800;
+        .min(logical_h);
+    let (phys_w, phys_h) = m.physical_size_for_logical(w, h);
+    let x =
+        m.x.saturating_add((m.width.saturating_sub(phys_w) / 2) as i32);
+    let y =
+        m.y.saturating_add((m.height.saturating_sub(phys_h) / 2) as i32);
+    let maximized = logical_w < 1280 || logical_h < 800;
     WindowGeometry {
         x: Some(x),
         y: Some(y),
@@ -370,28 +417,56 @@ pub fn compute_initial_window_geometry(monitor: Option<MonitorRect>) -> WindowGe
     }
 }
 
+fn overlap_area_with_monitor(geom: WindowGeometry, m: MonitorRect) -> Option<i64> {
+    if geom.width == 0 || geom.height == 0 {
+        return None;
+    }
+    let (Some(wx), Some(wy)) = (geom.x, geom.y) else {
+        return None;
+    };
+    let scale = m.sanitized_scale();
+    let (phys_w, phys_h) = m.physical_size_for_logical(geom.width, geom.height);
+    let wx0 = i64::from(wx);
+    let wy0 = i64::from(wy);
+    let wx1 = wx0 + i64::from(phys_w);
+    let wy1 = wy0 + i64::from(phys_h);
+    let mx0 = i64::from(m.x);
+    let my0 = i64::from(m.y);
+    let mx1 = mx0 + i64::from(m.width);
+    let my1 = my0 + i64::from(m.height);
+    let overlap_w = wx1.min(mx1) - wx0.max(mx0);
+    let overlap_h = wy1.min(my1) - wy0.max(my0);
+    let min_w = (100.0 * scale).round() as i64;
+    let min_h = (50.0 * scale).round() as i64;
+    if overlap_w >= min_w && overlap_h >= min_h {
+        Some(overlap_w.saturating_mul(overlap_h))
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when `geom` overlaps at least one monitor in `monitors` by at least
-/// `100` logical pixels wide and `50` logical pixels tall (or when position is omitted).
+/// `100` logical pixels wide and `50` logical pixels tall (scaled to each monitor's DPI),
+/// or when position is omitted or `monitors` is empty.
 pub fn window_overlaps_any_monitor(geom: WindowGeometry, monitors: &[MonitorRect]) -> bool {
     if geom.width == 0 || geom.height == 0 {
         return false;
     }
-    let (Some(wx), Some(wy)) = (geom.x, geom.y) else {
+    if geom.x.is_none() || geom.y.is_none() || monitors.is_empty() {
         return true;
-    };
-    let wx0 = i64::from(wx);
-    let wy0 = i64::from(wy);
-    let wx1 = wx0 + i64::from(geom.width);
-    let wy1 = wy0 + i64::from(geom.height);
-    monitors.iter().any(|m| {
-        let mx0 = i64::from(m.x);
-        let my0 = i64::from(m.y);
-        let mx1 = mx0 + i64::from(m.width);
-        let my1 = my0 + i64::from(m.height);
-        let overlap_w = wx1.min(mx1) - wx0.max(mx0);
-        let overlap_h = wy1.min(my1) - wy0.max(my0);
-        overlap_w >= 100 && overlap_h >= 50
-    })
+    }
+    monitors
+        .iter()
+        .any(|&m| overlap_area_with_monitor(geom, m).is_some())
+}
+
+fn clamp_size_to_monitor(width: u32, height: u32, m: MonitorRect) -> (u32, u32) {
+    let logical_w = m.logical_width();
+    let logical_h = m.logical_height();
+    (
+        width.clamp(MAIN_WINDOW_MIN_WIDTH.min(logical_w), logical_w),
+        height.clamp(MAIN_WINDOW_MIN_HEIGHT.min(logical_h), logical_h),
+    )
 }
 
 /// Resolves the startup main Studio window geometry from optional persisted `saved` geometry
@@ -407,24 +482,41 @@ pub fn resolve_startup_window_geometry(
     };
     let width = saved.width.max(MAIN_WINDOW_MIN_WIDTH);
     let height = saved.height.max(MAIN_WINDOW_MIN_HEIGHT);
-    if saved.x.is_some() && saved.y.is_some() && !monitors.is_empty() {
+    if let (Some(wx), Some(wy)) = (saved.x, saved.y)
+        && !monitors.is_empty()
+    {
         let candidate = WindowGeometry {
             width,
             height,
             ..saved
         };
-        if window_overlaps_any_monitor(candidate, monitors) {
-            return candidate;
+        let best = monitors
+            .iter()
+            .copied()
+            .filter_map(|m| overlap_area_with_monitor(candidate, m).map(|area| (area, m)))
+            .max_by_key(|(area, _)| *area)
+            .map(|(_, m)| m);
+        if let Some(m) = best {
+            let (clamped_w, clamped_h) = clamp_size_to_monitor(width, height, m);
+            let (phys_w, phys_h) = m.physical_size_for_logical(clamped_w, clamped_h);
+            let max_x = m
+                .x
+                .saturating_add(i32::try_from(m.width.saturating_sub(phys_w)).unwrap_or(i32::MAX));
+            let max_y = m
+                .y
+                .saturating_add(i32::try_from(m.height.saturating_sub(phys_h)).unwrap_or(i32::MAX));
+            return WindowGeometry {
+                x: Some(wx.clamp(m.x, max_x)),
+                y: Some(wy.clamp(m.y, max_y)),
+                width: clamped_w,
+                height: clamped_h,
+                maximized: saved.maximized,
+            };
         }
         return compute_initial_window_geometry(fallback_monitor);
     }
     let (clamped_w, clamped_h) = match fallback_monitor {
-        Some(m) => (
-            width.min(m.width).max(MAIN_WINDOW_MIN_WIDTH.min(m.width)),
-            height
-                .min(m.height)
-                .max(MAIN_WINDOW_MIN_HEIGHT.min(m.height)),
-        ),
+        Some(m) => clamp_size_to_monitor(width, height, m),
         None => (width, height),
     };
     WindowGeometry {
@@ -483,7 +575,7 @@ pub struct StudioPreferences {
     /// Recent copilot prompt entries.
     #[serde(default)]
     pub prompt_history: Vec<String>,
-    /// Persisted main Studio window geometry in logical pixels.
+    /// Persisted main Studio window geometry (physical outer position, logical inner size).
     #[serde(default)]
     pub window: Option<WindowGeometry>,
     /// Persisted Studio UI interface size percentage (`90`, `100`, `110`, or `125`).
@@ -1368,6 +1460,7 @@ mod tests {
             y: 0,
             width: 1920,
             height: 1080,
+            scale_factor: 1.0,
         }));
         assert_eq!(fhd.width, MAIN_WINDOW_DEFAULT_WIDTH);
         assert_eq!(fhd.height, MAIN_WINDOW_DEFAULT_HEIGHT);
@@ -1380,6 +1473,7 @@ mod tests {
             y: 0,
             width: 1366,
             height: 768,
+            scale_factor: 1.0,
         }));
         assert!(laptop.maximized);
         assert!(laptop.width <= 1366 && laptop.height <= 768);
@@ -1387,8 +1481,9 @@ mod tests {
         let scaled_150 = compute_initial_window_geometry(Some(MonitorRect {
             x: 0,
             y: 0,
-            width: 1280,
-            height: 720,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.5,
         }));
         assert!(scaled_150.maximized);
         assert!(scaled_150.width <= 1280 && scaled_150.height <= 720);
@@ -1398,6 +1493,7 @@ mod tests {
             y: 50,
             width: 1600,
             height: 900,
+            scale_factor: 1.0,
         }));
         assert_eq!(hd_plus.width, 1360);
         assert_eq!(hd_plus.height, 765);
@@ -1413,6 +1509,7 @@ mod tests {
             y: 0,
             width: 1920,
             height: 1080,
+            scale_factor: 1.0,
         };
         let monitors = [primary];
 
@@ -1450,6 +1547,116 @@ mod tests {
         assert_eq!(
             resolve_startup_window_geometry(Some(wayland_saved), &monitors, Some(primary)),
             wayland_saved
+        );
+    }
+
+    #[test]
+    fn resolve_startup_window_geometry_mixed_dpi_and_bounds_clamping() {
+        // Mixed-DPI Example A: 2560x1600 @ 2.0x at (0, 0) + 1920x1080 @ 1.0x at (2560, 0).
+        let retina_primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1600,
+            scale_factor: 2.0,
+        };
+        let external_1x = MonitorRect {
+            x: 2560,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        let saved_on_external = WindowGeometry {
+            x: Some(2700),
+            y: Some(100),
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(
+                Some(saved_on_external),
+                &[retina_primary, external_1x],
+                Some(retina_primary),
+            ),
+            saved_on_external
+        );
+
+        // Mixed-DPI Example B: 1920x1080 @ 1.0x at (0, 0) + 3840x2160 @ 2.0x at (1920, 0).
+        let fhd_primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.0,
+        };
+        let uhd_2x = MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            scale_factor: 2.0,
+        };
+        let saved_on_4k = WindowGeometry {
+            x: Some(2000),
+            y: Some(100),
+            width: 1440,
+            height: 900,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(
+                Some(saved_on_4k),
+                &[fhd_primary, uhd_2x],
+                Some(fhd_primary),
+            ),
+            saved_on_4k
+        );
+
+        // Oversized 2000x1200 window restored onto 1366x768 @ 1.0x laptop clamps size and origin.
+        let laptop = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1366,
+            height: 768,
+            scale_factor: 1.0,
+        };
+        let oversized = WindowGeometry {
+            x: Some(100),
+            y: Some(50),
+            width: 2000,
+            height: 1200,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(Some(oversized), &[laptop], Some(laptop)),
+            WindowGeometry {
+                x: Some(0),
+                y: Some(0),
+                width: 1366,
+                height: 768,
+                maximized: false,
+            }
+        );
+
+        // Corner-only window at (1250, 700) with 1024x640 on 1366x768 @ 1.0x clamps to (342, 128).
+        let corner_only = WindowGeometry {
+            x: Some(1250),
+            y: Some(700),
+            width: 1024,
+            height: 640,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(Some(corner_only), &[laptop], Some(laptop)),
+            WindowGeometry {
+                x: Some(342),
+                y: Some(128),
+                width: 1024,
+                height: 640,
+                maximized: false,
+            }
         );
     }
 

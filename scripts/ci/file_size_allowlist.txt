@@ -1,12 +1,11 @@
 # Files over the 3000-line limit, capped at their current size. Split them and
 # lower or delete the entry; the gate fails if any of them grows.
-crates/calibr-axp/src/tests.rs 3821
 crates/calibr-cli/src/commands.rs 3066
 crates/calibr-draw/src/annotations.rs 3172
-crates/calibr-features/src/evaluator.rs 4467
-crates/calibr-features/src/kernel.rs 7332
-crates/calibr-features/src/spec.rs 5464
+crates/calibr-features/src/evaluator.rs 4172
+crates/calibr-features/src/kernel.rs 7030
+crates/calibr-features/src/spec.rs 5181
 crates/calibr-model/src/cst.rs 3312
-crates/calibr-sim/src/mesher.rs 4443
+crates/calibr-sim/src/mesher.rs 4155
 crates/calibr-step/src/import.rs 3363
 crates/calibr-view/src/raster.rs 4153

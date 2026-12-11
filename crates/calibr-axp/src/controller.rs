@@ -358,6 +358,73 @@ pub enum StudioAction {
     },
     /// Cancels an in-flight asynchronous Render Studio path-trace job.
     RenderStudioCancel,
+    /// Saves the active canonical `.calibr` CST document to a workspace-confined path.
+    DocSave {
+        /// Target `.calibr` file path (confined to workspace root for external controllers).
+        path: String,
+    },
+    /// Opens or imports a supported CAD document or mesh from a workspace-confined path.
+    DocOpen {
+        /// Source CAD file path (confined to workspace root for external controllers).
+        path: String,
+    },
+    /// Selects a solid or surface body by `body_id`.
+    SelectBody {
+        /// Target body identifier.
+        body_id: u64,
+        /// Appends to existing selection when `true`; replaces selection when `false`.
+        #[serde(default)]
+        append: bool,
+    },
+    /// Selects a topological B-Rep face by `(body_id, face_index)`.
+    SelectFace {
+        /// Target body identifier.
+        body_id: u64,
+        /// Zero-based face slot index from `state://model/topology`.
+        face_index: u32,
+        /// Appends to existing selection when `true`; replaces selection when `false`.
+        #[serde(default)]
+        append: bool,
+    },
+    /// Selects a topological B-Rep edge by `(body_id, edge_index)`.
+    SelectEdge {
+        /// Target body identifier.
+        body_id: u64,
+        /// Zero-based edge slot index from `state://model/topology`.
+        edge_index: u32,
+        /// Appends to existing selection when `true`; replaces selection when `false`.
+        #[serde(default)]
+        append: bool,
+    },
+    /// Clears all active body, face, and edge selections.
+    ClearSelection,
+    /// Assigns the FEA fixed-support boundary condition by explicit face, face-set name, or active selection.
+    SimSetFixedSupport {
+        /// Optional named face set (for example `"X-min"`, `"Y-min"`, `"Z-min"`, or `"Face 3 (Body 1)"`).
+        #[serde(default)]
+        face_set: Option<String>,
+        /// Optional target body identifier when specifying a face directly.
+        #[serde(default)]
+        body_id: Option<u64>,
+        /// Optional target face index when specifying a face directly.
+        #[serde(default)]
+        face_index: Option<u32>,
+    },
+    /// Assigns the FEA structural load vector and target face by explicit face, face-set name, or active selection.
+    SimSetLoad {
+        /// Optional 3D force vector `[fx, fy, fz]` in Newtons.
+        #[serde(default)]
+        force_n: Option<[f64; 3]>,
+        /// Optional named face set (for example `"X-max"`, `"Y-max"`, `"Z-max"`, or `"Face 4 (Body 1)"`).
+        #[serde(default)]
+        face_set: Option<String>,
+        /// Optional target body identifier when specifying a face directly.
+        #[serde(default)]
+        body_id: Option<u64>,
+        /// Optional target face index when specifying a face directly.
+        #[serde(default)]
+        face_index: Option<u32>,
+    },
 }
 
 impl StudioAction {
@@ -453,6 +520,14 @@ impl StudioAction {
             Self::RenderStudioSetQuality { .. } => "render_studio_set_quality",
             Self::RenderStudioRun { .. } => "render_studio_run",
             Self::RenderStudioCancel => "render_studio_cancel",
+            Self::DocSave { .. } => "doc_save",
+            Self::DocOpen { .. } => "doc_open",
+            Self::SelectBody { .. } => "select_body",
+            Self::SelectFace { .. } => "select_face",
+            Self::SelectEdge { .. } => "select_edge",
+            Self::ClearSelection => "clear_selection",
+            Self::SimSetFixedSupport { .. } => "sim_set_fixed_support",
+            Self::SimSetLoad { .. } => "sim_set_load",
         }
     }
 }

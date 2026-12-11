@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
+use cadr::brep::{EdgeId, FaceId};
+use calibr::model::BodyId;
 use calibr::view::{HoverState, PickEntity, PickHit, ProjectionMode, SceneBvh};
 
 use super::{InspectorPanel, MassPropsCache, StudioState};
 use crate::document::compute_scene_mass_props;
-
+use crate::error::AppError;
 impl StudioState {
     /// Returns the cached [`SceneBvh`] for the current `geometry_revision`, building it once on miss.
     pub fn cached_bvh(&mut self) -> Arc<SceneBvh> {
@@ -158,6 +160,181 @@ impl StudioState {
             return true;
         }
         false
+    }
+
+    fn format_selection_summary_label(&self) -> String {
+        let body_n = self.scene.selection.selected_bodies.len();
+        let face_n = self.scene.selection.selected_faces.len();
+        let edge_n = self.scene.selection.selected_edges.len();
+        let total = body_n + face_n + edge_n;
+        if total == 0 {
+            return "0 selected".to_owned();
+        }
+        if total == 1 {
+            if let Some(&bid) = self.scene.selection.selected_bodies.iter().next() {
+                return format!("Body {}", bid.0);
+            }
+            if let Some(&(bid, fid)) = self.scene.selection.selected_faces.iter().next() {
+                return format!("Face {} (Body {})", fid.index(), bid.0);
+            }
+            if let Some(&(bid, eid)) = self.scene.selection.selected_edges.iter().next() {
+                return format!("Edge {} (Body {})", eid.index(), bid.0);
+            }
+        }
+        format!("{total} selected ({body_n} bodies, {face_n} faces, {edge_n} edges)")
+    }
+
+    fn resolve_face_id(&self, body_id: u64, face_index: u32) -> Result<FaceId, AppError> {
+        let bid = BodyId(body_id);
+        if let Some(eval) = &self.last_eval
+            && let Some(body) = eval.bodies.get(&bid)
+            && let Some(fid) = body
+                .solid
+                .face_ids()
+                .into_iter()
+                .find(|f| f.index() == face_index)
+        {
+            return Ok(fid);
+        }
+        if let Some(body) = self.scene.bodies.get(&bid)
+            && let Some(&fid) = body
+                .mesh
+                .triangle_faces
+                .iter()
+                .find(|f| f.index() == face_index)
+        {
+            return Ok(fid);
+        }
+        Err(AppError::Cli(format!(
+            "unknown face_index {face_index} on body {body_id}"
+        )))
+    }
+
+    fn resolve_edge_id(&self, body_id: u64, edge_index: u32) -> Result<EdgeId, AppError> {
+        let bid = BodyId(body_id);
+        if let Some(eval) = &self.last_eval
+            && let Some(body) = eval.bodies.get(&bid)
+            && let Some(eid) = body
+                .solid
+                .edge_ids()
+                .into_iter()
+                .find(|e| e.index() == edge_index)
+        {
+            return Ok(eid);
+        }
+        if let Some(body) = self.scene.bodies.get(&bid)
+            && let Some(edge) = body
+                .mesh
+                .edges
+                .iter()
+                .find(|e| e.edge.index() == edge_index)
+        {
+            return Ok(edge.edge);
+        }
+        Err(AppError::Cli(format!(
+            "unknown edge_index {edge_index} on body {body_id}"
+        )))
+    }
+
+    /// Selects a body by `body_id`, replacing or appending to the active selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `body_id` does not exist in the active scene or evaluation.
+    pub fn select_body(&mut self, body_id: u64, append: bool) -> Result<(), AppError> {
+        let bid = BodyId(body_id);
+        let exists = self.scene.bodies.contains_key(&bid)
+            || self
+                .last_eval
+                .as_ref()
+                .is_some_and(|eval| eval.bodies.contains_key(&bid));
+        if !exists {
+            return Err(AppError::Cli(format!("unknown body_id {body_id}")));
+        }
+        if !append {
+            self.scene.selection.selected_bodies.clear();
+            self.scene.selection.selected_faces.clear();
+            self.scene.selection.selected_edges.clear();
+        }
+        self.scene.selection.selected_bodies.insert(bid);
+        self.selection_label = self.format_selection_summary_label();
+        self.refresh_gizmo_handles();
+        self.bump_scene_revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
+        Ok(())
+    }
+
+    /// Selects a topological face by `(body_id, face_index)`, replacing or appending to the active selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `body_id` or `face_index` does not exist.
+    pub fn select_face(
+        &mut self,
+        body_id: u64,
+        face_index: u32,
+        append: bool,
+    ) -> Result<(), AppError> {
+        let fid = self.resolve_face_id(body_id, face_index)?;
+        if !append {
+            self.scene.selection.selected_bodies.clear();
+            self.scene.selection.selected_faces.clear();
+            self.scene.selection.selected_edges.clear();
+        }
+        self.scene
+            .selection
+            .selected_faces
+            .insert((BodyId(body_id), fid));
+        self.selection_label = self.format_selection_summary_label();
+        self.refresh_gizmo_handles();
+        self.bump_scene_revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
+        Ok(())
+    }
+
+    /// Selects a topological edge by `(body_id, edge_index)`, replacing or appending to the active selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `body_id` or `edge_index` does not exist.
+    pub fn select_edge(
+        &mut self,
+        body_id: u64,
+        edge_index: u32,
+        append: bool,
+    ) -> Result<(), AppError> {
+        let eid = self.resolve_edge_id(body_id, edge_index)?;
+        if !append {
+            self.scene.selection.selected_bodies.clear();
+            self.scene.selection.selected_faces.clear();
+            self.scene.selection.selected_edges.clear();
+        }
+        self.scene
+            .selection
+            .selected_edges
+            .insert((BodyId(body_id), eid));
+        self.selection_label = self.format_selection_summary_label();
+        self.refresh_gizmo_handles();
+        self.bump_scene_revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
+        Ok(())
+    }
+
+    /// Clears all active body, face, and edge selections.
+    pub fn clear_selection(&mut self) {
+        self.scene.selection.selected_bodies.clear();
+        self.scene.selection.selected_faces.clear();
+        self.scene.selection.selected_edges.clear();
+        self.last_pick_hits.clear();
+        self.last_pick_index = 0;
+        self.selection_label = "0 selected".to_owned();
+        self.refresh_gizmo_handles();
+        self.bump_scene_revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
     }
 
     /// Computes or returns the cached always-on mass-properties & measure status strip label.

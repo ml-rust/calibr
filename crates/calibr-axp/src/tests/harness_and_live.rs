@@ -1474,6 +1474,14 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::RenderStudioSetQuality { .. } => "render_studio_set_quality",
             StudioAction::RenderStudioRun { .. } => "render_studio_run",
             StudioAction::RenderStudioCancel => "render_studio_cancel",
+            StudioAction::DocSave { .. } => "doc_save",
+            StudioAction::DocOpen { .. } => "doc_open",
+            StudioAction::SelectBody { .. } => "select_body",
+            StudioAction::SelectFace { .. } => "select_face",
+            StudioAction::SelectEdge { .. } => "select_edge",
+            StudioAction::ClearSelection => "clear_selection",
+            StudioAction::SimSetFixedSupport { .. } => "sim_set_fixed_support",
+            StudioAction::SimSetLoad { .. } => "sim_set_load",
         }
     }
 
@@ -1650,8 +1658,40 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         },
         StudioAction::RenderStudioRun { output_path: None },
         StudioAction::RenderStudioCancel,
+        StudioAction::DocSave {
+            path: "bracket.calibr".to_owned(),
+        },
+        StudioAction::DocOpen {
+            path: "bracket.calibr".to_owned(),
+        },
+        StudioAction::SelectBody {
+            body_id: 1,
+            append: false,
+        },
+        StudioAction::SelectFace {
+            body_id: 1,
+            face_index: 0,
+            append: false,
+        },
+        StudioAction::SelectEdge {
+            body_id: 1,
+            edge_index: 0,
+            append: false,
+        },
+        StudioAction::ClearSelection,
+        StudioAction::SimSetFixedSupport {
+            face_set: None,
+            body_id: Some(1),
+            face_index: Some(0),
+        },
+        StudioAction::SimSetLoad {
+            force_n: Some([0.0, 0.0, -500.0]),
+            face_set: None,
+            body_id: Some(1),
+            face_index: Some(1),
+        },
     ];
-    assert_eq!(samples.len(), 88);
+    assert_eq!(samples.len(), 96);
 
     let schema = studio_action_input_schema();
     let branches = schema

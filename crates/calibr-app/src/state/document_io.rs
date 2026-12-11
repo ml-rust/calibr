@@ -204,8 +204,6 @@ impl StudioState {
                 } else if !bodies.is_empty() {
                     self.replace_scene_bodies(bodies)?;
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                self.sync_live_axp_engine();
                 self.toast = Some((false, format!("Opened {file_name}")));
             }
             ImportedFileResult::Step { report, bodies } => {
@@ -284,6 +282,8 @@ impl StudioState {
         self.file_prompt = None;
         self.hovered_file = None;
         self.record_recent_file(path.display().to_string());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
         Ok(())
     }
 

@@ -625,10 +625,26 @@ impl StudioState {
         if !self.selection_label.is_empty() && self.selection_label != "0 selected" {
             entity_labels.push(self.selection_label.clone());
         }
+        let faces: Vec<[u64; 2]> = self
+            .scene
+            .selection
+            .selected_faces
+            .iter()
+            .map(|&(bid, fid)| [bid.0, u64::from(fid.index())])
+            .collect();
+        let edges: Vec<[u64; 2]> = self
+            .scene
+            .selection
+            .selected_edges
+            .iter()
+            .map(|&(bid, eid)| [bid.0, u64::from(eid.index())])
+            .collect();
         SelectionSummary {
             feature_ids,
             body_ids,
             entity_labels,
+            faces,
+            edges,
         }
     }
 

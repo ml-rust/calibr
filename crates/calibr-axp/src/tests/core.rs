@@ -2000,6 +2000,7 @@ async fn lazy_state_provider_lists_and_notifies_targeted_uris_only() -> TestResu
         STATE_URI_DOCUMENT_HISTORY,
         STATE_URI_WORKSPACE_FILES,
         STATE_URI_DOCUMENT_CST,
+        STATE_URI_MODEL_TOPOLOGY,
     ] {
         assert!(
             listed.entries.iter().any(|e| e.uri == uri),
@@ -2237,6 +2238,130 @@ async fn live_engine_sync_skips_redundant_updates_and_preserves_revision_on_came
         .ok_or("missing document/history")?;
     assert_eq!(hist_val.value["undo_depth"], json!(4));
     assert_eq!(hist_val.value["redo_depth"], json!(0));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn state_model_topology_reports_faces_edges_ptn_and_caps() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_HOLE_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let batch = host.read_state(&sid, &[STATE_URI_MODEL_TOPOLOGY.to_owned()])?;
+    let entry = batch
+        .entries
+        .get(STATE_URI_MODEL_TOPOLOGY)
+        .ok_or("missing state://model/topology entry")?;
+    let val = &entry.value;
+
+    assert_eq!(val["body_count"], json!(1));
+    assert_eq!(val["bodies_truncated"], json!(false));
+    let bodies = val["bodies"]
+        .as_array()
+        .ok_or("topology bodies must be an array")?;
+    assert_eq!(bodies.len(), 1);
+
+    let body = &bodies[0];
+    assert_eq!(body["body_id"], json!(1));
+    assert_eq!(body["faces_truncated"], json!(false));
+    assert_eq!(body["edges_truncated"], json!(false));
+
+    let counts = &body["counts"];
+    let face_count = counts["faces"].as_u64().ok_or("missing counts.faces")?;
+    let edge_count = counts["edges"].as_u64().ok_or("missing counts.edges")?;
+    assert!(
+        face_count >= 7,
+        "box with through-hole must have >= 7 faces, got {face_count}"
+    );
+    assert!(
+        edge_count >= 14,
+        "box with through-hole must have >= 14 edges, got {edge_count}"
+    );
+
+    let faces = body["faces"]
+        .as_array()
+        .ok_or("topology faces must be an array")?;
+    assert_eq!(faces.len() as u64, face_count);
+    let mut saw_plane = false;
+    let mut saw_cylinder = false;
+    let mut saw_face_ptn = false;
+    for face in faces {
+        assert!(face["face_index"].as_u64().is_some());
+        assert!(face["generation"].as_u64().is_some());
+        let kind = face["surface_kind"]
+            .as_str()
+            .ok_or("face missing surface_kind")?;
+        if kind == "Plane" {
+            saw_plane = true;
+        } else if kind == "Cylinder" {
+            saw_cylinder = true;
+        }
+        let normal = face["normal"].as_array().ok_or("face missing normal")?;
+        assert_eq!(normal.len(), 3);
+        let centroid = face["centroid_mm"]
+            .as_array()
+            .ok_or("face missing centroid_mm")?;
+        assert_eq!(centroid.len(), 3);
+        let area = face["area_mm2"].as_f64().ok_or("face missing area_mm2")?;
+        assert!(area > 0.0, "face area must be positive, got {area}");
+        let edge_indices = face["edge_indices"]
+            .as_array()
+            .ok_or("face missing edge_indices")?;
+        assert!(!edge_indices.is_empty());
+        if face["ptn"].as_str().is_some_and(|s| !s.is_empty()) {
+            saw_face_ptn = true;
+        }
+    }
+    assert!(saw_plane, "expected planar faces on box-with-hole");
+    assert!(
+        saw_cylinder,
+        "expected cylindrical hole face on box-with-hole"
+    );
+    assert!(saw_face_ptn, "expected compact PTN tag on faces");
+
+    let edges = body["edges"]
+        .as_array()
+        .ok_or("topology edges must be an array")?;
+    assert_eq!(edges.len() as u64, edge_count);
+    let mut saw_line = false;
+    let mut saw_circle = false;
+    let mut saw_edge_ptn = false;
+    for edge in edges {
+        assert!(edge["edge_index"].as_u64().is_some());
+        assert!(edge["generation"].as_u64().is_some());
+        let kind = edge["curve_kind"]
+            .as_str()
+            .ok_or("edge missing curve_kind")?;
+        if kind == "Line" {
+            saw_line = true;
+        } else if kind == "Circle" {
+            saw_circle = true;
+        }
+        let mid = edge["midpoint_mm"]
+            .as_array()
+            .ok_or("edge missing midpoint_mm")?;
+        assert_eq!(mid.len(), 3);
+        let endpoints = edge["endpoints_mm"]
+            .as_array()
+            .ok_or("edge missing endpoints_mm")?;
+        assert_eq!(endpoints.len(), 2);
+        let len = edge["length_mm"].as_f64().ok_or("edge missing length_mm")?;
+        assert!(len > 0.0, "edge length must be positive, got {len}");
+        let adj = edge["adjacent_face_indices"]
+            .as_array()
+            .ok_or("edge missing adjacent_face_indices")?;
+        assert!(!adj.is_empty());
+        if edge["ptn"].as_str().is_some_and(|s| !s.is_empty()) {
+            saw_edge_ptn = true;
+        }
+    }
+    assert!(saw_line, "expected line edges on box-with-hole");
+    assert!(saw_circle, "expected circular hole edges on box-with-hole");
+    assert!(saw_edge_ptn, "expected compact PTN tag on edges");
 
     Ok(())
 }

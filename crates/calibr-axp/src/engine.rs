@@ -68,6 +68,8 @@ pub const STATE_URI_DOCUMENT_HISTORY: &str = "state://document/history";
 pub const STATE_URI_WORKSPACE_FILES: &str = "state://workspace/files";
 /// State URI for the live canonical `.calibr` CST document source text.
 pub const STATE_URI_DOCUMENT_CST: &str = "state://document/cst";
+/// State URI for live B-Rep topology summary (bodies, faces, edges, geometric signatures, and PTN tags).
+pub const STATE_URI_MODEL_TOPOLOGY: &str = "state://model/topology";
 
 /// Default maximum number of undo entries retained in [`CommandHistory`].
 pub const DEFAULT_UNDO_CAPACITY: usize = 128;
@@ -110,6 +112,12 @@ pub struct SelectionSummary {
     pub body_ids: Vec<u64>,
     /// Selected persistent topological entity labels.
     pub entity_labels: Vec<String>,
+    /// Selected B-Rep faces as `[body_id, face_index]` pairs.
+    #[serde(default)]
+    pub faces: Vec<[u64; 2]>,
+    /// Selected B-Rep edges as `[body_id, edge_index]` pairs.
+    #[serde(default)]
+    pub edges: Vec<[u64; 2]>,
 }
 
 fn default_profile_name() -> String {
@@ -820,12 +828,14 @@ impl CadSessionEngine {
                 dirty.insert(STATE_URI_DOCUMENT_HISTORY);
                 dirty.insert(STATE_URI_SKETCH_DIAGNOSTICS);
                 dirty.insert(STATE_URI_DRAWING_REVIEW);
+                dirty.insert(STATE_URI_MODEL_TOPOLOGY);
             }
             if eval_changed {
                 dirty.insert(STATE_URI_PROJECT_SUMMARY);
                 dirty.insert(STATE_URI_SOLVER_STATUS);
                 dirty.insert(STATE_URI_DOCUMENT_HISTORY);
                 dirty.insert(STATE_URI_DRAWING_REVIEW);
+                dirty.insert(STATE_URI_MODEL_TOPOLOGY);
             }
             if sketches_changed {
                 dirty.insert(STATE_URI_SKETCH_DIAGNOSTICS);

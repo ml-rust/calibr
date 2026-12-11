@@ -1480,3 +1480,205 @@ fn superseded_job_id_late_arrival_preserves_active_job_state()
 
     Ok(())
 }
+
+#[test]
+fn doc_save_and_doc_open_confinement_rejects_traversal_and_escapes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ws_root =
+        std::env::temp_dir().join(format!("calibr_doc_confinement_{}", std::process::id()));
+    let outside_root =
+        std::env::temp_dir().join(format!("calibr_doc_outside_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws_root);
+    let _ = std::fs::remove_dir_all(&outside_root);
+    std::fs::create_dir_all(&ws_root)?;
+    std::fs::create_dir_all(&outside_root)?;
+
+    let mut state = StudioState::default();
+    state.open_sample("mounting-bracket")?;
+    state.history.file_path = Some(ws_root.join("seed.calibr"));
+
+    // 1. Parent traversal rejected.
+    let err_trav = state.dispatch_action(&StudioAction::DocSave {
+        path: "../escape.calibr".to_owned(),
+    });
+    assert!(err_trav.is_err(), "parent traversal must be rejected");
+
+    // 2. Absolute path outside workspace rejected (even inside temp_dir).
+    let outside_file = outside_root.join("outside.calibr");
+    std::fs::write(&outside_file, "calibr 1\nunits mm\nlifecycle in_work\n")?;
+    let err_abs_save = state.dispatch_action(&StudioAction::DocSave {
+        path: outside_file.display().to_string(),
+    });
+    assert!(
+        err_abs_save.is_err(),
+        "absolute path outside workspace must be rejected for doc_save"
+    );
+    let err_abs_open = state.dispatch_action(&StudioAction::DocOpen {
+        path: outside_file.display().to_string(),
+    });
+    assert!(
+        err_abs_open.is_err(),
+        "absolute path outside workspace must be rejected for doc_open"
+    );
+
+    // 3. Symlink escape rejected on Unix.
+    #[cfg(unix)]
+    {
+        let symlink_path = ws_root.join("escape_link");
+        std::os::unix::fs::symlink(&outside_root, &symlink_path)?;
+        let err_sym_open = state.dispatch_action(&StudioAction::DocOpen {
+            path: "escape_link/outside.calibr".to_owned(),
+        });
+        assert!(
+            err_sym_open.is_err(),
+            "symlink escape must be rejected for doc_open"
+        );
+        let err_sym_save = state.dispatch_action(&StudioAction::DocSave {
+            path: "escape_link/new.calibr".to_owned(),
+        });
+        assert!(
+            err_sym_save.is_err(),
+            "symlink escape must be rejected for doc_save"
+        );
+    }
+
+    // 4. Non-.calibr extension rejected for doc_save.
+    let err_ext = state.dispatch_action(&StudioAction::DocSave {
+        path: "model.step".to_owned(),
+    });
+    assert!(
+        err_ext.is_err(),
+        "doc_save must reject non-.calibr extension"
+    );
+
+    // 5. Valid workspace-relative .calibr roundtrip succeeds.
+    let save_res = state.dispatch_action(&StudioAction::DocSave {
+        path: "sub/bracket.calibr".to_owned(),
+    })?;
+    assert!(save_res.ok);
+    assert!(ws_root.join("sub/bracket.calibr").is_file());
+    assert!(save_res.data["bytes_written"].as_u64().unwrap_or(0) > 0);
+
+    let expected_bodies = state.scene.bodies.len();
+    let expected_features = state.features.len();
+
+    let _ = state.dispatch_action(&StudioAction::DocReset)?;
+    state.history.file_path = Some(ws_root.join("seed.calibr"));
+    let open_res = state.dispatch_action(&StudioAction::DocOpen {
+        path: "sub/bracket.calibr".to_owned(),
+    })?;
+    assert!(open_res.ok);
+    assert_eq!(open_res.data["body_count"], json!(expected_bodies));
+    assert_eq!(open_res.data["feature_count"], json!(expected_features));
+
+    let _ = std::fs::remove_dir_all(&ws_root);
+    let _ = std::fs::remove_dir_all(&outside_root);
+    Ok(())
+}
+
+#[test]
+fn select_face_edge_body_and_fea_face_load_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::default();
+    state.open_sample("fea-l-bracket")?;
+    let host = state.ensure_axp_host()?;
+    let dir = std::env::temp_dir().join(format!("calibr_sel_fea_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let (sid, _token) = rt.block_on(host.open_ai_session(&dir, EnforcementTier::DevNone, None))?;
+
+    let eval = state
+        .last_eval
+        .as_ref()
+        .ok_or("missing evaluated fea-l-bracket")?;
+    let body = eval
+        .bodies
+        .get(&calibr::model::BodyId(1))
+        .ok_or("missing body 1")?;
+    let face_ids = body.solid.face_ids();
+    let edge_ids = body.solid.edge_ids();
+    assert!(face_ids.len() >= 2, "expected at least 2 faces");
+    assert!(!edge_ids.is_empty(), "expected at least 1 edge");
+
+    let face_a = face_ids[0].index();
+    let face_b = face_ids[face_ids.len() - 1].index();
+    let edge_a = edge_ids[0].index();
+
+    // 1. SelectBody, SelectFace (append), SelectEdge (append) -> verify state://selection/active.
+    let sel_body = state.dispatch_action(&StudioAction::SelectBody {
+        body_id: 1,
+        append: false,
+    })?;
+    assert!(sel_body.ok);
+    let sel_face = state.dispatch_action(&StudioAction::SelectFace {
+        body_id: 1,
+        face_index: face_a,
+        append: true,
+    })?;
+    assert!(sel_face.ok);
+    let sel_edge = state.dispatch_action(&StudioAction::SelectEdge {
+        body_id: 1,
+        edge_index: edge_a,
+        append: true,
+    })?;
+    assert!(sel_edge.ok);
+
+    let active_sel = host.read_state(&sid, &[calibr_axp::STATE_URI_SELECTION_ACTIVE.to_owned()])?;
+    let sel_val = &active_sel
+        .entries
+        .get(calibr_axp::STATE_URI_SELECTION_ACTIVE)
+        .ok_or("missing state://selection/active")?
+        .value;
+    assert_eq!(sel_val["body_ids"], json!([1]));
+    assert_eq!(sel_val["faces"], json!([[1, u64::from(face_a)]]));
+    assert_eq!(sel_val["edges"], json!([[1, u64::from(edge_a)]]));
+
+    // 2. ClearSelection clears all active selection sets.
+    let cleared = state.dispatch_action(&StudioAction::ClearSelection)?;
+    assert!(cleared.ok);
+    let cleared_sel =
+        host.read_state(&sid, &[calibr_axp::STATE_URI_SELECTION_ACTIVE.to_owned()])?;
+    let cleared_val = &cleared_sel
+        .entries
+        .get(calibr_axp::STATE_URI_SELECTION_ACTIVE)
+        .ok_or("missing state://selection/active after clear")?
+        .value;
+    assert_eq!(cleared_val["body_ids"], json!([]));
+    assert_eq!(cleared_val["faces"], json!([]));
+    assert_eq!(cleared_val["edges"], json!([]));
+
+    // 3. Assign FEA fixed support + load by face and run FEA.
+    let fix_res = state.dispatch_action(&StudioAction::SimSetFixedSupport {
+        face_set: None,
+        body_id: Some(1),
+        face_index: Some(face_a),
+    })?;
+    assert!(fix_res.ok);
+    assert_eq!(
+        fix_res.data["fixed_set"],
+        json!(format!("Face {face_a} (Body 1)"))
+    );
+
+    let load_res = state.dispatch_action(&StudioAction::SimSetLoad {
+        force_n: Some([0.0, 0.0, -500.0]),
+        face_set: None,
+        body_id: Some(1),
+        face_index: Some(face_b),
+    })?;
+    assert!(load_res.ok);
+    assert_eq!(
+        load_res.data["load_set"],
+        json!(format!("Face {face_b} (Body 1)"))
+    );
+    assert_eq!(load_res.data["load_force_n"], json!([0.0, 0.0, -500.0]));
+
+    let fea_res = state.dispatch_action(&StudioAction::SimRunFea)?;
+    assert!(fea_res.ok);
+    let vm = fea_res.data["von_mises_mpa"]
+        .as_f64()
+        .ok_or("missing von_mises_mpa")?;
+    assert!(vm > 0.0, "expected positive von Mises stress, got {vm}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    Ok(())
+}

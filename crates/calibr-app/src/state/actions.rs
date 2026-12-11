@@ -250,8 +250,10 @@ impl StudioState {
         actor: ActorKind,
     ) -> Result<PathBuf, AppError> {
         let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::Cli("output path must not be empty".to_owned()));
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AppError::Cli(
+                "output path must not be empty or contain NUL bytes".to_owned(),
+            ));
         }
         let candidate = PathBuf::from(trimmed);
         if actor == ActorKind::Human {
@@ -289,10 +291,18 @@ impl StudioState {
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let mut ancestor = resolved.as_path();
         let canonical_base = loop {
-            if ancestor.exists() {
-                break ancestor.canonicalize().map_err(|err| {
-                    AppError::Cli(format!("invalid output path '{trimmed}': {err}"))
-                })?;
+            match std::fs::symlink_metadata(ancestor) {
+                Ok(_) => {
+                    break ancestor.canonicalize().map_err(|err| {
+                        AppError::Cli(format!("invalid output path '{trimmed}': {err}"))
+                    })?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(AppError::Cli(format!(
+                        "invalid output path '{trimmed}': {err}"
+                    )));
+                }
             }
             let Some(name) = ancestor.file_name() else {
                 return Err(AppError::Cli(format!(
@@ -313,13 +323,69 @@ impl StudioState {
         }
         if !allowed_roots
             .iter()
-            .any(|root| normalized.starts_with(root))
+            .any(|root| normalized.starts_with(root) && normalized != *root)
         {
             return Err(AppError::Cli(format!(
                 "external output path '{trimmed}' escapes workspace and temp roots"
             )));
         }
         Ok(normalized)
+    }
+
+    pub(super) fn confine_workspace_read_path(
+        &self,
+        raw_path: &str,
+        actor: ActorKind,
+    ) -> Result<PathBuf, AppError> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AppError::Cli(
+                "input path must not be empty or contain NUL bytes".to_owned(),
+            ));
+        }
+        if actor == ActorKind::Human {
+            return Ok(PathBuf::from(trimmed));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let root = self.assistant_workspace_root();
+            calibr_axp::resolve_workspace_input_path(&root, trimmed)
+                .map_err(|err| AppError::Cli(err.to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(AppError::Cli(
+                "workspace file access is unavailable on wasm32".to_owned(),
+            ))
+        }
+    }
+
+    pub(super) fn confine_workspace_write_path(
+        &self,
+        raw_path: &str,
+        actor: ActorKind,
+    ) -> Result<PathBuf, AppError> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(AppError::Cli(
+                "output path must not be empty or contain NUL bytes".to_owned(),
+            ));
+        }
+        if actor == ActorKind::Human {
+            return Ok(PathBuf::from(trimmed));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let root = self.assistant_workspace_root();
+            calibr_axp::resolve_workspace_output_path(&root, trimmed)
+                .map_err(|err| AppError::Cli(err.to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(AppError::Cli(
+                "workspace file access is unavailable on wasm32".to_owned(),
+            ))
+        }
     }
 
     /// Dispatches a [`StudioAction`] on behalf of an external/AXP controller, synchronizing
@@ -1767,6 +1833,211 @@ impl StudioState {
                     "Cancelled Render Studio job".to_owned(),
                     json!({
                         "running": self.render_studio.running,
+                    }),
+                )
+            }
+            StudioAction::DocSave { path } => {
+                let resolved = self.confine_workspace_write_path(path, actor)?;
+                let is_calibr = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("calibr"));
+                if !is_calibr {
+                    return Err(AppError::Cli(format!(
+                        "doc_save requires a .calibr file extension, got '{}'",
+                        resolved.display()
+                    )));
+                }
+                if let Some(parent) = resolved.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let bytes_written = self.save_document(&resolved)?;
+                let rev = self.geometry_revision;
+                (
+                    format!("Saved {} ({bytes_written} B)", resolved.display()),
+                    json!({
+                        "path": resolved.display().to_string(),
+                        "bytes_written": bytes_written,
+                        "revision": rev,
+                        "revision_tag": format!("rev-{rev}"),
+                    }),
+                )
+            }
+            StudioAction::DocOpen { path } => {
+                let resolved = self.confine_workspace_read_path(path, actor)?;
+                if !resolved.is_file() {
+                    return Err(AppError::Cli(format!(
+                        "document path is not an existing file: '{}'",
+                        resolved.display()
+                    )));
+                }
+                let ext = resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let supported = matches!(
+                    ext.as_str(),
+                    "calibr"
+                        | "step"
+                        | "stp"
+                        | "igs"
+                        | "iges"
+                        | "stl"
+                        | "3mf"
+                        | "obj"
+                        | "fcstd"
+                        | "f3d"
+                        | "f3z"
+                        | "3dm"
+                        | "svg"
+                        | "dxf"
+                        | "glb"
+                        | "gltf"
+                );
+                if !supported {
+                    return Err(AppError::Cli(format!(
+                        "unsupported CAD file extension '.{ext}' for '{}'",
+                        resolved.display()
+                    )));
+                }
+                self.open_file(&resolved)?;
+                let rev = self.geometry_revision;
+                (
+                    format!("Opened {}", resolved.display()),
+                    json!({
+                        "path": resolved.display().to_string(),
+                        "body_count": self.scene.bodies.len(),
+                        "feature_count": self.features.len(),
+                        "revision": rev,
+                        "revision_tag": format!("rev-{rev}"),
+                    }),
+                )
+            }
+            StudioAction::SelectBody { body_id, append } => {
+                self.select_body(*body_id, *append)?;
+                let bodies: Vec<u64> = self
+                    .scene
+                    .selection
+                    .selected_bodies
+                    .iter()
+                    .map(|b| b.0)
+                    .collect();
+                (
+                    format!("Selected {}", self.selection_label),
+                    json!({
+                        "body_id": body_id,
+                        "append": append,
+                        "selected_bodies": bodies,
+                        "selection_label": self.selection_label,
+                    }),
+                )
+            }
+            StudioAction::SelectFace {
+                body_id,
+                face_index,
+                append,
+            } => {
+                self.select_face(*body_id, *face_index, *append)?;
+                let faces: Vec<[u64; 2]> = self
+                    .scene
+                    .selection
+                    .selected_faces
+                    .iter()
+                    .map(|&(bid, fid)| [bid.0, u64::from(fid.index())])
+                    .collect();
+                (
+                    format!("Selected {}", self.selection_label),
+                    json!({
+                        "body_id": body_id,
+                        "face_index": face_index,
+                        "append": append,
+                        "selected_faces": faces,
+                        "selection_label": self.selection_label,
+                    }),
+                )
+            }
+            StudioAction::SelectEdge {
+                body_id,
+                edge_index,
+                append,
+            } => {
+                self.select_edge(*body_id, *edge_index, *append)?;
+                let edges: Vec<[u64; 2]> = self
+                    .scene
+                    .selection
+                    .selected_edges
+                    .iter()
+                    .map(|&(bid, eid)| [bid.0, u64::from(eid.index())])
+                    .collect();
+                (
+                    format!("Selected {}", self.selection_label),
+                    json!({
+                        "body_id": body_id,
+                        "edge_index": edge_index,
+                        "append": append,
+                        "selected_edges": edges,
+                        "selection_label": self.selection_label,
+                    }),
+                )
+            }
+            StudioAction::ClearSelection => {
+                self.clear_selection();
+                (
+                    "Cleared selection".to_owned(),
+                    json!({
+                        "selection_label": self.selection_label,
+                    }),
+                )
+            }
+            StudioAction::SimSetFixedSupport {
+                face_set,
+                body_id,
+                face_index,
+            } => {
+                let body_face = match (body_id, face_index) {
+                    (Some(b), Some(f)) => Some((*b, *f)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(AppError::Cli(
+                            "sim_set_fixed_support requires both body_id and face_index".to_owned(),
+                        ));
+                    }
+                };
+                self.sim_set_fixed_support(face_set.as_deref(), body_face)?;
+                (
+                    format!("Assigned fixed support: {}", self.sim_setup.fixed_set),
+                    json!({
+                        "fixed_set": self.sim_setup.fixed_set,
+                    }),
+                )
+            }
+            StudioAction::SimSetLoad {
+                force_n,
+                face_set,
+                body_id,
+                face_index,
+            } => {
+                let body_face = match (body_id, face_index) {
+                    (Some(b), Some(f)) => Some((*b, *f)),
+                    (None, None) => None,
+                    _ => {
+                        return Err(AppError::Cli(
+                            "sim_set_load requires both body_id and face_index".to_owned(),
+                        ));
+                    }
+                };
+                self.sim_set_load(*force_n, face_set.as_deref(), body_face)?;
+                (
+                    format!(
+                        "Assigned load {:?} N on {}",
+                        self.sim_setup.load_force_n, self.sim_setup.load_set
+                    ),
+                    json!({
+                        "load_set": self.sim_setup.load_set,
+                        "load_force_n": self.sim_setup.load_force_n,
                     }),
                 )
             }

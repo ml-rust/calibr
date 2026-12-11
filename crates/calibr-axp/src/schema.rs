@@ -65,7 +65,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 88-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 96-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -703,6 +703,94 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 ),
             ]),
             &["preset"],
+        ),
+        branch(
+            "doc_save",
+            "Save active canonical .calibr CST document to workspace-confined path.",
+            props(&[("path", json!({ "type": "string" }))]),
+            &["path"],
+        ),
+        branch(
+            "doc_open",
+            "Open or import supported CAD file from workspace-confined path.",
+            props(&[("path", json!({ "type": "string" }))]),
+            &["path"],
+        ),
+        branch(
+            "select_body",
+            "Select solid or surface body by body_id.",
+            props(&[
+                ("body_id", json!({ "type": "integer", "minimum": 1 })),
+                ("append", json!({ "type": "boolean" })),
+            ]),
+            &["body_id"],
+        ),
+        branch(
+            "select_face",
+            "Select topological B-Rep face by body_id and face_index.",
+            props(&[
+                ("body_id", json!({ "type": "integer", "minimum": 1 })),
+                ("face_index", json!({ "type": "integer", "minimum": 0 })),
+                ("append", json!({ "type": "boolean" })),
+            ]),
+            &["body_id", "face_index"],
+        ),
+        branch(
+            "select_edge",
+            "Select topological B-Rep edge by body_id and edge_index.",
+            props(&[
+                ("body_id", json!({ "type": "integer", "minimum": 1 })),
+                ("edge_index", json!({ "type": "integer", "minimum": 0 })),
+                ("append", json!({ "type": "boolean" })),
+            ]),
+            &["body_id", "edge_index"],
+        ),
+        branch(
+            "clear_selection",
+            "Clear all active body, face, and edge selections.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sim_set_fixed_support",
+            "Assign FEA fixed-support boundary condition by face, face_set, or active selection.",
+            props(&[
+                ("face_set", json!({ "type": ["string", "null"] })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "face_index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_set_load",
+            "Assign FEA structural load vector and target face by face, face_set, or active selection.",
+            props(&[
+                (
+                    "force_n",
+                    json!({
+                        "type": ["array", "null"],
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3
+                    }),
+                ),
+                ("face_set", json!({ "type": ["string", "null"] })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "face_index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+            ]),
+            &[],
         ),
     ];
 

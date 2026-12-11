@@ -433,6 +433,107 @@ impl StudioState {
         self.bump_sketch_revision();
     }
 
+    /// Assigns the FEA fixed-support boundary condition from an explicit `(body_id, face_index)`,
+    /// an explicit `face_set` label, or the active face selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `body_face` is invalid or `face_set` is empty.
+    pub fn sim_set_fixed_support(
+        &mut self,
+        face_set: Option<&str>,
+        body_face: Option<(u64, u32)>,
+    ) -> Result<(), AppError> {
+        let trimmed_face_set = match face_set {
+            Some(raw_set) => {
+                let trimmed = raw_set.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::Cli("face_set must not be empty".to_owned()));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if let Some((bid, fid)) = body_face {
+            self.select_face(bid, fid, false)?;
+        }
+        if let Some(trimmed) = trimmed_face_set {
+            self.sim_setup.fixed_set = trimmed.to_owned();
+            self.inspector = InspectorPanel::SimSetup;
+            self.update_sim_overlay_arrows();
+            self.sketch_dof_label = format!("Fixed Support: {trimmed}");
+            self.toast = Some((false, format!("Assigned fixed support: {trimmed}")));
+            self.bump_sketch_revision();
+        } else {
+            self.sim_assign_fixed_support();
+        }
+        Ok(())
+    }
+
+    /// Assigns the FEA structural load vector and target face from an explicit `(body_id, face_index)`,
+    /// an explicit `face_set` label, or the active face selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `force_n` has non-finite components, `body_face` is invalid, or `face_set` is empty.
+    pub fn sim_set_load(
+        &mut self,
+        force_n: Option<[f64; 3]>,
+        face_set: Option<&str>,
+        body_face: Option<(u64, u32)>,
+    ) -> Result<(), AppError> {
+        if let Some(f) = force_n
+            && !f.iter().all(|v| v.is_finite())
+        {
+            return Err(AppError::Cli(
+                "load force_n components must be finite".to_owned(),
+            ));
+        }
+        let trimmed_face_set = match face_set {
+            Some(raw_set) => {
+                let trimmed = raw_set.trim();
+                if trimmed.is_empty() {
+                    return Err(AppError::Cli("face_set must not be empty".to_owned()));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        if let Some((bid, fid)) = body_face {
+            self.select_face(bid, fid, false)?;
+        }
+        if let Some(trimmed) = trimmed_face_set {
+            self.sim_setup.load_set = trimmed.to_owned();
+            if let Some(f) = force_n {
+                self.sim_setup.load_force_n = f;
+            }
+        } else if let Some(f) = force_n {
+            self.sim_setup.load_force_n = f;
+            if let Some(&(bid, fid)) = self.scene.selection.selected_faces.iter().next() {
+                self.sim_setup.load_set = format!("Face {} (Body {})", fid.index(), bid.0);
+            }
+        } else {
+            self.sim_assign_load(None);
+            return Ok(());
+        }
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        let f = self.sim_setup.load_force_n;
+        self.sketch_dof_label = format!(
+            "Load [{:.0}, {:.0}, {:.0}] N on {}",
+            f[0], f[1], f[2], self.sim_setup.load_set
+        );
+        self.toast = Some((
+            false,
+            format!(
+                "Assigned load [{:.0}, {:.0}, {:.0}] N on {}",
+                f[0], f[1], f[2], self.sim_setup.load_set
+            ),
+        ));
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
     /// Prepares a self-contained `Send + 'static` [`SimMeshInput`] snapshot for synchronous or
     /// background tetrahedral meshing and claims `sim_setup.is_solving` under a fresh [`ComputeRevisionStamp`].
     ///

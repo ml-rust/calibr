@@ -6,6 +6,9 @@ use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use axp_core::StateProvider;
 use axp_proto::{StateEntry, StateSummary};
+use cadr::brep::{
+    CurveKind, EdgeSignature, EntityKind, FaceSignature, LocalRole, PersistentRef, SurfaceKind,
+};
 use calibr::draw::DrawingSheet;
 use calibr::features::PartEvaluation;
 use calibr::model::CstDocument;
@@ -15,12 +18,16 @@ use serde_json::{Value, json};
 use crate::engine::{
     ActiveViewSnapshot, CAD_FILE_EXTENSIONS, CadSessionEngine, MAX_WORKSPACE_FILES,
     STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
-    STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS, STATE_URI_VIEWPORT_CAMERA,
-    STATE_URI_WORKSPACE_FILES, SelectionSummary, SessionInner, SolverStatus,
+    STATE_URI_FEATURES_TIMELINE, STATE_URI_MODEL_TOPOLOGY, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
+    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, SelectionSummary, SessionInner,
+    SolverStatus,
 };
 use crate::review::review_drawing;
 
+const MAX_TOPOLOGY_BODIES: usize = 32;
+const MAX_TOPOLOGY_FACES_PER_BODY: usize = 128;
+const MAX_TOPOLOGY_EDGES_PER_BODY: usize = 256;
 pub(crate) const ENGINE_STATE_PROVIDER_ID: &str = "calibr-engine";
 
 const JSON_CONTENT_TYPE: &str = "application/json";
@@ -34,6 +41,7 @@ pub(crate) const DOC_MUTATION_URIS: &[&str] = &[
     STATE_URI_SOLVER_STATUS,
     STATE_URI_DOCUMENT_HISTORY,
     STATE_URI_DOCUMENT_CST,
+    STATE_URI_MODEL_TOPOLOGY,
 ];
 
 pub(crate) const RESET_MUTATION_URIS: &[&str] = &[
@@ -45,6 +53,7 @@ pub(crate) const RESET_MUTATION_URIS: &[&str] = &[
     STATE_URI_SOLVER_STATUS,
     STATE_URI_DOCUMENT_HISTORY,
     STATE_URI_DOCUMENT_CST,
+    STATE_URI_MODEL_TOPOLOGY,
 ];
 
 /// Monotonic per-URI revision counters starting at `1` for each lazy engine state URI.
@@ -60,6 +69,7 @@ pub(crate) struct UriRevisions {
     pub(crate) document_history: u64,
     pub(crate) workspace_files: u64,
     pub(crate) document_cst: u64,
+    pub(crate) model_topology: u64,
 }
 
 impl Default for UriRevisions {
@@ -75,6 +85,7 @@ impl Default for UriRevisions {
             document_history: 1,
             workspace_files: 1,
             document_cst: 1,
+            model_topology: 1,
         }
     }
 }
@@ -131,6 +142,11 @@ impl UriRevisions {
                 STATE_URI_DOCUMENT_CST,
                 TEXT_CONTENT_TYPE,
                 &mut self.document_cst,
+            ),
+            STATE_URI_MODEL_TOPOLOGY => (
+                STATE_URI_MODEL_TOPOLOGY,
+                JSON_CONTENT_TYPE,
+                &mut self.model_topology,
             ),
             _ => return None,
         };
@@ -196,6 +212,11 @@ impl UriRevisions {
                 self.workspace_files,
             ),
             (STATE_URI_DOCUMENT_CST, TEXT_CONTENT_TYPE, self.document_cst),
+            (
+                STATE_URI_MODEL_TOPOLOGY,
+                JSON_CONTENT_TYPE,
+                self.model_topology,
+            ),
         ];
         all.into_iter()
             .filter(|(uri, _, _)| prefix.is_none_or(|p| uri.starts_with(p)))
@@ -456,6 +477,18 @@ impl StateProvider for CadEngineStateProvider {
                 let val = Value::String(doc.to_canonical_text());
                 (TEXT_CONTENT_TYPE, rev, val)
             }
+            STATE_URI_MODEL_TOPOLOGY => {
+                let (rev, doc_rev, eval): (u64, u64, Option<Arc<PartEvaluation>>) = {
+                    let guard = inner.read().unwrap_or_else(PoisonError::into_inner);
+                    (
+                        guard.uri_revs.model_topology,
+                        guard.revision,
+                        guard.evaluation.clone(),
+                    )
+                };
+                let val = build_model_topology_from_eval(doc_rev, eval.as_deref());
+                (JSON_CONTENT_TYPE, rev, val)
+            }
             _ => return None,
         };
 
@@ -628,5 +661,160 @@ pub(crate) fn scan_workspace_cad_files(root: &Path, scan_dir: &Path) -> Value {
         "truncated": truncated,
         "max_entries": MAX_WORKSPACE_FILES,
         "files": files,
+    })
+}
+
+fn surface_kind_str(kind: SurfaceKind) -> &'static str {
+    match kind {
+        SurfaceKind::Plane => "Plane",
+        SurfaceKind::Cylinder => "Cylinder",
+        SurfaceKind::Cone => "Cone",
+        SurfaceKind::Sphere => "Sphere",
+        SurfaceKind::Torus => "Torus",
+        SurfaceKind::Nurbs => "Nurbs",
+    }
+}
+
+fn curve_kind_str(kind: CurveKind) -> &'static str {
+    match kind {
+        CurveKind::Line => "Line",
+        CurveKind::Circle => "Circle",
+        CurveKind::Ellipse => "Ellipse",
+        CurveKind::Nurbs => "Nurbs",
+    }
+}
+
+fn format_compact_ptn(pref: &PersistentRef) -> String {
+    let kind = match pref.kind {
+        EntityKind::Face => "face",
+        EntityKind::Edge => "edge",
+        EntityKind::Vertex => "vertex",
+    };
+    let role = match pref.role {
+        LocalRole::CapStart { .. } => "cap_start".to_owned(),
+        LocalRole::CapEnd { .. } => "cap_end".to_owned(),
+        LocalRole::Side { index } => format!("side_{index}"),
+        LocalRole::Body { index } => format!("body_{index}"),
+        LocalRole::Seam { index } => format!("seam_{index}"),
+        LocalRole::Apex { index } => format!("apex_{index}"),
+        LocalRole::Blend { index } => format!("blend_{index}"),
+        LocalRole::Corner { index } => format!("corner_{index}"),
+        LocalRole::Intersection {
+            a_slot,
+            b_slot,
+            branch,
+        } => format!("ix_{a_slot}_{b_slot}_{branch}"),
+        LocalRole::Semantic { namespace, code } => format!("sem_{namespace}_{code}"),
+    };
+    format!(
+        "{kind}:{}:{}:{role}:{}",
+        pref.origin.feature_id, pref.origin.step, pref.split_index
+    )
+}
+
+fn build_model_topology_from_eval(revision: u64, evaluation: Option<&PartEvaluation>) -> Value {
+    let Some(eval) = evaluation else {
+        return json!({
+            "revision": revision,
+            "revision_tag": CadSessionEngine::format_revision(revision),
+            "body_count": 0,
+            "bodies_truncated": false,
+            "bodies": [],
+        });
+    };
+
+    let total_bodies = eval.bodies.len();
+    let bodies_truncated = total_bodies > MAX_TOPOLOGY_BODIES;
+    let mut bodies = Vec::with_capacity(total_bodies.min(MAX_TOPOLOGY_BODIES));
+
+    for body in eval.bodies.values().take(MAX_TOPOLOGY_BODIES) {
+        let (v_count, e_count, f_count) = body.solid.topology_counts();
+        let bbox = body.solid.bounding_box().unwrap_or(body.mass.bounding_box);
+        let last_hist = body.history.last();
+
+        let mut face_ids = body.solid.face_ids();
+        face_ids.sort_by_key(|fid| (fid.index(), fid.generation()));
+        let faces_truncated = face_ids.len() > MAX_TOPOLOGY_FACES_PER_BODY;
+        let faces: Vec<Value> = face_ids
+            .into_iter()
+            .take(MAX_TOPOLOGY_FACES_PER_BODY)
+            .map(|fid| {
+                let sig = FaceSignature::from_model(&body.solid.model, fid).ok();
+                let edge_indices: Vec<u32> = body
+                    .solid
+                    .face_edge_ids(fid)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|eid| eid.index())
+                    .collect();
+                let ptn = last_hist
+                    .and_then(|h| h.face_result_ref(fid))
+                    .map(|pref| format_compact_ptn(&pref));
+                json!({
+                    "face_index": fid.index(),
+                    "generation": fid.generation(),
+                    "surface_kind": sig.as_ref().map(|s| surface_kind_str(s.kind)),
+                    "normal": sig.as_ref().map(|s| s.normal),
+                    "centroid_mm": sig.as_ref().map(|s| s.centroid),
+                    "area_mm2": sig.as_ref().map(|s| s.area),
+                    "edge_indices": edge_indices,
+                    "ptn": ptn,
+                })
+            })
+            .collect();
+
+        let mut edge_ids = body.solid.edge_ids();
+        edge_ids.sort_by_key(|eid| (eid.index(), eid.generation()));
+        let edges_truncated = edge_ids.len() > MAX_TOPOLOGY_EDGES_PER_BODY;
+        let edges: Vec<Value> = edge_ids
+            .into_iter()
+            .take(MAX_TOPOLOGY_EDGES_PER_BODY)
+            .map(|eid| {
+                let sig = EdgeSignature::from_model(&body.solid.model, 0, eid).ok();
+                let adjacent_face_indices: Vec<u32> = sig.as_ref().map_or_else(Vec::new, |s| {
+                    s.adjacent_faces.iter().map(|t| t.index).collect()
+                });
+                let ptn = last_hist
+                    .and_then(|h| h.edge_result_ref(eid))
+                    .map(|pref| format_compact_ptn(&pref));
+                json!({
+                    "edge_index": eid.index(),
+                    "generation": eid.generation(),
+                    "curve_kind": sig.as_ref().map(|s| curve_kind_str(s.kind)),
+                    "midpoint_mm": sig.as_ref().map(|s| s.midpoint),
+                    "endpoints_mm": sig.as_ref().map(|s| s.endpoints),
+                    "length_mm": sig.as_ref().map(|s| s.length),
+                    "adjacent_face_indices": adjacent_face_indices,
+                    "ptn": ptn,
+                })
+            })
+            .collect();
+
+        bodies.push(json!({
+            "body_id": body.id.0,
+            "name": body.name,
+            "role": format!("{:?}", body.role),
+            "counts": {
+                "vertices": v_count,
+                "edges": e_count,
+                "faces": f_count,
+            },
+            "bbox_mm": {
+                "min": bbox.0,
+                "max": bbox.1,
+            },
+            "faces_truncated": faces_truncated,
+            "edges_truncated": edges_truncated,
+            "faces": faces,
+            "edges": edges,
+        }));
+    }
+
+    json!({
+        "revision": revision,
+        "revision_tag": CadSessionEngine::format_revision(revision),
+        "body_count": total_bodies,
+        "bodies_truncated": bodies_truncated,
+        "bodies": bodies,
     })
 }

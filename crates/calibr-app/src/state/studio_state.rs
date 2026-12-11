@@ -15,7 +15,7 @@ use calibr::view::{
     OverlayScene, PickHit, SceneBvh, ThemeMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use calibr_axp::{ActivityBus, LiveStudioController};
+use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 
 use super::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
@@ -216,6 +216,9 @@ pub struct StudioState {
     /// Persistent in-process `CalibrAxpHost` + `AssistantHarness` runtime shared across turns.
     #[cfg(not(target_arch = "wasm32"))]
     pub assistant_runtime: Arc<tokio::sync::Mutex<Option<PersistentAssistantRuntime>>>,
+    /// Shared in-process `CalibrAxpHost` per Studio process (loopback, Assistant, playbooks).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub axp_host: Option<Arc<CalibrAxpHost>>,
     /// In-process real-time activity bus (exposed over loopback only when `--automation` / `CALIBR_AUTOMATION=1` is active).
     #[cfg(not(target_arch = "wasm32"))]
     pub activity_bus: Arc<ActivityBus>,
@@ -388,6 +391,8 @@ impl Default for StudioState {
             copilot: CopilotState::default(),
             #[cfg(not(target_arch = "wasm32"))]
             assistant_runtime: Arc::new(tokio::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            axp_host: None,
             #[cfg(not(target_arch = "wasm32"))]
             activity_bus: Arc::new(ActivityBus::new()),
             #[cfg(not(target_arch = "wasm32"))]

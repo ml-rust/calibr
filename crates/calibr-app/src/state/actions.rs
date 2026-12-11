@@ -3,11 +3,14 @@
 
 use std::path::{Component, PathBuf};
 
-use calibr::model::{BodyId, FeatureId};
+use std::sync::Arc;
+
+use calibr::model::{BodyId, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::sketch::SketchConstraint;
 use calibr::view::{NavPreset, ShadingMode, StandardView};
 use calibr_axp::{ActivityPhase, ActorKind, StudioAction, StudioActionResult};
 use calibr_ergo::PostureMode;
+use matlr::MaterialRegistry;
 use serde_json::json;
 
 use super::{
@@ -630,6 +633,10 @@ impl StudioState {
             }
             StudioAction::DocUndo => {
                 let undone = self.undo()?;
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
+                let undo_depth = self.history.undo_stack.undo_len();
+                let redo_depth = self.history.undo_stack.redo_len();
                 (
                     if undone {
                         "Undid last edit".to_owned()
@@ -638,13 +645,23 @@ impl StudioState {
                     },
                     json!({
                         "undone": undone,
-                        "undo_remaining": self.history.undo_stack.undo_len(),
-                        "redo_remaining": self.history.undo_stack.redo_len(),
+                        "undo_remaining": undo_depth,
+                        "redo_remaining": redo_depth,
+                        "undo_depth": undo_depth,
+                        "redo_depth": redo_depth,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "body_count": self.bodies.len(),
+                        "feature_count": self.features.len(),
                     }),
                 )
             }
             StudioAction::DocRedo => {
                 let redone = self.redo()?;
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
+                let undo_depth = self.history.undo_stack.undo_len();
+                let redo_depth = self.history.undo_stack.redo_len();
                 (
                     if redone {
                         "Redid edit".to_owned()
@@ -653,8 +670,14 @@ impl StudioState {
                     },
                     json!({
                         "redone": redone,
-                        "undo_remaining": self.history.undo_stack.undo_len(),
-                        "redo_remaining": self.history.undo_stack.redo_len(),
+                        "undo_remaining": undo_depth,
+                        "redo_remaining": redo_depth,
+                        "undo_depth": undo_depth,
+                        "redo_depth": redo_depth,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "body_count": self.bodies.len(),
+                        "feature_count": self.features.len(),
                     }),
                 )
             }
@@ -662,13 +685,27 @@ impl StudioState {
                 self.create_new_document_for_mode(WorkspaceMode::Part);
                 self.doc_title = "untitled.calibr".to_owned();
                 self.toast = Some((false, "Reset document to blank state".to_owned()));
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
                 (
                     "Reset document to blank state".to_owned(),
-                    json!({ "reset": true, "doc_title": self.doc_title }),
+                    json!({
+                        "approved": true,
+                        "reset": true,
+                        "doc_title": self.doc_title,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "undo_depth": self.history.undo_stack.undo_len(),
+                        "redo_depth": self.history.undo_stack.redo_len(),
+                        "body_count": self.bodies.len(),
+                        "feature_count": self.features.len(),
+                    }),
                 )
             }
             StudioAction::DocApplyCst { cst_source } => {
                 let changed = self.sync_document_from_assistant_cst(cst_source)?;
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
                 (
                     if changed {
                         format!(
@@ -681,6 +718,10 @@ impl StudioState {
                     },
                     json!({
                         "changed": changed,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "undo_depth": self.history.undo_stack.undo_len(),
+                        "redo_depth": self.history.undo_stack.redo_len(),
                         "body_count": self.bodies.len(),
                         "feature_count": self.features.len(),
                     }),
@@ -688,9 +729,20 @@ impl StudioState {
             }
             StudioAction::ParamSet { name, value } => {
                 self.apply_param_edit(name, value)?;
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
                 (
                     format!("Set parameter {name} = {value}"),
-                    json!({ "name": name, "value": value }),
+                    json!({
+                        "name": name,
+                        "value": value,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "undo_depth": self.history.undo_stack.undo_len(),
+                        "redo_depth": self.history.undo_stack.redo_len(),
+                        "body_count": self.bodies.len(),
+                        "feature_count": self.features.len(),
+                    }),
                 )
             }
             StudioAction::ViewStandard { view } => {
@@ -759,6 +811,161 @@ impl StudioState {
                 (
                     format!("Camera set to eye={eye:?} target={target:?}"),
                     json!({ "eye": eye, "target": target }),
+                )
+            }
+            StudioAction::ViewFocusBody { body_id } => {
+                let body = self.scene.bodies.get(&BodyId(*body_id)).ok_or_else(|| {
+                    AppError::Cli(format!("body_id {body_id} not found in scene"))
+                })?;
+                let mut bmin = [f64::INFINITY; 3];
+                let mut bmax = [f64::NEG_INFINITY; 3];
+                let mut any = false;
+                for &p in &body.mesh.welded_positions {
+                    any = true;
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(p[k]);
+                        bmax[k] = bmax[k].max(p[k]);
+                    }
+                }
+                if any && bmin[0].is_finite() && bmax[0].is_finite() {
+                    let aspect = f64::from(self.viewport_size.0.max(1))
+                        / f64::from(self.viewport_size.1.max(1));
+                    self.scene.camera.fit_bounds(bmin, bmax, aspect);
+                    self.bump_scene_revision();
+                }
+                (
+                    format!("Focused camera on body {body_id}"),
+                    json!({
+                        "focused_body_id": body_id,
+                        "eye": self.scene.camera.eye,
+                        "target": self.scene.camera.target,
+                    }),
+                )
+            }
+            StudioAction::FeatureInsert {
+                kind,
+                name,
+                body_id,
+                params,
+            } => {
+                let norm_kind = kind.trim().to_ascii_lowercase();
+                if !matches!(norm_kind.as_str(), "extrude" | "hole" | "fillet") {
+                    return Err(AppError::Cli(format!(
+                        "unsupported feature kind '{kind}'; expected extrude, hole, or fillet"
+                    )));
+                }
+                let next_id = self
+                    .history
+                    .doc
+                    .features()
+                    .into_iter()
+                    .map(|f| f.id.0)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let default_body =
+                    (*body_id).or_else(|| self.history.doc.bodies().first().map(|b| b.id.0));
+                let mut ops = Vec::new();
+                if let Some(bid) = default_body
+                    && !self.history.doc.bodies().iter().any(|b| b.id.0 == bid)
+                {
+                    ops.push(PatchOp::UpsertBody {
+                        id: BodyId(bid),
+                        name: format!("Body_{bid}"),
+                    });
+                }
+                let decl = FeatureDecl::new(FeatureId(next_id), norm_kind.clone(), name.clone())
+                    .with_body(default_body.map(BodyId))
+                    .with_params(params.clone());
+                ops.push(PatchOp::InsertFeature {
+                    before: None,
+                    feature: Box::new(decl),
+                });
+                self.apply_cst_patch(CstPatch::new(ops), format!("Insert {norm_kind} `{name}`"))?;
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
+                (
+                    format!("Inserted {norm_kind} feature `{name}`"),
+                    json!({
+                        "kind": norm_kind,
+                        "name": name,
+                        "feature_id": next_id,
+                        "body_id": default_body,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "undo_depth": self.history.undo_stack.undo_len(),
+                        "redo_depth": self.history.undo_stack.redo_len(),
+                        "body_count": self.bodies.len(),
+                        "feature_count": self.features.len(),
+                    }),
+                )
+            }
+            StudioAction::MaterialAssign { preset, body_id } => {
+                let trimmed = preset.trim();
+                let (display_name, appearance, density_kg_m3, canonical_id) =
+                    if let Some((disp, app)) =
+                        crate::render_studio::resolve_render_material_appearance(trimmed)
+                    {
+                        let reg = MaterialRegistry::with_builtin_presets();
+                        let solid = reg
+                            .solid_by_str(trimmed)
+                            .or_else(|| reg.solid_by_str(&trimmed.replace('-', "_")));
+                        let density = solid.map_or(2700.0, |m| m.density_kg_m3);
+                        let cid =
+                            solid.map_or_else(|| trimmed.to_owned(), |m| m.id.as_str().to_owned());
+                        (disp, app, density, cid)
+                    } else {
+                        return Err(AppError::Cli(format!("unknown material preset '{preset}'")));
+                    };
+                let mat = crate::render_studio::display_material_from_matlr(&appearance);
+                let swatch = [
+                    (mat.base_rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (mat.base_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (mat.base_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                ];
+                if let Some(bid) = *body_id {
+                    if let Some(body) = self.scene.bodies.get_mut(&BodyId(bid)) {
+                        body.material = mat;
+                    }
+                    if let Some(row) = self.bodies.iter_mut().find(|r| r.id == bid) {
+                        row.color_hex = swatch;
+                    }
+                    if let Some(eval_arc) = self.last_eval.as_mut() {
+                        let eval = Arc::make_mut(eval_arc);
+                        if let Some(body) = eval.bodies.get_mut(&BodyId(bid)) {
+                            body.mass.mass = body.mass.volume * 1e-9 * density_kg_m3;
+                        }
+                        let total_mass: f64 = eval.bodies.values().map(|b| b.mass.mass).sum();
+                        if let Some(combined) = eval.combined_mass.as_mut() {
+                            combined.mass = total_mass;
+                        }
+                    }
+                } else {
+                    for (&bid, body) in &mut self.scene.bodies {
+                        body.material = mat;
+                        if let Some(row) = self.bodies.iter_mut().find(|r| r.id == bid.0) {
+                            row.color_hex = swatch;
+                        }
+                    }
+                }
+                self.render_studio.active_material_slug = canonical_id.clone();
+                self.toast = Some((false, format!("Assigned material {display_name}")));
+                self.bump_scene_revision();
+                let rev = self.geometry_revision;
+                let rev_tag = format!("rev-{rev}");
+                (
+                    format!("Assigned material {display_name}"),
+                    json!({
+                        "preset": canonical_id,
+                        "body_id": body_id,
+                        "density_kg_m3": density_kg_m3,
+                        "revision": rev,
+                        "revision_tag": rev_tag,
+                        "undo_depth": self.history.undo_stack.undo_len(),
+                        "redo_depth": self.history.undo_stack.redo_len(),
+                        "body_count": self.bodies.len(),
+                        "feature_count": self.features.len(),
+                    }),
                 )
             }
             StudioAction::HubOpen => {
@@ -1560,6 +1767,8 @@ impl StudioState {
         };
 
         self.sync_automation();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
         let snapshot = build_studio_automation_state(self);
         let phase = if actor == ActorKind::Human {
             ActivityPhase::PointerActive {

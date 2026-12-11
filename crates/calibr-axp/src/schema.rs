@@ -65,7 +65,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 85-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 88-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -662,6 +662,47 @@ pub(crate) fn studio_action_input_schema() -> Value {
             "Cancel in-flight async Render Studio path-trace job.",
             props(&[]),
             &[],
+        ),
+        branch(
+            "view_focus_body",
+            "Frame and focus the 3D viewport camera on a specific body.",
+            props(&[("body_id", json!({ "type": "integer", "minimum": 1 }))]),
+            &["body_id"],
+        ),
+        branch(
+            "feature_insert",
+            "Insert a modeling feature (extrude, hole, fillet) into the live CST document.",
+            props(&[
+                (
+                    "kind",
+                    json!({ "type": "string", "enum": ["extrude", "hole", "fillet"] }),
+                ),
+                ("name", json!({ "type": "string" })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "params",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    }),
+                ),
+            ]),
+            &["kind", "name", "params"],
+        ),
+        branch(
+            "material_assign",
+            "Assign a matlr material preset to a body or active document.",
+            props(&[
+                ("preset", json!({ "type": "string" })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+            ]),
+            &["preset"],
         ),
     ];
 

@@ -483,6 +483,8 @@ impl StudioState {
         self.restore_3d_camera();
         self.record_recent_file(self.doc_title.clone());
         self.show_start_hub = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
         self.toast = Some((false, format!("Opened sample: {}", sample.title)));
         Ok(())
     }

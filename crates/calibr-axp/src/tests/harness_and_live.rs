@@ -1413,6 +1413,9 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::ViewShading { .. } => "view_shading",
             StudioAction::ViewProjectionToggle => "view_projection_toggle",
             StudioAction::ViewCamera { .. } => "view_camera",
+            StudioAction::ViewFocusBody { .. } => "view_focus_body",
+            StudioAction::FeatureInsert { .. } => "feature_insert",
+            StudioAction::MaterialAssign { .. } => "material_assign",
             StudioAction::HubOpen => "hub_open",
             StudioAction::HubDismiss => "hub_dismiss",
             StudioAction::ThemeToggle => "theme_toggle",
@@ -1545,6 +1548,19 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             eye: [100.0, 100.0, 100.0],
             target: [0.0, 0.0, 0.0],
         },
+        StudioAction::ViewFocusBody { body_id: 1 },
+        StudioAction::FeatureInsert {
+            kind: "extrude".to_owned(),
+            name: "Boss1".to_owned(),
+            body_id: Some(1),
+            params: [("distance".to_owned(), "10 mm".to_owned())]
+                .into_iter()
+                .collect(),
+        },
+        StudioAction::MaterialAssign {
+            preset: "al_6061_t6".to_owned(),
+            body_id: Some(1),
+        },
         StudioAction::HubOpen,
         StudioAction::HubDismiss,
         StudioAction::ThemeToggle,
@@ -1635,14 +1651,14 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         StudioAction::RenderStudioRun { output_path: None },
         StudioAction::RenderStudioCancel,
     ];
-    assert_eq!(samples.len(), 85);
+    assert_eq!(samples.len(), 88);
 
     let schema = studio_action_input_schema();
     let branches = schema
         .get("oneOf")
         .and_then(Value::as_array)
         .ok_or("studio_action_input_schema missing oneOf array")?;
-    assert_eq!(branches.len(), 85);
+    assert_eq!(branches.len(), samples.len());
 
     let mut branch_actions = BTreeSet::new();
     for branch in branches {
@@ -2831,8 +2847,8 @@ async fn calibr_view_camera_preset_plus_orbit_preserves_preset_frame_with_live_c
     let actions = recorded.lock().await.clone();
     assert_eq!(
         actions.len(),
-        3,
-        "expected ViewStandard + 2 ViewCamera, got {actions:?}"
+        4,
+        "expected ViewStandard + 2 ViewCamera + ViewFocusBody, got {actions:?}"
     );
     assert_eq!(
         actions[0],
@@ -2860,6 +2876,7 @@ async fn calibr_view_camera_preset_plus_orbit_preserves_preset_frame_with_live_c
         }
         ref other => return Err(format!("expected consecutive ViewCamera, got {other:?}").into()),
     }
+    assert_eq!(actions[3], StudioAction::ViewFocusBody { body_id: 1 });
 
     pump.abort();
     Ok(())

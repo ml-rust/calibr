@@ -204,6 +204,8 @@ impl StudioState {
                 } else if !bodies.is_empty() {
                     self.replace_scene_bodies(bodies)?;
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                self.sync_live_axp_engine();
                 self.toast = Some((false, format!("Opened {file_name}")));
             }
             ImportedFileResult::Step { report, bodies } => {
@@ -403,6 +405,8 @@ impl StudioState {
             self.sketch_dof_label = "Manifold Ready".to_string();
         }
         self.bump_geometry_revision();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
     }
 
     /// Auto-orients the active body onto the `Z = 0` print bed plane via `drop_to_workplane`

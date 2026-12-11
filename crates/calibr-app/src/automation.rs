@@ -9,8 +9,8 @@ pub use axp_proto::LocalEndpointManifest;
 use axp_transport::{BasePath, LocalEndpointGuard};
 pub use axp_transport::{default_local_run_dir, prune_stale_manifests};
 use calibr_axp::{
-    ActivityBus, CalibrAxpHost, LiveStudioController, StudioAutomationState, UiElementRect,
-    UiTreeSnapshot, WindowGeometry, build_loopback_router,
+    CalibrAxpHost, StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
+    build_loopback_router,
 };
 
 use crate::components::tool_strip::active_tool_groups;
@@ -94,23 +94,13 @@ pub fn ui_semantic_slug(label: &str) -> String {
 }
 
 fn start_live_automation_server_inner(
-    bus: Arc<ActivityBus>,
-    controller: LiveStudioController,
+    host: Arc<CalibrAxpHost>,
     run_dir: Option<&Path>,
 ) -> Result<AutomationServerGuard, AppError> {
     let token = CapToken::generate()
         .map_err(|err| AppError::Render(format!("automation token generation failed: {err}")))?
         .expose()
         .to_owned();
-
-    let host = CalibrAxpHost::with_live_controller(
-        crate::document::blank_cst_document(),
-        None,
-        controller,
-    )
-    .map_err(|err| AppError::Render(format!("automation AXP host init failed: {err}")))?;
-    host.attach_activity_bus(bus);
-
     let workspace_root = std::env::current_dir()
         .ok()
         .filter(|p| p.is_dir())
@@ -170,24 +160,22 @@ fn start_live_automation_server_inner(
 /// Returns [`AppError`] if token generation, AXP host or router initialization, binding
 /// loopback, spawning on Tokio, or publishing the local manifest fails.
 pub fn start_live_automation_server_in(
-    bus: Arc<ActivityBus>,
-    controller: LiveStudioController,
+    host: Arc<CalibrAxpHost>,
     run_dir: &Path,
 ) -> Result<AutomationServerGuard, AppError> {
-    start_live_automation_server_inner(bus, controller, Some(run_dir))
+    start_live_automation_server_inner(host, Some(run_dir))
 }
 
-/// Starts the opt-in loopback AXP HTTP/SSE server with a live [`LiveStudioController`]
+/// Starts the opt-in loopback AXP HTTP/SSE server using the shared [`CalibrAxpHost`]
 /// publishing manifests under [`default_local_run_dir`].
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] if startup or local endpoint manifest publication fails.
 pub fn start_live_automation_server(
-    bus: Arc<ActivityBus>,
-    controller: LiveStudioController,
+    host: Arc<CalibrAxpHost>,
 ) -> Result<AutomationServerGuard, AppError> {
-    start_live_automation_server_inner(bus, controller, None)
+    start_live_automation_server_inner(host, None)
 }
 
 /// Builds a [`StudioAutomationState`] snapshot from the current [`StudioState`].
@@ -790,9 +778,20 @@ mod tests {
             std::process::id(),
             calibr_axp::now_unix_ms()
         ));
-        let bus = Arc::new(ActivityBus::new());
-        let (controller, _rx) = LiveStudioController::channel();
-        let guard = start_live_automation_server_in(bus, controller, &dir);
+        let bus = Arc::new(calibr_axp::ActivityBus::new());
+        let (controller, _rx) = calibr_axp::LiveStudioController::channel();
+        let host = CalibrAxpHost::from_live_state(
+            crate::document::blank_cst_document(),
+            None,
+            None,
+            controller,
+        );
+        assert!(host.is_ok(), "host init failed: {host:?}");
+        let Ok(host) = host else {
+            return;
+        };
+        host.attach_activity_bus(bus);
+        let guard = start_live_automation_server_in(Arc::new(host), &dir);
         assert!(guard.is_ok(), "server start failed: {guard:?}");
         if let Ok(guard) = guard {
             let pid_path = guard.pid_manifest_path().to_path_buf();

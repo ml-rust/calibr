@@ -180,8 +180,8 @@ impl CopilotPlaybookKind {
 /// Persistent in-process AXP host and stateful [`AssistantHarness`] held across Assistant turns.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct PersistentAssistantRuntime {
-    /// Persistent in-process AXP host owning the authoritative CAD session engine.
-    pub host: CalibrAxpHost,
+    /// Shared in-process AXP host owning the authoritative CAD session engine.
+    pub host: std::sync::Arc<CalibrAxpHost>,
     /// Active AXP session identifier opened on `host`.
     pub session_id: SessionId,
     /// Stateful blackboard, specialist worker, compaction, and `rkyv` persistence harness.

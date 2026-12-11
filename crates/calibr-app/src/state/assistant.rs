@@ -9,8 +9,8 @@ use calibr::sketch::analyze_sketch;
 use calibr::view::{ProjectionMode, ShadingMode, StandardView};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
-    ActiveViewSnapshot, AssistantHarness, CameraCommand, ChatTurn, SelectionSummary,
-    validate_base_url,
+    ActiveViewSnapshot, AssistantHarness, CalibrAxpHost, CameraCommand, ChatTurn, LiveEngineSync,
+    SelectionSummary, validate_base_url,
 };
 
 use super::{
@@ -69,6 +69,59 @@ impl StudioState {
             .map(Path::to_path_buf)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Returns the shared process-wide [`CalibrAxpHost`], lazily constructing it from live Studio
+    /// state without re-evaluating B-Rep geometry if not yet initialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if AXP host initialization fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ensure_axp_host(&mut self) -> Result<Arc<CalibrAxpHost>, AppError> {
+        if let Some(host) = &self.axp_host {
+            return Ok(Arc::clone(host));
+        }
+        let host = Arc::new(
+            CalibrAxpHost::from_live_state(
+                self.history.doc.clone(),
+                self.last_eval.clone(),
+                None,
+                self.live_controller.clone(),
+            )
+            .map_err(|err| AppError::Render(format!("AXP host init failed: {err}")))?,
+        );
+        host.attach_activity_bus(Arc::clone(&self.activity_bus));
+        self.sync_live_axp_engine_on(&host);
+        self.axp_host = Some(Arc::clone(&host));
+        Ok(host)
+    }
+
+    /// Pushes an O(1) stamp-gated live Studio state sync into the shared [`CalibrAxpHost`] engine
+    /// without triggering any B-Rep evaluation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_live_axp_engine(&self) {
+        if let Some(host) = &self.axp_host {
+            self.sync_live_axp_engine_on(host);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_live_axp_engine_on(&self, host: &CalibrAxpHost) {
+        let sync = LiveEngineSync {
+            doc: self.history.doc.clone(),
+            evaluation: self.last_eval.clone(),
+            sketches: self.active_sketches_map(),
+            drawing_sheet: None,
+            active_view: self.build_axp_active_view_snapshot(),
+            selection_summary: self.build_axp_selection_summary(),
+            undo_depth: self.history.undo_stack.undo_len(),
+            redo_depth: self.history.undo_stack.redo_len(),
+            doc_hash: self.history.doc.content_hash(),
+            eval_revision: self.geometry_revision,
+            scene_revision: self.scene_revision,
+        };
+        let _ = host.engine().sync_from_live_state(sync);
     }
 
     /// Synchronizes `StudioState` from canonical `.calibr` CST text produced by the persistent

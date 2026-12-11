@@ -998,3 +998,215 @@ fn ui_zoom_actions_cycle_and_snap_presets() -> Result<(), Box<dyn std::error::Er
 
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn unified_single_axp_host_shares_undo_stack_across_human_and_axp_edits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (controller, mut rx) = LiveStudioController::channel();
+    let mut state = StudioState::blank();
+    state.live_controller = Some(controller);
+    state.open_sample("mounting-bracket")?;
+    let host = state.ensure_axp_host()?;
+
+    let shared_state = Arc::new(tokio::sync::Mutex::new(state));
+    let pump_state = Arc::clone(&shared_state);
+    let pump_handle = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let reply = {
+                let mut st = pump_state.lock().await;
+                st.dispatch_action(&env.action)
+                    .map_err(|err| err.to_string())
+            };
+            let _ = env.reply_tx.send(reply);
+        }
+    });
+
+    let (sid, _) = host
+        .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
+        .await?;
+
+    {
+        let st = shared_state.lock().await;
+        assert_eq!(
+            st.history.doc.to_canonical_text(),
+            host.current_cst_source().await
+        );
+    }
+
+    // 1. Human edit
+    {
+        let mut st = shared_state.lock().await;
+        let _ = st.dispatch_action_as(
+            &StudioAction::ParamSet {
+                name: "custom_w".to_owned(),
+                value: "80 mm".to_owned(),
+            },
+            calibr_axp::ActorKind::Human,
+        )?;
+        assert_eq!(st.history.undo_stack.undo_len(), 1);
+        assert_eq!(
+            st.history.doc.to_canonical_text(),
+            host.current_cst_source().await
+        );
+    }
+
+    // 2. AXP calibr.param.set + calibr.feature.extrude + calibr.material.assign
+    let p_resp = host
+        .run_tool(
+            &sid,
+            "calibr.param.set".to_owned(),
+            json!({ "name": "custom_w", "value": "95 mm" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(p_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let f_resp = host
+        .run_tool(
+            &sid,
+            "calibr.feature.extrude".to_owned(),
+            json!({
+                "name": "BossExtra",
+                "plane": "xy",
+                "points": "[[0 mm, 0 mm], [10 mm, 0 mm], [10 mm, 10 mm], [0 mm, 10 mm]]",
+                "distance": "12 mm"
+            }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(f_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    let m_resp = host
+        .run_tool(
+            &sid,
+            "calibr.material.assign".to_owned(),
+            json!({ "preset": "al_6061_t6" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(m_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    {
+        let st = shared_state.lock().await;
+        assert_eq!(st.history.undo_stack.undo_len(), 3);
+        assert_eq!(st.render_studio.active_material_slug, "al_6061_t6");
+        assert_eq!(
+            st.history.doc.to_canonical_text(),
+            host.current_cst_source().await
+        );
+    }
+
+    // 3. AXP undo, then Human undo, then AXP redo
+    let u1 = host
+        .run_tool(
+            &sid,
+            "calibr.doc.undo".to_owned(),
+            json!({}),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(u1.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    {
+        let mut st = shared_state.lock().await;
+        assert_eq!(st.history.undo_stack.undo_len(), 2);
+        assert_eq!(st.history.undo_stack.redo_len(), 1);
+        assert_eq!(
+            st.history.doc.to_canonical_text(),
+            host.current_cst_source().await
+        );
+        assert!(st.undo()?);
+        assert_eq!(st.history.undo_stack.undo_len(), 1);
+        assert_eq!(st.history.undo_stack.redo_len(), 2);
+        assert_eq!(
+            st.history.doc.to_canonical_text(),
+            host.current_cst_source().await
+        );
+    }
+
+    let r1 = host
+        .run_tool(
+            &sid,
+            "calibr.doc.redo".to_owned(),
+            json!({}),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(r1.status, Some(JobStatusProto::Exited { code: 0 }));
+
+    {
+        let st = shared_state.lock().await;
+        assert_eq!(st.history.undo_stack.undo_len(), 2);
+        assert_eq!(st.history.undo_stack.redo_len(), 1);
+        assert_eq!(
+            st.history.doc.to_canonical_text(),
+            host.current_cst_source().await
+        );
+    }
+
+    pump_handle.abort();
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_and_detach_server_reuse_same_axp_host_arc() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::blank();
+    let h1 = state.ensure_axp_host()?;
+    let h2 = state.ensure_axp_host()?;
+    assert!(Arc::ptr_eq(&h1, &h2));
+
+    state.apply_param_edit("test_w", "42 mm")?;
+    let h3 = state.ensure_axp_host()?;
+    assert!(Arc::ptr_eq(&h1, &h3));
+
+    let (_endpoint, _token) = state.assistant_start_detach_server()?;
+    let h4 = state
+        .axp_host
+        .as_ref()
+        .ok_or("expected axp_host to remain populated")?;
+    assert!(Arc::ptr_eq(&h1, h4));
+
+    let rt = crate::state::shared_axp_tokio_rt()?;
+    let cst = rt.block_on(h1.current_cst_source());
+    assert!(
+        cst.contains("42 mm"),
+        "expected synced CST to contain 42 mm"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn read_only_playbook_tool_guard_prevents_mutating_block_on()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::blank();
+    let err = state.run_axp_tool_and_read_state(
+        "calibr.param.set",
+        json!({ "name": "w", "value": "10 mm" }),
+        &[],
+    );
+    assert!(
+        err.is_err(),
+        "mutating capability must be rejected on UI thread"
+    );
+
+    let ok = state.run_axp_tool_and_read_state(
+        "calibr.hygiene.audit",
+        json!({}),
+        &[calibr_axp::STATE_URI_PROJECT_SUMMARY],
+    );
+    assert!(ok.is_ok(), "read-only tool failed: {ok:?}");
+    Ok(())
+}

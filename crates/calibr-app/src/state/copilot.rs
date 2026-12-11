@@ -13,8 +13,8 @@ use calibr::sketch::analyze_sketch;
 use calibr::view::DiffHighlight;
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{
-    CalibrAxpHost, STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_TOOLING_REVIEW, build_loopback_router,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_PROJECT_SUMMARY, STATE_URI_SKETCH_DIAGNOSTICS,
+    STATE_URI_TOOLING_REVIEW, build_loopback_router,
 };
 
 use super::{CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, StudioState};
@@ -35,9 +35,6 @@ impl StudioState {
             .expose()
             .to_owned();
 
-        let doc = self.history.doc.clone();
-        let selection = self.build_axp_selection_summary();
-        let active_sketch = self.active_sketch.as_ref().map(|(sk, _)| sk.clone());
         let workspace_root = self
             .history
             .file_path
@@ -45,11 +42,8 @@ impl StudioState {
             .and_then(Path::parent)
             .map_or_else(std::env::temp_dir, Path::to_path_buf);
 
-        let host = CalibrAxpHost::new(doc, None)
-            .map_err(|err| AppError::Render(format!("Assistant AXP host init failed: {err}")))?;
-        if let Some(ctrl) = self.live_controller.clone() {
-            host.attach_live_controller(ctrl);
-        }
+        let host = self.ensure_axp_host()?;
+        self.sync_live_axp_engine();
         let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
             .map_err(|err| AppError::Render(format!("Assistant loopback router failed: {err}")))?;
 
@@ -60,10 +54,6 @@ impl StudioState {
 
         let rt = shared_axp_tokio_rt()?;
         rt.spawn(async move {
-            host.engine().set_selection(selection).await;
-            if let Some(sk) = active_sketch {
-                host.engine().set_sketch("active", sk).await;
-            }
             if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
                 let _ = axum::serve(listener, router).await;
             }
@@ -323,20 +313,23 @@ impl StudioState {
     /// Returns [`AppError`] if host initialization, session creation, tool execution, or state read fails.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn run_axp_tool_and_read_state(
-        &self,
+        &mut self,
         tool_name: &str,
         params: serde_json::Value,
         state_uris: &[&str],
     ) -> Result<(serde_json::Value, BTreeMap<String, serde_json::Value>), AppError> {
+        if !is_read_only_axp_tool(tool_name) {
+            return Err(AppError::Render(format!(
+                "run_axp_tool_and_read_state rejects mutating capability '{tool_name}' on UI thread"
+            )));
+        }
         let rt = shared_axp_tokio_rt()?;
-        let doc = self.history.doc.clone();
+        let host = self.ensure_axp_host()?;
+        self.sync_live_axp_engine();
         let tool_owned = tool_name.to_string();
         let uri_list: Vec<String> = state_uris.iter().map(|s| (*s).to_string()).collect();
 
         rt.block_on(async move {
-            let host = CalibrAxpHost::new(doc, None)
-                .map_err(|e| AppError::Render(format!("CalibrAxpHost init failed: {e}")))?;
-
             let (sid, _token) = host
                 .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
                 .await
@@ -660,4 +653,24 @@ pub(crate) fn shared_axp_tokio_rt() -> Result<&'static tokio::runtime::Runtime, 
             "failed to start embedded AXP Tokio runtime: {msg}"
         ))),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_read_only_axp_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "calibr.review.drawing"
+            | "calibr.review.tooling"
+            | "calibr.tutor.diagnose"
+            | "calibr.hygiene.audit"
+            | "calibr.review.dfm"
+            | "calibr.doc.history"
+            | "calibr.assembly.interference"
+            | "calibr.fs.list_files"
+            | "calibr.sim.fea"
+            | "calibr.sim.cfd"
+            | "calibr.sim.mbd"
+            | "calibr.cam.generate"
+            | "calibr.io.export"
+    )
 }

@@ -184,6 +184,8 @@ impl StudioState {
         } else {
             self.bump_geometry_revision();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_live_axp_engine();
         Ok(stats)
     }
 }

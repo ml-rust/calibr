@@ -358,6 +358,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             app.toast = Some((true, format!("{err}")));
                         }
                         sync_bridge(&bridge.read(), &app);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        app.sync_live_axp_engine();
                     }
                 }
             },

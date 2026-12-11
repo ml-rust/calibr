@@ -1276,37 +1276,50 @@ impl CadSessionEngine {
     /// Imports a CAD file (`.calibr`, `.step`, `.stp`, `.fcstd`, `.3dm`, `.f3d`, `.f3z`,
     /// `.stl`, `.obj`, `.3mf`) into the active document.
     pub async fn import_file(&self, path: &Path) -> Result<Value, CalibrAxpError> {
-        if !path.is_file() {
-            return Err(CalibrAxpError::Filesystem(format!(
-                "import file `{}` does not exist or is not a regular file",
-                path.display()
-            )));
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
+        let (ext, cst, imported_bodies, imported_features) = parse_import_file_to_cst(path).await?;
+        let outcome = self.apply_cst(&cst, false, None).await?;
+        Ok(json!({
+            "format": ext,
+            "path": path.display().to_string(),
+            "imported_bodies": imported_bodies,
+            "imported_features": imported_features,
+            "revision": outcome.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            "revision_tag": outcome.get("revision_tag").cloned().unwrap_or(Value::Null),
+        }))
+    }
+}
 
-        if ext == "calibr" {
-            let src = std::fs::read_to_string(path).map_err(|err| {
-                CalibrAxpError::Filesystem(format!("failed to read `{}`: {err}", path.display()))
-            })?;
-            let outcome = self.apply_cst(&src, false, None).await?;
-            return Ok(json!({
-                "format": "calibr",
-                "path": path.display().to_string(),
-                "imported_bodies": outcome.get("body_count").and_then(Value::as_u64).unwrap_or(0),
-                "imported_features": outcome.get("feature_count").and_then(Value::as_u64).unwrap_or(0),
-                "revision": outcome.get("revision").and_then(Value::as_u64).unwrap_or(0),
-                "revision_tag": outcome.get("revision_tag").cloned().unwrap_or(Value::Null),
-            }));
-        }
+/// Parses a CAD or mesh file on a blocking worker thread and returns
+/// `(ext, canonical_cst_source, imported_body_count, imported_feature_count)`.
+pub(crate) async fn parse_import_file_to_cst(
+    path: &Path,
+) -> Result<(String, String, usize, usize), CalibrAxpError> {
+    if !path.is_file() {
+        return Err(CalibrAxpError::Filesystem(format!(
+            "import file `{}` does not exist or is not a regular file",
+            path.display()
+        )));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
 
-        type ImportedBodyList = (usize, Vec<(String, [f64; 3])>);
-        let path_owned = path.to_path_buf();
-        let ext_owned = ext.clone();
-        let (imported_bodies, bbox_dims_mm) = tokio::task::spawn_blocking(
+    if ext == "calibr" {
+        let src = std::fs::read_to_string(path).map_err(|err| {
+            CalibrAxpError::Filesystem(format!("failed to read `{}`: {err}", path.display()))
+        })?;
+        let parsed = CstDocument::parse(&src)?;
+        let body_count = parsed.bodies().len();
+        let feature_count = parsed.features().len();
+        return Ok((ext, src, body_count, feature_count));
+    }
+
+    type ImportedBodyList = (usize, Vec<(String, [f64; 3])>);
+    let path_owned = path.to_path_buf();
+    let ext_owned = ext.clone();
+    let (imported_bodies, bbox_dims_mm) = tokio::task::spawn_blocking(
             move || -> Result<ImportedBodyList, CalibrAxpError> {
                 let bytes = std::fs::read(&path_owned).map_err(|err| {
                     CalibrAxpError::Filesystem(format!(
@@ -1428,49 +1441,42 @@ impl CadSessionEngine {
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let mut cst = String::from("calibr 1\nunits mm\nlifecycle in_work\n");
-        let items = if bbox_dims_mm.is_empty() {
-            vec![("ImportedBody".to_owned(), [20.0, 20.0, 10.0])]
+    let mut cst = String::from("calibr 1\nunits mm\nlifecycle in_work\n");
+    let items = if bbox_dims_mm.is_empty() {
+        vec![("ImportedBody".to_owned(), [20.0, 20.0, 10.0])]
+    } else {
+        bbox_dims_mm
+    };
+    for (idx, (label, dims)) in items.iter().enumerate() {
+        let id = idx + 1;
+        let clean_name: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean_name = if clean_name.is_empty() {
+            format!("Imported_{id}")
         } else {
-            bbox_dims_mm
+            clean_name
         };
-        for (idx, (label, dims)) in items.iter().enumerate() {
-            let id = idx + 1;
-            let clean_name: String = label
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let clean_name = if clean_name.is_empty() {
-                format!("Imported_{id}")
-            } else {
-                clean_name
-            };
-            cst.push_str(&format!("body {id} \"{clean_name}\"\n"));
-            cst.push_str(&format!(
+        cst.push_str(&format!("body {id} \"{clean_name}\"\n"));
+        cst.push_str(&format!(
                 "feature {id} box \"{clean_name}_Solid\" body={id} {{\n    width = {:.4} mm\n    depth = {:.4} mm\n    height = {:.4} mm\n}}\n",
                 dims[0].max(1.0),
                 dims[1].max(1.0),
                 dims[2].max(1.0),
             ));
-        }
-
-        let outcome = self.apply_cst(&cst, false, None).await?;
-        Ok(json!({
-            "format": ext,
-            "path": path.display().to_string(),
-            "imported_bodies": imported_bodies,
-            "imported_features": items.len(),
-            "revision": outcome.get("revision").and_then(Value::as_u64).unwrap_or(0),
-            "revision_tag": outcome.get("revision_tag").cloned().unwrap_or(Value::Null),
-        }))
     }
 
+    Ok((ext, cst, imported_bodies, items.len()))
+}
+
+impl CadSessionEngine {
     /// Lists CAD/project files inside `workspace_root` (optionally scoped to `subdir`),
     /// preventing path traversal outside `workspace_root`.
     pub async fn list_files(

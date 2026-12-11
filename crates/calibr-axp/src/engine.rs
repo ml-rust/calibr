@@ -760,7 +760,8 @@ impl CadSessionEngine {
             };
 
             let sketches_changed = doc_changed || eval_changed || guard.sketches != sync.sketches;
-            let drawing_changed = guard.drawing_sheet != sync.drawing_sheet;
+            let drawing_changed =
+                sync.drawing_sheet.is_some() && guard.drawing_sheet != sync.drawing_sheet;
             let view_changed = guard.active_view != sync.active_view;
             let selection_changed = guard.selection_summary != sync.selection_summary;
             let depth_changed = guard.live_undo_depth != Some(sync.undo_depth)

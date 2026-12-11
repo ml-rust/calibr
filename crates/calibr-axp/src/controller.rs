@@ -2,6 +2,8 @@
 //! AXP capabilities (`calibr.ui.action`), loopback HTTP/SSE AXP clients,
 //! and the interactive desktop GUI without depending on `calibr-app`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -141,6 +143,30 @@ pub enum StudioAction {
         eye: [f64; 3],
         /// Camera look-at target `[x, y, z]` in millimeters.
         target: [f64; 3],
+    },
+    /// Frames and focuses the 3D viewport camera on a specific body by `body_id`.
+    ViewFocusBody {
+        /// Numeric body identifier to focus.
+        body_id: u64,
+    },
+    /// Inserts a modeling feature (`"extrude"|"hole"|"fillet"`) into the live CST document,
+    /// evaluates once, and pushes a single undo entry.
+    FeatureInsert {
+        /// Feature kind (`"extrude"`, `"hole"`, or `"fillet"`).
+        kind: String,
+        /// Human-readable feature name.
+        name: String,
+        /// Optional target body identifier.
+        body_id: Option<u64>,
+        /// Feature parameter key/value map.
+        params: BTreeMap<String, String>,
+    },
+    /// Assigns a `matlr` solid material preset to a body or the active document.
+    MaterialAssign {
+        /// Material preset slug or alias.
+        preset: String,
+        /// Optional target body identifier.
+        body_id: Option<u64>,
     },
     /// Opens the full-overlay Start / Home Hub.
     HubOpen,
@@ -366,6 +392,9 @@ impl StudioAction {
             Self::ViewShading { .. } => "view_shading",
             Self::ViewProjectionToggle => "view_projection_toggle",
             Self::ViewCamera { .. } => "view_camera",
+            Self::ViewFocusBody { .. } => "view_focus_body",
+            Self::FeatureInsert { .. } => "feature_insert",
+            Self::MaterialAssign { .. } => "material_assign",
             Self::HubOpen => "hub_open",
             Self::HubDismiss => "hub_dismiss",
             Self::ThemeToggle => "theme_toggle",

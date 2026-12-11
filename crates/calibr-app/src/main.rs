@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use calibr_app::document::blank_cst_document;
 use calibr_app::settings::{
     ASSISTANT_WINDOW_MIN_HEIGHT, ASSISTANT_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
     MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
@@ -16,7 +17,7 @@ use calibr_app::{
     is_automation_enabled, register_live_action_receiver, start_live_automation_server,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use calibr_axp::{ActivityBus, LiveStudioController};
+use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 use dioxus_native::prelude::*;
 use dioxus_native::{Config, LogicalSize, WindowAttributes, launch_cfg};
 
@@ -25,6 +26,10 @@ static DETACHED_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
 static SHARED_ACTIVITY_BUS: OnceLock<Arc<ActivityBus>> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static SHARED_LIVE_CONTROLLER: OnceLock<LiveStudioController> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static SHARED_AXP_HOST: OnceLock<Arc<CalibrAxpHost>> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static AUTOMATION_ENABLED: OnceLock<bool> = OnceLock::new();
 #[component]
 fn InteractiveLaunchApp() -> Element {
     let initial = use_hook(|| {
@@ -32,12 +37,16 @@ fn InteractiveLaunchApp() -> Element {
         #[cfg(not(target_arch = "wasm32"))]
         {
             s.live_controller = SHARED_LIVE_CONTROLLER.get().cloned();
+            s.axp_host = SHARED_AXP_HOST.get().cloned();
             if let Some(bus) = SHARED_ACTIVITY_BUS.get() {
                 s.activity_bus = Arc::clone(bus);
+            }
+            if AUTOMATION_ENABLED.get().copied().unwrap_or(false) {
                 s.automation_enabled = true;
                 s.ui_zoom_percent = DEFAULT_UI_ZOOM_PERCENT;
                 s.sync_automation();
             }
+            s.sync_live_axp_engine();
         }
         InitialStudioState(Arc::new(s))
     });
@@ -108,14 +117,31 @@ fn main() {
 
     #[cfg(not(target_arch = "wasm32"))]
     let _automation_guard = {
+        let automation_on = is_automation_enabled(launch_args.automation);
+        let _ = AUTOMATION_ENABLED.set(automation_on);
         let (controller, rx) = LiveStudioController::channel();
         let _ = SHARED_LIVE_CONTROLLER.set(controller.clone());
         register_live_action_receiver(rx);
 
-        if is_automation_enabled(launch_args.automation) {
-            let bus = Arc::new(ActivityBus::new());
-            let _ = SHARED_ACTIVITY_BUS.set(Arc::clone(&bus));
-            match start_live_automation_server(bus, controller) {
+        let bus = Arc::new(ActivityBus::new());
+        let _ = SHARED_ACTIVITY_BUS.set(Arc::clone(&bus));
+
+        let shared_host =
+            match CalibrAxpHost::from_live_state(blank_cst_document(), None, None, controller) {
+                Ok(host) => {
+                    host.attach_activity_bus(Arc::clone(&bus));
+                    let host_arc = Arc::new(host);
+                    let _ = SHARED_AXP_HOST.set(Arc::clone(&host_arc));
+                    Some(host_arc)
+                }
+                Err(err) => {
+                    eprintln!("calibr-app: failed to initialize shared AXP host: {err}");
+                    None
+                }
+            };
+
+        if automation_on && let Some(host) = shared_host {
+            match start_live_automation_server(host) {
                 Ok(guard) => {
                     eprintln!(
                         "calibr-app: AXP loopback server listening at {} (manifest: {})",

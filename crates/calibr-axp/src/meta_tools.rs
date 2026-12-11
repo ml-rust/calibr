@@ -30,6 +30,12 @@ pub struct CalibrAxpHost {
     engine: Arc<CadSessionEngine>,
 }
 
+impl std::fmt::Debug for CalibrAxpHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalibrAxpHost").finish_non_exhaustive()
+    }
+}
+
 impl CalibrAxpHost {
     /// Creates a new in-process [`CalibrAxpHost`] for `doc`, registers the `"calibr"`
     /// in-process capability provider, and publishes initial host state snapshots.
@@ -77,7 +83,7 @@ impl CalibrAxpHost {
         doc: CstDocument,
         evaluation: Option<Arc<PartEvaluation>>,
         viewport: Option<Arc<dyn ViewportHost>>,
-        controller: LiveStudioController,
+        controller: impl Into<Option<LiveStudioController>>,
     ) -> Result<Self, CalibrAxpError> {
         let runtime = Arc::new(AxpRuntime::new());
         let engine = Arc::new(CadSessionEngine::from_live_state(
@@ -86,7 +92,7 @@ impl CalibrAxpHost {
             runtime.state().clone(),
             viewport,
         ));
-        engine.set_live_controller(Some(controller));
+        engine.set_live_controller(controller.into());
         let provider =
             build_calibr_provider_with_roots(engine.as_ref().clone(), PathConfinement::default())?;
         runtime.register_provider(provider)?;

@@ -1226,21 +1226,16 @@ struct TurnCompletionSync {
 #[cfg(not(target_arch = "wasm32"))]
 async fn ensure_persistent_runtime(
     guard: &mut Option<crate::state::PersistentAssistantRuntime>,
-    doc: calibr::model::CstDocument,
+    host: Arc<calibr_axp::CalibrAxpHost>,
     doc_cst: String,
     workspace_root: std::path::PathBuf,
-    active_view: calibr_axp::ActiveViewSnapshot,
-    live_controller: Option<calibr_axp::LiveStudioController>,
 ) -> Result<&mut crate::state::PersistentAssistantRuntime, String> {
     use axp_proto::EnforcementTier;
     use calibr_axp::{
-        AssistantHarness, CALIBR_ASSISTANT_PROFILE, CalibrAxpHost, CalibrDomain,
-        refresh_pinned_facts,
+        AssistantHarness, CALIBR_ASSISTANT_PROFILE, CalibrDomain, refresh_pinned_facts,
     };
 
     if guard.is_none() {
-        let host =
-            CalibrAxpHost::new(doc, None).map_err(|err| format!("AXP host init failed: {err}"))?;
         let (session_id, _token) = host
             .open_ai_session(&workspace_root, EnforcementTier::DevNone, None)
             .await
@@ -1261,6 +1256,15 @@ async fn ensure_persistent_runtime(
             last_synced_cst: doc_cst,
         });
     } else if let Some(rt_state) = guard.as_mut() {
+        if !Arc::ptr_eq(&rt_state.host, &host) {
+            let _ = rt_state.host.close_session(&rt_state.session_id);
+            let (session_id, _token) = host
+                .open_ai_session(&workspace_root, EnforcementTier::DevNone, None)
+                .await
+                .map_err(|err| format!("AXP session re-sync failed: {err}"))?;
+            rt_state.host = host;
+            rt_state.session_id = session_id;
+        }
         if rt_state.workspace_root != workspace_root {
             rt_state
                 .host
@@ -1269,15 +1273,11 @@ async fn ensure_persistent_runtime(
             rt_state.workspace_root = workspace_root;
         }
         if doc_cst != rt_state.last_synced_cst {
-            let _ = rt_state.host.close_session(&rt_state.session_id);
-            let host = CalibrAxpHost::new(doc, None)
-                .map_err(|err| format!("AXP host re-sync failed: {err}"))?;
-            let (session_id, _token) = host
-                .open_ai_session(&rt_state.workspace_root, EnforcementTier::DevNone, None)
-                .await
-                .map_err(|err| format!("AXP session re-sync failed: {err}"))?;
-            rt_state.host = host;
-            rt_state.session_id = session_id;
+            let rev_tag = rt_state.host.engine().revision_tag().await;
+            rt_state
+                .host
+                .studio_host()
+                .set_session_revision(&rt_state.session_id, rev_tag);
             rt_state.last_synced_cst = doc_cst;
             refresh_pinned_facts(
                 &CalibrDomain::new(&rt_state.host),
@@ -1287,12 +1287,9 @@ async fn ensure_persistent_runtime(
         }
     }
 
-    let rt_state = guard
+    guard
         .as_mut()
-        .ok_or_else(|| "Assistant runtime initialization failed".to_owned())?;
-    rt_state.host.attach_live_controller(live_controller);
-    rt_state.host.set_active_view(active_view).await;
-    Ok(rt_state)
+        .ok_or_else(|| "Assistant runtime initialization failed".to_owned())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1323,19 +1320,7 @@ fn dispatch_assistant_turn(
 
     let turn_started = std::time::Instant::now();
     elapsed_secs.set(0);
-    let (
-        assistant_runtime,
-        doc,
-        doc_cst,
-        workspace_root,
-        config,
-        selection,
-        active_view,
-        active_sketch,
-        drawing_sheet,
-        context_header,
-        live_controller,
-    ) = {
+    let (assistant_runtime, host_res, doc_cst, workspace_root, config, context_header) = {
         let mut app = state.write();
         let context_header = app.assistant_active_context_summary();
         let workspace_root = app.assistant_workspace_root();
@@ -1368,27 +1353,17 @@ fn dispatch_assistant_turn(
             None,
         );
         app.sync_automation();
+        let host_res = app.ensure_axp_host();
+        app.sync_live_axp_engine();
         let (cfg, _) = app.copilot.settings.effective_llm_config();
-        let sel = app.build_axp_selection_summary();
-        let view = app.build_axp_active_view_snapshot();
-        let sk = app.active_sketch.as_ref().map(|(s, _)| s.clone());
-        let sheet = app.last_eval.as_deref().and_then(|ev| {
-            crate::document::build_hlr_drawing_sheet_from_eval(ev, &app.doc_title).ok()
-        });
         let doc_cst = app.history.doc.to_canonical_text();
-        let live_controller = app.live_controller.clone();
         (
             Arc::clone(&app.assistant_runtime),
-            app.history.doc.clone(),
+            host_res,
             doc_cst,
             workspace_root,
             cfg,
-            sel,
-            view,
-            sk,
-            sheet,
             context_header,
-            live_controller,
         )
     };
     let contextualized_prompt = format!("{context_header}\n\n[User Request]\n{prompt}");
@@ -1431,34 +1406,22 @@ fn dispatch_assistant_turn(
 
     let worker_cancel = Arc::clone(&cancel_flag);
     rt.spawn(async move {
-        let mut guard = assistant_runtime.lock().await;
-        let rt_state = match ensure_persistent_runtime(
-            &mut guard,
-            doc,
-            doc_cst,
-            workspace_root,
-            active_view,
-            live_controller,
-        )
-        .await
-        {
-            Ok(rt_state) => rt_state,
+        let host = match host_res {
+            Ok(host) => host,
             Err(err) => {
-                let _ = tx.send(CopilotStreamEvent::Error(err));
+                let _ = tx.send(CopilotStreamEvent::Error(format!("{err}")));
                 return;
             }
         };
-
-        rt_state.host.engine().set_selection(selection).await;
-        if let Some(sk) = active_sketch {
-            rt_state.host.engine().set_sketch("active", sk).await;
-        }
-        rt_state
-            .host
-            .engine()
-            .set_drawing_sheet(drawing_sheet)
-            .await;
-
+        let mut guard = assistant_runtime.lock().await;
+        let rt_state =
+            match ensure_persistent_runtime(&mut guard, host, doc_cst, workspace_root).await {
+                Ok(rt_state) => rt_state,
+                Err(err) => {
+                    let _ = tx.send(CopilotStreamEvent::Error(err));
+                    return;
+                }
+            };
         let domain = CalibrDomain::new(&rt_state.host);
         let _ = rt_state
             .harness
@@ -1810,25 +1773,23 @@ fn dispatch_assistant_turn(
 /// without blocking the Dioxus UI thread and persists `default.rkyv`.
 #[cfg(not(target_arch = "wasm32"))]
 fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
-    let (assistant_runtime, doc, doc_cst, workspace_root, active_view, config, live_controller) = {
+    let (assistant_runtime, host_res, doc_cst, workspace_root, config) = {
         let mut app = state.write();
         if app.copilot.is_running || app.copilot.is_compacting {
             return;
         }
         app.copilot.is_compacting = true;
+        let host_res = app.ensure_axp_host();
+        app.sync_live_axp_engine();
         let (cfg, _) = app.copilot.settings.effective_llm_config();
         let workspace_root = app.assistant_workspace_root();
-        let active_view = app.build_axp_active_view_snapshot();
         let doc_cst = app.history.doc.to_canonical_text();
-        let live_controller = app.live_controller.clone();
         (
             Arc::clone(&app.assistant_runtime),
-            app.history.doc.clone(),
+            host_res,
             doc_cst,
             workspace_root,
-            active_view,
             cfg,
-            live_controller,
         )
     };
 
@@ -1852,17 +1813,11 @@ fn dispatch_assistant_compact(mut state: Signal<StudioState>) {
         >,
     >();
     rt.spawn(async move {
-        let mut guard = assistant_runtime.lock().await;
         let outcome = async {
-            let rt_state = ensure_persistent_runtime(
-                &mut guard,
-                doc,
-                doc_cst,
-                workspace_root,
-                active_view,
-                live_controller,
-            )
-            .await?;
+            let host = host_res.map_err(|err| format!("{err}"))?;
+            let mut guard = assistant_runtime.lock().await;
+            let rt_state =
+                ensure_persistent_runtime(&mut guard, host, doc_cst, workspace_root).await?;
             let report = rt_state
                 .harness
                 .compact_now(&calibr_axp::CALIBR_ASSISTANT_PROFILE, &config)

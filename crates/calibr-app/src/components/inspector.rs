@@ -518,7 +518,7 @@ pub fn Inspector() -> Element {
                                     span { class: "field-value", "{max_d:.3} mm" }
                                 }
                             }
-                            div { class: "field-row",
+                            div { class: "field-row field-stacked",
                                 span { class: "field-label", "dX / dY / dZ" }
                                 span {
                                     class: "field-value",
@@ -592,7 +592,7 @@ pub fn Inspector() -> Element {
                                 span { class: "field-label", "Solids" }
                                 span { class: "field-value", "{solid_count}" }
                             }
-                            div { class: "field-row",
+                            div { class: "field-row field-stacked",
                                 span { class: "field-label", "V / E / F" }
                                 span { class: "field-value", "{vef.0} / {vef.1} / {vef.2}" }
                             }
@@ -695,7 +695,7 @@ pub fn Inspector() -> Element {
                                     span { class: "field-label", "matlr DB" }
                                     span { class: "field-value mono", "{matlr_count} presets" }
                                 }
-                                div { class: "field-row",
+                                div { class: "field-row field-stacked",
                                     span { class: "field-label", "Material" }
                                     input {
                                         class: "field-input",
@@ -969,7 +969,7 @@ pub fn Inspector() -> Element {
                             if let Some(react) = sim_setup.total_reaction_n {
                                 div { class: "inspector-card",
                                     if let Some(applied) = sim_setup.total_applied_load_n {
-                                        div { class: "field-row",
+                                        div { class: "field-row field-stacked",
                                             span { class: "field-label", "ΣF (N)" }
                                             span {
                                                 class: "field-value mono",
@@ -977,7 +977,7 @@ pub fn Inspector() -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "field-row",
+                                    div { class: "field-row field-stacked",
                                         span { class: "field-label", "ΣR (N)" }
                                         span {
                                             class: "field-value mono",
@@ -1374,7 +1374,7 @@ pub fn Inspector() -> Element {
                                 div { class: "explode-slider-header",
                                     span { class: "field-label", "Manual Step" }
                                 }
-                                div { class: "field-row",
+                                div { class: "field-row field-stacked",
                                     span { class: "field-label", "Part" }
                                     div { class: "explode-body-picker",
                                         button {

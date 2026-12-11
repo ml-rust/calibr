@@ -360,7 +360,7 @@ fn objectives_and_actions_card(
                     },
                 }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Max Disp (mm) <=" }
                 input {
                     class: "field-input",

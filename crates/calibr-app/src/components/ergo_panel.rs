@@ -85,7 +85,7 @@ fn numeric_field_row(
     rsx! {
         div {
             key: "{row_key}",
-            class: "field-row",
+            class: if label.len() > 12 { "field-row field-stacked" } else { "field-row" },
             span { class: "field-label", "{label}" }
             input {
                 class: "field-input",
@@ -328,14 +328,14 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                 }
             }
             div { class: "field-label", "{report.rula.summary}" }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "REBA" }
                 span {
                     class: "field-value mono",
                     "{report.reba.grand_score} / 15 ({report.reba.risk_level})"
                 }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "NIOSH" }
                 span {
                     class: "field-value mono",
@@ -346,7 +346,7 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                     }
                 }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Reach" }
                 span {
                     class: "field-value mono",
@@ -361,11 +361,11 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                     }
                 }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Sightline" }
                 span { class: "field-value mono", "{sightline_status} · {cone_label}" }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Balance" }
                 span {
                     class: "field-value mono",
@@ -376,7 +376,7 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                     }
                 }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Hand Clearance" }
                 span {
                     class: "field-value mono",

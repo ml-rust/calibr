@@ -637,6 +637,12 @@
   min-width: 0;
 }
 
+.field-row.field-stacked .field-value {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
 .chip-row {
   display: flex;
   flex-direction: row;

@@ -159,7 +159,7 @@ fn summary_card(
                 span { class: "field-label", "Islands" }
                 span { class: "field-value mono", "{report.disconnected_island_count}" }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Overhangs" }
                 span {
                     class: "field-value mono",
@@ -218,7 +218,7 @@ fn body_finding_card(
                 span { class: "field-label", "Island" }
                 span { class: "field-value mono", "{island_label}" }
             }
-            div { class: "field-row",
+            div { class: "field-row field-stacked",
                 span { class: "field-label", "Overhangs" }
                 span {
                     class: "field-value mono",

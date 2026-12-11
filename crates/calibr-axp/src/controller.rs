@@ -1,5 +1,5 @@
 //! Unified live Studio action protocol and async command channel bridging
-//! loopback HTTP (`POST /v1/action`), in-process AXP capabilities (`calibr.ui.action`),
+//! AXP capabilities (`calibr.ui.action`), loopback HTTP/SSE AXP clients,
 //! and the interactive desktop GUI without depending on `calibr-app`.
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::activity::StudioAutomationState;
 
 /// Exhaustive, serializable Studio GUI and modeling action protocol dispatched
-/// over `POST /v1/action`, `calibr.ui.action`, and desktop UI controls.
+/// over AXP `calibr.ui.action` and desktop UI controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum StudioAction {

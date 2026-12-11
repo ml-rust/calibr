@@ -55,6 +55,14 @@ pub fn all_calibr_capabilities() -> Vec<RuntimeCapability> {
         .collect()
 }
 
+/// Returns full default session capability grants for Calibr Studio sessions:
+/// every Calibr in-process tool capability plus wildcard artifact read access.
+pub fn all_calibr_session_capabilities() -> Vec<RuntimeCapability> {
+    let mut caps = all_calibr_capabilities();
+    caps.push(RuntimeCapability::ArtifactRead(None));
+    caps
+}
+
 fn read_only_annotations() -> Option<CapabilityAnnotations> {
     Some(CapabilityAnnotations {
         read_only: true,

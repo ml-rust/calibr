@@ -128,11 +128,24 @@ fn assistant_detach_server_binds_loopback_with_random_token() -> Result<(), AppE
     let mut state = StudioState::default();
     let (endpoint, token) = state.assistant_start_detach_server()?;
     assert!(endpoint.starts_with("http://127.0.0.1:"));
-    assert_eq!(token.len(), 64);
+    let hex = token.strip_prefix("ct_").ok_or_else(|| {
+        AppError::Render(format!(
+            "expected axp_core::CapToken `ct_` prefix, got `{token}`"
+        ))
+    })?;
+    assert_eq!(hex.len(), 64);
+    assert!(
+        hex.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected 64 lowercase hex chars after `ct_` prefix"
+    );
     assert_eq!(
         state.copilot.detached_endpoint.as_deref(),
         Some(endpoint.as_str())
     );
+
+    let (_endpoint2, token2) = state.assistant_start_detach_server()?;
+    assert_ne!(token, token2, "expected distinct random CapTokens per call");
     Ok(())
 }
 

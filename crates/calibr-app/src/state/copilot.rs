@@ -30,7 +30,10 @@ impl StudioState {
     /// Returns [`AppError`] if the loopback listener or AXP host fails to initialize.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn assistant_start_detach_server(&mut self) -> Result<(String, String), AppError> {
-        let token = crate::automation::generate_random_hex_token();
+        let token = axp_core::CapToken::generate()
+            .map_err(|err| AppError::Render(format!("Assistant token generation failed: {err}")))?
+            .expose()
+            .to_owned();
 
         let doc = self.history.doc.clone();
         let selection = self.build_axp_selection_summary();

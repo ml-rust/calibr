@@ -30,8 +30,9 @@ mod workflows;
 #[cfg(not(target_arch = "wasm32"))]
 pub use activity::{
     ACTIVITY_RING_CAPACITY, ActivityBus, ActivityEvent, ActivityPhase, ActivitySnapshot, ActorKind,
-    HUMAN_ACTIVE_TTL_MS, StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
-    now_unix_ms,
+    HOST_PRESENCE_URI, HUMAN_ACTIVE_TTL_MS, HostActor, HostPresence, STATE_URI_STUDIO_ACTIVITY,
+    STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE, StudioActivityStateProvider,
+    StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry, now_unix_ms,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use controller::{
@@ -68,8 +69,9 @@ pub use llm::{
 pub use meta_tools::{ArtifactSlice, CalibrAxpHost};
 #[cfg(not(target_arch = "wasm32"))]
 pub use provider::{
-    CALIBR_CAPABILITY_NAMES, PathConfinement, all_calibr_capabilities, build_calibr_provider,
-    build_calibr_provider_with_roots, resolve_workspace_input_path, resolve_workspace_output_path,
+    CALIBR_CAPABILITY_NAMES, PathConfinement, all_calibr_capabilities,
+    all_calibr_session_capabilities, build_calibr_provider, build_calibr_provider_with_roots,
+    resolve_workspace_input_path, resolve_workspace_output_path,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use review::{
@@ -79,7 +81,4 @@ pub use review::{
 };
 pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{
-    MAX_AXP_HTTP_BODY_BYTES, build_automation_router, build_live_automation_router,
-    build_loopback_router,
-};
+pub use server::{MAX_AXP_HTTP_BODY_BYTES, build_loopback_router};

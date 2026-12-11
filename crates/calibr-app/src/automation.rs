@@ -1,79 +1,61 @@
-//! Opt-in loopback automation server, runtime manifest lifecycle, and live
+//! Opt-in loopback AXP automation server, local endpoint manifest lifecycle, and live
 //! semantic UI tree computation for Calibr Studio.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use axp_core::CapToken;
+pub use axp_proto::LocalEndpointManifest;
+use axp_transport::{BasePath, LocalEndpointGuard};
+pub use axp_transport::{default_local_run_dir, prune_stale_manifests};
 use calibr_axp::{
-    ActivityBus, LiveStudioController, StudioAutomationState, UiElementRect, UiTreeSnapshot,
-    WindowGeometry, build_live_automation_router, now_unix_ms,
+    ActivityBus, CalibrAxpHost, LiveStudioController, StudioAutomationState, UiElementRect,
+    UiTreeSnapshot, WindowGeometry, build_loopback_router,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::components::tool_strip::active_tool_groups;
 use crate::error::AppError;
-use crate::settings::settings_file_path;
 use crate::state::{
     CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, StudioState, TOOL_STRIP_ROW2_PX,
     TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout, shared_axp_tokio_rt,
 };
 
-static TOKEN_ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
+/// Local AXP run-directory application slug used for manifest publication and discovery.
+pub const CALIBR_LOCAL_APP_NAME: &str = "calibr";
 
-/// Runtime discovery manifest written to `~/.config/calibr/run/<pid>.json`
-/// and `~/.config/calibr/run/latest.json` when `--automation` or `CALIBR_AUTOMATION=1` is active.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationManifest {
-    /// Process identifier of the running `calibr-app` instance.
-    pub pid: u32,
-    /// Loopback HTTP base URL (`http://127.0.0.1:<port>`).
-    pub url: String,
-    /// 256-bit hex bearer authentication token required on all routes.
-    pub token: String,
-    /// Server startup timestamp in milliseconds since the Unix epoch.
-    pub started_ms: u64,
-}
-
-/// RAII guard for the opt-in loopback automation HTTP server and its runtime manifest files.
+/// RAII guard for the opt-in loopback AXP HTTP/SSE server and its local discovery manifest.
 ///
-/// Dropping this guard aborts the background server task and removes the per-PID manifest
-/// (and `latest.json` if it still points to this PID).
+/// Dropping this guard aborts the background server task and automatically removes
+/// `<pid>.json` (and `latest.json` if it still points to this PID) via [`LocalEndpointGuard`].
 #[derive(Debug)]
 pub struct AutomationServerGuard {
-    manifest: AutomationManifest,
-    pid_manifest_path: PathBuf,
-    latest_manifest_path: PathBuf,
-    abort_handle: tokio::task::AbortHandle,
+    server_task: tokio::task::JoinHandle<()>,
+    endpoint_guard: LocalEndpointGuard,
 }
 
 impl AutomationServerGuard {
-    /// Returns the runtime [`AutomationManifest`] for this server instance.
+    /// Returns the published [`LocalEndpointManifest`] for this server instance.
     #[must_use]
-    pub const fn manifest(&self) -> &AutomationManifest {
-        &self.manifest
+    pub fn manifest(&self) -> &LocalEndpointManifest {
+        self.endpoint_guard.manifest()
     }
 
-    /// Returns the filesystem path of the per-PID manifest file.
+    /// Returns the filesystem path of this process's `<pid>.json` manifest file.
     #[must_use]
     pub fn pid_manifest_path(&self) -> &Path {
-        &self.pid_manifest_path
+        self.endpoint_guard.pid_path()
+    }
+
+    /// Returns the filesystem path of `<app>/latest.json`.
+    #[must_use]
+    pub fn latest_manifest_path(&self) -> &Path {
+        self.endpoint_guard.latest_path()
     }
 }
 
 impl Drop for AutomationServerGuard {
     fn drop(&mut self) {
-        self.abort_handle.abort();
-        let _ = fs::remove_file(&self.pid_manifest_path);
-        if let Ok(raw) = fs::read_to_string(&self.latest_manifest_path)
-            && let Ok(latest) = serde_json::from_str::<AutomationManifest>(&raw)
-            && latest.pid == self.manifest.pid
-        {
-            let _ = fs::remove_file(&self.latest_manifest_path);
-        }
+        self.server_task.abort();
     }
 }
 
@@ -87,21 +69,6 @@ pub fn is_automation_enabled(cli_flag: bool) -> bool {
     std::env::var("CALIBR_AUTOMATION")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
-}
-
-/// Returns the runtime manifest directory (`~/.config/calibr/run` on Linux).
-#[must_use]
-pub fn automation_run_dir() -> PathBuf {
-    settings_file_path()
-        .parent()
-        .map_or_else(|| std::env::temp_dir().join("calibr"), Path::to_path_buf)
-        .join("run")
-}
-
-/// Returns the default `latest.json` manifest path under [`automation_run_dir`].
-#[must_use]
-pub fn latest_manifest_path() -> PathBuf {
-    automation_run_dir().join("latest.json")
 }
 
 /// Converts a human-readable UI label into a deterministic lowercase ASCII slug with
@@ -125,227 +92,101 @@ pub fn ui_semantic_slug(label: &str) -> String {
     out
 }
 
-/// Generates a 256-bit cryptographically mixed random hex token (64 lowercase hex chars).
-#[must_use]
-pub fn generate_random_hex_token() -> String {
-    let mut hasher = blake3::Hasher::new();
-
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
-            let mut buf = [0_u8; 64];
-            if urandom.read_exact(&mut buf).is_ok() {
-                hasher.update(&buf);
-            }
-        }
-    }
-
-    let wall_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    hasher.update(&wall_nanos.to_le_bytes());
-    hasher.update(&Instant::now().elapsed().as_nanos().to_le_bytes());
-    hasher.update(&std::process::id().to_le_bytes());
-    let seq = TOKEN_ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    hasher.update(&seq.to_le_bytes());
-
-    let mut bytes = [0_u8; 32];
-    hasher.finalize_xof().fill(&mut bytes);
-    let mut out = String::with_capacity(64);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-/// Writes `content` to `path` with `0600` owner-only permissions on Unix using an atomic rename.
-fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), AppError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("manifest"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
-}
-
-/// Removes stale `<pid>.json` (and `latest.json` if pointing to a dead PID) manifest files
-/// in `run_dir` whose process no longer exists.
-pub fn prune_stale_manifests(run_dir: &Path) {
-    let Ok(entries) = fs::read_dir(run_dir) else {
-        return;
-    };
-    let current_pid = std::process::id();
-    let is_pid_alive = |pid: u32| -> bool {
-        if pid == current_pid {
-            return true;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            Path::new("/proc").join(pid.to_string()).exists()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pid;
-            true
-        }
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem == "latest" {
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(manifest) = serde_json::from_str::<AutomationManifest>(&raw)
-                && !is_pid_alive(manifest.pid)
-            {
-                let _ = fs::remove_file(&path);
-            }
-        } else if let Ok(pid) = stem.parse::<u32>()
-            && !is_pid_alive(pid)
-        {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
-fn start_automation_server_inner(
+fn start_live_automation_server_inner(
     bus: Arc<ActivityBus>,
-    controller: Option<LiveStudioController>,
-    run_dir: &Path,
+    controller: LiveStudioController,
+    run_dir: Option<&Path>,
 ) -> Result<AutomationServerGuard, AppError> {
-    prune_stale_manifests(run_dir);
-    let token = generate_random_hex_token();
-    let router = build_live_automation_router(bus, controller, &token)
+    let token = CapToken::generate()
+        .map_err(|err| AppError::Render(format!("automation token generation failed: {err}")))?
+        .expose()
+        .to_owned();
+
+    let host = CalibrAxpHost::with_live_controller(
+        crate::document::blank_cst_document(),
+        None,
+        controller,
+    )
+    .map_err(|err| AppError::Render(format!("automation AXP host init failed: {err}")))?;
+    host.attach_activity_bus(bus);
+
+    let workspace_root = std::env::current_dir()
+        .ok()
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let router = build_loopback_router(host.runtime().clone(), &token, &workspace_root)
         .map_err(|err| AppError::Render(format!("automation router init failed: {err}")))?;
 
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     std_listener.set_nonblocking(true)?;
     let addr = std_listener.local_addr()?;
-    let url = format!("http://{addr}");
 
     let rt = shared_axp_tokio_rt()?;
-    let join_handle = rt.spawn(async move {
+    let server_task = rt.spawn(async move {
         if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
             let _ = axum::serve(listener, router).await;
         }
     });
-    let abort_handle = join_handle.abort_handle();
 
-    let pid = std::process::id();
-    let manifest = AutomationManifest {
-        pid,
-        url,
-        token,
-        started_ms: now_unix_ms(),
+    let title = Some("Calibr Studio".to_owned());
+    let publish_res = match run_dir {
+        Some(dir) => LocalEndpointGuard::publish_in(
+            dir,
+            CALIBR_LOCAL_APP_NAME,
+            format!("http://{addr}"),
+            Some(token),
+            title,
+        ),
+        None => LocalEndpointGuard::publish(
+            CALIBR_LOCAL_APP_NAME,
+            addr,
+            &BasePath::default(),
+            Some(token),
+            title,
+        ),
     };
-    let payload = serde_json::to_vec_pretty(&manifest)
-        .map_err(|err| AppError::Render(format!("manifest serialize failed: {err}")))?;
 
-    let pid_manifest_path = run_dir.join(format!("{pid}.json"));
-    let latest_path = run_dir.join("latest.json");
-    if let Err(err) = write_private_file_atomic(&pid_manifest_path, &payload)
-        .and_then(|()| write_private_file_atomic(&latest_path, &payload))
-    {
-        abort_handle.abort();
-        return Err(err);
-    }
+    let endpoint_guard = match publish_res {
+        Ok(guard) => guard,
+        Err(err) => {
+            server_task.abort();
+            return Err(AppError::StdIo(err));
+        }
+    };
 
     Ok(AutomationServerGuard {
-        manifest,
-        pid_manifest_path,
-        latest_manifest_path: latest_path,
-        abort_handle,
+        server_task,
+        endpoint_guard,
     })
 }
-/// Starts the opt-in loopback automation HTTP server bound to `127.0.0.1:0` on
-/// `shared_axp_tokio_rt()`, writes `0600` manifests to `run_dir`, and returns an RAII guard.
-///
-/// # Errors
-///
-/// Returns [`AppError`] if binding loopback, building the router, spawning on Tokio,
-/// or writing the manifest fails.
-pub fn start_automation_server_in(
-    bus: Arc<ActivityBus>,
-    run_dir: &Path,
-) -> Result<AutomationServerGuard, AppError> {
-    start_automation_server_inner(bus, None, run_dir)
-}
 
-/// Starts the opt-in loopback automation HTTP server using the default [`automation_run_dir`].
+/// Starts the opt-in loopback AXP HTTP/SSE server with a live [`LiveStudioController`]
+/// bound to `127.0.0.1:0` on `shared_axp_tokio_rt()`, publishes private `0600` local
+/// discovery manifests inside `run_dir`, and returns an RAII [`AutomationServerGuard`].
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if startup or manifest creation fails.
-pub fn start_automation_server(bus: Arc<ActivityBus>) -> Result<AutomationServerGuard, AppError> {
-    let run_dir = automation_run_dir();
-    start_automation_server_in(bus, &run_dir)
-}
-
-/// Starts the opt-in loopback automation HTTP server with a live [`LiveStudioController`]
-/// (exposing `POST /v1/action`) bound to `127.0.0.1:0` on `shared_axp_tokio_rt()`, writes
-/// `0600` manifests to `run_dir`, and returns an RAII guard.
-///
-/// # Errors
-///
-/// Returns [`AppError`] if binding loopback, building the router, spawning on Tokio,
-/// or writing the manifest fails.
+/// Returns [`AppError`] if token generation, AXP host or router initialization, binding
+/// loopback, spawning on Tokio, or publishing the local manifest fails.
 pub fn start_live_automation_server_in(
     bus: Arc<ActivityBus>,
     controller: LiveStudioController,
     run_dir: &Path,
 ) -> Result<AutomationServerGuard, AppError> {
-    start_automation_server_inner(bus, Some(controller), run_dir)
+    start_live_automation_server_inner(bus, controller, Some(run_dir))
 }
 
-/// Starts the opt-in loopback automation HTTP server with a live [`LiveStudioController`]
-/// using the default [`automation_run_dir`].
+/// Starts the opt-in loopback AXP HTTP/SSE server with a live [`LiveStudioController`]
+/// publishing manifests under [`default_local_run_dir`].
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if startup or manifest creation fails.
+/// Returns [`AppError`] if startup or local endpoint manifest publication fails.
 pub fn start_live_automation_server(
     bus: Arc<ActivityBus>,
     controller: LiveStudioController,
 ) -> Result<AutomationServerGuard, AppError> {
-    let run_dir = automation_run_dir();
-    start_live_automation_server_in(bus, controller, &run_dir)
+    start_live_automation_server_inner(bus, controller, None)
 }
 
 /// Builds a [`StudioAutomationState`] snapshot from the current [`StudioState`].
@@ -837,27 +678,39 @@ mod tests {
     }
 
     #[test]
-    fn automation_server_guard_writes_private_manifest_and_cleans_up_on_drop() {
+    fn automation_server_guard_publishes_axp_manifest_discoverable_and_cleans_up_on_drop() {
         let dir = std::env::temp_dir().join(format!(
             "calibr_automation_test_{}_{}",
             std::process::id(),
-            now_unix_ms()
+            calibr_axp::now_unix_ms()
         ));
         let bus = Arc::new(ActivityBus::new());
-        let guard = start_automation_server_in(bus, &dir);
+        let (controller, _rx) = LiveStudioController::channel();
+        let guard = start_live_automation_server_in(bus, controller, &dir);
         assert!(guard.is_ok(), "server start failed: {guard:?}");
         if let Ok(guard) = guard {
             let pid_path = guard.pid_manifest_path().to_path_buf();
-            let latest_path = dir.join("latest.json");
+            let latest_path = guard.latest_manifest_path().to_path_buf();
             assert!(pid_path.exists());
             assert!(latest_path.exists());
-            assert_eq!(guard.manifest().token.len(), 64);
+            assert_eq!(guard.manifest().protocol, "axp");
+            assert_eq!(guard.manifest().app, CALIBR_LOCAL_APP_NAME);
+            assert!(guard.manifest().bootstrap_token.is_some());
             assert!(guard.manifest().url.starts_with("http://127.0.0.1:"));
+
+            let discovered = axp_client::discover_local_in(&dir, CALIBR_LOCAL_APP_NAME);
+            assert!(
+                discovered.is_ok(),
+                "axp_client discovery failed: {discovered:?}"
+            );
+            if let Ok(manifest) = discovered {
+                assert_eq!(manifest, *guard.manifest());
+            }
 
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&pid_path) {
+                if let Ok(meta) = std::fs::metadata(&pid_path) {
                     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
                 }
             }
@@ -865,8 +718,9 @@ mod tests {
             drop(guard);
             assert!(!pid_path.exists());
             assert!(!latest_path.exists());
+            assert!(axp_client::discover_local_in(&dir, CALIBR_LOCAL_APP_NAME).is_err());
         }
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -874,27 +728,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "calibr_prune_test_{}_{}",
             std::process::id(),
-            now_unix_ms()
+            calibr_axp::now_unix_ms()
         ));
-        let _ = fs::create_dir_all(&dir);
-        let stale_pid_path = dir.join("999999999.json");
-        let stale_manifest = AutomationManifest {
+        let app_dir = dir.join(CALIBR_LOCAL_APP_NAME);
+        let _ = std::fs::create_dir_all(&app_dir);
+        let stale_pid_path = app_dir.join("999999999.json");
+        let stale_manifest = LocalEndpointManifest {
+            protocol: "axp".to_owned(),
+            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+            app: CALIBR_LOCAL_APP_NAME.to_owned(),
             pid: 999_999_999,
+            started_at_millis: 1,
             url: "http://127.0.0.1:1".to_owned(),
-            token: "00".repeat(32),
-            started_ms: 1,
+            bootstrap_token: Some("ct_00".to_owned()),
+            title: Some("Calibr Studio".to_owned()),
         };
         let payload = serde_json::to_vec(&stale_manifest).unwrap_or_default();
-        let _ = fs::write(&stale_pid_path, &payload);
-        let latest_path = dir.join("latest.json");
-        let _ = fs::write(&latest_path, &payload);
+        let _ = std::fs::write(&stale_pid_path, &payload);
+        let latest_path = app_dir.join("latest.json");
+        let _ = std::fs::write(&latest_path, &payload);
 
-        prune_stale_manifests(&dir);
+        let removed = prune_stale_manifests(&app_dir);
         #[cfg(target_os = "linux")]
         {
+            assert_eq!(removed, 2);
             assert!(!stale_pid_path.exists());
             assert!(!latest_path.exists());
         }
-        let _ = fs::remove_dir_all(&dir);
+        let _ = removed;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

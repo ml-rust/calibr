@@ -3086,199 +3086,6 @@ fn activity_bus_ring_replay_and_human_ttl_expiry() {
 }
 
 #[tokio::test]
-async fn automation_router_auth_snapshots_and_sse_last_event_id_replay() -> TestResult {
-    use crate::activity::{
-        ActivityBus, ActivityEvent, ActivityPhase, ActivitySnapshot, ActorKind,
-        StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
-    };
-    use crate::server::build_automation_router;
-
-    let bus = Arc::new(ActivityBus::new());
-    let geom = WindowGeometry {
-        x: 50,
-        y: 60,
-        w: 1440,
-        h: 900,
-        scale: 1.0,
-    };
-    bus.set_ui_tree(UiTreeSnapshot {
-        window_geometry: geom,
-        safe_open_center: [500, 450],
-        elements: vec![UiElementRect {
-            id: "hud.iso".to_owned(),
-            role: "button".to_owned(),
-            enabled: true,
-            visible: true,
-            rect_physical: [1200, 90, 38, 26],
-        }],
-    });
-    bus.set_studio_state(StudioAutomationState {
-        doc_title: "bracket.calibr".to_owned(),
-        revision: 7,
-        body_count: 2,
-        active_view: ActiveViewSnapshot::default(),
-        nav_preset: "Calibr".to_owned(),
-        assistant_open: true,
-        last_assistant_reply: Some("Done.".to_owned()),
-        toast: None,
-    });
-
-    let ev1 = bus.publish(
-        ActorKind::Assistant,
-        ActivityPhase::Thinking {
-            step: "Step 1".to_owned(),
-            elapsed_s: 0,
-        },
-        None,
-    );
-    let ev2 = bus.publish(
-        ActorKind::Assistant,
-        ActivityPhase::ToolRunning {
-            tool: "calibr.feature.extrude".to_owned(),
-            label: "Updating 3D model".to_owned(),
-        },
-        None,
-    );
-    assert_eq!(ev1.seq, 1);
-    assert_eq!(ev2.seq, 2);
-
-    let token = "test-automation-bearer-token-0123456789";
-    let router = build_automation_router(Arc::clone(&bus), token)?;
-
-    // 1. All routes reject missing or wrong bearer token with 401 Unauthorized.
-    for path in ["/v1/activity", "/v1/events", "/v1/ui-tree", "/v1/state"] {
-        let resp = router
-            .clone()
-            .oneshot(Request::builder().uri(path).body(Body::empty())?)
-            .await?;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path {path}");
-
-        let resp_bad = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(path)
-                    .header(header::AUTHORIZATION, "Bearer wrong-token")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(resp_bad.status(), StatusCode::UNAUTHORIZED, "path {path}");
-    }
-
-    // 2. Authorized GET /v1/activity, /v1/ui-tree, /v1/state return valid JSON snapshots.
-    let auth = format!("Bearer {token}");
-    let act_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/activity")
-                .header(header::AUTHORIZATION, &auth)
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(act_resp.status(), StatusCode::OK);
-    let act_bytes = axum::body::to_bytes(act_resp.into_body(), usize::MAX).await?;
-    let act: ActivitySnapshot = serde_json::from_slice(&act_bytes)?;
-    assert!(act.ai_active);
-    assert_eq!(act.last_seq, 2);
-
-    let tree_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/ui-tree")
-                .header(header::AUTHORIZATION, &auth)
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(tree_resp.status(), StatusCode::OK);
-    let tree_bytes = axum::body::to_bytes(tree_resp.into_body(), usize::MAX).await?;
-    let tree: UiTreeSnapshot = serde_json::from_slice(&tree_bytes)?;
-    assert_eq!(tree.safe_open_center, [500, 450]);
-    assert_eq!(tree.elements.len(), 1);
-
-    let state_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/state")
-                .header(header::AUTHORIZATION, &auth)
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(state_resp.status(), StatusCode::OK);
-    let state_bytes = axum::body::to_bytes(state_resp.into_body(), usize::MAX).await?;
-    let st: StudioAutomationState = serde_json::from_slice(&state_bytes)?;
-    assert_eq!(st.doc_title, "bracket.calibr");
-    assert_eq!(st.revision, 7);
-    assert_eq!(st.body_count, 2);
-
-    // 3. End-to-end SSE streaming with Last-Event-ID replay + live event delivery.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-
-    let client = reqwest::Client::new();
-    let mut sse_resp = client
-        .get(format!("http://{addr}/v1/events"))
-        .header(reqwest::header::AUTHORIZATION, &auth)
-        .header("Last-Event-ID", "1")
-        .send()
-        .await?;
-    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
-
-    // Publish a live event (seq 3) after SSE connection opens.
-    let bus_live = Arc::clone(&bus);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        bus_live.publish(
-            ActorKind::Assistant,
-            ActivityPhase::Responded {
-                rev: "rev-8".to_owned(),
-                actions: 1,
-                elapsed_ms: 120,
-            },
-            None,
-        );
-    });
-
-    let mut raw_buf = String::new();
-    let mut received: Vec<ActivityEvent> = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while received.len() < 2 && tokio::time::Instant::now() < deadline {
-        if let Ok(Ok(Some(chunk))) =
-            tokio::time::timeout(std::time::Duration::from_secs(2), sse_resp.chunk()).await
-        {
-            raw_buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(idx) = raw_buf.find("\n\n") {
-                let frame = raw_buf[..idx].to_owned();
-                raw_buf.drain(..idx + 2);
-                for line in frame.lines() {
-                    if let Some(data) = line.strip_prefix("data:")
-                        && let Ok(ev) = serde_json::from_str::<ActivityEvent>(data.trim())
-                    {
-                        received.push(ev);
-                    }
-                }
-            }
-        }
-    }
-
-    assert_eq!(received.len(), 2, "expected replayed seq=2 and live seq=3");
-    assert_eq!(received[0].seq, 2);
-    assert_eq!(received[1].seq, 3);
-    assert!(matches!(
-        received[1].phase,
-        ActivityPhase::Responded { actions: 1, .. }
-    ));
-
-    server.abort();
-    Ok(())
-}
-
-#[tokio::test]
 async fn export_rejects_absolute_parent_traversal_creates_nested_dirs_and_exports_multi_body_step()
 -> TestResult {
     let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
@@ -3821,139 +3628,150 @@ fn http_body_limit_constant_and_untrusted_cad_text_wrapping() {
 }
 
 #[tokio::test]
-async fn automation_action_endpoint_auth_unavailable_and_live_roundtrip() -> TestResult {
-    use crate::{
-        ActivityBus, LiveStudioController, StudioAction, StudioActionResult,
-        build_automation_router, build_live_automation_router,
-    };
+async fn loopback_router_rejects_unauthorized_session_open_and_headless_ui_action() -> TestResult {
+    use axp_proto::JobStartResponse;
 
-    let bus = Arc::new(ActivityBus::new());
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
     let token = "test-live-action-token-0123456789abcdef";
-    let auth = format!("Bearer {token}");
-    let payload = serde_json::to_vec(&StudioAction::WorkspaceSet {
-        workspace: "sketch".to_owned(),
-    })?;
+    let router = build_loopback_router(host.runtime().clone(), token, dir.path())?;
 
-    // 1. Default automation router without controller rejects unauthenticated with 401 and returns 503 with auth.
-    let headless_router = build_automation_router(Arc::clone(&bus), token)?;
-    let unauth_resp = headless_router
+    let open_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session.open",
+        "params": {}
+    })
+    .to_string();
+
+    // 1. Missing bootstrap bearer token on POST / session.open yields JSON-RPC UNAUTHORIZED.
+    let unauth_resp = router
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/action")
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload.clone()))?,
+                .body(Body::from(open_body.clone()))?,
         )
         .await?;
-    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth_resp.status(), StatusCode::OK);
+    let unauth_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(unauth_resp.into_body(), usize::MAX).await?)?;
+    assert_eq!(
+        unauth_json["error"]["code"],
+        json!(axp_transport::UNAUTHORIZED),
+        "expected JSON-RPC UNAUTHORIZED without bootstrap token, got {unauth_json}"
+    );
 
-    let bad_auth_resp = headless_router
+    // 2. Wrong bootstrap bearer token on POST / session.open yields JSON-RPC UNAUTHORIZED.
+    let bad_auth_resp = router
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/action")
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer wrong-token")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload.clone()))?,
+                .body(Body::from(open_body.clone()))?,
         )
         .await?;
-    assert_eq!(bad_auth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_auth_resp.status(), StatusCode::OK);
+    let bad_auth_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bad_auth_resp.into_body(), usize::MAX).await?,
+    )?;
+    assert_eq!(
+        bad_auth_json["error"]["code"],
+        json!(axp_transport::UNAUTHORIZED),
+        "expected JSON-RPC UNAUTHORIZED for wrong bootstrap token, got {bad_auth_json}"
+    );
 
-    let no_ctrl_resp = headless_router
+    // 3. Invalid bearer token on GET /state/subscribe returns HTTP 401 Unauthorized.
+    let sse_unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/state/subscribe?session_id=s_invalid&from_seq=0")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, "Bearer wrong-token")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(sse_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Authorized session running calibr.ui.action without a LiveStudioController fails cleanly.
+    let open_resp = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/action")
-                .header(header::AUTHORIZATION, &auth)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload.clone()))?,
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(open_body))?,
         )
         .await?;
-    assert_eq!(no_ctrl_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let no_ctrl_bytes = axum::body::to_bytes(no_ctrl_resp.into_body(), usize::MAX).await?;
-    let no_ctrl_res: StudioActionResult = serde_json::from_slice(&no_ctrl_bytes)?;
-    assert!(!no_ctrl_res.ok);
+    assert_eq!(open_resp.status(), StatusCode::OK);
+    let open_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(open_resp.into_body(), usize::MAX).await?)?;
+    let session_id = open_json["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?;
+    let cap_token = open_json["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?;
 
-    // 2. Live router with mock receiver returns 200 OK on success and 400 Bad Request on handler/JSON errors.
-    let (controller, mut rx) = LiveStudioController::channel();
-    let pump = tokio::spawn(async move {
-        while let Some(env) = rx.recv().await {
-            let reply = match &env.action {
-                StudioAction::WorkspaceSet { workspace } => Ok(StudioActionResult {
-                    ok: true,
-                    summary: format!("switched to {workspace}"),
-                    toast: Some(format!("Workspace: {workspace}")),
-                    state: None,
-                    data: json!({ "workspace": workspace }),
-                }),
-                StudioAction::ToolInvoke { label } => Err(format!("unknown tool `{label}`")),
-                other => Ok(StudioActionResult {
-                    ok: true,
-                    summary: format!("handled {}", other.action_name()),
-                    toast: None,
-                    state: None,
-                    data: Value::Null,
-                }),
-            };
-            let _ = env.reply_tx.send(reply);
+    let job_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "job.start",
+        "params": {
+            "session_id": session_id,
+            "cap_token": cap_token,
+            "kind": "capability",
+            "name": "calibr.ui.action",
+            "params": {
+                "action": "workspace_set",
+                "workspace": "sketch"
+            },
+            "wait_ms": 5_000
         }
-    });
-
-    let live_router = build_live_automation_router(Arc::clone(&bus), Some(controller), token)?;
-
-    let ok_resp = live_router
-        .clone()
+    })
+    .to_string();
+    let job_resp = router
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/action")
-                .header(header::AUTHORIZATION, &auth)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload))?,
+                .body(Body::from(job_body))?,
         )
         .await?;
-    assert_eq!(ok_resp.status(), StatusCode::OK);
-    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), usize::MAX).await?;
-    let ok_res: StudioActionResult = serde_json::from_slice(&ok_bytes)?;
-    assert!(ok_res.ok);
-    assert_eq!(ok_res.summary, "switched to sketch");
-    assert_eq!(ok_res.data, json!({ "workspace": "sketch" }));
+    assert_eq!(job_resp.status(), StatusCode::OK);
+    let job_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(job_resp.into_body(), usize::MAX).await?)?;
+    let start_resp: JobStartResponse = serde_json::from_value(job_json["result"].clone())?;
+    match start_resp.status {
+        Some(JobStatusProto::Failed { reason }) => {
+            assert!(
+                reason.contains("LiveStudioController"),
+                "expected informative LiveStudioController failure reason, got: {reason}"
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected Failed status without LiveStudioController, got {other:?}"
+            )
+            .into());
+        }
+    }
 
-    let bad_tool_body = serde_json::to_vec(&StudioAction::ToolInvoke {
-        label: "Bogus".to_owned(),
-    })?;
-    let err_resp = live_router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/action")
-                .header(header::AUTHORIZATION, &auth)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(bad_tool_body))?,
-        )
-        .await?;
-    assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
-    let err_bytes = axum::body::to_bytes(err_resp.into_body(), usize::MAX).await?;
-    let err_res: StudioActionResult = serde_json::from_slice(&err_bytes)?;
-    assert!(!err_res.ok);
-    assert!(err_res.summary.contains("Bogus"));
-
-    let bad_json_resp = live_router
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/action")
-                .header(header::AUTHORIZATION, &auth)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(b"{not-valid-json".to_vec()))?,
-        )
-        .await?;
-    assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
-
-    pump.abort();
     Ok(())
 }
 
@@ -4132,5 +3950,415 @@ async fn calibr_ui_action_and_live_forwarding_through_host() -> TestResult {
     );
 
     pump.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_router_serves_l0_discovery_without_leaking_capabilities_or_tokens() -> TestResult
+{
+    use axp_proto::DiscoveryDocument;
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+    let body_text = String::from_utf8(bytes.to_vec())?;
+    assert!(
+        !body_text.contains("calibr-secret"),
+        "L0 discovery must never leak bootstrap tokens"
+    );
+    assert!(
+        !body_text.contains("calibr.ui.action"),
+        "L0 discovery must never leak session capabilities"
+    );
+    let discovery: DiscoveryDocument = serde_json::from_str(&body_text)?;
+    assert_eq!(discovery.protocol, "axp");
+    assert_eq!(discovery.title, "Calibr Studio");
+    assert!(discovery.summary.contains("CAD"));
+    assert!(discovery.endpoints.mcp.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn studio_activity_state_provider_serves_lazy_studio_uris_and_host_presence() -> TestResult {
+    use crate::{
+        ActivityBus, ActivityPhase, ActivitySnapshot, ActorKind, HOST_PRESENCE_URI, HostActor,
+        HostPresence, STATE_URI_STUDIO_ACTIVITY, STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE,
+        StudioAutomationState, UiElementRect, UiTreeSnapshot, WindowGeometry,
+    };
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let bus = Arc::new(ActivityBus::new());
+    host.attach_activity_bus(Arc::clone(&bus));
+    let dir = tempfile::tempdir()?;
+    let (sid, _) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let listed = host.list_state(&sid, None)?;
+    for uri in [
+        STATE_URI_STUDIO_STATE,
+        STATE_URI_STUDIO_UI_TREE,
+        STATE_URI_STUDIO_ACTIVITY,
+        HOST_PRESENCE_URI,
+    ] {
+        assert!(
+            listed.entries.iter().any(|s| s.uri == uri),
+            "expected lazy state URI `{uri}` in state.list"
+        );
+    }
+
+    // Initial presence is Idle.
+    let initial = host.read_state(&sid, &[HOST_PRESENCE_URI.to_owned()])?;
+    let idle_entry = initial
+        .entries
+        .get(HOST_PRESENCE_URI)
+        .ok_or("missing host presence entry")?;
+    let idle_presence: HostPresence = serde_json::from_value(idle_entry.value.clone())?;
+    assert_eq!(idle_presence.actor, HostActor::Idle);
+    assert!(!idle_presence.busy);
+
+    // Publishing human activity flips presence lazily to Human + busy.
+    bus.publish(
+        ActorKind::Human,
+        ActivityPhase::PointerActive {
+            action: "orbit".to_owned(),
+        },
+        Some("dragging viewport".to_owned()),
+    );
+    bus.set_studio_state(StudioAutomationState {
+        doc_title: "Bracket".to_owned(),
+        toast: Some("Sketch active".to_owned()),
+        ..StudioAutomationState::default()
+    });
+    bus.set_ui_tree(UiTreeSnapshot {
+        window_geometry: WindowGeometry {
+            x: 10,
+            y: 20,
+            w: 1280,
+            h: 720,
+            scale: 1.0,
+        },
+        safe_open_center: [640, 360],
+        elements: vec![UiElementRect {
+            id: "viewport".to_owned(),
+            role: "canvas".to_owned(),
+            enabled: true,
+            visible: true,
+            rect_physical: [0, 0, 1280, 720],
+        }],
+    });
+
+    let batch = host.read_state(
+        &sid,
+        &[
+            HOST_PRESENCE_URI.to_owned(),
+            STATE_URI_STUDIO_STATE.to_owned(),
+            STATE_URI_STUDIO_UI_TREE.to_owned(),
+            STATE_URI_STUDIO_ACTIVITY.to_owned(),
+        ],
+    )?;
+
+    let human_presence: HostPresence = serde_json::from_value(
+        batch
+            .entries
+            .get(HOST_PRESENCE_URI)
+            .ok_or("missing updated host presence")?
+            .value
+            .clone(),
+    )?;
+    assert_eq!(human_presence.actor, HostActor::Human);
+    assert!(human_presence.busy);
+
+    let studio_state: StudioAutomationState = serde_json::from_value(
+        batch
+            .entries
+            .get(STATE_URI_STUDIO_STATE)
+            .ok_or("missing studio state")?
+            .value
+            .clone(),
+    )?;
+    assert_eq!(studio_state.doc_title, "Bracket");
+    assert_eq!(studio_state.toast.as_deref(), Some("Sketch active"));
+
+    let ui_tree: UiTreeSnapshot = serde_json::from_value(
+        batch
+            .entries
+            .get(STATE_URI_STUDIO_UI_TREE)
+            .ok_or("missing ui tree")?
+            .value
+            .clone(),
+    )?;
+    assert_eq!(ui_tree.elements.len(), 1);
+    assert_eq!(ui_tree.elements[0].id, "viewport");
+
+    let activity: ActivitySnapshot = serde_json::from_value(
+        batch
+            .entries
+            .get(STATE_URI_STUDIO_ACTIVITY)
+            .ok_or("missing activity snapshot")?
+            .value
+            .clone(),
+    )?;
+    assert!(activity.human_active);
+    assert!(activity.any_active);
+    Ok(())
+}
+
+#[tokio::test]
+async fn state_subscribe_sse_emits_live_events_when_activity_bus_updates() -> TestResult {
+    use axp_proto::{StateChangeEvent, StateChangeKind};
+    use futures_util::StreamExt;
+
+    use crate::{
+        ActivityBus, ActivityPhase, ActorKind, HOST_PRESENCE_URI, STATE_URI_STUDIO_ACTIVITY,
+        STATE_URI_STUDIO_STATE, StudioAutomationState,
+    };
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let bus = Arc::new(ActivityBus::new());
+    host.attach_activity_bus(Arc::clone(&bus));
+    let dir = tempfile::tempdir()?;
+    let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
+
+    // Open a session using server defaults (empty params object).
+    let open_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session.open",
+        "params": {}
+    })
+    .to_string();
+    let open_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .body(Body::from(open_body))?,
+        )
+        .await?;
+    assert_eq!(open_resp.status(), StatusCode::OK);
+    let open_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(open_resp.into_body(), usize::MAX).await?)?;
+    let session_id = open_json["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?
+        .to_owned();
+    let cap_token = open_json["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?
+        .to_owned();
+
+    // Connect to GET /state/subscribe before mutating ActivityBus to verify live SSE push.
+    let sse_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/state/subscribe?session_id={session_id}&from_seq=1"
+                ))
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, format!("Bearer {cap_token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    let bus_writer = Arc::clone(&bus);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        bus_writer.publish(
+            ActorKind::Human,
+            ActivityPhase::Typing {
+                target_id: "prompt-input".to_owned(),
+            },
+            None,
+        );
+        bus_writer.set_studio_state(StudioAutomationState {
+            doc_title: "Bracket".to_owned(),
+            ..StudioAutomationState::default()
+        });
+    });
+
+    let mut stream = sse_resp.into_body().into_data_stream();
+    let mut seen_uris = BTreeSet::new();
+    let mut buffer = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+    while !(seen_uris.contains(STATE_URI_STUDIO_ACTIVITY)
+        && seen_uris.contains(HOST_PRESENCE_URI)
+        && seen_uris.contains(STATE_URI_STUDIO_STATE))
+    {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let chunk = tokio::time::timeout(remaining, stream.next())
+            .await
+            .map_err(|_| "timed out waiting for SSE state change events")?
+            .ok_or("SSE stream ended before expected events arrived")??;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buffer.find("\n\n") {
+            let frame = buffer[..pos].to_owned();
+            buffer.drain(..pos + 2);
+            for line in frame.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    let evt: StateChangeEvent = serde_json::from_str(data.trim())?;
+                    assert_eq!(evt.kind, StateChangeKind::Updated);
+                    seen_uris.insert(evt.uri);
+                }
+            }
+        }
+    }
+
+    assert!(seen_uris.contains(STATE_URI_STUDIO_ACTIVITY));
+    assert!(seen_uris.contains(HOST_PRESENCE_URI));
+    assert!(seen_uris.contains(STATE_URI_STUDIO_STATE));
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_router_one_rtt_job_start_executes_calibr_ui_action_on_live_controller()
+-> TestResult {
+    use axp_proto::JobStartResponse;
+
+    use crate::{LiveStudioController, StudioAction, StudioActionResult};
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let (controller, mut rx) = LiveStudioController::channel();
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<StudioAction>::new()));
+    let recorded_clone = Arc::clone(&recorded);
+    let pump = tokio::spawn(async move {
+        while let Some(env) = rx.recv().await {
+            let name = env.action.action_name();
+            recorded_clone.lock().await.push(env.action);
+            let _ = env.reply_tx.send(Ok(StudioActionResult {
+                ok: true,
+                summary: format!("dispatched {name}"),
+                toast: None,
+                state: None,
+                data: json!({ "action": name }),
+            }));
+        }
+    });
+
+    let host = CalibrAxpHost::with_live_controller(doc, None, controller)?;
+    let dir = tempfile::tempdir()?;
+    let router = build_loopback_router(host.runtime().clone(), "calibr-secret", dir.path())?;
+
+    let open_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session.open",
+        "params": {}
+    })
+    .to_string();
+    let open_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer calibr-secret")
+                .body(Body::from(open_body))?,
+        )
+        .await?;
+    assert_eq!(open_resp.status(), StatusCode::OK);
+    let open_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(open_resp.into_body(), usize::MAX).await?)?;
+    let session_id = open_json["result"]["session_id"]
+        .as_str()
+        .ok_or("missing session_id")?;
+    let cap_token = open_json["result"]["cap_token"]
+        .as_str()
+        .ok_or("missing cap_token")?;
+
+    let job_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "job.start",
+        "params": {
+            "session_id": session_id,
+            "cap_token": cap_token,
+            "kind": "capability",
+            "name": "calibr.ui.action",
+            "params": {
+                "action": "workspace_set",
+                "workspace": "sketch"
+            },
+            "wait_ms": 5_000
+        }
+    })
+    .to_string();
+    let job_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(job_body))?,
+        )
+        .await?;
+    assert_eq!(job_resp.status(), StatusCode::OK);
+    let job_json: Value =
+        serde_json::from_slice(&axum::body::to_bytes(job_resp.into_body(), usize::MAX).await?)?;
+    let start_resp: JobStartResponse = serde_json::from_value(job_json["result"].clone())?;
+    assert_eq!(start_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let result_val = start_resp.result.ok_or("missing inline 1-RTT result")?;
+    assert_eq!(result_val["ok"], json!(true));
+    assert_eq!(result_val["summary"], json!("dispatched workspace_set"));
+
+    let actions = recorded.lock().await.clone();
+    assert_eq!(
+        actions,
+        vec![StudioAction::WorkspaceSet {
+            workspace: "sketch".to_owned(),
+        }]
+    );
+
+    pump.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_calibr_capability_descriptions_within_axp_proto_bounds() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let index = host.find_tools(&sid, Some("calibr"), None, None, None)?;
+    assert_eq!(index.entries.len(), CALIBR_CAPABILITY_NAMES.len());
+    for entry in &index.entries {
+        let len = entry.desc.len();
+        assert!(
+            (axp_proto::MIN_CAPABILITY_DESC_LEN..=axp_proto::MAX_CAPABILITY_DESC_LEN)
+                .contains(&len),
+            "capability `{}` description length {len} outside {}..={}",
+            entry.name,
+            axp_proto::MIN_CAPABILITY_DESC_LEN,
+            axp_proto::MAX_CAPABILITY_DESC_LEN,
+        );
+    }
     Ok(())
 }

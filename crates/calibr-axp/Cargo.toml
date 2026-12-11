@@ -14,9 +14,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-axp-core = { version = "0.1", default-features = false }
-axp-proto = { version = "0.1", features = ["rkyv"] }
-axp-transport = { version = "0.1", default-features = false, features = ["sonic"] }
+axp-core = { version = "0.2.0-beta.1", default-features = false }
+axp-proto = { version = "0.2.0-beta.1", features = ["rkyv"] }
+axp-transport = { version = "0.2.0-beta.1", default-features = false, features = ["sonic"] }
 axum = "0.8"
 bytes = "1"
 cadr = { workspace = true, default-features = false }

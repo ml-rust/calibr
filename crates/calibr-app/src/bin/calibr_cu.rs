@@ -1,24 +1,33 @@
-//! Closed-loop computer-use CLI (`calibr-cu`) for Calibr Studio's opt-in loopback
-//! automation server (`/v1/activity`, `/v1/events`, `/v1/ui-tree`, `/v1/state`, `/v1/action`).
+//! Closed-loop computer-use CLI (`calibr-cu`) speaking pure AXP `0.2.0-beta.1`
+//! (`GET /` discovery, `POST /` JSON-RPC 2.0, `GET /state/subscribe` SSE, and
+//! `calibr.ui.action` 1-RTT jobs) against a running `calibr-app --automation` instance.
 
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use calibr_app::{AutomationManifest, latest_manifest_path};
+use axp_proto::{
+    DiscoveryDocument, JobPayload, JobStartRequest, JobStatusProto, JobStatusRequest,
+    LocalEndpointManifest, SessionCloseRequest, SessionId, SessionOpenRequest, StateReadRequest,
+    StateSubscribeRequest,
+};
+use calibr_app::CALIBR_LOCAL_APP_NAME;
 use calibr_axp::{
-    ActivityEvent, ActivityPhase, ActivitySnapshot, StudioAction, StudioActionResult,
+    ActivitySnapshot, HOST_PRESENCE_URI, HostActor, HostPresence, STATE_URI_STUDIO_ACTIVITY,
+    STATE_URI_STUDIO_STATE, STATE_URI_STUDIO_UI_TREE, StudioAction, StudioActionResult,
     StudioAutomationState, UiElementRect, UiTreeSnapshot,
 };
 use clap::{Args, Parser, Subcommand};
+use serde::de::DeserializeOwned;
 use serde_json::json;
 
-/// Closed-loop computer-use CLI for a running `calibr-app --automation` instance.
+/// Closed-loop computer-use CLI for a running `calibr-app --automation` AXP endpoint.
 #[derive(Debug, Parser)]
 #[command(name = "calibr-cu", version, about)]
 struct Cli {
-    /// Optional path to a Calibr automation manifest JSON (defaults to `~/.config/calibr/run/latest.json`).
+    /// Optional path to a local AXP endpoint manifest JSON (defaults to AXP local discovery for `calibr`).
     #[arg(long, global = true)]
     manifest: Option<PathBuf>,
 
@@ -32,23 +41,30 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Fetch the live presence and activity snapshot (`GET /v1/activity`).
+    /// Fetch unauthenticated RFC 0000 L0 endpoint discovery metadata (`GET /`).
+    Discover,
+    /// Fetch cooperative host presence (`state://host/presence`).
+    Presence,
+    /// Fetch the live activity snapshot (`state://studio/activity`) and host presence (`state://host/presence`).
     Activity,
-    /// Stream real-time activity events as NDJSON (`GET /v1/events`).
+    /// Stream real-time AXP state change notifications as NDJSON (`GET /state/subscribe`).
     Watch {
-        /// Optional starting sequence number (`?since=<seq>`).
+        /// Optional starting sequence cursor (`from_seq`).
         #[arg(long)]
         since: Option<u64>,
+        /// Optional state URI prefix filter (for example `state://studio/`).
+        #[arg(long)]
+        prefix: Option<String>,
     },
-    /// Block until both human and AI actors are idle (optionally waiting for a `Responded` event).
+    /// Block until both human and AI actors are idle (optionally waiting for an Assistant response).
     WaitIdle {
         /// Maximum seconds to wait before timing out.
         #[arg(long, default_value_t = 180)]
         timeout_s: u64,
-        /// Require an Assistant `Responded` event before returning.
+        /// Require an Assistant response update before returning.
         #[arg(long, default_value_t = false)]
         require_responded: bool,
-        /// Optional starting sequence number (for example `before_seq` returned by `type --submit`).
+        /// Optional starting activity sequence number (for example `before_seq` returned by `type --submit`).
         #[arg(long)]
         since: Option<u64>,
     },
@@ -58,15 +74,15 @@ enum Commands {
         #[arg(long)]
         path: PathBuf,
     },
-    /// Fetch the live semantic UI geometry tree (`GET /v1/ui-tree`).
+    /// Fetch the live semantic UI geometry tree (`state://studio/ui-tree`).
     UiTree,
-    /// Fetch the current studio automation state (`GET /v1/state`).
+    /// Fetch the current studio automation state (`state://studio/state`).
     State,
     /// Smoothly move the pointer to a semantic UI element and click it.
     Click {
         /// Semantic UI element identifier (for example `assistant.toggle` or `hud.iso`).
         semantic_id: String,
-        /// Bypass the `human_active` safety check.
+        /// Bypass the `state://host/presence` human-active safety check.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -79,7 +95,7 @@ enum Commands {
         /// Press `Return` after typing.
         #[arg(long, default_value_t = false)]
         submit: bool,
-        /// Bypass the `human_active` safety check.
+        /// Bypass the `state://host/presence` human-active safety check.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -94,7 +110,7 @@ enum Commands {
         /// Number of interpolated pointer motion steps.
         #[arg(long, default_value_t = 24)]
         steps: u32,
-        /// Bypass the `human_active` safety check.
+        /// Bypass the `state://host/presence` human-active safety check.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -109,11 +125,11 @@ enum Commands {
         /// Number of interpolated pointer motion steps.
         #[arg(long, default_value_t = 16)]
         steps: u32,
-        /// Bypass the `human_active` safety check.
+        /// Bypass the `state://host/presence` human-active safety check.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Dispatch a live `StudioAction` via `POST /v1/action`.
+    /// Dispatch a live `StudioAction` via 1-RTT AXP `job.start` (`calibr.ui.action`).
     Action(ActionArgs),
 }
 
@@ -164,7 +180,7 @@ struct ActionArgs {
     /// Dismiss the Start / Home Hub overlay (`StudioAction::HubDismiss`).
     #[arg(long, default_value_t = false)]
     hub_dismiss: bool,
-    /// Bypass the `human_active` safety check.
+    /// Bypass the `state://host/presence` human-active safety check.
     #[arg(long, default_value_t = false)]
     force: bool,
 }
@@ -248,191 +264,358 @@ fn resolve_action_args(args: &ActionArgs) -> Result<StudioAction, String> {
     }
 }
 
-struct CuClient {
-    http: reqwest::Client,
-    sse_http: reqwest::Client,
-    manifest: AutomationManifest,
-}
-
 fn validate_loopback_url(raw_url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(raw_url)
-        .map_err(|err| format!("invalid automation manifest URL '{raw_url}': {err}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    let rest = raw_url
+        .strip_prefix("http://")
+        .or_else(|| raw_url.strip_prefix("https://"))
+        .ok_or_else(|| {
+            format!("refusing non-HTTP(S) AXP endpoint URL '{raw_url}' before sending bearer token")
+        })?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+    {
         return Err(format!(
-            "refusing non-HTTP(S) automation URL '{raw_url}' before sending bearer token"
+            "refusing AXP endpoint URL with invalid authority or credentials: '{raw_url}'"
         ));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    let check_port = |port_str: &str| -> Result<(), String> {
+        if port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().is_err()
+        {
+            return Err(format!("invalid port in AXP endpoint URL '{raw_url}'"));
+        }
+        Ok(())
+    };
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_open.split_once(']') else {
+            return Err(format!(
+                "malformed IPv6 host in AXP endpoint URL '{raw_url}'"
+            ));
+        };
+        if let Some(port) = suffix.strip_prefix(':') {
+            check_port(port)?;
+        } else if !suffix.is_empty() {
+            return Err(format!(
+                "unexpected suffix after IPv6 host in AXP endpoint URL '{raw_url}'"
+            ));
+        }
+        ipv6
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(format!(
+                "unbracketed IPv6 host in AXP endpoint URL '{raw_url}'"
+            ));
+        }
+        check_port(port)?;
+        h
+    } else {
+        authority
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
         return Err(format!(
-            "refusing automation URL with embedded credentials: '{raw_url}'"
-        ));
-    }
-    let host = parsed.host_str().unwrap_or_default();
-    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
-        return Err(format!(
-            "refusing non-loopback automation URL '{raw_url}' (host '{host}' is not 127.0.0.1, localhost, or [::1])"
+            "refusing non-loopback AXP endpoint URL '{raw_url}' (host '{host}' is not loopback)"
         ));
     }
     Ok(())
 }
 
+fn validate_manifest(manifest: &LocalEndpointManifest) -> Result<(), String> {
+    if manifest.protocol != "axp" {
+        return Err(format!(
+            "unsupported manifest protocol {:?}: expected \"axp\"",
+            manifest.protocol
+        ));
+    }
+    validate_loopback_url(&manifest.url)
+}
+
+#[derive(Clone)]
+struct CuClient {
+    client: axp_client::Client,
+    manifest: LocalEndpointManifest,
+}
+
+#[derive(Clone)]
+struct CuSession {
+    client: axp_client::Client,
+    session_id: SessionId,
+    cap_token: String,
+}
+
 impl CuClient {
-    fn from_manifest(manifest: AutomationManifest) -> Result<Self, String> {
-        validate_loopback_url(&manifest.url)?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|err| format!("failed to build HTTP client: {err}"))?;
-        let sse_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|err| format!("failed to build SSE HTTP client: {err}"))?;
-        Ok(Self {
-            http,
-            sse_http,
-            manifest,
-        })
+    fn from_manifest(manifest: LocalEndpointManifest) -> Result<Self, String> {
+        validate_manifest(&manifest)?;
+        let client = axp_client::Client::new(&manifest.url)
+            .map_err(|err| format!("failed to build AXP client for '{}': {err}", manifest.url))?;
+        Ok(Self { client, manifest })
     }
 
     fn from_manifest_path(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path).map_err(|err| {
             format!(
-                "failed to read automation manifest '{}': {err} (is calibr-app running with --automation?)",
+                "failed to read AXP manifest '{}': {err} (is calibr-app running with --automation?)",
                 path.display()
             )
         })?;
-        let manifest: AutomationManifest = serde_json::from_str(&raw).map_err(|err| {
+        let manifest: LocalEndpointManifest = serde_json::from_str(&raw)
+            .map_err(|err| format!("failed to parse AXP manifest '{}': {err}", path.display()))?;
+        Self::from_manifest(manifest)
+    }
+
+    fn discover_default() -> Result<Self, String> {
+        let manifest = axp_client::discover_local(CALIBR_LOCAL_APP_NAME).map_err(|err| {
             format!(
-                "failed to parse automation manifest '{}': {err}",
-                path.display()
+                "failed to discover running Calibr AXP endpoint: {err} (is calibr-app running with --automation?)"
             )
         })?;
         Self::from_manifest(manifest)
     }
 
-    fn auth_header(&self) -> String {
-        format!("Bearer {}", self.manifest.token)
+    #[cfg(test)]
+    fn discover_in(run_dir: &Path) -> Result<Self, String> {
+        let manifest =
+            axp_client::discover_local_in(run_dir, CALIBR_LOCAL_APP_NAME).map_err(|err| {
+                format!(
+                    "failed to discover Calibr AXP endpoint in '{}': {err}",
+                    run_dir.display()
+                )
+            })?;
+        Self::from_manifest(manifest)
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
-        let url = format!("{}{path}", self.manifest.url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, self.auth_header())
-            .send()
-            .await
-            .map_err(|err| format!("GET {url} failed: {err}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("GET {url} returned HTTP {status}"));
+    fn resolve(manifest_path: Option<&Path>) -> Result<Self, String> {
+        match manifest_path {
+            Some(path) => Self::from_manifest_path(path),
+            None => Self::discover_default(),
         }
-        resp.json::<T>()
+    }
+
+    async fn discover(&self) -> Result<DiscoveryDocument, String> {
+        self.client
+            .discover()
             .await
-            .map_err(|err| format!("failed to decode JSON from {url}: {err}"))
+            .map_err(|err| format!("GET {} discovery failed: {err}", self.manifest.url))
     }
 
-    async fn activity(&self) -> Result<ActivitySnapshot, String> {
-        self.get_json("/v1/activity").await
+    async fn open_session(&self) -> Result<CuSession, String> {
+        let req = SessionOpenRequest::default();
+        let opened = match self.manifest.bootstrap_token.as_deref() {
+            Some(token) => self.client.open_session_with_token(&req, token).await,
+            None => self.client.open_session(&req).await,
+        }
+        .map_err(|err| format!("session.open failed against {}: {err}", self.manifest.url))?;
+        Ok(CuSession {
+            client: self.client.clone(),
+            session_id: opened.session_id,
+            cap_token: opened.cap_token,
+        })
     }
 
-    async fn ui_tree(&self) -> Result<UiTreeSnapshot, String> {
-        self.get_json("/v1/ui-tree").await
+    async fn with_session<T, F, Fut>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(CuSession) -> Fut,
+        Fut: Future<Output = Result<T, String>>,
+    {
+        let session = self.open_session().await?;
+        let close_handle = session.clone();
+        let outcome = f(session).await;
+        let _ = close_handle.close().await;
+        outcome
+    }
+
+    #[cfg(test)]
+    async fn state(&self) -> Result<StudioAutomationState, String> {
+        self.with_session(|sess| async move { sess.state().await })
+            .await
+    }
+
+    #[cfg(test)]
+    async fn presence(&self) -> Result<HostPresence, String> {
+        self.with_session(|sess| async move { sess.presence().await })
+            .await
+    }
+
+    #[cfg(test)]
+    async fn post_action(&self, action: &StudioAction) -> Result<StudioActionResult, String> {
+        let action = action.clone();
+        self.with_session(|sess| async move { sess.post_action(&action).await })
+            .await
+    }
+}
+
+impl CuSession {
+    async fn close(&self) -> Result<(), String> {
+        self.client
+            .close_session(&SessionCloseRequest {
+                session_id: self.session_id.clone(),
+                cap_token: self.cap_token.clone(),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|err| format!("session.close failed: {err}"))
+    }
+
+    async fn read_state_json<T: DeserializeOwned>(&self, uri: &str) -> Result<T, String> {
+        let entry = self
+            .client
+            .read_state(&StateReadRequest {
+                session_id: self.session_id.clone(),
+                cap_token: self.cap_token.clone(),
+                uri: uri.to_owned(),
+            })
+            .await
+            .map_err(|err| format!("state.read `{uri}` failed: {err}"))?;
+        serde_json::from_value(entry.value)
+            .map_err(|err| format!("failed to decode state `{uri}` JSON: {err}"))
     }
 
     async fn state(&self) -> Result<StudioAutomationState, String> {
-        self.get_json("/v1/state").await
+        self.read_state_json(STATE_URI_STUDIO_STATE).await
+    }
+
+    async fn ui_tree(&self) -> Result<UiTreeSnapshot, String> {
+        self.read_state_json(STATE_URI_STUDIO_UI_TREE).await
+    }
+
+    async fn activity(&self) -> Result<ActivitySnapshot, String> {
+        self.read_state_json(STATE_URI_STUDIO_ACTIVITY).await
+    }
+
+    async fn presence(&self) -> Result<HostPresence, String> {
+        self.read_state_json(HOST_PRESENCE_URI).await
+    }
+
+    async fn subscribe_state(
+        &self,
+        prefix: Option<String>,
+        from_seq: u64,
+    ) -> Result<axp_client::StateSubscription, String> {
+        self.client
+            .subscribe_state(&StateSubscribeRequest {
+                session_id: self.session_id.clone(),
+                cap_token: self.cap_token.clone(),
+                prefix,
+                from_seq,
+            })
+            .await
+            .map_err(|err| format!("state.subscribe failed: {err}"))
     }
 
     async fn post_action(&self, action: &StudioAction) -> Result<StudioActionResult, String> {
-        let url = format!("{}/v1/action", self.manifest.url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .post(&url)
-            .header(reqwest::header::AUTHORIZATION, self.auth_header())
-            .json(action)
-            .send()
+        let params = serde_json::to_value(action)
+            .map_err(|err| format!("failed to serialize StudioAction: {err}"))?;
+        let start_resp = self
+            .client
+            .start_job(&JobStartRequest {
+                session_id: self.session_id.clone(),
+                cap_token: self.cap_token.clone(),
+                payload: JobPayload::Capability {
+                    name: "calibr.ui.action".to_owned(),
+                    params,
+                },
+                cwd: None,
+                capabilities: Vec::new(),
+                idempotency_key: None,
+                dry_run: false,
+                expected_revision: None,
+                wait_ms: Some(15_000),
+            })
             .await
-            .map_err(|err| format!("POST {url} failed: {err}"))?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| format!("failed to read response body from {url}: {err}"))?;
-        if !status.is_success() {
-            let detail = serde_json::from_str::<StudioActionResult>(&body)
-                .map(|r| r.summary)
-                .unwrap_or_else(|_| body.trim().to_owned());
-            return if detail.is_empty() {
-                Err(format!("POST {url} returned HTTP {status}"))
-            } else {
-                Err(format!("POST {url} returned HTTP {status}: {detail}"))
-            };
-        }
-        serde_json::from_str::<StudioActionResult>(&body)
-            .map_err(|err| format!("failed to decode StudioActionResult from {url}: {err}"))
-    }
+            .map_err(|err| format!("job.start calibr.ui.action failed: {err}"))?;
 
-    async fn open_events_stream(&self, since: Option<u64>) -> Result<reqwest::Response, String> {
-        let base = self.manifest.url.trim_end_matches('/');
-        let url = match since {
-            Some(seq) => format!("{base}/v1/events?since={seq}"),
-            None => format!("{base}/v1/events"),
-        };
-        let mut req = self
-            .sse_http
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, self.auth_header())
-            .header(reqwest::header::ACCEPT, "text/event-stream");
-        if let Some(seq) = since {
-            req = req.header("Last-Event-ID", seq.to_string());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| format!("GET {url} failed: {err}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("GET {url} returned HTTP {status}"));
-        }
-        Ok(resp)
-    }
-}
-
-/// Incremental SSE `data:` frame parser producing [`ActivityEvent`] items.
-#[derive(Default)]
-struct SseBuffer {
-    buf: Vec<u8>,
-    data_lines: Vec<String>,
-}
-
-impl SseBuffer {
-    fn push_bytes(&mut self, chunk: &[u8]) -> Vec<ActivityEvent> {
-        self.buf.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        while let Some(nl_idx) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut raw_line: Vec<u8> = self.buf.drain(..=nl_idx).collect();
-            if raw_line.last() == Some(&b'\n') {
-                raw_line.pop();
+        match start_resp.status {
+            Some(JobStatusProto::Exited { code: 0 }) => {
+                let value = start_resp.result.ok_or_else(|| {
+                    "calibr.ui.action exited cleanly without structured result".to_owned()
+                })?;
+                serde_json::from_value::<StudioActionResult>(value)
+                    .map_err(|err| format!("failed to decode StudioActionResult: {err}"))
             }
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
+            Some(JobStatusProto::Exited { code }) => {
+                let detail = start_resp
+                    .result
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<StudioActionResult>(v.clone()).ok())
+                    .map(|r| r.summary)
+                    .unwrap_or_default();
+                if detail.is_empty() {
+                    Err(format!("calibr.ui.action exited with code {code}"))
+                } else {
+                    Err(format!(
+                        "calibr.ui.action exited with code {code}: {detail}"
+                    ))
+                }
             }
-            let line = String::from_utf8_lossy(&raw_line);
-            if line.is_empty() {
-                if !self.data_lines.is_empty() {
-                    let payload = self.data_lines.join("\n");
-                    self.data_lines.clear();
-                    if let Ok(ev) = serde_json::from_str::<ActivityEvent>(&payload) {
-                        out.push(ev);
+            Some(JobStatusProto::Failed { reason }) => {
+                Err(format!("calibr.ui.action failed: {reason}"))
+            }
+            Some(JobStatusProto::Killed) => Err("calibr.ui.action job was killed".to_owned()),
+            Some(JobStatusProto::AwaitingApproval {
+                approval_id,
+                summary,
+            }) => Err(format!(
+                "calibr.ui.action awaiting approval ({approval_id}): {summary}"
+            )),
+            None | Some(JobStatusProto::Pending | JobStatusProto::Running) => {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for calibr.ui.action job {}",
+                            start_resp.job_id.as_str()
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let status_resp = self
+                        .client
+                        .job_status(&JobStatusRequest {
+                            session_id: self.session_id.clone(),
+                            cap_token: self.cap_token.clone(),
+                            job_id: start_resp.job_id.clone(),
+                        })
+                        .await
+                        .map_err(|err| format!("job.status failed: {err}"))?;
+                    match status_resp.status {
+                        JobStatusProto::Pending | JobStatusProto::Running => {}
+                        JobStatusProto::Exited { code: 0 } => {
+                            let state = self.state().await.ok();
+                            return Ok(StudioActionResult {
+                                ok: true,
+                                summary: format!("dispatched {}", action.action_name()),
+                                toast: None,
+                                state,
+                                data: json!({ "job_id": start_resp.job_id.as_str() }),
+                            });
+                        }
+                        JobStatusProto::Exited { code } => {
+                            return Err(format!("calibr.ui.action exited with code {code}"));
+                        }
+                        JobStatusProto::Failed { reason } => {
+                            return Err(format!("calibr.ui.action failed: {reason}"));
+                        }
+                        JobStatusProto::Killed => {
+                            return Err("calibr.ui.action job was killed".to_owned());
+                        }
+                        JobStatusProto::AwaitingApproval {
+                            approval_id,
+                            summary,
+                        } => {
+                            return Err(format!(
+                                "calibr.ui.action awaiting approval ({approval_id}): {summary}"
+                            ));
+                        }
                     }
                 }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                self.data_lines.push(rest.trim_start().to_owned());
             }
         }
-        out
     }
 }
 
@@ -443,10 +626,10 @@ fn print_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_human_idle(snap: &ActivitySnapshot, force: bool) -> Result<(), String> {
-    if snap.human_active && !force {
+fn ensure_human_idle(presence: &HostPresence, force: bool) -> Result<(), String> {
+    if presence.actor == HostActor::Human && presence.busy && !force {
         return Err(
-            "human user is currently active; wait for human_active=false or pass --force"
+            "human user is currently active (state://host/presence actor=human); wait until idle or pass --force"
                 .to_owned(),
         );
     }
@@ -461,7 +644,9 @@ fn resolve_element<'a>(
         .elements
         .iter()
         .find(|el| el.id == semantic_id)
-        .ok_or_else(|| format!("semantic element '{semantic_id}' not found in /v1/ui-tree"))?;
+        .ok_or_else(|| {
+            format!("semantic element '{semantic_id}' not found in {STATE_URI_STUDIO_UI_TREE}")
+        })?;
     if !elem.visible {
         return Err(format!("semantic element '{semantic_id}' is not visible"));
     }
@@ -620,51 +805,76 @@ fn cmd_screenshot(path: &Path) -> Result<(), String> {
     }
 }
 
-async fn cmd_watch(client: &CuClient, since: Option<u64>) -> Result<(), String> {
-    let mut resp = client.open_events_stream(since).await?;
-    let mut parser = SseBuffer::default();
+async fn cmd_watch(
+    session: &CuSession,
+    since: Option<u64>,
+    prefix: Option<String>,
+) -> Result<(), String> {
+    let mut stream = session.subscribe_state(prefix, since.unwrap_or(0)).await?;
     let mut stdout = std::io::stdout();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 return Ok(());
             }
-            chunk = resp.chunk() => {
-                match chunk {
-                    Ok(Some(bytes)) => {
-                        for ev in parser.push_bytes(&bytes) {
-                            let line = serde_json::to_string(&ev)
-                                .map_err(|err| format!("failed to serialize event: {err}"))?;
-                            writeln!(stdout, "{line}")
-                                .map_err(|err| format!("stdout write failed: {err}"))?;
-                            let _ = stdout.flush();
-                        }
+            evt = stream.next_event() => {
+                match evt {
+                    Ok(Some(change)) => {
+                        let line = serde_json::to_string(&change)
+                            .map_err(|err| format!("failed to serialize state event: {err}"))?;
+                        writeln!(stdout, "{line}")
+                            .map_err(|err| format!("stdout write failed: {err}"))?;
+                        let _ = stdout.flush();
                     }
                     Ok(None) => return Ok(()),
-                    Err(err) => return Err(format!("SSE stream read failed: {err}")),
+                    Err(err) => return Err(format!("state.subscribe SSE stream failed: {err}")),
                 }
             }
         }
     }
 }
 
+async fn sample_idle_state(
+    session: &CuSession,
+    initial_reply: Option<&str>,
+    baseline_activity_seq: u64,
+) -> Result<(HostPresence, ActivitySnapshot, StudioAutomationState, bool), String> {
+    let presence = session.presence().await?;
+    let activity = session.activity().await?;
+    let state = session.state().await?;
+    let responded_now = (state.last_assistant_reply.as_deref() != initial_reply
+        && state.last_assistant_reply.is_some())
+        || (activity.last_seq > baseline_activity_seq && !activity.ai_active && !presence.busy);
+    Ok((presence, activity, state, responded_now))
+}
+
 async fn cmd_wait_idle(
-    client: &CuClient,
+    session: &CuSession,
     timeout_s: u64,
     require_responded: bool,
     since: Option<u64>,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(timeout_s);
-    let initial = client.activity().await?;
-    if !require_responded && !initial.ai_active && !initial.human_active {
-        let state = client.state().await?;
-        return print_pretty_json(&json!({ "activity": initial, "state": state }));
+    let initial_presence = session.presence().await?;
+    let initial_activity = session.activity().await?;
+    let initial_state = session.state().await?;
+
+    if !require_responded
+        && !initial_presence.busy
+        && !initial_activity.ai_active
+        && !initial_activity.human_active
+    {
+        return print_pretty_json(&json!({
+            "presence": initial_presence,
+            "activity": initial_activity,
+            "state": initial_state,
+        }));
     }
 
+    let initial_reply = initial_state.last_assistant_reply.clone();
+    let baseline_activity_seq = since.unwrap_or(initial_activity.last_seq);
     let mut seen_responded = false;
-    let start_seq = since.unwrap_or(initial.last_seq);
-    let mut resp = client.open_events_stream(Some(start_seq)).await?;
-    let mut parser = SseBuffer::default();
+    let mut stream = session.subscribe_state(None, 0).await?;
     let mut poll_interval = tokio::time::interval(Duration::from_millis(400));
 
     loop {
@@ -674,92 +884,118 @@ async fn cmd_wait_idle(
         }
         let remaining = deadline.saturating_duration_since(now);
 
-        tokio::select! {
+        let stream_ended = tokio::select! {
             _ = tokio::time::sleep(remaining) => {
                 return Err(format!("timed out after {timeout_s}s waiting for idle"));
             }
-            _ = poll_interval.tick() => {
-                let snap = client.activity().await?;
-                if (!require_responded || seen_responded) && !snap.ai_active && !snap.human_active {
-                    let state = client.state().await?;
-                    return print_pretty_json(&json!({ "activity": snap, "state": state }));
-                }
+            _ = poll_interval.tick() => false,
+            evt = stream.next_event() => match evt {
+                Ok(Some(_)) => false,
+                Ok(None) => true,
+                Err(err) => return Err(format!("state.subscribe SSE stream failed: {err}")),
             }
-            chunk = resp.chunk() => {
-                match chunk {
-                    Ok(Some(bytes)) => {
-                        for ev in parser.push_bytes(&bytes) {
-                            if matches!(ev.phase, ActivityPhase::Responded { .. }) {
-                                seen_responded = true;
-                            }
-                        }
-                        let snap = client.activity().await?;
-                        if (!require_responded || seen_responded)
-                            && !snap.ai_active
-                            && !snap.human_active
-                        {
-                            let state = client.state().await?;
-                            return print_pretty_json(&json!({ "activity": snap, "state": state }));
-                        }
-                    }
-                    Ok(None) => {
-                        let snap = client.activity().await?;
-                        if (!require_responded || seen_responded)
-                            && !snap.ai_active
-                            && !snap.human_active
-                        {
-                            let state = client.state().await?;
-                            return print_pretty_json(&json!({ "activity": snap, "state": state }));
-                        }
-                        return Err("SSE stream closed before studio became idle".to_owned());
-                    }
-                    Err(err) => return Err(format!("SSE stream read failed: {err}")),
-                }
-            }
+        };
+
+        let (presence, activity, state, responded_now) =
+            sample_idle_state(session, initial_reply.as_deref(), baseline_activity_seq).await?;
+        if responded_now {
+            seen_responded = true;
+        }
+        if (!require_responded || seen_responded)
+            && !presence.busy
+            && !activity.ai_active
+            && !activity.human_active
+        {
+            return print_pretty_json(&json!({
+                "presence": presence,
+                "activity": activity,
+                "state": state,
+            }));
+        }
+        if stream_ended {
+            return Err("state.subscribe SSE stream closed before studio became idle".to_owned());
         }
     }
 }
 
 async fn run() -> Result<(), String> {
     let cli = Cli::parse();
-    let manifest_path = cli.manifest.unwrap_or_else(latest_manifest_path);
+    let manifest_opt = cli.manifest.as_deref();
 
     match cli.command {
         Commands::Screenshot { path } => cmd_screenshot(&path),
-        Commands::Activity => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let snap = client.activity().await?;
-            print_pretty_json(&snap)
+        Commands::Discover => {
+            let client = CuClient::resolve(manifest_opt)?;
+            let doc = client.discover().await?;
+            print_pretty_json(&doc)
         }
-        Commands::Watch { since } => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            cmd_watch(&client, since).await
+        Commands::Presence => {
+            let client = CuClient::resolve(manifest_opt)?;
+            let presence = client
+                .with_session(|sess| async move { sess.presence().await })
+                .await?;
+            print_pretty_json(&presence)
+        }
+        Commands::Activity => {
+            let client = CuClient::resolve(manifest_opt)?;
+            let payload = client
+                .with_session(|sess| async move {
+                    let activity = sess.activity().await?;
+                    let presence = sess.presence().await?;
+                    Ok(json!({
+                        "activity": activity,
+                        "presence": presence,
+                    }))
+                })
+                .await?;
+            print_pretty_json(&payload)
+        }
+        Commands::Watch { since, prefix } => {
+            let client = CuClient::resolve(manifest_opt)?;
+            client
+                .with_session(|sess| async move { cmd_watch(&sess, since, prefix).await })
+                .await
         }
         Commands::WaitIdle {
             timeout_s,
             require_responded,
             since,
         } => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            cmd_wait_idle(&client, timeout_s, require_responded, since).await
+            let client = CuClient::resolve(manifest_opt)?;
+            client
+                .with_session(|sess| async move {
+                    cmd_wait_idle(&sess, timeout_s, require_responded, since).await
+                })
+                .await
         }
         Commands::UiTree => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let tree = client.ui_tree().await?;
+            let client = CuClient::resolve(manifest_opt)?;
+            let tree = client
+                .with_session(|sess| async move { sess.ui_tree().await })
+                .await?;
             print_pretty_json(&tree)
         }
         Commands::State => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let state = client.state().await?;
+            let client = CuClient::resolve(manifest_opt)?;
+            let state = client
+                .with_session(|sess| async move { sess.state().await })
+                .await?;
             print_pretty_json(&state)
         }
         Commands::Click { semantic_id, force } => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let snap = client.activity().await?;
-            ensure_human_idle(&snap, force)?;
-            let tree = client.ui_tree().await?;
-            let elem = resolve_element(&tree, &semantic_id)?;
-            let pt = rect_center(elem.rect_physical);
+            let client = CuClient::resolve(manifest_opt)?;
+            let pt = client
+                .with_session(|sess| {
+                    let target_id = semantic_id.clone();
+                    async move {
+                        let presence = sess.presence().await?;
+                        ensure_human_idle(&presence, force)?;
+                        let tree = sess.ui_tree().await?;
+                        let elem = resolve_element(&tree, &target_id)?;
+                        Ok(rect_center(elem.rect_physical))
+                    }
+                })
+                .await?;
             smooth_move_pointer(pt, 14).await?;
             run_xdotool(&["click", "1"])?;
             print_pretty_json(&json!({
@@ -775,29 +1011,33 @@ async fn run() -> Result<(), String> {
             submit,
             force,
         } => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let snap = client.activity().await?;
-            ensure_human_idle(&snap, force)?;
-            let tree = client.ui_tree().await?;
-            let elem = resolve_element(&tree, &semantic_id)?;
-            let pt = rect_center(elem.rect_physical);
-            smooth_move_pointer(pt, 14).await?;
-            run_xdotool(&["click", "1"])?;
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            let before_seq = client.activity().await?.last_seq;
-            run_xdotool(&["type", "--delay", "18", "--clearmodifiers", "--", &text])?;
-            if submit {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                run_xdotool(&["key", "Return"])?;
-            }
-            print_pretty_json(&json!({
-                "ok": true,
-                "action": "type",
-                "target_id": semantic_id,
-                "point": pt,
-                "submitted": submit,
-                "before_seq": before_seq,
-            }))
+            let client = CuClient::resolve(manifest_opt)?;
+            client
+                .with_session(|sess| async move {
+                    let presence = sess.presence().await?;
+                    ensure_human_idle(&presence, force)?;
+                    let tree = sess.ui_tree().await?;
+                    let elem = resolve_element(&tree, &semantic_id)?;
+                    let pt = rect_center(elem.rect_physical);
+                    smooth_move_pointer(pt, 14).await?;
+                    run_xdotool(&["click", "1"])?;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let before_seq = sess.activity().await?.last_seq;
+                    run_xdotool(&["type", "--delay", "18", "--clearmodifiers", "--", &text])?;
+                    if submit {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        run_xdotool(&["key", "Return"])?;
+                    }
+                    print_pretty_json(&json!({
+                        "ok": true,
+                        "action": "type",
+                        "target_id": semantic_id,
+                        "point": pt,
+                        "submitted": submit,
+                        "before_seq": before_seq,
+                    }))
+                })
+                .await
         }
         Commands::Orbit {
             dx,
@@ -805,18 +1045,23 @@ async fn run() -> Result<(), String> {
             steps,
             force,
         } => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let snap = client.activity().await?;
-            ensure_human_idle(&snap, force)?;
-            let state = client.state().await?;
-            let tree = client.ui_tree().await?;
-            let (button, modifier) = resolve_nav_drag_binding(&state.nav_preset, false);
-            smooth_drag(tree.safe_open_center, dx, dy, steps, button, modifier).await?;
+            let client = CuClient::resolve(manifest_opt)?;
+            let (nav_preset, origin) = client
+                .with_session(|sess| async move {
+                    let presence = sess.presence().await?;
+                    ensure_human_idle(&presence, force)?;
+                    let state = sess.state().await?;
+                    let tree = sess.ui_tree().await?;
+                    Ok((state.nav_preset, tree.safe_open_center))
+                })
+                .await?;
+            let (button, modifier) = resolve_nav_drag_binding(&nav_preset, false);
+            smooth_drag(origin, dx, dy, steps, button, modifier).await?;
             print_pretty_json(&json!({
                 "ok": true,
                 "action": "orbit",
-                "nav_preset": state.nav_preset,
-                "origin": tree.safe_open_center,
+                "nav_preset": nav_preset,
+                "origin": origin,
                 "dx": dx,
                 "dy": dy,
                 "steps": steps,
@@ -828,18 +1073,23 @@ async fn run() -> Result<(), String> {
             steps,
             force,
         } => {
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let snap = client.activity().await?;
-            ensure_human_idle(&snap, force)?;
-            let state = client.state().await?;
-            let tree = client.ui_tree().await?;
-            let (button, modifier) = resolve_nav_drag_binding(&state.nav_preset, true);
-            smooth_drag(tree.safe_open_center, dx, dy, steps, button, modifier).await?;
+            let client = CuClient::resolve(manifest_opt)?;
+            let (nav_preset, origin) = client
+                .with_session(|sess| async move {
+                    let presence = sess.presence().await?;
+                    ensure_human_idle(&presence, force)?;
+                    let state = sess.state().await?;
+                    let tree = sess.ui_tree().await?;
+                    Ok((state.nav_preset, tree.safe_open_center))
+                })
+                .await?;
+            let (button, modifier) = resolve_nav_drag_binding(&nav_preset, true);
+            smooth_drag(origin, dx, dy, steps, button, modifier).await?;
             print_pretty_json(&json!({
                 "ok": true,
                 "action": "pan",
-                "nav_preset": state.nav_preset,
-                "origin": tree.safe_open_center,
+                "nav_preset": nav_preset,
+                "origin": origin,
                 "dx": dx,
                 "dy": dy,
                 "steps": steps,
@@ -847,10 +1097,14 @@ async fn run() -> Result<(), String> {
         }
         Commands::Action(args) => {
             let action = resolve_action_args(&args)?;
-            let client = CuClient::from_manifest_path(&manifest_path)?;
-            let snap = client.activity().await?;
-            ensure_human_idle(&snap, args.force)?;
-            let result = client.post_action(&action).await?;
+            let client = CuClient::resolve(manifest_opt)?;
+            let result = client
+                .with_session(|sess| async move {
+                    let presence = sess.presence().await?;
+                    ensure_human_idle(&presence, args.force)?;
+                    sess.post_action(&action).await
+                })
+                .await?;
             print_pretty_json(&result)
         }
     }
@@ -871,39 +1125,37 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    #[test]
-    fn validate_loopback_url_accepts_loopback_and_rejects_remote() {
-        assert!(validate_loopback_url("http://127.0.0.1:41234").is_ok());
-        assert!(validate_loopback_url("http://localhost:8080").is_ok());
-        assert!(validate_loopback_url("http://[::1]:8080").is_ok());
-
-        assert!(validate_loopback_url("http://192.168.1.10:8080").is_err());
-        assert!(validate_loopback_url("http://evil.example.com:8080").is_err());
-        assert!(validate_loopback_url("http://127.0.0.1.evil.com:8080").is_err());
-        assert!(validate_loopback_url("http://user:pass@127.0.0.1:8080").is_err());
-        assert!(validate_loopback_url("file:///etc/passwd").is_err());
+    fn sample_manifest(protocol: &str, url: &str) -> LocalEndpointManifest {
+        LocalEndpointManifest {
+            protocol: protocol.to_owned(),
+            protocol_version: axp_proto::PROTOCOL_VERSION.to_owned(),
+            app: CALIBR_LOCAL_APP_NAME.to_owned(),
+            pid: std::process::id(),
+            started_at_millis: 1,
+            url: url.to_owned(),
+            bootstrap_token: Some("ct_test_token".to_owned()),
+            title: Some("Calibr Studio".to_owned()),
+        }
     }
 
     #[test]
-    fn sse_buffer_handles_multibyte_utf8_split_across_chunks() {
-        let mut buf = SseBuffer::default();
-        // Multi-byte UTF-8: '°' (0xC2 0xB0) and '—' (0xE2 0x80 0x94)
-        let payload = concat!(
-            "data: {\"seq\":7,\"ts_ms\":1000,\"actor\":\"assistant\",",
-            "\"phase\":{\"kind\":\"thinking\",\"step\":\"45° — bevel\",\"elapsed_s\":1}}\n\n"
+    fn validate_manifest_accepts_loopback_axp_and_rejects_invalid() {
+        assert!(validate_manifest(&sample_manifest("axp", "http://127.0.0.1:41234")).is_ok());
+        assert!(validate_manifest(&sample_manifest("axp", "http://localhost:8080/")).is_ok());
+        assert!(validate_manifest(&sample_manifest("axp", "http://[::1]:8080")).is_ok());
+
+        assert!(validate_manifest(&sample_manifest("http", "http://127.0.0.1:41234")).is_err());
+        assert!(validate_manifest(&sample_manifest("axp", "http://192.168.1.10:8080")).is_err());
+        assert!(
+            validate_manifest(&sample_manifest("axp", "http://evil.example.com:8080")).is_err()
         );
-        let bytes = payload.as_bytes();
-        let split_at = bytes.iter().position(|&b| b == 0xC2).unwrap_or(10) + 1;
-        assert!(buf.push_bytes(&bytes[..split_at]).is_empty());
-        let events = buf.push_bytes(&bytes[split_at..]);
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].phase,
-            ActivityPhase::Thinking {
-                step: "45° — bevel".to_owned(),
-                elapsed_s: 1,
-            }
+        assert!(
+            validate_manifest(&sample_manifest("axp", "http://127.0.0.1.evil.com:8080")).is_err()
         );
+        assert!(
+            validate_manifest(&sample_manifest("axp", "http://user:pass@127.0.0.1:8080")).is_err()
+        );
+        assert!(validate_manifest(&sample_manifest("axp", "file:///etc/passwd")).is_err());
     }
 
     fn parse_action_args(argv: &[&str]) -> Result<StudioAction, String> {
@@ -916,6 +1168,18 @@ mod tests {
 
     #[test]
     fn action_cli_flags_resolve_to_expected_studio_actions() -> Result<(), String> {
+        assert!(matches!(
+            Cli::try_parse_from(["calibr-cu", "discover"])
+                .map_err(|err| err.to_string())?
+                .command,
+            Commands::Discover
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["calibr-cu", "presence"])
+                .map_err(|err| err.to_string())?
+                .command,
+            Commands::Presence
+        ));
         assert_eq!(
             parse_action_args(&["calibr-cu", "action", "--workspace", "sketch"])?,
             StudioAction::WorkspaceSet {
@@ -1002,16 +1266,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cu_client_post_action_round_trips_against_live_router() -> Result<(), String> {
+    async fn cu_client_discovers_and_round_trips_pure_axp_loopback_router() -> Result<(), String> {
         use std::sync::Arc;
 
-        use calibr_app::StudioState;
-        use calibr_axp::{ActivityBus, LiveStudioController, build_live_automation_router};
+        use axp_transport::LocalEndpointGuard;
+        use calibr_app::{StudioState, blank_cst_document};
+        use calibr_axp::{
+            ActivityBus, CalibrAxpHost, LiveStudioController, build_loopback_router, now_unix_ms,
+        };
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "calibr_cu_axp_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let workspace_dir = run_dir.join("workspace");
+        std::fs::create_dir_all(&workspace_dir)
+            .map_err(|err| format!("create workspace dir failed: {err}"))?;
 
         let bus = Arc::new(ActivityBus::new());
         let (controller, mut rx) = LiveStudioController::channel();
-        let token = "cu-live-test-token-0123456789abcdef";
-        let router = build_live_automation_router(Arc::clone(&bus), Some(controller), token)
+        let token = axp_core::CapToken::generate()
+            .map_err(|err| format!("token gen failed: {err}"))?
+            .expose()
+            .to_owned();
+
+        let host =
+            CalibrAxpHost::with_live_controller(blank_cst_document(), None, controller.clone())
+                .map_err(|err| format!("host init failed: {err}"))?;
+        host.attach_activity_bus(Arc::clone(&bus));
+
+        let router = build_loopback_router(host.runtime().clone(), &token, &workspace_dir)
             .map_err(|err| format!("router init failed: {err}"))?;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1024,8 +1309,12 @@ mod tests {
         let server_handle = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
+        let bus_pump = Arc::clone(&bus);
         let pump_handle = tokio::spawn(async move {
             let mut state = StudioState::blank();
+            state.activity_bus = bus_pump;
+            state.automation_enabled = true;
+            state.sync_automation();
             while let Some(env) = rx.recv().await {
                 let reply = state
                     .dispatch_action(&env.action)
@@ -1034,13 +1323,32 @@ mod tests {
             }
         });
 
-        let client = CuClient::from_manifest(AutomationManifest {
-            pid: std::process::id(),
-            url: format!("http://{addr}"),
-            token: token.to_owned(),
-            started_ms: 0,
-        })?;
+        let endpoint_guard = LocalEndpointGuard::publish_in(
+            &run_dir,
+            CALIBR_LOCAL_APP_NAME,
+            format!("http://{addr}"),
+            Some(token),
+            Some("Calibr Studio".to_owned()),
+        )
+        .map_err(|err| format!("publish_in failed: {err}"))?;
 
+        // 1. Discover via axp_client::discover_local_in
+        let client = CuClient::discover_in(&run_dir)?;
+
+        // 2. Unauthenticated RFC 0000 L0 discovery
+        let discovery = client.discover().await?;
+        assert_eq!(discovery.protocol, "axp");
+        assert_eq!(discovery.title, "Calibr Studio");
+
+        // 3. Authenticated state & presence reads
+        let presence = client.presence().await?;
+        assert_eq!(presence.actor, HostActor::Idle);
+        assert!(!presence.busy);
+
+        let initial_state = client.state().await?;
+        assert_eq!(initial_state.body_count, 0);
+
+        // 4. 1-RTT calibr.ui.action round-trips
         let res = client
             .post_action(&StudioAction::WorkspaceSet {
                 workspace: "sketch".to_owned(),
@@ -1060,21 +1368,20 @@ mod tests {
             .await?;
         assert!(rect_res.ok);
 
+        let updated_state = client.state().await?;
+        assert_eq!(updated_state.active_view.workspace, "Sketch");
+
         let err = client
             .post_action(&StudioAction::WorkspaceSet {
                 workspace: "nonexistent".to_owned(),
             })
             .await;
-        assert!(err.is_err(), "expected HTTP 400 error on invalid workspace");
-        if let Err(msg) = err {
-            assert!(
-                msg.contains("400"),
-                "expected HTTP 400 status in error message, got: {msg}"
-            );
-        }
+        assert!(err.is_err(), "expected clean failure on invalid workspace");
 
+        drop(endpoint_guard);
         server_handle.abort();
         pump_handle.abort();
+        let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
     }
 }

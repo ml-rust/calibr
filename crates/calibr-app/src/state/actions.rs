@@ -1,5 +1,5 @@
 //! Unified [`StudioAction`] dispatcher on [`StudioState`] serving interactive GUI widgets,
-//! loopback HTTP (`POST /v1/action`), and in-process AXP (`calibr.ui.action`).
+//! loopback AXP clients, and in-process AXP capabilities (`calibr.ui.action`).
 
 use calibr::model::BodyId;
 use calibr::sketch::SketchConstraint;

@@ -2,14 +2,26 @@
 //! automation state types for Calibr's loopback automation protocol.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axp_core::{HostStateStore, StateProvider};
+pub use axp_proto::{HOST_PRESENCE_URI, HostActor, HostPresence};
+use axp_proto::{StateEntry, StateSummary};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::engine::ActiveViewSnapshot;
+
+/// Well-known host state URI for the high-level [`StudioAutomationState`] snapshot.
+pub const STATE_URI_STUDIO_STATE: &str = "state://studio/state";
+
+/// Well-known host state URI for the live semantic [`UiTreeSnapshot`].
+pub const STATE_URI_STUDIO_UI_TREE: &str = "state://studio/ui-tree";
+
+/// Well-known host state URI for the real-time [`ActivitySnapshot`].
+pub const STATE_URI_STUDIO_ACTIVITY: &str = "state://studio/activity";
 
 /// Default capacity of the in-memory [`ActivityEvent`] ring buffer used for SSE replay.
 pub const ACTIVITY_RING_CAPACITY: usize = 256;
@@ -182,7 +194,7 @@ impl Default for WindowGeometry {
     }
 }
 
-/// Point-in-time presence and activity summary served by `GET /v1/activity`.
+/// Point-in-time presence and activity summary served at `state://studio/activity`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivitySnapshot {
     /// `true` when either a human user or any AI actor is actively working.
@@ -218,7 +230,7 @@ pub struct UiElementRect {
     pub rect_physical: [i32; 4],
 }
 
-/// Live semantic UI geometry tree served by `GET /v1/ui-tree`.
+/// Live semantic UI geometry tree served at `state://studio/ui-tree`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiTreeSnapshot {
     /// Desktop window geometry used to project logical rects to physical screen space.
@@ -229,7 +241,7 @@ pub struct UiTreeSnapshot {
     pub elements: Vec<UiElementRect>,
 }
 
-/// High-level studio automation state snapshot served by `GET /v1/state`.
+/// High-level studio automation state snapshot served at `state://studio/state`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StudioAutomationState {
     /// Active document title or filename.
@@ -274,6 +286,11 @@ pub struct ActivityBus {
     tx: broadcast::Sender<ActivityEvent>,
     state: Mutex<ActivityBusState>,
     human_ttl_ms: u64,
+    state_store: RwLock<Option<HostStateStore>>,
+    studio_state_rev: AtomicU64,
+    ui_tree_rev: AtomicU64,
+    activity_rev: AtomicU64,
+    presence_rev: AtomicU64,
 }
 
 impl Default for ActivityBus {
@@ -298,6 +315,32 @@ impl ActivityBus {
             tx,
             state: Mutex::new(ActivityBusState::default()),
             human_ttl_ms,
+            state_store: RwLock::new(None),
+            studio_state_rev: AtomicU64::new(1),
+            ui_tree_rev: AtomicU64::new(1),
+            activity_rev: AtomicU64::new(1),
+            presence_rev: AtomicU64::new(1),
+        }
+    }
+
+    /// Attaches an AXP [`HostStateStore`] so activity, studio state, and UI tree mutations
+    /// immediately emit lightweight `state.subscribe` change notifications.
+    pub fn attach_state_store(&self, store: HostStateStore) {
+        let mut guard = self
+            .state_store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(store);
+    }
+
+    fn notify_state(&self, uri: &str, revision: u64) {
+        let store = self
+            .state_store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(store) = store {
+            let _ = store.notify_changed(uri, "application/json", revision);
         }
     }
 
@@ -352,6 +395,10 @@ impl ActivityBus {
 
         let _ = self.tx.send(event.clone());
         drop(guard);
+        let activity_rev = self.activity_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let presence_rev = self.presence_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_state(STATE_URI_STUDIO_ACTIVITY, activity_rev);
+        self.notify_state(HOST_PRESENCE_URI, presence_rev);
         event
     }
 
@@ -445,6 +492,31 @@ impl ActivityBus {
         }
     }
 
+    /// Computes a cooperative [`HostPresence`] snapshot evaluated at the current wall-clock time.
+    #[must_use]
+    pub fn host_presence(&self) -> HostPresence {
+        self.host_presence_at(now_unix_ms())
+    }
+
+    /// Computes a cooperative [`HostPresence`] snapshot evaluated at `now_ms`.
+    #[must_use]
+    pub fn host_presence_at(&self, now_ms: u64) -> HostPresence {
+        let snap = self.snapshot_at(now_ms);
+        let actor = if snap.human_active {
+            HostActor::Human
+        } else if snap.ai_active {
+            HostActor::Agent
+        } else {
+            HostActor::Idle
+        };
+        HostPresence {
+            actor,
+            busy: snap.any_active,
+            updated_at_millis: now_ms.saturating_sub(snap.silent_ms),
+            reason: snap.current_step,
+        }
+    }
+
     /// Updates the stored desktop [`WindowGeometry`].
     pub fn set_window_geometry(&self, geom: WindowGeometry) {
         let mut guard = self
@@ -457,12 +529,16 @@ impl ActivityBus {
 
     /// Replaces the stored semantic [`UiTreeSnapshot`] and synchronizes `window_geometry`.
     pub fn set_ui_tree(&self, tree: UiTreeSnapshot) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.window_geometry = Some(tree.window_geometry);
-        guard.ui_tree = tree;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.window_geometry = Some(tree.window_geometry);
+            guard.ui_tree = tree;
+        }
+        let rev = self.ui_tree_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_state(STATE_URI_STUDIO_UI_TREE, rev);
     }
 
     /// Returns the latest semantic [`UiTreeSnapshot`].
@@ -477,11 +553,15 @@ impl ActivityBus {
 
     /// Replaces the stored [`StudioAutomationState`].
     pub fn set_studio_state(&self, studio_state: StudioAutomationState) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.studio_state = studio_state;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.studio_state = studio_state;
+        }
+        let rev = self.studio_state_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_state(STATE_URI_STUDIO_STATE, rev);
     }
 
     /// Returns the latest [`StudioAutomationState`].
@@ -492,6 +572,86 @@ impl ActivityBus {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .studio_state
             .clone()
+    }
+}
+
+/// Lazy AXP [`StateProvider`] backed by an [`ActivityBus`].
+///
+/// Materializes JSON payloads on demand for:
+/// - [`STATE_URI_STUDIO_STATE`] (`state://studio/state`)
+/// - [`STATE_URI_STUDIO_UI_TREE`] (`state://studio/ui-tree`)
+/// - [`STATE_URI_STUDIO_ACTIVITY`] (`state://studio/activity`)
+/// - [`HOST_PRESENCE_URI`] (`state://host/presence`)
+#[derive(Debug, Clone)]
+pub struct StudioActivityStateProvider {
+    bus: Arc<ActivityBus>,
+}
+
+impl StudioActivityStateProvider {
+    /// Creates a new lazy [`StudioActivityStateProvider`] backed by `bus`.
+    #[must_use]
+    pub fn new(bus: Arc<ActivityBus>) -> Self {
+        Self { bus }
+    }
+}
+
+impl StateProvider for StudioActivityStateProvider {
+    fn list(&self, prefix: Option<&str>) -> Vec<StateSummary> {
+        let candidates = [
+            (
+                HOST_PRESENCE_URI,
+                self.bus.presence_rev.load(Ordering::Acquire),
+            ),
+            (
+                STATE_URI_STUDIO_ACTIVITY,
+                self.bus.activity_rev.load(Ordering::Acquire),
+            ),
+            (
+                STATE_URI_STUDIO_STATE,
+                self.bus.studio_state_rev.load(Ordering::Acquire),
+            ),
+            (
+                STATE_URI_STUDIO_UI_TREE,
+                self.bus.ui_tree_rev.load(Ordering::Acquire),
+            ),
+        ];
+        candidates
+            .into_iter()
+            .filter(|(uri, _)| prefix.is_none_or(|p| uri.starts_with(p)))
+            .map(|(uri, revision)| StateSummary {
+                uri: uri.to_owned(),
+                content_type: "application/json".to_owned(),
+                revision,
+            })
+            .collect()
+    }
+
+    fn read(&self, uri: &str) -> Option<StateEntry> {
+        let (revision, value) = match uri {
+            STATE_URI_STUDIO_STATE => (
+                self.bus.studio_state_rev.load(Ordering::Acquire),
+                serde_json::to_value(self.bus.studio_state()).ok()?,
+            ),
+            STATE_URI_STUDIO_UI_TREE => (
+                self.bus.ui_tree_rev.load(Ordering::Acquire),
+                serde_json::to_value(self.bus.ui_tree()).ok()?,
+            ),
+            STATE_URI_STUDIO_ACTIVITY => (
+                self.bus.activity_rev.load(Ordering::Acquire),
+                serde_json::to_value(self.bus.snapshot()).ok()?,
+            ),
+            HOST_PRESENCE_URI => (
+                self.bus.presence_rev.load(Ordering::Acquire),
+                serde_json::to_value(self.bus.host_presence()).ok()?,
+            ),
+            _ => return None,
+        };
+        Some(StateEntry {
+            uri: uri.to_owned(),
+            content_type: "application/json".to_owned(),
+            revision,
+            value,
+        })
     }
 }
 

@@ -16,6 +16,7 @@ use calibr::model::CstDocument;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::activity::{ActivityBus, StudioActivityStateProvider};
 use crate::controller::LiveStudioController;
 use crate::engine::{ActiveViewSnapshot, CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
@@ -85,6 +86,18 @@ impl CalibrAxpHost {
     /// Attaches or replaces the [`LiveStudioController`] on this host's [`CadSessionEngine`].
     pub fn attach_live_controller(&self, controller: impl Into<Option<LiveStudioController>>) {
         self.engine.set_live_controller(controller.into());
+    }
+
+    /// Attaches an [`ActivityBus`] to this host's [`axp_core::HostStateStore`] for live
+    /// `state.subscribe` notifications and registers a lazy [`StudioActivityStateProvider`]
+    /// serving `state://studio/*` and `state://host/presence`.
+    pub fn attach_activity_bus(&self, bus: Arc<ActivityBus>) {
+        let store = self.runtime.state().clone();
+        bus.attach_state_store(store.clone());
+        store.register_provider(
+            "calibr.studio.activity",
+            Arc::new(StudioActivityStateProvider::new(bus)),
+        );
     }
 
     /// Borrows the underlying [`AxpRuntime`].

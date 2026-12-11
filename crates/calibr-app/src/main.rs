@@ -107,7 +107,7 @@ fn main() {
             match start_live_automation_server(bus, controller) {
                 Ok(guard) => {
                     eprintln!(
-                        "calibr-app: automation loopback server listening at {} (manifest: {})",
+                        "calibr-app: AXP loopback server listening at {} (manifest: {})",
                         guard.manifest().url,
                         guard.pid_manifest_path().display()
                     );

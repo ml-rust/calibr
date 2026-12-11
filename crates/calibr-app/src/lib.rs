@@ -23,9 +23,9 @@ pub use assembly_diag::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use automation::{
-    AutomationManifest, AutomationServerGuard, automation_run_dir, build_studio_automation_state,
-    compute_ui_tree, is_automation_enabled, latest_manifest_path, start_automation_server,
-    start_automation_server_in, start_live_automation_server, start_live_automation_server_in,
+    AutomationServerGuard, CALIBR_LOCAL_APP_NAME, LocalEndpointManifest,
+    build_studio_automation_state, compute_ui_tree, default_local_run_dir, is_automation_enabled,
+    prune_stale_manifests, start_live_automation_server, start_live_automation_server_in,
     sync_automation_snapshots, ui_semantic_slug,
 };
 #[cfg(not(target_arch = "wasm32"))]

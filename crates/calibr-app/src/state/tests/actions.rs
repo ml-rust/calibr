@@ -3,11 +3,15 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axp_proto::{EnforcementTier, JobStatusProto};
+use axp_proto::{
+    EnforcementTier, JobPayload, JobStartRequest, JobStatusProto, SessionCloseRequest,
+    SessionOpenRequest, StateReadRequest,
+};
 use calibr::view::{ProjectionMode, ShadingMode};
 use calibr_axp::{
-    ActivityBus, CalibrAxpHost, LiveStudioController, StudioAction, StudioActionResult,
-    StudioAutomationState, build_live_automation_router,
+    ActivityBus, CalibrAxpHost, HOST_PRESENCE_URI, HostActor, HostPresence, LiveStudioController,
+    STATE_URI_STUDIO_STATE, StudioAction, StudioActionResult, StudioAutomationState,
+    build_loopback_router,
 };
 use serde_json::json;
 
@@ -330,9 +334,13 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         }
     });
 
-    // 1. Mount live HTTP automation router (POST /v1/action + GET /v1/state).
+    // 1. Mount unified pure-AXP loopback router on the same CalibrAxpHost + ActivityBus.
+    let workspace_root = std::env::temp_dir();
+    let host = CalibrAxpHost::with_live_controller(blank_cst_document(), None, controller.clone())?;
+    host.attach_activity_bus(Arc::clone(&bus));
+
     let token = "test-live-studio-bearer-token-9876543210";
-    let router = build_live_automation_router(Arc::clone(&bus), Some(controller.clone()), token)?;
+    let router = build_loopback_router(host.runtime().clone(), token, &workspace_root)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let base_url = format!("http://{addr}");
@@ -340,29 +348,44 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         let _ = axum::serve(listener, router).await;
     });
 
-    // 2. Create in-process CalibrAxpHost wired to the same LiveStudioController.
-    let host = CalibrAxpHost::with_live_controller(blank_cst_document(), None, controller.clone())?;
+    // 2. Connect an external axp_client::Client + open an in-process AI session on the same host.
+    let axp_http = axp_client::Client::new(&base_url)?;
+    let discovery = axp_http.discover().await?;
+    assert_eq!(discovery.protocol, "axp");
+    assert_eq!(discovery.title, "Calibr Studio");
+
+    let http_sess = axp_http
+        .open_session_with_token(&SessionOpenRequest::default(), token)
+        .await?;
     let (sid, _) = host
-        .open_ai_session(std::env::temp_dir(), EnforcementTier::DevNone, None)
+        .open_ai_session(&workspace_root, EnforcementTier::DevNone, None)
         .await?;
 
-    let http = reqwest::Client::new();
-    let auth_header = format!("Bearer {token}");
-
     let post_action = |action: StudioAction| {
-        let http = http.clone();
-        let url = format!("{base_url}/v1/action");
-        let auth = auth_header.clone();
+        let client = axp_http.clone();
+        let session_id = http_sess.session_id.clone();
+        let cap_token = http_sess.cap_token.clone();
         async move {
-            let resp = http
-                .post(url)
-                .header(reqwest::header::AUTHORIZATION, auth)
-                .json(&action)
-                .send()
+            let resp = client
+                .start_job(&JobStartRequest {
+                    session_id,
+                    cap_token,
+                    payload: JobPayload::Capability {
+                        name: "calibr.ui.action".to_owned(),
+                        params: serde_json::to_value(&action)?,
+                    },
+                    cwd: None,
+                    capabilities: Vec::new(),
+                    idempotency_key: None,
+                    dry_run: false,
+                    expected_revision: None,
+                    wait_ms: Some(10_000),
+                })
                 .await?;
-            let status = resp.status();
-            let parsed: StudioActionResult = resp.json().await?;
-            Ok::<_, Box<dyn std::error::Error>>((status, parsed))
+            assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+            let val = resp.result.ok_or("missing 1-RTT calibr.ui.action result")?;
+            let parsed: StudioActionResult = serde_json::from_value(val)?;
+            Ok::<_, Box<dyn std::error::Error>>(parsed)
         }
     };
 
@@ -373,12 +396,11 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         assert!(st.features.is_empty());
     }
 
-    // Step 1 (HTTP): Switch to Sketch workspace.
-    let (status, res) = post_action(StudioAction::WorkspaceSet {
+    // Step 1 (HTTP AXP 1-RTT): Switch to Sketch workspace.
+    let res = post_action(StudioAction::WorkspaceSet {
         workspace: "sketch".to_owned(),
     })
     .await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
     assert!(res.ok);
     {
         let st = live_state.lock().await;
@@ -411,19 +433,17 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         assert_eq!(seg_count, 4);
     }
 
-    // Step 3 (HTTP): Open Extrude FeatureBuilder and set depth = 20 mm.
-    let (status, res) = post_action(StudioAction::FeatureBuilderOpen {
+    // Step 3 (HTTP AXP 1-RTT): Open Extrude FeatureBuilder and set depth = 20 mm.
+    let res = post_action(StudioAction::FeatureBuilderOpen {
         kind: "extrude".to_owned(),
     })
     .await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
     assert!(res.ok);
-    let (status, res) = post_action(StudioAction::FeatureBuilderSetParam {
+    let res = post_action(StudioAction::FeatureBuilderSetParam {
         key: "primary".to_owned(),
         value: "20 mm".to_owned(),
     })
     .await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
     assert!(res.ok);
     {
         let st = live_state.lock().await;
@@ -458,22 +478,19 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         assert_eq!(st.inspector, InspectorPanel::Hidden);
     }
 
-    // Step 5 (HTTP): Open Fillet FeatureBuilder, set radius = 2 mm, and Apply!
-    let (status, res) = post_action(StudioAction::FeatureBuilderOpen {
+    // Step 5 (HTTP AXP 1-RTT): Open Fillet FeatureBuilder, set radius = 2 mm, and Apply!
+    let res = post_action(StudioAction::FeatureBuilderOpen {
         kind: "fillet".to_owned(),
     })
     .await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
     assert!(res.ok);
-    let (status, res) = post_action(StudioAction::FeatureBuilderSetParam {
+    let res = post_action(StudioAction::FeatureBuilderSetParam {
         key: "primary".to_owned(),
         value: "2 mm".to_owned(),
     })
     .await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
     assert!(res.ok);
-    let (status, res) = post_action(StudioAction::FeatureBuilderApply).await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    let res = post_action(StudioAction::FeatureBuilderApply).await?;
     assert!(res.ok);
     {
         let st = live_state.lock().await;
@@ -504,9 +521,8 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         );
     }
 
-    // Step 7 (HTTP): Toggle projection & view camera -> verifies live viewport state mutations.
-    let (status, res) = post_action(StudioAction::ViewProjectionToggle).await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    // Step 7 (HTTP AXP 1-RTT): Toggle projection & view camera -> verifies live viewport state mutations.
+    let res = post_action(StudioAction::ViewProjectionToggle).await?;
     assert!(res.ok);
     {
         let st = live_state.lock().await;
@@ -562,22 +578,40 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         assert_eq!(st.bodies.len(), 1);
     }
 
-    // Step 10 (HTTP GET /v1/state): Live automation snapshot matches mutated StudioState!
-    let state_resp = http
-        .get(format!("{base_url}/v1/state"))
-        .header(reqwest::header::AUTHORIZATION, &auth_header)
-        .send()
+    // Step 10 (HTTP AXP state.read): Live studio state and host presence match mutated StudioState!
+    let state_entry = axp_http
+        .read_state(&StateReadRequest {
+            session_id: http_sess.session_id.clone(),
+            cap_token: http_sess.cap_token.clone(),
+            uri: STATE_URI_STUDIO_STATE.to_owned(),
+        })
         .await?;
-    assert_eq!(state_resp.status(), reqwest::StatusCode::OK);
-    let snap: StudioAutomationState = state_resp.json().await?;
+    let snap: StudioAutomationState = serde_json::from_value(state_entry.value)?;
     assert_eq!(snap.body_count, 1);
     assert_eq!(snap.active_view.workspace, "Modeling");
     assert_eq!(snap.active_view.projection, "Orthographic");
+
+    let presence_entry = axp_http
+        .read_state(&StateReadRequest {
+            session_id: http_sess.session_id.clone(),
+            cap_token: http_sess.cap_token.clone(),
+            uri: HOST_PRESENCE_URI.to_owned(),
+        })
+        .await?;
+    let presence: HostPresence = serde_json::from_value(presence_entry.value)?;
+    assert_eq!(presence.actor, HostActor::Idle);
+    assert!(!presence.busy);
     assert!(
         !bus.replay_since(0).is_empty(),
         "expected dispatched actions to publish ActivityEvents on ActivityBus"
     );
 
+    let _ = axp_http
+        .close_session(&SessionCloseRequest {
+            session_id: http_sess.session_id,
+            cap_token: http_sess.cap_token,
+        })
+        .await;
     let _ = host.close_session(&sid);
     server_handle.abort();
     pump_handle.abort();

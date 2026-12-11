@@ -51,7 +51,10 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 wgpu_context = "0.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-axp-proto = { version = "0.1", features = ["rkyv"] }
+axp-client = { version = "0.2.0-beta.1", default-features = false, features = ["tls"] }
+axp-core = { version = "0.2.0-beta.1", default-features = false }
+axp-proto = { version = "0.2.0-beta.1", features = ["rkyv"] }
+axp-transport = { version = "0.2.0-beta.1", default-features = false, features = ["sonic"] }
 axum = "0.8"
 calibr-axp = { path = "../calibr-axp" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

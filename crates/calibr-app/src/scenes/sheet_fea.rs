@@ -519,7 +519,7 @@ pub(super) fn shot_a13_dark_sim_fea() -> Result<ShotSpec, AppError> {
                 [38.0, 0.0, 44.0],
                 [38.0, 0.0, 30.0],
                 [26.0, 0.0, 48.0],
-                "LOAD -1200 N Z".to_string(),
+                "LOAD 1200 N −Z".to_string(),
             ),
             load_red,
         ),

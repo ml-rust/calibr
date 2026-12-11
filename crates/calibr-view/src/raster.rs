@@ -2149,40 +2149,19 @@ fn draw_overlay_circle(
 
 fn draw_badge(
     pos: [f32; 2],
-    kind: BadgeKind,
+    _kind: BadgeKind,
     color: [f32; 4],
     compact: bool,
     fb: &mut FrameBuffer,
 ) {
-    let r = if compact { 4.5 } else { 6.5 };
-    draw_overlay_circle(pos, r, [0.08, 0.10, 0.14, 0.85], 1.0, true, fb);
-    draw_overlay_circle(pos, r, color, 1.2, false, fb);
-
-    let sym = match kind {
-        BadgeKind::Fixed => "F",
-        BadgeKind::Coincident => "O",
-        BadgeKind::Distance => "D",
-        BadgeKind::Horizontal => "H",
-        BadgeKind::Vertical => "V",
-        BadgeKind::Parallel => "//",
-        BadgeKind::Perpendicular => "T",
-        BadgeKind::Angle => "A",
-        BadgeKind::PointOnEntity => "P",
-        BadgeKind::Tangent => "G",
-        BadgeKind::Equal => "=",
-        BadgeKind::Concentric => "C",
-        BadgeKind::Midpoint => "M",
-        BadgeKind::Symmetric => "S",
-        BadgeKind::Radius => "R",
-        BadgeKind::BrokenProjection => "!",
+    let hud_scale = if (fb.sh as f32 / fb.ss.max(1.0)) >= 1200.0 {
+        2.0
+    } else {
+        1.0
     };
-    draw_bitmap_text(
-        sym,
-        [pos[0] - 2.5 * (sym.len() as f32), pos[1] - 3.5],
-        color,
-        1.0,
-        fb,
-    );
+    let r = (if compact { 3.0 } else { 4.2 }) * hud_scale;
+    draw_overlay_circle(pos, r, [0.08, 0.10, 0.14, 0.85], 1.0 * hud_scale, true, fb);
+    draw_overlay_circle(pos, r, color, 1.4 * hud_scale, false, fb);
 }
 
 fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer) {

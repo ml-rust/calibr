@@ -87,6 +87,7 @@ pub(crate) fn rasterize_orlo_mono_pixels(
 
 /// Rasterizes `text` in Orlo Mono into horizontal coverage runs `(x0, y0, x1, y1, avg_cov)` for
 /// compact antialiased GPU 2D overlay quads.
+#[cfg(any(feature = "wgpu", test))]
 pub(crate) fn rasterize_orlo_mono_runs(
     text: &str,
     origin_px: [f32; 2],

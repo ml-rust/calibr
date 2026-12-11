@@ -2267,8 +2267,9 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
                 .map(|p| p[1])
                 .fold(f32::NEG_INFINITY, f32::max);
 
-            let glyph_w = 5.0_f32;
-            let glyph_h = 7.0_f32;
+            let font_px = 14.0_f32;
+            let (glyph_w, line_h) = crate::bitmap_font::measure_orlo_mono(lbl, font_px);
+            let glyph_h = (font_px * 0.72).max(7.0);
             let face_margin = 1.5_f32;
             let min_gx = f_min_x + face_margin;
             let max_gx = f_max_x - glyph_w - face_margin;
@@ -2291,7 +2292,14 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
                     .iter()
                     .all(|&pt| point_in_poly_2d_f32(pt, &quad_log))
                 {
-                    draw_bitmap_text(lbl, [gx, gy], palette.text_fg, 1.0, fb);
+                    let draw_y = gy - (line_h - glyph_h) * 0.35;
+                    draw_orlo_text_px(
+                        lbl,
+                        [gx.round(), draw_y.round()],
+                        palette.text_fg,
+                        font_px,
+                        fb,
+                    );
                 }
             }
         }
@@ -3615,7 +3623,7 @@ mod tests {
         for py in 25..75 {
             for px in 180..202 {
                 let idx = (py * 240 + px) * 4;
-                if frame.rgba[idx] < 60 && frame.rgba[idx + 1] < 60 && frame.rgba[idx + 2] < 60 {
+                if frame.rgba[idx] < 150 && frame.rgba[idx + 1] < 150 && frame.rgba[idx + 2] < 150 {
                     center_ink += 1;
                 }
             }
@@ -3627,7 +3635,7 @@ mod tests {
         for py in 12..88 {
             for px in 205..228 {
                 let idx = (py * 240 + px) * 4;
-                if frame.rgba[idx] < 60 && frame.rgba[idx + 1] < 60 && frame.rgba[idx + 2] < 60 {
+                if frame.rgba[idx] < 150 && frame.rgba[idx + 1] < 150 && frame.rgba[idx + 2] < 150 {
                     sliver_ink += 1;
                 }
             }

@@ -67,13 +67,13 @@ CURATED_SAMPLES: tuple[str, ...] = (
 
 # All 9 workspaces: (CLI arg, expected ActiveViewSnapshot.workspace, ui-tree id)
 WORKSPACES: tuple[tuple[str, str, str], ...] = (
-    ("part", "Part", "workspace.part"),
+    ("part", "Modeling", "workspace.part"),
     ("surface", "Surface", "workspace.surface"),
     ("sketch", "Sketch", "workspace.sketch"),
     ("assembly", "Assembly", "workspace.assembly"),
     ("drawing", "Drawing", "workspace.drawing"),
     ("sheetmetal", "SheetMetal", "workspace.sheetmetal"),
-    ("sim", "Sim", "workspace.sim"),
+    ("sim", "Simulation", "workspace.sim"),
     ("inspect", "Inspect", "workspace.inspect"),
     ("render", "Render", "workspace.render"),
 )
@@ -1110,15 +1110,15 @@ def case_sse(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
         env=harness.child_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
+        text=False,
+        bufsize=0,
     )
     events: list[dict[str, Any]] = []
     try:
         # Give watcher a brief moment to open the SSE subscription
         time.sleep(0.35)
         if watcher.poll() is not None:
-            stderr = watcher.stderr.read() if watcher.stderr else ""
+            stderr = watcher.stderr.read().decode("utf-8", errors="replace") if watcher.stderr else ""
             raise AssertionFailure(
                 f"calibr-cu watch exited immediately with code {watcher.returncode}: {stderr.strip()}"
             )
@@ -1133,30 +1133,37 @@ def case_sse(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
         fd = watcher.stdout.fileno()
         deadline = time.monotonic() + 5.0
         matched_studio_state = False
+        buf = bytearray()
 
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not matched_studio_state:
             remaining = max(0.05, deadline - time.monotonic())
             ready, _, _ = select.select([fd], [], [], min(0.25, remaining))
             if ready:
-                line = watcher.stdout.readline()
-                if not line:
+                chunk = os.read(fd, 4096)
+                if not chunk:
                     break
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    evt = json.loads(stripped)
-                except json.JSONDecodeError as exc:
-                    raise AssertionFailure(f"invalid NDJSON from calibr-cu watch: {exc} ({stripped!r})") from exc
-                events.append(evt)
-                if (
-                    isinstance(evt, dict)
-                    and evt.get("uri") == "state://studio/state"
-                    and isinstance(evt.get("seq"), int)
-                    and isinstance(evt.get("revision"), int)
-                ):
-                    matched_studio_state = True
-                    break
+                buf.extend(chunk)
+                while b"\n" in buf:
+                    raw_line, _, rest = buf.partition(b"\n")
+                    buf = bytearray(rest)
+                    stripped = raw_line.decode("utf-8", errors="replace").strip()
+                    if not stripped:
+                        continue
+                    try:
+                        evt = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        raise AssertionFailure(
+                            f"invalid NDJSON from calibr-cu watch: {exc} ({stripped!r})"
+                        ) from exc
+                    events.append(evt)
+                    if (
+                        isinstance(evt, dict)
+                        and evt.get("uri") == "state://studio/state"
+                        and isinstance(evt.get("seq"), int)
+                        and isinstance(evt.get("revision"), int)
+                    ):
+                        matched_studio_state = True
+                        break
             elif watcher.poll() is not None:
                 break
 
@@ -1537,10 +1544,10 @@ def case_x11_interaction(harness: CalibrLiveHarness, ctx: CaseContext) -> None:
     deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline:
         part_state = harness.run_cu(["state"])
-        if part_state.get("active_view", {}).get("workspace") == "Part":
+        if part_state.get("active_view", {}).get("workspace") == "Modeling":
             break
         time.sleep(0.15)
-    ctx.check_eq("x11_returned_to_part", part_state.get("active_view", {}).get("workspace"), "Part")
+    ctx.check_eq("x11_returned_to_part", part_state.get("active_view", {}).get("workspace"), "Modeling")
 
     # 3. Orbit & Pan camera via real X11 drags and verify eye_mm moves
     eye_initial = list(part_state.get("active_view", {}).get("eye_mm", [0.0, 0.0, 0.0]))

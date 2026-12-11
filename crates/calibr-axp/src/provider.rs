@@ -18,6 +18,10 @@ use serde_json::{Value, json};
 use crate::controller::StudioAction;
 use crate::engine::{CadSessionEngine, CameraCommand};
 use crate::error::CalibrAxpError;
+use crate::schema::{
+    feature_extrude_input_schema, feature_fillet_input_schema, feature_hole_input_schema,
+    studio_action_input_schema, validate_params_against_schema,
+};
 
 /// Canonical list of all capability names exposed by the in-process `"calibr"` provider.
 pub const CALIBR_CAPABILITY_NAMES: &[&str] = &[
@@ -162,51 +166,6 @@ fn parse_pull_dir(params: &Value) -> Result<[f64; 3], AxpError> {
         out[idx] = v;
     }
     Ok(out)
-}
-
-/// Validates incoming JSON `params` against a capability's declared JSON Schema `input_schema`.
-///
-/// When `input_schema` is an object schema with `"additionalProperties": false` or omitted,
-/// rejects any unexpected key with [`AxpError::InvalidParams`] naming the unknown key(s).
-pub(crate) fn validate_params_against_schema(
-    capability_name: &str,
-    params: &Value,
-    input_schema: &Value,
-) -> Result<(), AxpError> {
-    if input_schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Ok(());
-    }
-    if params.is_null() {
-        return Ok(());
-    }
-    let Some(obj) = params.as_object() else {
-        return Err(AxpError::InvalidParams {
-            reason: format!("capability `{capability_name}` expects a JSON object for params"),
-        });
-    };
-    let allow_additional = input_schema
-        .get("additionalProperties")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if allow_additional {
-        return Ok(());
-    }
-    let allowed = input_schema.get("properties").and_then(Value::as_object);
-    let mut unknown: Vec<&str> = obj
-        .keys()
-        .filter(|k| allowed.is_none_or(|props| !props.contains_key(*k)))
-        .map(String::as_str)
-        .collect();
-    unknown.sort_unstable();
-    if !unknown.is_empty() {
-        return Err(AxpError::InvalidParams {
-            reason: format!(
-                "capability `{capability_name}` received unknown parameter(s): {}",
-                unknown.join(", ")
-            ),
-        });
-    }
-    Ok(())
 }
 
 fn extract_feature_params(params: &Value, ignored: &[&str]) -> BTreeMap<String, String> {
@@ -812,16 +771,7 @@ pub fn build_calibr_provider_with_roots(
             "calibr.feature.extrude",
             "Insert a linear solid extrusion feature from a profile and distance expression",
             "calibr.feature.extrude(name: string, distance: string, body_id?: integer): CommitOutcome",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "distance": { "type": "string" },
-                    "body_id": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["name", "distance"],
-                "additionalProperties": true
-            }),
+            feature_extrude_input_schema(),
             None,
             mutating_annotations(false),
             move |params, ctx| {
@@ -861,16 +811,7 @@ pub fn build_calibr_provider_with_roots(
             "calibr.feature.hole",
             "Insert a drilled, counterbored, or countersunk hole feature on a target body",
             "calibr.feature.hole(name: string, diameter: string, body_id?: integer): CommitOutcome",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "diameter": { "type": "string" },
-                    "body_id": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["name", "diameter"],
-                "additionalProperties": true
-            }),
+            feature_hole_input_schema(),
             None,
             mutating_annotations(false),
             move |params, ctx| {
@@ -910,16 +851,7 @@ pub fn build_calibr_provider_with_roots(
             "calibr.feature.fillet",
             "Insert a rolling-ball edge fillet feature with a target radius on a solid body",
             "calibr.feature.fillet(name: string, radius: string, body_id?: integer): CommitOutcome",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "radius": { "type": "string" },
-                    "body_id": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["name", "radius"],
-                "additionalProperties": true
-            }),
+            feature_fillet_input_schema(),
             None,
             mutating_annotations(false),
             move |params, ctx| {
@@ -1004,7 +936,10 @@ pub fn build_calibr_provider_with_roots(
             json!({
                 "type": "object",
                 "properties": {
-                    "format": { "type": "string" },
+                    "format": {
+                        "type": "string",
+                        "enum": ["stl", "obj", "3mf", "step", "STL", "OBJ", "3MF", "STEP"]
+                    },
                     "path": { "type": "string" },
                     "body_id": { "type": "integer", "minimum": 1 }
                 },
@@ -1234,7 +1169,10 @@ pub fn build_calibr_provider_with_roots(
                 "properties": {
                     "part_a": { "type": "string" },
                     "part_b": { "type": "string" },
-                    "mate_kind": { "type": "string" },
+                    "mate_kind": {
+                        "type": "string",
+                        "enum": ["coincident", "concentric", "distance", "parallel", "perpendicular"]
+                    },
                     "offset_mm": { "type": "number" }
                 },
                 "required": ["part_a", "part_b", "mate_kind"],
@@ -1335,7 +1273,7 @@ pub fn build_calibr_provider_with_roots(
             json!({
                 "type": "object",
                 "properties": {
-                    "duration_s": { "type": "number", "exclusiveMinimum": 0 },
+                    "duration_s": { "type": "number", "exclusiveMinimum": 0, "maximum": 60 },
                     "gravity_m_s2": { "type": "number" }
                 },
                 "additionalProperties": false
@@ -1551,14 +1489,7 @@ pub fn build_calibr_provider_with_roots(
             "calibr.ui.action",
             "Dispatch a live Studio UI or modeling action (workspace, toolbar, sketch, feature builder, view)",
             "calibr.ui.action(action: string, ...): StudioActionResult",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string" }
-                },
-                "required": ["action"],
-                "additionalProperties": true
-            }),
+            studio_action_input_schema(),
             Some(json!({
                 "type": "object",
                 "properties": {

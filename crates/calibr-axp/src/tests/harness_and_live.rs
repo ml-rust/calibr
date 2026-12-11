@@ -1224,7 +1224,7 @@ async fn sse_mid_stream_error_and_premature_eof_return_llm_error() -> TestResult
 
 #[tokio::test]
 async fn strict_unknown_field_rejection_and_zero_capability_drift() -> TestResult {
-    use crate::provider::validate_params_against_schema;
+    use crate::schema::validate_params_against_schema;
 
     // 1. Direct schema validator rejects unknown keys when additionalProperties is false or omitted.
     let strict_schema = json!({
@@ -1306,29 +1306,45 @@ async fn strict_unknown_field_rejection_and_zero_capability_drift() -> TestResul
             .capabilities
             .get(name)
             .ok_or_else(|| format!("missing inspect_tools entry for `{name}`"))?;
-        let allows_additional = desc
-            .schema
-            .get("additionalProperties")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if allows_additional {
-            continue;
+        assert_ne!(
+            desc.schema
+                .get("additionalProperties")
+                .and_then(Value::as_bool),
+            Some(true),
+            "capability `{name}` must not use additionalProperties: true"
+        );
+        if let Some(branches) = desc.schema.get("oneOf").and_then(Value::as_array) {
+            for (idx, branch) in branches.iter().enumerate() {
+                assert_eq!(
+                    branch.get("additionalProperties").and_then(Value::as_bool),
+                    Some(false),
+                    "capability `{name}` oneOf branch {idx} must set additionalProperties: false"
+                );
+            }
         }
         let mut payload = serde_json::Map::new();
-        if let Some(required) = desc.schema.get("required").and_then(Value::as_array) {
+        if desc.schema.get("oneOf").is_some() {
+            payload.insert("action".to_owned(), json!("view_fit"));
+        } else if let Some(required) = desc.schema.get("required").and_then(Value::as_array) {
             let props = desc.schema.get("properties").and_then(Value::as_object);
             for req in required.iter().filter_map(Value::as_str) {
-                let ty = props
-                    .and_then(|p| p.get(req))
-                    .and_then(|s| s.get("type"))
-                    .and_then(Value::as_str);
-                let dummy = match ty {
-                    Some("number") => json!(1.0),
-                    Some("integer") => json!(1),
-                    Some("boolean") => json!(false),
-                    Some("array") => json!([]),
-                    Some("object") => json!({}),
-                    _ => json!("dummy"),
+                let prop = props.and_then(|p| p.get(req));
+                let dummy = if let Some(first_enum) = prop
+                    .and_then(|s| s.get("enum"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                {
+                    first_enum.clone()
+                } else {
+                    let ty = prop.and_then(|s| s.get("type")).and_then(Value::as_str);
+                    match ty {
+                        Some("number") => json!(1.0),
+                        Some("integer") => json!(1),
+                        Some("boolean") => json!(false),
+                        Some("array") => json!([]),
+                        Some("object") => json!({}),
+                        _ => json!("dummy"),
+                    }
                 };
                 payload.insert(req.to_owned(), dummy);
             }
@@ -1359,6 +1375,425 @@ async fn strict_unknown_field_rejection_and_zero_capability_drift() -> TestResul
             "expected capability `{name}` to reject unknown param `bogus_key`"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
+    use crate::StudioAction;
+    use crate::schema::{studio_action_input_schema, validate_params_against_schema};
+
+    fn exhaustive_discriminant(action: &StudioAction) -> &'static str {
+        match action {
+            StudioAction::WorkspaceSet { .. } => "workspace_set",
+            StudioAction::ProfileSet { .. } => "profile_set",
+            StudioAction::ProfileCycle => "profile_cycle",
+            StudioAction::ConfigCycle => "config_cycle",
+            StudioAction::ToolInvoke { .. } => "tool_invoke",
+            StudioAction::SketchEnterTool { .. } => "sketch_enter_tool",
+            StudioAction::SketchDrawLine { .. } => "sketch_draw_line",
+            StudioAction::SketchDrawRect { .. } => "sketch_draw_rect",
+            StudioAction::SketchDrawCircle { .. } => "sketch_draw_circle",
+            StudioAction::SketchDrawArc { .. } => "sketch_draw_arc",
+            StudioAction::SketchCancel => "sketch_cancel",
+            StudioAction::FeatureBuilderOpen { .. } => "feature_builder_open",
+            StudioAction::FeatureBuilderSetParam { .. } => "feature_builder_set_param",
+            StudioAction::FeatureBuilderApply => "feature_builder_apply",
+            StudioAction::FeatureBuilderClose => "feature_builder_close",
+            StudioAction::DocNew { .. } => "doc_new",
+            StudioAction::DocOpenSample { .. } => "doc_open_sample",
+            StudioAction::DocUndo => "doc_undo",
+            StudioAction::DocRedo => "doc_redo",
+            StudioAction::DocReset => "doc_reset",
+            StudioAction::DocApplyCst { .. } => "doc_apply_cst",
+            StudioAction::ParamSet { .. } => "param_set",
+            StudioAction::ViewStandard { .. } => "view_standard",
+            StudioAction::ViewFit => "view_fit",
+            StudioAction::ViewShading { .. } => "view_shading",
+            StudioAction::ViewProjectionToggle => "view_projection_toggle",
+            StudioAction::ViewCamera { .. } => "view_camera",
+            StudioAction::HubOpen => "hub_open",
+            StudioAction::HubDismiss => "hub_dismiss",
+            StudioAction::ThemeToggle => "theme_toggle",
+            StudioAction::ZenToggle => "zen_toggle",
+            StudioAction::CopilotToggle => "copilot_toggle",
+            StudioAction::PaletteToggle => "palette_toggle",
+            StudioAction::InspectorClose => "inspector_close",
+            StudioAction::DraftingCommand { .. } => "drafting_command",
+            StudioAction::SidebarSelectFeature { .. } => "sidebar_select_feature",
+            StudioAction::SidebarToggleBodyVisibility { .. } => "sidebar_toggle_body_visibility",
+            StudioAction::SidebarSetRollback { .. } => "sidebar_set_rollback",
+            StudioAction::SidebarToggleBodyExpanded { .. } => "sidebar_toggle_body_expanded",
+            StudioAction::SidebarIsolateBody { .. } => "sidebar_isolate_body",
+            StudioAction::SidebarApplyConfig { .. } => "sidebar_apply_config",
+            StudioAction::SidebarAppendMakerShape { .. } => "sidebar_append_maker_shape",
+            StudioAction::SidebarMakerToggleHole => "sidebar_maker_toggle_hole",
+            StudioAction::SidebarMakerGroup => "sidebar_maker_group",
+            StudioAction::SidebarMakerAlign => "sidebar_maker_align",
+            StudioAction::SidebarMakerDropToWorkplane => "sidebar_maker_drop_to_workplane",
+            StudioAction::StatusToggleOsnap => "status_toggle_osnap",
+            StudioAction::StatusToggleOrtho => "status_toggle_ortho",
+            StudioAction::StatusCycleNavPreset => "status_cycle_nav_preset",
+            StudioAction::StatusCycleUiZoom => "status_cycle_ui_zoom",
+            StudioAction::UiZoomSet { .. } => "ui_zoom_set",
+            StudioAction::PaletteExecute { .. } => "palette_execute",
+            StudioAction::PaperSheetAdd => "paper_sheet_add",
+            StudioAction::PaperSheetSelect { .. } => "paper_sheet_select",
+            StudioAction::ExportExecute { .. } => "export_execute",
+            StudioAction::TutorialStart { .. } => "tutorial_start",
+            StudioAction::TutorialAdvance => "tutorial_advance",
+            StudioAction::TutorialDismiss => "tutorial_dismiss",
+            StudioAction::AssistantSetTab { .. } => "assistant_set_tab",
+            StudioAction::AssistantRunPlaybook { .. } => "assistant_run_playbook",
+            StudioAction::AssistantNewThread => "assistant_new_thread",
+            StudioAction::AssistantApprovePendingPatch => "assistant_approve_pending_patch",
+            StudioAction::AssistantDiscardPendingPatch => "assistant_discard_pending_patch",
+            StudioAction::AssistantRepreviewPendingPatch => "assistant_repreview_pending_patch",
+            StudioAction::DirectEditApply => "direct_edit_apply",
+            StudioAction::SurfaceKnitApply { .. } => "surface_knit_apply",
+            StudioAction::SurfaceThickenApply { .. } => "surface_thicken_apply",
+            StudioAction::MoldSetPullDir { .. } => "mold_set_pull_dir",
+            StudioAction::MoldSetMinDraftDeg { .. } => "mold_set_min_draft_deg",
+            StudioAction::ExplodeAuto => "explode_auto",
+            StudioAction::ExplodeCollapse => "explode_collapse",
+            StudioAction::ExplodeSetFactor { .. } => "explode_set_factor",
+            StudioAction::SimApplyMaterial { .. } => "sim_apply_material",
+            StudioAction::SimGenerateMesh => "sim_generate_mesh",
+            StudioAction::SimRunFea => "sim_run_fea",
+            StudioAction::DesignStudyRefresh => "design_study_refresh",
+            StudioAction::DesignStudyRun => "design_study_run",
+            StudioAction::DesignStudyCancel => "design_study_cancel",
+            StudioAction::ErgoRecompute => "ergo_recompute",
+            StudioAction::ErgoSetPosture { .. } => "ergo_set_posture",
+            StudioAction::PrintPreflightRecompute => "print_preflight_recompute",
+            StudioAction::PrintPreflightClearHighlights => "print_preflight_clear_highlights",
+            StudioAction::RenderStudioSetQuality { .. } => "render_studio_set_quality",
+            StudioAction::RenderStudioRun { .. } => "render_studio_run",
+            StudioAction::RenderStudioCancel => "render_studio_cancel",
+        }
+    }
+
+    let samples = vec![
+        StudioAction::WorkspaceSet {
+            workspace: "part".to_owned(),
+        },
+        StudioAction::ProfileSet {
+            profile: "mcad".to_owned(),
+        },
+        StudioAction::ProfileCycle,
+        StudioAction::ConfigCycle,
+        StudioAction::ToolInvoke {
+            label: "Extrude".to_owned(),
+        },
+        StudioAction::SketchEnterTool {
+            tool: "rect".to_owned(),
+        },
+        StudioAction::SketchDrawLine {
+            start: [0.0, 0.0],
+            end: [10.0, 0.0],
+        },
+        StudioAction::SketchDrawRect {
+            min: [0.0, 0.0],
+            max: [40.0, 30.0],
+        },
+        StudioAction::SketchDrawCircle {
+            center: [10.0, 10.0],
+            radius: 5.0,
+        },
+        StudioAction::SketchDrawArc {
+            center: [0.0, 0.0],
+            radius: 10.0,
+            start_angle: 0.0,
+            sweep_angle: 1.5,
+        },
+        StudioAction::SketchCancel,
+        StudioAction::FeatureBuilderOpen {
+            kind: "extrude".to_owned(),
+        },
+        StudioAction::FeatureBuilderSetParam {
+            key: "primary".to_owned(),
+            value: "12 mm".to_owned(),
+        },
+        StudioAction::FeatureBuilderApply,
+        StudioAction::FeatureBuilderClose,
+        StudioAction::DocNew {
+            workspace: "part".to_owned(),
+        },
+        StudioAction::DocOpenSample {
+            sample_id: "mounting-bracket".to_owned(),
+        },
+        StudioAction::DocUndo,
+        StudioAction::DocRedo,
+        StudioAction::DocReset,
+        StudioAction::DocApplyCst {
+            cst_source: "part p {}".to_owned(),
+        },
+        StudioAction::ParamSet {
+            name: "w".to_owned(),
+            value: "25 mm".to_owned(),
+        },
+        StudioAction::ViewStandard {
+            view: "iso".to_owned(),
+        },
+        StudioAction::ViewFit,
+        StudioAction::ViewShading {
+            mode: "ShadedWithEdges".to_owned(),
+        },
+        StudioAction::ViewProjectionToggle,
+        StudioAction::ViewCamera {
+            eye: [100.0, 100.0, 100.0],
+            target: [0.0, 0.0, 0.0],
+        },
+        StudioAction::HubOpen,
+        StudioAction::HubDismiss,
+        StudioAction::ThemeToggle,
+        StudioAction::ZenToggle,
+        StudioAction::CopilotToggle,
+        StudioAction::PaletteToggle,
+        StudioAction::InspectorClose,
+        StudioAction::DraftingCommand {
+            command: "LINE 40".to_owned(),
+        },
+        StudioAction::SidebarSelectFeature { feature_id: 1 },
+        StudioAction::SidebarToggleBodyVisibility { body_id: 1 },
+        StudioAction::SidebarSetRollback {
+            feature_id: Some(1),
+        },
+        StudioAction::SidebarToggleBodyExpanded { body_id: 1 },
+        StudioAction::SidebarIsolateBody { body_id: None },
+        StudioAction::SidebarApplyConfig {
+            name: "Default".to_owned(),
+        },
+        StudioAction::SidebarAppendMakerShape {
+            shape: "box".to_owned(),
+        },
+        StudioAction::SidebarMakerToggleHole,
+        StudioAction::SidebarMakerGroup,
+        StudioAction::SidebarMakerAlign,
+        StudioAction::SidebarMakerDropToWorkplane,
+        StudioAction::StatusToggleOsnap,
+        StudioAction::StatusToggleOrtho,
+        StudioAction::StatusCycleNavPreset,
+        StudioAction::StatusCycleUiZoom,
+        StudioAction::UiZoomSet { percent: 100 },
+        StudioAction::PaletteExecute {
+            label: "View Fit".to_owned(),
+        },
+        StudioAction::PaperSheetAdd,
+        StudioAction::PaperSheetSelect { index: 0 },
+        StudioAction::ExportExecute {
+            format: "STEP".to_owned(),
+            path: "out.step".to_owned(),
+        },
+        StudioAction::TutorialStart {
+            tutorial_id: "intro".to_owned(),
+        },
+        StudioAction::TutorialAdvance,
+        StudioAction::TutorialDismiss,
+        StudioAction::AssistantSetTab {
+            tab: "chat".to_owned(),
+        },
+        StudioAction::AssistantRunPlaybook {
+            playbook: "dfm".to_owned(),
+        },
+        StudioAction::AssistantNewThread,
+        StudioAction::AssistantApprovePendingPatch,
+        StudioAction::AssistantDiscardPendingPatch,
+        StudioAction::AssistantRepreviewPendingPatch,
+        StudioAction::DirectEditApply,
+        StudioAction::SurfaceKnitApply {
+            tolerance_mm: Some(0.01),
+        },
+        StudioAction::SurfaceThickenApply {
+            thickness_mm: Some(2.0),
+        },
+        StudioAction::MoldSetPullDir {
+            dir: [0.0, 0.0, 1.0],
+        },
+        StudioAction::MoldSetMinDraftDeg { deg: 2.0 },
+        StudioAction::ExplodeAuto,
+        StudioAction::ExplodeCollapse,
+        StudioAction::ExplodeSetFactor { factor: 0.5 },
+        StudioAction::SimApplyMaterial {
+            slug: "al_6061_t6".to_owned(),
+        },
+        StudioAction::SimGenerateMesh,
+        StudioAction::SimRunFea,
+        StudioAction::DesignStudyRefresh,
+        StudioAction::DesignStudyRun,
+        StudioAction::DesignStudyCancel,
+        StudioAction::ErgoRecompute,
+        StudioAction::ErgoSetPosture {
+            posture: "standing".to_owned(),
+        },
+        StudioAction::PrintPreflightRecompute,
+        StudioAction::PrintPreflightClearHighlights,
+        StudioAction::RenderStudioSetQuality {
+            preset: "studio".to_owned(),
+        },
+        StudioAction::RenderStudioRun { output_path: None },
+        StudioAction::RenderStudioCancel,
+    ];
+    assert_eq!(samples.len(), 85);
+
+    let schema = studio_action_input_schema();
+    let branches = schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .ok_or("studio_action_input_schema missing oneOf array")?;
+    assert_eq!(branches.len(), 85);
+
+    let mut branch_actions = BTreeSet::new();
+    for branch in branches {
+        let act = branch
+            .get("properties")
+            .and_then(|p| p.get("action"))
+            .and_then(|a| a.get("enum"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .ok_or("oneOf branch missing action enum")?;
+        assert!(
+            branch_actions.insert(act.to_owned()),
+            "duplicate oneOf branch for `{act}`"
+        );
+    }
+
+    let mut sample_actions = BTreeSet::new();
+    for sample in &samples {
+        let disc = exhaustive_discriminant(sample);
+        assert_eq!(disc, sample.action_name());
+        assert!(sample_actions.insert(disc.to_owned()));
+        let val = serde_json::to_value(sample)?;
+        validate_params_against_schema("calibr.ui.action", &val, &schema)?;
+        let matching_branches = branches
+            .iter()
+            .filter(|b| {
+                b.get("properties")
+                    .and_then(|p| p.get("action"))
+                    .and_then(|a| a.get("enum"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    == Some(disc)
+            })
+            .count();
+        assert_eq!(
+            matching_branches, 1,
+            "expected exactly 1 oneOf branch for `{disc}`"
+        );
+    }
+    assert_eq!(branch_actions, sample_actions);
+
+    let err_unknown_action = validate_params_against_schema(
+        "calibr.ui.action",
+        &json!({ "action": "bogus_action" }),
+        &schema,
+    );
+    assert!(matches!(
+        err_unknown_action,
+        Err(axp_core::Error::InvalidParams { ref reason }) if reason.contains("bogus_action")
+    ));
+
+    let err_unknown_field = validate_params_against_schema(
+        "calibr.ui.action",
+        &json!({ "action": "view_fit", "bogus": 1 }),
+        &schema,
+    );
+    assert!(matches!(
+        err_unknown_field,
+        Err(axp_core::Error::InvalidParams { ref reason }) if reason.contains("bogus")
+    ));
+
+    let err_missing_req = validate_params_against_schema(
+        "calibr.ui.action",
+        &json!({ "action": "workspace_set" }),
+        &schema,
+    );
+    assert!(matches!(
+        err_missing_req,
+        Err(axp_core::Error::InvalidParams { ref reason }) if reason.contains("workspace")
+    ));
+
+    let serde_err = serde_json::from_value::<StudioAction>(json!({
+        "action": "workspace_set",
+        "workspace": "part",
+        "bogus": 1
+    }));
+    assert!(serde_err.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn feature_schemas_accept_full_params_and_reject_unknown_keys() -> TestResult {
+    use crate::schema::{
+        feature_extrude_input_schema, feature_fillet_input_schema, feature_hole_input_schema,
+        validate_params_against_schema,
+    };
+
+    let extrude = feature_extrude_input_schema();
+    validate_params_against_schema(
+        "calibr.feature.extrude",
+        &json!({
+            "name": "E1",
+            "plane": "XY",
+            "width": 40.0,
+            "height": "30 mm",
+            "distance": 12.0,
+            "symmetric": true
+        }),
+        &extrude,
+    )?;
+    assert!(
+        validate_params_against_schema(
+            "calibr.feature.extrude",
+            &json!({ "name": "E1", "bogus_key": 1 }),
+            &extrude,
+        )
+        .is_err()
+    );
+
+    let hole = feature_hole_input_schema();
+    validate_params_against_schema(
+        "calibr.feature.hole",
+        &json!({
+            "name": "H1",
+            "diameter": 6.0,
+            "on_face": "top",
+            "depth": "10 mm"
+        }),
+        &hole,
+    )?;
+    assert!(
+        validate_params_against_schema(
+            "calibr.feature.hole",
+            &json!({ "name": "H1", "bogus_key": 1 }),
+            &hole,
+        )
+        .is_err()
+    );
+
+    let fillet = feature_fillet_input_schema();
+    validate_params_against_schema(
+        "calibr.feature.fillet",
+        &json!({
+            "name": "F1",
+            "radius": 2.5,
+            "edges": "all",
+            "concave_only": false
+        }),
+        &fillet,
+    )?;
+    assert!(
+        validate_params_against_schema(
+            "calibr.feature.fillet",
+            &json!({ "name": "F1", "bogus_key": 1 }),
+            &fillet,
+        )
+        .is_err()
+    );
 
     Ok(())
 }

@@ -1,0 +1,1091 @@
+//! Strict JSON Schemas and runtime parameter validation for `calibr-axp` capabilities.
+
+use std::collections::BTreeMap;
+
+use axp_core::Error as AxpError;
+use serde_json::{Value, json};
+
+fn branch(
+    action: &str,
+    description: &str,
+    extra_props: serde_json::Map<String, Value>,
+    extra_required: &[&str],
+) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "action".to_owned(),
+        json!({ "type": "string", "enum": [action] }),
+    );
+    for (k, v) in extra_props {
+        props.insert(k, v);
+    }
+
+    let mut required = Vec::with_capacity(1 + extra_required.len());
+    required.push(Value::String("action".to_owned()));
+    for req in extra_required {
+        required.push(Value::String((*req).to_owned()));
+    }
+
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": Value::Object(props),
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn props(pairs: &[(&str, Value)]) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    for (k, v) in pairs {
+        map.insert((*k).to_owned(), v.clone());
+    }
+    map
+}
+
+fn vec2_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 2,
+        "maxItems": 2
+    })
+}
+
+fn vec3_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "number" },
+        "minItems": 3,
+        "maxItems": 3
+    })
+}
+
+fn expr_or_num_schema() -> Value {
+    json!({ "type": ["string", "number"] })
+}
+
+/// Returns the strict 85-variant `oneOf` JSON Schema for `calibr.ui.action`.
+#[must_use]
+pub(crate) fn studio_action_input_schema() -> Value {
+    let branches = vec![
+        branch(
+            "workspace_set",
+            "Switch active workbench tab.",
+            props(&[(
+                "workspace",
+                json!({
+                    "type": "string",
+                    "enum": ["part", "surface", "sketch", "assembly", "drawing", "sheetmetal", "sim", "inspect", "render"]
+                }),
+            )]),
+            &["workspace"],
+        ),
+        branch(
+            "profile_set",
+            "Switch active workflow profile.",
+            props(&[(
+                "profile",
+                json!({
+                    "type": "string",
+                    "enum": ["mcad", "direct", "maker", "drafting2d", "simcam", "viz"]
+                }),
+            )]),
+            &["profile"],
+        ),
+        branch(
+            "profile_cycle",
+            "Cycle to next workflow profile.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "config_cycle",
+            "Cycle to next active FamilyTable configuration.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "tool_invoke",
+            "Invoke Row 2 toolbar button by label.",
+            props(&[("label", json!({ "type": "string" }))]),
+            &["label"],
+        ),
+        branch(
+            "sketch_enter_tool",
+            "Enter interactive 2D sketch draw tool.",
+            props(&[(
+                "tool",
+                json!({
+                    "type": "string",
+                    "enum": ["line", "rect", "circle", "arc", "spline"]
+                }),
+            )]),
+            &["tool"],
+        ),
+        branch(
+            "sketch_draw_line",
+            "Draw 2D line segment in active sketch plane (mm).",
+            props(&[("start", vec2_schema()), ("end", vec2_schema())]),
+            &["start", "end"],
+        ),
+        branch(
+            "sketch_draw_rect",
+            "Draw closed 2D rectangle between corners (mm).",
+            props(&[("min", vec2_schema()), ("max", vec2_schema())]),
+            &["min", "max"],
+        ),
+        branch(
+            "sketch_draw_circle",
+            "Draw 2D circle in active sketch plane (mm).",
+            props(&[
+                ("center", vec2_schema()),
+                ("radius", json!({ "type": "number", "exclusiveMinimum": 0 })),
+            ]),
+            &["center", "radius"],
+        ),
+        branch(
+            "sketch_draw_arc",
+            "Draw 2D circular arc in active sketch plane.",
+            props(&[
+                ("center", vec2_schema()),
+                ("radius", json!({ "type": "number", "exclusiveMinimum": 0 })),
+                ("start_angle", json!({ "type": "number" })),
+                ("sweep_angle", json!({ "type": "number" })),
+            ]),
+            &["center", "radius", "start_angle", "sweep_angle"],
+        ),
+        branch(
+            "sketch_cancel",
+            "Cancel active sketch draw stroke or exit sketch tool.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "feature_builder_open",
+            "Open right-inspector Feature Builder for kind.",
+            props(&[(
+                "kind",
+                json!({
+                    "type": "string",
+                    "enum": ["extrude", "cut", "revolve", "hole", "fillet", "chamfer", "shell", "draft"]
+                }),
+            )]),
+            &["kind"],
+        ),
+        branch(
+            "feature_builder_set_param",
+            "Update one parameter on open Feature Builder.",
+            props(&[
+                (
+                    "key",
+                    json!({
+                        "type": "string",
+                        "enum": ["primary", "secondary", "tertiary", "symmetric", "through_all", "edge_mode"]
+                    }),
+                ),
+                ("value", json!({ "type": "string" })),
+            ]),
+            &["key", "value"],
+        ),
+        branch(
+            "feature_builder_apply",
+            "Commit open Feature Builder to live CST document.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "feature_builder_close",
+            "Close open Feature Builder without mutating document.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "doc_new",
+            "Create blank document for workspace and dismiss Start Hub.",
+            props(&[(
+                "workspace",
+                json!({
+                    "type": "string",
+                    "enum": ["part", "surface", "sketch", "assembly", "drawing", "sheetmetal", "sim", "inspect", "render"]
+                }),
+            )]),
+            &["workspace"],
+        ),
+        branch(
+            "doc_open_sample",
+            "Open curated Start Hub sample by sample_id.",
+            props(&[("sample_id", json!({ "type": "string" }))]),
+            &["sample_id"],
+        ),
+        branch(
+            "doc_undo",
+            "Revert most recent undoable document mutation.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "doc_redo",
+            "Reapply most recently undone document mutation.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "doc_reset",
+            "Reset active document to clean blank state.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "doc_apply_cst",
+            "Replace and evaluate document from canonical .calibr CST source.",
+            props(&[("cst_source", json!({ "type": "string" }))]),
+            &["cst_source"],
+        ),
+        branch(
+            "param_set",
+            "Update or insert named parametric expression.",
+            props(&[
+                ("name", json!({ "type": "string" })),
+                ("value", json!({ "type": "string" })),
+            ]),
+            &["name", "value"],
+        ),
+        branch(
+            "view_standard",
+            "Snap 3D viewport camera to standard view.",
+            props(&[(
+                "view",
+                json!({
+                    "type": "string",
+                    "enum": ["front", "back", "left", "right", "top", "bottom", "iso"]
+                }),
+            )]),
+            &["view"],
+        ),
+        branch(
+            "view_fit",
+            "Fit all visible 3D bodies in viewport frame.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "view_shading",
+            "Switch 3D viewport shading mode.",
+            props(&[("mode", json!({ "type": "string" }))]),
+            &["mode"],
+        ),
+        branch(
+            "view_projection_toggle",
+            "Toggle Perspective / Orthographic camera projection.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "view_camera",
+            "Position 3D viewport camera at eye looking toward target (mm).",
+            props(&[("eye", vec3_schema()), ("target", vec3_schema())]),
+            &["eye", "target"],
+        ),
+        branch(
+            "hub_open",
+            "Open Start / Home Hub overlay.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "hub_dismiss",
+            "Dismiss Start / Home Hub overlay.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "theme_toggle",
+            "Toggle Dark / Light UI and viewport theme.",
+            props(&[]),
+            &[],
+        ),
+        branch("zen_toggle", "Toggle Zen mode.", props(&[]), &[]),
+        branch(
+            "copilot_toggle",
+            "Toggle floating AI Assistant popup.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "palette_toggle",
+            "Toggle Ctrl+K command palette overlay.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "inspector_close",
+            "Close open contextual right inspector panel.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "drafting_command",
+            "Execute 2D drafting or 3D CLI command string.",
+            props(&[("command", json!({ "type": "string" }))]),
+            &["command"],
+        ),
+        branch(
+            "sidebar_select_feature",
+            "Select feature row in Left Sidebar by feature_id.",
+            props(&[("feature_id", json!({ "type": "integer", "minimum": 0 }))]),
+            &["feature_id"],
+        ),
+        branch(
+            "sidebar_toggle_body_visibility",
+            "Toggle viewport visibility of body row by body_id.",
+            props(&[("body_id", json!({ "type": "integer", "minimum": 0 }))]),
+            &["body_id"],
+        ),
+        branch(
+            "sidebar_set_rollback",
+            "Move feature rollback cursor to feature_id or clear when null.",
+            props(&[(
+                "feature_id",
+                json!({ "type": ["integer", "null"], "minimum": 0 }),
+            )]),
+            &[],
+        ),
+        branch(
+            "sidebar_toggle_body_expanded",
+            "Toggle expanded state of body row by body_id.",
+            props(&[("body_id", json!({ "type": "integer", "minimum": 0 }))]),
+            &["body_id"],
+        ),
+        branch(
+            "sidebar_isolate_body",
+            "Isolate body by body_id or restore visibility when null.",
+            props(&[(
+                "body_id",
+                json!({ "type": ["integer", "null"], "minimum": 0 }),
+            )]),
+            &[],
+        ),
+        branch(
+            "sidebar_apply_config",
+            "Apply named FamilyTable configuration from Left Sidebar.",
+            props(&[("name", json!({ "type": "string" }))]),
+            &["name"],
+        ),
+        branch(
+            "sidebar_append_maker_shape",
+            "Append Maker shape library primitive.",
+            props(&[(
+                "shape",
+                json!({
+                    "type": "string",
+                    "enum": ["box", "cylinder", "sphere", "cone", "torus", "wedge", "prism", "text3d"]
+                }),
+            )]),
+            &["shape"],
+        ),
+        branch(
+            "sidebar_maker_toggle_hole",
+            "Toggle active Maker body between Solid and Hole role.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sidebar_maker_group",
+            "Group current Maker selection via boolean union/difference.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sidebar_maker_align",
+            "Align current Maker selection along active alignment rule.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sidebar_maker_drop_to_workplane",
+            "Drop active Maker body onto Z = 0 workplane.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "status_toggle_osnap",
+            "Toggle Object Snap (F3 OSNAP) in Status Bar.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "status_toggle_ortho",
+            "Toggle Orthogonal Lock (F8 ORTHO) in Status Bar.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "status_cycle_nav_preset",
+            "Cycle 3D viewport navigation preset in Status Bar.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "status_cycle_ui_zoom",
+            "Cycle Studio UI zoom preset (90% -> 100% -> 110% -> 125%).",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "ui_zoom_set",
+            "Set Studio UI zoom percentage.",
+            props(&[("percent", json!({ "type": "integer", "minimum": 0 }))]),
+            &["percent"],
+        ),
+        branch(
+            "palette_execute",
+            "Execute Command Palette item by id or label.",
+            props(&[("label", json!({ "type": "string" }))]),
+            &["label"],
+        ),
+        branch(
+            "paper_sheet_add",
+            "Append and activate new 2D paper-space drawing sheet.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "paper_sheet_select",
+            "Select 2D paper-space drawing sheet by zero-based index.",
+            props(&[("index", json!({ "type": "integer", "minimum": 0 }))]),
+            &["index"],
+        ),
+        branch(
+            "export_execute",
+            "Export current scene/document in format to path.",
+            props(&[
+                ("format", json!({ "type": "string" })),
+                ("path", json!({ "type": "string" })),
+            ]),
+            &["format", "path"],
+        ),
+        branch(
+            "tutorial_start",
+            "Start interactive onboarding tutorial by tutorial_id.",
+            props(&[("tutorial_id", json!({ "type": "string" }))]),
+            &["tutorial_id"],
+        ),
+        branch(
+            "tutorial_advance",
+            "Advance active onboarding tutorial to next step.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "tutorial_dismiss",
+            "Dismiss active onboarding tutorial HUD.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "assistant_set_tab",
+            "Switch active Assistant drawer tab.",
+            props(&[(
+                "tab",
+                json!({ "type": "string", "enum": ["chat", "playbooks", "settings"] }),
+            )]),
+            &["tab"],
+        ),
+        branch(
+            "assistant_run_playbook",
+            "Run deterministic Assistant playbook by slug or title.",
+            props(&[("playbook", json!({ "type": "string" }))]),
+            &["playbook"],
+        ),
+        branch(
+            "assistant_new_thread",
+            "Start fresh Assistant conversation thread.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "assistant_approve_pending_patch",
+            "Approve and commit staged Assistant dry_run pending patch.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "assistant_discard_pending_patch",
+            "Discard staged Assistant dry_run pending patch.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "assistant_repreview_pending_patch",
+            "Re-preview staged Assistant dry_run pending patch as 3D ghost diff.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "direct_edit_apply",
+            "Commit active Direct Edit operation.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "surface_knit_apply",
+            "Knit open surface bodies into watertight solid.",
+            props(&[(
+                "tolerance_mm",
+                json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+            )]),
+            &[],
+        ),
+        branch(
+            "surface_thicken_apply",
+            "Thicken open surface bodies into solid.",
+            props(&[(
+                "thickness_mm",
+                json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+            )]),
+            &[],
+        ),
+        branch(
+            "mold_set_pull_dir",
+            "Set mold pull direction vector and recompute draft analysis.",
+            props(&[("dir", vec3_schema())]),
+            &["dir"],
+        ),
+        branch(
+            "mold_set_min_draft_deg",
+            "Set minimum mold draft angle (deg) and recompute draft analysis.",
+            props(&[("deg", json!({ "type": "number" }))]),
+            &["deg"],
+        ),
+        branch(
+            "explode_auto",
+            "Generate exploded assembly view and fit viewport.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "explode_collapse",
+            "Collapse exploded assembly view to 0%.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "explode_set_factor",
+            "Set exploded assembly view factor in [0.0, 1.0].",
+            props(&[(
+                "factor",
+                json!({ "type": "number", "minimum": 0, "maximum": 1 }),
+            )]),
+            &["factor"],
+        ),
+        branch(
+            "sim_apply_material",
+            "Apply matlr material preset slug to FEA setup.",
+            props(&[("slug", json!({ "type": "string" }))]),
+            &["slug"],
+        ),
+        branch(
+            "sim_generate_mesh",
+            "Generate tetrahedral FEA mesh for active solid body.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sim_run_fea",
+            "Run structural FEA study synchronously on active model.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "design_study_refresh",
+            "Refresh parametric design study variables from active document.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "design_study_run",
+            "Run parametric design study synchronously.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "design_study_cancel",
+            "Cancel in-flight async parametric design study.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "ergo_recompute",
+            "Recompute ergonomic analysis and manikin overlay.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "ergo_set_posture",
+            "Set ergonomic manikin posture and recompute ergonomics.",
+            props(&[(
+                "posture",
+                json!({ "type": "string", "enum": ["standing", "seated"] }),
+            )]),
+            &["posture"],
+        ),
+        branch(
+            "print_preflight_recompute",
+            "Recompute 3D print pre-flight checks and overlays.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "print_preflight_clear_highlights",
+            "Clear 3D print pre-flight highlight overlays.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "render_studio_set_quality",
+            "Set Render Studio path-tracing quality preset.",
+            props(&[(
+                "preset",
+                json!({ "type": "string", "enum": ["draft", "studio", "production"] }),
+            )]),
+            &["preset"],
+        ),
+        branch(
+            "render_studio_run",
+            "Run deterministic BVH path-trace render.",
+            props(&[("output_path", json!({ "type": ["string", "null"] }))]),
+            &[],
+        ),
+        branch(
+            "render_studio_cancel",
+            "Cancel in-flight async Render Studio path-trace job.",
+            props(&[]),
+            &[],
+        ),
+    ];
+
+    json!({
+        "type": "object",
+        "oneOf": branches
+    })
+}
+
+fn object_schema(properties: &[(&str, Value)], required: &[&str]) -> Value {
+    let mut map = serde_json::Map::with_capacity(properties.len());
+    for (k, v) in properties {
+        map.insert((*k).to_owned(), v.clone());
+    }
+    let req: Vec<Value> = required
+        .iter()
+        .map(|s| Value::String((*s).to_owned()))
+        .collect();
+    json!({
+        "type": "object",
+        "properties": Value::Object(map),
+        "required": req,
+        "additionalProperties": false
+    })
+}
+
+/// Returns the strict JSON Schema for `calibr.feature.extrude`.
+#[must_use]
+pub(crate) fn feature_extrude_input_schema() -> Value {
+    object_schema(
+        &[
+            ("name", json!({ "type": "string" })),
+            ("body_id", json!({ "type": "integer", "minimum": 1 })),
+            ("distance", expr_or_num_schema()),
+            ("depth", expr_or_num_schema()),
+            ("thickness", expr_or_num_schema()),
+            ("height", expr_or_num_schema()),
+            ("cut", json!({ "type": "boolean" })),
+            ("end_condition", json!({ "type": "string" })),
+            ("through_all", json!({ "type": "boolean" })),
+            ("up_to_face", json!({ "type": "string" })),
+            ("face_tol", expr_or_num_schema()),
+            ("tolerance", expr_or_num_schema()),
+            ("symmetric", json!({ "type": "boolean" })),
+            ("draft_deg", expr_or_num_schema()),
+            ("draft", expr_or_num_schema()),
+            ("draft_angle", expr_or_num_schema()),
+            ("thin_wall_mm", expr_or_num_schema()),
+            ("thin_wall", expr_or_num_schema()),
+            ("wall", expr_or_num_schema()),
+            ("neg_depth", expr_or_num_schema()),
+            ("depth_neg", expr_or_num_schema()),
+            ("back_depth", expr_or_num_schema()),
+            ("merge", json!({ "type": "boolean" })),
+            ("mode", json!({ "type": "string" })),
+            ("role", json!({ "type": "string" })),
+            ("sketch", json!({ "type": "string" })),
+            ("profile", json!({ "type": "string" })),
+            ("region", json!({ "type": "integer", "minimum": 0 })),
+            ("region_index", json!({ "type": "integer", "minimum": 0 })),
+            ("points", json!({ "type": ["string", "array"] })),
+            ("radius", expr_or_num_schema()),
+            ("diameter", expr_or_num_schema()),
+            ("center", json!({ "type": ["string", "array"] })),
+            ("center_uv", json!({ "type": ["string", "array"] })),
+            ("width", expr_or_num_schema()),
+            ("origin_uv", json!({ "type": ["string", "array"] })),
+            ("uv0", json!({ "type": ["string", "array"] })),
+            ("hole_circles", json!({ "type": ["string", "array"] })),
+            ("holes", json!({ "type": ["string", "array"] })),
+            ("hole_polygons", json!({ "type": ["string", "array"] })),
+            ("inner_loops", json!({ "type": ["string", "array"] })),
+            ("plane", json!({ "type": "string" })),
+            ("plane_offset", expr_or_num_schema()),
+            ("z", expr_or_num_schema()),
+            ("offset", expr_or_num_schema()),
+            ("plane_origin", json!({ "type": ["string", "array"] })),
+            ("u_axis", json!({ "type": ["string", "array"] })),
+            ("v_axis", json!({ "type": ["string", "array"] })),
+        ],
+        &["name"],
+    )
+}
+
+/// Returns the strict JSON Schema for `calibr.feature.hole`.
+#[must_use]
+pub(crate) fn feature_hole_input_schema() -> Value {
+    object_schema(
+        &[
+            ("name", json!({ "type": "string" })),
+            ("body_id", json!({ "type": "integer", "minimum": 1 })),
+            ("diameter", expr_or_num_schema()),
+            ("d", expr_or_num_schema()),
+            ("depth", expr_or_num_schema()),
+            ("on_face", json!({ "type": "string" })),
+            ("entry_point", json!({ "type": ["string", "array"] })),
+            ("center", json!({ "type": ["string", "array"] })),
+            ("origin", json!({ "type": ["string", "array"] })),
+            ("face_offset_uv", json!({ "type": ["string", "array"] })),
+            ("uv_offset", json!({ "type": ["string", "array"] })),
+            ("direction", json!({ "type": ["string", "array"] })),
+            ("dir", json!({ "type": ["string", "array"] })),
+            ("kind", json!({ "type": "string" })),
+            ("type", json!({ "type": "string" })),
+            ("shape", json!({ "type": "string" })),
+            ("teardrop", json!({ "type": "boolean" })),
+            ("overhang_angle_deg", expr_or_num_schema()),
+            ("overhang_angle", expr_or_num_schema()),
+            ("up_axis", json!({ "type": ["string", "array"] })),
+            ("up", json!({ "type": ["string", "array"] })),
+            ("tip_angle", expr_or_num_schema()),
+            ("cbore_diameter", expr_or_num_schema()),
+            ("cbore_depth", expr_or_num_schema()),
+            ("csink_diameter", expr_or_num_schema()),
+            ("csink_angle", expr_or_num_schema()),
+            ("pitch", expr_or_num_schema()),
+            ("pitch_mm", expr_or_num_schema()),
+            ("thread_pitch", expr_or_num_schema()),
+            ("minor_diameter", expr_or_num_schema()),
+            ("minor_diameter_mm", expr_or_num_schema()),
+            ("far_side_counterbore", json!({ "type": "boolean" })),
+            ("far_side_cbore_diameter", expr_or_num_schema()),
+            ("far_side_counterbore_diameter", expr_or_num_schema()),
+            ("far_side_diameter", expr_or_num_schema()),
+            ("far_side_d", expr_or_num_schema()),
+            ("far_side_cbore_depth", expr_or_num_schema()),
+            ("far_side_counterbore_depth", expr_or_num_schema()),
+            ("far_side_depth", expr_or_num_schema()),
+            ("far_side_countersink", json!({ "type": "boolean" })),
+            ("far_side_csink_diameter", expr_or_num_schema()),
+            ("far_side_countersink_diameter", expr_or_num_schema()),
+            ("far_side_csink_angle", expr_or_num_schema()),
+            ("far_side_countersink_angle", expr_or_num_schema()),
+            ("far_side_angle_deg", expr_or_num_schema()),
+            ("far_side_angle", expr_or_num_schema()),
+        ],
+        &["name"],
+    )
+}
+
+/// Returns the strict JSON Schema for `calibr.feature.fillet`.
+#[must_use]
+pub(crate) fn feature_fillet_input_schema() -> Value {
+    object_schema(
+        &[
+            ("name", json!({ "type": "string" })),
+            ("body_id", json!({ "type": "integer", "minimum": 1 })),
+            ("radius", expr_or_num_schema()),
+            ("r", expr_or_num_schema()),
+            ("edges", json!({ "type": ["string", "array"] })),
+            ("concave_only", json!({ "type": "boolean" })),
+            ("edge_tol", expr_or_num_schema()),
+            ("tolerance", expr_or_num_schema()),
+        ],
+        &["name"],
+    )
+}
+
+/// Validates incoming JSON `params` against a capability's declared JSON Schema `input_schema`.
+///
+/// Supports both flat object schemas and `"oneOf"` discriminated unions (keyed by `"action"`).
+pub(crate) fn validate_params_against_schema(
+    capability_name: &str,
+    params: &Value,
+    input_schema: &Value,
+) -> Result<(), AxpError> {
+    if let Some(one_of) = input_schema.get("oneOf").and_then(Value::as_array) {
+        return validate_one_of_action(capability_name, params, one_of);
+    }
+
+    if input_schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Ok(());
+    }
+    if params.is_null() {
+        let has_required = input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty());
+        if has_required {
+            return Err(AxpError::InvalidParams {
+                reason: format!("capability `{capability_name}` expects a JSON object for params"),
+            });
+        }
+        return Ok(());
+    }
+    let Some(obj) = params.as_object() else {
+        return Err(AxpError::InvalidParams {
+            reason: format!("capability `{capability_name}` expects a JSON object for params"),
+        });
+    };
+
+    validate_object_against_schema(capability_name, obj, input_schema)
+}
+
+fn validate_one_of_action(
+    capability_name: &str,
+    params: &Value,
+    branches: &[Value],
+) -> Result<(), AxpError> {
+    let mut by_action: BTreeMap<&str, &Value> = BTreeMap::new();
+    for branch in branches {
+        if let Some(action_name) = branch
+            .get("properties")
+            .and_then(|p| p.get("action"))
+            .and_then(|a| a.get("enum"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+        {
+            by_action.insert(action_name, branch);
+        }
+    }
+
+    let Some(obj) = params.as_object() else {
+        return Err(AxpError::InvalidParams {
+            reason: format!(
+                "capability `{capability_name}` expects a JSON object with `action` in [{}]",
+                format_valid_actions(&by_action)
+            ),
+        });
+    };
+
+    let Some(action) = obj.get("action").and_then(Value::as_str) else {
+        return Err(AxpError::InvalidParams {
+            reason: format!(
+                "capability `{capability_name}` requires string `action`; valid actions: {}",
+                format_valid_actions(&by_action)
+            ),
+        });
+    };
+
+    let Some(branch_schema) = by_action.get(action).copied() else {
+        return Err(AxpError::InvalidParams {
+            reason: format!(
+                "capability `{capability_name}` received unknown action `{action}`; valid actions: {}",
+                format_valid_actions(&by_action)
+            ),
+        });
+    };
+
+    validate_object_against_schema(capability_name, obj, branch_schema)
+}
+
+fn format_valid_actions(by_action: &BTreeMap<&str, &Value>) -> String {
+    let valid_actions: Vec<&str> = by_action.keys().copied().collect();
+    valid_actions.join(", ")
+}
+
+fn validate_object_against_schema(
+    capability_name: &str,
+    obj: &serde_json::Map<String, Value>,
+    schema: &Value,
+) -> Result<(), AxpError> {
+    let allow_additional = schema
+        .get("additionalProperties")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let props = schema.get("properties").and_then(Value::as_object);
+    if !allow_additional {
+        let mut unknown: Vec<&str> = obj
+            .keys()
+            .filter(|k| props.is_none_or(|p| !p.contains_key(*k)))
+            .map(String::as_str)
+            .collect();
+        unknown.sort_unstable();
+        if !unknown.is_empty() {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` received unknown parameter(s): {}; allowed: [{}]",
+                    unknown.join(", "),
+                    format_allowed_keys(props)
+                ),
+            });
+        }
+    }
+
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for req in required.iter().filter_map(Value::as_str) {
+            if !obj.contains_key(req) {
+                return Err(AxpError::InvalidParams {
+                    reason: format!(
+                        "capability `{capability_name}` missing required parameter `{req}`; allowed: [{}]",
+                        format_allowed_keys(props)
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(props_map) = props {
+        for (key, val) in obj {
+            if let Some(prop_schema) = props_map.get(key) {
+                validate_property_value(capability_name, key, val, prop_schema)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn format_allowed_keys(props: Option<&serde_json::Map<String, Value>>) -> String {
+    let mut allowed_keys: Vec<&str> = props
+        .map(|p| p.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    allowed_keys.sort_unstable();
+    allowed_keys.join(", ")
+}
+
+fn validate_property_value(
+    capability_name: &str,
+    key: &str,
+    val: &Value,
+    prop_schema: &Value,
+) -> Result<(), AxpError> {
+    if let Some(type_val) = prop_schema.get("type") {
+        let matches_type = match type_val {
+            Value::String(t) => value_matches_type(val, t),
+            Value::Array(types) => types
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| value_matches_type(val, t)),
+            _ => true,
+        };
+        if !matches_type {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` parameter `{key}` has invalid type; expected {type_val}"
+                ),
+            });
+        }
+    }
+
+    if val.is_null() {
+        return Ok(());
+    }
+
+    if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array)
+        && !enum_vals.contains(val)
+    {
+        let opts: Vec<String> = enum_vals
+            .iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .collect();
+        return Err(AxpError::InvalidParams {
+            reason: format!(
+                "capability `{capability_name}` parameter `{key}` must be one of [{}]",
+                opts.join(", ")
+            ),
+        });
+    }
+
+    if let Some(arr) = val.as_array() {
+        if let Some(min_items) = prop_schema.get("minItems").and_then(Value::as_u64)
+            && (arr.len() as u64) < min_items
+        {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` parameter `{key}` requires at least {min_items} items"
+                ),
+            });
+        }
+        if let Some(max_items) = prop_schema.get("maxItems").and_then(Value::as_u64)
+            && (arr.len() as u64) > max_items
+        {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` parameter `{key}` allows at most {max_items} items"
+                ),
+            });
+        }
+        if let Some(item_schema) = prop_schema.get("items") {
+            for item in arr {
+                validate_property_value(capability_name, key, item, item_schema)?;
+            }
+        }
+    }
+
+    if let Some(num) = val.as_f64() {
+        if let Some(min) = prop_schema.get("minimum").and_then(Value::as_f64)
+            && num < min
+        {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` parameter `{key}` must be >= {min}"
+                ),
+            });
+        }
+        if let Some(excl_min) = prop_schema.get("exclusiveMinimum").and_then(Value::as_f64)
+            && num <= excl_min
+        {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` parameter `{key}` must be > {excl_min}"
+                ),
+            });
+        }
+        if let Some(max) = prop_schema.get("maximum").and_then(Value::as_f64)
+            && num > max
+        {
+            return Err(AxpError::InvalidParams {
+                reason: format!(
+                    "capability `{capability_name}` parameter `{key}` must be <= {max}"
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn value_matches_type(val: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "string" => val.is_string(),
+        "number" => val.is_number(),
+        "integer" => {
+            val.is_i64()
+                || val.is_u64()
+                || val
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        _ => true,
+    }
+}

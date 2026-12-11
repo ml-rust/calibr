@@ -12,6 +12,7 @@ use crate::activity::StudioAutomationState;
 /// over AXP `calibr.ui.action` and desktop UI controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum StudioAction {
     /// Switches the active workbench tab
     /// (`"part"|"surface"|"sketch"|"assembly"|"drawing"|"sheetmetal"|"sim"|"inspect"|"render"`).

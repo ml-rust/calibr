@@ -21,6 +21,8 @@ mod provider;
 mod review;
 mod sanitize;
 #[cfg(not(target_arch = "wasm32"))]
+mod schema;
+#[cfg(not(target_arch = "wasm32"))]
 mod server;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

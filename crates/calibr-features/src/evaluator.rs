@@ -22,16 +22,16 @@ use crate::checkpoint::{decode_eval_output, encode_eval_output, hash_feature_op}
 use crate::direct_edit::apply_direct_edit;
 use crate::error::FeatureError;
 use crate::kernel::{
-    HistoryRoleKind, KernelSolid, KernelTransform, enrich_step_history, hash_mass_properties,
-    kernel_boolean, kernel_boolean_multi, kernel_boundary_surface, kernel_chamfer,
-    kernel_combine_mass, kernel_cone, kernel_draft, kernel_extrude, kernel_extrude_drafted,
-    kernel_far_side_seat, kernel_fillet, kernel_helix_thread, kernel_hole, kernel_loft_surface,
-    kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism, kernel_revolve,
-    kernel_rib, kernel_shell, kernel_sphere, kernel_surface_extend, kernel_surface_knit,
-    kernel_surface_trim, kernel_sweep_profile_chain_solid, kernel_sweep_surface,
-    kernel_teardrop_hole, kernel_text3d, kernel_thicken, kernel_torus, kernel_variable_fillet,
-    kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section, shift_profile_along_normal,
-    transform_solid,
+    HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap, enrich_step_history,
+    hash_mass_properties, kernel_boolean, kernel_boolean_multi, kernel_boundary_surface,
+    kernel_chamfer, kernel_combine_mass, kernel_cone, kernel_draft, kernel_extrude,
+    kernel_extrude_drafted, kernel_far_side_seat, kernel_fillet, kernel_helix_thread, kernel_hole,
+    kernel_loft_surface, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism,
+    kernel_revolve, kernel_rib, kernel_shell, kernel_sphere, kernel_surface_extend,
+    kernel_surface_knit, kernel_surface_trim, kernel_sweep_profile_chain_solid,
+    kernel_sweep_surface, kernel_teardrop_hole, kernel_text3d, kernel_thicken, kernel_torus,
+    kernel_variable_fillet, kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section,
+    shift_profile_along_normal, transform_solid,
 };
 use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
 use crate::sheet_metal::{
@@ -1164,60 +1164,141 @@ fn eval_group_feature(
         )));
     }
 
-    let mut acc_solid = solid_slots[0].1.solid.clone();
-    let mut acc_history = solid_slots[0].1.history.clone();
+    const GROUP_BBOX_PAD: f64 = 1e-4;
+    struct GroupCluster {
+        body_id: BodyId,
+        solid: KernelSolid,
+        bbox: ([f64; 3], [f64; 3]),
+        history: Vec<EvolutionHistory>,
+    }
+
+    let mut clusters: Vec<GroupCluster> = Vec::with_capacity(solid_slots.len());
     let mut emitted_histories = Vec::new();
     let mut step_counter = origin.step;
 
-    for &(_, s_slot) in &solid_slots[1..] {
-        let (next_solid, mut hist) = kernel_boolean(&acc_solid, &s_slot.solid, BooleanOp::Union)?;
-        let step_origin = OriginFeature::new(origin.feature_id, step_counter);
-        step_counter = step_counter.saturating_add(1);
-        enrich_step_history(
-            Some((&acc_solid, &acc_history)),
-            Some((&s_slot.solid, &s_slot.history)),
-            &next_solid,
-            step_origin,
-            HistoryRoleKind::Boolean,
-            &mut hist,
-        )?;
-        acc_history.push(hist.clone());
-        emitted_histories.push(hist);
-        acc_solid = next_solid;
+    for &(bid, s_slot) in &solid_slots {
+        let mut cur_id = bid;
+        let mut cur_solid = s_slot.solid.clone();
+        let mut cur_bbox = cur_solid.bounding_box()?;
+        let mut cur_history = s_slot.history.clone();
+        let mut merged_into_primary = false;
+
+        let mut next_clusters: Vec<GroupCluster> = Vec::with_capacity(clusters.len() + 1);
+        for (c_idx, cl) in clusters.into_iter().enumerate() {
+            if !bboxes_overlap(cl.bbox, cur_bbox, GROUP_BBOX_PAD) {
+                next_clusters.push(cl);
+                continue;
+            }
+
+            let is_primary_target = !merged_into_primary && (c_idx == 0 || cl.body_id == g.body);
+            let (op_a, hist_a, op_b, hist_b) = if merged_into_primary {
+                (&cur_solid, &cur_history, &cl.solid, &cl.history)
+            } else {
+                (&cl.solid, &cl.history, &cur_solid, &cur_history)
+            };
+
+            let (mut out_solids, mut hist) = kernel_boolean_multi(op_a, op_b, BooleanOp::Union)?;
+            if out_solids.len() == 1 {
+                let merged_solid = out_solids.pop().ok_or_else(|| {
+                    FeatureError::NonManifold("expected single union solid".to_string())
+                })?;
+                let step_origin = OriginFeature::new(origin.feature_id, step_counter);
+                step_counter = step_counter.saturating_add(1);
+                enrich_step_history(
+                    Some((op_a, hist_a.as_slice())),
+                    Some((op_b, hist_b.as_slice())),
+                    &merged_solid,
+                    step_origin,
+                    HistoryRoleKind::Boolean,
+                    &mut hist,
+                )?;
+                let mut combined_hist = hist_a.clone();
+                combined_hist.push(hist.clone());
+                emitted_histories.push(hist);
+
+                if cl.body_id == g.body || (!merged_into_primary && cur_id != g.body) {
+                    cur_id = cl.body_id;
+                }
+                if is_primary_target {
+                    merged_into_primary = true;
+                }
+                cur_solid = merged_solid;
+                cur_bbox = cur_solid.bounding_box()?;
+                cur_history = combined_hist;
+            } else {
+                next_clusters.push(cl);
+            }
+        }
+
+        let cluster = GroupCluster {
+            body_id: cur_id,
+            solid: cur_solid,
+            bbox: cur_bbox,
+            history: cur_history,
+        };
+        if merged_into_primary {
+            next_clusters.insert(0, cluster);
+        } else {
+            next_clusters.push(cluster);
+        }
+        clusters = next_clusters;
     }
 
     for &(_, h_slot) in &hole_slots {
-        let (next_solid, mut hist) =
-            kernel_boolean(&acc_solid, &h_slot.solid, BooleanOp::Difference)?;
-        let step_origin = OriginFeature::new(origin.feature_id, step_counter);
-        step_counter = step_counter.saturating_add(1);
-        enrich_step_history(
-            Some((&acc_solid, &acc_history)),
-            Some((&h_slot.solid, &h_slot.history)),
-            &next_solid,
-            step_origin,
-            HistoryRoleKind::Boolean,
-            &mut hist,
-        )?;
-        acc_history.push(hist.clone());
-        emitted_histories.push(hist);
-        acc_solid = next_solid;
+        let h_bbox = h_slot.solid.bounding_box()?;
+        for cl in &mut clusters {
+            if !bboxes_overlap(cl.bbox, h_bbox, GROUP_BBOX_PAD) {
+                continue;
+            }
+            let (next_solid, mut hist) =
+                kernel_boolean(&cl.solid, &h_slot.solid, BooleanOp::Difference)?;
+            let step_origin = OriginFeature::new(origin.feature_id, step_counter);
+            step_counter = step_counter.saturating_add(1);
+            enrich_step_history(
+                Some((&cl.solid, &cl.history)),
+                Some((&h_slot.solid, &h_slot.history)),
+                &next_solid,
+                step_origin,
+                HistoryRoleKind::Boolean,
+                &mut hist,
+            )?;
+            cl.history.push(hist.clone());
+            emitted_histories.push(hist);
+            cl.solid = next_solid;
+            cl.bbox = cl.solid.bounding_box()?;
+        }
+    }
+
+    let primary_idx = clusters
+        .iter()
+        .position(|cl| cl.body_id == g.body)
+        .unwrap_or(0);
+    let group_name = (!g.name.trim().is_empty()).then(|| g.name.clone());
+    let mut updated_bodies = Vec::with_capacity(clusters.len());
+    let mut kept_ids = BTreeSet::new();
+    for (idx, cl) in clusters.into_iter().enumerate() {
+        let (id, name) = if idx == primary_idx {
+            (g.body, group_name.clone())
+        } else {
+            (cl.body_id, None)
+        };
+        kept_ids.insert(id);
+        updated_bodies.push(UpdatedBody {
+            id,
+            name,
+            role: Some(BodyRole::Solid),
+            solid: cl.solid,
+            history: cl.history,
+        });
     }
 
     let removed_bodies: Vec<BodyId> = ordered_ids
         .into_iter()
-        .filter(|&bid| bid != g.body)
+        .filter(|bid| !kept_ids.contains(bid))
         .collect();
-    let group_name = (!g.name.trim().is_empty()).then(|| g.name.clone());
 
     Ok(EvalOutput {
-        updated_bodies: vec![UpdatedBody {
-            id: g.body,
-            name: group_name,
-            role: Some(BodyRole::Solid),
-            solid: acc_solid,
-            history: acc_history,
-        }],
+        updated_bodies,
         removed_bodies,
         emitted_histories,
         ..EvalOutput::empty(fid)
@@ -4615,6 +4696,165 @@ mod tests {
             (b2.mass.volume - expected_poly_vol).abs() / expected_poly_vol < 0.01,
             "expected polygonal-hole extrude volume ~{expected_poly_vol:.2} mm^3, got {:.2}",
             b2.mass.volume
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn group_union_on_flush_coaxial_bracket_and_disjoint_bolts_succeeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "param flange_w = 64 mm\n",
+            "param span_y = 42 mm\n",
+            "param web_h = 46 mm\n",
+            "param wall = 12 mm\n",
+            "body 1 \"Machined Bracket\"\n",
+            "body 2 \"Bearing Clamp\"\n",
+            "body 3 \"M6 Bolt A\"\n",
+            "body 4 \"M6 Bolt B\"\n",
+            "feature 1 extrude \"L-Flange Base\" body=1 {\n",
+            "    plane = xz\n",
+            "    points = [[0 mm, 0 mm], [64 mm, 0 mm], [64 mm, 12 mm], [14 mm, 12 mm], [14 mm, 46 mm], [0 mm, 46 mm]]\n",
+            "    distance = span_y\n",
+            "    symmetric = true\n",
+            "}\n",
+            "feature 2 hole \"Clamp Mount A\" body=1 deps=1 {\n",
+            "    entry_point = [46 mm, -11 mm, 12 mm]\n",
+            "    direction = -z\n",
+            "    diameter = 6.5 mm\n",
+            "    cbore_diameter = 11 mm\n",
+            "    cbore_depth = 4 mm\n",
+            "    depth = through\n",
+            "}\n",
+            "feature 3 hole \"Clamp Mount B\" body=1 deps=2 {\n",
+            "    entry_point = [46 mm, 11 mm, 12 mm]\n",
+            "    direction = -z\n",
+            "    diameter = 6.5 mm\n",
+            "    cbore_diameter = 11 mm\n",
+            "    cbore_depth = 4 mm\n",
+            "    depth = through\n",
+            "}\n",
+            "feature 4 hole \"Shaft Bore\" body=1 deps=3 {\n",
+            "    entry_point = [14 mm, 0 mm, 30 mm]\n",
+            "    direction = -x\n",
+            "    diameter = 14 mm\n",
+            "    depth = through\n",
+            "}\n",
+            "feature 5 fillet \"Corner Rounds\" body=1 deps=4 {\n",
+            "    radius = 4 mm\n",
+            "    edges = near:[64 mm, -21 mm, 6 mm] | [64 mm, 21 mm, 6 mm]\n",
+            "    edge_tol = 2 mm\n",
+            "}\n",
+            "feature 6 cylinder \"Clamp Housing\" body=2 {\n",
+            "    plane = yz@14 mm\n",
+            "    center = [0 mm, 30 mm]\n",
+            "    radius = 12 mm\n",
+            "    height = 24 mm\n",
+            "}\n",
+            "feature 7 hole \"Bearing Bore\" body=2 deps=6 {\n",
+            "    entry_point = [38 mm, 0 mm, 30 mm]\n",
+            "    direction = -x\n",
+            "    diameter = 14 mm\n",
+            "    depth = through\n",
+            "}\n",
+            "feature 8 cylinder \"Fastener M6-A\" body=3 {\n",
+            "    plane = xy@4 mm\n",
+            "    center = [46 mm, -11 mm]\n",
+            "    radius = 3.2 mm\n",
+            "    height = 12 mm\n",
+            "}\n",
+            "feature 9 cylinder \"Fastener M6-B\" body=4 {\n",
+            "    plane = xy@4 mm\n",
+            "    center = [46 mm, 11 mm]\n",
+            "    radius = 3.2 mm\n",
+            "    height = 12 mm\n",
+            "}\n",
+        );
+
+        let base_doc = CstDocument::parse(base_src)?;
+        let base_eval = evaluate_document(
+            &base_doc,
+            None,
+            &BTreeMap::new(),
+            &EvaluatorConfig::default(),
+        )?;
+        let v1 = base_eval
+            .bodies
+            .get(&BodyId(1))
+            .ok_or("missing body 1")?
+            .mass
+            .volume;
+        let v2 = base_eval
+            .bodies
+            .get(&BodyId(2))
+            .ok_or("missing body 2")?
+            .mass
+            .volume;
+        let v3 = base_eval
+            .bodies
+            .get(&BodyId(3))
+            .ok_or("missing body 3")?
+            .mass
+            .volume;
+        let v4 = base_eval
+            .bodies
+            .get(&BodyId(4))
+            .ok_or("missing body 4")?
+            .mass
+            .volume;
+
+        // 1. Flush coplanar + coaxial union of Body 1 and Body 2 merges into 1 watertight solid.
+        let pair_src = format!(
+            "{base_src}feature 10 group \"Flush Union\" body=1 deps=5,7 {{\n    target_bodies = [1, 2]\n}}\n"
+        );
+        let pair_doc = CstDocument::parse(&pair_src)?;
+        let pair_eval = evaluate_document(
+            &pair_doc,
+            None,
+            &BTreeMap::new(),
+            &EvaluatorConfig::default(),
+        )?;
+        assert!(!pair_eval.bodies.contains_key(&BodyId(2)));
+        let merged = pair_eval
+            .bodies
+            .get(&BodyId(1))
+            .ok_or("missing merged body 1")?;
+        merged.solid.validate()?;
+        let expected_pair_vol = v1 + v2;
+        assert!(
+            (merged.mass.volume - expected_pair_vol).abs() / expected_pair_vol < 1e-3,
+            "expected merged volume ~{expected_pair_vol:.2} mm^3, got {:.2}",
+            merged.mass.volume
+        );
+
+        // 2. Grouping all 4 bodies merges touching Body 1 + Body 2 and preserves disjoint bolts.
+        let all_src = format!(
+            "{base_src}feature 10 group \"Group All\" body=1 deps=1,2,3,4,5,6,7,8,9 {{\n    target_bodies = [1, 2, 3, 4]\n}}\n"
+        );
+        let all_doc = CstDocument::parse(&all_src)?;
+        let all_eval = evaluate_document(
+            &all_doc,
+            None,
+            &BTreeMap::new(),
+            &EvaluatorConfig::default(),
+        )?;
+        assert_eq!(all_eval.bodies.len(), 3);
+        assert!(all_eval.bodies.contains_key(&BodyId(1)));
+        assert!(!all_eval.bodies.contains_key(&BodyId(2)));
+        assert!(all_eval.bodies.contains_key(&BodyId(3)));
+        assert!(all_eval.bodies.contains_key(&BodyId(4)));
+        let mut total_vol = 0.0;
+        for body in all_eval.bodies.values() {
+            body.solid.validate()?;
+            total_vol += body.mass.volume;
+        }
+        let expected_all_vol = v1 + v2 + v3 + v4;
+        assert!(
+            (total_vol - expected_all_vol).abs() / expected_all_vol < 1e-3,
+            "expected total volume ~{expected_all_vol:.2} mm^3, got {total_vol:.2}"
         );
         Ok(())
     }

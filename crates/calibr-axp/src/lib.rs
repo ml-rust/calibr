@@ -24,6 +24,8 @@ mod sanitize;
 mod schema;
 #[cfg(not(target_arch = "wasm32"))]
 mod server;
+#[cfg(not(target_arch = "wasm32"))]
+mod state_provider;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,11 +45,12 @@ pub use controller::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use engine::{
     ActiveViewSnapshot, CadSessionEngine, CameraCommand, CommandHistory, CommitOutcome,
-    DryRunPreview, ExportSummary, FeaSummary, HistoryEntry, STATE_URI_DOCUMENT_CST,
-    STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE,
-    STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS,
-    STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA,
-    STATE_URI_WORKSPACE_FILES, SelectionSummary, SolverStatus,
+    DEFAULT_DOC_SNAPSHOT_MAX_BYTES, DEFAULT_UNDO_CAPACITY, DryRunPreview, ExportSummary,
+    FeaSummary, HistoryEntry, LiveEngineSync, STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
+    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
+    SelectionSummary, SolverStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use error::CalibrAxpError;

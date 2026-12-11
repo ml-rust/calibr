@@ -1978,3 +1978,265 @@ fn rkyv_session_persistence_roundtrip_and_corrupt_magic_rejection() -> TestResul
 
     Ok(())
 }
+
+#[tokio::test]
+async fn lazy_state_provider_lists_and_notifies_targeted_uris_only() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let listed = host.list_state(&sid, None)?;
+    for uri in [
+        STATE_URI_PROJECT_SUMMARY,
+        STATE_URI_SELECTION_ACTIVE,
+        STATE_URI_FEATURES_TIMELINE,
+        STATE_URI_SKETCH_DIAGNOSTICS,
+        STATE_URI_DRAWING_REVIEW,
+        STATE_URI_SOLVER_STATUS,
+        STATE_URI_VIEWPORT_CAMERA,
+        STATE_URI_DOCUMENT_HISTORY,
+        STATE_URI_WORKSPACE_FILES,
+        STATE_URI_DOCUMENT_CST,
+    ] {
+        assert!(
+            listed.entries.iter().any(|e| e.uri == uri),
+            "missing lazy URI `{uri}` in list_state"
+        );
+    }
+
+    let mut stream = host.runtime().state().subscribe(None, 1);
+    let initial_evt = tokio::time::timeout(Duration::from_millis(200), stream.next())
+        .await?
+        .ok_or("expected initial workspace/files event from open_ai_session")?;
+    assert_eq!(initial_evt.uri, STATE_URI_WORKSPACE_FILES);
+
+    // Camera/view update notifies ONLY state://viewport/camera.
+    host.set_active_view(ActiveViewSnapshot {
+        view_label: "Front".to_owned(),
+        ..ActiveViewSnapshot::default()
+    })
+    .await;
+
+    let cam_evt = tokio::time::timeout(Duration::from_millis(200), stream.next())
+        .await?
+        .ok_or("expected viewport/camera change event")?;
+    assert_eq!(cam_evt.uri, STATE_URI_VIEWPORT_CAMERA);
+    assert_eq!(cam_evt.revision, 2);
+
+    let extra = tokio::time::timeout(Duration::from_millis(40), stream.next()).await;
+    assert!(
+        extra.is_err(),
+        "set_active_view must not emit events for unrelated URIs, got {extra:?}"
+    );
+
+    // On-demand read materializes fresh document/cst, project/summary, and workspace/files.
+    let batch = host.read_state(
+        &sid,
+        &[
+            STATE_URI_DOCUMENT_CST.to_owned(),
+            STATE_URI_PROJECT_SUMMARY.to_owned(),
+            STATE_URI_WORKSPACE_FILES.to_owned(),
+            STATE_URI_VIEWPORT_CAMERA.to_owned(),
+        ],
+    )?;
+    let cst_entry = batch
+        .entries
+        .get(STATE_URI_DOCUMENT_CST)
+        .ok_or("missing document/cst")?;
+    assert_eq!(
+        cst_entry.value.as_str(),
+        Some(host.current_cst_source().await.as_str())
+    );
+    let summary_entry = batch
+        .entries
+        .get(STATE_URI_PROJECT_SUMMARY)
+        .ok_or("missing project/summary")?;
+    assert_eq!(summary_entry.value["revision"], json!(0));
+    let ws_entry = batch
+        .entries
+        .get(STATE_URI_WORKSPACE_FILES)
+        .ok_or("missing workspace/files")?;
+    assert_eq!(
+        ws_entry.value["root"].as_str(),
+        Some(dir.path().to_string_lossy().as_ref())
+    );
+    let cam_entry = batch
+        .entries
+        .get(STATE_URI_VIEWPORT_CAMERA)
+        .ok_or("missing viewport/camera")?;
+    assert_eq!(cam_entry.value["view_label"], json!("Front"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn doc_snapshots_and_history_enforce_count_byte_and_redo_eviction() -> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let engine = host.engine();
+
+    // 1. Orphaned redo token eviction: apply_cst -> undo -> commit_patch must evict redo snapshot.
+    let _ = engine.apply_cst(SAMPLE_HOLE_DOC, false, None).await?;
+    let (snap_count, snap_bytes, _) = engine.snapshot_stats_for_test();
+    assert_eq!(snap_count, 1);
+    assert!(snap_bytes > 0);
+
+    let _ = engine.undo(false, None).await?;
+    let _ = engine
+        .commit_patch(
+            calibr::model::CstPatch::single(calibr::model::PatchOp::UpsertParam {
+                name: "h".to_owned(),
+                expr: "18 mm".to_owned(),
+            }),
+            "overwrite redo",
+            None,
+        )
+        .await?;
+    let (after_commit_snaps, after_commit_bytes, _) = engine.snapshot_stats_for_test();
+    assert_eq!(
+        after_commit_snaps, 0,
+        "orphaned redo snapshot must be evicted when redo stack clears"
+    );
+    assert_eq!(after_commit_bytes, 0);
+
+    // 2. Undo count cap (max_undo_entries = 2).
+    let _ = engine.reset_document().await?;
+    engine.set_history_limits_for_test(2, 64 * 1024 * 1024);
+    let _ = engine.apply_cst(SAMPLE_BOX_DOC, false, None).await?;
+    let _ = engine.apply_cst(SAMPLE_HOLE_DOC, false, None).await?;
+    let _ = engine.apply_cst(SAMPLE_BOX_DOC, false, None).await?;
+    let (undo_len, redo_len) = engine.history_depths_for_test();
+    assert_eq!(undo_len, 2);
+    assert_eq!(redo_len, 0);
+    let (count_capped_snaps, _, tokens) = engine.snapshot_stats_for_test();
+    assert_eq!(count_capped_snaps, 2);
+    assert!(
+        !tokens.iter().any(|t| t == "undo_2"),
+        "oldest undo token must be evicted from doc_snapshots: {tokens:?}"
+    );
+
+    // 3. Snapshot byte budget cap (keep at least 1 entry even when tight).
+    let _ = engine.reset_document().await?;
+    let single_doc_bytes = CstDocument::parse(SAMPLE_HOLE_DOC)?
+        .to_canonical_text()
+        .len();
+    let tight_budget = single_doc_bytes + 10;
+    engine.set_history_limits_for_test(128, tight_budget);
+    let _ = engine.apply_cst(SAMPLE_HOLE_DOC, false, None).await?;
+    let _ = engine.apply_cst(SAMPLE_BOX_DOC, false, None).await?;
+    let _ = engine.apply_cst(SAMPLE_HOLE_DOC, false, None).await?;
+    let (byte_capped_snaps, total_bytes, _) = engine.snapshot_stats_for_test();
+    assert_eq!(byte_capped_snaps, 1);
+    assert!(total_bytes <= tight_budget);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_engine_sync_skips_redundant_updates_and_preserves_revision_on_camera_only()
+-> TestResult {
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let doc_hash = doc.content_hash();
+    let eval = calibr::features::evaluate_document(
+        &doc,
+        None,
+        &BTreeMap::new(),
+        &calibr::features::EvaluatorConfig::default(),
+    )?;
+    let (controller, _rx) = LiveStudioController::channel();
+    let host = CalibrAxpHost::from_live_state(
+        doc.clone(),
+        Some(Arc::new(eval.clone())),
+        None,
+        controller,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    let mut sync = LiveEngineSync {
+        doc: doc.clone(),
+        evaluation: Some(Arc::new(eval)),
+        sketches: BTreeMap::new(),
+        drawing_sheet: None,
+        active_view: ActiveViewSnapshot::default(),
+        selection_summary: SelectionSummary::default(),
+        undo_depth: 3,
+        redo_depth: 1,
+        doc_hash,
+        eval_revision: 1,
+        scene_revision: 1,
+    };
+
+    assert!(host.engine().sync_from_live_state(sync.clone()));
+    // Identical stamp must short-circuit in O(1).
+    assert!(!host.engine().sync_from_live_state(sync.clone()));
+
+    let rev_before = host.engine().revision().await;
+    let mut stream = host.runtime().state().subscribe(None, 1);
+    while tokio::time::timeout(Duration::from_millis(15), stream.next())
+        .await
+        .is_ok()
+    {}
+
+    // Camera-only change does not bump model revision and notifies only viewport/camera.
+    sync.scene_revision = 2;
+    sync.active_view = ActiveViewSnapshot {
+        view_label: "Top".to_owned(),
+        ..ActiveViewSnapshot::default()
+    };
+    assert!(host.engine().sync_from_live_state(sync.clone()));
+    assert_eq!(host.engine().revision().await, rev_before);
+
+    let cam_evt = tokio::time::timeout(Duration::from_millis(200), stream.next())
+        .await?
+        .ok_or("expected viewport/camera notification on camera-only sync")?;
+    assert_eq!(cam_evt.uri, STATE_URI_VIEWPORT_CAMERA);
+    let extra = tokio::time::timeout(Duration::from_millis(30), stream.next()).await;
+    assert!(extra.is_err(), "camera-only sync notified unexpected URI");
+
+    // Document change bumps revision, notifies document/cst, and updates document/history depths.
+    let hole_doc = CstDocument::parse(SAMPLE_HOLE_DOC)?;
+    sync.doc_hash = hole_doc.content_hash();
+    sync.doc = hole_doc;
+    sync.evaluation = None;
+    sync.eval_revision = 2;
+    sync.scene_revision = 3;
+    sync.undo_depth = 4;
+    sync.redo_depth = 0;
+    assert!(host.engine().sync_from_live_state(sync));
+    assert_eq!(host.engine().revision().await, rev_before + 1);
+
+    let mut seen = BTreeSet::new();
+    while let Ok(Some(evt)) = tokio::time::timeout(Duration::from_millis(30), stream.next()).await {
+        seen.insert(evt.uri);
+    }
+    assert!(seen.contains(STATE_URI_DOCUMENT_CST));
+    assert!(seen.contains(STATE_URI_DOCUMENT_HISTORY));
+
+    let batch = host.read_state(
+        &sid,
+        &[
+            STATE_URI_DOCUMENT_CST.to_owned(),
+            STATE_URI_DOCUMENT_HISTORY.to_owned(),
+        ],
+    )?;
+    let cst_val = batch
+        .entries
+        .get(STATE_URI_DOCUMENT_CST)
+        .and_then(|e| e.value.as_str())
+        .ok_or("missing document/cst")?;
+    assert!(cst_val.contains("MountingBore"));
+    let hist_val = batch
+        .entries
+        .get(STATE_URI_DOCUMENT_HISTORY)
+        .ok_or("missing document/history")?;
+    assert_eq!(hist_val.value["undo_depth"], json!(4));
+    assert_eq!(hist_val.value["redo_depth"], json!(0));
+
+    Ok(())
+}

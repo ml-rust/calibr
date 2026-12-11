@@ -117,11 +117,38 @@ pub fn diff_documents(
     let new_sketches = extract_document_sketches(new_doc, config_id)?;
     let old_eval = evaluate_document(old_doc, config_id, &old_sketches, cfg)?;
     let new_eval = evaluate_document(new_doc, config_id, &new_sketches, cfg)?;
+    diff_evaluations(old_doc, Some(&old_eval), new_doc, &new_eval)
+}
+
+/// Computes parametric and 3D [`ModelDiff`] from pre-evaluated B-Rep states without re-evaluating.
+///
+/// Uses an empty baseline evaluation when `old_eval` is `None`.
+pub fn diff_evaluations(
+    old_doc: &CstDocument,
+    old_eval: Option<&PartEvaluation>,
+    new_doc: &CstDocument,
+    new_eval: &PartEvaluation,
+) -> Result<ModelDiff, AiError> {
+    let fallback;
+    let old_ev = match old_eval {
+        Some(ev) => ev,
+        None => {
+            fallback = empty_part_evaluation(old_doc);
+            &fallback
+        }
+    };
 
     let params = diff_params(old_doc, new_doc);
     let features = diff_features(old_doc, new_doc);
-    let density_mm = cfg.density_kg_m3 * KG_M3_TO_KG_MM3;
-    let bodies = diff_bodies(&old_eval, &new_eval, density_mm)?;
+    let density_mm = new_eval
+        .bodies
+        .values()
+        .find(|b| b.mass.volume > 0.0 && b.mass.mass > 0.0)
+        .map_or(
+            EvaluatorConfig::default().density_kg_m3 * KG_M3_TO_KG_MM3,
+            |b| b.mass.mass / b.mass.volume,
+        );
+    let bodies = diff_bodies(old_ev, new_eval, density_mm)?;
 
     let mut added_features = 0usize;
     let mut removed_features = 0usize;
@@ -135,9 +162,9 @@ pub fn diff_documents(
         }
     }
 
-    let old_vol = old_eval.combined_mass.as_ref().map_or(0.0, |m| m.volume);
+    let old_vol = old_ev.combined_mass.as_ref().map_or(0.0, |m| m.volume);
     let new_vol = new_eval.combined_mass.as_ref().map_or(0.0, |m| m.volume);
-    let old_mass = old_eval.combined_mass.as_ref().map_or(0.0, |m| m.mass);
+    let old_mass = old_ev.combined_mass.as_ref().map_or(0.0, |m| m.mass);
     let new_mass = new_eval.combined_mass.as_ref().map_or(0.0, |m| m.mass);
 
     let summary = DiffSummary {
@@ -156,6 +183,23 @@ pub fn diff_documents(
         features,
         bodies,
     })
+}
+
+fn empty_part_evaluation(doc: &CstDocument) -> PartEvaluation {
+    let hash = doc.content_hash();
+    PartEvaluation {
+        doc_hash: hash,
+        active_config: None,
+        bodies: BTreeMap::new(),
+        combined_mass: None,
+        datum_planes: BTreeMap::new(),
+        datum_axes: BTreeMap::new(),
+        datum_points: BTreeMap::new(),
+        flat_patterns: BTreeMap::new(),
+        feature_histories: BTreeMap::new(),
+        skipped_features: BTreeSet::new(),
+        digest: hash,
+    }
 }
 
 /// Applies `patch` non-destructively to a staged clone of `doc` and returns the exact 3D [`ModelDiff`]

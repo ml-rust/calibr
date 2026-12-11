@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use cadr::brep::TessellationLod;
 use cadr::hlr::HlrConfig;
-use calibr::ai::diff_documents;
+use calibr::ai::diff_evaluations;
 use calibr::assembly::{
     AssemblyScene, ComponentDef, ComponentId, InstanceId, InstanceNode, InterferenceConfig,
     MateFrame, MateId, MateKind, MateSolverConfig, MateSpec, PartMetadata as AssemblyPartMetadata,
@@ -40,11 +41,14 @@ use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use serde_json::{Value, json};
 
 use crate::engine::{
-    CadSessionEngine, HistoryEntry, StoredMate, build_document_history_value, build_snapshots,
-    check_expected_revision, diff_against_empty_base, extract_inline_sketches, publish_snapshots,
-    scan_workspace_cad_files,
+    CadSessionEngine, HistoryEntry, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
+    STATE_URI_PROJECT_SUMMARY, STATE_URI_WORKSPACE_FILES, StoredMate, check_expected_revision,
+    extract_inline_sketches,
 };
 use crate::error::CalibrAxpError;
+use crate::state_provider::{
+    DOC_MUTATION_URIS, build_document_history_from_parts, scan_workspace_cad_files,
+};
 
 fn resolve_solid_material_alias(raw: &str) -> String {
     let key = raw.trim().to_ascii_lowercase();
@@ -285,11 +289,12 @@ impl CadSessionEngine {
         expected_revision: Option<u64>,
     ) -> Result<Value, CalibrAxpError> {
         let parsed_doc = CstDocument::parse(cst)?;
-        let (base_doc, base_revision, active_config, config) = {
-            let guard = self.inner.lock().await;
+        let (base_doc, base_eval, base_revision, active_config, config) = {
+            let guard = self.read_inner();
             check_expected_revision(expected_revision, guard.revision)?;
             (
                 guard.doc.clone(),
+                guard.evaluation.clone(),
                 guard.revision,
                 guard.active_config,
                 guard.config,
@@ -300,16 +305,7 @@ impl CadSessionEngine {
             tokio::task::spawn_blocking(move || -> Result<_, CalibrAxpError> {
                 let inline = extract_inline_sketches(&parsed_doc, active_config);
                 let eval = evaluate_document(&parsed_doc, active_config, &inline, &config)?;
-                let diff = match diff_documents(&base_doc, &parsed_doc, active_config, &config) {
-                    Ok(d) => d,
-                    Err(_) => diff_against_empty_base(
-                        &base_doc,
-                        &parsed_doc,
-                        &eval,
-                        active_config,
-                        &config,
-                    )?,
-                };
+                let diff = diff_evaluations(&base_doc, base_eval.as_deref(), &parsed_doc, &eval)?;
                 Ok((parsed_doc, inline, eval, diff))
             })
             .await
@@ -333,8 +329,8 @@ impl CadSessionEngine {
             }));
         }
 
-        let (result, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (result, changes) = {
+            let mut guard = self.write_inner();
             if guard.revision != base_revision {
                 return Err(CalibrAxpError::RevisionConflict {
                     expected: expected_revision.unwrap_or(base_revision),
@@ -346,19 +342,26 @@ impl CadSessionEngine {
             guard.next_undo_seq = guard.next_undo_seq.saturating_add(1);
             let undo_token = format!("undo_{seq}");
             let previous_doc = std::mem::replace(&mut guard.doc, staged_doc);
-            guard.doc_snapshots.insert(undo_token.clone(), previous_doc);
             guard.sketches = new_sketches;
             guard.solver_status.rebuild_ok = true;
             guard.solver_status.last_error = None;
             guard.solver_status.body_count = body_count;
-            guard.evaluation = Some(new_eval);
+            guard.evaluation = Some(Arc::new(new_eval));
             guard.revision = new_revision;
-            guard.history.push(HistoryEntry {
-                undo_token: undo_token.clone(),
-                summary: format!("apply full CST ({feature_count} features, {body_count} bodies)"),
-                inverse_patch: CstPatch::new(Vec::new()),
-                revision: new_revision,
-            });
+            guard.live_undo_depth = None;
+            guard.live_redo_depth = None;
+            guard.last_live_sync_stamp = None;
+            guard.push_history_entry(
+                HistoryEntry {
+                    undo_token: undo_token.clone(),
+                    summary: format!(
+                        "apply full CST ({feature_count} features, {body_count} bodies)"
+                    ),
+                    inverse_patch: CstPatch::new(Vec::new()),
+                    revision: new_revision,
+                },
+                Some(previous_doc),
+            );
             let rev_tag = Self::format_revision(new_revision);
             let val = json!({
                 "dry_run": false,
@@ -371,21 +374,39 @@ impl CadSessionEngine {
                 "volume_delta_mm3": volume_delta_mm3,
                 "diff": diff,
             });
-            let snaps = build_snapshots(&guard);
-            (val, snaps)
+            let changes = guard.uri_revs.bump_many(DOC_MUTATION_URIS);
+            (val, changes)
         };
 
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok(result)
     }
 
     /// Returns the full document feature tree, parameter table, active item metadata,
     /// and undo/redo stack depth.
     pub async fn document_history(&self) -> Value {
-        let guard = self.inner.lock().await;
-        build_document_history_value(&guard)
+        let (doc, evaluation, body_materials, selection_summary, revision, undo_depth, redo_depth) = {
+            let guard = self.read_inner();
+            (
+                guard.doc.clone(),
+                guard.evaluation.clone(),
+                guard.body_materials.clone(),
+                guard.selection_summary.clone(),
+                guard.revision,
+                guard.effective_undo_depth(),
+                guard.effective_redo_depth(),
+            )
+        };
+        build_document_history_from_parts(
+            &doc,
+            evaluation.as_deref(),
+            &body_materials,
+            &selection_summary,
+            revision,
+            undo_depth,
+            redo_depth,
+        )
     }
-
     /// Lists available `matlr` solid presets when `preset` is `"list"`, or assigns a
     /// `matlr` solid material preset to the target body and recalculates body mass.
     pub async fn assign_material(
@@ -442,8 +463,8 @@ impl CadSessionEngine {
             PlasticLaw::DruckerPrager { cohesion_pa, .. } => cohesion_pa / 1e6,
         });
 
-        let (result, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (result, changes) = {
+            let mut guard = self.write_inner();
             let target_bid = body_id.or_else(|| {
                 guard
                     .evaluation
@@ -456,7 +477,8 @@ impl CadSessionEngine {
             let mut updated_mass_kg = 0.0_f64;
             if let Some(bid) = target_bid {
                 guard.body_materials.insert(bid, mat.id.as_str().to_owned());
-                if let Some(eval) = guard.evaluation.as_mut() {
+                if let Some(eval_arc) = guard.evaluation.as_mut() {
+                    let eval = Arc::make_mut(eval_arc);
                     if let Some(body) = eval.bodies.get_mut(&BodyId(bid)) {
                         body.mass.mass = body.mass.volume * 1e-9 * mat.density_kg_m3;
                         updated_mass_kg = body.mass.mass;
@@ -485,11 +507,13 @@ impl CadSessionEngine {
                 "revision": new_revision,
                 "revision_tag": rev_tag,
             });
-            let snaps = build_snapshots(&guard);
-            (val, snaps)
+            let changes = guard
+                .uri_revs
+                .bump_many(&[STATE_URI_PROJECT_SUMMARY, STATE_URI_DOCUMENT_HISTORY]);
+            (val, changes)
         };
 
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok(result)
     }
 
@@ -518,7 +542,7 @@ impl CadSessionEngine {
         };
 
         let (eval, body_materials, density, mut mates) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             (
                 guard.evaluation.clone(),
                 guard.body_materials.clone(),
@@ -531,7 +555,7 @@ impl CadSessionEngine {
 
         let report = tokio::task::spawn_blocking(move || -> Result<_, CalibrAxpError> {
             let (mut scene, _map) =
-                build_assembly_scene_from_eval(eval.as_ref(), &body_materials, density, &mates)?;
+                build_assembly_scene_from_eval(eval.as_deref(), &body_materials, density, &mates)?;
             let device = CpuDevice::new();
             let client = CpuClient::new(device);
             let solve_report = solve_assembly::<CpuRuntime>(
@@ -545,16 +569,17 @@ impl CadSessionEngine {
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let (new_revision, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (new_revision, changes) = {
+            let mut guard = self.write_inner();
             guard.assembly_mates.push(new_mate);
             let next_rev = guard.revision.saturating_add(1);
             guard.revision = next_rev;
-            let snaps = build_snapshots(&guard);
-            (next_rev, snaps)
+            let changes = guard
+                .uri_revs
+                .bump_many(&[STATE_URI_PROJECT_SUMMARY, STATE_URI_DOCUMENT_HISTORY]);
+            (next_rev, changes)
         };
-        publish_snapshots(&self.state_store, snapshots);
-
+        self.notify_uris(&changes);
         Ok(json!({
             "part_a": part_a.trim(),
             "part_b": part_b.trim(),
@@ -576,7 +601,7 @@ impl CadSessionEngine {
     /// evaluated bodies in the active document.
     pub async fn assembly_interference(&self) -> Result<Value, CalibrAxpError> {
         let (eval, body_materials, density, mates) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             (
                 guard.evaluation.clone(),
                 guard.body_materials.clone(),
@@ -588,7 +613,7 @@ impl CadSessionEngine {
         let body_count = eval.as_ref().map_or(0, |e| e.bodies.len());
         let report = tokio::task::spawn_blocking(move || -> Result<_, CalibrAxpError> {
             let (mut scene, _map) =
-                build_assembly_scene_from_eval(eval.as_ref(), &body_materials, density, &mates)?;
+                build_assembly_scene_from_eval(eval.as_deref(), &body_materials, density, &mates)?;
             if !scene.mates.is_empty() {
                 let device = CpuDevice::new();
                 let client = CpuClient::new(device);
@@ -669,10 +694,10 @@ impl CadSessionEngine {
             .clone();
 
         let eval = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             guard.evaluation.clone()
         };
-        let (bmin, bmax) = active_model_bounds_mm(eval.as_ref());
+        let (bmin, bmax) = active_model_bounds_mm(eval.as_deref());
         let span_x_m = ((bmax[0] - bmin[0]).abs() / 1000.0).max(0.01);
         let span_y_m = ((bmax[1] - bmin[1]).abs() / 1000.0).max(0.01);
         let span_z_m = ((bmax[2] - bmin[2]).abs() / 1000.0).max(0.005);
@@ -816,7 +841,7 @@ impl CadSessionEngine {
         }
 
         let eval = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             guard.evaluation.clone().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available for MBD simulation".to_owned(),
@@ -922,7 +947,7 @@ impl CadSessionEngine {
         output_path: Option<&Path>,
     ) -> Result<Value, CalibrAxpError> {
         let (body_state, material_label) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             let eval = guard.evaluation.as_ref().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available for drawing generation".to_owned(),
@@ -1059,16 +1084,19 @@ impl CadSessionEngine {
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let (new_revision, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (new_revision, changes) = {
+            let mut guard = self.write_inner();
             guard.drawing_sheet = Some(sheet);
             let next_rev = guard.revision.saturating_add(1);
             guard.revision = next_rev;
-            let snaps = build_snapshots(&guard);
-            (next_rev, snaps)
+            let changes = guard.uri_revs.bump_many(&[
+                STATE_URI_PROJECT_SUMMARY,
+                STATE_URI_DRAWING_REVIEW,
+                STATE_URI_DOCUMENT_HISTORY,
+            ]);
+            (next_rev, changes)
         };
-        publish_snapshots(&self.state_store, snapshots);
-
+        self.notify_uris(&changes);
         Ok(json!({
             "title": title.unwrap_or("Drawing"),
             "format": format.unwrap_or("svg").trim().to_ascii_lowercase(),
@@ -1110,7 +1138,7 @@ impl CadSessionEngine {
         }
 
         let body_state = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             let eval = guard.evaluation.as_ref().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available for CAM generation".to_owned(),
@@ -1482,12 +1510,12 @@ impl CadSessionEngine {
                 .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?;
 
         if subdir.is_none() {
-            let snapshots = {
-                let mut guard = self.inner.lock().await;
+            let changes = {
+                let mut guard = self.write_inner();
                 guard.workspace_root = Some(workspace_root.to_path_buf());
-                build_snapshots(&guard)
+                guard.uri_revs.bump_many(&[STATE_URI_WORKSPACE_FILES])
             };
-            publish_snapshots(&self.state_store, snapshots);
+            self.notify_uris(&changes);
         }
 
         Ok(listing)

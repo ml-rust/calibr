@@ -2,15 +2,14 @@
 //! dry-run patch previews, single-transaction commits, undo/redo history, and live
 //! AXP `HostStateStore` snapshot publishing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use axp_core::{CancellationToken, HostStateStore, JobEmitter};
 use cadr::brep::{BrepModel, Curve2d, EdgeId, LoopId, ShellId, SolidId, TessellationLod, VertexId};
 use calibr::ai::{
-    CadHygieneReport, HeadlessViewportHost, ModelDiff, ViewportHost, diff_documents,
-    preview_patch_diff,
+    CadHygieneReport, HeadlessViewportHost, ModelDiff, ViewportHost, diff_evaluations,
 };
 use calibr::draw::DrawingSheet;
 use calibr::features::{
@@ -19,13 +18,14 @@ use calibr::features::{
 };
 use calibr::io::{IoMesh, ThreeMfConfig, export_3mf, export_obj, export_stl_binary};
 use calibr::model::{
-    BodyId, ConfigId, CstDocument, CstPatch, FamilyTable, FeatureDecl, FeatureId, PatchOp,
+    BodyId, ConfigId, ContentHash, CstDocument, CstPatch, FamilyTable, FeatureDecl, FeatureId,
+    PatchOp,
 };
 use calibr::sim::{
     DirichletBc, ElementOrder, IsotropicMaterial, NodalLoad, generate_tet_mesh_from_solid,
     solve_tet_static,
 };
-use calibr::sketch::{Sketch2d, analyze_sketch};
+use calibr::sketch::Sketch2d;
 use calibr::step::{
     StepBody, StepBodyKind, StepError, StepExportConfig, StepPlacement, export_solid_step,
     export_step,
@@ -34,13 +34,16 @@ use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use crate::controller::LiveStudioController;
 use crate::error::CalibrAxpError;
 use crate::review::{
     DrawingReviewReport, ToolingReviewReport, TutorDiagnosisReport, audit_hygiene, diagnose_model,
     review_drawing, review_mold_tooling,
+};
+use crate::state_provider::{
+    CadEngineStateProvider, DOC_MUTATION_URIS, ENGINE_STATE_PROVIDER_ID, RESET_MUTATION_URIS,
+    UriRevisions,
 };
 
 /// State URI for project summary metadata (revision, hash, body count, mass).
@@ -65,6 +68,11 @@ pub const STATE_URI_DOCUMENT_HISTORY: &str = "state://document/history";
 pub const STATE_URI_WORKSPACE_FILES: &str = "state://workspace/files";
 /// State URI for the live canonical `.calibr` CST document source text.
 pub const STATE_URI_DOCUMENT_CST: &str = "state://document/cst";
+
+/// Default maximum number of undo entries retained in [`CommandHistory`].
+pub const DEFAULT_UNDO_CAPACITY: usize = 128;
+/// Default maximum total byte budget for full-document CST snapshots retained in memory (64 MiB).
+pub const DEFAULT_DOC_SNAPSHOT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of workspace file entries exposed in `state://workspace/files` and `calibr.fs.list_files`.
 pub(crate) const MAX_WORKSPACE_FILES: usize = 200;
@@ -324,23 +332,38 @@ pub struct HistoryEntry {
     pub revision: u64,
 }
 
-/// Deterministic linear undo/redo stack owned by [`CadSessionEngine`].
-#[derive(Debug, Clone, Default)]
+/// Deterministic bounded linear undo/redo stack owned by [`CadSessionEngine`].
+#[derive(Debug, Clone)]
 pub struct CommandHistory {
-    undo_stack: Vec<HistoryEntry>,
-    redo_stack: Vec<HistoryEntry>,
+    pub(crate) undo_stack: VecDeque<HistoryEntry>,
+    pub(crate) redo_stack: Vec<HistoryEntry>,
+    pub(crate) max_undo_entries: usize,
+}
+
+impl Default for CommandHistory {
+    fn default() -> Self {
+        Self {
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            max_undo_entries: DEFAULT_UNDO_CAPACITY,
+        }
+    }
 }
 
 impl CommandHistory {
-    /// Creates an empty command history.
+    /// Creates an empty command history with [`DEFAULT_UNDO_CAPACITY`].
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records a committed entry on the undo stack and clears redo history.
+    /// Records a committed entry on the undo stack, clears redo history, and enforces `max_undo_entries`.
     pub fn push(&mut self, entry: HistoryEntry) {
-        self.undo_stack.push(entry);
         self.redo_stack.clear();
+        self.undo_stack.push_back(entry);
+        let cap = self.max_undo_entries.max(1);
+        while self.undo_stack.len() > cap {
+            self.undo_stack.pop_front();
+        }
     }
 
     /// Number of available undo steps.
@@ -384,6 +407,43 @@ pub struct CommitOutcome {
     pub mass_delta_kg: f64,
 }
 
+/// Coalesced live Studio state payload consumed by [`CadSessionEngine::sync_from_live_state`].
+#[derive(Debug, Clone)]
+pub struct LiveEngineSync {
+    /// Live authoritative CST document.
+    pub doc: CstDocument,
+    /// Pre-evaluated 3D B-Rep state shared via `Arc`, if available.
+    pub evaluation: Option<Arc<PartEvaluation>>,
+    /// Live 2D sketches keyed deterministically by name.
+    pub sketches: BTreeMap<String, Sketch2d>,
+    /// Active 2D manufacturing drawing sheet, if any.
+    pub drawing_sheet: Option<DrawingSheet>,
+    /// Active viewport camera, workspace, shading, and UI state snapshot.
+    pub active_view: ActiveViewSnapshot,
+    /// Active viewport or feature-tree selection summary.
+    pub selection_summary: SelectionSummary,
+    /// Live Studio undo stack depth.
+    pub undo_depth: usize,
+    /// Live Studio redo stack depth.
+    pub redo_depth: usize,
+    /// Canonical BLAKE3 content hash of `doc`.
+    pub doc_hash: ContentHash,
+    /// Monotonic live evaluation/geometry revision stamp.
+    pub eval_revision: u64,
+    /// Monotonic live scene/viewport revision stamp.
+    pub scene_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveSyncStamp {
+    doc_hash: ContentHash,
+    eval_digest: Option<ContentHash>,
+    eval_revision: u64,
+    scene_revision: u64,
+    undo_depth: usize,
+    redo_depth: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StoredMate {
     pub(crate) part_a: String,
@@ -395,7 +455,7 @@ pub(crate) struct StoredMate {
 pub(crate) struct SessionInner {
     pub(crate) doc: CstDocument,
     pub(crate) sketches: BTreeMap<String, Sketch2d>,
-    pub(crate) evaluation: Option<PartEvaluation>,
+    pub(crate) evaluation: Option<Arc<PartEvaluation>>,
     pub(crate) history: CommandHistory,
     pub(crate) revision: u64,
     pub(crate) drawing_sheet: Option<DrawingSheet>,
@@ -409,37 +469,131 @@ pub(crate) struct SessionInner {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) body_materials: BTreeMap<u64, String>,
     pub(crate) assembly_mates: Vec<StoredMate>,
-    pub(crate) doc_snapshots: BTreeMap<String, CstDocument>,
+    pub(crate) doc_snapshots: BTreeMap<String, (CstDocument, usize)>,
+    pub(crate) doc_snapshot_total_bytes: usize,
+    pub(crate) max_snapshot_bytes: usize,
+    pub(crate) uri_revs: UriRevisions,
+    pub(crate) live_undo_depth: Option<usize>,
+    pub(crate) live_redo_depth: Option<usize>,
+    pub(crate) last_live_sync_stamp: Option<LiveSyncStamp>,
 }
 
-pub(crate) struct StateSnapshots {
-    pub(crate) project_summary: Value,
-    pub(crate) selection_active: Value,
-    pub(crate) features_timeline: Value,
-    pub(crate) sketch_diagnostics: Value,
-    pub(crate) drawing_review: Value,
-    pub(crate) solver_status: Value,
-    pub(crate) viewport_camera: Value,
-    pub(crate) document_history: Value,
-    pub(crate) workspace_files: Value,
-    pub(crate) document_cst: Value,
+impl SessionInner {
+    pub(crate) fn effective_undo_depth(&self) -> usize {
+        self.live_undo_depth
+            .unwrap_or_else(|| self.history.undo_len())
+    }
+
+    pub(crate) fn effective_redo_depth(&self) -> usize {
+        self.live_redo_depth
+            .unwrap_or_else(|| self.history.redo_len())
+    }
+
+    pub(crate) fn insert_doc_snapshot(&mut self, token: String, doc: CstDocument) {
+        let bytes = doc.to_canonical_text().len();
+        if let Some((_, prev_bytes)) = self.doc_snapshots.insert(token, (doc, bytes)) {
+            self.doc_snapshot_total_bytes =
+                self.doc_snapshot_total_bytes.saturating_sub(prev_bytes);
+        }
+        self.doc_snapshot_total_bytes = self.doc_snapshot_total_bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn remove_doc_snapshot(&mut self, token: &str) {
+        if let Some((_, bytes)) = self.doc_snapshots.remove(token) {
+            self.doc_snapshot_total_bytes = self.doc_snapshot_total_bytes.saturating_sub(bytes);
+        }
+    }
+
+    pub(crate) fn enforce_snapshot_budget(&mut self) {
+        if self.doc_snapshot_total_bytes <= self.max_snapshot_bytes || self.doc_snapshots.len() <= 1
+        {
+            return;
+        }
+        let mut undo_tokens: Vec<String> = self
+            .history
+            .undo_stack
+            .iter()
+            .map(|e| e.undo_token.clone())
+            .collect();
+        for token in undo_tokens.drain(..) {
+            if self.doc_snapshot_total_bytes <= self.max_snapshot_bytes
+                || self.doc_snapshots.len() <= 1
+            {
+                break;
+            }
+            self.remove_doc_snapshot(&token);
+        }
+        if self.doc_snapshot_total_bytes > self.max_snapshot_bytes && self.doc_snapshots.len() > 1 {
+            let redo_tokens: Vec<String> = self
+                .history
+                .redo_stack
+                .iter()
+                .map(|e| e.undo_token.clone())
+                .collect();
+            for token in redo_tokens {
+                if self.doc_snapshot_total_bytes <= self.max_snapshot_bytes
+                    || self.doc_snapshots.len() <= 1
+                {
+                    break;
+                }
+                self.remove_doc_snapshot(&token);
+            }
+        }
+    }
+
+    pub(crate) fn push_history_entry(
+        &mut self,
+        entry: HistoryEntry,
+        snapshot_doc: Option<CstDocument>,
+    ) {
+        let redo_entries = std::mem::take(&mut self.history.redo_stack);
+        for redo in redo_entries {
+            self.remove_doc_snapshot(&redo.undo_token);
+        }
+        if let Some(doc) = snapshot_doc {
+            self.insert_doc_snapshot(entry.undo_token.clone(), doc);
+        }
+        self.history.undo_stack.push_back(entry);
+        let cap = self.history.max_undo_entries.max(1);
+        while self.history.undo_stack.len() > cap {
+            if let Some(evicted) = self.history.undo_stack.pop_front() {
+                self.remove_doc_snapshot(&evicted.undo_token);
+            }
+        }
+        self.enforce_snapshot_budget();
+    }
 }
 
 /// Thread-safe authoritative CAD session engine backing in-process AXP capabilities.
 ///
-/// Mutex guards are never held across `.await` points; heavy B-Rep, DFM, FEA, and
-/// interchange export work runs inside `tokio::task::spawn_blocking`.
+/// State locks use `std::sync::RwLock` and are never held across `.await` points,
+/// `spawn_blocking`, or `HostStateStore::notify_changed` calls; heavy B-Rep, DFM, FEA,
+/// and interchange work runs inside `tokio::task::spawn_blocking`.
 #[derive(Clone)]
 pub struct CadSessionEngine {
-    pub(crate) inner: Arc<Mutex<SessionInner>>,
+    pub(crate) inner: Arc<RwLock<SessionInner>>,
     pub(crate) camera_commands: Arc<std::sync::Mutex<Vec<CameraCommand>>>,
     pub(crate) live_controller: Arc<std::sync::Mutex<Option<LiveStudioController>>>,
     pub(crate) state_store: HostStateStore,
 }
 
 impl CadSessionEngine {
-    /// Creates a new session engine for `doc`, evaluates its initial 3D state, and publishes
-    /// all 7 live snapshots into `state_store`.
+    pub(crate) fn read_inner(&self) -> RwLockReadGuard<'_, SessionInner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn write_inner(&self) -> RwLockWriteGuard<'_, SessionInner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn notify_uris(&self, changes: &[(&'static str, &'static str, u64)]) {
+        for &(uri, content_type, rev) in changes {
+            self.state_store.notify_changed(uri, content_type, rev);
+        }
+    }
+
+    /// Creates a new session engine for `doc`, evaluates its initial 3D state, and registers
+    /// the lazy [`CadEngineStateProvider`] on `state_store`.
     pub fn new(
         doc: CstDocument,
         state_store: HostStateStore,
@@ -455,7 +609,7 @@ impl CadSessionEngine {
                     body_count: eval.bodies.len(),
                     last_fea: None,
                 };
-                (Some(eval), status)
+                (Some(Arc::new(eval)), status)
             }
             Err(err) => {
                 let status = SolverStatus {
@@ -472,7 +626,7 @@ impl CadSessionEngine {
             viewport.unwrap_or_else(|| Arc::new(HeadlessViewportHost));
         let active_view = ActiveViewSnapshot::from_viewport_json(&viewport_host.camera_snapshot());
 
-        let inner = SessionInner {
+        let inner = Arc::new(RwLock::new(SessionInner {
             doc,
             sketches,
             evaluation,
@@ -490,17 +644,211 @@ impl CadSessionEngine {
             body_materials: BTreeMap::new(),
             assembly_mates: Vec::new(),
             doc_snapshots: BTreeMap::new(),
-        };
+            doc_snapshot_total_bytes: 0,
+            max_snapshot_bytes: DEFAULT_DOC_SNAPSHOT_MAX_BYTES,
+            uri_revs: UriRevisions::default(),
+            live_undo_depth: None,
+            live_redo_depth: None,
+            last_live_sync_stamp: None,
+        }));
 
-        let snapshots = build_snapshots(&inner);
-        publish_snapshots(&state_store, snapshots);
+        state_store.register_provider(
+            ENGINE_STATE_PROVIDER_ID,
+            Arc::new(CadEngineStateProvider::new(Arc::downgrade(&inner))),
+        );
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(inner)),
+            inner,
             camera_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
             live_controller: Arc::new(std::sync::Mutex::new(None)),
             state_store,
         })
+    }
+
+    /// Creates a new session engine directly from pre-evaluated live Studio state without
+    /// running any B-Rep evaluation during construction.
+    pub fn from_live_state(
+        doc: CstDocument,
+        evaluation: Option<Arc<PartEvaluation>>,
+        state_store: HostStateStore,
+        viewport: Option<Arc<dyn ViewportHost>>,
+    ) -> Self {
+        let config = EvaluatorConfig::default();
+        let sketches = extract_inline_sketches(&doc, None);
+        let solver_status = match &evaluation {
+            Some(eval) => SolverStatus {
+                rebuild_ok: true,
+                last_error: None,
+                body_count: eval.bodies.len(),
+                last_fea: None,
+            },
+            None => SolverStatus::default(),
+        };
+
+        let viewport_host: Arc<dyn ViewportHost> =
+            viewport.unwrap_or_else(|| Arc::new(HeadlessViewportHost));
+        let active_view = ActiveViewSnapshot::from_viewport_json(&viewport_host.camera_snapshot());
+
+        let inner = Arc::new(RwLock::new(SessionInner {
+            doc,
+            sketches,
+            evaluation,
+            history: CommandHistory::new(),
+            revision: 0,
+            drawing_sheet: None,
+            selection_summary: SelectionSummary::default(),
+            active_view,
+            solver_status,
+            viewport: viewport_host,
+            config,
+            active_config: None,
+            next_undo_seq: 1,
+            workspace_root: None,
+            body_materials: BTreeMap::new(),
+            assembly_mates: Vec::new(),
+            doc_snapshots: BTreeMap::new(),
+            doc_snapshot_total_bytes: 0,
+            max_snapshot_bytes: DEFAULT_DOC_SNAPSHOT_MAX_BYTES,
+            uri_revs: UriRevisions::default(),
+            live_undo_depth: None,
+            live_redo_depth: None,
+            last_live_sync_stamp: None,
+        }));
+
+        state_store.register_provider(
+            ENGINE_STATE_PROVIDER_ID,
+            Arc::new(CadEngineStateProvider::new(Arc::downgrade(&inner))),
+        );
+
+        Self {
+            inner,
+            camera_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            live_controller: Arc::new(std::sync::Mutex::new(None)),
+            state_store,
+        }
+    }
+
+    /// Applies a stamp-gated live Studio state sync in O(1) when unchanged, updating only modified
+    /// fields, bumping [`Self::revision`] only on model/evaluation/drawing changes, and notifying
+    /// subscribers only for changed state URIs.
+    pub fn sync_from_live_state(&self, sync: LiveEngineSync) -> bool {
+        let new_eval_digest = sync.evaluation.as_ref().map(|e| e.digest);
+        let new_stamp = LiveSyncStamp {
+            doc_hash: sync.doc_hash,
+            eval_digest: new_eval_digest,
+            eval_revision: sync.eval_revision,
+            scene_revision: sync.scene_revision,
+            undo_depth: sync.undo_depth,
+            redo_depth: sync.redo_depth,
+        };
+
+        let changes = {
+            let mut guard = self.write_inner();
+            if guard.last_live_sync_stamp.as_ref() == Some(&new_stamp) {
+                return false;
+            }
+
+            let (doc_changed, eval_changed) = match &guard.last_live_sync_stamp {
+                Some(prev) => (
+                    prev.doc_hash != sync.doc_hash,
+                    prev.eval_revision != sync.eval_revision || prev.eval_digest != new_eval_digest,
+                ),
+                None => (
+                    guard.doc.content_hash() != sync.doc_hash,
+                    guard.evaluation.as_ref().map(|e| e.digest) != new_eval_digest,
+                ),
+            };
+
+            let sketches_changed = doc_changed || eval_changed || guard.sketches != sync.sketches;
+            let drawing_changed = guard.drawing_sheet != sync.drawing_sheet;
+            let view_changed = guard.active_view != sync.active_view;
+            let selection_changed = guard.selection_summary != sync.selection_summary;
+            let depth_changed = guard.live_undo_depth != Some(sync.undo_depth)
+                || guard.live_redo_depth != Some(sync.redo_depth);
+
+            if !doc_changed
+                && !eval_changed
+                && !sketches_changed
+                && !drawing_changed
+                && !view_changed
+                && !selection_changed
+                && !depth_changed
+            {
+                guard.last_live_sync_stamp = Some(new_stamp);
+                return false;
+            }
+
+            if doc_changed {
+                guard.doc = sync.doc;
+            }
+            if eval_changed {
+                if let Some(eval) = &sync.evaluation {
+                    guard.solver_status.rebuild_ok = true;
+                    guard.solver_status.last_error = None;
+                    guard.solver_status.body_count = eval.bodies.len();
+                } else {
+                    guard.solver_status.body_count = 0;
+                }
+                guard.evaluation = sync.evaluation;
+            }
+            if sketches_changed {
+                guard.sketches = sync.sketches;
+            }
+            if drawing_changed {
+                guard.drawing_sheet = sync.drawing_sheet;
+            }
+            if view_changed {
+                guard.active_view = sync.active_view;
+            }
+            if selection_changed {
+                guard.selection_summary = sync.selection_summary;
+            }
+            guard.live_undo_depth = Some(sync.undo_depth);
+            guard.live_redo_depth = Some(sync.redo_depth);
+            guard.last_live_sync_stamp = Some(new_stamp);
+
+            if doc_changed || eval_changed || drawing_changed {
+                guard.revision = guard.revision.saturating_add(1);
+            }
+
+            let mut dirty = BTreeSet::new();
+            if doc_changed {
+                dirty.insert(STATE_URI_DOCUMENT_CST);
+                dirty.insert(STATE_URI_FEATURES_TIMELINE);
+                dirty.insert(STATE_URI_PROJECT_SUMMARY);
+                dirty.insert(STATE_URI_DOCUMENT_HISTORY);
+                dirty.insert(STATE_URI_SKETCH_DIAGNOSTICS);
+                dirty.insert(STATE_URI_DRAWING_REVIEW);
+            }
+            if eval_changed {
+                dirty.insert(STATE_URI_PROJECT_SUMMARY);
+                dirty.insert(STATE_URI_SOLVER_STATUS);
+                dirty.insert(STATE_URI_DOCUMENT_HISTORY);
+                dirty.insert(STATE_URI_DRAWING_REVIEW);
+            }
+            if sketches_changed {
+                dirty.insert(STATE_URI_SKETCH_DIAGNOSTICS);
+            }
+            if drawing_changed {
+                dirty.insert(STATE_URI_DRAWING_REVIEW);
+            }
+            if view_changed {
+                dirty.insert(STATE_URI_VIEWPORT_CAMERA);
+            }
+            if selection_changed {
+                dirty.insert(STATE_URI_SELECTION_ACTIVE);
+                dirty.insert(STATE_URI_DOCUMENT_HISTORY);
+            }
+            if depth_changed {
+                dirty.insert(STATE_URI_PROJECT_SUMMARY);
+                dirty.insert(STATE_URI_DOCUMENT_HISTORY);
+            }
+            let uris: Vec<&str> = dirty.into_iter().collect();
+            guard.uri_revs.bump_many(&uris)
+        };
+
+        self.notify_uris(&changes);
+        true
     }
 
     /// Formats numeric revision `rev` as canonical revision tag `"rev-<rev>"`.
@@ -519,7 +867,7 @@ impl CadSessionEngine {
 
     /// Returns the current authoritative revision number.
     pub async fn revision(&self) -> u64 {
-        let guard = self.inner.lock().await;
+        let guard = self.read_inner();
         guard.revision
     }
 
@@ -530,60 +878,65 @@ impl CadSessionEngine {
 
     /// Returns a cloned copy of the active [`CstDocument`].
     pub async fn document(&self) -> CstDocument {
-        let guard = self.inner.lock().await;
+        let guard = self.read_inner();
         guard.doc.clone()
     }
 
     /// Returns the live canonical `.calibr` CST source text for the active document.
     pub async fn current_cst_source(&self) -> String {
-        let guard = self.inner.lock().await;
-        guard.doc.to_canonical_text()
+        let doc = {
+            let guard = self.read_inner();
+            guard.doc.clone()
+        };
+        doc.to_canonical_text()
     }
 
-    /// Attaches or replaces the active [`DrawingSheet`] and republishes state snapshots.
+    /// Attaches or replaces the active [`DrawingSheet`] and notifies `state://drawing/review`.
     pub async fn set_drawing_sheet(&self, sheet: Option<DrawingSheet>) {
-        let snapshots = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             guard.drawing_sheet = sheet;
-            build_snapshots(&guard)
+            guard.uri_revs.bump_many(&[STATE_URI_DRAWING_REVIEW])
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
     }
 
     /// Inserts or updates a named 2D [`Sketch2d`] used for diagnostics and evaluation,
-    /// then republishes state snapshots.
+    /// then notifies `state://sketch/diagnostics`.
     pub async fn set_sketch(&self, name: impl Into<String>, sketch: Sketch2d) {
-        let snapshots = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             guard.sketches.insert(name.into(), sketch);
-            build_snapshots(&guard)
+            guard.uri_revs.bump_many(&[STATE_URI_SKETCH_DIAGNOSTICS])
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
     }
 
-    /// Updates the active selection summary and republishes state snapshots.
+    /// Updates the active selection summary and notifies selection/history URIs.
     pub async fn set_selection(&self, selection: SelectionSummary) {
-        let snapshots = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             guard.selection_summary = selection;
-            build_snapshots(&guard)
+            guard
+                .uri_revs
+                .bump_many(&[STATE_URI_SELECTION_ACTIVE, STATE_URI_DOCUMENT_HISTORY])
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
     }
 
-    /// Updates the active viewport/UI view snapshot and republishes `state://viewport/camera`.
+    /// Updates the active viewport/UI view snapshot and notifies `state://viewport/camera`.
     pub async fn set_active_view(&self, view: ActiveViewSnapshot) {
-        let snapshots = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             guard.active_view = view;
-            build_snapshots(&guard)
+            guard.uri_revs.bump_many(&[STATE_URI_VIEWPORT_CAMERA])
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
     }
 
     /// Returns a cloned copy of the active viewport/UI view snapshot.
     pub async fn active_view(&self) -> ActiveViewSnapshot {
-        let guard = self.inner.lock().await;
+        let guard = self.read_inner();
         guard.active_view.clone()
     }
 
@@ -692,20 +1045,16 @@ impl CadSessionEngine {
             q.push(cmd.clone());
         }
 
-        let viewport_snapshot = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             if let Some(label) = new_label {
                 guard.active_view.view_label = label.to_owned();
             } else if cmd.orbit_yaw_deg.is_some() || cmd.orbit_pitch_deg.is_some() {
                 guard.active_view.view_label = "Custom".to_owned();
             }
-            serde_json::to_value(&guard.active_view).unwrap_or_else(|_| json!({}))
+            guard.uri_revs.bump_many(&[STATE_URI_VIEWPORT_CAMERA])
         };
-        self.state_store.set(
-            STATE_URI_VIEWPORT_CAMERA,
-            "application/json",
-            viewport_snapshot,
-        );
+        self.notify_uris(&changes);
 
         Ok(json!({
             "applied": true,
@@ -719,14 +1068,14 @@ impl CadSessionEngine {
     }
 
     /// Sets the active workspace root used to populate `state://workspace/files` and
-    /// republishes state snapshots.
+    /// notifies `state://workspace/files`.
     pub async fn set_workspace_root(&self, root: PathBuf) {
-        let snapshots = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             guard.workspace_root = Some(root);
-            build_snapshots(&guard)
+            guard.uri_revs.bump_many(&[STATE_URI_WORKSPACE_FILES])
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
     }
 
     /// Evaluates `patch` non-destructively on a background blocking thread without mutating
@@ -736,11 +1085,13 @@ impl CadSessionEngine {
         patch: CstPatch,
         expected_revision: Option<u64>,
     ) -> Result<DryRunPreview, CalibrAxpError> {
-        let (doc, current_revision, active_config, config) = {
-            let guard = self.inner.lock().await;
+        let (doc, old_eval, mut base_sketches, current_revision, active_config, config) = {
+            let guard = self.read_inner();
             check_expected_revision(expected_revision, guard.revision)?;
             (
                 guard.doc.clone(),
+                guard.evaluation.clone(),
+                guard.sketches.clone(),
                 guard.revision,
                 guard.active_config,
                 guard.config,
@@ -748,16 +1099,19 @@ impl CadSessionEngine {
         };
 
         let diff = tokio::task::spawn_blocking(move || -> Result<ModelDiff, CalibrAxpError> {
-            match preview_patch_diff(&doc, &patch, active_config, &config) {
-                Ok(diff) => Ok(diff),
-                Err(_) => {
-                    let mut staged = doc.clone();
-                    let _inverse = staged.apply_patch(&patch)?;
-                    let inline = extract_inline_sketches(&staged, active_config);
-                    let new_eval = evaluate_document(&staged, active_config, &inline, &config)?;
-                    diff_against_empty_base(&doc, &staged, &new_eval, active_config, &config)
-                }
+            let mut staged = doc.clone();
+            let _inverse = staged.apply_patch(&patch)?;
+            let inline = extract_inline_sketches(&staged, active_config);
+            for (k, v) in inline {
+                base_sketches.insert(k, v);
             }
+            let new_eval = evaluate_document(&staged, active_config, &base_sketches, &config)?;
+            Ok(diff_evaluations(
+                &doc,
+                old_eval.as_deref(),
+                &staged,
+                &new_eval,
+            )?)
         })
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
@@ -784,11 +1138,12 @@ impl CadSessionEngine {
         expected_revision: Option<u64>,
     ) -> Result<CommitOutcome, CalibrAxpError> {
         let summary = summary.into();
-        let (base_doc, base_revision, mut base_sketches, active_config, config) = {
-            let guard = self.inner.lock().await;
+        let (base_doc, base_eval, base_revision, mut base_sketches, active_config, config) = {
+            let guard = self.read_inner();
             check_expected_revision(expected_revision, guard.revision)?;
             (
                 guard.doc.clone(),
+                guard.evaluation.clone(),
                 guard.revision,
                 guard.sketches.clone(),
                 guard.active_config,
@@ -805,19 +1160,14 @@ impl CadSessionEngine {
                     base_sketches.insert(k, v);
                 }
                 let eval = evaluate_document(&staged, active_config, &base_sketches, &config)?;
-                let diff = match diff_documents(&base_doc, &staged, active_config, &config) {
-                    Ok(diff) => diff,
-                    Err(_) => {
-                        diff_against_empty_base(&base_doc, &staged, &eval, active_config, &config)?
-                    }
-                };
+                let diff = diff_evaluations(&base_doc, base_eval.as_deref(), &staged, &eval)?;
                 Ok((staged, inverse, eval, diff, base_sketches))
             })
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let (outcome, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (outcome, changes) = {
+            let mut guard = self.write_inner();
             if guard.revision != base_revision {
                 return Err(CalibrAxpError::RevisionConflict {
                     expected: expected_revision.unwrap_or(base_revision),
@@ -834,14 +1184,20 @@ impl CadSessionEngine {
             guard.solver_status.rebuild_ok = true;
             guard.solver_status.last_error = None;
             guard.solver_status.body_count = new_eval.bodies.len();
-            guard.evaluation = Some(new_eval);
+            guard.evaluation = Some(Arc::new(new_eval));
             guard.revision = new_revision;
-            guard.history.push(HistoryEntry {
-                undo_token: undo_token.clone(),
-                summary,
-                inverse_patch,
-                revision: new_revision,
-            });
+            guard.live_undo_depth = None;
+            guard.live_redo_depth = None;
+            guard.last_live_sync_stamp = None;
+            guard.push_history_entry(
+                HistoryEntry {
+                    undo_token: undo_token.clone(),
+                    summary,
+                    inverse_patch,
+                    revision: new_revision,
+                },
+                None,
+            );
 
             let mass_delta_kg = diff.summary.mass_delta_kg;
             let outcome = CommitOutcome {
@@ -851,11 +1207,11 @@ impl CadSessionEngine {
                 diff,
                 mass_delta_kg,
             };
-            let snapshots = build_snapshots(&guard);
-            (outcome, snapshots)
+            let changes = guard.uri_revs.bump_many(DOC_MUTATION_URIS);
+            (outcome, changes)
         };
 
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok(outcome)
     }
 
@@ -867,6 +1223,7 @@ impl CadSessionEngine {
     ) -> Result<Value, CalibrAxpError> {
         let (
             base_doc,
+            base_eval,
             base_revision,
             entry,
             snapshot_doc,
@@ -874,16 +1231,20 @@ impl CadSessionEngine {
             active_config,
             config,
         ) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             check_expected_revision(expected_revision, guard.revision)?;
-            let Some(last) = guard.history.undo_stack.last().cloned() else {
+            let Some(last) = guard.history.undo_stack.back().cloned() else {
                 return Err(CalibrAxpError::HistoryEmpty(
                     "no committed edits available to undo".to_string(),
                 ));
             };
-            let snap = guard.doc_snapshots.get(&last.undo_token).cloned();
+            let snap = guard
+                .doc_snapshots
+                .get(&last.undo_token)
+                .map(|(doc, _)| doc.clone());
             (
                 guard.doc.clone(),
+                guard.evaluation.clone(),
                 guard.revision,
                 last,
                 snap,
@@ -897,25 +1258,14 @@ impl CadSessionEngine {
             if let Some(target_doc) = snapshot_doc {
                 let diff =
                     tokio::task::spawn_blocking(move || -> Result<ModelDiff, CalibrAxpError> {
-                        match diff_documents(&base_doc, &target_doc, active_config, &config) {
-                            Ok(d) => Ok(d),
-                            Err(_) => {
-                                let inline = extract_inline_sketches(&target_doc, active_config);
-                                let eval = evaluate_document(
-                                    &target_doc,
-                                    active_config,
-                                    &inline,
-                                    &config,
-                                )?;
-                                diff_against_empty_base(
-                                    &base_doc,
-                                    &target_doc,
-                                    &eval,
-                                    active_config,
-                                    &config,
-                                )
-                            }
-                        }
+                        let inline = extract_inline_sketches(&target_doc, active_config);
+                        let eval = evaluate_document(&target_doc, active_config, &inline, &config)?;
+                        Ok(diff_evaluations(
+                            &base_doc,
+                            base_eval.as_deref(),
+                            &target_doc,
+                            &eval,
+                        )?)
                     })
                     .await
                     .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
@@ -963,31 +1313,28 @@ impl CadSessionEngine {
                     }
                 }
                 let eval = evaluate_document(&staged, active_config, &base_sketches, &config)?;
-                let diff = match diff_documents(&base_doc, &staged, active_config, &config) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        diff_against_empty_base(&base_doc, &staged, &eval, active_config, &config)?
-                    }
-                };
+                let diff = diff_evaluations(&base_doc, base_eval.as_deref(), &staged, &eval)?;
                 Ok((staged, redo, redo_snap, eval, diff, base_sketches))
             })
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let (result, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (result, changes) = {
+            let mut guard = self.write_inner();
             if guard.revision != base_revision {
                 return Err(CalibrAxpError::RevisionConflict {
                     expected: expected_revision.unwrap_or(base_revision),
                     actual: guard.revision,
                 });
             }
-            let popped = guard.history.undo_stack.pop().ok_or_else(|| {
+            let popped = guard.history.undo_stack.pop_back().ok_or_else(|| {
                 CalibrAxpError::HistoryEmpty("undo stack became empty before commit".to_string())
             })?;
             let new_revision = guard.revision.saturating_add(1);
+            guard.remove_doc_snapshot(&popped.undo_token);
             if let Some(rsnap) = redo_snapshot {
-                guard.doc_snapshots.insert(popped.undo_token.clone(), rsnap);
+                guard.insert_doc_snapshot(popped.undo_token.clone(), rsnap);
+                guard.enforce_snapshot_budget();
             }
             guard.history.redo_stack.push(HistoryEntry {
                 undo_token: popped.undo_token.clone(),
@@ -1000,8 +1347,11 @@ impl CadSessionEngine {
             guard.solver_status.rebuild_ok = true;
             guard.solver_status.last_error = None;
             guard.solver_status.body_count = new_eval.bodies.len();
-            guard.evaluation = Some(new_eval);
+            guard.evaluation = Some(Arc::new(new_eval));
             guard.revision = new_revision;
+            guard.live_undo_depth = None;
+            guard.live_redo_depth = None;
+            guard.last_live_sync_stamp = None;
 
             let val = json!({
                 "action": "undo",
@@ -1010,11 +1360,11 @@ impl CadSessionEngine {
                 "revision_tag": Self::format_revision(new_revision),
                 "diff": diff,
             });
-            let snapshots = build_snapshots(&guard);
-            (val, snapshots)
+            let changes = guard.uri_revs.bump_many(DOC_MUTATION_URIS);
+            (val, changes)
         };
 
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok(result)
     }
 
@@ -1026,6 +1376,7 @@ impl CadSessionEngine {
     ) -> Result<Value, CalibrAxpError> {
         let (
             base_doc,
+            base_eval,
             base_revision,
             entry,
             snapshot_doc,
@@ -1033,16 +1384,20 @@ impl CadSessionEngine {
             active_config,
             config,
         ) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             check_expected_revision(expected_revision, guard.revision)?;
             let Some(last) = guard.history.redo_stack.last().cloned() else {
                 return Err(CalibrAxpError::HistoryEmpty(
                     "no reverted edits available to redo".to_string(),
                 ));
             };
-            let snap = guard.doc_snapshots.get(&last.undo_token).cloned();
+            let snap = guard
+                .doc_snapshots
+                .get(&last.undo_token)
+                .map(|(doc, _)| doc.clone());
             (
                 guard.doc.clone(),
+                guard.evaluation.clone(),
                 guard.revision,
                 last,
                 snap,
@@ -1056,25 +1411,14 @@ impl CadSessionEngine {
             if let Some(target_doc) = snapshot_doc {
                 let diff =
                     tokio::task::spawn_blocking(move || -> Result<ModelDiff, CalibrAxpError> {
-                        match diff_documents(&base_doc, &target_doc, active_config, &config) {
-                            Ok(d) => Ok(d),
-                            Err(_) => {
-                                let inline = extract_inline_sketches(&target_doc, active_config);
-                                let eval = evaluate_document(
-                                    &target_doc,
-                                    active_config,
-                                    &inline,
-                                    &config,
-                                )?;
-                                diff_against_empty_base(
-                                    &base_doc,
-                                    &target_doc,
-                                    &eval,
-                                    active_config,
-                                    &config,
-                                )
-                            }
-                        }
+                        let inline = extract_inline_sketches(&target_doc, active_config);
+                        let eval = evaluate_document(&target_doc, active_config, &inline, &config)?;
+                        Ok(diff_evaluations(
+                            &base_doc,
+                            base_eval.as_deref(),
+                            &target_doc,
+                            &eval,
+                        )?)
                     })
                     .await
                     .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
@@ -1122,19 +1466,14 @@ impl CadSessionEngine {
                     }
                 }
                 let eval = evaluate_document(&staged, active_config, &base_sketches, &config)?;
-                let diff = match diff_documents(&base_doc, &staged, active_config, &config) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        diff_against_empty_base(&base_doc, &staged, &eval, active_config, &config)?
-                    }
-                };
+                let diff = diff_evaluations(&base_doc, base_eval.as_deref(), &staged, &eval)?;
                 Ok((staged, undo, undo_snap, eval, diff, base_sketches))
             })
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let (result, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (result, changes) = {
+            let mut guard = self.write_inner();
             if guard.revision != base_revision {
                 return Err(CalibrAxpError::RevisionConflict {
                     expected: expected_revision.unwrap_or(base_revision),
@@ -1145,10 +1484,12 @@ impl CadSessionEngine {
                 CalibrAxpError::HistoryEmpty("redo stack became empty before commit".to_string())
             })?;
             let new_revision = guard.revision.saturating_add(1);
+            guard.remove_doc_snapshot(&popped.undo_token);
             if let Some(usnap) = undo_snapshot {
-                guard.doc_snapshots.insert(popped.undo_token.clone(), usnap);
+                guard.insert_doc_snapshot(popped.undo_token.clone(), usnap);
+                guard.enforce_snapshot_budget();
             }
-            guard.history.undo_stack.push(HistoryEntry {
+            guard.history.undo_stack.push_back(HistoryEntry {
                 undo_token: popped.undo_token.clone(),
                 summary: popped.summary.clone(),
                 inverse_patch: undo_patch,
@@ -1159,8 +1500,11 @@ impl CadSessionEngine {
             guard.solver_status.rebuild_ok = true;
             guard.solver_status.last_error = None;
             guard.solver_status.body_count = new_eval.bodies.len();
-            guard.evaluation = Some(new_eval);
+            guard.evaluation = Some(Arc::new(new_eval));
             guard.revision = new_revision;
+            guard.live_undo_depth = None;
+            guard.live_redo_depth = None;
+            guard.last_live_sync_stamp = None;
 
             let val = json!({
                 "action": "redo",
@@ -1169,11 +1513,11 @@ impl CadSessionEngine {
                 "revision_tag": Self::format_revision(new_revision),
                 "diff": diff,
             });
-            let snapshots = build_snapshots(&guard);
-            (val, snapshots)
+            let changes = guard.uri_revs.bump_many(DOC_MUTATION_URIS);
+            (val, changes)
         };
 
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok(result)
     }
 
@@ -1181,41 +1525,53 @@ impl CadSessionEngine {
     pub async fn reset_document(&self) -> Result<(u64, String), CalibrAxpError> {
         let blank_src = "calibr 1\nunits mm\nlifecycle in_work\n";
         let blank_doc = CstDocument::parse(blank_src)?;
-        let (new_rev, snapshots) = {
-            let mut guard = self.inner.lock().await;
+        let (new_rev, changes) = {
+            let mut guard = self.write_inner();
             let next_rev = guard.revision.saturating_add(1);
+            let max_undo_entries = guard.history.max_undo_entries;
             guard.doc = blank_doc;
             guard.sketches.clear();
             guard.evaluation = None;
             guard.drawing_sheet = None;
-            guard.history = CommandHistory::new();
+            guard.history = CommandHistory {
+                undo_stack: VecDeque::new(),
+                redo_stack: Vec::new(),
+                max_undo_entries,
+            };
             guard.selection_summary = SelectionSummary::default();
             guard.solver_status = SolverStatus::default();
             guard.body_materials.clear();
             guard.assembly_mates.clear();
             guard.doc_snapshots.clear();
+            guard.doc_snapshot_total_bytes = 0;
+            guard.live_undo_depth = None;
+            guard.live_redo_depth = None;
+            guard.last_live_sync_stamp = None;
             guard.revision = next_rev;
-            let snapshots = build_snapshots(&guard);
-            (next_rev, snapshots)
+            let changes = guard.uri_revs.bump_many(RESET_MUTATION_URIS);
+            (next_rev, changes)
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok((new_rev, Self::format_revision(new_rev)))
     }
 
     /// Runs deterministic pre-release drawing review against the active 3D model.
     pub async fn review_drawing(&self) -> DrawingReviewReport {
-        let guard = self.inner.lock().await;
-        review_drawing(
-            &guard.doc,
-            guard.evaluation.as_ref(),
-            guard.drawing_sheet.as_ref(),
-        )
+        let (doc, evaluation, drawing_sheet) = {
+            let guard = self.read_inner();
+            (
+                guard.doc.clone(),
+                guard.evaluation.clone(),
+                guard.drawing_sheet.clone(),
+            )
+        };
+        review_drawing(&doc, evaluation.as_deref(), drawing_sheet.as_ref())
     }
 
     /// Runs deterministic sketch constraint and feature-rebuild tutor diagnosis on a blocking thread.
     pub async fn diagnose_model(&self) -> Result<TutorDiagnosisReport, CalibrAxpError> {
         let (doc, sketches, active_config, config) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             (
                 guard.doc.clone(),
                 guard.sketches.clone(),
@@ -1231,14 +1587,13 @@ impl CadSessionEngine {
     /// Runs topology, DFM, and feature-naming hygiene checks on a blocking thread.
     pub async fn audit_hygiene(&self) -> Result<CadHygieneReport, CalibrAxpError> {
         let (doc, evaluation) = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             (guard.doc.clone(), guard.evaluation.clone())
         };
-        tokio::task::spawn_blocking(move || audit_hygiene(&doc, evaluation.as_ref()))
+        tokio::task::spawn_blocking(move || audit_hygiene(&doc, evaluation.as_deref()))
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))
     }
-
     /// Runs surface continuity and two-half mold tooling review on a blocking thread,
     /// optionally generating STEP AP242 bytes for the primary solid body.
     pub async fn review_tooling(
@@ -1267,7 +1622,7 @@ impl CadSessionEngine {
         }
 
         let eval = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             guard.evaluation.clone().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available for tooling review".to_string(),
@@ -1319,7 +1674,7 @@ impl CadSessionEngine {
             ));
         }
         let viewport = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             Arc::clone(&guard.viewport)
         };
         tokio::task::spawn_blocking(move || {
@@ -1339,7 +1694,7 @@ impl CadSessionEngine {
         body_id: Option<u64>,
         params: BTreeMap<String, String>,
     ) -> CstPatch {
-        let guard = self.inner.lock().await;
+        let guard = self.read_inner();
         let next_id = guard
             .doc
             .features()
@@ -1398,7 +1753,7 @@ impl CadSessionEngine {
         }
 
         let body_state = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             let eval = guard.evaluation.as_ref().ok_or_else(|| {
                 CalibrAxpError::InvalidInput("no evaluated 3D bodies available for FEA".to_string())
             })?;
@@ -1539,12 +1894,12 @@ impl CadSessionEngine {
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let snapshots = {
-            let mut guard = self.inner.lock().await;
+        let changes = {
+            let mut guard = self.write_inner();
             guard.solver_status.last_fea = Some(summary.clone());
-            build_snapshots(&guard)
+            guard.uri_revs.bump_many(&[STATE_URI_SOLVER_STATUS])
         };
-        publish_snapshots(&self.state_store, snapshots);
+        self.notify_uris(&changes);
         Ok(summary)
     }
 
@@ -1556,7 +1911,7 @@ impl CadSessionEngine {
         body_id: Option<u64>,
     ) -> Result<ExportSummary, CalibrAxpError> {
         let body_states: Vec<_> = {
-            let guard = self.inner.lock().await;
+            let guard = self.read_inner();
             let eval = guard.evaluation.as_ref().ok_or_else(|| {
                 CalibrAxpError::InvalidInput(
                     "no evaluated 3D bodies available to export".to_string(),
@@ -1752,12 +2107,45 @@ impl CadSessionEngine {
             .await
             .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))??;
 
-        let snapshots = {
-            let guard = self.inner.lock().await;
-            build_snapshots(&guard)
+        let changes = {
+            let mut guard = self.write_inner();
+            if guard.workspace_root.is_some() {
+                guard.uri_revs.bump_many(&[STATE_URI_WORKSPACE_FILES])
+            } else {
+                Vec::new()
+            }
         };
-        publish_snapshots(&self.state_store, snapshots);
+        if !changes.is_empty() {
+            self.notify_uris(&changes);
+        }
         Ok(summary)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_history_limits_for_test(
+        &self,
+        max_undo_entries: usize,
+        max_snapshot_bytes: usize,
+    ) {
+        let mut guard = self.write_inner();
+        guard.history.max_undo_entries = max_undo_entries.max(1);
+        guard.max_snapshot_bytes = max_snapshot_bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_stats_for_test(&self) -> (usize, usize, Vec<String>) {
+        let guard = self.read_inner();
+        (
+            guard.doc_snapshots.len(),
+            guard.doc_snapshot_total_bytes,
+            guard.doc_snapshots.keys().cloned().collect(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_depths_for_test(&self) -> (usize, usize) {
+        let guard = self.read_inner();
+        (guard.history.undo_len(), guard.history.redo_len())
     }
 }
 
@@ -1894,19 +2282,6 @@ fn copy_vertex(
     Ok(new_vid)
 }
 
-pub(crate) fn diff_against_empty_base(
-    broken_base: &CstDocument,
-    staged: &CstDocument,
-    _new_eval: &PartEvaluation,
-    active_config: Option<ConfigId>,
-    config: &EvaluatorConfig,
-) -> Result<ModelDiff, CalibrAxpError> {
-    let empty = CstDocument::parse("calibr 1\nunits mm\nlifecycle in_work\n")?;
-    let mut diff = diff_documents(&empty, staged, active_config, config)?;
-    diff.old_hash = broken_base.content_hash();
-    Ok(diff)
-}
-
 pub(crate) fn extract_inline_sketches(
     doc: &CstDocument,
     config_id: Option<ConfigId>,
@@ -2016,325 +2391,4 @@ fn profile_to_sketch(source: &ProfileSource) -> Option<Sketch2d> {
             Some(sk)
         }
     }
-}
-
-pub(crate) fn build_document_history_value(inner: &SessionInner) -> Value {
-    let default_unit = format!("{:?}", inner.doc.header().units).to_ascii_lowercase();
-    let features: Vec<Value> = inner
-        .doc
-        .features()
-        .into_iter()
-        .map(|f| {
-            let deps: Vec<u64> = f.deps.iter().map(|d| d.0).collect();
-            json!({
-                "id": f.id.0,
-                "name": f.name,
-                "kind": f.kind,
-                "suppressed": f.suppressed,
-                "body": f.body.map(|b| b.0),
-                "dependencies": deps,
-            })
-        })
-        .collect();
-
-    let parameters: Vec<Value> = inner
-        .doc
-        .params()
-        .into_iter()
-        .map(|p| {
-            let trimmed = p.expr.trim();
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            let (value, unit) = if parts.len() >= 2 {
-                let last = parts[parts.len() - 1];
-                if last.chars().all(|c| c.is_ascii_alphabetic()) {
-                    (parts[..parts.len() - 1].join(" "), last.to_owned())
-                } else {
-                    (trimmed.to_owned(), default_unit.clone())
-                }
-            } else {
-                (trimmed.to_owned(), default_unit.clone())
-            };
-            json!({
-                "name": p.name,
-                "value": value,
-                "unit": unit,
-            })
-        })
-        .collect();
-
-    let bodies: Vec<Value> = inner
-        .doc
-        .bodies()
-        .into_iter()
-        .map(|b| {
-            let mat = inner.body_materials.get(&b.id.0).cloned();
-            let mass_kg = inner
-                .evaluation
-                .as_ref()
-                .and_then(|e| e.bodies.get(&b.id))
-                .map(|bs| bs.mass.mass);
-            json!({
-                "id": b.id.0,
-                "name": b.name,
-                "material": mat,
-                "mass_kg": mass_kg,
-            })
-        })
-        .collect();
-
-    let active_feature = inner
-        .selection_summary
-        .feature_ids
-        .first()
-        .copied()
-        .or_else(|| inner.doc.features().last().map(|f| f.id.0));
-    let active_body = inner
-        .selection_summary
-        .body_ids
-        .first()
-        .copied()
-        .or_else(|| inner.doc.bodies().first().map(|b| b.id.0));
-
-    json!({
-        "revision": inner.revision,
-        "revision_tag": CadSessionEngine::format_revision(inner.revision),
-        "features": features,
-        "parameters": parameters,
-        "bodies": bodies,
-        "active_feature_id": active_feature,
-        "active_body_id": active_body,
-        "selection": inner.selection_summary,
-        "undo_depth": inner.history.undo_len(),
-        "redo_depth": inner.history.redo_len(),
-    })
-}
-
-pub(crate) fn scan_workspace_cad_files(root: &Path, scan_dir: &Path) -> Value {
-    let mut entries: Vec<(String, u64, String)> = Vec::new();
-    let mut stack = vec![scan_dir.to_path_buf()];
-    let mut truncated = false;
-
-    while let Some(dir) = stack.pop() {
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut children: Vec<PathBuf> =
-            read_dir.filter_map(Result::ok).map(|e| e.path()).collect();
-        children.sort();
-
-        for path in children {
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && (name.starts_with('.') || name == "target")
-                {
-                    continue;
-                }
-                stack.push(path);
-            } else if meta.is_file() {
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_default();
-                if CAD_FILE_EXTENSIONS.contains(&ext.as_str()) {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    entries.push((rel, meta.len(), ext));
-                }
-            }
-        }
-    }
-
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    if entries.len() > MAX_WORKSPACE_FILES {
-        entries.truncate(MAX_WORKSPACE_FILES);
-        truncated = true;
-    }
-
-    let files: Vec<Value> = entries
-        .into_iter()
-        .map(|(path, byte_len, ext)| {
-            json!({
-                "path": path,
-                "byte_len": byte_len,
-                "extension": ext,
-            })
-        })
-        .collect();
-
-    json!({
-        "root": root.display().to_string(),
-        "count": files.len(),
-        "truncated": truncated,
-        "max_entries": MAX_WORKSPACE_FILES,
-        "files": files,
-    })
-}
-
-pub(crate) fn build_snapshots(inner: &SessionInner) -> StateSnapshots {
-    let total_mass_kg = inner
-        .evaluation
-        .as_ref()
-        .and_then(|e| e.combined_mass.as_ref())
-        .map_or(0.0, |m| m.mass);
-    let total_volume_mm3 = inner
-        .evaluation
-        .as_ref()
-        .and_then(|e| e.combined_mass.as_ref())
-        .map_or(0.0, |m| m.volume);
-
-    let project_summary = json!({
-        "revision": inner.revision,
-        "revision_tag": CadSessionEngine::format_revision(inner.revision),
-        "doc_hash": inner.doc.content_hash().to_hex(),
-        "units": format!("{:?}", inner.doc.header().units),
-        "lifecycle": format!("{:?}", inner.doc.header().lifecycle),
-        "param_count": inner.doc.params().len(),
-        "feature_count": inner.doc.features().len(),
-        "body_count": inner.evaluation.as_ref().map_or(0, |e| e.bodies.len()),
-        "total_volume_mm3": total_volume_mm3,
-        "total_mass_kg": total_mass_kg,
-        "undo_depth": inner.history.undo_len(),
-        "redo_depth": inner.history.redo_len(),
-    });
-
-    let selection_active =
-        serde_json::to_value(&inner.selection_summary).unwrap_or_else(|_| json!({}));
-
-    let timeline_entries: Vec<Value> = inner
-        .doc
-        .features()
-        .into_iter()
-        .map(|f| {
-            json!({
-                "id": f.id.0,
-                "kind": f.kind,
-                "name": f.name,
-                "suppressed": f.suppressed,
-                "body": f.body.map(|b| b.0),
-            })
-        })
-        .collect();
-    let features_timeline = json!({
-        "revision": inner.revision,
-        "features": timeline_entries,
-    });
-
-    let mut sketch_entries = BTreeMap::new();
-    for (name, sk) in &inner.sketches {
-        match analyze_sketch(sk, 1e-6) {
-            Ok(diag) => {
-                sketch_entries.insert(
-                    name.clone(),
-                    json!({
-                        "remaining_dof": diag.dof.remaining,
-                        "over_constrained": diag.dof.over_constrained,
-                        "conflict_count": diag.conflicts.len(),
-                        "under_constrained_count": diag.under_constrained_entities.len(),
-                    }),
-                );
-            }
-            Err(err) => {
-                sketch_entries.insert(name.clone(), json!({ "error": err.to_string() }));
-            }
-        }
-    }
-    let sketch_diagnostics = json!({
-        "revision": inner.revision,
-        "sketches": sketch_entries,
-    });
-
-    let drawing_report = review_drawing(
-        &inner.doc,
-        inner.evaluation.as_ref(),
-        inner.drawing_sheet.as_ref(),
-    );
-    let drawing_review = serde_json::to_value(&drawing_report).unwrap_or_else(|_| json!({}));
-
-    let solver_status = serde_json::to_value(&inner.solver_status).unwrap_or_else(|_| json!({}));
-    let viewport_camera = serde_json::to_value(&inner.active_view).unwrap_or_else(|_| json!({}));
-    let document_history = build_document_history_value(inner);
-    let workspace_files = match &inner.workspace_root {
-        Some(root) => scan_workspace_cad_files(root, root),
-        None => json!({
-            "root": null,
-            "count": 0,
-            "truncated": false,
-            "max_entries": MAX_WORKSPACE_FILES,
-            "files": [],
-        }),
-    };
-
-    let document_cst = Value::String(inner.doc.to_canonical_text());
-
-    StateSnapshots {
-        project_summary,
-        selection_active,
-        features_timeline,
-        sketch_diagnostics,
-        drawing_review,
-        solver_status,
-        viewport_camera,
-        document_history,
-        workspace_files,
-        document_cst,
-    }
-}
-
-pub(crate) fn publish_snapshots(store: &HostStateStore, snaps: StateSnapshots) {
-    store.set(
-        STATE_URI_PROJECT_SUMMARY,
-        "application/json",
-        snaps.project_summary,
-    );
-    store.set(
-        STATE_URI_SELECTION_ACTIVE,
-        "application/json",
-        snaps.selection_active,
-    );
-    store.set(
-        STATE_URI_FEATURES_TIMELINE,
-        "application/json",
-        snaps.features_timeline,
-    );
-    store.set(
-        STATE_URI_SKETCH_DIAGNOSTICS,
-        "application/json",
-        snaps.sketch_diagnostics,
-    );
-    store.set(
-        STATE_URI_DRAWING_REVIEW,
-        "application/json",
-        snaps.drawing_review,
-    );
-    store.set(
-        STATE_URI_SOLVER_STATUS,
-        "application/json",
-        snaps.solver_status,
-    );
-    store.set(
-        STATE_URI_VIEWPORT_CAMERA,
-        "application/json",
-        snaps.viewport_camera,
-    );
-    store.set(
-        STATE_URI_DOCUMENT_HISTORY,
-        "application/json",
-        snaps.document_history,
-    );
-    store.set(
-        STATE_URI_WORKSPACE_FILES,
-        "application/json",
-        snaps.workspace_files,
-    );
-    store.set(STATE_URI_DOCUMENT_CST, "text/plain", snaps.document_cst);
 }

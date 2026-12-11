@@ -12,6 +12,7 @@ use axp_proto::{
 pub use axp_studio::ArtifactSlice;
 use axp_studio::{RunTool, StudioHost};
 use calibr::ai::ViewportHost;
+use calibr::features::PartEvaluation;
 use calibr::model::CstDocument;
 use serde_json::Value;
 
@@ -68,6 +69,29 @@ impl CalibrAxpHost {
         let host = Self::new(doc, viewport)?;
         host.attach_live_controller(controller);
         Ok(host)
+    }
+
+    /// Creates a new in-process [`CalibrAxpHost`] directly from live Studio state without
+    /// re-evaluating B-Rep geometry on construction, attaching `controller` for live actions.
+    pub fn from_live_state(
+        doc: CstDocument,
+        evaluation: Option<Arc<PartEvaluation>>,
+        viewport: Option<Arc<dyn ViewportHost>>,
+        controller: LiveStudioController,
+    ) -> Result<Self, CalibrAxpError> {
+        let runtime = Arc::new(AxpRuntime::new());
+        let engine = Arc::new(CadSessionEngine::from_live_state(
+            doc,
+            evaluation,
+            runtime.state().clone(),
+            viewport,
+        ));
+        engine.set_live_controller(Some(controller));
+        let provider =
+            build_calibr_provider_with_roots(engine.as_ref().clone(), PathConfinement::default())?;
+        runtime.register_provider(provider)?;
+        let host = StudioHost::new(runtime);
+        Ok(Self { host, engine })
     }
 
     /// Attaches or replaces the [`LiveStudioController`] on this host's [`CadSessionEngine`].

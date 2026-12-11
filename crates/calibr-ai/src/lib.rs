@@ -15,7 +15,7 @@ pub use commands::{
 };
 pub use diff::{
     BodyDiff, DiffStatus, DiffSummary, FeatureDiff, ModelDiff, ParamDiff, diff_documents,
-    preview_patch_diff,
+    diff_evaluations, preview_patch_diff,
 };
 pub use error::AiError;
 pub use idf::{

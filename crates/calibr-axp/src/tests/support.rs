@@ -25,18 +25,18 @@ pub(super) use tower::ServiceExt;
 pub(super) use crate::{
     ActiveViewSnapshot, AssistantHarness, CALIBR_ASSISTANT_PROFILE, CALIBR_CAPABILITY_NAMES,
     CalibrAxpError, CalibrAxpHost, CalibrDomain, CameraCommand, ChatTurn, CopilotStreamEvent,
-    DrawingFindingCategory, DrawingReviewReport, LlmConfig, LlmProviderPreset, LlmUsage,
-    NarrativeMemory, PersistedSession, PersistedTurn, PinnedFacts, RedactedSecret, SESSION_MAGIC,
-    STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
-    STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY, STATE_URI_SELECTION_ACTIVE,
-    STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS, STATE_URI_TOOLING_REVIEW,
-    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, ToolingReviewReport, TurnIo,
-    TutorDiagnosisReport, WorkerKind, build_blackboard_context, build_loopback_router,
-    capability_to_openai_name, estimate_tokens, load_persisted_session_rkyv,
-    openai_to_capability_name, project_capabilities_to_openai_tools, save_persisted_session_rkyv,
-    select_direct_tools_for_prompt, test_connection, validate_base_url,
+    DrawingFindingCategory, DrawingReviewReport, LiveEngineSync, LiveStudioController, LlmConfig,
+    LlmProviderPreset, LlmUsage, NarrativeMemory, PersistedSession, PersistedTurn, PinnedFacts,
+    RedactedSecret, SESSION_MAGIC, STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY,
+    STATE_URI_DRAWING_REVIEW, STATE_URI_FEATURES_TIMELINE, STATE_URI_PROJECT_SUMMARY,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
+    STATE_URI_TOOLING_REVIEW, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
+    SelectionSummary, ToolingReviewReport, TurnIo, TutorDiagnosisReport, WorkerKind,
+    build_blackboard_context, build_loopback_router, capability_to_openai_name, estimate_tokens,
+    load_persisted_session_rkyv, openai_to_capability_name, project_capabilities_to_openai_tools,
+    save_persisted_session_rkyv, select_direct_tools_for_prompt, test_connection,
+    validate_base_url,
 };
-
 pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 pub(super) const SAMPLE_BOX_DOC: &str = concat!(

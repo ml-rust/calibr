@@ -49,6 +49,8 @@ install -m 0644 packaging/linux/calibr.desktop "${appdir}/usr/share/applications
 install -m 0644 packaging/linux/calibr-mime.xml "${appdir}/usr/share/mime/packages/calibr-mime.xml"
 install -m 0644 packaging/icons/calibr.svg "${appdir}/usr/share/icons/hicolor/scalable/apps/calibr.svg"
 install -m 0644 LICENSE "${appdir}/usr/share/doc/calibr/LICENSE"
+install -m 0644 crates/calibr-app/assets/fonts/ORLO-OFL.txt "${appdir}/usr/share/doc/calibr/ORLO-OFL.txt"
+install -m 0644 crates/calibr-app/assets/fonts/JETBRAINSMONO-OFL.txt "${appdir}/usr/share/doc/calibr/JETBRAINSMONO-OFL.txt"
 
 # appimagetool reads the desktop entry and icon from the AppDir root.
 install -m 0644 packaging/linux/calibr.desktop "${appdir}/calibr.desktop"

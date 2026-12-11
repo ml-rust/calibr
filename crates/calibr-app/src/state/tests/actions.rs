@@ -934,3 +934,38 @@ fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
 
     Ok(())
 }
+
+#[test]
+fn external_export_and_render_actions_reject_path_traversal_and_escape()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::blank();
+    state.open_sample("mounting-bracket")?;
+
+    let traversal = state.dispatch_action(&StudioAction::ExportExecute {
+        format: "STEP".to_owned(),
+        path: "../../etc/calibr_escape.step".to_owned(),
+    });
+    assert!(
+        traversal.is_err(),
+        "external AXP export must reject parent traversal"
+    );
+
+    let outside = state.dispatch_action(&StudioAction::ExportExecute {
+        format: "STL".to_owned(),
+        path: "/etc/calibr_forbidden.stl".to_owned(),
+    });
+    assert!(
+        outside.is_err(),
+        "external AXP export must reject paths outside workspace/temp roots"
+    );
+
+    let render_escape = state.dispatch_action(&StudioAction::RenderStudioRun {
+        output_path: Some("/etc/calibr_forbidden.png".to_owned()),
+    });
+    assert!(
+        render_escape.is_err(),
+        "external AXP render must reject paths outside workspace/temp roots"
+    );
+
+    Ok(())
+}

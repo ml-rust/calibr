@@ -49,8 +49,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 wgpu_context = "0.11"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axp-client = { version = "0.2.0", default-features = false, features = ["tls"] }
 axp-core = { version = "0.2.0", default-features = false }
 axp-proto = { version = "0.2.0", features = ["rkyv"] }

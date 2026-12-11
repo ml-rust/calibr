@@ -59,6 +59,8 @@ mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources" dist
 install -m 0755 "${bin_dir}/calibr-app" "${app}/Contents/MacOS/calibr-app"
 install -m 0755 "${bin_dir}/calibr" "${app}/Contents/MacOS/calibr"
 install -m 0644 "$icns" "${app}/Contents/Resources/calibr.icns"
+install -m 0644 crates/calibr-app/assets/fonts/ORLO-OFL.txt "${app}/Contents/Resources/ORLO-OFL.txt"
+install -m 0644 crates/calibr-app/assets/fonts/JETBRAINSMONO-OFL.txt "${app}/Contents/Resources/JETBRAINSMONO-OFL.txt"
 sed "s/@VERSION@/${VERSION}/g" packaging/macos/Info.plist.in >"${app}/Contents/Info.plist"
 plutil -lint "${app}/Contents/Info.plist"
 
@@ -155,8 +157,8 @@ fi
 staging="${work}/staging"
 mkdir -p "$staging"
 cp -p "${app}/Contents/MacOS/calibr" "${app}/Contents/MacOS/calibr-app" "$staging/"
-cp LICENSE README.md "$staging/"
-tar -czf "$archive" -C "$staging" calibr calibr-app LICENSE README.md
+cp LICENSE README.md crates/calibr-app/assets/fonts/ORLO-OFL.txt crates/calibr-app/assets/fonts/JETBRAINSMONO-OFL.txt "$staging/"
+tar -czf "$archive" -C "$staging" calibr calibr-app LICENSE README.md ORLO-OFL.txt JETBRAINSMONO-OFL.txt
 
 # ----------------------------------------------------------------------- dmg
 ln -s /Applications "${dmg_root}/Applications"

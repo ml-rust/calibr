@@ -1,7 +1,7 @@
 //! Unified [`StudioAction`] dispatcher on [`StudioState`] serving interactive GUI widgets,
 //! loopback AXP clients, and in-process AXP capabilities (`calibr.ui.action`).
 
-use std::path::Path;
+use std::path::{Component, PathBuf};
 
 use calibr::model::{BodyId, FeatureId};
 use calibr::sketch::SketchConstraint;
@@ -241,6 +241,84 @@ fn norm3(v: [f64; 3]) -> f64 {
 }
 
 impl StudioState {
+    fn confine_external_output_path(
+        &self,
+        raw_path: &str,
+        actor: ActorKind,
+    ) -> Result<PathBuf, AppError> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Cli("output path must not be empty".to_owned()));
+        }
+        let candidate = PathBuf::from(trimmed);
+        if actor == ActorKind::Human {
+            return Ok(candidate);
+        }
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(AppError::Cli(format!(
+                "external output path must not contain parent traversal ('..'): {trimmed}"
+            )));
+        }
+        let workspace_root = self.assistant_workspace_root();
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            workspace_root.join(&candidate)
+        };
+        let mut allowed_roots = Vec::with_capacity(3);
+        if let Ok(canon) = workspace_root.canonicalize() {
+            allowed_roots.push(canon);
+        }
+        if let Ok(cwd) = std::env::current_dir().and_then(|d| d.canonicalize())
+            && !allowed_roots.contains(&cwd)
+        {
+            allowed_roots.push(cwd);
+        }
+        if let Ok(tmp) = std::env::temp_dir().canonicalize()
+            && !allowed_roots.contains(&tmp)
+        {
+            allowed_roots.push(tmp);
+        }
+        // Walk up to the nearest existing ancestor and canonicalize it to block symlink escapes.
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut ancestor = resolved.as_path();
+        let canonical_base = loop {
+            if ancestor.exists() {
+                break ancestor.canonicalize().map_err(|err| {
+                    AppError::Cli(format!("invalid output path '{trimmed}': {err}"))
+                })?;
+            }
+            let Some(name) = ancestor.file_name() else {
+                return Err(AppError::Cli(format!(
+                    "external output path has no existing root ancestor: {trimmed}"
+                )));
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = ancestor.parent() else {
+                return Err(AppError::Cli(format!(
+                    "external output path has no parent directory: {trimmed}"
+                )));
+            };
+            ancestor = parent;
+        };
+        let mut normalized = canonical_base;
+        for seg in tail.into_iter().rev() {
+            normalized.push(seg);
+        }
+        if !allowed_roots
+            .iter()
+            .any(|root| normalized.starts_with(root))
+        {
+            return Err(AppError::Cli(format!(
+                "external output path '{trimmed}' escapes workspace and temp roots"
+            )));
+        }
+        Ok(normalized)
+    }
+
     /// Dispatches a [`StudioAction`] on behalf of an external/AXP controller, synchronizing
     /// automation state, publishing an [`ActivityEvent`](calibr_axp::ActivityEvent), and
     /// returning a [`StudioActionResult`] carrying the fresh [`StudioAutomationState`](calibr_axp::StudioAutomationState).
@@ -945,12 +1023,9 @@ impl StudioState {
             }
             StudioAction::ExportExecute { format, path } => {
                 let fmt = canonical_export_format(format)?;
-                let trimmed_path = path.trim();
-                if trimmed_path.is_empty() {
-                    return Err(AppError::Cli("export path must not be empty".to_owned()));
-                }
-                let out_path = Path::new(trimmed_path);
-                self.export_path = trimmed_path.to_owned();
+                let out_path = self.confine_external_output_path(path, actor)?;
+                let out_display = out_path.display().to_string();
+                self.export_path = out_display.clone();
                 let bytes = export_scene_with_eval_and_meshes(
                     &self.scene,
                     self.last_eval.as_deref(),
@@ -958,18 +1033,18 @@ impl StudioState {
                     &self.converted_brep_bodies,
                     fmt,
                     &self.unit_label,
-                    out_path,
+                    &out_path,
                 )?;
                 self.inspector = InspectorPanel::Hidden;
                 self.toast = Some((
                     false,
-                    format!("Exported {fmt} ({bytes} B) -> {}", out_path.display()),
+                    format!("Exported {fmt} ({bytes} B) -> {out_display}"),
                 ));
                 (
                     format!("Exported {fmt} ({bytes} B)"),
                     json!({
                         "format": fmt,
-                        "exported_path": trimmed_path,
+                        "exported_path": out_display,
                         "bytes_written": bytes,
                     }),
                 )
@@ -1430,8 +1505,16 @@ impl StudioState {
                 )
             }
             StudioAction::RenderStudioRun { output_path } => {
+                let confined_output = match output_path {
+                    Some(raw) => Some(
+                        self.confine_external_output_path(raw, actor)?
+                            .display()
+                            .to_string(),
+                    ),
+                    None => None,
+                };
                 let input = self
-                    .prepare_render_job_input(output_path.clone())
+                    .prepare_render_job_input(confined_output)
                     .map_err(AppError::Render)?;
                 let output = match execute_path_trace_render(input) {
                     Ok(out) => out,

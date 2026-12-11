@@ -1,7 +1,6 @@
 //! Pure-Rust Dioxus Native desktop workbench and headless screenshot suite for Calibr Studio.
 
 pub mod assembly_diag;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod automation;
 pub mod components;
 pub mod document;
@@ -21,14 +20,12 @@ pub use assembly_diag::{
     CONFLICT_RED_RGBA, OVERCONSTRAINED_AMBER_RGBA, build_assembly_diagnostic_overlays,
     build_assembly_diagnostic_overlays_with_bounds,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use automation::{
     AutomationServerGuard, CALIBR_LOCAL_APP_NAME, LocalEndpointManifest,
     build_studio_automation_state, compute_ui_tree, default_local_run_dir, is_automation_enabled,
     prune_stale_manifests, start_live_automation_server, start_live_automation_server_in,
     sync_automation_snapshots, ui_semantic_slug,
 };
-#[cfg(not(target_arch = "wasm32"))]
 pub use components::register_live_action_receiver;
 pub use components::{
     BrandMark, CadIcon, CadIconSvg, CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot,

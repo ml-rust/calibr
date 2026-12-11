@@ -29,6 +29,8 @@ install -m 0644 packaging/linux/calibr.desktop "${root}/usr/share/applications/c
 install -m 0644 packaging/linux/calibr-mime.xml "${root}/usr/share/mime/packages/calibr-mime.xml"
 install -m 0644 packaging/icons/calibr.svg "${root}/usr/share/icons/hicolor/scalable/apps/calibr.svg"
 install -m 0644 LICENSE "${root}/usr/share/doc/calibr/LICENSE"
+install -m 0644 crates/calibr-app/assets/fonts/ORLO-OFL.txt "${root}/usr/share/doc/calibr/ORLO-OFL.txt"
+install -m 0644 crates/calibr-app/assets/fonts/JETBRAINSMONO-OFL.txt "${root}/usr/share/doc/calibr/JETBRAINSMONO-OFL.txt"
 
 cat >"${root}/DEBIAN/control" <<EOF
 Package: calibr

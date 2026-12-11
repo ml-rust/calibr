@@ -43,7 +43,8 @@ switch ($Step) {
     'stage' {
         $binDir = Join-Path $repoRoot "target\$env:TARGET\release"
         New-Item -ItemType Directory -Force -Path $staging | Out-Null
-        Copy-Item (Join-Path $binDir 'calibr.exe'), (Join-Path $binDir 'calibr-app.exe'), LICENSE, README.md -Destination $staging
+        Copy-Item (Join-Path $binDir 'calibr.exe'), (Join-Path $binDir 'calibr-app.exe'), LICENSE, README.md, `
+            'crates\calibr-app\assets\fonts\ORLO-OFL.txt', 'crates\calibr-app\assets\fonts\JETBRAINSMONO-OFL.txt' -Destination $staging
         Write-Host "Staged executables in $staging"
     }
     'package' {

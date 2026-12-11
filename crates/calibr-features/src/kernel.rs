@@ -4175,10 +4175,113 @@ pub fn kernel_chamfer(
     d2: f64,
 ) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
     let mut model = target.model.clone();
-    let (solid, hist) = chamfer_edges(&mut model, target.solid, edges, d1, d2)?;
-    let ks = KernelSolid::new(model, solid)?;
-    ks.validate()?;
-    Ok((ks, hist))
+    match chamfer_edges(&mut model, target.solid, edges, d1, d2) {
+        Ok((solid, hist)) => {
+            let ks = KernelSolid::new(model, solid)?;
+            ks.validate()?;
+            Ok((ks, hist))
+        }
+        Err(BrepError::BooleanError(msg))
+            if edges.len() > 1 && msg.contains("expected 1 solid from chamfer") =>
+        {
+            chamfer_vertex_disjoint_batches(target, edges, d1, d2)
+                .map_err(|_| FeatureError::Kernel(BrepError::BooleanError(msg)))
+        }
+        Err(err) => Err(FeatureError::Kernel(err)),
+    }
+}
+
+/// Partitions `edges` into deterministic vertex-disjoint matchings and applies `chamfer_edges`
+/// sequentially when a 3-valent planar all-edge chamfer splits into multiple shells in `cadr-brep`.
+fn chamfer_vertex_disjoint_batches(
+    target: &KernelSolid,
+    edges: &[EdgeId],
+    d1: f64,
+    d2: f64,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let mut batches: Vec<Vec<(EdgeId, [f64; 3])>> = Vec::new();
+    let mut batch_vertices: Vec<BTreeSet<VertexId>> = Vec::new();
+
+    for &eid in edges {
+        let edge = target
+            .model
+            .edges
+            .get(eid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing edge {eid:?}")))?;
+        let mid = target.edge_midpoint(eid)?;
+        let mut placed = false;
+        for (b_idx, used) in batch_vertices.iter_mut().enumerate() {
+            if !used.contains(&edge.start) && !used.contains(&edge.end) {
+                used.insert(edge.start);
+                used.insert(edge.end);
+                batches[b_idx].push((eid, mid));
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            let mut used = BTreeSet::new();
+            used.insert(edge.start);
+            used.insert(edge.end);
+            batch_vertices.push(used);
+            batches.push(vec![(eid, mid)]);
+        }
+    }
+
+    if batches.len() <= 1 {
+        return Err(FeatureError::Kernel(BrepError::BooleanError(
+            "chamfer edges already vertex-disjoint".to_string(),
+        )));
+    }
+
+    let mut current = target.clone();
+    let mut combined_hist = EvolutionHistory::new();
+    let tol = (d1.max(d2) * 0.25).clamp(1e-2, 1.0);
+
+    for (idx, batch) in batches.iter().enumerate() {
+        let resolved_ids: Vec<EdgeId> = if idx == 0 {
+            batch.iter().map(|(eid, _)| *eid).collect()
+        } else {
+            let mut ids = Vec::with_capacity(batch.len());
+            let mut seen = BTreeSet::new();
+            for &(_, target_mid) in batch {
+                let mut best: Option<(EdgeId, f64)> = None;
+                for cand in current.edge_ids() {
+                    if seen.contains(&cand) {
+                        continue;
+                    }
+                    let Ok(cmid) = current.edge_midpoint(cand) else {
+                        continue;
+                    };
+                    let dist = ((cmid[0] - target_mid[0]).powi(2)
+                        + (cmid[1] - target_mid[1]).powi(2)
+                        + (cmid[2] - target_mid[2]).powi(2))
+                    .sqrt();
+                    if dist <= tol && best.is_none_or(|(_, bd)| dist < bd) {
+                        best = Some((cand, dist));
+                    }
+                }
+                if let Some((eid, _)) = best {
+                    seen.insert(eid);
+                    ids.push(eid);
+                }
+            }
+            ids
+        };
+
+        if resolved_ids.is_empty() {
+            continue;
+        }
+
+        let mut next_model = current.model.clone();
+        let (solid, hist) = chamfer_edges(&mut next_model, current.solid, &resolved_ids, d1, d2)?;
+        let next_ks = KernelSolid::new(next_model, solid)?;
+        next_ks.validate()?;
+        current = next_ks;
+        combined_hist = hist;
+    }
+
+    Ok((current, combined_hist))
 }
 
 /// Shells `target` into a thin-walled solid of wall `thickness` (positive inward, negative

@@ -255,6 +255,75 @@ pub enum StudioAction {
     AssistantDiscardPendingPatch,
     /// Re-previews the staged Assistant `dry_run` pending patch as a 3D ghost diff.
     AssistantRepreviewPendingPatch,
+    /// Applies or commits the active Direct Edit operation (committing an active gizmo drag if present).
+    DirectEditApply,
+    /// Knits open surface bodies into a watertight solid using an optional healing tolerance in mm.
+    SurfaceKnitApply {
+        /// Optional healing tolerance in millimeters (defaults to the active inspector tolerance or `0.01`).
+        tolerance_mm: Option<f64>,
+    },
+    /// Thickens open surface bodies into a solid using an optional wall thickness in mm.
+    SurfaceThickenApply {
+        /// Optional wall thickness in millimeters (defaults to `2.0`).
+        thickness_mm: Option<f64>,
+    },
+    /// Sets the mold tooling pull direction vector and re-runs mold tooling draft analysis.
+    MoldSetPullDir {
+        /// Pull direction vector `[x, y, z]`.
+        dir: [f64; 3],
+    },
+    /// Sets the minimum mold draft angle in degrees and re-runs mold tooling draft analysis.
+    MoldSetMinDraftDeg {
+        /// Minimum draft angle in degrees.
+        deg: f64,
+    },
+    /// Auto-generates an exploded assembly view and fits the viewport.
+    ExplodeAuto,
+    /// Collapses the exploded assembly view back to `0%`.
+    ExplodeCollapse,
+    /// Sets the exploded assembly view factor in `[0.0, 1.0]`.
+    ExplodeSetFactor {
+        /// Normalized explode factor in `0.0..=1.0`.
+        factor: f64,
+    },
+    /// Applies a `matlr` material preset by slug to the FEA simulation setup.
+    SimApplyMaterial {
+        /// Material preset slug (for example `"al_6061_t6"`, `"steel_1045"`, `"ti_6al_4v"`).
+        slug: String,
+    },
+    /// Generates a tetrahedral FEA mesh for the active solid body.
+    SimGenerateMesh,
+    /// Executes the configured structural FEA study synchronously on the active model.
+    SimRunFea,
+    /// Refreshes parametric design study variables from the active document.
+    DesignStudyRefresh,
+    /// Executes the configured parametric design study synchronously and stores the results.
+    DesignStudyRun,
+    /// Cancels an in-flight asynchronous parametric design study.
+    DesignStudyCancel,
+    /// Recomputes the ergonomic analysis (RULA/REBA/NIOSH/IK/reach/clearance) and manikin overlay.
+    ErgoRecompute,
+    /// Sets the ergonomic manikin posture (`"standing"|"seated"`) and recomputes ergonomics.
+    ErgoSetPosture {
+        /// Target posture mode (`"standing"` or `"seated"`).
+        posture: String,
+    },
+    /// Recomputes 3D print pre-flight checks and updates viewport overlays.
+    PrintPreflightRecompute,
+    /// Clears 3D print pre-flight highlight overlays from the viewport.
+    PrintPreflightClearHighlights,
+    /// Sets the Render Studio path-tracing quality preset (`"draft"|"studio"|"production"`).
+    RenderStudioSetQuality {
+        /// Target quality preset name (`"draft"`, `"studio"`, or `"production"`).
+        preset: String,
+    },
+    /// Executes a deterministic BVH path-trace render using current Render Studio settings.
+    RenderStudioRun {
+        /// Optional PNG output path to write the rendered image.
+        output_path: Option<String>,
+    },
+    /// Cancels an in-flight asynchronous Render Studio path-trace job.
+    RenderStudioCancel,
 }
 
 impl StudioAction {
@@ -324,6 +393,27 @@ impl StudioAction {
             Self::AssistantApprovePendingPatch => "assistant_approve_pending_patch",
             Self::AssistantDiscardPendingPatch => "assistant_discard_pending_patch",
             Self::AssistantRepreviewPendingPatch => "assistant_repreview_pending_patch",
+            Self::DirectEditApply => "direct_edit_apply",
+            Self::SurfaceKnitApply { .. } => "surface_knit_apply",
+            Self::SurfaceThickenApply { .. } => "surface_thicken_apply",
+            Self::MoldSetPullDir { .. } => "mold_set_pull_dir",
+            Self::MoldSetMinDraftDeg { .. } => "mold_set_min_draft_deg",
+            Self::ExplodeAuto => "explode_auto",
+            Self::ExplodeCollapse => "explode_collapse",
+            Self::ExplodeSetFactor { .. } => "explode_set_factor",
+            Self::SimApplyMaterial { .. } => "sim_apply_material",
+            Self::SimGenerateMesh => "sim_generate_mesh",
+            Self::SimRunFea => "sim_run_fea",
+            Self::DesignStudyRefresh => "design_study_refresh",
+            Self::DesignStudyRun => "design_study_run",
+            Self::DesignStudyCancel => "design_study_cancel",
+            Self::ErgoRecompute => "ergo_recompute",
+            Self::ErgoSetPosture { .. } => "ergo_set_posture",
+            Self::PrintPreflightRecompute => "print_preflight_recompute",
+            Self::PrintPreflightClearHighlights => "print_preflight_clear_highlights",
+            Self::RenderStudioSetQuality { .. } => "render_studio_set_quality",
+            Self::RenderStudioRun { .. } => "render_studio_run",
+            Self::RenderStudioCancel => "render_studio_cancel",
         }
     }
 }

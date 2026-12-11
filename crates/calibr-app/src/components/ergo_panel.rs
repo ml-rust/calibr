@@ -1,6 +1,7 @@
 //! Inspector panel component for Ergonomic Analysis: ANSUR II manikin controls,
 //! 7-DOF arm IK reach target, task loading, and live RULA/REBA/NIOSH/sightline/balance/clearance readouts.
 
+use calibr_axp::StudioAction;
 use calibr_ergo::{ArmSide, CouplingQuality, ManikinProfile, PostureMode, Sex};
 use dioxus_native::prelude::*;
 
@@ -142,7 +143,15 @@ fn manikin_card(
                     button {
                         key: "ergo-posture-{label}",
                         class: chip_class(ergo.posture == posture),
-                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.posture = posture),
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::ErgoSetPosture {
+                                posture: label.to_ascii_lowercase(),
+                            }) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
                         "{label}"
                     }
                 }
@@ -174,6 +183,17 @@ fn manikin_card(
                     } else {
                         "Reach Envelope: Off"
                     }
+                }
+                button {
+                    class: "secondary-btn",
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::ErgoRecompute) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "Recompute"
                 }
             }
         }

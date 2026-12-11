@@ -7,6 +7,7 @@ use calibr::model::{BodyId, FeatureId};
 use calibr::sketch::SketchConstraint;
 use calibr::view::{NavPreset, ShadingMode, StandardView};
 use calibr_axp::{ActivityPhase, ActorKind, StudioAction, StudioActionResult};
+use calibr_ergo::PostureMode;
 use serde_json::json;
 
 use super::{
@@ -18,6 +19,29 @@ use crate::components::icons::CadIcon;
 use crate::components::tool_strip::{execute_toolbar_action, resolve_toolbar_spec};
 use crate::document::export_scene_with_eval_and_meshes;
 use crate::error::AppError;
+use crate::render_studio::{RenderQualityPreset, execute_path_trace_render};
+use crate::study::execute_design_study;
+
+fn parse_ergo_posture(raw: &str) -> Result<PostureMode, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standing" | "stand" => Ok(PostureMode::Standing),
+        "seated" | "sit" | "sitting" => Ok(PostureMode::Seated),
+        other => Err(AppError::Render(format!(
+            "unknown ergonomic posture '{other}' (expected standing|seated)"
+        ))),
+    }
+}
+
+fn parse_render_quality_preset(raw: &str) -> Result<RenderQualityPreset, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "draft" => Ok(RenderQualityPreset::Draft),
+        "studio" => Ok(RenderQualityPreset::Studio),
+        "production" | "prod" => Ok(RenderQualityPreset::Production),
+        other => Err(AppError::Render(format!(
+            "unknown render quality preset '{other}' (expected draft|studio|production)"
+        ))),
+    }
+}
 fn parse_workspace_mode(raw: &str) -> Result<WorkspaceMode, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "part" | "modeling" => Ok(WorkspaceMode::Part),
@@ -1036,6 +1060,407 @@ impl StudioState {
                 (
                     "Re-previewed pending Assistant patch".to_owned(),
                     json!({ "has_pending_patch": self.copilot.pending_patch.is_some() }),
+                )
+            }
+            StudioAction::DirectEditApply => {
+                let committed_drag = self.commit_gizmo_drag()?;
+                let (applied, op_name) = if committed_drag {
+                    let name = match &self.inspector {
+                        InspectorPanel::DirectEdit { op_name, .. } => op_name.clone(),
+                        _ => "DirectEdit".to_owned(),
+                    };
+                    (true, name)
+                } else if let InspectorPanel::DirectEdit {
+                    op_name,
+                    delta_label,
+                    ..
+                } = &self.inspector
+                {
+                    let op_name = op_name.clone();
+                    let toast_msg = format!("Applied Direct Edit: {op_name} ({delta_label})");
+                    self.world_triad_anchor = None;
+                    self.inspector = InspectorPanel::Hidden;
+                    self.toast = Some((false, toast_msg));
+                    self.bump_sketch_revision();
+                    (true, op_name)
+                } else {
+                    (false, String::new())
+                };
+                (
+                    if applied {
+                        format!("Applied direct edit '{op_name}'")
+                    } else {
+                        "No active direct edit to apply".to_owned()
+                    },
+                    json!({
+                        "applied": applied,
+                        "committed_gizmo_drag": committed_drag,
+                        "op_name": op_name,
+                    }),
+                )
+            }
+            StudioAction::SurfaceKnitApply { tolerance_mm } => {
+                let tol = tolerance_mm.unwrap_or_else(|| match self.inspector {
+                    InspectorPanel::SurfaceKnit { tolerance_mm, .. } => tolerance_mm,
+                    _ => 0.01,
+                });
+                if !tol.is_finite() || tol <= 0.0 {
+                    return Err(AppError::Render(
+                        "surface knit tolerance_mm must be finite and positive".to_owned(),
+                    ));
+                }
+                let fid = self.surface_knit(tol)?;
+                (
+                    format!(
+                        "Knitted surface to solid (feature {}, tol {tol:.4} mm)",
+                        fid.0
+                    ),
+                    json!({
+                        "feature_id": fid.0,
+                        "tolerance_mm": tol,
+                        "body_count": self.scene.bodies.len(),
+                    }),
+                )
+            }
+            StudioAction::SurfaceThickenApply { thickness_mm } => {
+                let thickness = thickness_mm.unwrap_or(2.0);
+                if !thickness.is_finite() || thickness <= 0.0 {
+                    return Err(AppError::Render(
+                        "surface thicken thickness_mm must be finite and positive".to_owned(),
+                    ));
+                }
+                let fid = self.surface_thicken(thickness)?;
+                (
+                    format!("Thickened surface by {thickness:.2} mm (feature {})", fid.0),
+                    json!({
+                        "feature_id": fid.0,
+                        "thickness_mm": thickness,
+                        "body_count": self.scene.bodies.len(),
+                    }),
+                )
+            }
+            StudioAction::MoldSetPullDir { dir } => {
+                if !dir.iter().all(|v| v.is_finite()) || norm3(*dir) <= 1.0e-9 {
+                    return Err(AppError::Render(
+                        "mold pull direction must be finite and non-zero".to_owned(),
+                    ));
+                }
+                let dir_f32 = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
+                let report = self.set_mold_pull_direction(dir_f32)?;
+                (
+                    format!(
+                        "Updated mold pull direction to [{:.2}, {:.2}, {:.2}]",
+                        dir[0], dir[1], dir[2]
+                    ),
+                    json!({
+                        "pull_dir": dir,
+                        "tooling_ready": report.tooling_ready,
+                        "core_area_mm2": report.core_area_mm2,
+                        "cavity_area_mm2": report.cavity_area_mm2,
+                        "marginal_draft_area_mm2": report.marginal_draft_area_mm2,
+                        "undercut_area_mm2": report.undercut_area_mm2,
+                        "parting_loop_count": report.parting_lines.len(),
+                    }),
+                )
+            }
+            StudioAction::MoldSetMinDraftDeg { deg } => {
+                if !deg.is_finite() || *deg <= 0.0 {
+                    return Err(AppError::Render(
+                        "mold min_draft_deg must be finite and positive".to_owned(),
+                    ));
+                }
+                let report = self.set_mold_min_draft_deg(*deg as f32)?;
+                (
+                    format!(
+                        "Updated mold min draft angle to {:.1}°",
+                        self.scene.min_draft_deg
+                    ),
+                    json!({
+                        "min_draft_deg": self.scene.min_draft_deg,
+                        "tooling_ready": report.tooling_ready,
+                        "core_area_mm2": report.core_area_mm2,
+                        "cavity_area_mm2": report.cavity_area_mm2,
+                        "marginal_draft_area_mm2": report.marginal_draft_area_mm2,
+                        "undercut_area_mm2": report.undercut_area_mm2,
+                        "parting_loop_count": report.parting_lines.len(),
+                    }),
+                )
+            }
+            StudioAction::ExplodeAuto => {
+                self.auto_explode_assembly();
+                let _ = self.fit_all();
+                let exploded_pct = (self.explode_factor * 100.0).round();
+                (
+                    format!(
+                        "Auto-exploded assembly ({} steps, {exploded_pct:.0}%)",
+                        self.explode_steps.len()
+                    ),
+                    json!({
+                        "step_count": self.explode_steps.len(),
+                        "explode_factor": self.explode_factor,
+                        "exploded_pct": exploded_pct,
+                    }),
+                )
+            }
+            StudioAction::ExplodeCollapse => {
+                self.collapse_exploded_view();
+                let exploded_pct = (self.explode_factor * 100.0).round();
+                (
+                    "Collapsed exploded view".to_owned(),
+                    json!({
+                        "step_count": self.explode_steps.len(),
+                        "explode_factor": self.explode_factor,
+                        "exploded_pct": exploded_pct,
+                    }),
+                )
+            }
+            StudioAction::ExplodeSetFactor { factor } => {
+                if !factor.is_finite() {
+                    return Err(AppError::Render("explode factor must be finite".to_owned()));
+                }
+                let clamped = factor.clamp(0.0, 1.0);
+                self.set_explode_factor(clamped);
+                let exploded_pct = (self.explode_factor * 100.0).round();
+                (
+                    format!("Set explode factor to {exploded_pct:.0}%"),
+                    json!({
+                        "step_count": self.explode_steps.len(),
+                        "explode_factor": self.explode_factor,
+                        "exploded_pct": exploded_pct,
+                    }),
+                )
+            }
+            StudioAction::SimApplyMaterial { slug } => {
+                if !self.sim_setup.apply_matlr_preset(slug) {
+                    return Err(AppError::Render(format!(
+                        "unknown matlr material preset '{slug}'"
+                    )));
+                }
+                self.bump_sketch_revision();
+                (
+                    format!(
+                        "Applied FEA material preset '{}'",
+                        self.sim_setup.material_name
+                    ),
+                    json!({
+                        "material_id": self.sim_setup.material_id,
+                        "material_name": self.sim_setup.material_name,
+                        "youngs_modulus_mpa": self.sim_setup.youngs_modulus_mpa,
+                        "poissons_ratio": self.sim_setup.poissons_ratio,
+                        "yield_mpa": self.sim_setup.yield_mpa,
+                    }),
+                )
+            }
+            StudioAction::SimGenerateMesh => {
+                let (nodes, elements) = self.sim_generate_mesh()?;
+                (
+                    format!("Generated FEA mesh ({nodes} nodes, {elements} elements)"),
+                    json!({
+                        "nodes": nodes,
+                        "elements": elements,
+                    }),
+                )
+            }
+            StudioAction::SimRunFea => {
+                let von_mises_mpa = self.run_live_fea()?;
+                (
+                    format!("FEA solve complete (max von Mises {von_mises_mpa:.2} MPa)"),
+                    json!({
+                        "von_mises_mpa": von_mises_mpa,
+                        "min_fos": self.sim_setup.min_fos,
+                        "buckling_load_factor": self.sim_setup.buckling_load_factor,
+                        "modal_frequency_count": self.sim_setup.modal_frequencies_hz.len(),
+                    }),
+                )
+            }
+            StudioAction::DesignStudyRefresh => {
+                self.refresh_design_study_variables();
+                let var_names: Vec<&str> = self
+                    .design_study
+                    .variables
+                    .iter()
+                    .map(|v| v.name.as_str())
+                    .collect();
+                (
+                    format!(
+                        "Refreshed {} design study variable(s)",
+                        self.design_study.variables.len()
+                    ),
+                    json!({
+                        "variable_count": self.design_study.variables.len(),
+                        "variables": var_names,
+                    }),
+                )
+            }
+            StudioAction::DesignStudyRun => {
+                if self.design_study.variables.is_empty() {
+                    self.refresh_design_study_variables();
+                }
+                let input = self
+                    .prepare_design_study_input(None)
+                    .map_err(AppError::Render)?;
+                let result = execute_design_study(input).map_err(AppError::Render)?;
+                let eval_count = result.total_evaluations;
+                let pareto_count = result.pareto_front.len();
+                let infeasible_count = result.infeasible_geometry_count;
+                self.apply_design_study_result(result);
+                (
+                    format!("Design study complete ({eval_count} evals, {pareto_count} Pareto)"),
+                    json!({
+                        "eval_count": eval_count,
+                        "pareto_count": pareto_count,
+                        "infeasible_count": infeasible_count,
+                    }),
+                )
+            }
+            StudioAction::DesignStudyCancel => {
+                self.cancel_design_study();
+                (
+                    "Cancelled design study".to_owned(),
+                    json!({
+                        "running": self.design_study.running,
+                    }),
+                )
+            }
+            StudioAction::ErgoRecompute => {
+                self.ergo.enabled = true;
+                self.recompute_ergonomics();
+                let (rula_score, reba_score, ergo_risk_level, reach_ok) =
+                    if let Some(report) = self.ergo.report {
+                        (
+                            Some(report.rula.grand_score),
+                            Some(report.reba.grand_score),
+                            format!("{:?}", report.reba.risk_level),
+                            report.reach.target_in_secondary,
+                        )
+                    } else {
+                        (None, None, "None".to_owned(), false)
+                    };
+                (
+                    format!("Recomputed ergonomics (risk {ergo_risk_level})"),
+                    json!({
+                        "enabled": self.ergo.enabled,
+                        "posture": format!("{:?}", self.ergo.posture),
+                        "rula_score": rula_score,
+                        "reba_score": reba_score,
+                        "ergo_risk_level": ergo_risk_level,
+                        "within_secondary_reach": reach_ok,
+                    }),
+                )
+            }
+            StudioAction::ErgoSetPosture { posture } => {
+                let mode = parse_ergo_posture(posture)?;
+                self.ergo.posture = mode;
+                self.ergo.enabled = true;
+                self.recompute_ergonomics();
+                let ergo_risk_level = self
+                    .ergo
+                    .report
+                    .map(|r| format!("{:?}", r.reba.risk_level))
+                    .unwrap_or_else(|| "None".to_owned());
+                (
+                    format!("Set ergonomic posture to {mode:?}"),
+                    json!({
+                        "posture": format!("{mode:?}"),
+                        "ergo_risk_level": ergo_risk_level,
+                    }),
+                )
+            }
+            StudioAction::PrintPreflightRecompute => {
+                self.recompute_print_preflight();
+                let (ready_to_print, body_count, overhang_triangles, floating_bodies) =
+                    if let Some(report) = &self.print_preflight.report {
+                        let overhangs: usize = report
+                            .bodies
+                            .iter()
+                            .map(|b| b.overhang_triangle_count)
+                            .sum();
+                        let floating = report
+                            .bodies
+                            .iter()
+                            .filter(|b| b.floating_above_bed)
+                            .count();
+                        (
+                            report.ready_to_print,
+                            report.bodies.len(),
+                            overhangs,
+                            floating,
+                        )
+                    } else {
+                        (false, 0, 0, 0)
+                    };
+                (
+                    format!(
+                        "Print pre-flight complete ({body_count} bodies, ready={ready_to_print})"
+                    ),
+                    json!({
+                        "ready_to_print": ready_to_print,
+                        "body_count": body_count,
+                        "overhang_triangles": overhang_triangles,
+                        "floating_bodies": floating_bodies,
+                    }),
+                )
+            }
+            StudioAction::PrintPreflightClearHighlights => {
+                self.clear_print_preflight_highlights();
+                (
+                    "Cleared print pre-flight highlights".to_owned(),
+                    json!({
+                        "overlay_count": self.scene.overlays.len(),
+                    }),
+                )
+            }
+            StudioAction::RenderStudioSetQuality { preset } => {
+                let parsed = parse_render_quality_preset(preset)?;
+                if self.render_studio.running {
+                    return Err(AppError::Render(
+                        "cannot change render quality while a render job is running".to_owned(),
+                    ));
+                }
+                self.render_studio.preset = parsed;
+                self.render_studio.target_samples = parsed.target_samples();
+                let (w, h) = parsed.dimensions();
+                (
+                    format!("Set Render Studio quality to {}", parsed.label()),
+                    json!({
+                        "preset": parsed.label(),
+                        "render_size": [w, h],
+                        "target_samples": parsed.target_samples(),
+                    }),
+                )
+            }
+            StudioAction::RenderStudioRun { output_path } => {
+                let input = self
+                    .prepare_render_job_input(output_path.clone())
+                    .map_err(AppError::Render)?;
+                let output = match execute_path_trace_render(input) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        self.fail_render_job(err.clone());
+                        return Err(AppError::Render(err));
+                    }
+                };
+                let width = output.width;
+                let height = output.height;
+                let samples_completed = output.samples_completed;
+                let saved_path = output.output_path.clone();
+                self.apply_render_job_output(output);
+                (
+                    format!("Rendered {width}x{height} ({samples_completed} spp)"),
+                    json!({
+                        "render_size": [width, height],
+                        "samples_completed": samples_completed,
+                        "output_path": saved_path,
+                    }),
+                )
+            }
+            StudioAction::RenderStudioCancel => {
+                self.cancel_render_job();
+                (
+                    "Cancelled Render Studio job".to_owned(),
+                    json!({
+                        "running": self.render_studio.running,
+                    }),
                 )
             }
         };

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use calibr::sim::{BodyPreflightFinding, PrintPreflightReport};
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::state::StudioState;
@@ -102,7 +103,9 @@ pub fn PrintPreflightPanel() -> Element {
                     class: "secondary-btn",
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.clear_print_preflight_highlights();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::PrintPreflightClearHighlights) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
                         sync_bridge(&bridge.read(), &app);
                     },
                     "Clear Highlights"
@@ -111,7 +114,9 @@ pub fn PrintPreflightPanel() -> Element {
                     class: "primary-btn",
                     onclick: move |_| {
                         let mut app = state.write();
-                        app.recompute_print_preflight();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::PrintPreflightRecompute) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
                         sync_bridge(&bridge.read(), &app);
                     },
                     "Re-Check"

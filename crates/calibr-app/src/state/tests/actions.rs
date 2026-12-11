@@ -782,3 +782,155 @@ fn closing_unit1_sidebar_status_overlays_tutorials_and_assistant_actions_work()
 
     Ok(())
 }
+
+#[test]
+fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Mounting bracket: DirectEditApply, MoldSetPullDir, MoldSetMinDraftDeg,
+    //    ExplodeAuto, ExplodeSetFactor, ExplodeCollapse, DesignStudyRefresh, DesignStudyRun,
+    //    ErgoSetPosture, ErgoRecompute, PrintPreflightRecompute, PrintPreflightClearHighlights,
+    //    RenderStudioSetQuality, RenderStudioRun.
+    let mut state = StudioState::default();
+    state.open_sample("mounting-bracket")?;
+
+    // Direct Edit
+    state.start_direct_edit();
+    let de_res = state.dispatch_action(&StudioAction::DirectEditApply)?;
+    assert!(de_res.ok);
+    assert_eq!(de_res.data["applied"], json!(true));
+    assert_eq!(de_res.data["op_name"], json!("OffsetFace"));
+
+    // Mold Tooling
+    let mold_dir = state.dispatch_action(&StudioAction::MoldSetPullDir {
+        dir: [1.0, 0.0, 0.0],
+    })?;
+    assert!(mold_dir.ok);
+    assert!(mold_dir.data["core_area_mm2"].as_f64().is_some());
+    assert!(mold_dir.data["undercut_area_mm2"].as_f64().is_some());
+
+    let mold_draft = state.dispatch_action(&StudioAction::MoldSetMinDraftDeg { deg: 2.0 })?;
+    assert!(mold_draft.ok);
+    assert_eq!(mold_draft.data["min_draft_deg"], json!(2.0));
+
+    // Exploded View
+    let exp_auto = state.dispatch_action(&StudioAction::ExplodeAuto)?;
+    assert!(exp_auto.ok);
+    assert_eq!(exp_auto.data["exploded_pct"], json!(100.0));
+
+    let exp_half = state.dispatch_action(&StudioAction::ExplodeSetFactor { factor: 0.5 })?;
+    assert!(exp_half.ok);
+    assert_eq!(exp_half.data["exploded_pct"], json!(50.0));
+
+    let exp_collapse = state.dispatch_action(&StudioAction::ExplodeCollapse)?;
+    assert!(exp_collapse.ok);
+    assert_eq!(exp_collapse.data["exploded_pct"], json!(0.0));
+
+    // Design Study (keep sample budget small so test runs quickly and deterministically)
+    let ds_refresh = state.dispatch_action(&StudioAction::DesignStudyRefresh)?;
+    assert!(ds_refresh.ok);
+    assert!(
+        ds_refresh.data["variable_count"].as_u64().unwrap_or(0) > 0,
+        "mounting-bracket should expose numeric parameters for design study"
+    );
+    state.design_study.sample_count = 4;
+    let ds_run = state.dispatch_action(&StudioAction::DesignStudyRun)?;
+    assert!(ds_run.ok);
+    assert!(
+        ds_run.data["eval_count"].as_u64().unwrap_or(0) > 0,
+        "DesignStudyRun must execute real evaluations"
+    );
+    assert!(state.design_study.result.is_some());
+
+    let ds_cancel = state.dispatch_action(&StudioAction::DesignStudyCancel)?;
+    assert!(ds_cancel.ok);
+
+    // Ergonomics
+    let ergo_posture = state.dispatch_action(&StudioAction::ErgoSetPosture {
+        posture: "seated".to_owned(),
+    })?;
+    assert!(ergo_posture.ok);
+    assert_eq!(ergo_posture.data["posture"], json!("Seated"));
+    assert!(ergo_posture.data["ergo_risk_level"].is_string());
+
+    let ergo_recomp = state.dispatch_action(&StudioAction::ErgoRecompute)?;
+    assert!(ergo_recomp.ok);
+    assert!(ergo_recomp.data["rula_score"].as_u64().is_some());
+    assert!(ergo_recomp.data["reba_score"].as_u64().is_some());
+    assert!(state.ergo.report.is_some());
+
+    // Print Preflight
+    let pp_recomp = state.dispatch_action(&StudioAction::PrintPreflightRecompute)?;
+    assert!(pp_recomp.ok);
+    assert!(pp_recomp.data["body_count"].as_u64().unwrap_or(0) > 0);
+    assert!(pp_recomp.data["overhang_triangles"].as_u64().is_some());
+    assert!(state.print_preflight.report.is_some());
+
+    let pp_clear = state.dispatch_action(&StudioAction::PrintPreflightClearHighlights)?;
+    assert!(pp_clear.ok);
+    assert_eq!(pp_clear.data["overlay_count"], json!(0));
+
+    // Render Studio
+    let rs_qual = state.dispatch_action(&StudioAction::RenderStudioSetQuality {
+        preset: "draft".to_owned(),
+    })?;
+    assert!(rs_qual.ok);
+    assert_eq!(rs_qual.data["preset"], json!("Draft"));
+    assert_eq!(rs_qual.data["render_size"], json!([320, 240]));
+
+    let rs_run = state.dispatch_action(&StudioAction::RenderStudioRun { output_path: None })?;
+    assert!(rs_run.ok);
+    assert_eq!(rs_run.data["render_size"], json!([320, 240]));
+    assert!(rs_run.data["samples_completed"].as_u64().unwrap_or(0) > 0);
+    assert!(state.render_studio.last_frame_rgba.is_some());
+
+    let rs_cancel = state.dispatch_action(&StudioAction::RenderStudioCancel)?;
+    assert!(rs_cancel.ok);
+
+    // 2. FEA L-Bracket: SimApplyMaterial, SimGenerateMesh, SimRunFea
+    let mut fea_state = StudioState::default();
+    fea_state.open_sample("fea-l-bracket")?;
+
+    let mat_res = fea_state.dispatch_action(&StudioAction::SimApplyMaterial {
+        slug: "steel_1045".to_owned(),
+    })?;
+    assert!(mat_res.ok);
+    assert_eq!(mat_res.data["material_id"], json!("steel_1045"));
+
+    let mesh_res = fea_state.dispatch_action(&StudioAction::SimGenerateMesh)?;
+    assert!(mesh_res.ok);
+    assert!(mesh_res.data["nodes"].as_u64().unwrap_or(0) > 0);
+    assert!(mesh_res.data["elements"].as_u64().unwrap_or(0) > 0);
+
+    let fea_res = fea_state.dispatch_action(&StudioAction::SimRunFea)?;
+    assert!(fea_res.ok);
+    assert!(
+        fea_res.data["von_mises_mpa"].as_f64().unwrap_or(0.0) > 0.0,
+        "SimRunFea must produce positive von Mises stress"
+    );
+
+    // 3. Surface Knit & Thicken on an open surface body
+    let mut surf_state = StudioState::default();
+    surf_state.open_sample("mounting-bracket")?;
+    surf_state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "surface".to_owned(),
+    })?;
+    surf_state.dispatch_action(&StudioAction::ToolInvoke {
+        label: "Loft Surface".to_owned(),
+    })?;
+    let knit_res = surf_state.dispatch_action(&StudioAction::SurfaceKnitApply {
+        tolerance_mm: Some(0.05),
+    })?;
+    assert!(knit_res.ok);
+    assert!(knit_res.data["feature_id"].as_u64().is_some());
+
+    surf_state.dispatch_action(&StudioAction::ToolInvoke {
+        label: "Loft Surface".to_owned(),
+    })?;
+    let thicken_res = surf_state.dispatch_action(&StudioAction::SurfaceThickenApply {
+        thickness_mm: Some(2.0),
+    })?;
+    assert!(thicken_res.ok);
+    assert!(thicken_res.data["feature_id"].as_u64().is_some());
+
+    Ok(())
+}

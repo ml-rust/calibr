@@ -2,6 +2,7 @@
 //! thin-lens camera DOF, `matlr` PBR appearances, progressive BVH path tracing, and PNG export.
 
 use calibr::view::HdriEnvironment;
+use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::render_studio::RenderQualityPreset;
@@ -392,10 +393,12 @@ fn path_trace_card(
                         disabled: view.running,
                         onclick: move |_| {
                             let mut app = state.write();
-                            if !app.render_studio.running {
-                                app.render_studio.preset = preset;
-                                app.render_studio.target_samples = preset.target_samples();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::RenderStudioSetQuality {
+                                preset: preset.label().to_ascii_lowercase(),
+                            }) {
+                                app.toast = Some((true, format!("{err}")));
                             }
+                            sync_bridge(&bridge.read(), &app);
                         },
                         "{preset.label()}"
                     }
@@ -416,7 +419,9 @@ fn path_trace_card(
                         class: "secondary-btn",
                         onclick: move |_| {
                             let mut app = state.write();
-                            app.cancel_render_job();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::RenderStudioCancel) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Cancel"

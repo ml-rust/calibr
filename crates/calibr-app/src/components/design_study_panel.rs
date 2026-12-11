@@ -11,6 +11,7 @@ use dioxus_native::prelude::*;
 use crate::state::StudioState;
 use crate::study::{DesignStudyState, StudyMethodKind, has_configured_fea};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+use calibr_axp::StudioAction;
 
 const PRIMARY_OBJECTIVES: [(&str, StudyGoal); 3] = [
     ("Min Mass", StudyGoal::Minimize(StudyMetric::MassKg)),
@@ -184,7 +185,10 @@ fn variables_card(mut state: Signal<StudioState>, study: &DesignStudyState) -> E
                     class: "secondary-btn",
                     disabled: study.running,
                     onclick: move |_| {
-                        state.write().refresh_design_study_variables();
+                        let mut app = state.write();
+                        if let Err(err) = app.dispatch_human_action(&StudioAction::DesignStudyRefresh) {
+                            app.toast = Some((true, format!("{err}")));
+                        }
                     },
                     "Refresh"
                 }
@@ -396,7 +400,9 @@ fn objectives_and_actions_card(
                         class: "secondary-btn",
                         onclick: move |_| {
                             let mut app = state.write();
-                            app.cancel_design_study();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::DesignStudyCancel) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
                             sync_bridge(&bridge.read(), &app);
                         },
                         "Cancel"

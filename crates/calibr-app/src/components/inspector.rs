@@ -446,6 +446,19 @@ pub fn Inspector() -> Element {
                                 span { class: "field-label", "PTN Health" }
                                 span { class: "field-value", "{ptn_status}" }
                             }
+                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                                button {
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.dispatch_human_action(&StudioAction::DirectEditApply) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Apply"
+                                }
+                            }
                         }
                     },
                     InspectorPanel::HealReport(report) => rsx! {
@@ -642,7 +655,12 @@ pub fn Inspector() -> Element {
                                         },
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            let _ = app.sim_setup.apply_matlr_preset(slug);
+                                            if let Err(err) = app.dispatch_human_action(&StudioAction::SimApplyMaterial {
+                                                slug: slug.to_owned(),
+                                            }) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
                                         },
                                         "{label}"
                                     }
@@ -786,7 +804,7 @@ pub fn Inspector() -> Element {
                                     disabled: sim_setup.is_solving,
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        if let Err(err) = app.sim_generate_mesh() {
+                                        if let Err(err) = app.dispatch_human_action(&StudioAction::SimGenerateMesh) {
                                             app.toast = Some((true, format!("{err}")));
                                         }
                                         sync_bridge(&bridge.read(), &app);
@@ -1057,7 +1075,9 @@ pub fn Inspector() -> Element {
                                         },
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            if let Err(err) = app.set_mold_pull_direction(dir) {
+                                            if let Err(err) = app.dispatch_human_action(&StudioAction::MoldSetPullDir {
+                                                dir: [f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])],
+                                            }) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);
@@ -1077,7 +1097,9 @@ pub fn Inspector() -> Element {
                                         },
                                         onclick: move |_| {
                                             let mut app = state.write();
-                                            if let Err(err) = app.set_mold_min_draft_deg(deg) {
+                                            if let Err(err) = app.dispatch_human_action(&StudioAction::MoldSetMinDraftDeg {
+                                                deg: f64::from(deg),
+                                            }) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);
@@ -1152,13 +1174,9 @@ pub fn Inspector() -> Element {
                                     class: "secondary-btn",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        let tol = match app.inspector {
-                                            InspectorPanel::SurfaceKnit { tolerance_mm, .. } => {
-                                                tolerance_mm
-                                            }
-                                            _ => 0.01,
-                                        };
-                                        if let Err(err) = app.surface_knit(tol) {
+                                        if let Err(err) = app.dispatch_human_action(&StudioAction::SurfaceKnitApply {
+                                            tolerance_mm: None,
+                                        }) {
                                             app.toast = Some((true, format!("{err}")));
                                         }
                                         sync_bridge(&bridge.read(), &app);
@@ -1169,7 +1187,9 @@ pub fn Inspector() -> Element {
                                     class: "primary-btn",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        if let Err(err) = app.surface_thicken(2.0) {
+                                        if let Err(err) = app.dispatch_human_action(&StudioAction::SurfaceThickenApply {
+                                            thickness_mm: Some(2.0),
+                                        }) {
                                             app.toast = Some((true, format!("{err}")));
                                         }
                                         sync_bridge(&bridge.read(), &app);
@@ -1207,8 +1227,9 @@ pub fn Inspector() -> Element {
                                     class: "primary-btn explode-action-btn",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        app.auto_explode_assembly();
-                                        let _ = app.fit_all();
+                                        if let Err(err) = app.dispatch_human_action(&StudioAction::ExplodeAuto) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
                                         sync_bridge(&bridge.read(), &app);
                                     },
                                     "Auto Explode"
@@ -1217,7 +1238,9 @@ pub fn Inspector() -> Element {
                                     class: "secondary-btn explode-action-btn",
                                     onclick: move |_| {
                                         let mut app = state.write();
-                                        app.collapse_exploded_view();
+                                        if let Err(err) = app.dispatch_human_action(&StudioAction::ExplodeCollapse) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
                                         sync_bridge(&bridge.read(), &app);
                                     },
                                     "Collapse"

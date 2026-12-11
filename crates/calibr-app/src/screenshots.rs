@@ -1024,4 +1024,48 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn headless_dom_scales_with_ui_zoom_presets() -> Result<(), AppError> {
+        use super::inspect_rendered_dom_rects;
+        use crate::state::StudioState;
+
+        let wanted = ["status.ui-zoom", "workspace.part"];
+        let mut heights = Vec::new();
+
+        for zoom in [90_u16, 100_u16, 125_u16] {
+            let mut state = StudioState::blank();
+            state.ui_zoom_percent = zoom;
+            let rects = inspect_rendered_dom_rects(&state, 1280, 720, 1.0, &wanted)?;
+
+            let mut zoom_heights = [0.0_f32; 2];
+            for (idx, &id) in wanted.iter().enumerate() {
+                let Some(r) = rects.get(id) else {
+                    return Err(AppError::Cli(format!(
+                        "ui_zoom={zoom}%: missing semantic element '{id}'"
+                    )));
+                };
+                assert!(
+                    r[2].is_finite() && r[3].is_finite() && r[2] > 0.0 && r[3] > 0.0,
+                    "ui_zoom={zoom}%: expected positive finite size for '{id}', got {r:?}"
+                );
+                zoom_heights[idx] = r[3];
+            }
+            heights.push(zoom_heights);
+        }
+
+        assert!(
+            heights[0][0] < heights[1][0] && heights[1][0] < heights[2][0],
+            "expected status.ui-zoom height to increase with zoom: {:?}",
+            heights
+        );
+        assert!(
+            heights[0][1] < heights[1][1] && heights[1][1] < heights[2][1],
+            "expected workspace.part height to increase with zoom: {:?}",
+            heights
+        );
+
+        Ok(())
+    }
 }

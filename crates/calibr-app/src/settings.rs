@@ -66,6 +66,49 @@ pub const ASSISTANT_WINDOW_MIN_WIDTH: u32 = 320;
 /// Minimum detached Assistant window height in logical pixels.
 pub const ASSISTANT_WINDOW_MIN_HEIGHT: u32 = 480;
 
+/// Supported Studio UI interface size zoom presets in percent.
+pub const UI_ZOOM_PRESETS: [u16; 4] = [90, 100, 110, 125];
+
+/// Default Studio UI interface size zoom percentage (`100%`).
+pub const DEFAULT_UI_ZOOM_PERCENT: u16 = 100;
+
+/// Snaps an arbitrary UI zoom percentage to the nearest supported preset in [`UI_ZOOM_PRESETS`].
+#[must_use]
+pub const fn normalize_ui_zoom_percent(percent: u16) -> u16 {
+    if percent <= 95 {
+        90
+    } else if percent <= 105 {
+        100
+    } else if percent <= 117 {
+        110
+    } else {
+        125
+    }
+}
+
+/// Advances `current` to the next supported preset in [`UI_ZOOM_PRESETS`] (`90 -> 100 -> 110 -> 125 -> 90`).
+#[must_use]
+pub const fn next_ui_zoom_percent(current: u16) -> u16 {
+    match normalize_ui_zoom_percent(current) {
+        90 => 100,
+        100 => 110,
+        110 => 125,
+        _ => 90,
+    }
+}
+
+/// Returns the root CSS `html { font-size: ...; }` rule corresponding to `percent`.
+#[must_use]
+pub fn ui_zoom_root_font_size_css(percent: u16) -> String {
+    let size = match normalize_ui_zoom_percent(percent) {
+        90 => "9px",
+        100 => "10px",
+        110 => "11px",
+        _ => "12.5px",
+    };
+    format!("html {{ font-size: {size}; }}")
+}
+
 /// Returns the OS-native path to Calibr's persisted `settings.json` file.
 ///
 /// - Linux: `$XDG_CONFIG_HOME/calibr/settings.json`, fallback `$HOME/.config/calibr/settings.json`.
@@ -443,6 +486,9 @@ pub struct StudioPreferences {
     /// Persisted main Studio window geometry in logical pixels.
     #[serde(default)]
     pub window: Option<WindowGeometry>,
+    /// Persisted Studio UI interface size percentage (`90`, `100`, `110`, or `125`).
+    #[serde(default = "default_ui_zoom_percent")]
+    pub ui_zoom_percent: u16,
 }
 
 impl Default for StudioPreferences {
@@ -454,6 +500,7 @@ impl Default for StudioPreferences {
             recent_files: Vec::new(),
             prompt_history: Vec::new(),
             window: None,
+            ui_zoom_percent: default_ui_zoom_percent(),
         }
     }
 }
@@ -930,6 +977,10 @@ fn default_nav_preset() -> String {
 
 fn default_unit() -> String {
     "mm".to_owned()
+}
+
+const fn default_ui_zoom_percent() -> u16 {
+    DEFAULT_UI_ZOOM_PERCENT
 }
 
 #[cfg(test)]
@@ -1438,5 +1489,47 @@ mod tests {
             true,
         );
         assert_eq!(minimized, maximized);
+    }
+
+    #[test]
+    fn ui_zoom_helpers_normalize_cycle_and_emit_root_css() {
+        assert_eq!(normalize_ui_zoom_percent(50), 90);
+        assert_eq!(normalize_ui_zoom_percent(95), 90);
+        assert_eq!(normalize_ui_zoom_percent(96), 100);
+        assert_eq!(normalize_ui_zoom_percent(105), 100);
+        assert_eq!(normalize_ui_zoom_percent(106), 110);
+        assert_eq!(normalize_ui_zoom_percent(117), 110);
+        assert_eq!(normalize_ui_zoom_percent(118), 125);
+        assert_eq!(normalize_ui_zoom_percent(200), 125);
+
+        assert_eq!(next_ui_zoom_percent(90), 100);
+        assert_eq!(next_ui_zoom_percent(100), 110);
+        assert_eq!(next_ui_zoom_percent(110), 125);
+        assert_eq!(next_ui_zoom_percent(125), 90);
+
+        assert_eq!(ui_zoom_root_font_size_css(90), "html { font-size: 9px; }");
+        assert_eq!(ui_zoom_root_font_size_css(100), "html { font-size: 10px; }");
+        assert_eq!(ui_zoom_root_font_size_css(110), "html { font-size: 11px; }");
+        assert_eq!(
+            ui_zoom_root_font_size_css(125),
+            "html { font-size: 12.5px; }"
+        );
+    }
+
+    #[test]
+    fn studio_preferences_ui_zoom_defaults_and_roundtrips() -> Result<(), String> {
+        let parsed: StudioPreferences =
+            serde_json::from_str("{}").map_err(|err| err.to_string())?;
+        assert_eq!(parsed.ui_zoom_percent, DEFAULT_UI_ZOOM_PERCENT);
+
+        let prefs = StudioPreferences {
+            ui_zoom_percent: 125,
+            ..StudioPreferences::default()
+        };
+        let encoded = serde_json::to_string(&prefs).map_err(|err| err.to_string())?;
+        let decoded: StudioPreferences =
+            serde_json::from_str(&encoded).map_err(|err| err.to_string())?;
+        assert_eq!(decoded.ui_zoom_percent, 125);
+        Ok(())
     }
 }

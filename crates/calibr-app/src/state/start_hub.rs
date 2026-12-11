@@ -6,7 +6,7 @@ use calibr::view::{OrbitCamera, ThemeMode};
 use super::{InspectorPanel, SimSetupState, StudioState, WorkspaceMode};
 use crate::document::CommandHistory;
 use crate::error::AppError;
-use crate::settings::UserSettings;
+use crate::settings::{UserSettings, normalize_ui_zoom_percent};
 
 /// Curated parametric sample document offered on the Start Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,7 +340,10 @@ impl StudioState {
     pub fn with_start_hub() -> Self {
         let mut state = Self::blank();
         state.show_start_hub = true;
-        let settings = UserSettings::load_default();
+        let mut settings = UserSettings::load_default();
+        let normalized_zoom = normalize_ui_zoom_percent(settings.studio.ui_zoom_percent);
+        settings.studio.ui_zoom_percent = normalized_zoom;
+        state.ui_zoom_percent = normalized_zoom;
         if !settings.studio.dark_theme {
             state.theme = ThemeMode::Light;
             state.scene.theme = ThemeMode::Light;

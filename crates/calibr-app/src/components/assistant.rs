@@ -136,12 +136,26 @@ pub fn DetachedAssistantRoot(props: DetachedAssistantProps) -> Element {
         ThemeMode::Light => "light",
     };
 
+    let ui_zoom_percent = use_hook(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::settings::UserSettings::load_default()
+                .studio
+                .ui_zoom_percent
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::settings::DEFAULT_UI_ZOOM_PERCENT
+        }
+    });
+    let ui_zoom_css = crate::settings::ui_zoom_root_font_size_css(ui_zoom_percent);
     let font_override = crate::screenshots::font_override_css();
 
     rsx! {
         style { "{TOKENS_CSS}" }
         style { "{LAYOUT_CSS}" }
         style { "{THEME_CSS}" }
+        style { "{ui_zoom_css}" }
         if let Some(ref css) = font_override {
             style { "{css}" }
         }
@@ -468,6 +482,27 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 }
             } else if copilot.active_tab == CopilotTab::Settings {
                 div { class: "copilot-scroll assistant-settings-form",
+                    div { class: "assistant-section-label", "Interface Size" }
+                    div { class: "assistant-profile-pills",
+                        for pct in crate::settings::UI_ZOOM_PRESETS {
+                            button {
+                                key: "ui-zoom-{pct}",
+                                class: if state.read().ui_zoom_percent == pct {
+                                    "mode-chip active"
+                                } else {
+                                    "mode-chip"
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    let _ = app.dispatch_human_action(&StudioAction::UiZoomSet {
+                                        percent: pct,
+                                    });
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "{pct}%"
+                            }
+                        }
+                    }
                     div { class: "assistant-section-label", "Provider Profile" }
                     div { class: "assistant-profile-pills",
                         for pid in PROFILE_ORDER {

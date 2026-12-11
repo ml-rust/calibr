@@ -158,6 +158,26 @@ impl StudioState {
                 self.toggle_zen_mode();
                 Ok("Toggle Zen Mode".to_string())
             }
+            "cycle interface size" | "interface size" | "ui zoom" => {
+                let pct = self.cycle_ui_zoom_percent();
+                Ok(format!("Interface Size: {pct}%"))
+            }
+            "interface size: 90%" | "ui zoom 90" => {
+                let _ = self.set_ui_zoom_percent(90);
+                Ok("Interface Size: 90%".to_string())
+            }
+            "interface size: 100%" | "ui zoom 100" => {
+                let _ = self.set_ui_zoom_percent(100);
+                Ok("Interface Size: 100%".to_string())
+            }
+            "interface size: 110%" | "ui zoom 110" => {
+                let _ = self.set_ui_zoom_percent(110);
+                Ok("Interface Size: 110%".to_string())
+            }
+            "interface size: 125%" | "ui zoom 125" => {
+                let _ = self.set_ui_zoom_percent(125);
+                Ok("Interface Size: 125%".to_string())
+            }
             "export step / mesh" | "export" => {
                 self.open_export_modal();
                 Ok("Export STEP / Mesh".to_string())
@@ -389,5 +409,17 @@ pub fn palette_items_for_profile(profile: WorkspaceProfile) -> Vec<CommandPalett
         "Ctrl+Shift+E".to_string(),
         CadIcon::Export,
     ));
+    items.push((
+        "Cycle Interface Size".to_string(),
+        "".to_string(),
+        CadIcon::Zen,
+    ));
+    for pct in crate::settings::UI_ZOOM_PRESETS {
+        items.push((
+            format!("Interface Size: {pct}%"),
+            "".to_string(),
+            CadIcon::Zen,
+        ));
+    }
     items
 }

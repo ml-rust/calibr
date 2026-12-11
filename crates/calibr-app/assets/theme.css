@@ -30,7 +30,7 @@
 }
 
 .brand-name {
-  font-size: 13px;
+  font-size: 1.3rem;
   font-weight: 500;
   letter-spacing: 0.02em;
   color: var(--text-primary);
@@ -38,11 +38,11 @@
 
 .breadcrumb-sep {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 .doc-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -56,10 +56,10 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 20px;
+  height: 2rem;
   padding: 0 5px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 500;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -95,13 +95,13 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  height: 22px;
+  height: 2.2rem;
   padding: 0 5px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
@@ -129,13 +129,13 @@
   display: inline-flex;
   align-items: center;
   gap: 2.5px;
-  height: 24px;
+  height: 2.4rem;
   padding: 0 4px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -164,7 +164,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-input);
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 1.15rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -198,7 +198,7 @@
 
 .kbd-chip {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 1.1rem;
   padding: 0 4px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
@@ -243,7 +243,7 @@
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -261,7 +261,7 @@
 }
 
 .tool-caret {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   color: var(--text-muted);
   margin-left: 1px;
 }
@@ -279,7 +279,7 @@
   align-items: center;
   justify-content: space-between;
   padding: 2px 4px;
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -289,7 +289,7 @@
 
 .section-count {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-muted);
 }
 
@@ -298,12 +298,12 @@
   flex-direction: row;
   align-items: center;
   gap: 5px;
-  height: 22px;
+  height: 2.2rem;
   padding: 0 5px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 1.2rem;
   cursor: pointer;
 }
 
@@ -335,7 +335,7 @@
   border: none;
   background-color: transparent;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 1.1rem;
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
@@ -348,8 +348,8 @@
 .tree-child {
   margin-left: 11px;
   padding-left: 8px;
-  height: 21px;
-  font-size: 12px;
+  height: 2.1rem;
+  font-size: 1.2rem;
   border-left: 1px solid var(--border-subtle);
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
@@ -359,7 +359,7 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums slashed-zero;
   font-feature-settings: "tnum" 1, "zero" 1;
-  font-size: 11px;
+  font-size: 1.1rem;
   line-height: 1;
   padding: 1px 4px;
   border-radius: var(--radius-pill);
@@ -378,7 +378,7 @@
 }
 
 .tree-badge-err {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   padding: 1px 4px;
   border-radius: 3px;
@@ -403,7 +403,7 @@
 }
 
 .rollback-tag {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   color: var(--warning);
   text-transform: uppercase;
@@ -418,7 +418,7 @@
 }
 
 .body-kind-chip {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   padding: 1px 4px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
@@ -445,7 +445,7 @@
 
 .sidebar-drag-handle {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 1.1rem;
   line-height: 1;
   letter-spacing: -1px;
   cursor: grab;
@@ -472,7 +472,7 @@
   background-color: transparent;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
@@ -499,7 +499,7 @@
 
 .param-name {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
@@ -511,13 +511,13 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums slashed-zero;
   font-feature-settings: "tnum" 1, "zero" 1;
-  font-size: 12.5px;
+  font-size: 1.25rem;
   color: var(--accent);
 }
 
 .param-err-text {
   grid-column: 1 / -1;
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--danger);
 }
 
@@ -529,7 +529,7 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-muted);
 }
 
@@ -547,7 +547,7 @@
 }
 
 .inspector-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
@@ -585,14 +585,14 @@
 }
 
 .field-label {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-secondary);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .inspector-target-summary {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-secondary);
   white-space: normal;
   overflow-wrap: break-word;
@@ -606,7 +606,7 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums slashed-zero;
   font-feature-settings: "tnum" 1, "zero" 1;
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
@@ -629,7 +629,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 500;
 }
 
@@ -651,7 +651,7 @@
   flex: 1;
   height: 26px;
   padding: 0 6px;
-  font-size: 12px;
+  font-size: 1.2rem;
   white-space: nowrap;
 }
 
@@ -665,7 +665,7 @@
 .explode-axis-pill {
   padding: 2px 0;
   text-align: center;
-  font-size: 11px;
+  font-size: 1.1rem;
 }
 
 .explode-slider-header {
@@ -727,7 +727,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   text-align: center;
   cursor: pointer;
 }
@@ -784,7 +784,7 @@
 .explode-step-name {
   flex: 1;
   min-width: 0;
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
@@ -806,7 +806,7 @@
   border-radius: var(--radius-xs);
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -822,7 +822,7 @@
   border-radius: 3px;
   background-color: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 1.2rem;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -853,7 +853,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -864,14 +864,14 @@
 }
 
 .explode-hint {
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-muted);
   line-height: 1.3;
 }
 
 .diff-block {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.45;
   padding: 6px;
   border-radius: var(--radius-xs);
@@ -913,18 +913,18 @@
 
 .error-code {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--danger);
 }
 
 .error-detail {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   color: var(--text-primary);
 }
 
 .error-hint {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   color: var(--text-secondary);
 }
 
@@ -972,7 +972,7 @@
   background-color: var(--bg-hud);
   border: 1px solid var(--border-subtle);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   box-shadow: var(--shadow-hud);
   cursor: pointer;
@@ -1010,7 +1010,7 @@
   border: none;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   cursor: pointer;
   text-align: left;
 }
@@ -1063,7 +1063,7 @@
 }
 
 .modal-title {
-  font-size: 13px;
+  font-size: 1.3rem;
   font-weight: 500;
   color: var(--text-primary);
 }
@@ -1100,12 +1100,12 @@
 }
 
 .template-card-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
 }
 
 .template-card-sub {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-muted);
 }
 
@@ -1135,7 +1135,7 @@
 }
 
 .palette-query {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-primary);
   flex: 1;
 }
@@ -1155,7 +1155,7 @@
   padding: 6px 8px;
   border-radius: var(--radius-xs);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
 }
 
 .palette-item.first {
@@ -1196,7 +1196,7 @@
   background-color: var(--bg-modal);
   border: 1px solid var(--accent-border);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   box-shadow: var(--shadow-hud);
   z-index: 24;
@@ -1232,7 +1232,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 .contrast-swatch {
@@ -1253,7 +1253,7 @@
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1277,13 +1277,13 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 20px;
+  height: 2rem;
   padding: 0 5px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1305,7 +1305,7 @@
   border: 1px solid var(--accent-border);
   background-color: var(--accent);
   color: var(--text-inverse);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   cursor: pointer;
 }
@@ -1325,7 +1325,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   cursor: pointer;
 }
@@ -1349,7 +1349,7 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums slashed-zero;
   font-feature-settings: "tnum" 1, "zero" 1;
-  font-size: 12px;
+  font-size: 1.2rem;
   text-align: right;
 }
 
@@ -1387,7 +1387,7 @@
   border-radius: var(--radius-xs);
   background-color: transparent;
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   text-align: left;
   cursor: pointer;
 }
@@ -1419,7 +1419,7 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   color: var(--text-primary);
 }
@@ -1452,7 +1452,7 @@
   background-color: var(--bg-modal);
   border: 1px solid var(--warning, #d97706);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   box-shadow: var(--shadow-modal);
   z-index: 22;
 }
@@ -1467,7 +1467,7 @@
   align-items: center;
   justify-content: center;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: 1.3rem;
   font-weight: 500;
   z-index: 30;
 }
@@ -1483,7 +1483,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
@@ -1547,13 +1547,13 @@
 }
 
 .drafting-cmd-chip {
-  height: 22px;
+  height: 2.2rem;
   padding: 0 6px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -1581,7 +1581,7 @@
 }
 
 .drafting-cmd-prompt {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--accent);
   flex-shrink: 0;
@@ -1590,13 +1590,13 @@
 .drafting-cmd-input {
   flex: 1;
   min-width: 80px;
-  height: 22px;
+  height: 2.2rem;
   padding: 0 6px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-app);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 .drafting-cmd-input:focus {
@@ -1605,13 +1605,13 @@
 }
 
 .drafting-cmd-run {
-  height: 22px;
+  height: 2.2rem;
   padding: 0 8px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
@@ -1648,13 +1648,13 @@
 }
 
 .paper-title-main {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   color: var(--text-primary);
 }
 
 .paper-title-meta {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   color: var(--text-secondary);
 }
 
@@ -1674,13 +1674,13 @@
 }
 
 .sheet-tab {
-  height: 22px;
+  height: 2.2rem;
   padding: 0 9px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-hud);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -1715,13 +1715,13 @@
   flex-direction: row;
   align-items: center;
   gap: 4px;
-  height: 24px;
+  height: 2.4rem;
   padding: 0 5px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-input);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
   text-align: left;
@@ -1744,13 +1744,13 @@
 }
 
 .maker-action-btn {
-  height: 24px;
+  height: 2.4rem;
   padding: 0 6px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -1770,7 +1770,7 @@
 }
 
 .body-hole-chip {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 500;
   padding: 1px 4px;
   border-radius: 3px;
@@ -1853,7 +1853,7 @@
 }
 
 .assistant-header-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
@@ -1873,13 +1873,13 @@
 }
 
 .assistant-seg-tab {
-  height: 22px;
+  height: 2.2rem;
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -1908,7 +1908,7 @@
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: 1.4rem;
   line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
@@ -1926,7 +1926,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   cursor: pointer;
 }
@@ -1957,7 +1957,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -1979,14 +1979,14 @@
   border-bottom: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 1.1rem;
   flex-shrink: 0;
 }
 
 .assistant-status-pill {
   padding: 1px 6px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
 }
 
@@ -2026,7 +2026,7 @@
 
 .mention-chip {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
   padding: 2px 7px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--accent-border);
@@ -2049,7 +2049,7 @@
   border: 1px solid var(--accent);
   background-color: var(--accent-soft);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -2077,7 +2077,7 @@
   background-color: var(--accent-soft);
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 1.1rem;
 }
 
 .attached-mention-label {
@@ -2086,7 +2086,7 @@
   background-color: transparent;
   color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 1.1rem;
   cursor: pointer;
 }
 
@@ -2101,7 +2101,7 @@
   border-radius: var(--radius-pill);
   background-color: transparent;
   color: var(--accent);
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1;
   cursor: pointer;
 }
@@ -2129,13 +2129,13 @@
 }
 
 .assistant-drop-banner-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   color: var(--accent);
 }
 
 .assistant-drop-banner-sub {
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2187,14 +2187,14 @@
 
 .copilot-empty {
   padding: 20px 8px;
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-muted);
   line-height: 1.5;
   text-align: center;
 }
 
 .copilot-msg {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   line-height: 1.5;
   display: flex;
   flex-direction: column;
@@ -2235,7 +2235,7 @@
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.3;
   cursor: pointer;
 }
@@ -2247,7 +2247,7 @@
 }
 
 .assistant-activity-chevron {
-  font-size: 11px;
+  font-size: 1.1rem;
   width: 12px;
   text-align: center;
   flex-shrink: 0;
@@ -2267,14 +2267,14 @@
   flex-direction: row;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.4;
   color: var(--text-secondary);
   min-width: 0;
 }
 
 .assistant-activity-icon {
-  font-size: 11px;
+  font-size: 1.1rem;
   width: 12px;
   text-align: center;
   flex-shrink: 0;
@@ -2301,7 +2301,7 @@
 }
 
 .assistant-activity-time {
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-muted);
   flex-shrink: 0;
 }
@@ -2314,7 +2314,7 @@
   gap: 7px;
   padding: 4px 2px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2322,7 +2322,7 @@
 
 .assistant-activity-dot {
   color: var(--accent);
-  font-size: 11px;
+  font-size: 1.1rem;
   line-height: 1;
   flex-shrink: 0;
   animation: assistant-dot-pulse 1.2s infinite ease-in-out;
@@ -2339,7 +2339,7 @@
 
 .assistant-thinking-label {
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 1.2rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2354,27 +2354,27 @@
 }
 
 .md-h1 {
-  font-size: 14.5px;
+  font-size: 1.45rem;
   font-weight: 700;
   color: var(--text-primary);
   margin-top: 2px;
 }
 
 .md-h2 {
-  font-size: 13.5px;
+  font-size: 1.35rem;
   font-weight: 600;
   color: var(--text-primary);
   margin-top: 2px;
 }
 
 .md-h3 {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .md-p {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   line-height: 1.5;
   color: var(--text-primary);
 }
@@ -2390,7 +2390,7 @@
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   color: var(--accent);
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 .md-list {
@@ -2402,7 +2402,7 @@
 }
 
 .md-list-item {
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.45;
   color: var(--text-primary);
 }
@@ -2417,7 +2417,7 @@
 .md-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 .md-table th {
@@ -2448,7 +2448,7 @@
 
 .md-code-lang {
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-muted);
   background-color: var(--bg-elevated);
   border-bottom: 1px solid var(--border-subtle);
@@ -2457,7 +2457,7 @@
 .md-code-pre {
   margin: 0;
   padding: 8px 10px;
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.45;
   color: var(--text-primary);
   overflow-x: auto;
@@ -2475,13 +2475,13 @@
 }
 
 .copilot-diff-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   color: var(--accent);
 }
 
 .copilot-diff-sub {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-secondary);
 }
 
@@ -2512,13 +2512,13 @@
 }
 
 .playbook-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .playbook-sub {
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-muted);
 }
 
@@ -2563,7 +2563,7 @@
   background-color: transparent;
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 1.25rem;
   line-height: 1.45;
   resize: none;
   outline: none;
@@ -2596,7 +2596,7 @@
   border: 1px solid var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
@@ -2615,7 +2615,7 @@
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
@@ -2629,7 +2629,7 @@
 }
 
 .assistant-composer-meter {
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -2643,13 +2643,13 @@
 }
 
 .assistant-composer-ghost-btn {
-  height: 22px;
+  height: 2.2rem;
   padding: 0 7px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -2667,13 +2667,13 @@
 }
 
 .assistant-send-btn {
-  height: 24px;
+  height: 2.4rem;
   padding: 0 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--accent-border);
   background-color: var(--accent);
   color: var(--text-inverse);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -2684,13 +2684,13 @@
 }
 
 .assistant-stop-btn {
-  height: 24px;
+  height: 2.4rem;
   padding: 0 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--danger);
   background-color: var(--danger);
   color: #ffffff;
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -2701,7 +2701,7 @@
 }
 
 .assistant-section-label {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   color: var(--text-secondary);
   text-transform: uppercase;
@@ -2731,7 +2731,7 @@
 
 .assistant-env-badge {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 1.1rem;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
   background-color: var(--info-soft);
@@ -2739,7 +2739,7 @@
 }
 
 .assistant-vault-badge {
-  font-size: 11px;
+  font-size: 1.1rem;
   color: var(--text-muted);
   margin-top: 2px;
 }
@@ -2757,7 +2757,7 @@
 }
 
 .assistant-key-value {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2775,7 +2775,7 @@
 .assistant-conn-badge {
   padding: 6px 9px;
   border-radius: var(--radius-xs);
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
 }
 
@@ -2878,14 +2878,14 @@
 }
 
 .start-hub-title {
-  font-size: 16px;
+  font-size: 1.6rem;
   font-weight: 600;
   color: var(--text-primary);
   letter-spacing: 0.01em;
 }
 
 .start-hub-subtitle {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-secondary);
 }
 
@@ -2906,7 +2906,7 @@
   background-color: var(--warning-soft);
   border-bottom: 1px solid var(--warning);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 1.2rem;
 }
 
 .start-hub-wal-copy {
@@ -2951,7 +2951,7 @@
 }
 
 .start-hub-section-title {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -2960,7 +2960,7 @@
 
 .start-hub-section-meta {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-secondary);
 }
 
@@ -3016,13 +3016,13 @@
 }
 
 .start-hub-card-title {
-  font-size: 12.5px;
+  font-size: 1.25rem;
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .start-hub-card-sub {
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.35;
   color: var(--text-secondary);
 }
@@ -3044,14 +3044,14 @@
   border: 1px solid var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
 
 .start-hub-open-hint {
-  font-size: 12px;
+  font-size: 1.2rem;
   font-weight: 500;
   color: var(--accent);
 }
@@ -3094,7 +3094,7 @@
   border: 1px solid var(--info);
   color: var(--info);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 1.1rem;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -3122,7 +3122,7 @@
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 1.2rem;
   text-align: left;
   cursor: pointer;
 }
@@ -3144,7 +3144,7 @@
   border: 1px dashed var(--border-strong);
   background-color: var(--bg-input);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 1.2rem;
   line-height: 1.4;
 }
 
@@ -3167,7 +3167,7 @@
 }
 
 .tutorial-hud-text {
-  font-size: 12px;
+  font-size: 1.2rem;
   color: var(--text-primary);
 }
 

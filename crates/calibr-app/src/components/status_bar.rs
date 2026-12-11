@@ -57,6 +57,7 @@ pub fn StatusBar() -> Element {
         mass_measure_label,
         osnap_enabled,
         ortho_enabled,
+        ui_zoom_percent,
     ) = {
         let app = state.read();
         let mm_label = if let Some((res, _)) = app.active_measures.last() {
@@ -82,6 +83,7 @@ pub fn StatusBar() -> Element {
             mm_label,
             app.osnap_enabled,
             app.ortho_enabled,
+            app.ui_zoom_percent,
         )
     };
     let show_dof_chip = !dof_label.is_empty()
@@ -200,6 +202,26 @@ pub fn StatusBar() -> Element {
                         sync_bridge(&bridge.read(), &app);
                     },
                     "{nav_label}"
+                }
+                div { class: "status-sep" }
+                button {
+                    id: "status.ui-zoom",
+                    class: "status-chip mono",
+                    title: "Cycle Interface Size (90% / 100% / 110% / 125%)",
+                    onmounted: move |evt| {
+                        register_mounted_node(
+                            mounted_nodes,
+                            state,
+                            "status.ui-zoom",
+                            evt.data(),
+                        );
+                    },
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::StatusCycleUiZoom);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    "UI {ui_zoom_percent}%"
                 }
                 div { class: "status-sep" }
                 span { class: "status-chip mono", "{selection_label}" }

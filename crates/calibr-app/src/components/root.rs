@@ -290,7 +290,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         }
     });
 
-    let (theme, zen_mode, left_open, right_open, show_start_hub, active_tutorial) = {
+    let (theme, zen_mode, left_open, right_open, show_start_hub, active_tutorial, ui_zoom_percent) = {
         let app = state.read();
         #[cfg(not(target_arch = "wasm32"))]
         app.sync_automation();
@@ -301,6 +301,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             !app.zen_mode && app.inspector.is_docked(),
             app.show_start_hub,
             app.active_tutorial.clone(),
+            app.ui_zoom_percent,
         )
     };
 
@@ -323,11 +324,13 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     };
 
     let font_override = crate::screenshots::font_override_css();
+    let ui_zoom_css = crate::settings::ui_zoom_root_font_size_css(ui_zoom_percent);
 
     rsx! {
         style { "{TOKENS_CSS}" }
         style { "{LAYOUT_CSS}" }
         style { "{THEME_CSS}" }
+        style { "{ui_zoom_css}" }
         if let Some(ref css) = font_override {
             style { "{css}" }
         }

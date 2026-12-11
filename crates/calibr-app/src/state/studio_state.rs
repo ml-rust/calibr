@@ -280,6 +280,8 @@ pub struct StudioState {
     pub drafting_xrefs: Vec<String>,
     /// Whether 3D Class-A curvature combs are currently displayed in the viewport.
     pub show_curvature_combs: bool,
+    /// Active Studio UI interface size zoom percentage (`90`, `100`, `110`, or `125`).
+    pub ui_zoom_percent: u16,
     pub(crate) bvh_cache: Option<(u64, Arc<SceneBvh>)>,
     pub(crate) bvh_build_count: u64,
     pub(crate) mesh_rebuild_count: u64,
@@ -424,6 +426,7 @@ impl Default for StudioState {
             drafting_blocks: Vec::new(),
             drafting_xrefs: Vec::new(),
             show_curvature_combs: false,
+            ui_zoom_percent: crate::settings::DEFAULT_UI_ZOOM_PERCENT,
             bvh_cache: None,
             bvh_build_count: 0,
             mesh_rebuild_count: 0,

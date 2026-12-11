@@ -209,6 +209,13 @@ pub enum StudioAction {
     StatusToggleOrtho,
     /// Cycles the active 3D viewport navigation preset in the bottom Status Bar.
     StatusCycleNavPreset,
+    /// Cycles the Studio UI interface size preset (`90%` -> `100%` -> `110%` -> `125%`).
+    StatusCycleUiZoom,
+    /// Sets the Studio UI interface size percentage (snapped to `90`, `100`, `110`, or `125`).
+    UiZoomSet {
+        /// Target interface size percentage (`90`, `100`, `110`, or `125`).
+        percent: u16,
+    },
     /// Executes a Command Palette item by its command identifier or display label.
     PaletteExecute {
         /// Command palette entry identifier or label.
@@ -380,6 +387,8 @@ impl StudioAction {
             Self::StatusToggleOsnap => "status_toggle_osnap",
             Self::StatusToggleOrtho => "status_toggle_ortho",
             Self::StatusCycleNavPreset => "status_cycle_nav_preset",
+            Self::StatusCycleUiZoom => "status_cycle_ui_zoom",
+            Self::UiZoomSet { .. } => "ui_zoom_set",
             Self::PaletteExecute { .. } => "palette_execute",
             Self::PaperSheetAdd => "paper_sheet_add",
             Self::PaperSheetSelect { .. } => "paper_sheet_select",

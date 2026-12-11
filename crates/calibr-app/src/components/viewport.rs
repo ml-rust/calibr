@@ -989,7 +989,7 @@ pub fn Viewport() -> Element {
                             span { class: "kbd-chip", "{shortcut}" }
                         }
                     }
-                    div { style: "color: var(--text-secondary); font-size: 12px;", "{desc}" }
+                    div { style: "color: var(--text-secondary); font-size: 1.2rem;", "{desc}" }
                 }
             }
 
@@ -1059,7 +1059,7 @@ pub fn Viewport() -> Element {
                             }
                         }
                         div { class: "modal-body",
-                            div { style: "color: var(--text-secondary); font-size: 12px;",
+                            div { style: "color: var(--text-secondary); font-size: 1.2rem;",
                                 "Pure-Rust parametric B-Rep CAD studio. Select a template or import ISO 10303-21 STEP."
                             }
                             div { class: "template-grid",

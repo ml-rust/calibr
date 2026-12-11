@@ -969,3 +969,32 @@ fn external_export_and_render_actions_reject_path_traversal_and_escape()
 
     Ok(())
 }
+
+#[test]
+fn ui_zoom_actions_cycle_and_snap_presets() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = StudioState::blank();
+    state.automation_enabled = true;
+    assert_eq!(state.ui_zoom_percent, 100);
+
+    let r1 = state.dispatch_action(&StudioAction::StatusCycleUiZoom)?;
+    assert_eq!(state.ui_zoom_percent, 110);
+    assert_eq!(r1.data["ui_zoom_percent"], json!(110));
+
+    let r2 = state.dispatch_action(&StudioAction::StatusCycleUiZoom)?;
+    assert_eq!(state.ui_zoom_percent, 125);
+    assert_eq!(r2.data["ui_zoom_percent"], json!(125));
+
+    let r3 = state.dispatch_action(&StudioAction::StatusCycleUiZoom)?;
+    assert_eq!(state.ui_zoom_percent, 90);
+    assert_eq!(r3.data["ui_zoom_percent"], json!(90));
+
+    let r4 = state.dispatch_action(&StudioAction::StatusCycleUiZoom)?;
+    assert_eq!(state.ui_zoom_percent, 100);
+    assert_eq!(r4.data["ui_zoom_percent"], json!(100));
+
+    let r5 = state.dispatch_action(&StudioAction::UiZoomSet { percent: 122 })?;
+    assert_eq!(state.ui_zoom_percent, 125);
+    assert_eq!(r5.data["ui_zoom_percent"], json!(125));
+
+    Ok(())
+}

@@ -471,4 +471,24 @@ impl StudioState {
             None
         }
     }
+
+    /// Sets the Studio UI interface size percentage (snapped to a supported preset),
+    /// syncing persisted settings when interactive.
+    pub fn set_ui_zoom_percent(&mut self, percent: u16) -> u16 {
+        let normalized = crate::settings::normalize_ui_zoom_percent(percent);
+        self.ui_zoom_percent = normalized;
+        self.copilot.settings.studio.ui_zoom_percent = normalized;
+        self.toast = Some((false, format!("Interface size: {normalized}%")));
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.automation_enabled {
+            let _ = self.copilot.settings.save_default();
+        }
+        normalized
+    }
+
+    /// Cycles the Studio UI interface size through `90% -> 100% -> 110% -> 125% -> 90%`.
+    pub fn cycle_ui_zoom_percent(&mut self) -> u16 {
+        let next = crate::settings::next_ui_zoom_percent(self.ui_zoom_percent);
+        self.set_ui_zoom_percent(next)
+    }
 }

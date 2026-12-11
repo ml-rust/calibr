@@ -983,6 +983,20 @@ impl StudioState {
                     json!({ "nav_preset": preset }),
                 )
             }
+            StudioAction::StatusCycleUiZoom => {
+                let pct = self.cycle_ui_zoom_percent();
+                (
+                    format!("Interface size: {pct}%"),
+                    json!({ "ui_zoom_percent": pct }),
+                )
+            }
+            StudioAction::UiZoomSet { percent } => {
+                let pct = self.set_ui_zoom_percent(*percent);
+                (
+                    format!("Interface size: {pct}%"),
+                    json!({ "ui_zoom_percent": pct }),
+                )
+            }
             StudioAction::PaletteExecute { label } => {
                 let msg = self.execute_palette_command(label)?;
                 self.command_palette = None;

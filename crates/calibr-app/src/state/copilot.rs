@@ -305,7 +305,7 @@ impl StudioState {
         Ok(reply)
     }
 
-    /// Executes a deterministic capability through an embedded [`CalibrAxpHost`] on a lazily
+    /// Executes a deterministic capability through an embedded [`calibr_axp::CalibrAxpHost`] on a lazily
     /// initialized dedicated Tokio runtime, returning the tool output JSON and live `read_state` snapshots.
     ///
     /// # Errors

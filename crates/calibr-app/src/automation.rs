@@ -151,7 +151,7 @@ fn start_live_automation_server_inner(
     })
 }
 
-/// Starts the opt-in loopback AXP HTTP/SSE server with a live [`LiveStudioController`]
+/// Starts the opt-in loopback AXP HTTP/SSE server with a live [`calibr_axp::LiveStudioController`]
 /// bound to `127.0.0.1:0` on `shared_axp_tokio_rt()`, publishes private `0600` local
 /// discovery manifests inside `run_dir`, and returns an RAII [`AutomationServerGuard`].
 ///

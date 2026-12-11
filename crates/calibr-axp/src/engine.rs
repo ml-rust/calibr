@@ -601,7 +601,7 @@ impl CadSessionEngine {
     }
 
     /// Creates a new session engine for `doc`, evaluates its initial 3D state, and registers
-    /// the lazy [`CadEngineStateProvider`] on `state_store`.
+    /// the lazy `CadEngineStateProvider` on `state_store`.
     pub fn new(
         doc: CstDocument,
         state_store: HostStateStore,

@@ -963,4 +963,65 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn headless_dom_layout_holds_at_min_and_laptop_sizes() -> Result<(), AppError> {
+        use super::inspect_rendered_dom_rects;
+        use crate::automation::ui_semantic_slug;
+        use crate::components::tool_strip::active_tool_groups;
+        use crate::state::{StudioState, WorkspaceMode};
+
+        let state = StudioState::blank();
+        let workspace_tab_ids: Vec<String> = WorkspaceMode::ALL
+            .iter()
+            .map(|mode| format!("workspace.{}", ui_semantic_slug(mode.label())))
+            .collect();
+
+        let mut wanted: Vec<String> = workspace_tab_ids.clone();
+        for group in active_tool_groups(
+            state.active_profile,
+            state.workspace,
+            !state.mesh_bodies.is_empty(),
+        ) {
+            for tool in *group {
+                wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+            }
+        }
+        wanted.push("hud.fit".to_owned());
+        wanted.push("hud.iso".to_owned());
+        let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+
+        for (width, height, scale) in [(1024_u32, 640_u32, 1.0_f32), (1280_u32, 720_u32, 1.5_f32)] {
+            let rects = inspect_rendered_dom_rects(&state, width, height, scale, &wanted_refs)?;
+            for &id in &wanted_refs {
+                let rect = rects.get(id);
+                assert!(
+                    rect.is_some(),
+                    "{width}x{height}@{scale}x: missing semantic element '{id}'"
+                );
+                if let Some(r) = rect {
+                    assert!(
+                        r[2].is_finite() && r[3].is_finite() && r[2] > 0.0 && r[3] > 0.0,
+                        "{width}x{height}@{scale}x: expected positive finite size for '{id}', got {r:?}"
+                    );
+                }
+            }
+
+            for tab_id in &workspace_tab_ids {
+                if let Some(r) = rects.get(tab_id.as_str()) {
+                    assert!(
+                        r[0] >= 0.0 && r[0] + r[2] <= width as f32 + 1.0,
+                        "{width}x{height}@{scale}x: workspace tab '{tab_id}' clipped horizontally: {r:?}"
+                    );
+                    assert!(
+                        r[3] <= 38.5,
+                        "{width}x{height}@{scale}x: workspace tab '{tab_id}' exceeded top-bar height: {r:?}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
 }

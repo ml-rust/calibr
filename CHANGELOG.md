@@ -7,9 +7,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+### Added
+
+- `studio`: Calibr opens to a blank document with the Start Hub, an interactive feature builder panel, and live 2D sketch previews on the canvas. Pick a sample or template from Start Hub to start from an example.
+- `window`: The main window sizes itself to the active display, remembers its size, position, and maximized state across mixed-DPI monitors, and enforces minimum sizes so panels do not overlap. No action needed.
+- `interface`: Interface Size presets (90%, 100%, 110%, 125%) scale all chrome and text while keeping the 3D viewport crisp. Click the UI percentage chip in the status bar or choose a preset in Settings.
+- `modeling`: Fillets and chamfers can select sharp edges directly, profiles support inline hole cutouts, and multi-edge chamfers fall back to vertex-disjoint batches when needed. No action needed.
+- `automation`: Live Studio control and semantic UI inspection now run on AXP 0.2 with real DOM bounds and a unified action dispatcher across UI controls, CLI (`calibr-cu action`), and the Assistant. Update external AXP clients to AXP 0.2.
+
+### Changed
+
+- `typography`: Bundled UI and 3D viewport typography now uses Orlo Sans and Orlo Mono with larger minimum text sizes, true Unicode math and unit symbols, and no system font fallback. No action needed.
+
 ### Fixed
 
+- `viewer`: 3D picking, gizmo dragging, sketching, zoom-to-cursor, and 2D HUD overlays now use consistent logical coordinates and scale cleanly on HiDPI displays. No action needed.
+- `studio`: Toolbar accent icons, sidebar action buttons, tree and status-bar ellipses, platform shortcut labels, and stacked inspector rows now render cleanly without clipping in Dark and Light themes. No action needed.
 - `meshing`: Boundary face recovery now splits the longest edge of unpierced obtuse boundary triangles instead of inserting their centroid, preventing sliver cascades during volume meshing. Remesh models that failed with a boundary face recovery error.
+- `modeling`: Flush boolean contacts apply a small perturbation fallback, mirrored circle spans are validated, and AXP export paths are confined to safe output directories. Rebuild models that failed on flush contacts.
+- `installers`: Desktop packages ship the Orlo Open Font License notice alongside the application license. No action needed.
 
 ## [0.10.1] - 2026-12-10
 
@@ -225,7 +243,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - First release: parametric modeling, sketching, assemblies, 2D drawings, STEP and mesh import and export, and simulation.
 
-[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/ml-rust/calibr/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/ml-rust/calibr/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/ml-rust/calibr/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ml-rust/calibr/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/ml-rust/calibr/compare/v0.8.0...v0.9.0

@@ -48,6 +48,24 @@ const POPUP_MAX_HEIGHT: f32 = 760.0;
 /// Viewport edge margin applied when clamping floating popup coordinates.
 const POPUP_VIEWPORT_MARGIN: f32 = 8.0;
 
+/// Default initial main Studio window width in logical pixels.
+pub const MAIN_WINDOW_DEFAULT_WIDTH: u32 = 1440;
+
+/// Default initial main Studio window height in logical pixels.
+pub const MAIN_WINDOW_DEFAULT_HEIGHT: u32 = 900;
+
+/// Minimum main Studio window width in logical pixels.
+pub const MAIN_WINDOW_MIN_WIDTH: u32 = 1024;
+
+/// Minimum main Studio window height in logical pixels.
+pub const MAIN_WINDOW_MIN_HEIGHT: u32 = 640;
+
+/// Minimum detached Assistant window width in logical pixels.
+pub const ASSISTANT_WINDOW_MIN_WIDTH: u32 = 320;
+
+/// Minimum detached Assistant window height in logical pixels.
+pub const ASSISTANT_WINDOW_MIN_HEIGHT: u32 = 480;
+
 /// Returns the OS-native path to Calibr's persisted `settings.json` file.
 ///
 /// - Linux: `$XDG_CONFIG_HOME/calibr/settings.json`, fallback `$HOME/.config/calibr/settings.json`.
@@ -243,6 +261,167 @@ impl fmt::Debug for LlmProfile {
     }
 }
 
+/// Persisted main Studio window geometry in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    /// Horizontal outer window position in logical pixels (`None` on platforms like Wayland).
+    #[serde(default)]
+    pub x: Option<i32>,
+    /// Vertical outer window position in logical pixels (`None` on platforms like Wayland).
+    #[serde(default)]
+    pub y: Option<i32>,
+    /// Inner surface width in logical pixels.
+    pub width: u32,
+    /// Inner surface height in logical pixels.
+    pub height: u32,
+    /// Whether the window was maximized.
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+/// Logical-pixel bounding rectangle of a connected display monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    /// Monitor left origin in logical pixels.
+    pub x: i32,
+    /// Monitor top origin in logical pixels.
+    pub y: i32,
+    /// Monitor width in logical pixels.
+    pub width: u32,
+    /// Monitor height in logical pixels.
+    pub height: u32,
+}
+
+/// Computes the initial main Studio window geometry for the given logical-pixel `monitor`.
+pub fn compute_initial_window_geometry(monitor: Option<MonitorRect>) -> WindowGeometry {
+    let Some(m) = monitor else {
+        return WindowGeometry {
+            x: None,
+            y: None,
+            width: MAIN_WINDOW_DEFAULT_WIDTH,
+            height: MAIN_WINDOW_DEFAULT_HEIGHT,
+            maximized: false,
+        };
+    };
+    let w = ((f64::from(m.width) * 0.85).round() as u32)
+        .clamp(
+            MAIN_WINDOW_MIN_WIDTH.min(m.width),
+            MAIN_WINDOW_DEFAULT_WIDTH,
+        )
+        .min(m.width);
+    let h = ((f64::from(m.height) * 0.85).round() as u32)
+        .clamp(
+            MAIN_WINDOW_MIN_HEIGHT.min(m.height),
+            MAIN_WINDOW_DEFAULT_HEIGHT,
+        )
+        .min(m.height);
+    let x = m.x.saturating_add((m.width.saturating_sub(w) / 2) as i32);
+    let y = m.y.saturating_add((m.height.saturating_sub(h) / 2) as i32);
+    let maximized = m.width < 1280 || m.height < 800;
+    WindowGeometry {
+        x: Some(x),
+        y: Some(y),
+        width: w,
+        height: h,
+        maximized,
+    }
+}
+
+/// Returns `true` when `geom` overlaps at least one monitor in `monitors` by at least
+/// `100` logical pixels wide and `50` logical pixels tall (or when position is omitted).
+pub fn window_overlaps_any_monitor(geom: WindowGeometry, monitors: &[MonitorRect]) -> bool {
+    if geom.width == 0 || geom.height == 0 {
+        return false;
+    }
+    let (Some(wx), Some(wy)) = (geom.x, geom.y) else {
+        return true;
+    };
+    let wx0 = i64::from(wx);
+    let wy0 = i64::from(wy);
+    let wx1 = wx0 + i64::from(geom.width);
+    let wy1 = wy0 + i64::from(geom.height);
+    monitors.iter().any(|m| {
+        let mx0 = i64::from(m.x);
+        let my0 = i64::from(m.y);
+        let mx1 = mx0 + i64::from(m.width);
+        let my1 = my0 + i64::from(m.height);
+        let overlap_w = wx1.min(mx1) - wx0.max(mx0);
+        let overlap_h = wy1.min(my1) - wy0.max(my0);
+        overlap_w >= 100 && overlap_h >= 50
+    })
+}
+
+/// Resolves the startup main Studio window geometry from optional persisted `saved` geometry
+/// and the currently connected `monitors` / `active_monitor`.
+pub fn resolve_startup_window_geometry(
+    saved: Option<WindowGeometry>,
+    monitors: &[MonitorRect],
+    active_monitor: Option<MonitorRect>,
+) -> WindowGeometry {
+    let fallback_monitor = active_monitor.or_else(|| monitors.first().copied());
+    let Some(saved) = saved else {
+        return compute_initial_window_geometry(fallback_monitor);
+    };
+    let width = saved.width.max(MAIN_WINDOW_MIN_WIDTH);
+    let height = saved.height.max(MAIN_WINDOW_MIN_HEIGHT);
+    if saved.x.is_some() && saved.y.is_some() && !monitors.is_empty() {
+        let candidate = WindowGeometry {
+            width,
+            height,
+            ..saved
+        };
+        if window_overlaps_any_monitor(candidate, monitors) {
+            return candidate;
+        }
+        return compute_initial_window_geometry(fallback_monitor);
+    }
+    let (clamped_w, clamped_h) = match fallback_monitor {
+        Some(m) => (
+            width.min(m.width).max(MAIN_WINDOW_MIN_WIDTH.min(m.width)),
+            height
+                .min(m.height)
+                .max(MAIN_WINDOW_MIN_HEIGHT.min(m.height)),
+        ),
+        None => (width, height),
+    };
+    WindowGeometry {
+        x: None,
+        y: None,
+        width: clamped_w,
+        height: clamped_h,
+        maximized: saved.maximized,
+    }
+}
+
+/// Updates persisted [`WindowGeometry`] from live window position, size, and state flags.
+///
+/// Minimized or zero-sized states leave `prev` unchanged; maximized states preserve `prev`'s
+/// normal unmaximized bounds while setting `maximized: true`.
+pub fn update_window_geometry_from_state(
+    prev: Option<WindowGeometry>,
+    pos: Option<(i32, i32)>,
+    size: (u32, u32),
+    maximized: bool,
+    minimized: bool,
+) -> Option<WindowGeometry> {
+    if minimized || size.0 == 0 || size.1 == 0 {
+        return prev;
+    }
+    if maximized && let Some(p) = prev {
+        return Some(WindowGeometry {
+            maximized: true,
+            ..p
+        });
+    }
+    Some(WindowGeometry {
+        x: pos.map(|p| p.0),
+        y: pos.map(|p| p.1),
+        width: size.0.max(MAIN_WINDOW_MIN_WIDTH),
+        height: size.1.max(MAIN_WINDOW_MIN_HEIGHT),
+        maximized,
+    })
+}
+
 /// General Calibr Studio UI preferences and recent history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudioPreferences {
@@ -261,6 +440,9 @@ pub struct StudioPreferences {
     /// Recent copilot prompt entries.
     #[serde(default)]
     pub prompt_history: Vec<String>,
+    /// Persisted main Studio window geometry in logical pixels.
+    #[serde(default)]
+    pub window: Option<WindowGeometry>,
 }
 
 impl Default for StudioPreferences {
@@ -271,6 +453,7 @@ impl Default for StudioPreferences {
             default_unit: default_unit(),
             recent_files: Vec::new(),
             prompt_history: Vec::new(),
+            window: None,
         }
     }
 }
@@ -1087,5 +1270,173 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn window_geometry_serde_backward_compat_and_roundtrip() -> Result<(), String> {
+        let legacy_json = r#"{"dark_theme":true,"nav_preset":"calibr","default_unit":"mm"}"#;
+        let legacy: StudioPreferences = serde_json::from_str(legacy_json)
+            .map_err(|err| format!("failed to parse legacy StudioPreferences: {err}"))?;
+        assert_eq!(legacy.window, None);
+
+        let geom = WindowGeometry {
+            x: Some(120),
+            y: Some(64),
+            width: 1360,
+            height: 820,
+            maximized: false,
+        };
+        let prefs = StudioPreferences {
+            window: Some(geom),
+            ..StudioPreferences::default()
+        };
+        let encoded = serde_json::to_string(&prefs)
+            .map_err(|err| format!("failed to serialize StudioPreferences: {err}"))?;
+        let decoded: StudioPreferences = serde_json::from_str(&encoded)
+            .map_err(|err| format!("failed to deserialize StudioPreferences: {err}"))?;
+        assert_eq!(decoded.window, Some(geom));
+        Ok(())
+    }
+
+    #[test]
+    fn compute_initial_window_geometry_covers_monitor_sizes() {
+        let none_geom = compute_initial_window_geometry(None);
+        assert_eq!(
+            none_geom,
+            WindowGeometry {
+                x: None,
+                y: None,
+                width: MAIN_WINDOW_DEFAULT_WIDTH,
+                height: MAIN_WINDOW_DEFAULT_HEIGHT,
+                maximized: false,
+            }
+        );
+
+        let fhd = compute_initial_window_geometry(Some(MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }));
+        assert_eq!(fhd.width, MAIN_WINDOW_DEFAULT_WIDTH);
+        assert_eq!(fhd.height, MAIN_WINDOW_DEFAULT_HEIGHT);
+        assert_eq!(fhd.x, Some(240));
+        assert_eq!(fhd.y, Some(90));
+        assert!(!fhd.maximized);
+
+        let laptop = compute_initial_window_geometry(Some(MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1366,
+            height: 768,
+        }));
+        assert!(laptop.maximized);
+        assert!(laptop.width <= 1366 && laptop.height <= 768);
+
+        let scaled_150 = compute_initial_window_geometry(Some(MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        }));
+        assert!(scaled_150.maximized);
+        assert!(scaled_150.width <= 1280 && scaled_150.height <= 720);
+
+        let hd_plus = compute_initial_window_geometry(Some(MonitorRect {
+            x: 100,
+            y: 50,
+            width: 1600,
+            height: 900,
+        }));
+        assert_eq!(hd_plus.width, 1360);
+        assert_eq!(hd_plus.height, 765);
+        assert_eq!(hd_plus.x, Some(220));
+        assert_eq!(hd_plus.y, Some(117));
+        assert!(!hd_plus.maximized);
+    }
+
+    #[test]
+    fn resolve_startup_window_geometry_handles_valid_unplugged_and_wayland() {
+        let primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let monitors = [primary];
+
+        let valid_saved = WindowGeometry {
+            x: Some(200),
+            y: Some(100),
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(Some(valid_saved), &monitors, Some(primary)),
+            valid_saved
+        );
+
+        let unplugged_saved = WindowGeometry {
+            x: Some(2500),
+            y: Some(100),
+            width: 1200,
+            height: 800,
+            maximized: false,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(Some(unplugged_saved), &monitors, Some(primary)),
+            compute_initial_window_geometry(Some(primary))
+        );
+
+        let wayland_saved = WindowGeometry {
+            x: None,
+            y: None,
+            width: 1300,
+            height: 820,
+            maximized: true,
+        };
+        assert_eq!(
+            resolve_startup_window_geometry(Some(wayland_saved), &monitors, Some(primary)),
+            wayland_saved
+        );
+    }
+
+    #[test]
+    fn update_window_geometry_from_state_handles_normal_maximized_and_minimized() {
+        let normal =
+            update_window_geometry_from_state(None, Some((150, 80)), (1280, 760), false, false);
+        assert_eq!(
+            normal,
+            Some(WindowGeometry {
+                x: Some(150),
+                y: Some(80),
+                width: 1280,
+                height: 760,
+                maximized: false,
+            })
+        );
+
+        let maximized =
+            update_window_geometry_from_state(normal, Some((0, 0)), (1920, 1080), true, false);
+        assert_eq!(
+            maximized,
+            Some(WindowGeometry {
+                x: Some(150),
+                y: Some(80),
+                width: 1280,
+                height: 760,
+                maximized: true,
+            })
+        );
+
+        let minimized = update_window_geometry_from_state(
+            maximized,
+            Some((-32000, -32000)),
+            (0, 0),
+            false,
+            true,
+        );
+        assert_eq!(minimized, maximized);
     }
 }

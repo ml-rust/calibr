@@ -6,8 +6,12 @@ use std::sync::Arc;
 
 use calibr::view::ThemeMode;
 use dioxus_native::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use dioxus_native::winit::dpi::{LogicalPosition, LogicalSize, Position, Size};
 use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::{Key, ModifiersState, NamedKey};
+#[cfg(not(target_arch = "wasm32"))]
+use dioxus_native::winit::monitor::MonitorHandle;
 use dioxus_native::winit::window::Window;
 
 use crate::components::icons::CadIcon;
@@ -20,10 +24,16 @@ use crate::components::top_bar::TopBar;
 use crate::components::viewport::{Viewport, dispatch_open_file};
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::settings::{
+    MonitorRect, resolve_startup_window_geometry, update_window_geometry_from_state,
+};
 use crate::state::{
     FilePromptMode, FilePromptState, InitialStudioState, StudioState, WorkspaceMode,
     WorkspaceProfile,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::viewport_bridge::sanitize_scale;
 use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
 
 const TOKENS_CSS: &str = include_str!("../../assets/tokens.css");
@@ -429,6 +439,58 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn monitor_to_rect(m: &MonitorHandle) -> Option<MonitorRect> {
+    let scale = m.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let phys_size = m.current_video_mode()?.size();
+    let phys_pos = m.position().unwrap_or_default();
+    let width = (f64::from(phys_size.width) / scale).round().max(1.0) as u32;
+    let height = (f64::from(phys_size.height) / scale).round().max(1.0) as u32;
+    let x = (f64::from(phys_pos.x) / scale).round() as i32;
+    let y = (f64::from(phys_pos.y) / scale).round() as i32;
+    Some(MonitorRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_window_logical_pos_size(win: &dyn Window) -> (Option<(i32, i32)>, (u32, u32)) {
+    let scale = sanitize_scale(win.scale_factor());
+    let pos = win.outer_position().ok().map(|p| {
+        (
+            (f64::from(p.x) / scale).round() as i32,
+            (f64::from(p.y) / scale).round() as i32,
+        )
+    });
+    let sz = win.surface_size();
+    let size = (
+        (f64::from(sz.width) / scale).round() as u32,
+        (f64::from(sz.height) / scale).round() as u32,
+    );
+    (pos, size)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_window_geometry_state(win: &dyn Window, mut state: Signal<StudioState>) -> bool {
+    let (pos, size) = read_window_logical_pos_size(win);
+    let maximized = win.is_maximized();
+    let minimized = win.is_minimized().unwrap_or(false);
+    let prev = state.read().copilot.settings.studio.window;
+    let next = update_window_geometry_from_state(prev, pos, size, maximized, minimized);
+    if next != prev {
+        state.write().copilot.settings.studio.window = next;
+        true
+    } else {
+        false
+    }
+}
+
 /// Headless-safe global keyboard shortcut listener mounted only when a native `winit::Window` exists.
 #[component]
 fn GlobalShortcutsHost() -> Element {
@@ -436,40 +498,24 @@ fn GlobalShortcutsHost() -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mut modifiers = use_signal(ModifiersState::empty);
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut window_save_gen = use_signal(|| 0_u64);
 
     #[cfg(not(target_arch = "wasm32"))]
     {
         let win_for_init = window_ctx.clone();
         use_hook(move || {
-            let app = state.read();
-            if app.automation_enabled
-                && let Some(ref win) = win_for_init
-            {
-                let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
-                let sz = win.surface_size();
-                let geom = calibr_axp::WindowGeometry {
-                    x: pos.0,
-                    y: pos.1,
-                    w: sz.width.max(1),
-                    h: sz.height.max(1),
-                    scale: win.scale_factor() as f32,
+            if let Some(win) = &win_for_init {
+                let scale = win.scale_factor() as f32;
+                if scale.is_finite() && scale > 0.0 {
+                    state.write().dpi_scale = scale;
+                }
+                let (automation_enabled, saved) = {
+                    let app = state.read();
+                    (app.automation_enabled, app.copilot.settings.studio.window)
                 };
-                crate::automation::sync_automation_snapshots(&app, Some(geom));
-            }
-        });
-    }
-
-    let win_for_events = window_ctx;
-    dioxus_native::use_window_event(move |event, target| match event {
-        WindowEvent::Moved(_)
-        | WindowEvent::SurfaceResized(_)
-        | WindowEvent::ScaleFactorChanged { .. } => {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let app = state.read();
-                if app.automation_enabled
-                    && let Some(ref win) = win_for_events
-                {
+                if automation_enabled {
+                    let app = state.read();
                     let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
                     let sz = win.surface_size();
                     let geom = calibr_axp::WindowGeometry {
@@ -480,6 +526,86 @@ fn GlobalShortcutsHost() -> Element {
                         scale: win.scale_factor() as f32,
                     };
                     crate::automation::sync_automation_snapshots(&app, Some(geom));
+                } else {
+                    let monitors: Vec<MonitorRect> = win
+                        .available_monitors()
+                        .filter_map(|m| monitor_to_rect(&m))
+                        .collect();
+                    let active = win
+                        .current_monitor()
+                        .or_else(|| win.primary_monitor())
+                        .and_then(|m| monitor_to_rect(&m));
+                    let target = resolve_startup_window_geometry(saved, &monitors, active);
+                    let (_, cur_size) = read_window_logical_pos_size(win.as_ref());
+                    if !win.is_maximized()
+                        && (cur_size.0.abs_diff(target.width) > 1
+                            || cur_size.1.abs_diff(target.height) > 1)
+                    {
+                        let _ = win.request_surface_size(Size::Logical(LogicalSize::new(
+                            f64::from(target.width),
+                            f64::from(target.height),
+                        )));
+                    }
+                    if let (Some(x), Some(y)) = (target.x, target.y)
+                        && !target.maximized
+                    {
+                        win.set_outer_position(Position::Logical(LogicalPosition::new(
+                            f64::from(x),
+                            f64::from(y),
+                        )));
+                    }
+                    if target.maximized && !win.is_maximized() {
+                        win.set_maximized(true);
+                    }
+                    state.write().copilot.settings.studio.window = Some(target);
+                }
+            }
+        });
+    }
+
+    let win_for_events = window_ctx;
+    dioxus_native::use_window_event(move |event, target| match event {
+        WindowEvent::Moved(_)
+        | WindowEvent::SurfaceResized(_)
+        | WindowEvent::ScaleFactorChanged { .. } =>
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(win) = &win_for_events {
+                let scale = win.scale_factor() as f32;
+                if scale.is_finite() && scale > 0.0 && (state.read().dpi_scale - scale).abs() > 1e-4
+                {
+                    state.write().dpi_scale = scale;
+                }
+                let automation_enabled = state.read().automation_enabled;
+                if automation_enabled {
+                    let app = state.read();
+                    let pos = win.outer_position().map_or((0, 0), |p| (p.x, p.y));
+                    let sz = win.surface_size();
+                    let geom = calibr_axp::WindowGeometry {
+                        x: pos.0,
+                        y: pos.1,
+                        w: sz.width.max(1),
+                        h: sz.height.max(1),
+                        scale: win.scale_factor() as f32,
+                    };
+                    crate::automation::sync_automation_snapshots(&app, Some(geom));
+                } else {
+                    if sync_window_geometry_state(win.as_ref(), state) {
+                        let next_gen = window_save_gen.peek().wrapping_add(1);
+                        window_save_gen.set(next_gen);
+                        if let Ok(rt) = crate::state::shared_axp_tokio_rt() {
+                            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                            rt.spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                let _ = tx.send(());
+                            });
+                            dioxus_native::prelude::spawn(async move {
+                                if rx.await.is_ok() && *window_save_gen.peek() == next_gen {
+                                    let _ = state.peek().copilot.settings.save_default();
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -520,6 +646,13 @@ fn GlobalShortcutsHost() -> Element {
             if is_dirty {
                 state.write().dirty_close_prompt = true;
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !state.read().automation_enabled
+                    && let Some(win) = &win_for_events
+                {
+                    sync_window_geometry_state(win.as_ref(), state);
+                    let _ = state.read().copilot.settings.save_default();
+                }
                 target.exit();
             }
         }

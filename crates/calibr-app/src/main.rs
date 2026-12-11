@@ -2,6 +2,12 @@
 
 use std::sync::{Arc, OnceLock};
 
+#[cfg(not(target_arch = "wasm32"))]
+use calibr_app::settings::UserSettings;
+use calibr_app::settings::{
+    ASSISTANT_WINDOW_MIN_HEIGHT, ASSISTANT_WINDOW_MIN_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT,
+    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH,
+};
 use calibr_app::{
     DetachedAssistantRoot, InitialStudioState, StudioRoot, StudioState, build_bundled_font_ctx,
 };
@@ -88,6 +94,10 @@ fn main() {
         let window_attrs = WindowAttributes::default()
             .with_title("Calibr Assistant")
             .with_surface_size(LogicalSize::new(440.0, 700.0))
+            .with_min_surface_size(LogicalSize::new(
+                f64::from(ASSISTANT_WINDOW_MIN_WIDTH),
+                f64::from(ASSISTANT_WINDOW_MIN_HEIGHT),
+            ))
             .with_resizable(true)
             .with_decorations(true);
         let config = desktop_launch_config(window_attrs);
@@ -123,9 +133,39 @@ fn main() {
         }
     };
 
-    let window_attrs = WindowAttributes::default()
+    let mut window_attrs = WindowAttributes::default()
         .with_title("Calibr Studio — Parametric B-Rep CAD")
-        .with_surface_size(LogicalSize::new(1440.0, 900.0));
+        .with_min_surface_size(LogicalSize::new(
+            f64::from(MAIN_WINDOW_MIN_WIDTH),
+            f64::from(MAIN_WINDOW_MIN_HEIGHT),
+        ));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !is_automation_enabled(launch_args.automation)
+            && let Some(saved) = UserSettings::load_default().studio.window
+            && saved.width >= MAIN_WINDOW_MIN_WIDTH
+            && saved.height >= MAIN_WINDOW_MIN_HEIGHT
+        {
+            window_attrs = window_attrs
+                .with_surface_size(LogicalSize::new(
+                    f64::from(saved.width),
+                    f64::from(saved.height),
+                ))
+                .with_maximized(saved.maximized);
+        } else {
+            window_attrs = window_attrs.with_surface_size(LogicalSize::new(
+                f64::from(MAIN_WINDOW_DEFAULT_WIDTH),
+                f64::from(MAIN_WINDOW_DEFAULT_HEIGHT),
+            ));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        window_attrs = window_attrs.with_surface_size(LogicalSize::new(
+            f64::from(MAIN_WINDOW_DEFAULT_WIDTH),
+            f64::from(MAIN_WINDOW_DEFAULT_HEIGHT),
+        ));
+    }
     let config = desktop_launch_config(window_attrs);
     launch_cfg(InteractiveLaunchApp, Vec::new(), vec![Box::new(config)]);
 }

@@ -471,7 +471,7 @@ pub fn build_overlay_2d_geometry_scaled(
                 } => {
                     push_2d_line(&mut lines, *anchor_a, *anchor_b, *color);
                     if !label.is_empty() {
-                        push_2d_bitmap_text(&mut quads, label, *text_pos, *color, scale);
+                        push_2d_bitmap_text(&mut quads, label, *text_pos, *color, 1.8 * scale);
                     }
                 }
                 OverlayPrimitive::TriadGizmo {
@@ -967,7 +967,7 @@ fn push_2d_bitmap_text(
 ) {
     let pitch = 6.0 * scale;
     for (ci, ch) in text.chars().enumerate() {
-        let glyph = crate::raster::bitmap_glyph_5x7(ch);
+        let glyph = crate::bitmap_font::bitmap_glyph_5x7(ch);
         let gx0 = pos_px[0] + (ci as f32) * pitch;
         let gy0 = pos_px[1];
         for (row, &bits) in glyph.iter().enumerate() {

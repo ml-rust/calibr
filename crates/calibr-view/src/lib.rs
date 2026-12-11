@@ -1,6 +1,7 @@
 //! CAD-first viewport engine, 256-byte GPU uniforms, SAH BVH sub-element picking,
 //! engineering measurement, multi-plane sectioning, 2D sketch overlay, and software/WGSL rasterization.
 
+pub(crate) mod bitmap_font;
 pub mod bvh;
 pub mod camera;
 pub mod error;

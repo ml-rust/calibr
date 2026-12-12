@@ -10,6 +10,8 @@ pub mod print_preflight;
 pub mod render_studio;
 pub mod scenes;
 pub mod screenshots;
+#[cfg(feature = "video-export")]
+pub mod session_recorder;
 pub mod settings;
 pub mod state;
 pub mod studio_renderer;
@@ -50,6 +52,8 @@ pub use screenshots::{
     RenderedFontAudit, audit_rendered_font_usage, build_bundled_font_ctx,
     inspect_rendered_dom_rects, render_state_png, render_state_rgba8,
 };
+#[cfg(feature = "video-export")]
+pub use session_recorder::{SessionRecordStats, SessionRecorder, SessionRecorderConfig};
 pub use state::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteItem, CommandPaletteState, ConnectionStatus,
     ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,

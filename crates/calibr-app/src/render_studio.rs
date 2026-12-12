@@ -639,14 +639,14 @@ pub mod video_export {
         use std::fs::OpenOptions;
 
         use calibr::view::{aces_tonemap, theme::linear_to_srgb};
-        use numr::ops::ConvLayout;
-        use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
-        use numr::tensor::Tensor;
+        use numr::runtime::cpu::CpuRuntime;
         use vidr::color::color_plan;
         use vidr::decode::{ChromaLocation, ColorFacts, MATRIX_BT709};
         use vidr::encode::rav1r::Rav1rEncoder;
-        use vidr::encode::{EncodeCodec, EncodeConfig, EncodeFrame, Encoder, PixelFormat, Preset};
-        use vidr::frame::from_rgb;
+        use vidr::encode::{
+            EncodeCodec, EncodeConfig, EncodedPacket, Encoder as _, PixelFormat, Preset,
+        };
+        use vidr::frame::{ColorMatrix, HostFrame, rgba8_to_nv12_into};
         use vidr::media::{OutputKind, OutputMux, VideoOutput};
         use vidr::time::Rational;
 
@@ -720,21 +720,24 @@ pub mod video_export {
         let target_samples = settings.target_samples.max(1);
         let exp_mul = pass_cfg.exposure;
 
-        let device = CpuDevice::new();
-        let client = CpuClient::new(device.clone());
         let w_usize = width as usize;
         let h_usize = height as usize;
-        let pixel_floats = w_usize
+        let pixel_bytes = w_usize
             .checked_mul(h_usize)
-            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| AppError::Render("video frame buffer size overflow".to_string()))?;
-        let mut rgb_buf = vec![0.0_f32; pixel_floats];
+        let mut rgba_buf = vec![255_u8; pixel_bytes];
+        let mut host_frame = HostFrame::new();
+        host_frame
+            .prepare_nv12(w_usize, h_usize)
+            .map_err(|err| AppError::Render(format!("NV12 host frame alloc failed: {err}")))?;
 
         let mut mux: Option<OutputMux<std::fs::File>> = None;
-        let drain_packets = |enc: &mut Rav1rEncoder<CpuRuntime>,
+        let write_packets = |enc: &Rav1rEncoder<CpuRuntime>,
+                             packets: &[EncodedPacket],
                              mux_slot: &mut Option<OutputMux<std::fs::File>>|
          -> Result<(), AppError> {
-            while let Some(packet) = enc.receive() {
+            for packet in packets {
                 if mux_slot.is_none() {
                     let record = enc.config_record().ok_or_else(|| {
                         AppError::Render("AV1 encoder produced no config record".to_string())
@@ -759,7 +762,7 @@ pub mod video_export {
                     *mux_slot = Some(started);
                 }
                 if let Some(writer) = mux_slot.as_mut() {
-                    writer.write_video(&packet).map_err(|err| {
+                    writer.write_video(packet).map_err(|err| {
                         AppError::Render(format!("failed to write {kind} video packet: {err}"))
                     })?;
                 }
@@ -774,36 +777,43 @@ pub mod video_export {
                 let _ = tracer.trace_pass(&frame_scene, &bvh, &pass_cfg, None)?;
             }
             let linear = tracer.resolved_linear_rgb();
-            for (dst, &rgb) in rgb_buf.as_chunks_mut::<3>().0.iter_mut().zip(linear.iter()) {
-                let mapped = aces_tonemap([rgb[0] * exp_mul, rgb[1] * exp_mul, rgb[2] * exp_mul]);
-                *dst = linear_to_srgb(mapped);
+            for (dst, &rgb) in rgba_buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(linear.iter())
+            {
+                let mapped = linear_to_srgb(aces_tonemap([
+                    rgb[0] * exp_mul,
+                    rgb[1] * exp_mul,
+                    rgb[2] * exp_mul,
+                ]));
+                dst[0] = (mapped[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst[1] = (mapped[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst[2] = (mapped[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst[3] = 255;
             }
-            let rgb_tensor =
-                Tensor::<CpuRuntime>::from_slice(&rgb_buf, &[1, h_usize, w_usize, 3], &device)
-                    .map_err(|err| {
-                        AppError::Render(format!("RGB tensor creation failed: {err}"))
-                    })?;
-            let planes = from_rgb(
-                &client,
-                &rgb_tensor,
-                &plan.encode,
-                PixelFormat::Nv12,
-                ConvLayout::Nhwc,
+            rgba8_to_nv12_into(
+                &rgba_buf,
+                w_usize,
+                h_usize,
+                ColorMatrix::Bt709,
+                &mut host_frame,
             )
-            .map_err(|err| AppError::Render(format!("RGB to NV12 conversion failed: {err}")))?;
+            .map_err(|err| AppError::Render(format!("RGBA to NV12 conversion failed: {err}")))?;
             let pts = i64::try_from(idx).map_err(|_| {
                 AppError::Render(format!("frame index {idx} overflows i64 timestamp"))
             })?;
-            encoder
-                .send(&EncodeFrame::from(&planes), pts, 1)
+            let packets = encoder
+                .send_host(&host_frame, pts, 1, false)
                 .map_err(|err| AppError::Render(format!("AV1 encode failed: {err}")))?;
-            drain_packets(&mut encoder, &mut mux)?;
+            write_packets(&encoder, &packets, &mut mux)?;
         }
 
-        encoder
-            .flush()
+        let tail = encoder
+            .flush_packets()
             .map_err(|err| AppError::Render(format!("AV1 encoder flush failed: {err}")))?;
-        drain_packets(&mut encoder, &mut mux)?;
+        write_packets(&encoder, &tail, &mut mux)?;
 
         let finished_mux = mux.ok_or_else(|| {
             AppError::Render("AV1 encoder produced no packets for turntable video".to_string())

@@ -127,6 +127,25 @@ fn optional_u64(params: &Value, field: &str) -> Option<u64> {
     params.get(field).and_then(Value::as_u64)
 }
 
+fn optional_positive_u32(params: &Value, field: &str, default: u32) -> Result<u32, AxpError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(default);
+    };
+    let Some(val) = raw.as_u64() else {
+        return Err(AxpError::InvalidParams {
+            reason: format!("parameter `{field}` must be a positive integer"),
+        });
+    };
+    if val == 0 {
+        return Err(AxpError::InvalidParams {
+            reason: format!("parameter `{field}` must be >= 1"),
+        });
+    }
+    u32::try_from(val).map_err(|_| AxpError::InvalidParams {
+        reason: format!("parameter `{field}` exceeds u32::MAX ({val})"),
+    })
+}
+
 fn optional_f64(params: &Value, field: &str) -> Option<f64> {
     params.get(field).and_then(Value::as_f64)
 }
@@ -445,8 +464,8 @@ pub fn build_calibr_provider_with_roots(
             json!({
                 "type": "object",
                 "properties": {
-                    "width": { "type": "integer", "minimum": 1 },
-                    "height": { "type": "integer", "minimum": 1 },
+                    "width": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
+                    "height": { "type": "integer", "minimum": 1, "maximum": u32::MAX },
                     "mode": {
                         "type": "string",
                         "enum": ["viewport", "studio"],
@@ -473,14 +492,14 @@ pub fn build_calibr_provider_with_roots(
             read_only_annotations(),
             move |params, ctx| {
                 let eng = eng.clone();
-                let width =
-                    u32::try_from(optional_u64(params, "width").unwrap_or(640)).unwrap_or(640);
-                let height =
-                    u32::try_from(optional_u64(params, "height").unwrap_or(480)).unwrap_or(480);
+                let width_res = optional_positive_u32(params, "width", 640);
+                let height_res = optional_positive_u32(params, "height", 480);
                 let mode = optional_str(params, "mode")
                     .unwrap_or("viewport")
                     .to_owned();
                 Box::pin(async move {
+                    let width = width_res?;
+                    let height = height_res?;
                     let png_bytes = eng
                         .capture_screenshot(width, height, &mode)
                         .await

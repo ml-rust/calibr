@@ -348,6 +348,31 @@ async fn screenshot_emits_png_artifact_and_read_artifact_slices_bytes() -> TestR
     let engine_bad = host.engine().capture_screenshot(320, 240, "invalid").await;
     assert!(matches!(engine_bad, Err(CalibrAxpError::InvalidInput(_))));
 
+    // Dimensions > u32::MAX must return InvalidParams rather than falling back to 640x480.
+    let over_u32 = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 5_000_000_000_u64, "height": 480 }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    assert!(over_u32.is_err());
+
+    let zero_dim = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 0, "height": 480 }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    assert!(zero_dim.is_err());
+
     Ok(())
 }
 

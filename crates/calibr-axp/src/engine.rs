@@ -1708,7 +1708,13 @@ impl CadSessionEngine {
         tokio::task::spawn_blocking(move || {
             viewport
                 .capture_png_with_mode(width, height, normalized_mode)
-                .map_err(CalibrAxpError::Viewport)
+                .map_err(|err| {
+                    if err.contains("exceed") || err.contains("must be positive") {
+                        CalibrAxpError::InvalidInput(err)
+                    } else {
+                        CalibrAxpError::Viewport(err)
+                    }
+                })
         })
         .await
         .map_err(|err| CalibrAxpError::TaskJoin(err.to_string()))?

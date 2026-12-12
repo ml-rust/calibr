@@ -159,6 +159,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut pending_live_rx: Option<calibr_axp::LiveActionReceiver> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut initial_bridge: Option<SharedViewportBridge> = None;
 
     let mut state = use_context_provider(|| {
         let mut s = (*initial_state).clone();
@@ -171,10 +173,23 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 s.live_controller = Some(ctrl);
                 pending_live_rx = Some(rx);
             }
+            let shared = new_shared_bridge(&s);
+            s.viewport_bridge = Some(Arc::clone(&shared));
+            if let Some(host) = &s.axp_host {
+                let viewport: Arc<dyn calibr::ai::ViewportHost> = Arc::new(
+                    crate::viewport_capture::LiveViewportHost::new(Arc::clone(&shared)),
+                );
+                host.attach_viewport(viewport);
+            }
+            initial_bridge = Some(shared);
         }
         Signal::new(s)
     });
     let bridge: CopyValue<SharedViewportBridge> = use_context_provider(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(shared) = initial_bridge.take() {
+            return CopyValue::new(shared);
+        }
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
     });

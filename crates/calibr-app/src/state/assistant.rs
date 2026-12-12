@@ -82,11 +82,18 @@ impl StudioState {
         if let Some(host) = &self.axp_host {
             return Ok(Arc::clone(host));
         }
+        let shared = self.viewport_bridge.clone().unwrap_or_else(|| {
+            let bridge = crate::viewport_bridge::new_shared_bridge(self);
+            self.viewport_bridge = Some(Arc::clone(&bridge));
+            bridge
+        });
+        let viewport: Arc<dyn calibr::ai::ViewportHost> =
+            Arc::new(crate::viewport_capture::LiveViewportHost::new(shared));
         let host = Arc::new(
             CalibrAxpHost::from_live_state(
                 self.history.doc.clone(),
                 self.last_eval.clone(),
-                None,
+                Some(viewport),
                 self.live_controller.clone(),
             )
             .map_err(|err| AppError::Render(format!("AXP host init failed: {err}")))?,
@@ -108,6 +115,9 @@ impl StudioState {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_live_axp_engine_on(&self, host: &CalibrAxpHost) {
+        if let Some(bridge) = &self.viewport_bridge {
+            crate::viewport_bridge::sync_bridge(bridge, self);
+        }
         let sync = LiveEngineSync {
             doc: self.history.doc.clone(),
             evaluation: self.last_eval.clone(),

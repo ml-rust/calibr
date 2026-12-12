@@ -1928,3 +1928,60 @@ fn drawing_cam_cfd_mbd_live_actions_execute_real_computations()
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn ensure_axp_host_wires_live_viewport_host_for_viewport_and_studio_screenshots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("calibr_live_vp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+
+    let mut state = StudioState::blank();
+    let host = state.ensure_axp_host()?;
+    state.open_sample("mounting-bracket")?;
+
+    let (sid, _token) = host
+        .open_ai_session(&dir, EnforcementTier::DevNone, None)
+        .await?;
+
+    let vp_resp = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 320, "height": 240 }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(vp_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(
+        vp_resp.result.as_ref().and_then(|v| v.get("mode")),
+        Some(&json!("viewport"))
+    );
+    let vp_bytes = host.read_artifact(&vp_resp.artifacts[0].artifact_id, None, None)?;
+    assert!(vp_bytes.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let st_resp = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 640, "height": 400, "mode": "studio" }),
+            false,
+            None,
+            Some(10_000),
+        )
+        .await?;
+    assert_eq!(st_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(
+        st_resp.result.as_ref().and_then(|v| v.get("mode")),
+        Some(&json!("studio"))
+    );
+    let st_bytes = host.read_artifact(&st_resp.artifacts[0].artifact_id, None, None)?;
+    assert!(st_bytes.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_ne!(vp_bytes.bytes, st_bytes.bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

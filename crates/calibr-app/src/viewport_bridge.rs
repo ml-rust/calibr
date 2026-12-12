@@ -165,11 +165,26 @@ pub(crate) fn physical_to_logical_size(width: u32, height: u32, scale: f64) -> (
     (lw, lh)
 }
 
+fn snapshot_studio_state(state: &StudioState) -> Arc<StudioState> {
+    let mut snap = state.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        snap.axp_host = None;
+        snap.viewport_bridge = None;
+        snap.live_controller = None;
+    }
+    Arc::new(snap)
+}
+
 /// Thread-safe shared state between Dioxus reactive components and [`CalibrViewportWidget`].
 #[derive(Debug)]
 pub struct ViewportBridgeState {
     /// Latest synchronized [`ViewportSnapshot`] stored behind `Arc` to eliminate per-frame clones.
     pub latest: Arc<ViewportSnapshot>,
+    /// Latest synchronized [`StudioState`] snapshot for `"studio"` mode screenshot capture.
+    pub studio_state: Option<Arc<StudioState>>,
+    /// Live shared `wgpu` device handle captured during GPU viewport rendering, if available.
+    pub gpu_device: Option<DeviceHandle>,
     /// Last painted CSS logical dimensions `(width, height)` matching DOM pointer coordinates.
     pub last_size: (u32, u32),
     /// Active HiDPI / UI-zoom scale factor reported by Blitz layout.
@@ -188,6 +203,8 @@ pub type SharedViewportBridge = Arc<Mutex<ViewportBridgeState>>;
 pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: Arc::new(ViewportSnapshot::from_state(state)),
+        studio_state: Some(snapshot_studio_state(state)),
+        gpu_device: None,
         last_size: state.viewport_size,
         last_scale: 1.0,
         dirty: true,
@@ -206,6 +223,7 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             || guard.latest.lifecycle != state.lifecycle)
     {
         guard.latest = Arc::new(ViewportSnapshot::from_state(state));
+        guard.studio_state = Some(snapshot_studio_state(state));
         guard.dirty = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -247,7 +265,7 @@ pub fn bridge_render_ms(bridge: &SharedViewportBridge) -> Option<f64> {
 }
 
 /// Builds the combined screen-space [`OverlayScene`] for `snap` at `vp_w x vp_h` with `dpi_scale`.
-fn build_overlay_scene(
+pub(crate) fn build_overlay_scene(
     snap: &ViewportSnapshot,
     vp_w: u32,
     vp_h: u32,
@@ -357,6 +375,21 @@ fn build_overlay_scene(
         }
     }
 
+    for p_line in build_sketch_preview_3d_lines(snap) {
+        if let (Some(pa), Some(pb)) = (
+            snap.scene.camera.project_point(p_line.start, vp_w, vp_h),
+            snap.scene.camera.project_point(p_line.end, vp_w, vp_h),
+        ) {
+            combined.push(OverlayPrimitive::Line {
+                start: [pa[0], pa[1]],
+                end: [pb[0], pb[1]],
+                color: p_line.color,
+                width: 1.8 * scale,
+                dashed: false,
+            });
+        }
+    }
+
     let callout_col = vp_pal.text_fg;
     for (wa, wb, wt, label) in &snap.world_callouts {
         if let (Some(pa), Some(pb), Some(pt)) = (
@@ -392,6 +425,141 @@ fn build_overlay_scene(
 
     combined.primitives.extend(snap.overlay.primitives.clone());
     combined
+}
+
+/// Appends `steps` chorded 3D line segments approximating a circular arc on `plane`.
+#[allow(clippy::too_many_arguments)]
+fn push_sketch_arc_3d_lines(
+    lines: &mut Vec<GpuOverlayLine3d>,
+    plane: &calibr::sketch::SketchPlane,
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+    steps: usize,
+    color: [f32; 4],
+) {
+    for i in 0..steps {
+        let t0 = start_angle + sweep * (i as f64) / (steps as f64);
+        let t1 = start_angle + sweep * ((i + 1) as f64) / (steps as f64);
+        let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
+        let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
+        lines.push(GpuOverlayLine3d {
+            start: plane.lift_point(p0),
+            end: plane.lift_point(p1),
+            color,
+        });
+    }
+}
+
+/// Builds 3D world-space sketch tool hover crosshair and rubber-band preview line segments.
+pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
+    let mut lines = Vec::new();
+    let Some((ref sketch, _)) = snap.active_sketch else {
+        return lines;
+    };
+    let Some(tool) = snap.active_tool else {
+        return lines;
+    };
+    if !matches!(
+        tool,
+        CadIcon::Line | CadIcon::Rectangle | CadIcon::Circle | CadIcon::Arc | CadIcon::Spline
+    ) {
+        return lines;
+    }
+
+    if let Some(hover) = snap.sketch_hover_point {
+        let dx = snap.scene.camera.eye[0] - snap.scene.camera.target[0];
+        let dy = snap.scene.camera.eye[1] - snap.scene.camera.target[1];
+        let dz = snap.scene.camera.eye[2] - snap.scene.camera.target[2];
+        let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let arm = (cam_dist * 0.015).clamp(1.2, 6.0);
+        let cross_col = [0.65, 0.88, 1.0, 0.85];
+        lines.push(GpuOverlayLine3d {
+            start: sketch.plane.lift_point([hover[0] - arm, hover[1]]),
+            end: sketch.plane.lift_point([hover[0] + arm, hover[1]]),
+            color: cross_col,
+        });
+        lines.push(GpuOverlayLine3d {
+            start: sketch.plane.lift_point([hover[0], hover[1] - arm]),
+            end: sketch.plane.lift_point([hover[0], hover[1] + arm]),
+            color: cross_col,
+        });
+    }
+
+    let preview_col = [1.0, 0.62, 0.18, 1.0];
+    if tool == CadIcon::Spline {
+        for pair in snap.sketch_scribble_points.windows(2) {
+            lines.push(GpuOverlayLine3d {
+                start: sketch.plane.lift_point(pair[0]),
+                end: sketch.plane.lift_point(pair[1]),
+                color: preview_col,
+            });
+        }
+    } else if let (Some(anchor), Some(hover)) = (snap.sketch_draw_anchor, snap.sketch_hover_point) {
+        match tool {
+            CadIcon::Line => {
+                lines.push(GpuOverlayLine3d {
+                    start: sketch.plane.lift_point(anchor),
+                    end: sketch.plane.lift_point(hover),
+                    color: preview_col,
+                });
+            }
+            CadIcon::Rectangle => {
+                let p0 = anchor;
+                let p1 = [hover[0], anchor[1]];
+                let p2 = hover;
+                let p3 = [anchor[0], hover[1]];
+                for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+                    lines.push(GpuOverlayLine3d {
+                        start: sketch.plane.lift_point(a),
+                        end: sketch.plane.lift_point(b),
+                        color: preview_col,
+                    });
+                }
+            }
+            CadIcon::Circle => {
+                let radius = (hover[0] - anchor[0]).hypot(hover[1] - anchor[1]);
+                if radius > 1e-6 {
+                    push_sketch_arc_3d_lines(
+                        &mut lines,
+                        &sketch.plane,
+                        anchor,
+                        radius,
+                        0.0,
+                        std::f64::consts::TAU,
+                        32,
+                        preview_col,
+                    );
+                    lines.push(GpuOverlayLine3d {
+                        start: sketch.plane.lift_point(anchor),
+                        end: sketch.plane.lift_point(hover),
+                        color: preview_col,
+                    });
+                }
+            }
+            CadIcon::Arc => {
+                let dx = hover[0] - anchor[0];
+                let dy = hover[1] - anchor[1];
+                let radius = dx.hypot(dy);
+                if radius > 1e-6 {
+                    push_sketch_arc_3d_lines(
+                        &mut lines,
+                        &sketch.plane,
+                        anchor,
+                        radius,
+                        dy.atan2(dx),
+                        std::f64::consts::FRAC_PI_2,
+                        16,
+                        preview_col,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    lines
 }
 
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
@@ -436,18 +604,16 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
                     });
                 }
                 SketchSegmentKind::Circle { center, radius } => {
-                    let steps = 32_usize;
-                    for i in 0..steps {
-                        let t0 = std::f64::consts::TAU * (i as f64) / (steps as f64);
-                        let t1 = std::f64::consts::TAU * ((i + 1) as f64) / (steps as f64);
-                        let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
-                        let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
-                        lines.push(GpuOverlayLine3d {
-                            start: sketch.plane.lift_point(p0),
-                            end: sketch.plane.lift_point(p1),
-                            color: sk_col,
-                        });
-                    }
+                    push_sketch_arc_3d_lines(
+                        &mut lines,
+                        &sketch.plane,
+                        center,
+                        radius,
+                        0.0,
+                        std::f64::consts::TAU,
+                        32,
+                        sk_col,
+                    );
                 }
                 SketchSegmentKind::Arc {
                     center,
@@ -455,137 +621,23 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
                     start_angle,
                     sweep,
                 } => {
-                    let steps = 16_usize;
-                    for i in 0..steps {
-                        let t0 = start_angle + sweep * (i as f64) / (steps as f64);
-                        let t1 = start_angle + sweep * ((i + 1) as f64) / (steps as f64);
-                        let p0 = [center[0] + radius * t0.cos(), center[1] + radius * t0.sin()];
-                        let p1 = [center[0] + radius * t1.cos(), center[1] + radius * t1.sin()];
-                        lines.push(GpuOverlayLine3d {
-                            start: sketch.plane.lift_point(p0),
-                            end: sketch.plane.lift_point(p1),
-                            color: sk_col,
-                        });
-                    }
+                    push_sketch_arc_3d_lines(
+                        &mut lines,
+                        &sketch.plane,
+                        center,
+                        radius,
+                        start_angle,
+                        sweep,
+                        16,
+                        sk_col,
+                    );
                 }
                 _ => {}
             }
         }
-
-        if let Some(tool) = snap.active_tool
-            && matches!(
-                tool,
-                CadIcon::Line
-                    | CadIcon::Rectangle
-                    | CadIcon::Circle
-                    | CadIcon::Arc
-                    | CadIcon::Spline
-            )
-        {
-            if let Some(hover) = snap.sketch_hover_point {
-                let dx = snap.scene.camera.eye[0] - snap.scene.camera.target[0];
-                let dy = snap.scene.camera.eye[1] - snap.scene.camera.target[1];
-                let dz = snap.scene.camera.eye[2] - snap.scene.camera.target[2];
-                let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                let arm = (cam_dist * 0.015).clamp(1.2, 6.0);
-                let cross_col = [0.65, 0.88, 1.0, 0.85];
-                lines.push(GpuOverlayLine3d {
-                    start: sketch.plane.lift_point([hover[0] - arm, hover[1]]),
-                    end: sketch.plane.lift_point([hover[0] + arm, hover[1]]),
-                    color: cross_col,
-                });
-                lines.push(GpuOverlayLine3d {
-                    start: sketch.plane.lift_point([hover[0], hover[1] - arm]),
-                    end: sketch.plane.lift_point([hover[0], hover[1] + arm]),
-                    color: cross_col,
-                });
-            }
-
-            let preview_col = [1.0, 0.62, 0.18, 1.0];
-            if tool == CadIcon::Spline {
-                for pair in snap.sketch_scribble_points.windows(2) {
-                    lines.push(GpuOverlayLine3d {
-                        start: sketch.plane.lift_point(pair[0]),
-                        end: sketch.plane.lift_point(pair[1]),
-                        color: preview_col,
-                    });
-                }
-            } else if let (Some(anchor), Some(hover)) =
-                (snap.sketch_draw_anchor, snap.sketch_hover_point)
-            {
-                match tool {
-                    CadIcon::Line => {
-                        lines.push(GpuOverlayLine3d {
-                            start: sketch.plane.lift_point(anchor),
-                            end: sketch.plane.lift_point(hover),
-                            color: preview_col,
-                        });
-                    }
-                    CadIcon::Rectangle => {
-                        let p0 = anchor;
-                        let p1 = [hover[0], anchor[1]];
-                        let p2 = hover;
-                        let p3 = [anchor[0], hover[1]];
-                        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
-                            lines.push(GpuOverlayLine3d {
-                                start: sketch.plane.lift_point(a),
-                                end: sketch.plane.lift_point(b),
-                                color: preview_col,
-                            });
-                        }
-                    }
-                    CadIcon::Circle => {
-                        let radius = (hover[0] - anchor[0]).hypot(hover[1] - anchor[1]);
-                        if radius > 1e-6 {
-                            let steps = 32_usize;
-                            for i in 0..steps {
-                                let t0 = std::f64::consts::TAU * (i as f64) / (steps as f64);
-                                let t1 = std::f64::consts::TAU * ((i + 1) as f64) / (steps as f64);
-                                let p0 =
-                                    [anchor[0] + radius * t0.cos(), anchor[1] + radius * t0.sin()];
-                                let p1 =
-                                    [anchor[0] + radius * t1.cos(), anchor[1] + radius * t1.sin()];
-                                lines.push(GpuOverlayLine3d {
-                                    start: sketch.plane.lift_point(p0),
-                                    end: sketch.plane.lift_point(p1),
-                                    color: preview_col,
-                                });
-                            }
-                            lines.push(GpuOverlayLine3d {
-                                start: sketch.plane.lift_point(anchor),
-                                end: sketch.plane.lift_point(hover),
-                                color: preview_col,
-                            });
-                        }
-                    }
-                    CadIcon::Arc => {
-                        let dx = hover[0] - anchor[0];
-                        let dy = hover[1] - anchor[1];
-                        let radius = dx.hypot(dy);
-                        if radius > 1e-6 {
-                            let start_angle = dy.atan2(dx);
-                            let sweep = std::f64::consts::FRAC_PI_2;
-                            let steps = 16_usize;
-                            for i in 0..steps {
-                                let t0 = start_angle + sweep * (i as f64) / (steps as f64);
-                                let t1 = start_angle + sweep * ((i + 1) as f64) / (steps as f64);
-                                let p0 =
-                                    [anchor[0] + radius * t0.cos(), anchor[1] + radius * t0.sin()];
-                                let p1 =
-                                    [anchor[0] + radius * t1.cos(), anchor[1] + radius * t1.sin()];
-                                lines.push(GpuOverlayLine3d {
-                                    start: sketch.plane.lift_point(p0),
-                                    end: sketch.plane.lift_point(p1),
-                                    color: preview_col,
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
+
+    lines.extend(build_sketch_preview_3d_lines(snap));
 
     lines
 }
@@ -634,7 +686,8 @@ struct GpuTextureTarget {
     pipeline: WgpuViewportPipeline,
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
+    #[allow(dead_code)]
+    texture: wgpu::Texture,
     render_view: wgpu::TextureView,
     resource_id: ResourceId,
     rendered_revision: u64,
@@ -644,14 +697,12 @@ struct GpuTextureTarget {
 }
 
 impl GpuTextureTarget {
-    fn create(
-        handle: DeviceHandle,
-        render_ctx: &mut dyn RenderContext,
+    fn create_texture_and_views(
+        device: &wgpu::Device,
         width: u32,
         height: u32,
-    ) -> Option<Self> {
-        let color_format = wgpu::TextureFormat::Rgba8Unorm;
-        let texture = handle.device.create_texture(&wgpu::TextureDescriptor {
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("calibr-app zero-readback viewport texture"),
             size: wgpu::Extent3d {
                 width,
@@ -661,12 +712,26 @@ impl GpuTextureTarget {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: color_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let sample_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let render_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, sample_view, render_view)
+    }
+
+    fn create(
+        handle: DeviceHandle,
+        render_ctx: &mut dyn RenderContext,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let color_format = wgpu::TextureFormat::Rgba8Unorm;
+        let (texture, sample_view, render_view) =
+            Self::create_texture_and_views(&handle.device, width, height);
         let resource_id = render_ctx
             .try_register_custom_resource(Box::new(sample_view))
             .ok()?;
@@ -681,7 +746,7 @@ impl GpuTextureTarget {
             pipeline,
             width,
             height,
-            _texture: texture,
+            texture,
             render_view,
             resource_id,
             rendered_revision: 0,
@@ -698,26 +763,12 @@ impl GpuTextureTarget {
         height: u32,
     ) -> Option<()> {
         render_ctx.unregister_resource(self.resource_id);
-        let texture = self.handle.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("calibr-app zero-readback viewport texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let render_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let (texture, sample_view, render_view) =
+            Self::create_texture_and_views(&self.handle.device, width, height);
         self.resource_id = render_ctx
             .try_register_custom_resource(Box::new(sample_view))
             .ok()?;
-        self._texture = texture;
+        self.texture = texture;
         self.render_view = render_view;
         self.width = width;
         self.height = height;
@@ -781,6 +832,7 @@ impl CalibrViewportWidget {
     ) -> bool {
         self.cached_blob.is_some()
             && self.last_frame_revision == snap.scene_revision
+            && self.last_sketch_revision == snap.sketch_revision
             && self.last_frame_size == (width, height)
             && self.last_frame_scale_bits == scale_bits
             && self.last_frame_theme == snap.theme
@@ -829,7 +881,11 @@ impl CalibrViewportWidget {
             let ctx_any = render_ctx.renderer_specific_context()?;
             let device_handle = ctx_any.downcast::<DeviceHandle>().ok()?;
             install_shared_numr_wgpu_client(&device_handle);
-            self.gpu_target = GpuTextureTarget::create(*device_handle, render_ctx, width, height);
+            let handle = *device_handle;
+            if let Ok(mut guard) = self.bridge.lock() {
+                guard.gpu_device = Some(handle.clone());
+            }
+            self.gpu_target = GpuTextureTarget::create(handle, render_ctx, width, height);
         } else if let Some(target) = self.gpu_target.as_mut()
             && (target.width != width || target.height != height)
         {
@@ -907,6 +963,7 @@ impl CalibrViewportWidget {
         let blob = Blob::from(rgba);
         self.cached_blob = Some(blob.clone());
         self.last_frame_revision = snap.scene_revision;
+        self.last_sketch_revision = snap.sketch_revision;
         self.last_frame_size = (width, height);
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
@@ -1113,5 +1170,58 @@ mod tests {
             assert!((w1 - 1.0).abs() < 1e-4);
             assert!((w2 - 2.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn build_overlay_scene_projects_sketch_preview_rubber_band_lines() {
+        let mut state = StudioState::blank();
+        state.scene.camera.projection = calibr::view::ProjectionMode::Orthographic;
+        state.snap_view(calibr::view::StandardView::Top);
+        state.active_sketch = Some((
+            Sketch2d::new(calibr::sketch::SketchPlane::xy()),
+            IconCullConfig::default(),
+        ));
+        state.active_tool = Some(CadIcon::Line);
+        state.sketch_draw_anchor = Some([0.0, 0.0]);
+        state.sketch_hover_point = Some([25.0, 15.0]);
+
+        let snap = ViewportSnapshot::from_state(&state);
+        let preview = build_sketch_preview_3d_lines(&snap);
+        assert_eq!(preview.len(), 3);
+
+        let ov = build_overlay_scene(&snap, 800, 600, 2.0);
+        let preview_prims: Vec<_> = ov
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                OverlayPrimitive::Line {
+                    width,
+                    dashed,
+                    color,
+                    ..
+                } if !dashed && (*color == [1.0, 0.62, 0.18, 1.0]) => Some(*width),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(preview_prims.len(), 1);
+        assert!((preview_prims[0] - 3.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cpu_frame_cache_invalidates_when_sketch_revision_changes() {
+        let mut state = StudioState::blank();
+        let bridge = new_shared_bridge(&state);
+        let mut widget = CalibrViewportWidget::new(bridge);
+
+        let snap1 = ViewportSnapshot::from_state(&state);
+        let first = widget.render_cpu_frame(&snap1, 160, 120, 1.0);
+        assert!(matches!(first, Some((_, Some(_)))));
+        let cached = widget.render_cpu_frame(&snap1, 160, 120, 1.0);
+        assert!(matches!(cached, Some((_, None))));
+
+        state.sketch_revision = state.sketch_revision.saturating_add(1);
+        let snap2 = ViewportSnapshot::from_state(&state);
+        let refreshed = widget.render_cpu_frame(&snap2, 160, 120, 1.0);
+        assert!(matches!(refreshed, Some((_, Some(_)))));
     }
 }

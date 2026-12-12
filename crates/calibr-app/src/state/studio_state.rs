@@ -219,6 +219,9 @@ pub struct StudioState {
     /// Shared in-process `CalibrAxpHost` per Studio process (loopback, Assistant, playbooks).
     #[cfg(not(target_arch = "wasm32"))]
     pub axp_host: Option<Arc<CalibrAxpHost>>,
+    /// Live viewport bridge shared with [`CalibrViewportWidget`] and [`LiveViewportHost`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) viewport_bridge: Option<crate::viewport_bridge::SharedViewportBridge>,
     /// In-process real-time activity bus (exposed over loopback only when `--automation` / `CALIBR_AUTOMATION=1` is active).
     #[cfg(not(target_arch = "wasm32"))]
     pub activity_bus: Arc<ActivityBus>,
@@ -394,6 +397,8 @@ impl Default for StudioState {
             assistant_runtime: Arc::new(tokio::sync::Mutex::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             axp_host: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            viewport_bridge: None,
             #[cfg(not(target_arch = "wasm32"))]
             activity_bus: Arc::new(ActivityBus::new()),
             #[cfg(not(target_arch = "wasm32"))]

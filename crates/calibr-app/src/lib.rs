@@ -15,6 +15,7 @@ pub mod state;
 pub mod study;
 pub mod vault;
 pub mod viewport_bridge;
+pub mod viewport_capture;
 
 pub use assembly_diag::{
     CONFLICT_RED_RGBA, OVERCONSTRAINED_AMBER_RGBA, build_assembly_diagnostic_overlays,
@@ -65,3 +66,4 @@ pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,
     new_shared_bridge, shared_numr_wgpu_client, sync_bridge,
 };
+pub use viewport_capture::{LiveViewportHost, readback_wgpu_texture_rgba8};

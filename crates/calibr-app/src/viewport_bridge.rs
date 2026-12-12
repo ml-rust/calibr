@@ -165,7 +165,7 @@ pub(crate) fn physical_to_logical_size(width: u32, height: u32, scale: f64) -> (
     (lw, lh)
 }
 
-fn snapshot_studio_state(state: &StudioState) -> Arc<StudioState> {
+pub(crate) fn snapshot_studio_state(state: &StudioState) -> Arc<StudioState> {
     let mut snap = state.clone();
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -176,13 +176,18 @@ fn snapshot_studio_state(state: &StudioState) -> Arc<StudioState> {
     Arc::new(snap)
 }
 
+/// On-demand UI-thread callback capturing a fresh [`StudioState`] snapshot for `"studio"` mode.
+pub(crate) type StudioSnapshotProvider =
+    Arc<dyn Fn() -> Result<Arc<StudioState>, String> + Send + Sync>;
+
 /// Thread-safe shared state between Dioxus reactive components and [`CalibrViewportWidget`].
-#[derive(Debug)]
 pub struct ViewportBridgeState {
     /// Latest synchronized [`ViewportSnapshot`] stored behind `Arc` to eliminate per-frame clones.
     pub latest: Arc<ViewportSnapshot>,
-    /// Latest synchronized [`StudioState`] snapshot for `"studio"` mode screenshot capture.
+    /// Fallback [`StudioState`] snapshot used when no live UI-thread snapshot provider is attached.
     pub studio_state: Option<Arc<StudioState>>,
+    /// On-demand UI-thread [`StudioState`] snapshot provider for `"studio"` mode capture.
+    pub(crate) studio_snapshot_provider: Option<StudioSnapshotProvider>,
     /// Live shared `wgpu` device handle captured during GPU viewport rendering, if available.
     pub gpu_device: Option<DeviceHandle>,
     /// Last painted CSS logical dimensions `(width, height)` matching DOM pointer coordinates.
@@ -195,6 +200,25 @@ pub struct ViewportBridgeState {
     pub last_render_ms: Option<f64>,
 }
 
+impl std::fmt::Debug for ViewportBridgeState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ViewportBridgeState")
+            .field("scene_revision", &self.latest.scene_revision)
+            .field("sketch_revision", &self.latest.sketch_revision)
+            .field("has_studio_state", &self.studio_state.is_some())
+            .field(
+                "has_snapshot_provider",
+                &self.studio_snapshot_provider.is_some(),
+            )
+            .field("has_gpu_device", &self.gpu_device.is_some())
+            .field("last_size", &self.last_size)
+            .field("last_scale", &self.last_scale)
+            .field("dirty", &self.dirty)
+            .field("last_render_ms", &self.last_render_ms)
+            .finish()
+    }
+}
+
 /// Shared handle to [`ViewportBridgeState`].
 pub type SharedViewportBridge = Arc<Mutex<ViewportBridgeState>>;
 
@@ -204,6 +228,7 @@ pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
     Arc::new(Mutex::new(ViewportBridgeState {
         latest: Arc::new(ViewportSnapshot::from_state(state)),
         studio_state: Some(snapshot_studio_state(state)),
+        studio_snapshot_provider: None,
         gpu_device: None,
         last_size: state.viewport_size,
         last_scale: 1.0,
@@ -223,7 +248,6 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             || guard.latest.lifecycle != state.lifecycle)
     {
         guard.latest = Arc::new(ViewportSnapshot::from_state(state));
-        guard.studio_state = Some(snapshot_studio_state(state));
         guard.dirty = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -265,11 +289,15 @@ pub fn bridge_render_ms(bridge: &SharedViewportBridge) -> Option<f64> {
 }
 
 /// Builds the combined screen-space [`OverlayScene`] for `snap` at `vp_w x vp_h` with `dpi_scale`.
+///
+/// Pass `include_sketch_preview = true` for CPU paths and `false` for `wgpu` paths that render
+/// sketch preview lines via [`build_overlay_3d_lines`].
 pub(crate) fn build_overlay_scene(
     snap: &ViewportSnapshot,
     vp_w: u32,
     vp_h: u32,
     dpi_scale: f32,
+    include_sketch_preview: bool,
 ) -> OverlayScene {
     if snap.scene.drawing_sheet.is_some() {
         return OverlayScene::new();
@@ -375,18 +403,20 @@ pub(crate) fn build_overlay_scene(
         }
     }
 
-    for p_line in build_sketch_preview_3d_lines(snap) {
-        if let (Some(pa), Some(pb)) = (
-            snap.scene.camera.project_point(p_line.start, vp_w, vp_h),
-            snap.scene.camera.project_point(p_line.end, vp_w, vp_h),
-        ) {
-            combined.push(OverlayPrimitive::Line {
-                start: [pa[0], pa[1]],
-                end: [pb[0], pb[1]],
-                color: p_line.color,
-                width: 1.8 * scale,
-                dashed: false,
-            });
+    if include_sketch_preview {
+        for p_line in build_sketch_preview_3d_lines(snap) {
+            if let (Some(pa), Some(pb)) = (
+                snap.scene.camera.project_point(p_line.start, vp_w, vp_h),
+                snap.scene.camera.project_point(p_line.end, vp_w, vp_h),
+            ) {
+                combined.push(OverlayPrimitive::Line {
+                    start: [pa[0], pa[1]],
+                    end: [pb[0], pb[1]],
+                    color: p_line.color,
+                    width: 1.8 * scale,
+                    dashed: false,
+                });
+            }
         }
     }
 
@@ -653,7 +683,7 @@ pub fn render_snapshot_rgba8(
     if width == 0 || height == 0 {
         return None;
     }
-    let overlay = build_overlay_scene(snap, width, height, 1.0);
+    let overlay = build_overlay_scene(snap, width, height, 1.0, true);
     render_snapshot_rgba8_with_overlay(snap, &overlay, width, height, supersample)
 }
 
@@ -785,6 +815,7 @@ struct CachedOverlay {
     scene_revision: u64,
     size: (u32, u32),
     scale_bits: u32,
+    include_sketch_preview: bool,
     overlay: OverlayScene,
 }
 
@@ -845,6 +876,7 @@ impl CalibrViewportWidget {
         width: u32,
         height: u32,
         dpi_scale: f32,
+        include_sketch_preview: bool,
     ) -> OverlayScene {
         let scale_bits = dpi_scale.to_bits();
         let valid = self.cached_overlay.as_ref().is_some_and(|c| {
@@ -852,14 +884,17 @@ impl CalibrViewportWidget {
                 && c.scene_revision == snap.scene_revision
                 && c.size == (width, height)
                 && c.scale_bits == scale_bits
+                && c.include_sketch_preview == include_sketch_preview
         });
         if !valid {
-            let overlay = build_overlay_scene(snap, width, height, dpi_scale);
+            let overlay =
+                build_overlay_scene(snap, width, height, dpi_scale, include_sketch_preview);
             self.cached_overlay = Some(CachedOverlay {
                 sketch_revision: snap.sketch_revision,
                 scene_revision: snap.scene_revision,
                 size: (width, height),
                 scale_bits,
+                include_sketch_preview,
                 overlay,
             });
         }
@@ -901,7 +936,7 @@ impl CalibrViewportWidget {
         });
         let gpu_overlay = if needs_gpu_render {
             Some((
-                self.get_or_build_overlay(snap, width, height, dpi_scale),
+                self.get_or_build_overlay(snap, width, height, dpi_scale, false),
                 build_overlay_3d_lines(snap),
             ))
         } else {
@@ -957,7 +992,7 @@ impl CalibrViewportWidget {
             return self.cached_blob.clone().map(|b| (b, None));
         }
         let t0 = Instant::now();
-        let overlay_clone = self.get_or_build_overlay(snap, width, height, dpi_scale);
+        let overlay_clone = self.get_or_build_overlay(snap, width, height, dpi_scale, true);
         let rgba = render_snapshot_rgba8_with_overlay(snap, &overlay_clone, width, height, 2)?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let blob = Blob::from(rgba);
@@ -1135,8 +1170,8 @@ mod tests {
         };
         let snap = ViewportSnapshot::from_state(&state);
 
-        let ov_1x = build_overlay_scene(&snap, 1280, 720, 1.0);
-        let ov_2x = build_overlay_scene(&snap, 1280, 720, 2.0);
+        let ov_1x = build_overlay_scene(&snap, 1280, 720, 1.0, true);
+        let ov_2x = build_overlay_scene(&snap, 1280, 720, 2.0, true);
 
         let triad_len = |ov: &OverlayScene| -> Option<f32> {
             ov.primitives.iter().find_map(|p| match p {
@@ -1189,8 +1224,8 @@ mod tests {
         let preview = build_sketch_preview_3d_lines(&snap);
         assert_eq!(preview.len(), 3);
 
-        let ov = build_overlay_scene(&snap, 800, 600, 2.0);
-        let preview_prims: Vec<_> = ov
+        let ov_cpu = build_overlay_scene(&snap, 800, 600, 2.0, true);
+        let preview_prims: Vec<_> = ov_cpu
             .primitives
             .iter()
             .filter_map(|p| match p {
@@ -1205,6 +1240,14 @@ mod tests {
             .collect();
         assert_eq!(preview_prims.len(), 1);
         assert!((preview_prims[0] - 3.6).abs() < 1e-4);
+
+        let ov_gpu = build_overlay_scene(&snap, 800, 600, 2.0, false);
+        assert!(
+            !ov_gpu
+                .primitives
+                .iter()
+                .any(|p| matches!(p, OverlayPrimitive::Line { color, .. } if *color == [1.0, 0.62, 0.18, 1.0]))
+        );
     }
 
     #[test]

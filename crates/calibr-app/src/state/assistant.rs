@@ -71,6 +71,13 @@ impl StudioState {
             .unwrap_or_else(std::env::temp_dir)
     }
 
+    /// Attaches a pre-created [`SharedViewportBridge`](crate::viewport_bridge::SharedViewportBridge)
+    /// to this [`StudioState`] so live UI sync and AXP screenshot capture share the same bridge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_viewport_bridge(&mut self, bridge: crate::viewport_bridge::SharedViewportBridge) {
+        self.viewport_bridge = Some(bridge);
+    }
+
     /// Returns the shared process-wide [`CalibrAxpHost`], lazily constructing it from live Studio
     /// state without re-evaluating B-Rep geometry if not yet initialized.
     ///
@@ -117,6 +124,11 @@ impl StudioState {
     fn sync_live_axp_engine_on(&self, host: &CalibrAxpHost) {
         if let Some(bridge) = &self.viewport_bridge {
             crate::viewport_bridge::sync_bridge(bridge, self);
+            if let Ok(mut guard) = bridge.lock()
+                && guard.studio_snapshot_provider.is_none()
+            {
+                guard.studio_state = Some(crate::viewport_bridge::snapshot_studio_state(self));
+            }
         }
         let sync = LiveEngineSync {
             doc: self.history.doc.clone(),

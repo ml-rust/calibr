@@ -160,6 +160,10 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let mut pending_live_rx: Option<calibr_axp::LiveActionReceiver> = None;
     #[cfg(not(target_arch = "wasm32"))]
+    let mut pending_studio_snap_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<std::sync::mpsc::SyncSender<Arc<StudioState>>>,
+    > = None;
+    #[cfg(not(target_arch = "wasm32"))]
     let mut initial_bridge: Option<SharedViewportBridge> = None;
 
     let mut state = use_context_provider(|| {
@@ -173,13 +177,39 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 s.live_controller = Some(ctrl);
                 pending_live_rx = Some(rx);
             }
-            let shared = new_shared_bridge(&s);
+            let (shared, was_precreated) = match s.viewport_bridge.clone() {
+                Some(existing) => {
+                    sync_bridge(&existing, &s);
+                    (existing, true)
+                }
+                None => (new_shared_bridge(&s), false),
+            };
             s.viewport_bridge = Some(Arc::clone(&shared));
-            if let Some(host) = &s.axp_host {
+            if !was_precreated && let Some(host) = &s.axp_host {
                 let viewport: Arc<dyn calibr::ai::ViewportHost> = Arc::new(
                     crate::viewport_capture::LiveViewportHost::new(Arc::clone(&shared)),
                 );
                 host.attach_viewport(viewport);
+            }
+            if has_window || s.axp_host.is_some() {
+                let (snap_tx, snap_rx) = tokio::sync::mpsc::unbounded_channel::<
+                    std::sync::mpsc::SyncSender<Arc<StudioState>>,
+                >();
+                if let Ok(mut guard) = shared.lock() {
+                    guard.studio_snapshot_provider = Some(Arc::new(move || {
+                        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                        snap_tx.send(reply_tx).map_err(|_| {
+                            "live Studio UI snapshot receiver is closed".to_string()
+                        })?;
+                        reply_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .map_err(|_| {
+                                "timed out waiting for live Studio state snapshot".to_string()
+                            })
+                    }));
+                    guard.studio_state = None;
+                }
+                pending_studio_snap_rx = Some(snap_rx);
             }
             initial_bridge = Some(shared);
         }
@@ -288,6 +318,14 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
 
     #[cfg(not(target_arch = "wasm32"))]
     use_hook(move || {
+        if let Some(mut snap_rx) = pending_studio_snap_rx {
+            dioxus_native::prelude::spawn(async move {
+                while let Some(reply_tx) = snap_rx.recv().await {
+                    let snap = crate::viewport_bridge::snapshot_studio_state(&state.peek());
+                    let _ = reply_tx.send(snap);
+                }
+            });
+        }
         if let Some(mut rx) = pending_live_rx {
             dioxus_native::prelude::spawn(async move {
                 while let Some(env) = rx.recv().await {

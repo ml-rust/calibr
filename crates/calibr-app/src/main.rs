@@ -14,7 +14,8 @@ use calibr_app::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_app::{
-    is_automation_enabled, register_live_action_receiver, start_live_automation_server,
+    LiveViewportHost, SharedViewportBridge, is_automation_enabled, new_shared_bridge,
+    register_live_action_receiver, start_live_automation_server,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
@@ -29,6 +30,8 @@ static SHARED_LIVE_CONTROLLER: OnceLock<LiveStudioController> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static SHARED_AXP_HOST: OnceLock<Arc<CalibrAxpHost>> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
+static SHARED_VIEWPORT_BRIDGE: OnceLock<SharedViewportBridge> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
 static AUTOMATION_ENABLED: OnceLock<bool> = OnceLock::new();
 #[component]
 fn InteractiveLaunchApp() -> Element {
@@ -38,6 +41,9 @@ fn InteractiveLaunchApp() -> Element {
         {
             s.live_controller = SHARED_LIVE_CONTROLLER.get().cloned();
             s.axp_host = SHARED_AXP_HOST.get().cloned();
+            if let Some(bridge) = SHARED_VIEWPORT_BRIDGE.get() {
+                s.attach_viewport_bridge(Arc::clone(bridge));
+            }
             if let Some(bus) = SHARED_ACTIVITY_BUS.get() {
                 s.activity_bus = Arc::clone(bus);
             }
@@ -126,19 +132,29 @@ fn main() {
         let bus = Arc::new(ActivityBus::new());
         let _ = SHARED_ACTIVITY_BUS.set(Arc::clone(&bus));
 
-        let shared_host =
-            match CalibrAxpHost::from_live_state(blank_cst_document(), None, None, controller) {
-                Ok(host) => {
-                    host.attach_activity_bus(Arc::clone(&bus));
-                    let host_arc = Arc::new(host);
-                    let _ = SHARED_AXP_HOST.set(Arc::clone(&host_arc));
-                    Some(host_arc)
-                }
-                Err(err) => {
-                    eprintln!("calibr-app: failed to initialize shared AXP host: {err}");
-                    None
-                }
-            };
+        let seed_state = StudioState::with_start_hub();
+        let shared_bridge = new_shared_bridge(&seed_state);
+        let _ = SHARED_VIEWPORT_BRIDGE.set(Arc::clone(&shared_bridge));
+        let viewport: Arc<dyn calibr::ai::ViewportHost> =
+            Arc::new(LiveViewportHost::new(shared_bridge));
+
+        let shared_host = match CalibrAxpHost::from_live_state(
+            blank_cst_document(),
+            None,
+            Some(viewport),
+            controller,
+        ) {
+            Ok(host) => {
+                host.attach_activity_bus(Arc::clone(&bus));
+                let host_arc = Arc::new(host);
+                let _ = SHARED_AXP_HOST.set(Arc::clone(&host_arc));
+                Some(host_arc)
+            }
+            Err(err) => {
+                eprintln!("calibr-app: failed to initialize shared AXP host: {err}");
+                None
+            }
+        };
 
         if automation_on && let Some(host) = shared_host {
             match start_live_automation_server(host) {

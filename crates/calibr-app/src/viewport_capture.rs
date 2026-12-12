@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 use wgpu_context::DeviceHandle;
 
 use crate::render_studio::encode_rgba8_to_png;
-use crate::screenshots::render_state_png;
+use crate::screenshots::render_state_rgba8;
 use crate::viewport_bridge::{
     SharedViewportBridge, ViewportSnapshot, build_overlay_3d_lines, build_overlay_scene,
     render_snapshot_rgba8,
 };
+
+const MAX_CAPTURE_DIMENSION: u32 = 16_384;
 
 struct CachedWgpuRenderer {
     handle: DeviceHandle,
@@ -67,67 +69,77 @@ impl LiveViewportHost {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String> {
-        let mut cache_guard = self
-            .wgpu_cache
-            .lock()
-            .map_err(|_| "wgpu screenshot renderer lock poisoned".to_string())?;
-        let needs_rebuild = cache_guard
-            .as_ref()
-            .is_none_or(|cache| cache.handle.device != handle.device);
-        if needs_rebuild {
-            let pipeline = WgpuViewportPipeline::new(
-                &handle.device,
-                wgpu::TextureFormat::Rgba8Unorm,
-                wgpu::TextureFormat::Depth32Float,
-                1,
-            );
-            let (texture, view) = create_capture_texture(&handle.device, width, height);
-            *cache_guard = Some(CachedWgpuRenderer {
-                handle: handle.clone(),
-                pipeline,
-                texture,
-                view,
-                width,
-                height,
-            });
+        let max_dim = handle.device.limits().max_texture_dimension_2d;
+        if width > max_dim || height > max_dim {
+            return Err(format!(
+                "screenshot dimensions {width}x{height} exceed GPU max_texture_dimension_2d ({max_dim})"
+            ));
         }
 
-        let cache = cache_guard
-            .as_mut()
-            .ok_or_else(|| "wgpu screenshot renderer cache uninitialized".to_string())?;
-        if cache.width != width || cache.height != height {
-            let (texture, view) = create_capture_texture(&cache.handle.device, width, height);
-            cache.texture = texture;
-            cache.view = view;
-            cache.width = width;
-            cache.height = height;
-        }
-
-        let overlay = build_overlay_scene(snap, width, height, 1.0);
+        let overlay = build_overlay_scene(snap, width, height, 1.0, false);
         let overlay_3d = build_overlay_3d_lines(snap);
-        cache.pipeline.set_dpi_scale(1.0);
-        cache
-            .pipeline
-            .render_to_texture_view_with_overlay(
+
+        let rgba = {
+            let mut cache_guard = self
+                .wgpu_cache
+                .lock()
+                .map_err(|_| "wgpu screenshot renderer lock poisoned".to_string())?;
+            let needs_rebuild = cache_guard
+                .as_ref()
+                .is_none_or(|cache| cache.handle.device != handle.device);
+            if needs_rebuild {
+                let pipeline = WgpuViewportPipeline::new(
+                    &handle.device,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureFormat::Depth32Float,
+                    1,
+                );
+                let (texture, view) = create_capture_texture(&handle.device, width, height);
+                *cache_guard = Some(CachedWgpuRenderer {
+                    handle: handle.clone(),
+                    pipeline,
+                    texture,
+                    view,
+                    width,
+                    height,
+                });
+            }
+
+            let cache = cache_guard
+                .as_mut()
+                .ok_or_else(|| "wgpu screenshot renderer cache uninitialized".to_string())?;
+            if cache.width != width || cache.height != height {
+                let (texture, view) = create_capture_texture(&cache.handle.device, width, height);
+                cache.texture = texture;
+                cache.view = view;
+                cache.width = width;
+                cache.height = height;
+            }
+
+            cache.pipeline.set_dpi_scale(1.0);
+            cache
+                .pipeline
+                .render_to_texture_view_with_overlay(
+                    &cache.handle.device,
+                    &cache.handle.queue,
+                    &cache.view,
+                    width,
+                    height,
+                    snap.scene.as_ref(),
+                    snap.theme,
+                    Some(&overlay),
+                    &overlay_3d,
+                )
+                .map_err(|err| format!("wgpu viewport render failed: {err}"))?;
+
+            readback_wgpu_texture_rgba8(
                 &cache.handle.device,
                 &cache.handle.queue,
-                &cache.view,
+                &cache.texture,
                 width,
                 height,
-                snap.scene.as_ref(),
-                snap.theme,
-                Some(&overlay),
-                &overlay_3d,
-            )
-            .map_err(|err| format!("wgpu viewport render failed: {err}"))?;
-
-        let rgba = readback_wgpu_texture_rgba8(
-            &cache.handle.device,
-            &cache.handle.queue,
-            &cache.texture,
-            width,
-            height,
-        )?;
+            )?
+        };
         encode_rgba8_to_png(width, height, &rgba)
     }
 }
@@ -192,6 +204,11 @@ impl ViewportHost for LiveViewportHost {
                 "screenshot dimensions must be positive, got {width}x{height}"
             ));
         }
+        if width > MAX_CAPTURE_DIMENSION || height > MAX_CAPTURE_DIMENSION {
+            return Err(format!(
+                "screenshot dimensions {width}x{height} exceed maximum supported dimension ({MAX_CAPTURE_DIMENSION})"
+            ));
+        }
 
         match mode {
             "viewport" => {
@@ -212,19 +229,25 @@ impl ViewportHost for LiveViewportHost {
                 encode_rgba8_to_png(width, height, &rgba)
             }
             "studio" => {
-                let studio_state = {
+                let (provider, fallback_state) = {
                     let guard = self
                         .bridge
                         .lock()
                         .map_err(|_| "viewport bridge lock poisoned".to_string())?;
-                    guard.studio_state.as_ref().map(Arc::clone)
-                }
-                .ok_or_else(|| {
-                    "studio state snapshot is unavailable for studio mode capture".to_string()
-                })?;
-                let (png_bytes, _metrics) = render_state_png(&studio_state, width, height)
+                    (
+                        guard.studio_snapshot_provider.clone(),
+                        guard.studio_state.clone(),
+                    )
+                };
+                let studio_state = match provider {
+                    Some(fetch) => fetch()?,
+                    None => fallback_state.ok_or_else(|| {
+                        "studio state snapshot is unavailable for studio mode capture".to_string()
+                    })?,
+                };
+                let (rgba, _metrics) = render_state_rgba8(&studio_state, width, height)
                     .map_err(|err| format!("studio PNG capture failed: {err}"))?;
-                Ok(png_bytes)
+                encode_rgba8_to_png(width, height, &rgba)
             }
             other => Err(format!(
                 "unsupported screenshot mode `{other}`; expected \"viewport\" or \"studio\""
@@ -425,6 +448,15 @@ mod tests {
     use crate::state::StudioState;
     use crate::viewport_bridge::new_shared_bridge;
 
+    fn decode_png_dimensions(png_bytes: &[u8]) -> Result<(u32, u32), AppError> {
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let reader = decoder
+            .read_info()
+            .map_err(|err| AppError::Render(format!("PNG decode failed: {err}")))?;
+        let info = reader.info();
+        Ok((info.width, info.height))
+    }
+
     #[test]
     fn live_viewport_host_validates_dimensions_and_mode() {
         let state = StudioState::blank();
@@ -433,6 +465,14 @@ mod tests {
 
         assert!(host.capture_png_with_mode(0, 120, "viewport").is_err());
         assert!(host.capture_png_with_mode(160, 0, "viewport").is_err());
+        assert!(
+            host.capture_png_with_mode(MAX_CAPTURE_DIMENSION + 1, 120, "viewport")
+                .is_err()
+        );
+        assert!(
+            host.capture_png_with_mode(160, MAX_CAPTURE_DIMENSION + 1, "studio")
+                .is_err()
+        );
         let bad = host.capture_png_with_mode(160, 120, "invalid");
         assert!(bad.is_err());
         assert!(
@@ -452,17 +492,56 @@ mod tests {
             .capture_png_with_mode(320, 240, "viewport")
             .map_err(AppError::Render)?;
         assert!(vp_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(decode_png_dimensions(&vp_png)?, (320, 240));
 
         let studio_png = host
             .capture_png_with_mode(640, 400, "studio")
             .map_err(AppError::Render)?;
         assert!(studio_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(decode_png_dimensions(&studio_png)?, (640, 400));
         assert_ne!(vp_png, studio_png);
 
         let cam = host.camera_snapshot();
         assert!(cam.get("eye").is_some());
         assert!(cam.get("target").is_some());
         assert!(cam.get("up").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn studio_snapshot_provider_runs_only_on_demand_for_studio_mode() -> Result<(), AppError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut state = StudioState::blank();
+        state.open_sample("mounting-bracket")?;
+        let bridge = new_shared_bridge(&state);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let state_snapshot = crate::viewport_bridge::snapshot_studio_state(&state);
+        if let Ok(mut guard) = bridge.lock() {
+            guard.studio_snapshot_provider = Some(Arc::new(move || {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&state_snapshot))
+            }));
+            guard.studio_state = None;
+        }
+
+        state.bump_sketch_revision();
+        crate::viewport_bridge::sync_bridge(&bridge, &state);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let host = LiveViewportHost::new(bridge);
+        let vp_png = host
+            .capture_png_with_mode(320, 200, "viewport")
+            .map_err(AppError::Render)?;
+        assert_eq!(decode_png_dimensions(&vp_png)?, (320, 200));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let studio_png = host
+            .capture_png_with_mode(320, 200, "studio")
+            .map_err(AppError::Render)?;
+        assert_eq!(decode_png_dimensions(&studio_png)?, (320, 200));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
@@ -520,7 +599,7 @@ mod tests {
 
         let empty_state = StudioState::blank();
         let empty_snap = ViewportSnapshot::from_state(&empty_state);
-        let empty_overlay = build_overlay_scene(&empty_snap, width, height, 1.0);
+        let empty_overlay = build_overlay_scene(&empty_snap, width, height, 1.0, false);
         let empty_lines = build_overlay_3d_lines(&empty_snap);
         pipeline
             .render_to_texture_view_with_overlay(
@@ -562,7 +641,7 @@ mod tests {
         box_state.bump_sketch_revision();
 
         let box_snap = ViewportSnapshot::from_state(&box_state);
-        let box_overlay = build_overlay_scene(&box_snap, width, height, 1.0);
+        let box_overlay = build_overlay_scene(&box_snap, width, height, 1.0, false);
         let box_lines = build_overlay_3d_lines(&box_snap);
         pipeline
             .render_to_texture_view_with_overlay(
@@ -592,6 +671,15 @@ mod tests {
         assert!(box_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(empty_rgba, box_rgba);
         assert_ne!(empty_png, box_png);
+
+        let max_dim = handle.device.limits().max_texture_dimension_2d;
+        let bridge = new_shared_bridge(&box_state);
+        if let Ok(mut guard) = bridge.lock() {
+            guard.gpu_device = Some(handle);
+        }
+        let host = LiveViewportHost::new(bridge);
+        let oversized = host.capture_png_with_mode(max_dim.saturating_add(1), 64, "viewport");
+        assert!(oversized.is_err());
         Ok(())
     }
 }

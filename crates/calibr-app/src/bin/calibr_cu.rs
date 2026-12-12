@@ -1743,9 +1743,13 @@ mod tests {
         assert_eq!(vp_summary["ok"], json!(true));
         assert_eq!(vp_summary["mode"], json!("viewport"));
         assert_eq!(vp_summary["media_type"], json!("image/png"));
+        assert_eq!(vp_summary["width"], json!(320));
+        assert_eq!(vp_summary["height"], json!(240));
         assert_eq!(studio_summary["ok"], json!(true));
         assert_eq!(studio_summary["mode"], json!("studio"));
         assert_eq!(studio_summary["media_type"], json!("image/png"));
+        assert_eq!(studio_summary["width"], json!(640));
+        assert_eq!(studio_summary["height"], json!(400));
 
         let vp_bytes =
             std::fs::read(&vp_path).map_err(|err| format!("read viewport PNG failed: {err}"))?;
@@ -1755,6 +1759,14 @@ mod tests {
         assert!(!st_bytes.is_empty());
         assert!(vp_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(st_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let vp_info = png::Decoder::new(std::io::Cursor::new(&vp_bytes))
+            .read_info()
+            .map_err(|err| format!("decode viewport PNG failed: {err}"))?;
+        assert_eq!((vp_info.info().width, vp_info.info().height), (320, 240));
+        let st_info = png::Decoder::new(std::io::Cursor::new(&st_bytes))
+            .read_info()
+            .map_err(|err| format!("decode studio PNG failed: {err}"))?;
+        assert_eq!((st_info.info().width, st_info.info().height), (640, 400));
         assert_ne!(vp_bytes, st_bytes);
 
         drop(endpoint_guard);

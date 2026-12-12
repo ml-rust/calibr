@@ -70,11 +70,20 @@ enum Commands {
         #[arg(long)]
         since: Option<u64>,
     },
-    /// Capture a desktop screenshot via `cap screenshot --screen 0 --path <path> --json`.
+    /// Capture a live viewport or full studio PNG screenshot via AXP `calibr.view.screenshot`.
     Screenshot {
         /// Output image file path.
         #[arg(long)]
         path: PathBuf,
+        /// Capture target (`viewport` or `studio`).
+        #[arg(long, default_value = "viewport", value_parser = ["viewport", "studio"])]
+        mode: String,
+        /// Optional screenshot width in pixels (defaults to 640).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Optional screenshot height in pixels (defaults to 480).
+        #[arg(long)]
+        height: Option<u32>,
     },
     /// Fetch the live semantic UI geometry tree (`state://studio/ui-tree`).
     UiTree,
@@ -466,6 +475,7 @@ impl CuClient {
             "axp.core",
             "axp.execution",
             "axp.state",
+            "axp.artifact",
             calibr_axp::CALIBR_CAD_PROFILE,
         ] {
             profiles.insert(profile.to_owned(), vec!["0.2".to_owned()]);
@@ -478,6 +488,7 @@ impl CuClient {
                 "axp.core".to_owned(),
                 "axp.execution".to_owned(),
                 "axp.state".to_owned(),
+                "axp.artifact".to_owned(),
                 calibr_axp::CALIBR_CAD_PROFILE.to_owned(),
             ]),
             ..SessionOpenRequest::default()
@@ -659,6 +670,76 @@ impl CuSession {
             )),
         }
     }
+
+    async fn capture_screenshot(
+        &self,
+        mode: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+        timeout_ms: u64,
+    ) -> Result<(serde_json::Value, String, Vec<u8>), String> {
+        if width == Some(0) || height == Some(0) {
+            return Err("screenshot --width and --height must be greater than 0".to_owned());
+        }
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "mode".to_owned(),
+            serde_json::Value::String(mode.to_owned()),
+        );
+        if let Some(w) = width {
+            params.insert("width".to_owned(), json!(w));
+        }
+        if let Some(h) = height {
+            params.insert("height".to_owned(), json!(h));
+        }
+        let resp = self
+            .client
+            .run_tool_sync(
+                &self.session_id,
+                &self.cap_token,
+                "calibr.view.screenshot",
+                serde_json::Value::Object(params),
+                timeout_ms,
+            )
+            .await
+            .map_err(|err| format!("job.start calibr.view.screenshot failed: {err}"))?;
+
+        match resp.status {
+            Some(JobStatusProto::Exited { code: 0 }) => {
+                let result = resp.result.ok_or_else(|| {
+                    "calibr.view.screenshot exited cleanly without structured result".to_owned()
+                })?;
+                let artifact_id = result
+                    .get("artifact_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| resp.artifacts.first().map(|a| a.artifact_id.as_str()))
+                    .ok_or_else(|| "calibr.view.screenshot result missing artifact_id".to_owned())?
+                    .to_owned();
+                let (media_type, bytes) = self
+                    .client
+                    .get_artifact(&self.session_id, &self.cap_token, &artifact_id)
+                    .await
+                    .map_err(|err| format!("GET /artifacts/{artifact_id} failed: {err}"))?;
+                Ok((result, media_type, bytes))
+            }
+            Some(JobStatusProto::Exited { code }) => {
+                Err(format!("calibr.view.screenshot exited with code {code}"))
+            }
+            Some(JobStatusProto::Failed { reason, .. }) => {
+                Err(format!("calibr.view.screenshot failed: {reason}"))
+            }
+            Some(JobStatusProto::Killed) => Err("calibr.view.screenshot job was killed".to_owned()),
+            Some(JobStatusProto::AwaitingApproval {
+                approval_id,
+                summary,
+            }) => Err(format!(
+                "calibr.view.screenshot awaiting approval ({approval_id}): {summary}"
+            )),
+            other => Err(format!(
+                "unexpected non-terminal status for calibr.view.screenshot: {other:?}"
+            )),
+        }
+    }
 }
 
 fn print_pretty_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -818,33 +899,59 @@ async fn smooth_drag(
     drag_res.and(up_res)
 }
 
-fn cmd_screenshot(path: &Path) -> Result<(), String> {
-    let output = Command::new("cap")
-        .args(["screenshot", "--screen", "0", "--path"])
-        .arg(path)
-        .arg("--json")
-        .output()
-        .map_err(|err| format!("failed to execute cap screenshot: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "cap screenshot exited with {}: {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        print_pretty_json(&json!({
-            "ok": true,
-            "action": "screenshot",
-            "path": path,
-        }))
+fn screenshot_timeout_ms(mode: &str) -> u64 {
+    if mode == "studio" {
+        HEAVY_ACTION_TIMEOUT_MS
     } else {
-        println!("{trimmed}");
-        Ok(())
+        DEFAULT_ACTION_TIMEOUT_MS
     }
+}
+
+async fn capture_screenshot_to_path(
+    session: &CuSession,
+    path: &Path,
+    mode: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let timeout_ms = screenshot_timeout_ms(mode);
+    let (meta, media_type, bytes) = session
+        .capture_screenshot(mode, width, height, timeout_ms)
+        .await?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create screenshot directory '{}': {err}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(path, &bytes)
+        .map_err(|err| format!("failed to write screenshot '{}': {err}", path.display()))?;
+    Ok(json!({
+        "ok": true,
+        "action": "screenshot",
+        "path": path,
+        "mode": meta.get("mode").and_then(serde_json::Value::as_str).unwrap_or(mode),
+        "artifact_id": meta.get("artifact_id"),
+        "media_type": media_type,
+        "byte_len": bytes.len(),
+        "width": meta.get("width"),
+        "height": meta.get("height"),
+    }))
+}
+
+async fn cmd_screenshot(
+    session: &CuSession,
+    path: &Path,
+    mode: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(), String> {
+    let summary = capture_screenshot_to_path(session, path, mode, width, height).await?;
+    print_pretty_json(&summary)
 }
 
 async fn cmd_watch(
@@ -965,7 +1072,20 @@ async fn run() -> Result<(), String> {
     let manifest_opt = cli.manifest.as_deref();
 
     match cli.command {
-        Commands::Screenshot { path } => cmd_screenshot(&path),
+        Commands::Screenshot {
+            path,
+            mode,
+            width,
+            height,
+        } => {
+            let client =
+                CuClient::resolve_with_timeout(manifest_opt, Some(screenshot_timeout_ms(&mode)))?;
+            client
+                .with_session(|sess| async move {
+                    cmd_screenshot(&sess, &path, &mode, width, height).await
+                })
+                .await
+        }
         Commands::Discover => {
             let client = CuClient::resolve(manifest_opt)?;
             let doc = client.discover().await?;
@@ -1479,6 +1599,166 @@ mod tests {
         drop(endpoint_guard);
         server_handle.abort();
         pump_handle.abort();
+        let _ = std::fs::remove_dir_all(&run_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn screenshot_cli_parses_mode_and_dimensions() -> Result<(), String> {
+        let default_cli = Cli::try_parse_from(["calibr-cu", "screenshot", "--path", "out.png"])
+            .map_err(|err| err.to_string())?;
+        assert!(matches!(
+            default_cli.command,
+            Commands::Screenshot {
+                ref mode,
+                width: None,
+                height: None,
+                ..
+            } if mode == "viewport"
+        ));
+
+        let studio_cli = Cli::try_parse_from([
+            "calibr-cu",
+            "screenshot",
+            "--path",
+            "studio.png",
+            "--mode",
+            "studio",
+            "--width",
+            "800",
+            "--height",
+            "600",
+        ])
+        .map_err(|err| err.to_string())?;
+        assert!(matches!(
+            studio_cli.command,
+            Commands::Screenshot {
+                ref mode,
+                width: Some(800),
+                height: Some(600),
+                ..
+            } if mode == "studio"
+        ));
+
+        let bad_mode = Cli::try_parse_from([
+            "calibr-cu",
+            "screenshot",
+            "--path",
+            "bad.png",
+            "--mode",
+            "desktop",
+        ]);
+        assert!(bad_mode.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cu_client_screenshots_viewport_and_studio_via_axp_artifacts() -> Result<(), String> {
+        use std::sync::Arc;
+
+        use axp_transport::LocalEndpointGuard;
+        use calibr::ai::ViewportHost;
+        use calibr_app::{LiveViewportHost, StudioState, new_shared_bridge};
+        use calibr_axp::{ActivityBus, CalibrAxpHost, build_loopback_router, now_unix_ms};
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "calibr_cu_screenshot_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let workspace_dir = run_dir.join("workspace");
+        std::fs::create_dir_all(&workspace_dir)
+            .map_err(|err| format!("create workspace dir failed: {err}"))?;
+
+        let mut state = StudioState::blank();
+        state
+            .open_sample("mounting-bracket")
+            .map_err(|err| format!("open_sample failed: {err}"))?;
+        let bridge = new_shared_bridge(&state);
+        let viewport: Arc<dyn ViewportHost> = Arc::new(LiveViewportHost::new(bridge));
+
+        let bus = Arc::new(ActivityBus::new());
+        let token = axp_core::CapToken::generate()
+            .map_err(|err| format!("token gen failed: {err}"))?
+            .expose()
+            .to_owned();
+
+        let host = CalibrAxpHost::from_live_state(
+            state.history.doc.clone(),
+            state.last_eval.clone(),
+            Some(viewport),
+            None,
+        )
+        .map_err(|err| format!("host init failed: {err}"))?;
+        host.attach_activity_bus(Arc::clone(&bus));
+
+        let router = build_loopback_router(host.runtime().clone(), &token, &workspace_dir)
+            .map_err(|err| format!("router init failed: {err}"))?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|err| format!("bind failed: {err}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|err| format!("local_addr failed: {err}"))?;
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let endpoint_guard = LocalEndpointGuard::publish_in(
+            &run_dir,
+            CALIBR_LOCAL_APP_NAME,
+            format!("http://{addr}"),
+            Some(token),
+            Some("Calibr Studio".to_owned()),
+        )
+        .map_err(|err| format!("publish_in failed: {err}"))?;
+
+        let client = CuClient::discover_in(&run_dir)?;
+        let vp_path = run_dir.join("nested").join("viewport.png");
+        let studio_path = run_dir.join("nested").join("studio.png");
+
+        let (vp_summary, studio_summary) = client
+            .with_session(|sess| {
+                let vp_out = vp_path.clone();
+                let st_out = studio_path.clone();
+                async move {
+                    let vp_summary = capture_screenshot_to_path(
+                        &sess,
+                        &vp_out,
+                        "viewport",
+                        Some(320),
+                        Some(240),
+                    )
+                    .await?;
+                    let st_summary =
+                        capture_screenshot_to_path(&sess, &st_out, "studio", Some(640), Some(400))
+                            .await?;
+                    Ok((vp_summary, st_summary))
+                }
+            })
+            .await?;
+
+        assert_eq!(vp_summary["ok"], json!(true));
+        assert_eq!(vp_summary["mode"], json!("viewport"));
+        assert_eq!(vp_summary["media_type"], json!("image/png"));
+        assert_eq!(studio_summary["ok"], json!(true));
+        assert_eq!(studio_summary["mode"], json!("studio"));
+        assert_eq!(studio_summary["media_type"], json!("image/png"));
+
+        let vp_bytes =
+            std::fs::read(&vp_path).map_err(|err| format!("read viewport PNG failed: {err}"))?;
+        let st_bytes =
+            std::fs::read(&studio_path).map_err(|err| format!("read studio PNG failed: {err}"))?;
+        assert!(!vp_bytes.is_empty());
+        assert!(!st_bytes.is_empty());
+        assert!(vp_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(st_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(vp_bytes, st_bytes);
+
+        drop(endpoint_guard);
+        server_handle.abort();
         let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
     }

@@ -315,6 +315,8 @@ async fn screenshot_emits_png_artifact_and_read_artifact_slices_bytes() -> TestR
         )
         .await?;
     assert_eq!(resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    let result_json = resp.result.ok_or("missing screenshot result")?;
+    assert_eq!(result_json["mode"], json!("viewport"));
     assert_eq!(resp.artifacts.len(), 1);
     let art_ref = &resp.artifacts[0];
     assert_eq!(art_ref.media_type, "image/png");
@@ -328,6 +330,118 @@ async fn screenshot_emits_png_artifact_and_read_artifact_slices_bytes() -> TestR
     let slice = host.read_artifact(&art_ref.artifact_id, Some(0), Some(8))?;
     assert_eq!(slice.bytes, &fake_png[0..8]);
     assert_eq!(slice.total_byte_len, fake_png.len() as u64);
+
+    // Invalid mode is rejected by schema validation.
+    let bad_mode_res = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 320, "height": 240, "mode": "desktop" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await;
+    assert!(bad_mode_res.is_err());
+
+    // Direct engine validation also rejects unsupported modes.
+    let engine_bad = host.engine().capture_screenshot(320, 240, "invalid").await;
+    assert!(matches!(engine_bad, Err(CalibrAxpError::InvalidInput(_))));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn attach_viewport_enables_viewport_and_studio_modes_on_existing_host() -> TestResult {
+    struct ModeViewportHost {
+        viewport_png: Vec<u8>,
+        studio_png: Vec<u8>,
+    }
+
+    impl ViewportHost for ModeViewportHost {
+        fn pick_ray(&self, _origin: [f64; 3], _dir: [f64; 3]) -> Option<Value> {
+            None
+        }
+
+        fn camera_snapshot(&self) -> Value {
+            json!({ "headless": false, "eye": [10.0, 20.0, 30.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 0.0, 1.0] })
+        }
+
+        fn capture_png(&self, width: u32, height: u32) -> Result<Vec<u8>, String> {
+            self.capture_png_with_mode(width, height, "viewport")
+        }
+
+        fn capture_png_with_mode(
+            &self,
+            _width: u32,
+            _height: u32,
+            mode: &str,
+        ) -> Result<Vec<u8>, String> {
+            match mode {
+                "viewport" => Ok(self.viewport_png.clone()),
+                "studio" => Ok(self.studio_png.clone()),
+                other => Err(format!("unsupported mode {other}")),
+            }
+        }
+    }
+
+    let doc = CstDocument::parse(SAMPLE_BOX_DOC)?;
+    let host = CalibrAxpHost::new(doc, None)?;
+    let dir = tempfile::tempdir()?;
+    let (sid, _token) = host
+        .open_ai_session(dir.path(), EnforcementTier::DevNone, None)
+        .await?;
+
+    // Initially HeadlessViewportHost fails.
+    assert!(
+        host.engine()
+            .capture_screenshot(320, 240, "viewport")
+            .await
+            .is_err()
+    );
+
+    let viewport_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let studio_png = vec![0x89, b'P', b'N', b'G', 5, 6, 7, 8, 9];
+    host.attach_viewport(Arc::new(ModeViewportHost {
+        viewport_png: viewport_png.clone(),
+        studio_png: studio_png.clone(),
+    }));
+
+    let vp_resp = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 320, "height": 240, "mode": "viewport" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(vp_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(
+        vp_resp.result.as_ref().and_then(|v| v.get("mode")),
+        Some(&json!("viewport"))
+    );
+    let vp_bytes = host.read_artifact(&vp_resp.artifacts[0].artifact_id, None, None)?;
+    assert_eq!(vp_bytes.bytes, viewport_png);
+
+    let st_resp = host
+        .run_tool(
+            &sid,
+            "calibr.view.screenshot",
+            json!({ "width": 320, "height": 240, "mode": "studio" }),
+            false,
+            None,
+            Some(5_000),
+        )
+        .await?;
+    assert_eq!(st_resp.status, Some(JobStatusProto::Exited { code: 0 }));
+    assert_eq!(
+        st_resp.result.as_ref().and_then(|v| v.get("mode")),
+        Some(&json!("studio"))
+    );
+    let st_bytes = host.read_artifact(&st_resp.artifacts[0].artifact_id, None, None)?;
+    assert_eq!(st_bytes.bytes, studio_png);
 
     Ok(())
 }

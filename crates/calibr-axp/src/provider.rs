@@ -440,13 +440,19 @@ pub fn build_calibr_provider_with_roots(
         register_cap!(
             builder,
             "calibr.view.screenshot",
-            "Capture a viewport PNG snapshot and store it as a content-addressed AXP artifact",
-            "calibr.view.screenshot(width?: integer, height?: integer): ArtifactMeta",
+            "Capture a viewport or full studio PNG snapshot and store it as a content-addressed AXP artifact",
+            "calibr.view.screenshot(width?: integer, height?: integer, mode?: \"viewport\" | \"studio\"): ArtifactMeta",
             json!({
                 "type": "object",
                 "properties": {
                     "width": { "type": "integer", "minimum": 1 },
-                    "height": { "type": "integer", "minimum": 1 }
+                    "height": { "type": "integer", "minimum": 1 },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["viewport", "studio"],
+                        "default": "viewport",
+                        "description": "Capture target: 3D viewport only (viewport) or full studio shell (studio)."
+                    }
                 },
                 "additionalProperties": false
             }),
@@ -457,7 +463,11 @@ pub fn build_calibr_provider_with_roots(
                     "media_type": { "type": "string" },
                     "byte_len": { "type": "integer" },
                     "width": { "type": "integer" },
-                    "height": { "type": "integer" }
+                    "height": { "type": "integer" },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["viewport", "studio"]
+                    }
                 }
             })),
             read_only_annotations(),
@@ -467,9 +477,12 @@ pub fn build_calibr_provider_with_roots(
                     u32::try_from(optional_u64(params, "width").unwrap_or(640)).unwrap_or(640);
                 let height =
                     u32::try_from(optional_u64(params, "height").unwrap_or(480)).unwrap_or(480);
+                let mode = optional_str(params, "mode")
+                    .unwrap_or("viewport")
+                    .to_owned();
                 Box::pin(async move {
                     let png_bytes = eng
-                        .capture_screenshot(width, height)
+                        .capture_screenshot(width, height, &mode)
                         .await
                         .map_err(CalibrAxpError::into_axp_error)?;
                     let emitter = ctx.emitter.ok_or_else(|| AxpError::JobSpawn {
@@ -482,6 +495,7 @@ pub fn build_calibr_provider_with_roots(
                         "byte_len": meta.byte_len,
                         "width": width,
                         "height": height,
+                        "mode": mode,
                     }))
                 })
             }

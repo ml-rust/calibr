@@ -100,6 +100,11 @@ impl CalibrAxpHost {
         Ok(Self { host, engine })
     }
 
+    /// Attaches or replaces the [`ViewportHost`] on this host's [`CadSessionEngine`].
+    pub fn attach_viewport(&self, viewport: Arc<dyn ViewportHost>) {
+        self.engine.set_viewport(viewport);
+    }
+
     /// Attaches or replaces the [`LiveStudioController`] on this host's [`CadSessionEngine`].
     pub fn attach_live_controller(&self, controller: impl Into<Option<LiveStudioController>>) {
         self.engine.set_live_controller(controller.into());

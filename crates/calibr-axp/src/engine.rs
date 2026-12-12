@@ -951,6 +951,12 @@ impl CadSessionEngine {
         guard.active_view.clone()
     }
 
+    /// Attaches or replaces the [`ViewportHost`] backing ray picking and screenshot capture.
+    pub fn set_viewport(&self, viewport: Arc<dyn ViewportHost>) {
+        let mut guard = self.write_inner();
+        guard.viewport = viewport;
+    }
+
     /// Attaches or detaches a [`LiveStudioController`] for live GUI action forwarding.
     pub fn set_live_controller(&self, controller: Option<LiveStudioController>) {
         let mut guard = self
@@ -1673,24 +1679,35 @@ impl CadSessionEngine {
             .set(STATE_URI_TOOLING_REVIEW, "application/json", value);
     }
 
-    /// Captures a PNG screenshot via the configured [`ViewportHost`] on a blocking thread.
+    /// Captures a PNG screenshot via the configured [`ViewportHost`] in `mode`
+    /// (`"viewport"` or `"studio"`) on a blocking thread.
     pub async fn capture_screenshot(
         &self,
         width: u32,
         height: u32,
+        mode: &str,
     ) -> Result<Vec<u8>, CalibrAxpError> {
         if width == 0 || height == 0 {
             return Err(CalibrAxpError::InvalidInput(
                 "screenshot width and height must be positive".to_string(),
             ));
         }
+        let normalized_mode = match mode {
+            "viewport" => "viewport",
+            "studio" => "studio",
+            other => {
+                return Err(CalibrAxpError::InvalidInput(format!(
+                    "unsupported screenshot mode `{other}`; expected \"viewport\" or \"studio\""
+                )));
+            }
+        };
         let viewport = {
             let guard = self.read_inner();
             Arc::clone(&guard.viewport)
         };
         tokio::task::spawn_blocking(move || {
             viewport
-                .capture_png(width, height)
+                .capture_png_with_mode(width, height, normalized_mode)
                 .map_err(CalibrAxpError::Viewport)
         })
         .await

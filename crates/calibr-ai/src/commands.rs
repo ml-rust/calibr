@@ -420,6 +420,22 @@ pub trait ViewportHost: Send + Sync {
 
     /// Captures the current viewport as PNG-encoded bytes at `width` by `height` pixels.
     fn capture_png(&self, width: u32, height: u32) -> Result<Vec<u8>, String>;
+
+    /// Captures PNG-encoded bytes at `width` by `height` pixels in `mode` (`"viewport"` or `"studio"`).
+    fn capture_png_with_mode(
+        &self,
+        width: u32,
+        height: u32,
+        mode: &str,
+    ) -> Result<Vec<u8>, String> {
+        match mode {
+            "viewport" => self.capture_png(width, height),
+            "studio" => Err("studio mode capture is unavailable on this viewport host".to_string()),
+            other => Err(format!(
+                "unsupported screenshot mode `{other}`; expected \"viewport\" or \"studio\""
+            )),
+        }
+    }
 }
 
 /// Default no-GPU [`ViewportHost`] implementation for headless CLI, batch, and WASM environments.
@@ -1300,6 +1316,15 @@ mod tests {
         assert!(host.pick_ray([0.0, 0.0, 10.0], [0.0, 0.0, -1.0]).is_none());
         assert_eq!(host.camera_snapshot()["headless"], Value::Bool(true));
         assert!(host.capture_png(640, 480).is_err());
+        assert!(host.capture_png_with_mode(640, 480, "viewport").is_err());
+        assert!(host.capture_png_with_mode(640, 480, "studio").is_err());
+        let bad_mode = host.capture_png_with_mode(640, 480, "invalid");
+        assert!(bad_mode.is_err());
+        assert!(
+            bad_mode
+                .err()
+                .is_some_and(|msg| msg.contains("unsupported screenshot mode"))
+        );
 
         Ok(())
     }

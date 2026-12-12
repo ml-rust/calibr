@@ -497,4 +497,101 @@ mod tests {
         assert_ne!(base_png, preview_png);
         Ok(())
     }
+
+    #[test]
+    fn wgpu_offscreen_copy_src_readback_produces_non_black_non_identical_pngs()
+    -> Result<(), AppError> {
+        let Some(handle) = create_headless_device() else {
+            eprintln!(
+                "skipping wgpu_offscreen_copy_src_readback_produces_non_black_non_identical_pngs: no wgpu adapter available"
+            );
+            return Ok(());
+        };
+
+        let width = 300_u32;
+        let height = 200_u32;
+        let mut pipeline = WgpuViewportPipeline::new(
+            &handle.device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Depth32Float,
+            1,
+        );
+        let (texture, view) = create_capture_texture(&handle.device, width, height);
+
+        let empty_state = StudioState::blank();
+        let empty_snap = ViewportSnapshot::from_state(&empty_state);
+        let empty_overlay = build_overlay_scene(&empty_snap, width, height, 1.0);
+        let empty_lines = build_overlay_3d_lines(&empty_snap);
+        pipeline
+            .render_to_texture_view_with_overlay(
+                &handle.device,
+                &handle.queue,
+                &view,
+                width,
+                height,
+                empty_snap.scene.as_ref(),
+                empty_snap.theme,
+                Some(&empty_overlay),
+                &empty_lines,
+            )
+            .map_err(|err| AppError::Render(format!("wgpu empty render failed: {err}")))?;
+        let empty_rgba =
+            readback_wgpu_texture_rgba8(&handle.device, &handle.queue, &texture, width, height)
+                .map_err(AppError::Render)?;
+        assert_eq!(empty_rgba.len(), (width as usize) * (height as usize) * 4);
+        assert!(
+            empty_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+        );
+        let empty_png =
+            encode_rgba8_to_png(width, height, &empty_rgba).map_err(AppError::Render)?;
+        assert!(empty_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let mut box_state = StudioState::blank();
+        box_state.open_sample("mounting-bracket")?;
+        box_state.active_sketch = Some((
+            calibr::sketch::Sketch2d::new(calibr::sketch::SketchPlane::xy()),
+            calibr::sketch::IconCullConfig::default(),
+        ));
+        box_state.active_tool = Some(CadIcon::Line);
+        box_state.sketch_draw_anchor = Some([-15.0, -10.0]);
+        box_state.sketch_hover_point = Some([25.0, 20.0]);
+        box_state.bump_sketch_revision();
+
+        let box_snap = ViewportSnapshot::from_state(&box_state);
+        let box_overlay = build_overlay_scene(&box_snap, width, height, 1.0);
+        let box_lines = build_overlay_3d_lines(&box_snap);
+        pipeline
+            .render_to_texture_view_with_overlay(
+                &handle.device,
+                &handle.queue,
+                &view,
+                width,
+                height,
+                box_snap.scene.as_ref(),
+                box_snap.theme,
+                Some(&box_overlay),
+                &box_lines,
+            )
+            .map_err(|err| AppError::Render(format!("wgpu box+sketch render failed: {err}")))?;
+        let box_rgba =
+            readback_wgpu_texture_rgba8(&handle.device, &handle.queue, &texture, width, height)
+                .map_err(AppError::Render)?;
+        assert_eq!(box_rgba.len(), (width as usize) * (height as usize) * 4);
+        assert!(
+            box_rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+        );
+        let box_png = encode_rgba8_to_png(width, height, &box_rgba).map_err(AppError::Render)?;
+        assert!(box_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(empty_rgba, box_rgba);
+        assert_ne!(empty_png, box_png);
+        Ok(())
+    }
 }

@@ -1224,4 +1224,59 @@ mod tests {
         let refreshed = widget.render_cpu_frame(&snap2, 160, 120, 1.0);
         assert!(matches!(refreshed, Some((_, Some(_)))));
     }
+
+    #[test]
+    fn cpu_render_snapshot_rgba8_renders_sketch_rubber_band_parity() -> Result<(), String> {
+        let has_non_black = |rgba: &[u8]| {
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+        };
+        let has_new_amber = |before: &[u8], after: &[u8]| {
+            before
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(after.as_chunks::<4>().0.iter())
+                .any(|(a, b)| a != b && b[0] > 180 && b[1] > 100 && b[2] < 100 && b[3] > 200)
+        };
+
+        let mut state = StudioState::blank();
+        state.scene.camera.projection = calibr::view::ProjectionMode::Orthographic;
+        state.snap_view(calibr::view::StandardView::Top);
+        state.active_sketch = Some((
+            Sketch2d::new(calibr::sketch::SketchPlane::xy()),
+            IconCullConfig::default(),
+        ));
+
+        let base_rgba = render_snapshot_rgba8(&ViewportSnapshot::from_state(&state), 240, 180, 1)
+            .ok_or_else(|| "base CPU snapshot render returned None".to_string())?;
+        assert_eq!(base_rgba.len(), 240 * 180 * 4);
+        assert!(has_non_black(&base_rgba));
+
+        state.active_tool = Some(CadIcon::Line);
+        state.sketch_draw_anchor = Some([-20.0, -10.0]);
+        state.sketch_hover_point = Some([25.0, 15.0]);
+        state.bump_sketch_revision();
+        let line_rgba =
+            render_snapshot_rgba8(&ViewportSnapshot::from_state(&state), 240, 180, 1)
+                .ok_or_else(|| "line rubber-band CPU snapshot render returned None".to_string())?;
+        assert_eq!(line_rgba.len(), 240 * 180 * 4);
+        assert!(has_non_black(&line_rgba));
+        assert!(has_new_amber(&base_rgba, &line_rgba));
+        assert_ne!(base_rgba, line_rgba);
+
+        state.active_tool = Some(CadIcon::Rectangle);
+        state.bump_sketch_revision();
+        let rect_rgba =
+            render_snapshot_rgba8(&ViewportSnapshot::from_state(&state), 240, 180, 1)
+                .ok_or_else(|| "rect rubber-band CPU snapshot render returned None".to_string())?;
+        assert_eq!(rect_rgba.len(), 240 * 180 * 4);
+        assert!(has_non_black(&rect_rgba));
+        assert!(has_new_amber(&base_rgba, &rect_rgba));
+        assert_ne!(base_rgba, rect_rgba);
+        assert_ne!(line_rgba, rect_rgba);
+        Ok(())
+    }
 }

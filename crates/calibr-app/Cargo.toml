@@ -61,6 +61,8 @@ vidr = { workspace = true, optional = true }
 [features]
 default = []
 video-export = ["dep:vidr"]
+video-export-asm = ["video-export", "vidr/cpu-av1-asm"]
+video-export-vulkan = ["video-export", "vidr/vulkan-video"]
 
 [lints]
 workspace = true

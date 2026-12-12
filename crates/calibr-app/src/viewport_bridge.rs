@@ -194,6 +194,8 @@ pub struct ViewportBridgeState {
     pub last_size: (u32, u32),
     /// Active HiDPI / UI-zoom scale factor reported by Blitz layout.
     pub last_scale: f64,
+    /// CPU rasterization supersample factor (`1` during motion, `2` for crisp stills).
+    pub cpu_supersample: u32,
     /// Whether a redraw is pending for the next paint cycle.
     pub dirty: bool,
     /// Real measured duration of the most recent viewport render in milliseconds.
@@ -213,6 +215,7 @@ impl std::fmt::Debug for ViewportBridgeState {
             .field("has_gpu_device", &self.gpu_device.is_some())
             .field("last_size", &self.last_size)
             .field("last_scale", &self.last_scale)
+            .field("cpu_supersample", &self.cpu_supersample)
             .field("dirty", &self.dirty)
             .field("last_render_ms", &self.last_render_ms)
             .finish()
@@ -232,6 +235,7 @@ pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
         gpu_device: None,
         last_size: state.viewport_size,
         last_scale: 1.0,
+        cpu_supersample: 2,
         dirty: true,
         last_render_ms: state.last_render_ms,
     }))
@@ -831,6 +835,7 @@ pub struct CalibrViewportWidget {
     last_frame_scale_bits: u32,
     last_frame_theme: ThemeMode,
     last_frame_is_drawing: bool,
+    last_cpu_supersample: u8,
     cached_blob: Option<Blob<u8>>,
     cached_overlay: Option<CachedOverlay>,
 }
@@ -849,6 +854,7 @@ impl CalibrViewportWidget {
             last_frame_scale_bits: 1.0_f32.to_bits(),
             last_frame_theme: ThemeMode::Dark,
             last_frame_is_drawing: false,
+            last_cpu_supersample: 2,
             cached_blob: None,
             cached_overlay: None,
         }
@@ -860,6 +866,7 @@ impl CalibrViewportWidget {
         width: u32,
         height: u32,
         scale_bits: u32,
+        cpu_supersample: u8,
     ) -> bool {
         self.cached_blob.is_some()
             && self.last_frame_revision == snap.scene_revision
@@ -868,6 +875,7 @@ impl CalibrViewportWidget {
             && self.last_frame_scale_bits == scale_bits
             && self.last_frame_theme == snap.theme
             && self.last_frame_is_drawing == snap.scene.drawing_sheet.is_some()
+            && self.last_cpu_supersample == cpu_supersample
     }
 
     fn get_or_build_overlay(
@@ -987,13 +995,24 @@ impl CalibrViewportWidget {
         if width == 0 || height == 0 {
             return None;
         }
+        let cpu_supersample: u8 = self
+            .bridge
+            .lock()
+            .map(|guard| guard.cpu_supersample.clamp(1, 4) as u8)
+            .unwrap_or(2);
         let scale_bits = dpi_scale.to_bits();
-        if self.is_cache_valid(snap, width, height, scale_bits) {
+        if self.is_cache_valid(snap, width, height, scale_bits, cpu_supersample) {
             return self.cached_blob.clone().map(|b| (b, None));
         }
         let t0 = Instant::now();
         let overlay_clone = self.get_or_build_overlay(snap, width, height, dpi_scale, true);
-        let rgba = render_snapshot_rgba8_with_overlay(snap, &overlay_clone, width, height, 2)?;
+        let rgba = render_snapshot_rgba8_with_overlay(
+            snap,
+            &overlay_clone,
+            width,
+            height,
+            cpu_supersample,
+        )?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let blob = Blob::from(rgba);
         self.cached_blob = Some(blob.clone());
@@ -1003,6 +1022,7 @@ impl CalibrViewportWidget {
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = snap.scene.drawing_sheet.is_some();
+        self.last_cpu_supersample = cpu_supersample;
         Some((blob, Some(elapsed_ms)))
     }
 }
@@ -1023,6 +1043,7 @@ impl Widget for CalibrViewportWidget {
                 || guard.latest.sketch_revision != self.last_sketch_revision
                 || guard.latest.theme != self.last_frame_theme
                 || guard.latest.scene.drawing_sheet.is_some() != self.last_frame_is_drawing
+                || (guard.cpu_supersample.clamp(1, 4) as u8) != self.last_cpu_supersample
         })
     }
 
@@ -1266,6 +1287,26 @@ mod tests {
         let snap2 = ViewportSnapshot::from_state(&state);
         let refreshed = widget.render_cpu_frame(&snap2, 160, 120, 1.0);
         assert!(matches!(refreshed, Some((_, Some(_)))));
+    }
+
+    #[test]
+    fn cpu_frame_cache_invalidates_when_supersample_changes() {
+        let state = StudioState::blank();
+        let bridge = new_shared_bridge(&state);
+        let mut widget = CalibrViewportWidget::new(Arc::clone(&bridge));
+        let snap = ViewportSnapshot::from_state(&state);
+
+        let first = widget.render_cpu_frame(&snap, 160, 120, 1.0);
+        assert!(matches!(first, Some((_, Some(_)))));
+        let cached = widget.render_cpu_frame(&snap, 160, 120, 1.0);
+        assert!(matches!(cached, Some((_, None))));
+
+        if let Ok(mut guard) = bridge.lock() {
+            guard.cpu_supersample = 1;
+        }
+        assert!(widget.requires_redraw());
+        let motion_frame = widget.render_cpu_frame(&snap, 160, 120, 1.0);
+        assert!(matches!(motion_frame, Some((_, Some(_)))));
     }
 
     #[test]

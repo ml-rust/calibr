@@ -12,6 +12,7 @@ pub mod scenes;
 pub mod screenshots;
 pub mod settings;
 pub mod state;
+pub mod studio_renderer;
 pub mod study;
 pub mod vault;
 pub mod viewport_bridge;
@@ -57,6 +58,9 @@ pub use state::{
     ParamRow, PopupDragMode, PopupDragState, SidebarDragItem, SimSetupState, SimStudyKind,
     StartHubSample, StudioState, ToolTraceEntry, WorkspaceMode, WorkspaceProfile, WorldCallout,
     compute_layout, palette_items_for_profile, start_hub_samples, start_hub_tutorials,
+};
+pub use studio_renderer::{
+    PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,
 };
 pub use study::{
     DesignStudyInput, DesignStudyState, StudyMethodKind, execute_design_study,

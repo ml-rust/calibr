@@ -1,0 +1,755 @@
+//! Persistent single-document Studio UI + viewport renderer for fast video and interactive capture.
+
+use std::io::Write;
+use std::sync::Arc;
+
+use anyrender::ImageRenderer as _;
+use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::Document as _;
+use blitz_traits::shell::{ColorScheme, Viewport};
+use calibr::view::ThemeMode;
+use calibr_axp::UiTreeSnapshot;
+use dioxus_native::DioxusDocument;
+use dioxus_native::DocumentConfig;
+use dioxus_native::prelude::VirtualDom;
+
+use crate::components::root::{MountedRootHandle, mount_persistent_studio_document};
+use crate::components::{StudioRoot, StudioRootProps};
+use crate::screenshots::{build_bundled_font_ctx, unpremultiply_rgba8};
+use crate::state::{InitialStudioState, StudioState, compute_layout};
+use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
+
+/// Screen-space synthetic pointer cursor and optional click-ripple state in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SyntheticPointer {
+    /// Cursor hotspot X coordinate in physical framebuffer pixels.
+    pub x: f32,
+    /// Cursor hotspot Y coordinate in physical framebuffer pixels.
+    pub y: f32,
+    /// Normalized click-ripple progress in `0.0..=1.0`, if a click animation is active.
+    pub click_progress: Option<f32>,
+}
+
+/// Resolves the physical framebuffer center of `semantic_id` from a `UiTreeSnapshot`.
+#[must_use]
+pub fn resolve_pointer_from_ui_tree(
+    tree: &UiTreeSnapshot,
+    semantic_id: &str,
+    click_progress: Option<f32>,
+) -> Option<SyntheticPointer> {
+    let elem = tree
+        .elements
+        .iter()
+        .find(|el| el.id == semantic_id && el.visible)?;
+    let [rx, ry, rw, rh] = elem.rect_physical;
+    if rw <= 0 || rh <= 0 {
+        return None;
+    }
+    let local_x = (rx - tree.window_geometry.x) as f32 + (rw as f32) * 0.5;
+    let local_y = (ry - tree.window_geometry.y) as f32 + (rh as f32) * 0.5;
+    Some(SyntheticPointer {
+        x: local_x,
+        y: local_y,
+        click_progress,
+    })
+}
+
+/// Persistent single-instance Dioxus + Blitz + Vello CPU renderer for Calibr Studio frames.
+///
+/// Reuses one `DioxusDocument`, one `FontContext`, one `VelloCpuImageRenderer`, one
+/// `SharedViewportBridge`, and one preallocated RGBA8 base buffer across sequential frames.
+pub struct PersistentStudioRenderer {
+    doc: DioxusDocument,
+    mounted: MountedRootHandle,
+    renderer: VelloCpuImageRenderer,
+    bridge: SharedViewportBridge,
+    rgba: Vec<u8>,
+    output_rgba: Vec<u8>,
+    logical_width: u32,
+    logical_height: u32,
+    phys_width: u32,
+    phys_height: u32,
+    scale: f32,
+    last_dom_digest: Option<[u8; 32]>,
+    last_base_digest: Option<[u8; 32]>,
+    last_base_motion: Option<bool>,
+    base_generation: u64,
+    cached_output_key: Option<(u64, PointerCacheKey)>,
+    settle_count: u64,
+    raster_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerCacheKey {
+    x_bits: u32,
+    y_bits: u32,
+    click_bits: Option<u32>,
+}
+
+impl From<SyntheticPointer> for PointerCacheKey {
+    fn from(ptr: SyntheticPointer) -> Self {
+        Self {
+            x_bits: ptr.x.to_bits(),
+            y_bits: ptr.y.to_bits(),
+            click_bits: ptr.click_progress.map(f32::to_bits),
+        }
+    }
+}
+
+impl std::fmt::Debug for PersistentStudioRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentStudioRenderer")
+            .field("logical_width", &self.logical_width)
+            .field("logical_height", &self.logical_height)
+            .field("phys_width", &self.phys_width)
+            .field("phys_height", &self.phys_height)
+            .field("scale", &self.scale)
+            .field("settle_count", &self.settle_count)
+            .field("raster_count", &self.raster_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersistentStudioRenderer {
+    /// Builds a persistent Studio renderer at logical `(width, height)` and HiDPI `scale`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if dimensions or `scale` are non-positive, exceed `u16::MAX`, or
+    /// `DioxusDocument` mount fails.
+    pub fn new(
+        initial_state: &StudioState,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
+            return Err(format!(
+                "studio renderer dimensions and scale must be positive, got {width}x{height}@{scale}"
+            ));
+        }
+        let phys_width = ((width as f32) * scale).round() as u32;
+        let phys_height = ((height as f32) * scale).round() as u32;
+        if phys_width == 0
+            || phys_height == 0
+            || phys_width > u32::from(u16::MAX)
+            || phys_height > u32::from(u16::MAX)
+        {
+            return Err(format!(
+                "scaled studio renderer dimensions exceed u16::MAX, got {phys_width}x{phys_height}"
+            ));
+        }
+
+        let metrics = compute_layout(initial_state, width, height);
+        let mut owned = prepare_render_state(initial_state, metrics.viewport_rect);
+        let bridge = new_shared_bridge(&owned);
+        owned.viewport_bridge = Some(Arc::clone(&bridge));
+        let initial_digest = state_render_digest(&owned);
+
+        let vdom = VirtualDom::new_with_props(
+            StudioRoot,
+            StudioRootProps {
+                initial_state: InitialStudioState(Arc::new(owned)),
+            },
+        );
+        let color_scheme = match initial_state.theme {
+            ThemeMode::Dark => ColorScheme::Dark,
+            ThemeMode::Light => ColorScheme::Light,
+        };
+        let config = DocumentConfig {
+            viewport: Some(Viewport::new(phys_width, phys_height, scale, color_scheme)),
+            font_ctx: Some(build_bundled_font_ctx()),
+            ..Default::default()
+        };
+
+        let (mut doc, mounted) = mount_persistent_studio_document(vdom, config)?;
+        doc.resolve_and_settle(0.0, None);
+
+        let pixel_bytes = (phys_width as usize)
+            .checked_mul(phys_height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "studio renderer RGBA buffer size overflow".to_string())?;
+
+        Ok(Self {
+            doc,
+            mounted,
+            renderer: VelloCpuImageRenderer::new(phys_width, phys_height),
+            bridge,
+            rgba: Vec::with_capacity(pixel_bytes),
+            output_rgba: Vec::with_capacity(pixel_bytes),
+            logical_width: width,
+            logical_height: height,
+            phys_width,
+            phys_height,
+            scale,
+            last_dom_digest: Some(initial_digest),
+            last_base_digest: None,
+            last_base_motion: None,
+            base_generation: 0,
+            cached_output_key: None,
+            settle_count: 1,
+            raster_count: 0,
+        })
+    }
+
+    /// Physical framebuffer dimensions `(width, height)` in pixels.
+    #[must_use]
+    pub const fn physical_dimensions(&self) -> (u32, u32) {
+        (self.phys_width, self.phys_height)
+    }
+
+    /// Number of DOM settle passes executed across this renderer's lifetime.
+    #[must_use]
+    pub const fn settle_count(&self) -> u64 {
+        self.settle_count
+    }
+
+    /// Number of `VelloCpuImageRenderer` scene rasterizations executed across this renderer's lifetime.
+    #[must_use]
+    pub const fn raster_count(&self) -> u64 {
+        self.raster_count
+    }
+
+    /// Base RGBA8 buffer pointer address and byte capacity (for zero-reallocation checks).
+    #[must_use]
+    pub fn rgba_buffer_stats(&self) -> (usize, usize) {
+        (self.rgba.as_ptr() as usize, self.rgba.capacity())
+    }
+
+    /// Renders `state` into straight-alpha RGBA8 pixels, caching unchanged base frames and
+    /// compositing optional `pointer` onto a separate output buffer.
+    ///
+    /// Sets `cpu_supersample` to `1` during `motion` frames and `2` for crisp stills.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the shared bridge lock is poisoned.
+    pub fn render_frame(
+        &mut self,
+        state: &StudioState,
+        motion: bool,
+        pointer: Option<SyntheticPointer>,
+    ) -> Result<&[u8], String> {
+        let metrics = compute_layout(state, self.logical_width, self.logical_height);
+        let next_state = prepare_render_state(state, metrics.viewport_rect);
+        let state_digest = state_render_digest(&next_state);
+
+        let supersample = if motion { 1 } else { 2 };
+        let dom_changed = self.last_dom_digest != Some(state_digest);
+        let base_changed = dom_changed
+            || self.last_base_digest != Some(state_digest)
+            || self.last_base_motion != Some(motion);
+
+        {
+            let mut guard = self
+                .bridge
+                .lock()
+                .map_err(|_| "viewport bridge lock poisoned".to_string())?;
+            if guard.cpu_supersample != supersample {
+                guard.cpu_supersample = supersample;
+                guard.dirty = true;
+            }
+        }
+
+        if dom_changed {
+            *self.mounted.pending_state.borrow_mut() = Some(next_state);
+            if let Some(waker) = self.mounted.waker.borrow().as_ref() {
+                waker.wake_by_ref();
+            }
+            let _ = self.doc.poll(None);
+            self.doc.resolve_and_settle(0.0, None);
+            self.last_dom_digest = Some(state_digest);
+            self.settle_count = self.settle_count.saturating_add(1);
+        } else if base_changed {
+            sync_bridge(&self.bridge, &next_state);
+        }
+
+        if base_changed {
+            let phys_w = self.phys_width;
+            let phys_h = self.phys_height;
+            let scale = f64::from(self.scale);
+            let mut inner = self.doc.inner.borrow_mut();
+            self.renderer.render_to_vec(
+                |painter| {
+                    blitz_paint::paint_scene(painter, &mut inner, scale, phys_w, phys_h, 0, 0);
+                },
+                &mut self.rgba,
+            );
+            drop(inner);
+            unpremultiply_rgba8(&mut self.rgba);
+            self.last_base_digest = Some(state_digest);
+            self.last_base_motion = Some(motion);
+            self.base_generation = self.base_generation.saturating_add(1);
+            self.cached_output_key = None;
+            self.raster_count = self.raster_count.saturating_add(1);
+        }
+
+        match pointer {
+            None => Ok(&self.rgba),
+            Some(ptr) => {
+                let key = (self.base_generation, PointerCacheKey::from(ptr));
+                if self.cached_output_key != Some(key) {
+                    self.output_rgba.resize(self.rgba.len(), 0);
+                    self.output_rgba.copy_from_slice(&self.rgba);
+                    composite_synthetic_pointer(
+                        &mut self.output_rgba,
+                        self.phys_width,
+                        self.phys_height,
+                        self.scale,
+                        ptr,
+                    );
+                    self.cached_output_key = Some(key);
+                }
+                Ok(&self.output_rgba)
+            }
+        }
+    }
+}
+
+fn prepare_render_state(state: &StudioState, viewport_rect: [u32; 4]) -> StudioState {
+    let mut owned = state.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        owned.axp_host = None;
+        owned.viewport_bridge = None;
+        owned.live_controller = None;
+    }
+    owned.set_viewport_size(viewport_rect[2], viewport_rect[3]);
+    owned
+}
+
+struct HasherWriter<'a>(&'a mut blake3::Hasher);
+
+impl Write for HasherWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_str(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_f64_slice(h: &mut blake3::Hasher, vals: &[f64]) {
+    for &v in vals {
+        h.update(&v.to_bits().to_le_bytes());
+    }
+}
+
+fn state_render_digest(state: &StudioState) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(&state.scene_revision.to_le_bytes());
+    h.update(&state.geometry_revision.to_le_bytes());
+    h.update(&state.sketch_revision.to_le_bytes());
+    h.update(&state.viewport_size.0.to_le_bytes());
+    h.update(&state.viewport_size.1.to_le_bytes());
+    h.update(&state.dpi_scale.to_bits().to_le_bytes());
+    h.update(&state.ui_zoom_percent.to_le_bytes());
+    if let Some(digest) = state.last_eval_digest {
+        h.update(&[1]);
+        h.update(&digest.0);
+    } else {
+        h.update(&[0]);
+    }
+
+    let cam = &state.scene.camera;
+    hash_f64_slice(&mut h, &cam.eye);
+    hash_f64_slice(&mut h, &cam.target);
+    hash_f64_slice(&mut h, &cam.up);
+    hash_f64_slice(
+        &mut h,
+        &[
+            cam.fov_y,
+            cam.ortho_half_height,
+            cam.near,
+            cam.far,
+            state.explode_factor,
+        ],
+    );
+
+    let flags = u16::from(state.zen_mode)
+        | (u16::from(state.left_dock_open) << 1)
+        | (u16::from(state.show_start_hub) << 2)
+        | (u16::from(state.startup_modal) << 3)
+        | (u16::from(state.dirty_close_prompt) << 4)
+        | (u16::from(state.active_mode_pill_open) << 5)
+        | (u16::from(state.nav_menu_open) << 6)
+        | (u16::from(state.viewcube_hovered) << 7)
+        | (u16::from(state.show_contrast_matrix) << 8)
+        | (u16::from(state.exploded_view) << 9)
+        | (u16::from(state.show_curvature_combs) << 10)
+        | (u16::from(state.copilot.open) << 11)
+        | (u16::from(state.osnap_enabled) << 12)
+        | (u16::from(state.ortho_enabled) << 13)
+        | (u16::from(state.import_in_progress) << 14)
+        | (u16::from(state.wal_recovery_available) << 15);
+    h.update(&flags.to_le_bytes());
+
+    hash_str(&mut h, &state.doc_title);
+    hash_str(&mut h, &state.active_config);
+    hash_str(&mut h, &state.fps_label);
+    hash_str(&mut h, &state.selection_label);
+    hash_str(&mut h, &state.sketch_dof_label);
+    hash_str(&mut h, &state.unit_label);
+    hash_str(&mut h, &state.drafting_command_input);
+    hash_str(&mut h, &state.active_layer);
+    hash_str(&mut h, &state.export_path);
+    hash_str(&mut h, &state.copilot.prompt_input);
+
+    let mut w = HasherWriter(&mut h);
+    let _ = serde_json::to_writer(&mut w, &state.theme);
+    let _ = serde_json::to_writer(&mut w, &state.lifecycle);
+    let _ = serde_json::to_writer(&mut w, &state.workspace);
+    let _ = serde_json::to_writer(&mut w, &state.active_profile);
+    let _ = serde_json::to_writer(&mut w, &state.active_tool);
+    let _ = serde_json::to_writer(&mut w, &state.nav_preset);
+    let _ = serde_json::to_writer(&mut w, &state.inspector);
+    let _ = serde_json::to_writer(&mut w, &state.toast);
+    let _ = serde_json::to_writer(&mut w, &state.command_palette);
+    let _ = serde_json::to_writer(&mut w, &state.cascade_dialog);
+    let _ = serde_json::to_writer(&mut w, &state.mass_summary);
+    let _ = serde_json::to_writer(&mut w, &state.copilot.active_tab);
+    let _ = serde_json::to_writer(&mut w, &state.copilot.popup);
+    let _ = serde_json::to_writer(&mut w, &state.scene.shading);
+    let _ = serde_json::to_writer(&mut w, &cam.projection);
+    let _ = serde_json::to_writer(&mut w, &state.overlay);
+
+    if let Some(hud) = &state.dim_hud {
+        h.update(&[1]);
+        hash_str(&mut h, &hud.title);
+        h.update(&(hud.active_idx as u64).to_le_bytes());
+        for (name, draft) in &hud.fields {
+            hash_str(&mut h, name);
+            hash_str(&mut h, draft);
+        }
+    } else {
+        h.update(&[0]);
+    }
+    if let Some(menu) = &state.context_menu {
+        h.update(&[1]);
+        hash_f64_slice(&mut h, &[menu.x, menu.y]);
+        h.update(&menu.body_id.map_or(u64::MAX, |id| id.0).to_le_bytes());
+    } else {
+        h.update(&[0]);
+    }
+    if let Some(prompt) = &state.file_prompt {
+        h.update(&[
+            1,
+            u8::from(matches!(prompt.mode, crate::state::FilePromptMode::Open)),
+        ]);
+        hash_str(&mut h, &prompt.path_input);
+    } else {
+        h.update(&[0]);
+    }
+    if let Some(tut) = &state.active_tutorial {
+        h.update(&[1]);
+        hash_str(&mut h, tut.id);
+        hash_str(&mut h, tut.title);
+        h.update(&(tut.steps.len() as u64).to_le_bytes());
+    } else {
+        h.update(&[0]);
+    }
+
+    h.update(&(state.features.len() as u64).to_le_bytes());
+    for feat in &state.features {
+        h.update(&feat.id.to_le_bytes());
+        hash_str(&mut h, &feat.label);
+        h.update(&[u8::from(feat.suppressed), u8::from(feat.rolled_back)]);
+    }
+    h.update(&(state.bodies.len() as u64).to_le_bytes());
+    for body in &state.bodies {
+        h.update(&body.id.to_le_bytes());
+        hash_str(&mut h, &body.label);
+        h.update(&[u8::from(body.visible), u8::from(body.is_open_surface)]);
+    }
+    h.update(&(state.params.len() as u64).to_le_bytes());
+    for param in &state.params {
+        hash_str(&mut h, &param.name);
+        hash_str(&mut h, &param.expr);
+        hash_str(&mut h, &param.value);
+        h.update(&[u8::from(param.error.is_some())]);
+        if let Some(err) = &param.error {
+            hash_str(&mut h, err);
+        }
+    }
+    h.update(&(state.copilot.messages.len() as u64).to_le_bytes());
+    h.update(&(state.rollback_index.unwrap_or(usize::MAX) as u64).to_le_bytes());
+    h.update(&(state.active_sketch.is_some() as u8).to_le_bytes());
+    h.update(&(state.active_measures.len() as u64).to_le_bytes());
+    h.update(&(state.active_gizmo_handles.len() as u64).to_le_bytes());
+    if let Some(anchor) = state.sketch_draw_anchor {
+        hash_f64_slice(&mut h, &anchor);
+    }
+    if let Some(hover) = state.sketch_hover_point {
+        hash_f64_slice(&mut h, &hover);
+    }
+
+    *h.finalize().as_bytes()
+}
+
+/// Composites an anti-aliased pointer arrow and optional expanding click-ripple onto straight RGBA8 `rgba`.
+fn composite_synthetic_pointer(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    scale: f32,
+    pointer: SyntheticPointer,
+) {
+    if width == 0 || height == 0 || !pointer.x.is_finite() || !pointer.y.is_finite() {
+        return;
+    }
+    let s = scale.clamp(0.75, 3.0);
+
+    // 1. Expanding anti-aliased click-ripple ring beneath the arrow cursor.
+    if let Some(progress) = pointer.click_progress
+        && progress.is_finite()
+    {
+        let t = progress.clamp(0.0, 1.0);
+        let radius = (6.0 + 20.0 * t) * s;
+        let half_stroke = 1.2 * s;
+        let ring_alpha = (1.0 - t).powf(0.75) * 0.88;
+        if ring_alpha > 0.01 {
+            let pad = radius + half_stroke + 2.0;
+            let x0 = ((pointer.x - pad).floor() as i32).max(0);
+            let y0 = ((pointer.y - pad).floor() as i32).max(0);
+            let x1 = ((pointer.x + pad).ceil() as i32).min(width as i32 - 1);
+            let y1 = ((pointer.y + pad).ceil() as i32).min(height as i32 - 1);
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    let dx = (px as f32 + 0.5) - pointer.x;
+                    let dy = (py as f32 + 0.5) - pointer.y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let cov = (half_stroke + 0.75 - (dist - radius).abs()).clamp(0.0, 1.0);
+                    let a = cov * ring_alpha;
+                    if a > 0.002 {
+                        blend_rgba_pixel(rgba, width, px as u32, py as u32, [56, 189, 248], a);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Anti-aliased CAD pointer arrow polygon with dark outline and drop shadow.
+    const ARROW_VERTS: [[f32; 2]; 7] = [
+        [0.0, 0.0],
+        [0.0, 16.5],
+        [4.2, 12.6],
+        [6.8, 18.5],
+        [9.2, 17.4],
+        [6.6, 11.6],
+        [11.6, 11.4],
+    ];
+    let verts = ARROW_VERTS.map(|[vx, vy]| [pointer.x + vx * s, pointer.y + vy * s]);
+    let min_x = ((pointer.x - 3.0 * s).floor() as i32).max(0);
+    let min_y = ((pointer.y - 3.0 * s).floor() as i32).max(0);
+    let max_x = ((pointer.x + 14.5 * s).ceil() as i32).min(width as i32 - 1);
+    let max_y = ((pointer.y + 21.5 * s).ceil() as i32).min(height as i32 - 1);
+
+    let outline_w = 1.25 * s;
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let p = [px as f32 + 0.5, py as f32 + 0.5];
+            let shadow_d = sd_polygon([p[0] - 1.2 * s, p[1] - 1.5 * s], &verts);
+            let shadow_cov = (outline_w + 0.9 - shadow_d).clamp(0.0, 1.0);
+            if shadow_cov > 0.002 {
+                blend_rgba_pixel(
+                    rgba,
+                    width,
+                    px as u32,
+                    py as u32,
+                    [0, 0, 0],
+                    shadow_cov * 0.28,
+                );
+            }
+
+            let d = sd_polygon(p, &verts);
+            let outline_cov = (outline_w + 0.65 - d).clamp(0.0, 1.0);
+            if outline_cov > 0.002 {
+                blend_rgba_pixel(rgba, width, px as u32, py as u32, [15, 23, 42], outline_cov);
+            }
+            let fill_cov = (0.65 - d).clamp(0.0, 1.0);
+            if fill_cov > 0.002 {
+                blend_rgba_pixel(rgba, width, px as u32, py as u32, [255, 255, 255], fill_cov);
+            }
+        }
+    }
+}
+
+fn sd_polygon(p: [f32; 2], verts: &[[f32; 2]; 7]) -> f32 {
+    let mut min_d2 = f32::INFINITY;
+    let mut inside = false;
+    let n = verts.len();
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let e = [b[0] - a[0], b[1] - a[1]];
+        let w = [p[0] - a[0], p[1] - a[1]];
+        let denom = e[0] * e[0] + e[1] * e[1];
+        let t = if denom > 1e-8 {
+            ((w[0] * e[0] + w[1] * e[1]) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj = [w[0] - e[0] * t, w[1] - e[1] * t];
+        min_d2 = min_d2.min(proj[0] * proj[0] + proj[1] * proj[1]);
+
+        let cond_y = (a[1] > p[1]) != (b[1] > p[1]);
+        if cond_y {
+            let x_cross = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if p[0] < x_cross {
+                inside = !inside;
+            }
+        }
+    }
+    let d = min_d2.sqrt();
+    if inside { -d } else { d }
+}
+
+#[inline]
+fn blend_rgba_pixel(rgba: &mut [u8], width: u32, px: u32, py: u32, rgb: [u8; 3], alpha: f32) {
+    let Some(idx) = (py as usize)
+        .checked_mul(width as usize)
+        .and_then(|row| row.checked_add(px as usize))
+        .and_then(|p| p.checked_mul(4))
+    else {
+        return;
+    };
+    let Some(dst) = rgba.get_mut(idx..idx + 4) else {
+        return;
+    };
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    dst[0] = (f32::from(rgb[0]) * a + f32::from(dst[0]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = (f32::from(rgb[1]) * a + f32::from(dst[1]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = (f32::from(rgb[2]) * a + f32::from(dst[2]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = (255.0 * a + f32::from(dst[3]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use calibr::view::ThemeMode;
+    use calibr_axp::{UiElementRect, UiTreeSnapshot, WindowGeometry};
+
+    use super::*;
+
+    fn has_non_black(rgba: &[u8]) -> bool {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+    }
+
+    #[test]
+    fn persistent_studio_renderer_caches_unchanged_reuses_buffer_and_composites_pointer()
+    -> Result<(), String> {
+        let mut state = StudioState::blank();
+        state.doc_title = "bracket.calibr".to_string();
+        let mut renderer = PersistentStudioRenderer::new(&state, 480, 320, 1.0)?;
+
+        let frame0 = renderer.render_frame(&state, true, None)?.to_vec();
+        assert_eq!(frame0.len(), 480 * 320 * 4);
+        assert!(has_non_black(&frame0));
+        let (addr0, cap0) = renderer.rgba_buffer_stats();
+        let settles_after_0 = renderer.settle_count();
+        let rasters_after_0 = renderer.raster_count();
+        assert_eq!(settles_after_0, 1);
+        assert_eq!(rasters_after_0, 1);
+
+        // Identical state + motion + no pointer hits cached base frame cleanly.
+        let frame_cached = renderer.render_frame(&state, true, None)?;
+        assert_eq!(frame_cached, frame0.as_slice());
+        assert_eq!(renderer.settle_count(), settles_after_0);
+        assert_eq!(renderer.raster_count(), rasters_after_0);
+
+        // Synthetic pointer + click ripple composites without re-settling or re-rasterizing DOM.
+        let ptr = SyntheticPointer {
+            x: 120.0,
+            y: 90.0,
+            click_progress: Some(0.4),
+        };
+        let frame_ptr = renderer.render_frame(&state, true, Some(ptr))?.to_vec();
+        assert_ne!(frame_ptr, frame0);
+        assert_eq!(renderer.settle_count(), settles_after_0);
+        assert_eq!(renderer.raster_count(), rasters_after_0);
+
+        // Removing pointer still returns the untouched cached base frame.
+        let frame_after_ptr = renderer.render_frame(&state, true, None)?;
+        assert_eq!(frame_after_ptr, frame0.as_slice());
+        assert_eq!(renderer.settle_count(), settles_after_0);
+        assert_eq!(renderer.raster_count(), rasters_after_0);
+
+        // Switching `motion` from true -> false updates supersample and re-rasterizes without DOM settle.
+        let frame_still = renderer.render_frame(&state, false, None)?.to_vec();
+        assert_eq!(frame_still.len(), 480 * 320 * 4);
+        assert_eq!(renderer.settle_count(), settles_after_0);
+        assert_eq!(renderer.raster_count(), rasters_after_0 + 1);
+        assert_eq!(renderer.rgba_buffer_stats(), (addr0, cap0));
+
+        // Mutating StudioState re-settles once and produces distinct pixels with zero buffer reallocation.
+        state.theme = ThemeMode::Light;
+        state.doc_title = "housing.calibr".to_string();
+        state.scene_revision = state.scene_revision.saturating_add(1);
+        let frame_light = renderer.render_frame(&state, false, None)?.to_vec();
+        assert!(has_non_black(&frame_light));
+        assert_ne!(frame_light, frame_still);
+        assert_eq!(renderer.settle_count(), settles_after_0 + 1);
+        assert_eq!(renderer.raster_count(), rasters_after_0 + 2);
+        assert_eq!(renderer.rgba_buffer_stats(), (addr0, cap0));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_pointer_from_ui_tree_computes_visible_element_center() {
+        let tree = UiTreeSnapshot {
+            window_geometry: WindowGeometry {
+                x: 100,
+                y: 50,
+                w: 1280,
+                h: 720,
+                scale: 1.0,
+            },
+            safe_open_center: [640, 360],
+            elements: vec![
+                UiElementRect {
+                    id: "tool.hidden".to_string(),
+                    role: "button".to_string(),
+                    enabled: false,
+                    visible: false,
+                    rect_physical: [200, 100, 40, 20],
+                },
+                UiElementRect {
+                    id: "tool.extrude".to_string(),
+                    role: "button".to_string(),
+                    enabled: true,
+                    visible: true,
+                    rect_physical: [220, 130, 60, 30],
+                },
+            ],
+        };
+
+        assert!(resolve_pointer_from_ui_tree(&tree, "tool.hidden", None).is_none());
+        assert!(resolve_pointer_from_ui_tree(&tree, "tool.missing", None).is_none());
+        assert_eq!(
+            resolve_pointer_from_ui_tree(&tree, "tool.extrude", Some(0.25)),
+            Some(SyntheticPointer {
+                x: 150.0,
+                y: 95.0,
+                click_progress: Some(0.25),
+            })
+        );
+    }
+}

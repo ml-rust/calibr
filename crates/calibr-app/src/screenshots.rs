@@ -637,7 +637,7 @@ pub fn render_state_png(
 }
 
 /// Converts premultiplied RGBA8 pixels in-place to straight-alpha RGBA8.
-fn unpremultiply_rgba8(rgba: &mut [u8]) {
+pub(crate) fn unpremultiply_rgba8(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a > 0 && a < 255 {

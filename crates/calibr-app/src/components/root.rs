@@ -44,6 +44,48 @@ const THEME_CSS: &str = include_str!("../../assets/theme.css");
 static LIVE_ACTION_RECEIVER: std::sync::Mutex<Option<calibr_axp::LiveActionReceiver>> =
     std::sync::Mutex::new(None);
 
+pub(crate) struct MountedRootHandle {
+    pub(crate) pending_state: Rc<std::cell::RefCell<Option<StudioState>>>,
+    pub(crate) waker: Rc<std::cell::RefCell<Option<std::task::Waker>>>,
+}
+
+thread_local! {
+    static CAPTURE_MOUNTED_ROOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_MOUNT_CAPTURE: std::cell::RefCell<Option<MountedRootHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct MountCaptureGuard;
+
+impl Drop for MountCaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE_MOUNTED_ROOT.with(|flag| flag.set(false));
+    }
+}
+
+/// Builds `vdom` inside a headless `DioxusDocument` and captures its mounted [`StudioRoot`] update channel.
+pub(crate) fn mount_persistent_studio_document(
+    vdom: VirtualDom,
+    config: dioxus_native::DocumentConfig,
+) -> Result<(dioxus_native::DioxusDocument, MountedRootHandle), String> {
+    use blitz_dom::Document as _;
+
+    PENDING_MOUNT_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    CAPTURE_MOUNTED_ROOT.with(|flag| flag.set(true));
+    let _guard = MountCaptureGuard;
+    let mut doc = dioxus_native::DioxusDocument::new(vdom, config);
+    doc.initial_build();
+    let _ = doc.poll(None);
+    let handle = PENDING_MOUNT_CAPTURE
+        .with(|slot| slot.borrow_mut().take())
+        .ok_or_else(|| {
+            "StudioRoot did not capture mounted update channel during initial_build".to_string()
+        })?;
+    Ok((doc, handle))
+}
+
 /// Registers a [`calibr_axp::LiveActionReceiver`] to be consumed once by [`StudioRoot`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register_live_action_receiver(rx: calibr_axp::LiveActionReceiver) {
@@ -222,6 +264,38 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         }
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
+    });
+    use_hook(|| {
+        let should_capture = CAPTURE_MOUNTED_ROOT.with(std::cell::Cell::get);
+        if should_capture {
+            let pending_state = Rc::new(std::cell::RefCell::new(None::<StudioState>));
+            let waker = Rc::new(std::cell::RefCell::new(None::<std::task::Waker>));
+            let pending_task = Rc::clone(&pending_state);
+            let waker_task = Rc::clone(&waker);
+            let mut state_sig = state;
+            dioxus_native::prelude::spawn(async move {
+                loop {
+                    let next = std::future::poll_fn(|cx| {
+                        *waker_task.borrow_mut() = Some(cx.waker().clone());
+                        if let Some(next) = pending_task.borrow_mut().take() {
+                            std::task::Poll::Ready(next)
+                        } else {
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                    state_sig.set(next);
+                    let app = state_sig.read();
+                    sync_bridge(&bridge.read(), &app);
+                }
+            });
+            PENDING_MOUNT_CAPTURE.with(|slot| {
+                *slot.borrow_mut() = Some(MountedRootHandle {
+                    pending_state,
+                    waker,
+                });
+            });
+        }
     });
     let mounted_nodes = use_context_provider(|| LiveMountedNodes {
         nodes: CopyValue::new(BTreeMap::new()),

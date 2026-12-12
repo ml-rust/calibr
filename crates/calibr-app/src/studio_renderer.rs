@@ -144,7 +144,8 @@ impl PersistentStudioRenderer {
         let mut owned = prepare_render_state(initial_state, metrics.viewport_rect);
         let bridge = new_shared_bridge(&owned);
         owned.viewport_bridge = Some(Arc::clone(&bridge));
-        let initial_digest = state_render_digest(&owned);
+        let (initial_dom_digest, _initial_base_digest) =
+            state_render_digests(initial_state, metrics.viewport_rect);
 
         let vdom = VirtualDom::new_with_props(
             StudioRoot,
@@ -182,7 +183,7 @@ impl PersistentStudioRenderer {
             phys_width,
             phys_height,
             scale,
-            last_dom_digest: Some(initial_digest),
+            last_dom_digest: Some(initial_dom_digest),
             last_base_digest: None,
             last_base_motion: None,
             base_generation: 0,
@@ -231,16 +232,15 @@ impl PersistentStudioRenderer {
         pointer: Option<SyntheticPointer>,
     ) -> Result<&[u8], String> {
         let metrics = compute_layout(state, self.logical_width, self.logical_height);
-        let next_state = prepare_render_state(state, metrics.viewport_rect);
-        let state_digest = state_render_digest(&next_state);
+        let (dom_digest, base_digest) = state_render_digests(state, metrics.viewport_rect);
 
         let supersample = if motion { 1 } else { 2 };
-        let dom_changed = self.last_dom_digest != Some(state_digest);
+        let dom_changed = self.last_dom_digest != Some(dom_digest);
         let base_changed = dom_changed
-            || self.last_base_digest != Some(state_digest)
+            || self.last_base_digest != Some(base_digest)
             || self.last_base_motion != Some(motion);
 
-        {
+        if base_changed {
             let mut guard = self
                 .bridge
                 .lock()
@@ -252,15 +252,17 @@ impl PersistentStudioRenderer {
         }
 
         if dom_changed {
+            let next_state = prepare_render_state(state, metrics.viewport_rect);
             *self.mounted.pending_state.borrow_mut() = Some(next_state);
             if let Some(waker) = self.mounted.waker.borrow().as_ref() {
                 waker.wake_by_ref();
             }
             let _ = self.doc.poll(None);
             self.doc.resolve_and_settle(0.0, None);
-            self.last_dom_digest = Some(state_digest);
+            self.last_dom_digest = Some(dom_digest);
             self.settle_count = self.settle_count.saturating_add(1);
         } else if base_changed {
+            let next_state = prepare_render_state(state, metrics.viewport_rect);
             sync_bridge(&self.bridge, &next_state);
         }
 
@@ -277,7 +279,7 @@ impl PersistentStudioRenderer {
             );
             drop(inner);
             unpremultiply_rgba8(&mut self.rgba);
-            self.last_base_digest = Some(state_digest);
+            self.last_base_digest = Some(base_digest);
             self.last_base_motion = Some(motion);
             self.base_generation = self.base_generation.saturating_add(1);
             self.cached_output_key = None;
@@ -342,67 +344,47 @@ fn hash_f64_slice(h: &mut blake3::Hasher, vals: &[f64]) {
     }
 }
 
-fn state_render_digest(state: &StudioState) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(&state.scene_revision.to_le_bytes());
-    h.update(&state.geometry_revision.to_le_bytes());
-    h.update(&state.sketch_revision.to_le_bytes());
-    h.update(&state.viewport_size.0.to_le_bytes());
-    h.update(&state.viewport_size.1.to_le_bytes());
-    h.update(&state.dpi_scale.to_bits().to_le_bytes());
-    h.update(&state.ui_zoom_percent.to_le_bytes());
+fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 32], [u8; 32]) {
+    let mut dom_h = blake3::Hasher::new();
+    dom_h.update(&state.geometry_revision.to_le_bytes());
+    dom_h.update(&viewport_rect[2].to_le_bytes());
+    dom_h.update(&viewport_rect[3].to_le_bytes());
+    dom_h.update(&state.dpi_scale.to_bits().to_le_bytes());
+    dom_h.update(&state.ui_zoom_percent.to_le_bytes());
     if let Some(digest) = state.last_eval_digest {
-        h.update(&[1]);
-        h.update(&digest.0);
+        dom_h.update(&[1]);
+        dom_h.update(&digest.0);
     } else {
-        h.update(&[0]);
+        dom_h.update(&[0]);
     }
 
-    let cam = &state.scene.camera;
-    hash_f64_slice(&mut h, &cam.eye);
-    hash_f64_slice(&mut h, &cam.target);
-    hash_f64_slice(&mut h, &cam.up);
-    hash_f64_slice(
-        &mut h,
-        &[
-            cam.fov_y,
-            cam.ortho_half_height,
-            cam.near,
-            cam.far,
-            state.explode_factor,
-        ],
-    );
-
-    let flags = u16::from(state.zen_mode)
+    let dom_flags = u16::from(state.zen_mode)
         | (u16::from(state.left_dock_open) << 1)
         | (u16::from(state.show_start_hub) << 2)
         | (u16::from(state.startup_modal) << 3)
         | (u16::from(state.dirty_close_prompt) << 4)
         | (u16::from(state.active_mode_pill_open) << 5)
         | (u16::from(state.nav_menu_open) << 6)
-        | (u16::from(state.viewcube_hovered) << 7)
-        | (u16::from(state.show_contrast_matrix) << 8)
-        | (u16::from(state.exploded_view) << 9)
-        | (u16::from(state.show_curvature_combs) << 10)
-        | (u16::from(state.copilot.open) << 11)
-        | (u16::from(state.osnap_enabled) << 12)
-        | (u16::from(state.ortho_enabled) << 13)
-        | (u16::from(state.import_in_progress) << 14)
-        | (u16::from(state.wal_recovery_available) << 15);
-    h.update(&flags.to_le_bytes());
+        | (u16::from(state.exploded_view) << 7)
+        | (u16::from(state.copilot.open) << 8)
+        | (u16::from(state.osnap_enabled) << 9)
+        | (u16::from(state.ortho_enabled) << 10)
+        | (u16::from(state.import_in_progress) << 11)
+        | (u16::from(state.wal_recovery_available) << 12);
+    dom_h.update(&dom_flags.to_le_bytes());
 
-    hash_str(&mut h, &state.doc_title);
-    hash_str(&mut h, &state.active_config);
-    hash_str(&mut h, &state.fps_label);
-    hash_str(&mut h, &state.selection_label);
-    hash_str(&mut h, &state.sketch_dof_label);
-    hash_str(&mut h, &state.unit_label);
-    hash_str(&mut h, &state.drafting_command_input);
-    hash_str(&mut h, &state.active_layer);
-    hash_str(&mut h, &state.export_path);
-    hash_str(&mut h, &state.copilot.prompt_input);
+    hash_str(&mut dom_h, &state.doc_title);
+    hash_str(&mut dom_h, &state.active_config);
+    hash_str(&mut dom_h, &state.fps_label);
+    hash_str(&mut dom_h, &state.selection_label);
+    hash_str(&mut dom_h, &state.sketch_dof_label);
+    hash_str(&mut dom_h, &state.unit_label);
+    hash_str(&mut dom_h, &state.drafting_command_input);
+    hash_str(&mut dom_h, &state.active_layer);
+    hash_str(&mut dom_h, &state.export_path);
+    hash_str(&mut dom_h, &state.copilot.prompt_input);
 
-    let mut w = HasherWriter(&mut h);
+    let mut w = HasherWriter(&mut dom_h);
     let _ = serde_json::to_writer(&mut w, &state.theme);
     let _ = serde_json::to_writer(&mut w, &state.lifecycle);
     let _ = serde_json::to_writer(&mut w, &state.workspace);
@@ -416,81 +398,107 @@ fn state_render_digest(state: &StudioState) -> [u8; 32] {
     let _ = serde_json::to_writer(&mut w, &state.mass_summary);
     let _ = serde_json::to_writer(&mut w, &state.copilot.active_tab);
     let _ = serde_json::to_writer(&mut w, &state.copilot.popup);
-    let _ = serde_json::to_writer(&mut w, &state.scene.shading);
-    let _ = serde_json::to_writer(&mut w, &cam.projection);
-    let _ = serde_json::to_writer(&mut w, &state.overlay);
 
     if let Some(hud) = &state.dim_hud {
-        h.update(&[1]);
-        hash_str(&mut h, &hud.title);
-        h.update(&(hud.active_idx as u64).to_le_bytes());
+        dom_h.update(&[1]);
+        hash_str(&mut dom_h, &hud.title);
+        dom_h.update(&(hud.active_idx as u64).to_le_bytes());
         for (name, draft) in &hud.fields {
-            hash_str(&mut h, name);
-            hash_str(&mut h, draft);
+            hash_str(&mut dom_h, name);
+            hash_str(&mut dom_h, draft);
         }
     } else {
-        h.update(&[0]);
+        dom_h.update(&[0]);
     }
     if let Some(menu) = &state.context_menu {
-        h.update(&[1]);
-        hash_f64_slice(&mut h, &[menu.x, menu.y]);
-        h.update(&menu.body_id.map_or(u64::MAX, |id| id.0).to_le_bytes());
+        dom_h.update(&[1]);
+        hash_f64_slice(&mut dom_h, &[menu.x, menu.y]);
+        dom_h.update(&menu.body_id.map_or(u64::MAX, |id| id.0).to_le_bytes());
     } else {
-        h.update(&[0]);
+        dom_h.update(&[0]);
     }
     if let Some(prompt) = &state.file_prompt {
-        h.update(&[
+        dom_h.update(&[
             1,
             u8::from(matches!(prompt.mode, crate::state::FilePromptMode::Open)),
         ]);
-        hash_str(&mut h, &prompt.path_input);
+        hash_str(&mut dom_h, &prompt.path_input);
     } else {
-        h.update(&[0]);
+        dom_h.update(&[0]);
     }
     if let Some(tut) = &state.active_tutorial {
-        h.update(&[1]);
-        hash_str(&mut h, tut.id);
-        hash_str(&mut h, tut.title);
-        h.update(&(tut.steps.len() as u64).to_le_bytes());
+        dom_h.update(&[1]);
+        hash_str(&mut dom_h, tut.id);
+        hash_str(&mut dom_h, tut.title);
+        dom_h.update(&(tut.steps.len() as u64).to_le_bytes());
     } else {
-        h.update(&[0]);
+        dom_h.update(&[0]);
     }
 
-    h.update(&(state.features.len() as u64).to_le_bytes());
+    dom_h.update(&(state.features.len() as u64).to_le_bytes());
     for feat in &state.features {
-        h.update(&feat.id.to_le_bytes());
-        hash_str(&mut h, &feat.label);
-        h.update(&[u8::from(feat.suppressed), u8::from(feat.rolled_back)]);
+        dom_h.update(&feat.id.to_le_bytes());
+        hash_str(&mut dom_h, &feat.label);
+        dom_h.update(&[u8::from(feat.suppressed), u8::from(feat.rolled_back)]);
     }
-    h.update(&(state.bodies.len() as u64).to_le_bytes());
+    dom_h.update(&(state.bodies.len() as u64).to_le_bytes());
     for body in &state.bodies {
-        h.update(&body.id.to_le_bytes());
-        hash_str(&mut h, &body.label);
-        h.update(&[u8::from(body.visible), u8::from(body.is_open_surface)]);
+        dom_h.update(&body.id.to_le_bytes());
+        hash_str(&mut dom_h, &body.label);
+        dom_h.update(&[u8::from(body.visible), u8::from(body.is_open_surface)]);
     }
-    h.update(&(state.params.len() as u64).to_le_bytes());
+    dom_h.update(&(state.params.len() as u64).to_le_bytes());
     for param in &state.params {
-        hash_str(&mut h, &param.name);
-        hash_str(&mut h, &param.expr);
-        hash_str(&mut h, &param.value);
-        h.update(&[u8::from(param.error.is_some())]);
+        hash_str(&mut dom_h, &param.name);
+        hash_str(&mut dom_h, &param.expr);
+        hash_str(&mut dom_h, &param.value);
+        dom_h.update(&[u8::from(param.error.is_some())]);
         if let Some(err) = &param.error {
-            hash_str(&mut h, err);
+            hash_str(&mut dom_h, err);
         }
     }
-    h.update(&(state.copilot.messages.len() as u64).to_le_bytes());
-    h.update(&(state.rollback_index.unwrap_or(usize::MAX) as u64).to_le_bytes());
-    h.update(&(state.active_sketch.is_some() as u8).to_le_bytes());
-    h.update(&(state.active_measures.len() as u64).to_le_bytes());
-    h.update(&(state.active_gizmo_handles.len() as u64).to_le_bytes());
+    dom_h.update(&(state.copilot.messages.len() as u64).to_le_bytes());
+    dom_h.update(&(state.rollback_index.unwrap_or(usize::MAX) as u64).to_le_bytes());
+    let dom_digest = *dom_h.finalize().as_bytes();
+
+    // Base (viewport + DOM) digest extends `dom_digest` with viewport-only camera/scene/overlay fields.
+    let mut base_h = blake3::Hasher::new();
+    base_h.update(&dom_digest);
+    base_h.update(&state.scene_revision.to_le_bytes());
+    base_h.update(&state.sketch_revision.to_le_bytes());
+    let cam = &state.scene.camera;
+    hash_f64_slice(&mut base_h, &cam.eye);
+    hash_f64_slice(&mut base_h, &cam.target);
+    hash_f64_slice(&mut base_h, &cam.up);
+    hash_f64_slice(
+        &mut base_h,
+        &[
+            cam.fov_y,
+            cam.ortho_half_height,
+            cam.near,
+            cam.far,
+            state.explode_factor,
+        ],
+    );
+    let vp_flags = u8::from(state.viewcube_hovered)
+        | (u8::from(state.show_contrast_matrix) << 1)
+        | (u8::from(state.show_curvature_combs) << 2)
+        | (u8::from(state.active_sketch.is_some()) << 3);
+    base_h.update(&[vp_flags]);
+    base_h.update(&(state.active_measures.len() as u64).to_le_bytes());
+    base_h.update(&(state.active_gizmo_handles.len() as u64).to_le_bytes());
+    let mut bw = HasherWriter(&mut base_h);
+    let _ = serde_json::to_writer(&mut bw, &state.scene.shading);
+    let _ = serde_json::to_writer(&mut bw, &cam.projection);
+    let _ = serde_json::to_writer(&mut bw, &state.overlay);
     if let Some(anchor) = state.sketch_draw_anchor {
-        hash_f64_slice(&mut h, &anchor);
+        hash_f64_slice(&mut base_h, &anchor);
     }
     if let Some(hover) = state.sketch_hover_point {
-        hash_f64_slice(&mut h, &hover);
+        hash_f64_slice(&mut base_h, &hover);
     }
 
-    *h.finalize().as_bytes()
+    (dom_digest, *base_h.finalize().as_bytes())
 }
 
 /// Composites an anti-aliased pointer arrow and optional expanding click-ripple onto straight RGBA8 `rgba`.

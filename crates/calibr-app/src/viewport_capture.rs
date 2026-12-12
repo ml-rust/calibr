@@ -24,6 +24,7 @@ struct CachedWgpuRenderer {
     view: wgpu::TextureView,
     width: u32,
     height: u32,
+    staging_buffer: Option<(wgpu::Buffer, u64)>,
 }
 
 /// Live [`ViewportHost`] backed by [`SharedViewportBridge`].
@@ -102,6 +103,7 @@ impl LiveViewportHost {
                     view,
                     width,
                     height,
+                    staging_buffer: None,
                 });
             }
 
@@ -132,12 +134,13 @@ impl LiveViewportHost {
                 )
                 .map_err(|err| format!("wgpu viewport render failed: {err}"))?;
 
-            readback_wgpu_texture_rgba8(
+            readback_wgpu_texture_rgba8_with_staging(
                 &cache.handle.device,
                 &cache.handle.queue,
                 &cache.texture,
                 width,
                 height,
+                &mut cache.staging_buffer,
             )?
         };
         encode_rgba8_to_png(width, height, &rgba)
@@ -270,6 +273,31 @@ pub fn readback_wgpu_texture_rgba8(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
+    let mut staging_cache = None;
+    readback_wgpu_texture_rgba8_with_staging(
+        device,
+        queue,
+        texture,
+        width,
+        height,
+        &mut staging_cache,
+    )
+}
+
+/// Reads back straight `Rgba8Unorm` texels from a `COPY_SRC` `wgpu::Texture`, reusing `staging_cache`
+/// across frames and reallocating only when `buffer_size` grows.
+///
+/// # Errors
+///
+/// Returns an error string if dimensions are zero, sizes overflow, mapping fails, or target is `wasm32`.
+pub fn readback_wgpu_texture_rgba8_with_staging(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    staging_cache: &mut Option<(wgpu::Buffer, u64)>,
+) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 {
         return Err(format!(
             "texture readback dimensions must be positive, got {width}x{height}"
@@ -286,12 +314,23 @@ pub fn readback_wgpu_texture_rgba8(
         .checked_mul(u64::from(height))
         .ok_or_else(|| "texture readback staging buffer size overflow".to_string())?;
 
-    let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("calibr_viewport_readback_staging"),
-        size: buffer_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let needs_alloc = staging_cache
+        .as_ref()
+        .is_none_or(|(_, cap)| *cap < buffer_size);
+    if needs_alloc {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("calibr_viewport_readback_staging"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        *staging_cache = Some((buffer, buffer_size));
+    }
+
+    let staging = &staging_cache
+        .as_ref()
+        .ok_or_else(|| "wgpu readback staging buffer cache uninitialized".to_string())?
+        .0;
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("calibr_viewport_readback_encoder"),
@@ -304,7 +343,7 @@ pub fn readback_wgpu_texture_rgba8(
             aspect: wgpu::TextureAspect::All,
         },
         wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
+            buffer: staging,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_bytes_per_row),
@@ -327,23 +366,33 @@ pub fn readback_wgpu_texture_rgba8(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let slice = staging.slice(..);
+        let slice = staging.slice(..buffer_size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res.map_err(|err| format!("staging buffer map_async failed: {err}")));
         });
 
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: Some(std::time::Duration::from_secs(60)),
-            })
-            .map_err(|err| format!("wgpu device poll failed during texture readback: {err}"))?;
+        if let Err(err) = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_secs(60)),
+        }) {
+            staging_cache.take();
+            return Err(format!(
+                "wgpu device poll failed during texture readback: {err}"
+            ));
+        }
 
-        let map_res = rx
-            .recv()
-            .map_err(|_| "wgpu texture readback map_async callback dropped".to_string())?;
-        map_res?;
+        let map_res = match rx.recv() {
+            Ok(res) => res,
+            Err(_) => {
+                staging_cache.take();
+                return Err("wgpu texture readback map_async callback dropped".to_string());
+            }
+        };
+        if let Err(err) = map_res {
+            staging_cache.take();
+            return Err(err);
+        }
 
         let rgba = {
             let mapped = slice

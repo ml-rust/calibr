@@ -59,6 +59,13 @@ pub enum PatchOp {
     },
     /// Removes a feature declaration by identifier.
     RemoveFeature(FeatureId),
+    /// Renames a feature declaration by identifier (`feature <id> <kind> "<name>"`).
+    RenameFeature {
+        /// Target feature identifier.
+        feature_id: FeatureId,
+        /// New human-readable feature name.
+        name: String,
+    },
     /// Sets or clears direct suppression on a feature node.
     SetFeatureSuppressed {
         /// Target feature identifier.
@@ -198,6 +205,7 @@ fn apply_single_op(doc: &mut CstDocument, op: &PatchOp) -> Result<PatchOp, Model
             value,
         } => apply_update_feature_param(doc, *feature_id, key, value.as_deref()),
         PatchOp::RemoveFeature(id) => apply_remove_feature(doc, *id),
+        PatchOp::RenameFeature { feature_id, name } => apply_rename_feature(doc, *feature_id, name),
         PatchOp::SetFeatureSuppressed {
             feature_id,
             suppressed,
@@ -385,6 +393,34 @@ fn apply_remove_feature(doc: &mut CstDocument, id: FeatureId) -> Result<PatchOp,
         before: next_feature_id,
         feature: Box::new(old_feature),
     })
+}
+
+fn apply_rename_feature(
+    doc: &mut CstDocument,
+    feature_id: FeatureId,
+    name: &str,
+) -> Result<PatchOp, ModelError> {
+    require_editable(doc, "rename feature")?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ModelError::PatchError(
+            "feature name cannot be empty".to_string(),
+        ));
+    }
+    for item in &mut doc.items {
+        if let CstItem::Feature(f) = item
+            && f.id == feature_id
+        {
+            let old_name = f.name.clone();
+            f.name = trimmed.to_string();
+            f.rerender_header_only();
+            return Ok(PatchOp::RenameFeature {
+                feature_id,
+                name: old_name,
+            });
+        }
+    }
+    Err(ModelError::UnknownFeature(feature_id))
 }
 
 fn apply_set_feature_suppressed(
@@ -726,6 +762,45 @@ mod tests {
         let _inv2 = doc.apply_patch(&redo)?;
         assert_eq!(doc.features().len(), 1);
         assert_eq!(doc.configs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn patch_rename_feature_round_trip_and_rejects_empty_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Part\"\n",
+            "feature 1 sketch \"Base\" body=1\n",
+            "feature 2 extrude \"Pad\" body=1 deps=1 {\n",
+            "    # preserve inner comment\n",
+            "    depth = 12 mm\n",
+            "}\n",
+        );
+        let mut doc = CstDocument::parse(src)?;
+        let original = doc.to_text();
+
+        let empty_err = doc.apply_patch(&CstPatch::single(PatchOp::RenameFeature {
+            feature_id: FeatureId(2),
+            name: "   ".to_string(),
+        }));
+        assert!(empty_err.is_err());
+        assert_eq!(doc.to_text(), original);
+
+        let rename_fwd = CstPatch::single(PatchOp::RenameFeature {
+            feature_id: FeatureId(2),
+            name: "Main Boss".to_string(),
+        });
+        let rename_inv = doc.apply_patch(&rename_fwd)?;
+        assert_eq!(doc.features()[1].name, "Main Boss");
+        assert!(doc.to_text().contains("feature 2 extrude \"Main Boss\""));
+        assert!(doc.to_text().contains("# preserve inner comment"));
+
+        let _redo = doc.apply_patch(&rename_inv)?;
+        assert_eq!(doc.to_text(), original);
+        assert_eq!(doc.features()[1].name, "Pad");
         Ok(())
     }
 }

@@ -818,6 +818,10 @@ enum StoredPatchOp {
         value: Option<String>,
     },
     RemoveFeature(u64),
+    RenameFeature {
+        feature_id: u64,
+        name: String,
+    },
     SetFeatureSuppressed {
         feature_id: u64,
         suppressed: bool,
@@ -874,6 +878,10 @@ impl TryFrom<&PatchOp> for StoredPatchOp {
                 value: value.clone(),
             },
             PatchOp::RemoveFeature(id) => Self::RemoveFeature(id.0),
+            PatchOp::RenameFeature { feature_id, name } => Self::RenameFeature {
+                feature_id: feature_id.0,
+                name: name.clone(),
+            },
             PatchOp::SetFeatureSuppressed {
                 feature_id,
                 suppressed,
@@ -935,6 +943,10 @@ impl TryFrom<StoredPatchOp> for PatchOp {
                 value,
             },
             StoredPatchOp::RemoveFeature(id) => Self::RemoveFeature(FeatureId(id)),
+            StoredPatchOp::RenameFeature { feature_id, name } => Self::RenameFeature {
+                feature_id: FeatureId(feature_id),
+                name,
+            },
             StoredPatchOp::SetFeatureSuppressed {
                 feature_id,
                 suppressed,

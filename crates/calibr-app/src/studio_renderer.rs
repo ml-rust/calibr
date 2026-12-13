@@ -869,21 +869,22 @@ fn composite_synthetic_pointer(
         }
     };
 
-    // 1. Two concentric anti-aliased click-ripple rings + inner press-dot pulse beneath the arrow cursor.
+    // 1. Two concentric high-contrast click-ripple rings + inner press-dot pulse beneath the arrow cursor.
     if let Some(progress) = pointer.click_progress
         && progress.is_finite()
     {
         let t = progress.clamp(0.0, 1.0);
         let primary_radius = (4.0 + 24.0 * ease_out_cubic(t)) * s;
-        let primary_half_stroke = 1.5 * s;
+        let primary_half_stroke = 1.40 * s;
+        let primary_halo_half_stroke = 1.85 * s;
         let primary_alpha = ripple_alpha_envelope(t);
 
         let secondary = (t > 0.18)
             .then(|| {
                 let t2 = ((t - 0.18) / 0.82).clamp(0.0, 1.0);
                 let radius = (4.0 + 22.0 * ease_out_cubic(t2)) * s;
-                let half_stroke = 1.1 * s;
-                let alpha = 0.72 * ripple_alpha_envelope(t2);
+                let half_stroke = 1.15 * s;
+                let alpha = 0.78 * ripple_alpha_envelope(t2);
                 (radius, half_stroke, alpha)
             })
             .filter(|&(_, _, a)| a > 0.002);
@@ -900,7 +901,7 @@ fn composite_synthetic_pointer(
 
         let mut max_reach = 0.0_f32;
         if primary_alpha > 0.002 {
-            max_reach = max_reach.max(primary_radius + primary_half_stroke + 0.75);
+            max_reach = max_reach.max(primary_radius + primary_halo_half_stroke + 0.75);
         }
         if let Some((r2, hw2, _)) = secondary {
             max_reach = max_reach.max(r2 + hw2 + 0.75);
@@ -925,22 +926,46 @@ fn composite_synthetic_pointer(
                         let cov = (r_dot + 0.65 - dist).clamp(0.0, 1.0);
                         let a = cov * a_dot;
                         if a > 0.002 {
-                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [186, 230, 253], a);
+                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [2, 132, 199], a);
+                        }
+                        let inner_cov = (r_dot * 0.58 + 0.65 - dist).clamp(0.0, 1.0);
+                        let inner_a = inner_cov * a_dot;
+                        if inner_a > 0.002 {
+                            blend_rgba_pixel(
+                                rgba,
+                                width,
+                                px as u32,
+                                py as u32,
+                                [14, 165, 233],
+                                inner_a,
+                            );
                         }
                     }
                     if let Some((r2, hw2, a2)) = secondary {
                         let cov = (hw2 + 0.75 - (dist - r2).abs()).clamp(0.0, 1.0);
                         let a = cov * a2;
                         if a > 0.002 {
-                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [56, 189, 248], a);
+                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [2, 132, 199], a);
                         }
                     }
                     if primary_alpha > 0.002 {
-                        let cov = (primary_half_stroke + 0.75 - (dist - primary_radius).abs())
-                            .clamp(0.0, 1.0);
+                        let delta = (dist - primary_radius).abs();
+                        let halo_cov = (primary_halo_half_stroke + 0.75 - delta).clamp(0.0, 1.0);
+                        let halo_a = halo_cov * primary_alpha * 0.45;
+                        if halo_a > 0.002 {
+                            blend_rgba_pixel(
+                                rgba,
+                                width,
+                                px as u32,
+                                py as u32,
+                                [7, 89, 133],
+                                halo_a,
+                            );
+                        }
+                        let cov = (primary_half_stroke + 0.75 - delta).clamp(0.0, 1.0);
                         let a = cov * primary_alpha;
                         if a > 0.002 {
-                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [56, 189, 248], a);
+                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [14, 165, 233], a);
                         }
                     }
                 }

@@ -914,22 +914,27 @@ mod tests {
                 "topbar.doc-tabs".to_owned(),
                 "topbar.doc-new".to_owned(),
             ];
-            for group in active_tool_groups(
-                ws_state.active_profile,
-                ws_state.workspace,
-                !ws_state.mesh_bodies.is_empty(),
-            ) {
-                for tool in *group {
-                    let id = if tool.label == "Cancel" && mode == WorkspaceMode::Sketch {
-                        "tool.cancel-sketch".to_owned()
-                    } else {
-                        format!("tool.{}", ui_semantic_slug(tool.label))
-                    };
-                    wanted.push(id);
+            if mode == WorkspaceMode::Sketch && ws_state.pending_sketch_plane_pick {
+                wanted.push("tool.sketch-pick-prompt".to_owned());
+                wanted.push("tool.cancel-sketch".to_owned());
+            } else {
+                for group in active_tool_groups(
+                    ws_state.active_profile,
+                    ws_state.workspace,
+                    !ws_state.mesh_bodies.is_empty(),
+                ) {
+                    for tool in *group {
+                        let id = if tool.label == "Cancel" && mode == WorkspaceMode::Sketch {
+                            "tool.cancel-sketch".to_owned()
+                        } else {
+                            format!("tool.{}", ui_semantic_slug(tool.label))
+                        };
+                        wanted.push(id);
+                    }
                 }
-            }
-            if mode == WorkspaceMode::Sketch {
-                wanted.push("tool.region".to_owned());
+                if mode == WorkspaceMode::Sketch {
+                    wanted.push("tool.region".to_owned());
+                }
             }
             let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
             let ws_rects = inspect_rendered_dom_rects(

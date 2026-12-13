@@ -365,6 +365,16 @@ pub fn active_tool_groups(
     }
 }
 
+/// Returns `true` when the Sketch ribbon must hide draw tools and show the plane-pick prompt.
+#[must_use]
+pub const fn is_sketch_ribbon_gated(
+    in_sketch: bool,
+    pending_sketch_plane_pick: bool,
+    has_active_sketch: bool,
+) -> bool {
+    in_sketch && (pending_sketch_plane_pick || !has_active_sketch)
+}
+
 /// Returns flat ordered tool labels visible in [`ToolStrip`] for `profile` and `mode`.
 #[must_use]
 pub fn visible_tool_labels(profile: WorkspaceProfile, mode: WorkspaceMode) -> Vec<&'static str> {
@@ -372,6 +382,31 @@ pub fn visible_tool_labels(profile: WorkspaceProfile, mode: WorkspaceMode) -> Ve
         .iter()
         .flat_map(|group| group.iter().map(|spec| spec.label))
         .collect()
+}
+
+/// Returns flat ordered tool labels visible in [`ToolStrip`] for the live `state`, hiding Sketch
+/// draw tools while waiting for datum-plane or planar-face selection.
+#[must_use]
+pub fn visible_tool_labels_for_state(state: &StudioState) -> Vec<&'static str> {
+    if is_sketch_ribbon_gated(
+        state.in_sketch_session(),
+        state.pending_sketch_plane_pick,
+        state.active_sketch.is_some(),
+    ) {
+        return vec!["Cancel"];
+    }
+    let mut labels: Vec<&'static str> = active_tool_groups(
+        state.active_profile,
+        state.workspace,
+        !state.mesh_bodies.is_empty(),
+    )
+    .iter()
+    .flat_map(|group| group.iter().map(|spec| spec.label))
+    .collect();
+    if state.in_sketch_session() {
+        labels.push("Region");
+    }
+    labels
 }
 
 const EXTRA_COMPAT_TOOLS: &[ToolSpec] = &[
@@ -1233,16 +1268,66 @@ pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
-    let (workspace, in_sketch, active_profile, active_tool, has_mesh_bodies) = {
+    let (
+        workspace,
+        in_sketch,
+        pending_plane_pick,
+        has_active_sketch,
+        active_profile,
+        active_tool,
+        has_mesh_bodies,
+    ) = {
         let app = state.read();
         (
             app.workspace,
             app.in_sketch_session(),
+            app.pending_sketch_plane_pick,
+            app.active_sketch.is_some(),
             app.active_profile,
             app.active_tool,
             !app.mesh_bodies.is_empty(),
         )
     };
+
+    if is_sketch_ribbon_gated(in_sketch, pending_plane_pick, has_active_sketch) {
+        return rsx! {
+            div { class: "tool-strip sketch-ribbon sketch-pick-gated",
+                span {
+                    id: "tool.sketch-pick-prompt",
+                    class: "sketch-pick-prompt",
+                    onmounted: move |evt| {
+                        register_mounted_node(
+                            mounted_nodes,
+                            state,
+                            "tool.sketch-pick-prompt".to_owned(),
+                            evt.data(),
+                        );
+                    },
+                    "Select a datum plane or planar face to sketch on"
+                }
+                button {
+                    key: "Cancel",
+                    id: "tool.cancel-sketch",
+                    class: "tool-btn tool-cancel-sketch",
+                    onmounted: move |evt| {
+                        register_mounted_node(
+                            mounted_nodes,
+                            state,
+                            "tool.cancel-sketch".to_owned(),
+                            evt.data(),
+                        );
+                    },
+                    onclick: move |_| {
+                        let mut app = state.write();
+                        let _ = app.sketch_finish(true);
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                    span { class: "tool-glyph-cancel", "×" }
+                    span { "Cancel" }
+                }
+            }
+        };
+    }
 
     let groups = active_tool_groups(active_profile, workspace, has_mesh_bodies);
     let strip_cls = if in_sketch {
@@ -1353,8 +1438,10 @@ pub fn ToolStrip() -> Element {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{tools_for_profile_and_workspace, visible_tool_labels};
-    use crate::state::{WorkspaceMode, WorkspaceProfile};
+    use super::{
+        tools_for_profile_and_workspace, visible_tool_labels, visible_tool_labels_for_state,
+    };
+    use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 
     #[test]
     fn switching_workspace_profile_filters_tool_strip_across_all_five_profiles() {
@@ -1447,5 +1534,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sketch_ribbon_hides_draw_tools_while_pending_plane_pick_and_restores_on_sketch_start()
+    -> Result<(), crate::error::AppError> {
+        let mut state = StudioState::blank();
+        state.enter_sketch_session();
+        assert!(state.pending_sketch_plane_pick);
+
+        let gated_labels = visible_tool_labels_for_state(&state);
+        assert_eq!(gated_labels, vec!["Cancel"]);
+        for hidden in [
+            "Finish Sketch",
+            "Line",
+            "Arc",
+            "Circle",
+            "Rect",
+            "Spline",
+            "Constraint",
+            "Dimension",
+            "Region",
+        ] {
+            assert!(
+                !gated_labels.contains(&hidden),
+                "tool '{hidden}' must be hidden while pending_sketch_plane_pick is true"
+            );
+        }
+
+        state.sketch_start_with_offset(Some("xy"), Some(0.0), None)?;
+        assert!(!state.pending_sketch_plane_pick);
+        assert!(state.active_sketch.is_some());
+
+        let active_labels = visible_tool_labels_for_state(&state);
+        for shown in [
+            "Finish Sketch",
+            "Cancel",
+            "Line",
+            "Arc",
+            "Circle",
+            "Rect",
+            "Spline",
+            "Constraint",
+            "Dimension",
+            "Region",
+        ] {
+            assert!(
+                active_labels.contains(&shown),
+                "tool '{shown}' must appear after SketchStart"
+            );
+        }
+        Ok(())
     }
 }

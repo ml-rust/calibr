@@ -2170,3 +2170,174 @@ fn drafting_bar_hides_during_datum_picker_and_front_face_beats_datum_quad() -> R
     );
     Ok(())
 }
+
+#[test]
+fn positive_quadrant_datum_plane_picking_rejects_negative_and_hits_positive() -> Result<(), AppError>
+{
+    let mut state = StudioState::blank();
+    state.set_viewport_size(1000, 700);
+    state.enter_sketch_session();
+    assert!(state.pending_sketch_plane_pick);
+
+    let s = StudioState::datum_plane_extent_for_scene(&state.scene);
+    assert!(
+        (16.0..=32.0).contains(&s),
+        "empty-scene datum extent must stay in [16, 32], got {s}"
+    );
+
+    // Top view looking down at XY: positive quadrant hits, negative quadrants return None.
+    state.snap_view(calibr::view::StandardView::Top);
+    let hit_xy = state
+        .scene
+        .camera
+        .project_point([s * 0.5, s * 0.5, 0.0], 1000, 700)
+        .ok_or_else(|| AppError::Render("failed to project positive XY".to_owned()))?;
+    assert_eq!(
+        state.pick_datum_plane_at(f64::from(hit_xy[0]), f64::from(hit_xy[1])),
+        Some("xy")
+    );
+    for neg in [
+        [-5.0, -5.0, 0.0],
+        [-5.0, s * 0.5, 0.0],
+        [s * 0.5, -5.0, 0.0],
+    ] {
+        let p = state
+            .scene
+            .camera
+            .project_point(neg, 1000, 700)
+            .ok_or_else(|| AppError::Render("failed to project negative XY".to_owned()))?;
+        assert_eq!(
+            state.pick_datum_plane_at(f64::from(p[0]), f64::from(p[1])),
+            None,
+            "negative XY quadrant {neg:?} must not hit"
+        );
+    }
+
+    // Front view looking at XZ: positive quadrant hits, negative quadrants return None.
+    state.snap_view(calibr::view::StandardView::Front);
+    let hit_xz = state
+        .scene
+        .camera
+        .project_point([s * 0.5, 0.0, s * 0.5], 1000, 700)
+        .ok_or_else(|| AppError::Render("failed to project positive XZ".to_owned()))?;
+    assert_eq!(
+        state.pick_datum_plane_at(f64::from(hit_xz[0]), f64::from(hit_xz[1])),
+        Some("xz")
+    );
+    for neg in [[-5.0, 0.0, s * 0.5], [s * 0.5, 0.0, -5.0]] {
+        let p = state
+            .scene
+            .camera
+            .project_point(neg, 1000, 700)
+            .ok_or_else(|| AppError::Render("failed to project negative XZ".to_owned()))?;
+        assert_eq!(
+            state.pick_datum_plane_at(f64::from(p[0]), f64::from(p[1])),
+            None,
+            "negative XZ quadrant {neg:?} must not hit"
+        );
+    }
+
+    // Right view looking at YZ: positive quadrant hits, negative quadrants return None.
+    state.snap_view(calibr::view::StandardView::Right);
+    let hit_yz = state
+        .scene
+        .camera
+        .project_point([0.0, s * 0.5, s * 0.5], 1000, 700)
+        .ok_or_else(|| AppError::Render("failed to project positive YZ".to_owned()))?;
+    assert_eq!(
+        state.pick_datum_plane_at(f64::from(hit_yz[0]), f64::from(hit_yz[1])),
+        Some("yz")
+    );
+    for neg in [[0.0, -5.0, s * 0.5], [0.0, s * 0.5, -5.0]] {
+        let p = state
+            .scene
+            .camera
+            .project_point(neg, 1000, 700)
+            .ok_or_else(|| AppError::Render("failed to project negative YZ".to_owned()))?;
+        assert_eq!(
+            state.pick_datum_plane_at(f64::from(p[0]), f64::from(p[1])),
+            None,
+            "negative YZ quadrant {neg:?} must not hit"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sketch_finish_centers_camera_on_sketch_centroid_and_bounds_large_scene() -> Result<(), AppError>
+{
+    use calibr::view::ProjectionMode;
+    use calibr_axp::StudioAction;
+
+    // 1. Empty scene: finishing a sketch frames its 3D centroid dead-center in isometric perspective.
+    let mut empty_st = StudioState::blank();
+    empty_st.set_viewport_size(1200, 800);
+    empty_st.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: Some(0.0),
+        body_id: None,
+        face_index: None,
+    })?;
+    empty_st.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [20.0, 10.0],
+        max: [60.0, 30.0],
+    })?;
+    let _ = empty_st.sketch_finish(false)?;
+    assert_eq!(
+        empty_st.scene.camera.projection,
+        ProjectionMode::Perspective
+    );
+    assert!((empty_st.scene.camera.target[0] - 40.0).abs() < 1e-6);
+    assert!((empty_st.scene.camera.target[1] - 20.0).abs() < 1e-6);
+    assert!(empty_st.scene.camera.target[2].abs() < 1e-6);
+
+    // 2. Large assembly scene: finishing a small local sketch keeps focus near sketch instead of zooming way out.
+    let mut big_st = StudioState::blank();
+    big_st.set_viewport_size(1200, 800);
+    let cst = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"LargeBlock\"\nfeature 1 box \"LargeBlock\" body=1 {\n    width = 600 mm\n    depth = 600 mm\n    height = 600 mm\n}\n";
+    let _ = big_st.dispatch_action(&StudioAction::DocApplyCst {
+        cst_source: cst.to_owned(),
+    })?;
+    let (_, scene_max) = big_st
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing large scene bbox".to_owned()))?;
+    assert!(scene_max[0] > 100.0);
+
+    big_st.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: Some(50.0),
+        body_id: None,
+        face_index: None,
+    })?;
+    big_st.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [10.0, 20.0],
+        max: [20.0, 30.0],
+    })?;
+    let _ = big_st.sketch_finish(false)?;
+    assert_eq!(big_st.scene.camera.projection, ProjectionMode::Perspective);
+    assert!((big_st.scene.camera.target[0] - 15.0).abs() < 1e-6);
+    assert!((big_st.scene.camera.target[1] - 25.0).abs() < 1e-6);
+    assert!((big_st.scene.camera.target[2] - 50.0).abs() < 1e-6);
+
+    let dx = big_st.scene.camera.eye[0] - big_st.scene.camera.target[0];
+    let dy = big_st.scene.camera.eye[1] - big_st.scene.camera.target[1];
+    let dz = big_st.scene.camera.eye[2] - big_st.scene.camera.target[2];
+    let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+
+    let mut full_cam = big_st.scene.camera;
+    let (bmin, bmax) = big_st
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing scene bbox".to_owned()))?;
+    full_cam.fit_bounds(bmin, bmax, 1200.0 / 800.0);
+    let full_dist = ((full_cam.eye[0] - full_cam.target[0]).powi(2)
+        + (full_cam.eye[1] - full_cam.target[1]).powi(2)
+        + (full_cam.eye[2] - full_cam.target[2]).powi(2))
+    .sqrt();
+    assert!(
+        cam_dist < full_dist * 0.25,
+        "expected local sketch camera distance {cam_dist:.1} to stay bounded vs full scene {full_dist:.1}"
+    );
+    Ok(())
+}

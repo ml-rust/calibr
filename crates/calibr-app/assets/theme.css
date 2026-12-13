@@ -4263,6 +4263,18 @@
   font-size: 1.1rem;
 }
 
+.tool-strip.sketch-pick-gated {
+  gap: 8px;
+  padding: 0 10px;
+}
+
+.sketch-pick-prompt {
+  font-size: 1.2rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .tool-strip.sketch-ribbon .popover-select-trigger.compact {
   padding: 0 5px;
   gap: 3px;

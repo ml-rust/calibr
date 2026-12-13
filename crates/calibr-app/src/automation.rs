@@ -13,7 +13,7 @@ use calibr_axp::{
     build_loopback_router,
 };
 
-use crate::components::tool_strip::active_tool_groups;
+use crate::components::tool_strip::{active_tool_groups, is_sketch_ribbon_gated};
 use crate::error::AppError;
 use crate::state::{
     CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, StudioState,
@@ -369,47 +369,83 @@ pub fn compute_ui_tree(
     // 3b. Row 2 visible context-sensitive toolbar buttons (`tool.<slug>`)
     if in_workspace && !state.zen_mode {
         let in_sketch = state.in_sketch_session();
-        let groups = active_tool_groups(
-            state.active_profile,
-            state.workspace,
-            !state.mesh_bodies.is_empty(),
-        );
         let row2_y = row1_h + 4.0;
         let btn_h = (row2_h - 8.0).max(16.0);
-        let mut cursor_x = 12.0_f32;
-        for (g_idx, group) in groups.iter().enumerate() {
-            if g_idx > 0 {
-                cursor_x += 12.0;
-            }
-            for tool in *group {
-                let btn_w =
-                    (34.0 + (tool.label.len() as f32) * 6.8 + if tool.flyout { 12.0 } else { 0.0 })
-                        .max(48.0);
-                let tool_id = if tool.label == "Cancel" && in_sketch {
-                    "tool.cancel-sketch".to_owned()
-                } else {
-                    format!("tool.{}", ui_semantic_slug(tool.label))
-                };
-                let rect_physical = resolve_rect(&tool_id, cursor_x, row2_y, btn_w, btn_h);
-                elements.push(UiElementRect {
-                    id: tool_id,
-                    role: "button".to_owned(),
-                    enabled: true,
-                    visible: true,
-                    rect_physical,
-                });
-                cursor_x += btn_w + 4.0;
-            }
-        }
-        if in_sketch {
-            let region_w = 68.0_f32;
+        if is_sketch_ribbon_gated(
+            in_sketch,
+            state.pending_sketch_plane_pick,
+            state.active_sketch.is_some(),
+        ) {
+            let prompt_w = 290.0_f32;
+            let cancel_w = 72.0_f32;
             elements.push(UiElementRect {
-                id: "tool.region".to_owned(),
-                role: "combobox".to_owned(),
+                id: "tool.sketch-pick-prompt".to_owned(),
+                role: "text".to_owned(),
                 enabled: true,
                 visible: true,
-                rect_physical: resolve_rect("tool.region", cursor_x, row2_y, region_w, btn_h),
+                rect_physical: resolve_rect(
+                    "tool.sketch-pick-prompt",
+                    12.0,
+                    row2_y,
+                    prompt_w,
+                    btn_h,
+                ),
             });
+            elements.push(UiElementRect {
+                id: "tool.cancel-sketch".to_owned(),
+                role: "button".to_owned(),
+                enabled: true,
+                visible: true,
+                rect_physical: resolve_rect(
+                    "tool.cancel-sketch",
+                    12.0 + prompt_w + 8.0,
+                    row2_y,
+                    cancel_w,
+                    btn_h,
+                ),
+            });
+        } else {
+            let groups = active_tool_groups(
+                state.active_profile,
+                state.workspace,
+                !state.mesh_bodies.is_empty(),
+            );
+            let mut cursor_x = 12.0_f32;
+            for (g_idx, group) in groups.iter().enumerate() {
+                if g_idx > 0 {
+                    cursor_x += 12.0;
+                }
+                for tool in *group {
+                    let btn_w = (34.0
+                        + (tool.label.len() as f32) * 6.8
+                        + if tool.flyout { 12.0 } else { 0.0 })
+                    .max(48.0);
+                    let tool_id = if tool.label == "Cancel" && in_sketch {
+                        "tool.cancel-sketch".to_owned()
+                    } else {
+                        format!("tool.{}", ui_semantic_slug(tool.label))
+                    };
+                    let rect_physical = resolve_rect(&tool_id, cursor_x, row2_y, btn_w, btn_h);
+                    elements.push(UiElementRect {
+                        id: tool_id,
+                        role: "button".to_owned(),
+                        enabled: true,
+                        visible: true,
+                        rect_physical,
+                    });
+                    cursor_x += btn_w + 4.0;
+                }
+            }
+            if in_sketch {
+                let region_w = 68.0_f32;
+                elements.push(UiElementRect {
+                    id: "tool.region".to_owned(),
+                    role: "combobox".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    rect_physical: resolve_rect("tool.region", cursor_x, row2_y, region_w, btn_h),
+                });
+            }
         }
     }
 
@@ -754,6 +790,7 @@ mod tests {
 
         let mut state = StudioState::blank();
         state.set_workspace(WorkspaceMode::Sketch);
+        let _ = state.sketch_start_with_offset(Some("xy"), Some(0.0), None);
         state.open_feature_builder(crate::state::FeatureBuilderKind::Extrude);
 
         let tree = compute_ui_tree(&state, (0, 0), (1440, 900), 1.0);

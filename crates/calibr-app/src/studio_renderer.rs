@@ -662,7 +662,8 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
         | (u16::from(state.import_in_progress) << 11)
         | (u16::from(state.wal_recovery_available) << 12)
         | (u16::from(state.pending_sketch_plane_pick) << 13)
-        | (u16::from(state.scene.drawing_sheet.is_some()) << 14);
+        | (u16::from(state.scene.drawing_sheet.is_some()) << 14)
+        | (u16::from(state.active_sketch.is_some()) << 15);
     dom_h.update(&dom_flags.to_le_bytes());
     dom_h.update(&state.sketch_plane_offset_mm.to_bits().to_le_bytes());
 
@@ -1445,6 +1446,9 @@ mod tests {
         // Contextual Sketch ribbon must fit with zero right-edge clipping at 1024x768@1.0 and 2560x1440@2.0.
         let mut sketch_state = StudioState::blank();
         sketch_state.enter_sketch_session();
+        sketch_state
+            .sketch_start_with_offset(Some("xy"), None, None)
+            .map_err(|e| e.to_string())?;
         for (w, h, scale) in [(1024_u32, 768_u32, 1.0_f32), (1280_u32, 720_u32, 2.0_f32)] {
             let renderer = PersistentStudioRenderer::new(&sketch_state, w, h, scale)?;
             let phys_w = (w as f32) * scale;
@@ -1797,10 +1801,40 @@ mod tests {
             "sketch.pick_plane.yz",
             "sketch.pick_plane.offset",
             "sketch.pick_plane.cancel",
+            "tool.sketch-pick-prompt",
+            "tool.cancel-sketch",
         ] {
             assert!(
                 datum_renderer.element_rect_physical(sem_id).is_some(),
                 "missing datum-plane picker element '{sem_id}'"
+            );
+        }
+        for hidden_id in [
+            "tool.finish-sketch",
+            "tool.line",
+            "tool.rect",
+            "tool.region",
+        ] {
+            assert!(
+                datum_renderer.element_rect_physical(hidden_id).is_none(),
+                "gated sketch ribbon must hide '{hidden_id}' while pending_sketch_plane_pick is true"
+            );
+        }
+        datum_state
+            .sketch_start_with_offset(Some("xy"), None, None)
+            .map_err(|e| e.to_string())?;
+        let active_sketch_renderer = PersistentStudioRenderer::new(&datum_state, 1280, 720, 1.0)?;
+        for active_id in [
+            "tool.finish-sketch",
+            "tool.cancel-sketch",
+            "tool.line",
+            "tool.region",
+        ] {
+            assert!(
+                active_sketch_renderer
+                    .element_rect_physical(active_id)
+                    .is_some(),
+                "expected '{active_id}' after SketchStart"
             );
         }
         Ok(())

@@ -139,15 +139,25 @@ impl StudioState {
     // Sketch & Drafting2D Workspace Actions
     // -------------------------------------------------------------------------
 
-    /// Returns the world-space half-extent of the 3D datum-plane triad quads for `scene`.
+    /// Returns the world-space positive-quadrant extent `[0..s]` of the 3D datum-plane triad
+    /// quads for `scene`.
     #[must_use]
     pub(crate) fn datum_plane_extent_for_scene(scene: &CadScene) -> f64 {
-        scene.bounding_box().map_or(36.0, |(bmin, bmax)| {
-            let span = (bmax[0] - bmin[0])
-                .max(bmax[1] - bmin[1])
-                .max(bmax[2] - bmin[2]);
-            (span * 0.45).clamp(24.0, 90.0)
-        })
+        scene.bounding_box().map_or_else(
+            || {
+                let dx = scene.camera.eye[0] - scene.camera.target[0];
+                let dy = scene.camera.eye[1] - scene.camera.target[1];
+                let dz = scene.camera.eye[2] - scene.camera.target[2];
+                let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                (cam_dist * 0.22).clamp(16.0, 32.0)
+            },
+            |(bmin, bmax)| {
+                let span = (bmax[0] - bmin[0])
+                    .max(bmax[1] - bmin[1])
+                    .max(bmax[2] - bmin[2]);
+                (span * 0.22).clamp(14.0, 30.0)
+            },
+        )
     }
 
     pub(super) fn ensure_active_sketch(&mut self) -> &mut Sketch2d {
@@ -244,8 +254,11 @@ impl StudioState {
                 ray_origin[1] + ray_dir[1] * t,
                 ray_origin[2] + ray_dir[2] * t,
             ];
-            if hit[cand.u_idx].abs() <= extent
-                && hit[cand.v_idx].abs() <= extent
+            const ORIGIN_EPS: f64 = 1e-6;
+            let u = hit[cand.u_idx];
+            let v = hit[cand.v_idx];
+            if (-ORIGIN_EPS..=extent).contains(&u)
+                && (-ORIGIN_EPS..=extent).contains(&v)
                 && best.is_none_or(|(best_t, _)| t < best_t)
             {
                 best = Some((t, cand.slug));
@@ -1369,7 +1382,7 @@ impl StudioState {
             self.toast = Some((false, "Sketch discarded".to_owned()));
             return Ok(0);
         }
-        let profile_count = {
+        let (profile_count, sketch_bbox) = {
             let Some((sketch, _)) = &mut self.active_sketch else {
                 return Err(AppError::Sketch(SketchError::InvalidOperation(
                     "no active sketch to finish".to_owned(),
@@ -1384,7 +1397,9 @@ impl StudioState {
                     &SketchSolverConfig::default(),
                 )?;
             }
-            extract_profiles(sketch).map_or(0, |p| p.len())
+            let count = extract_profiles(sketch).map_or(0, |p| p.len());
+            let bbox = sketch_world_bounds(sketch);
+            (count, bbox)
         };
         self.active_tool = None;
         self.sketch_draw_anchor = None;
@@ -1392,7 +1407,7 @@ impl StudioState {
         self.sketch_scribble_points.clear();
         self.refresh_sketch_dof();
         self.workspace = next_ws;
-        self.restore_3d_camera();
+        self.frame_finished_sketch_camera(sketch_bbox);
         self.sync_active_tab_metadata();
         self.toast = Some((
             false,
@@ -1400,6 +1415,127 @@ impl StudioState {
         ));
         Ok(profile_count)
     }
+}
+
+/// Computes the 3D world-space axis-aligned bounding box of all points and segments in `sketch`.
+fn sketch_world_bounds(sketch: &Sketch2d) -> Option<([f64; 3], [f64; 3])> {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+
+    let mut include_uv = |uv: [f64; 2]| {
+        if !uv[0].is_finite() || !uv[1].is_finite() {
+            return;
+        }
+        let p = sketch.plane.lift_point(uv);
+        if p.iter().all(|v| v.is_finite()) {
+            any = true;
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+    };
+
+    for pt in sketch.points.values() {
+        include_uv(pt.xy);
+    }
+
+    for seg in sketch.segments.values() {
+        match &seg.kind {
+            SketchSegmentKind::Line { start, end } => {
+                include_uv(*start);
+                include_uv(*end);
+            }
+            SketchSegmentKind::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let steps = 16;
+                for i in 0..=steps {
+                    let ang = start_angle + sweep * (i as f64) / (steps as f64);
+                    include_uv([
+                        center[0] + radius * ang.cos(),
+                        center[1] + radius * ang.sin(),
+                    ]);
+                }
+            }
+            SketchSegmentKind::Circle { center, radius } => {
+                let steps = 16;
+                for i in 0..steps {
+                    let ang = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                    include_uv([
+                        center[0] + radius * ang.cos(),
+                        center[1] + radius * ang.sin(),
+                    ]);
+                }
+            }
+            SketchSegmentKind::Nurbs(nc) => {
+                let (t0, t1) = nc.domain();
+                let steps = 16;
+                for i in 0..=steps {
+                    let t = t0 + (t1 - t0) * (i as f64) / (steps as f64);
+                    if let Ok(pt) = nc.eval(t) {
+                        include_uv(pt);
+                    }
+                }
+            }
+            SketchSegmentKind::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                let maj = [major_end[0] - center[0], major_end[1] - center[1]];
+                let maj_len = maj[0].hypot(maj[1]);
+                if maj_len > 1e-12 {
+                    let min_dir = [-maj[1] / maj_len, maj[0] / maj_len];
+                    let steps = 16;
+                    for i in 0..steps {
+                        let ang = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                        let (s, c) = ang.sin_cos();
+                        include_uv([
+                            center[0] + c * maj[0] + s * minor_radius * min_dir[0],
+                            center[1] + c * maj[1] + s * minor_radius * min_dir[1],
+                        ]);
+                    }
+                } else {
+                    include_uv(*center);
+                }
+            }
+            SketchSegmentKind::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let steps = 8;
+                for c in [*center_a, *center_b] {
+                    for i in 0..steps {
+                        let ang = std::f64::consts::TAU * (i as f64) / (steps as f64);
+                        include_uv([c[0] + radius * ang.cos(), c[1] + radius * ang.sin()]);
+                    }
+                }
+            }
+            SketchSegmentKind::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                let count = (*sides).max(3);
+                for i in 0..count {
+                    let ang = rotation + std::f64::consts::TAU * f64::from(i) / f64::from(count);
+                    include_uv([
+                        center[0] + radius * ang.cos(),
+                        center[1] + radius * ang.sin(),
+                    ]);
+                }
+            }
+        }
+    }
+
+    any.then_some((bmin, bmax))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

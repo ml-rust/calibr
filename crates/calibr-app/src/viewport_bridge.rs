@@ -657,39 +657,42 @@ fn datum_plane_specs(snap: &ViewportSnapshot) -> [DatumPlaneSpec; 3] {
     } else {
         0.0
     };
+    let has_bodies = !snap.scene.bodies.is_empty();
+    let edge_alpha = if has_bodies { 0.50 } else { 0.92 };
+    let fill_alpha = if has_bodies { 0.06 } else { 0.14 };
     let (xy_col, xz_col, yz_col) = match snap.theme {
         ThemeMode::Light => (
-            [0.10, 0.42, 0.88, 0.92],
-            [0.06, 0.58, 0.32, 0.92],
-            [0.80, 0.16, 0.16, 0.92],
+            [0.10, 0.42, 0.88, edge_alpha],
+            [0.06, 0.58, 0.32, edge_alpha],
+            [0.80, 0.16, 0.16, edge_alpha],
         ),
         ThemeMode::Dark => (
-            [0.32, 0.64, 1.0, 0.92],
-            [0.24, 0.84, 0.50, 0.92],
-            [0.96, 0.36, 0.36, 0.92],
+            [0.32, 0.64, 1.0, edge_alpha],
+            [0.24, 0.84, 0.50, edge_alpha],
+            [0.96, 0.36, 0.36, edge_alpha],
         ),
     };
     [
         DatumPlaneSpec {
             label: "XY",
-            corners: [[-s, -s, off], [s, -s, off], [s, s, off], [-s, s, off]],
-            label_pos: [s * 0.72, -s * 0.72, off],
+            corners: [[0.0, 0.0, off], [s, 0.0, off], [s, s, off], [0.0, s, off]],
+            label_pos: [s * 0.72, s * 0.72, off],
             edge_color: xy_col,
-            fill_color: [xy_col[0], xy_col[1], xy_col[2], 0.14],
+            fill_color: [xy_col[0], xy_col[1], xy_col[2], fill_alpha],
         },
         DatumPlaneSpec {
             label: "XZ",
-            corners: [[-s, off, -s], [s, off, -s], [s, off, s], [-s, off, s]],
-            label_pos: [s * 0.72, off, s * 0.72],
+            corners: [[0.0, off, 0.0], [s, off, 0.0], [s, off, s], [0.0, off, s]],
+            label_pos: [s * 0.72, off, s * 0.25],
             edge_color: xz_col,
-            fill_color: [xz_col[0], xz_col[1], xz_col[2], 0.14],
+            fill_color: [xz_col[0], xz_col[1], xz_col[2], fill_alpha],
         },
         DatumPlaneSpec {
             label: "YZ",
-            corners: [[off, -s, -s], [off, s, -s], [off, s, s], [off, -s, s]],
-            label_pos: [off, s * 0.72, s * 0.72],
+            corners: [[off, 0.0, 0.0], [off, s, 0.0], [off, s, s], [off, 0.0, s]],
+            label_pos: [off, s * 0.25, s * 0.72],
             edge_color: yz_col,
-            fill_color: [yz_col[0], yz_col[1], yz_col[2], 0.14],
+            fill_color: [yz_col[0], yz_col[1], yz_col[2], fill_alpha],
         },
     ]
 }
@@ -1694,6 +1697,45 @@ mod tests {
         assert!(has_new_amber(&base_rgba, &rect_rgba));
         assert_ne!(base_rgba, rect_rgba);
         assert_ne!(line_rgba, rect_rgba);
+        Ok(())
+    }
+
+    #[test]
+    fn datum_plane_specs_are_positive_quadrant_and_subordinated_with_bodies()
+    -> Result<(), crate::error::AppError> {
+        let mut empty_st = StudioState::blank();
+        empty_st.enter_sketch_session();
+        let empty_snap = ViewportSnapshot::from_state(&empty_st);
+        let empty_specs = datum_plane_specs(&empty_snap);
+        for spec in &empty_specs {
+            for corner in spec.corners {
+                assert!(
+                    corner.iter().all(|&v| v >= 0.0),
+                    "datum corner {corner:?} on {} must stay in positive quadrant",
+                    spec.label
+                );
+            }
+            assert!(
+                spec.label_pos.iter().all(|&v| v >= 0.0),
+                "datum label_pos {:?} on {} must stay in positive quadrant",
+                spec.label_pos,
+                spec.label
+            );
+        }
+
+        let mut body_st = StudioState::blank();
+        body_st.open_sample("mounting-bracket")?;
+        body_st.enter_sketch_session();
+        let body_snap = ViewportSnapshot::from_state(&body_st);
+        let body_specs = datum_plane_specs(&body_snap);
+        assert!(
+            body_specs[0].edge_color[3] < empty_specs[0].edge_color[3],
+            "expected lower datum edge alpha when bodies exist"
+        );
+        assert!(
+            body_specs[0].fill_color[3] < empty_specs[0].fill_color[3],
+            "expected lower datum fill alpha when bodies exist"
+        );
         Ok(())
     }
 }

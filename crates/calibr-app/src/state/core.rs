@@ -252,6 +252,51 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
+    /// Frames a finished 2D sketch in 3/4 isometric perspective, keeping local focus on the
+    /// sketch even inside large multi-body scenes, or falls back to [`Self::restore_3d_camera`]
+    /// when the sketch has no finite geometry bounds.
+    pub(super) fn frame_finished_sketch_camera(
+        &mut self,
+        sketch_bbox: Option<([f64; 3], [f64; 3])>,
+    ) {
+        let Some((smin, smax)) = sketch_bbox else {
+            self.restore_3d_camera();
+            return;
+        };
+        let center = [
+            0.5 * (smin[0] + smax[0]),
+            0.5 * (smin[1] + smax[1]),
+            0.5 * (smin[2] + smax[2]),
+        ];
+        let sext = [smax[0] - smin[0], smax[1] - smin[1], smax[2] - smin[2]];
+        let sketch_r = 0.5 * (sext[0] * sext[0] + sext[1] * sext[1] + sext[2] * sext[2]).sqrt();
+        if !center.iter().all(|v| v.is_finite()) || !sketch_r.is_finite() {
+            self.restore_3d_camera();
+            return;
+        }
+
+        self.snap_view(StandardView::Isometric);
+        self.scene.camera.projection = ProjectionMode::Perspective;
+
+        let radius = if let Some((bmin, bmax)) = self.scene.bounding_box() {
+            let bext = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+            let scene_r = 0.5 * (bext[0] * bext[0] + bext[1] * bext[1] + bext[2] * bext[2]).sqrt();
+            sketch_r
+                .mul_add(2.2, 0.0)
+                .max(scene_r.min(sketch_r * 3.5))
+                .max(20.0)
+        } else {
+            (sketch_r * 1.45).max(15.0)
+        };
+        let half = radius / 3.0_f64.sqrt();
+        let fit_min = [center[0] - half, center[1] - half, center[2] - half];
+        let fit_max = [center[0] + half, center[1] + half, center[2] + half];
+        let aspect =
+            f64::from(self.viewport_size.0.max(1)) / f64::from(self.viewport_size.1.max(1));
+        self.scene.camera.fit_bounds(fit_min, fit_max, aspect);
+        self.bump_scene_revision();
+    }
+
     /// Frames a comfortable centered top-down orthographic view for a blank 2D sketch canvas.
     pub(super) fn frame_blank_sketch_camera(&mut self) {
         self.scene.camera.projection = ProjectionMode::Orthographic;

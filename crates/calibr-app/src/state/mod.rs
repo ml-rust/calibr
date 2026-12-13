@@ -58,7 +58,8 @@ pub use part_types::{
 };
 pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{
-    SimCollectorTarget, SimLoadDirection, SimLoadKind, SimSetupState, SimStudyKind,
+    MaterialCatalogEntry, MaterialLibraryModalState, SimCollectorTarget, SimLoadDirection,
+    SimLoadKind, SimSetupState, SimStudyKind,
 };
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;

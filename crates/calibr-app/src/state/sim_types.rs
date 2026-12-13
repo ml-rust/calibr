@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use calibr::sim::{ElementOrder, HAdaptiveStep, StaticFeaResult, StressProbeResult, TetMesh};
 use calibr::view::FeaPlotMode;
-use matlr::{ElasticLaw, FailureCriterion, MaterialRegistry, SolidMaterial};
+use matlr::{ElasticLaw, FailureCriterion, MaterialCategory, MaterialRegistry, SolidMaterial};
 use serde::{Deserialize, Serialize};
 
 /// Cached physical mass and volume properties for the current `geometry_revision`.
@@ -274,6 +274,89 @@ impl SimLoadDirection {
     }
 }
 
+/// Transient modal state for the 2-pane Material Library picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterialLibraryModalState {
+    /// Whether the 2-pane Material Library modal is open.
+    pub open: bool,
+    /// Active category filter slug (`"all"`, `"metals"`, `"polymers"`, `"composites"`, `"other"`).
+    pub category: String,
+    /// Case-insensitive substring query filtering material names and slugs.
+    pub search: String,
+    /// Currently highlighted/previewed `matlr` material slug in the modal.
+    pub preview_slug: String,
+}
+
+impl Default for MaterialLibraryModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            category: "all".to_owned(),
+            search: String::new(),
+            preview_slug: String::new(),
+        }
+    }
+}
+
+/// Structured engineering material entry populated from `matlr::MaterialRegistry::with_builtin_presets()`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialCatalogEntry {
+    /// Canonical `matlr` slug (for example `"al_6061_t6"`).
+    pub slug: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// UI category filter slug (`"metals"`, `"polymers"`, `"composites"`, `"other"`).
+    pub category_group: &'static str,
+    /// Human-readable category label (`"Metals"`, `"Polymers"`, `"Composites"`, `"Other"`).
+    pub category_label: &'static str,
+    /// Young's modulus in MPa (`> 0`).
+    pub youngs_modulus_mpa: f64,
+    /// Poisson's ratio in `(0.0, 0.5)`.
+    pub poissons_ratio: f64,
+    /// Material yield or tensile strength in MPa (`> 0`).
+    pub yield_mpa: f64,
+    /// Mass density in `kg/m^3`.
+    pub density_kg_m3: f64,
+    /// Thermal conductivity in `W/(m*K)`.
+    pub thermal_conductivity_w_mk: f64,
+    /// Linear coefficient of thermal expansion in `1/K`.
+    pub cte_per_k: f64,
+}
+
+fn map_matlr_category(category: MaterialCategory) -> (&'static str, &'static str) {
+    match category {
+        MaterialCategory::Metal => ("metals", "Metals"),
+        MaterialCategory::PolymerAdditive | MaterialCategory::Elastomer => ("polymers", "Polymers"),
+        MaterialCategory::Composite => ("composites", "Composites"),
+        MaterialCategory::AecBim | MaterialCategory::Ceramic | MaterialCategory::Other => {
+            ("other", "Other")
+        }
+    }
+}
+
+fn matlr_elastic_and_yield(mat: &SolidMaterial) -> (f64, f64, f64, SimStudyKind) {
+    let (e_mpa, nu) = match mat.elastic {
+        ElasticLaw::Isotropic { e_pa, nu } => ((e_pa / 1e6).max(1.0), nu.clamp(0.01, 0.49)),
+        ElasticLaw::Orthotropic { ex_pa, nu_xy, .. } => {
+            ((ex_pa / 1e6).max(1.0), nu_xy.clamp(0.01, 0.49))
+        }
+    };
+    let yield_mpa = match mat.failure {
+        Some(FailureCriterion::VonMises {
+            yield_strength_pa, ..
+        }) => (yield_strength_pa / 1e6).max(1.0),
+        Some(FailureCriterion::TsaiWu { xt_pa, .. })
+        | Some(FailureCriterion::Hashin { xt_pa, .. }) => (xt_pa / 1e6).max(1.0),
+        _ => (e_mpa * 0.004).max(10.0),
+    };
+    let study_kind = if matches!(mat.elastic, ElasticLaw::Orthotropic { .. }) {
+        SimStudyKind::Orthotropic
+    } else {
+        SimStudyKind::Static
+    };
+    (e_mpa, nu, yield_mpa, study_kind)
+}
+
 /// Target boundary-condition collector focused for interactive 3D face picking in `SimSetup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SimCollectorTarget {
@@ -440,6 +523,59 @@ impl SimSetupState {
             .collect()
     }
 
+    /// Returns structured engineering catalog entries for all built-in solid materials in `matlr`.
+    #[must_use]
+    pub fn material_catalog() -> Vec<MaterialCatalogEntry> {
+        let reg = MaterialRegistry::with_builtin_presets();
+        reg.solids()
+            .iter()
+            .map(|(id, mat)| {
+                let (e_mpa, nu, yield_mpa, _) = matlr_elastic_and_yield(mat);
+                let (category_group, category_label) = map_matlr_category(mat.category);
+                MaterialCatalogEntry {
+                    slug: id.as_str().to_string(),
+                    name: mat.name.clone(),
+                    category_group,
+                    category_label,
+                    youngs_modulus_mpa: e_mpa,
+                    poissons_ratio: nu,
+                    yield_mpa,
+                    density_kg_m3: mat.density_kg_m3,
+                    thermal_conductivity_w_mk: mat.thermal.conductivity_w_mk,
+                    cte_per_k: mat.thermal.thermal_expansion_1_k,
+                }
+            })
+            .collect()
+    }
+
+    /// Filters `entries` by `category` (`"all"` matches all categories) and case-insensitive
+    /// `search` substring over material name, slug, and category label.
+    #[must_use]
+    pub fn filter_material_catalog(
+        entries: &[MaterialCatalogEntry],
+        category: &str,
+        search: &str,
+    ) -> Vec<MaterialCatalogEntry> {
+        let cat = category.trim().to_ascii_lowercase();
+        let needle = search.trim().to_ascii_lowercase();
+        entries
+            .iter()
+            .filter(|entry| {
+                let cat_ok = cat.is_empty() || cat == "all" || entry.category_group == cat;
+                if !cat_ok {
+                    return false;
+                }
+                if needle.is_empty() {
+                    return true;
+                }
+                entry.name.to_ascii_lowercase().contains(&needle)
+                    || entry.slug.to_ascii_lowercase().contains(&needle)
+                    || entry.category_label.to_ascii_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn with_material(
         study_kind: SimStudyKind,
@@ -496,25 +632,7 @@ impl SimSetupState {
     /// Builds a [`SimSetupState`] populated from a `matlr` [`SolidMaterial`] record.
     #[must_use]
     pub fn from_matlr_solid(mat: &SolidMaterial) -> Self {
-        let (e_mpa, nu) = match mat.elastic {
-            ElasticLaw::Isotropic { e_pa, nu } => ((e_pa / 1e6).max(1.0), nu.clamp(0.01, 0.49)),
-            ElasticLaw::Orthotropic { ex_pa, nu_xy, .. } => {
-                ((ex_pa / 1e6).max(1.0), nu_xy.clamp(0.01, 0.49))
-            }
-        };
-        let yield_mpa = match mat.failure {
-            Some(FailureCriterion::VonMises {
-                yield_strength_pa, ..
-            }) => (yield_strength_pa / 1e6).max(1.0),
-            Some(FailureCriterion::TsaiWu { xt_pa, .. })
-            | Some(FailureCriterion::Hashin { xt_pa, .. }) => (xt_pa / 1e6).max(1.0),
-            _ => (e_mpa * 0.004).max(10.0),
-        };
-        let study_kind = if matches!(mat.elastic, ElasticLaw::Orthotropic { .. }) {
-            SimStudyKind::Orthotropic
-        } else {
-            SimStudyKind::Static
-        };
+        let (e_mpa, nu, yield_mpa, study_kind) = matlr_elastic_and_yield(mat);
         Self::with_material(
             study_kind,
             mat.id.as_str().to_string(),

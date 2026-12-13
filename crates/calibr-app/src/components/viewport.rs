@@ -25,7 +25,7 @@ use crate::components::widgets::UnitExprInput;
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
-    PointerButtonKind, PointerDragState, PopupDragMode, PopupDragState, StudioState,
+    PointerButtonKind, PointerDragState, PopupDragMode, PopupDragState, SimSetupState, StudioState,
     ViewportLiveSlice, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{
@@ -289,7 +289,13 @@ pub fn Viewport() -> Element {
         viewport_live.sync_from_state_if_needed(&app);
         out
     };
-    let (pending_sketch_plane_pick, sketch_plane_offset_mm, sketch_live_dims) = {
+    let (
+        pending_sketch_plane_pick,
+        sketch_plane_offset_mm,
+        sketch_live_dims,
+        material_library_modal,
+        sim_material_id,
+    ) = {
         let app = state.read();
         let live_dims = match (
             app.workspace != WorkspaceMode::Drawing,
@@ -325,6 +331,8 @@ pub fn Viewport() -> Element {
             app.pending_sketch_plane_pick,
             app.sketch_plane_offset_mm,
             live_dims,
+            app.material_library_modal.clone(),
+            app.sim_setup.material_id.clone(),
         )
     };
 
@@ -1774,6 +1782,254 @@ pub fn Viewport() -> Element {
                                 }
                                 for dep in dependents {
                                     div { class: "error-hint mono", "• {dep}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2-Pane Material Library Modal Popup
+            if material_library_modal.open {
+                {
+                    let catalog = SimSetupState::material_catalog();
+                    let filtered = SimSetupState::filter_material_catalog(
+                        &catalog,
+                        &material_library_modal.category,
+                        &material_library_modal.search,
+                    );
+                    let active_slug = if material_library_modal.preview_slug.is_empty() {
+                        sim_material_id.clone()
+                    } else {
+                        material_library_modal.preview_slug.clone()
+                    };
+                    let preview_entry = catalog
+                        .iter()
+                        .find(|entry| entry.slug == active_slug)
+                        .or_else(|| filtered.first())
+                        .or_else(|| catalog.first())
+                        .cloned();
+                    let apply_slug = preview_entry
+                        .as_ref()
+                        .map_or_else(|| sim_material_id.clone(), |m| m.slug.clone());
+
+                    rsx! {
+                        div { class: "modal-backdrop",
+                            div {
+                                class: "modal-card material-modal-card",
+                                onmousedown: move |evt| evt.stop_propagation(),
+                                div { class: "modal-header material-modal-header",
+                                    span { class: "modal-title", "Material Library" }
+                                    input {
+                                        id: "sim.material.search",
+                                        class: "field-input material-search-input",
+                                        r#type: "text",
+                                        placeholder: "Search materials...",
+                                        value: "{material_library_modal.search}",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.material.search",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
+                                        oninput: move |evt: FormEvent| {
+                                            state.write().material_library_modal.search = evt.value();
+                                        },
+                                    }
+                                    button {
+                                        class: "icon-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.material_library_modal.open = false;
+                                            app.text_input_focused = false;
+                                        },
+                                        "×"
+                                    }
+                                }
+                                div { class: "material-modal-tabs",
+                                    div { class: "segmented-control",
+                                        for (cat_slug, cat_label) in [
+                                            ("all", "All"),
+                                            ("metals", "Metals"),
+                                            ("polymers", "Polymers"),
+                                            ("composites", "Composites"),
+                                            ("other", "Other"),
+                                        ] {
+                                            {
+                                                let cat_id = format!("sim.material.cat.{cat_slug}");
+                                                let cat_id_mount = cat_id.clone();
+                                                let is_active = material_library_modal.category == cat_slug;
+                                                rsx! {
+                                                    button {
+                                                        key: "cat-{cat_slug}",
+                                                        id: "{cat_id}",
+                                                        class: if is_active { "seg-btn active" } else { "seg-btn" },
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                cat_id_mount.clone(),
+                                                                evt.data(),
+                                                            );
+                                                        },
+                                                        onclick: move |_| {
+                                                            state.write().material_library_modal.category =
+                                                                cat_slug.to_owned();
+                                                        },
+                                                        "{cat_label}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "material-modal-split",
+                                    div { class: "material-list-pane",
+                                        if filtered.is_empty() {
+                                            div { class: "material-list-empty",
+                                                "No matching materials"
+                                            }
+                                        } else {
+                                            for entry in filtered {
+                                                {
+                                                    let row_id = format!("sim.mat.{}", entry.slug);
+                                                    let row_id_mount = row_id.clone();
+                                                    let row_slug = entry.slug.clone();
+                                                    let is_selected = preview_entry
+                                                        .as_ref()
+                                                        .is_some_and(|p| p.slug == entry.slug);
+                                                    rsx! {
+                                                        button {
+                                                            key: "{entry.slug}",
+                                                            id: "{row_id}",
+                                                            class: if is_selected {
+                                                                "material-list-row active"
+                                                            } else {
+                                                                "material-list-row"
+                                                            },
+                                                            onmounted: move |evt| {
+                                                                register_mounted_node(
+                                                                    mounted_nodes,
+                                                                    state,
+                                                                    row_id_mount.clone(),
+                                                                    evt.data(),
+                                                                );
+                                                            },
+                                                            onclick: move |_| {
+                                                                state.write().material_library_modal.preview_slug =
+                                                                    row_slug.clone();
+                                                            },
+                                                            span { class: "material-row-name", "{entry.name}" }
+                                                            span { class: "material-row-cat", "{entry.category_label}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    div { class: "material-props-pane",
+                                        div { class: "sim-section-head",
+                                            span { "Key Engineering Properties" }
+                                        }
+                                        if let Some(ref mat) = preview_entry {
+                                            div { class: "material-preview-head",
+                                                span { class: "material-preview-name", "{mat.name}" }
+                                                span { class: "material-preview-meta mono",
+                                                    "{mat.category_label} · {mat.slug}"
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "field-label", "Young's Modulus (E)" }
+                                                span { class: "field-value",
+                                                    {format!("{:.1} GPa ({:.0} MPa)", mat.youngs_modulus_mpa / 1000.0, mat.youngs_modulus_mpa)}
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "field-label", "Poisson's Ratio (ν)" }
+                                                span { class: "field-value",
+                                                    {format!("{:.3}", mat.poissons_ratio)}
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "field-label", "Yield Strength" }
+                                                span { class: "field-value",
+                                                    {format!("{:.1} MPa", mat.yield_mpa)}
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "field-label", "Density" }
+                                                span { class: "field-value",
+                                                    {format!("{:.0} kg/m³", mat.density_kg_m3)}
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "field-label", "Thermal Cond." }
+                                                span { class: "field-value",
+                                                    {format!("{:.1} W/m·K", mat.thermal_conductivity_w_mk)}
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "field-label", "CTE" }
+                                                span { class: "field-value",
+                                                    {format!("{:.1} µm/m·K", mat.cte_per_k * 1e6)}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "material-modal-footer",
+                                    button {
+                                        id: "sim.material.cancel",
+                                        class: "secondary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.material.cancel",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.material_library_modal.open = false;
+                                            app.text_input_focused = false;
+                                        },
+                                        "Cancel"
+                                    }
+                                    button {
+                                        id: "sim.material.apply",
+                                        class: "primary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.material.apply",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.material_library_modal.open = false;
+                                            app.text_input_focused = false;
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::SimApplyMaterial {
+                                                    slug: apply_slug.clone(),
+                                                },
+                                            ) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Apply Material"
+                                    }
                                 }
                             }
                         }

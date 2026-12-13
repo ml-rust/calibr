@@ -1622,6 +1622,8 @@ impl StudioState {
                         "unknown matlr material preset '{slug}'"
                     )));
                 }
+                self.material_library_modal.open = false;
+                self.text_input_focused = false;
                 self.bump_sketch_revision();
                 self.toast = Some((false, format!("Material: {}", self.sim_setup.material_name)));
                 (

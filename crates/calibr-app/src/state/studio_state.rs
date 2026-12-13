@@ -20,9 +20,9 @@ use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 use super::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
     DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel,
-    MassPropsCache, OnboardingTutorial, ParamRow, PersistentAssistantRuntime, SidebarDragItem,
-    SimCollectorTarget, SimSetupState, SketchSessionState, WorkspaceMode, WorkspaceProfile,
-    WorldCallout,
+    MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow,
+    PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget, SimSetupState,
+    SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult, SessionCacheFileGuard};
@@ -202,6 +202,8 @@ pub struct StudioState {
     pub last_pick_index: usize,
     /// Configurable structural FEA setup (element order, material, supports, and loads).
     pub sim_setup: SimSetupState,
+    /// Transient modal state for the 2-pane Material Library picker.
+    pub material_library_modal: MaterialLibraryModalState,
     /// Active Class B face-selection collector in `InspectorPanel::SimSetup`, if any.
     pub active_sim_collector: Option<SimCollectorTarget>,
     /// `true` when Sketch mode is waiting for the user to pick a 3D datum plane (`XY`/`XZ`/`YZ`) or planar face.
@@ -412,6 +414,7 @@ impl Default for StudioState {
             last_pick_hits: Vec::new(),
             last_pick_index: 0,
             sim_setup: SimSetupState::default(),
+            material_library_modal: MaterialLibraryModalState::default(),
             active_sim_collector: None,
             pending_sketch_plane_pick: false,
             sketch_plane_offset_mm: 0.0,

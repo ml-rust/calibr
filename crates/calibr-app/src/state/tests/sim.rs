@@ -602,3 +602,41 @@ fn sim_load_kind_assemblies_and_3d_fbd_glyphs_verify_physics() -> Result<(), App
     );
     Ok(())
 }
+
+#[test]
+fn material_catalog_populates_matlr_properties_and_filters_by_category_and_search()
+-> Result<(), AppError> {
+    let catalog = SimSetupState::material_catalog();
+    assert!(!catalog.is_empty());
+
+    let al = catalog
+        .iter()
+        .find(|entry| entry.slug == "al_6061_t6")
+        .ok_or_else(|| AppError::Render("missing al_6061_t6 in matlr catalog".to_owned()))?;
+    assert_eq!(al.category_group, "metals");
+    assert!(al.youngs_modulus_mpa > 60_000.0);
+    assert!((0.2..0.45).contains(&al.poissons_ratio));
+    assert!(al.yield_mpa > 200.0);
+    assert!(al.density_kg_m3 > 2_000.0);
+    assert!(al.thermal_conductivity_w_mk > 100.0);
+    assert!(al.cte_per_k > 1e-6);
+
+    let metals = SimSetupState::filter_material_catalog(&catalog, "metals", "");
+    assert!(!metals.is_empty());
+    assert!(metals.iter().all(|e| e.category_group == "metals"));
+
+    let polymers = SimSetupState::filter_material_catalog(&catalog, "polymers", "");
+    assert!(polymers.iter().all(|e| e.category_group == "polymers"));
+    assert!(
+        !polymers.iter().any(|e| e.slug == "al_6061_t6"),
+        "al_6061_t6 must not appear under polymers"
+    );
+
+    let search_hits = SimSetupState::filter_material_catalog(&catalog, "all", "6061");
+    assert!(search_hits.iter().any(|e| e.slug == "al_6061_t6"));
+    assert!(
+        SimSetupState::filter_material_catalog(&catalog, "polymers", "6061").is_empty(),
+        "category filter + search query must compose"
+    );
+    Ok(())
+}

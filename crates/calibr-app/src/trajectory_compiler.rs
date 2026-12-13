@@ -18,7 +18,7 @@ use crate::components::CadIcon;
 use crate::render_studio::encode_rgba8_to_png;
 use crate::state::{LayoutMetrics, StudioState, compute_layout};
 #[cfg(any(test, feature = "video-export"))]
-use crate::state::{SimCollectorTarget, WorkspaceMode, face_anchor_and_normal};
+use crate::state::{SimCollectorTarget, SimSetupState, WorkspaceMode, face_anchor_and_normal};
 use crate::studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,
 };
@@ -407,6 +407,35 @@ pub fn compile_trajectory(
                     project_sketch_uv_to_physical(&state, &drag_metrics, scale, *max);
                 let _ = min;
             }
+        } else if has_step_motion && let StudioAction::SimApplyMaterial { slug } = &step.action {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_material_library_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    slug,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("material frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = slug;
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = slug;
         } else if has_step_motion
             && let Some((trigger_id, option_id)) = dropdown_choreography_targets(&step.action)
         {
@@ -1018,9 +1047,6 @@ fn dropdown_choreography_targets(action: &StudioAction) -> Option<(&'static str,
                 .unwrap_or_else(|_| ui_semantic_slug(workspace));
             Some(("topbar.workspace-switcher", format!("workspace.{slug}")))
         }
-        StudioAction::SimApplyMaterial { slug } => {
-            Some(("sim.material", format!("sim.mat.{slug}")))
-        }
         _ => None,
     }
 }
@@ -1224,6 +1250,162 @@ where
     }
 
     state.open_popover_id = None;
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn run_material_library_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    slug: &str,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if let Some(trigger_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "sim.material")
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            trigger_pos,
+            350,
+            180,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.open_popover_id = None;
+    state.material_library_modal.open = true;
+    state.material_library_modal.category = "all".to_owned();
+    state.material_library_modal.search.clear();
+    state.material_library_modal.preview_slug = state.sim_setup.material_id.clone();
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        400,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    let mat_id = format!("sim.mat.{slug}");
+    let apply_rect = renderer.element_rect_physical("sim.material.apply");
+    let mut mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
+        .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
+    if mat_pos.is_none()
+        && let Some(entry) = SimSetupState::material_catalog()
+            .into_iter()
+            .find(|e| e.slug == slug)
+    {
+        let cat_id = format!("sim.material.cat.{}", entry.category_group);
+        if let Some(cat_pos) =
+            resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &cat_id)
+        {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                cat_pos,
+                260,
+                150,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.material_library_modal.category = entry.category_group.to_owned();
+        let _ = renderer.render_frame(state, false, None)?;
+        mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id)
+            .filter(|pos| apply_rect.is_none_or(|ar| pos[1] < ar[1]));
+        if mat_pos.is_none() {
+            state.material_library_modal.search = slug.to_owned();
+            let _ = renderer.render_frame(state, false, None)?;
+            mat_pos = resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &mat_id);
+        }
+    }
+    if let Some(pos) = mat_pos {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            pos,
+            320,
+            180,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.material_library_modal.preview_slug = slug.to_owned();
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        450,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    if let Some(apply_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "sim.material.apply")
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            apply_pos,
+            320,
+            180,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.material_library_modal.open = false;
     Ok(DragChoreographyOutcome {
         spent_ticks,
         end_pointer: cur_ptr,
@@ -3512,27 +3694,51 @@ mod tests {
             .dispatch_action(&StudioAction::SimOpenSetup)
             .map_err(|e| format!("SimOpenSetup failed: {e}"))?;
 
-        // 3. SimApplyMaterial dropdown choreography opens sim.material searchable popover.
-        let mut saw_mat_popover = false;
-        let mat_out = run_dropdown_select_choreography(
+        // 3. SimApplyMaterial choreography opens material_library_modal, selects sim.mat.al_6061_t6, and clicks Apply.
+        let mut saw_mat_modal = false;
+        let mut saw_al_preview = false;
+        let mat_out = run_material_library_choreography(
             &mut sim_renderer,
             &mut sim_state,
             1280,
             720,
             1.0,
             sched,
-            "sim.material",
-            "sim.mat.steel_1045",
+            "al_6061_t6",
             None,
             |_rgba, _fticks, st, _ptr| {
-                if st.open_popover_id.as_deref() == Some("sim.material") {
-                    saw_mat_popover = true;
+                if st.material_library_modal.open {
+                    saw_mat_modal = true;
+                    if st.material_library_modal.preview_slug == "al_6061_t6" {
+                        saw_al_preview = true;
+                    }
                 }
                 Ok(())
             },
         )?;
         assert!(mat_out.spent_ticks > 0);
-        assert!(saw_mat_popover, "expected sim.material open popover");
+        assert!(saw_mat_modal, "expected material_library_modal open hold");
+        assert!(
+            saw_al_preview,
+            "expected sim.mat.al_6061_t6 selection preview hold"
+        );
+        assert!(!sim_state.material_library_modal.open);
+        sim_state.material_library_modal.open = true;
+        let _ = sim_renderer.render_frame(&sim_state, false, None)?;
+        let apply_rect = sim_renderer
+            .element_rect_physical("sim.material.apply")
+            .ok_or("missing sim.material.apply")?;
+        let end_ptr = mat_out
+            .end_pointer
+            .ok_or("missing end_pointer from SimApplyMaterial choreography")?;
+        assert!(
+            end_ptr[0] >= apply_rect[0]
+                && end_ptr[0] <= apply_rect[0] + apply_rect[2]
+                && end_ptr[1] >= apply_rect[1]
+                && end_ptr[1] <= apply_rect[1] + apply_rect[3],
+            "expected final click {end_ptr:?} inside sim.material.apply {apply_rect:?}"
+        );
+        sim_state.material_library_modal.open = false;
 
         // 4. SimSetFixedSupport face-pick choreography activates collector and projects X-min face centroid.
         let mut saw_collector_ring = false;

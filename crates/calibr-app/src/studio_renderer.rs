@@ -726,6 +726,11 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     );
     hash_f64_slice(&mut dom_h, &sim.load_force_n);
     dom_h.update(&[u8::from(sim.iso_clip_enabled)]);
+    let mat_modal = &state.material_library_modal;
+    dom_h.update(&[u8::from(mat_modal.open)]);
+    hash_str(&mut dom_h, &mat_modal.category);
+    hash_str(&mut dom_h, &mat_modal.search);
+    hash_str(&mut dom_h, &mat_modal.preview_slug);
 
     if let Some(hud) = &state.dim_hud {
         dom_h.update(&[1]);
@@ -1986,7 +1991,10 @@ mod tests {
             "set_workspace must clear open_popover_id"
         );
         state.open_sim_setup_inspector();
-        state.open_popover_id = Some("sim.material".to_owned());
+        state.material_library_modal.open = true;
+        state.material_library_modal.category = "all".to_owned();
+        state.material_library_modal.search.clear();
+        state.material_library_modal.preview_slug = state.sim_setup.material_id.clone();
         let _ = renderer.render_frame(&state, false, None)?;
         let mat_trigger = renderer
             .element_rect_physical("sim.material")
@@ -1996,23 +2004,30 @@ mod tests {
             .ok_or_else(|| "missing sim.material.search input".to_owned())?;
         let al_rect = renderer
             .element_rect_physical("sim.mat.al_6061_t6")
-            .ok_or_else(|| "missing sim.mat.al_6061_t6 option".to_owned())?;
+            .ok_or_else(|| "missing sim.mat.al_6061_t6 row".to_owned())?;
+        let apply_rect = renderer
+            .element_rect_physical("sim.material.apply")
+            .ok_or_else(|| "missing sim.material.apply button".to_owned())?;
         assert!(
-            search_rect[1] > mat_trigger[1] + mat_trigger[3] && al_rect[1] > search_rect[1],
-            "sim.material.search {search_rect:?} and sim.mat.al_6061_t6 {al_rect:?} should stack below {mat_trigger:?}"
+            mat_trigger[2] > 0.0
+                && search_rect[2] > 0.0
+                && al_rect[2] > 0.0
+                && apply_rect[2] > 0.0
+                && apply_rect[1] > al_rect[1],
+            "material modal rects must be positive and non-clipped: trigger={mat_trigger:?} search={search_rect:?} al={al_rect:?} apply={apply_rect:?}"
         );
 
         state.dismiss_overlays();
         assert!(
-            state.open_popover_id.is_none(),
-            "dismiss_overlays must clear open_popover_id"
+            !state.material_library_modal.open,
+            "dismiss_overlays must close material_library_modal"
         );
         let _ = renderer.render_frame(&state, false, None)?;
         assert!(
             renderer
-                .element_rect_physical("shell.overlay_portal")
+                .element_rect_physical("sim.material.apply")
                 .is_none(),
-            "shell.overlay_portal must unmount after dismiss_overlays"
+            "material modal must unmount after dismiss_overlays"
         );
         Ok(())
     }

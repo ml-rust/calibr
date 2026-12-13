@@ -744,6 +744,7 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) explode_draft_distance_mm: f64,
     pub(crate) explode_draft_distance_text: String,
     pub(crate) sim_setup: SimSetupState,
+    pub(crate) material_library_modal: super::MaterialLibraryModalState,
     pub(crate) active_sim_collector: Option<SimCollectorTarget>,
     pub(crate) pending_sketch_plane_pick: bool,
     pub(crate) sketch_plane_offset_mm: f64,

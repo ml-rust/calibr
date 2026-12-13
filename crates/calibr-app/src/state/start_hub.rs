@@ -579,6 +579,7 @@ impl StudioState {
         self.pending_sketch_plane_pick = false;
         self.sketch_plane_offset_mm = 0.0;
         self.active_sim_collector = None;
+        self.material_library_modal = super::MaterialLibraryModalState::default();
         self.focused_semantic_id = None;
         self.mesh_bodies.clear();
         self.converted_brep_bodies.clear();
@@ -597,6 +598,7 @@ impl StudioState {
         self.pending_sketch_plane_pick = false;
         self.sketch_plane_offset_mm = 0.0;
         self.active_sim_collector = None;
+        self.material_library_modal = super::MaterialLibraryModalState::default();
         self.focused_semantic_id = None;
         self.scene.scalar_legend = None;
         self.scene.drawing_sheet = None;
@@ -665,6 +667,7 @@ impl StudioState {
         self.pending_sketch_plane_pick = false;
         self.sketch_plane_offset_mm = 0.0;
         self.active_sim_collector = None;
+        self.material_library_modal = super::MaterialLibraryModalState::default();
         self.focused_semantic_id = None;
         self.mesh_bodies.clear();
         self.converted_brep_bodies.clear();

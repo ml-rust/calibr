@@ -21,7 +21,7 @@ use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
     FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadKind,
-    SimSetupState, SimStudyKind, StudioState, explode_axis_from_label, explode_axis_label,
+    SimStudyKind, StudioState, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -706,13 +706,6 @@ pub fn Inspector() -> Element {
                             }
                         };
                         let load_mag_value = load_mag_val;
-                        let material_options: Vec<SelectOption> = SimSetupState::available_presets()
-                            .into_iter()
-                            .map(|(slug, name)| {
-                                SelectOption::new(slug.clone(), name)
-                                    .with_semantic_id(format!("sim.mat.{slug}"))
-                            })
-                            .collect();
                         let (iso_unit_label, iso_dim, iso_unit) = match sim_setup.plot_mode {
                             FeaPlotMode::VonMises | FeaPlotMode::PrincipalMax => {
                                 ("MPa", Some(Dimension::PRESSURE), Unit::MegaPascal)
@@ -745,24 +738,31 @@ pub fn Inspector() -> Element {
                                         }
                                     },
                                 }
-                                PopoverSelect {
-                                    id: "sim.material".to_owned(),
-                                    label: "Material".to_owned(),
-                                    options: material_options,
-                                    selected: sim_setup.material_id.clone(),
-                                    placeholder: sim_setup.material_name.clone(),
-                                    compact: true,
-                                    searchable: true,
-                                    preferred_width: Some(220.0),
-                                    on_select: move |slug: String| {
-                                        let mut app = state.write();
-                                        if let Err(err) = app.dispatch_human_action(
-                                            &StudioAction::SimApplyMaterial { slug },
-                                        ) {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
+                                div { class: "field-row",
+                                    span { class: "field-label", "Material" }
+                                    button {
+                                        id: "sim.material",
+                                        class: "material-picker-trigger",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.material",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.open_popover_id = None;
+                                            app.material_library_modal.open = true;
+                                            app.material_library_modal.category = "all".to_owned();
+                                            app.material_library_modal.search.clear();
+                                            app.material_library_modal.preview_slug =
+                                                app.sim_setup.material_id.clone();
+                                        },
+                                        span { class: "material-picker-value", "{sim_setup.material_name}" }
+                                        span { class: "material-picker-cue", "Library ▾" }
+                                    }
                                 }
                                 div { class: "field-row",
                                     span { class: "field-label", "Order" }

@@ -372,6 +372,7 @@ impl StudioState {
         }
         self.clear_sim_ui_on_workspace_switch(prev_workspace, mode);
         self.open_popover_id = None;
+        self.material_library_modal.open = false;
         self.workspace = mode;
         self.active_tool = None;
         if mode == WorkspaceMode::Sketch {
@@ -628,6 +629,7 @@ impl StudioState {
             || self.dim_hud.is_some()
             || self.file_prompt.is_some()
             || self.dirty_close_prompt
+            || self.material_library_modal.open
             || self.show_start_hub
             || matches!(self.inspector, InspectorPanel::ExportModal { .. })
             || self.copilot.mention_picker_open
@@ -650,6 +652,7 @@ impl StudioState {
         self.dim_hud = None;
         self.file_prompt = None;
         self.dirty_close_prompt = false;
+        self.material_library_modal.open = false;
         self.show_start_hub = false;
         self.copilot.mention_picker_open = false;
         self.sidebar_drag_item = None;
@@ -809,6 +812,7 @@ impl StudioState {
             explode_draft_distance_mm: self.explode_draft_distance_mm,
             explode_draft_distance_text: self.explode_draft_distance_text.clone(),
             sim_setup: self.sim_setup.clone(),
+            material_library_modal: self.material_library_modal.clone(),
             active_sim_collector: self.active_sim_collector,
             pending_sketch_plane_pick: self.pending_sketch_plane_pick,
             sketch_plane_offset_mm: self.sketch_plane_offset_mm,
@@ -875,6 +879,7 @@ impl StudioState {
         self.explode_draft_distance_mm = snap.explode_draft_distance_mm;
         self.explode_draft_distance_text = snap.explode_draft_distance_text;
         self.sim_setup = snap.sim_setup;
+        self.material_library_modal = snap.material_library_modal;
         self.active_sim_collector = snap.active_sim_collector;
         self.pending_sketch_plane_pick = snap.pending_sketch_plane_pick;
         self.sketch_plane_offset_mm = snap.sketch_plane_offset_mm;
@@ -1017,6 +1022,7 @@ impl StudioState {
             explode_draft_distance_mm: 40.0,
             explode_draft_distance_text: "40.0".to_string(),
             sim_setup: super::SimSetupState::default(),
+            material_library_modal: super::MaterialLibraryModalState::default(),
             active_sim_collector: None,
             pending_sketch_plane_pick: false,
             sketch_plane_offset_mm: 0.0,

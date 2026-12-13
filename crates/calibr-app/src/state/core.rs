@@ -326,6 +326,7 @@ impl StudioState {
             self.close_explode_panel();
         }
         self.clear_sim_ui_on_workspace_switch(prev_workspace, mode);
+        self.open_popover_id = None;
         self.workspace = mode;
         self.active_tool = None;
         if mode == WorkspaceMode::Sketch {
@@ -568,6 +569,7 @@ impl StudioState {
             || self.command_palette.is_some()
             || self.active_mode_pill_open
             || self.nav_menu_open
+            || self.open_popover_id.is_some()
             || self.tooltip.is_some()
             || self.cascade_dialog.is_some()
             || self.toast.is_some()
@@ -589,6 +591,7 @@ impl StudioState {
         self.command_palette = None;
         self.active_mode_pill_open = false;
         self.nav_menu_open = false;
+        self.open_popover_id = None;
         self.tooltip = None;
         self.cascade_dialog = None;
         self.toast = None;
@@ -758,6 +761,7 @@ impl StudioState {
             active_sim_collector: self.active_sim_collector,
             pending_sketch_plane_pick: self.pending_sketch_plane_pick,
             sketch_plane_offset_mm: self.sketch_plane_offset_mm,
+            open_popover_id: self.open_popover_id.clone(),
             focused_semantic_id: self.focused_semantic_id.clone(),
             design_study: self.design_study.clone(),
             render_studio: self.render_studio.clone(),
@@ -823,6 +827,7 @@ impl StudioState {
         self.active_sim_collector = snap.active_sim_collector;
         self.pending_sketch_plane_pick = snap.pending_sketch_plane_pick;
         self.sketch_plane_offset_mm = snap.sketch_plane_offset_mm;
+        self.open_popover_id = snap.open_popover_id;
         self.focused_semantic_id = snap.focused_semantic_id;
         self.design_study = snap.design_study;
         self.render_studio = snap.render_studio;
@@ -964,6 +969,7 @@ impl StudioState {
             active_sim_collector: None,
             pending_sketch_plane_pick: false,
             sketch_plane_offset_mm: 0.0,
+            open_popover_id: None,
             focused_semantic_id: None,
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),

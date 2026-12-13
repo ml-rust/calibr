@@ -1,5 +1,6 @@
 //! Custom Blitz [`PopoverSelect`] dropdown primitive anchored into [`super::ShellOverlayPortal`].
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,6 +15,46 @@ use crate::components::widgets::portal::{OverlayPortalState, SelectOption};
 use crate::state::StudioState;
 
 const FALLBACK_ANCHOR_RECT: [f32; 4] = [12.0, 42.0, 180.0, 26.0];
+
+/// Snapshot of a mounted [`PopoverSelect`] trigger used to sync declarative `StudioState::open_popover_id`.
+#[derive(Clone)]
+pub struct PopoverDescriptor {
+    /// Ordered selectable options rendered inside [`super::ShellOverlayPortal`].
+    pub options: Vec<SelectOption>,
+    /// Currently active option value.
+    pub selected: String,
+    /// Optional minimum/preferred popover width in logical CSS pixels.
+    pub preferred_width: Option<f32>,
+    /// Whether the popover renders a live filter input.
+    pub searchable: bool,
+    /// Disables opening the popover when `true`.
+    pub disabled: bool,
+    /// Selection callback invoked with the chosen `SelectOption::value`.
+    pub on_select: EventHandler<String>,
+}
+
+/// Registry of currently mounted [`PopoverSelect`] descriptors keyed by semantic ID.
+#[derive(Clone, Copy)]
+pub struct PopoverRegistry {
+    /// Semantic ID -> latest [`PopoverDescriptor`] map.
+    pub entries: CopyValue<BTreeMap<String, PopoverDescriptor>>,
+}
+
+fn cached_trigger_rect(state: &Signal<StudioState>, id: &str) -> Option<[f32; 4]> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let app = state.peek();
+        app.live_dom_rects
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(id).copied())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (state, id);
+        None
+    }
+}
 
 /// Props for [`PopoverSelect`].
 #[derive(Props, Clone, PartialEq)]
@@ -40,6 +81,9 @@ pub struct PopoverSelectProps {
     /// Optional minimum/preferred popover width in logical CSS pixels.
     #[props(default)]
     pub preferred_width: Option<f32>,
+    /// Renders a live case-insensitive search/filter input at the top of the popover when `true`.
+    #[props(default)]
+    pub searchable: bool,
 }
 
 /// Custom Blitz dropdown trigger that opens an option list inside [`super::ShellOverlayPortal`].
@@ -48,10 +92,26 @@ pub fn PopoverSelect(props: PopoverSelectProps) -> Element {
     let state = use_context::<Signal<StudioState>>();
     let mut portal = use_context::<Signal<OverlayPortalState>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
+    let mut popover_registry = try_consume_context::<PopoverRegistry>();
     let mut trigger_mounted = use_signal(|| None::<Rc<MountedData>>);
 
     let id = props.id.clone();
-    let is_open = portal.read().is_open_for(&id);
+    if let Some(ref mut registry) = popover_registry {
+        registry.entries.write().insert(
+            id.clone(),
+            PopoverDescriptor {
+                options: props.options.clone(),
+                selected: props.selected.clone(),
+                preferred_width: props.preferred_width,
+                searchable: props.searchable,
+                disabled: props.disabled,
+                on_select: props.on_select,
+            },
+        );
+    }
+
+    let is_open = portal.read().is_open_for(&id)
+        || state.read().open_popover_id.as_deref() == Some(id.as_str());
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
     let selected_label = props
@@ -85,6 +145,7 @@ pub fn PopoverSelect(props: PopoverSelectProps) -> Element {
         let options = props.options.clone();
         let selected = props.selected.clone();
         let preferred_width = props.preferred_width;
+        let searchable = props.searchable;
         let on_select = props.on_select;
         let disabled = props.disabled;
         move || {
@@ -95,28 +156,14 @@ pub fn PopoverSelect(props: PopoverSelectProps) -> Element {
                 portal.write().close();
                 return;
             }
-            let cached_rect = {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let app = state.peek();
-                    app.live_dom_rects
-                        .lock()
-                        .ok()
-                        .and_then(|guard| guard.get(&id).copied())
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = &state;
-                    None::<[f32; 4]>
-                }
-            };
-            let initial_rect = cached_rect.unwrap_or(FALLBACK_ANCHOR_RECT);
+            let initial_rect = cached_trigger_rect(&state, &id).unwrap_or(FALLBACK_ANCHOR_RECT);
             portal.write().open_select(
                 id.clone(),
                 initial_rect,
                 options.clone(),
                 selected.clone(),
                 preferred_width,
+                searchable,
                 Some(on_select),
             );
             if let Some(handle) = trigger_mounted.peek().clone() {

@@ -22,7 +22,7 @@ use crate::components::status_bar::StatusBar;
 use crate::components::tool_strip::{ToolStrip, execute_toolbar_action};
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::{Viewport, dispatch_open_file};
-use crate::components::widgets::{OverlayPortalState, ShellOverlayPortal};
+use crate::components::widgets::{OverlayPortalState, PopoverRegistry, ShellOverlayPortal};
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
 #[cfg(not(target_arch = "wasm32"))]
@@ -316,6 +316,9 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     });
     let mounted_nodes = use_context_provider(|| LiveMountedNodes {
         nodes: CopyValue::new(BTreeMap::new()),
+    });
+    let _popover_registry = use_context_provider(|| PopoverRegistry {
+        entries: CopyValue::new(BTreeMap::new()),
     });
     let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
@@ -649,71 +652,73 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                 style: "position: fixed; left: {rx}px; top: {ry}px; width: {rw}px; height: {rh}px; pointer-events: none; border: 2px solid #38bdf8; border-radius: 6px; box-sizing: border-box; z-index: 950;",
                             }
                         }
-                        div { class: "tutorial-hud",
-                            span { class: "start-hub-progress-badge", "{tut.title} · {step_num}/{total}" }
-                            span { class: "tutorial-hud-text", "{step_text}" }
-                            if has_action {
+                        div { class: "tutorial-hud-wrap",
+                            div { class: "tutorial-hud",
+                                span { class: "start-hub-progress-badge", "{tut.title} · {step_num}/{total}" }
+                                span { class: "tutorial-hud-text", "{step_text}" }
+                                if has_action {
+                                    button {
+                                        id: "tutorial.show_me",
+                                        class: "secondary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "tutorial.show_me",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(
+                                                &calibr_axp::StudioAction::TutorialShowMe,
+                                            );
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Show Me"
+                                    }
+                                }
                                 button {
-                                    id: "tutorial.show_me",
-                                    class: "secondary-btn",
+                                    id: "tutorial.advance",
+                                    class: "primary-btn",
                                     onmounted: move |evt| {
                                         register_mounted_node(
                                             mounted_nodes,
                                             state,
-                                            "tutorial.show_me",
+                                            "tutorial.advance",
                                             evt.data(),
                                         );
                                     },
                                     onclick: move |_| {
                                         let mut app = state.write();
                                         let _ = app.dispatch_human_action(
-                                            &calibr_axp::StudioAction::TutorialShowMe,
+                                            &calibr_axp::StudioAction::TutorialAdvance,
                                         );
                                         sync_bridge(&bridge.read(), &app);
                                     },
-                                    "Show Me"
+                                    if is_last { "Finish" } else { "Next Step" }
                                 }
-                            }
-                            button {
-                                id: "tutorial.advance",
-                                class: "primary-btn",
-                                onmounted: move |evt| {
-                                    register_mounted_node(
-                                        mounted_nodes,
-                                        state,
-                                        "tutorial.advance",
-                                        evt.data(),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    let _ = app.dispatch_human_action(
-                                        &calibr_axp::StudioAction::TutorialAdvance,
-                                    );
-                                    sync_bridge(&bridge.read(), &app);
-                                },
-                                if is_last { "Finish" } else { "Next Step" }
-                            }
-                            button {
-                                id: "tutorial.dismiss",
-                                class: "icon-btn",
-                                title: "Close Tutorial",
-                                onmounted: move |evt| {
-                                    register_mounted_node(
-                                        mounted_nodes,
-                                        state,
-                                        "tutorial.dismiss",
-                                        evt.data(),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    let _ = app.dispatch_human_action(
-                                        &calibr_axp::StudioAction::TutorialDismiss,
-                                    );
-                                    sync_bridge(&bridge.read(), &app);
-                                },
-                                "×"
+                                button {
+                                    id: "tutorial.dismiss",
+                                    class: "icon-btn",
+                                    title: "Close Tutorial",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "tutorial.dismiss",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(
+                                            &calibr_axp::StudioAction::TutorialDismiss,
+                                        );
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "×"
+                                }
                             }
                         }
                     }
@@ -977,6 +982,12 @@ fn GlobalShortcutsHost() -> Element {
                 Key::Named(NamedKey::Escape) => {
                     if overlay_portal.read().is_open() {
                         overlay_portal.write().close();
+                        if state.peek().text_input_focused || state.peek().open_popover_id.is_some()
+                        {
+                            let mut app = state.write();
+                            app.text_input_focused = false;
+                            app.open_popover_id = None;
+                        }
                         return;
                     }
                     let mut app = state.write();
@@ -1024,6 +1035,12 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Named(NamedKey::Enter) => {
                     if overlay_portal.read().is_open() {
+                        if state.peek().text_input_focused || state.peek().open_popover_id.is_some()
+                        {
+                            let mut app = state.write();
+                            app.text_input_focused = false;
+                            app.open_popover_id = None;
+                        }
                         let taken = overlay_portal.write().take_selection(None);
                         if let Some((val, cb)) = taken
                             && let Some(cb) = cb

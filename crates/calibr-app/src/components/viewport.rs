@@ -689,28 +689,30 @@ pub fn Viewport() -> Element {
 
             // WAL Crash Recovery Banner (when ModelStore detects uncommitted WAL patches)
             if wal_count > 0 {
-                div { class: "wal-banner",
-                    span {
-                        "Crash recovery: {wal_count} uncommitted WAL edits found in ModelStore."
-                    }
-                    div { style: "display: flex; flex-direction: row; gap: 6px;",
-                        button {
-                            class: "primary-btn",
-                            onclick: move |_| {
-                                let mut app = state.write();
-                                if let Err(err) = app.apply_wal_recovery() {
-                                    app.toast = Some((true, format!("Recovery failed: {err}")));
-                                }
-                                sync_bridge(&bridge.read(), &app);
-                            },
-                            "Recover"
+                div { class: "wal-banner-wrap",
+                    div { class: "wal-banner",
+                        span {
+                            "Crash recovery: {wal_count} uncommitted WAL edits found in ModelStore."
                         }
-                        button {
-                            class: "secondary-btn",
-                            onclick: move |_| {
-                                state.write().discard_wal_recovery();
-                            },
-                            "Discard"
+                        div { style: "display: flex; flex-direction: row; gap: 6px;",
+                            button {
+                                class: "primary-btn",
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.apply_wal_recovery() {
+                                        app.toast = Some((true, format!("Recovery failed: {err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                "Recover"
+                            }
+                            button {
+                                class: "secondary-btn",
+                                onclick: move |_| {
+                                    state.write().discard_wal_recovery();
+                                },
+                                "Discard"
+                            }
                         }
                     }
                 }
@@ -766,9 +768,10 @@ pub fn Viewport() -> Element {
 
             // 3D Datum-Plane Picker Bar when entering Sketch without an active sketch/face
             if !zen_mode && workspace == WorkspaceMode::Sketch && pending_sketch_plane_pick {
-                div {
-                    class: "datum-picker-bar",
-                    onmousedown: move |evt| evt.stop_propagation(),
+                div { class: "datum-picker-wrap",
+                    div {
+                        class: "datum-picker-bar",
+                        onmousedown: move |evt| evt.stop_propagation(),
                     span { class: "datum-picker-title", "Sketch Plane" }
                     for (plane_slug, plane_label, sem_id, tone_cls) in [
                         ("xy", "XY", "sketch.pick_plane.xy", "datum-plane-btn plane-xy"),
@@ -857,12 +860,14 @@ pub fn Viewport() -> Element {
                         },
                         "Cancel"
                     }
+                    }
                 }
             }
 
             // Floating viewport numeric/expression HUD (`Tab` between dims, `Enter` commit)
             if let Some(hud) = dim_hud {
-                div { class: "dim-hud",
+                div { class: "dim-hud-wrap",
+                    div { class: "dim-hud",
                     div { class: "dim-hud-header",
                         span { "{hud.title}" }
                         span { class: "kbd-chip", "Tab · Enter" }
@@ -974,6 +979,7 @@ pub fn Viewport() -> Element {
                             "Commit"
                         }
                     }
+                }
                 }
             }
 
@@ -1278,7 +1284,8 @@ pub fn Viewport() -> Element {
 
             // Command Palette overlay (Ctrl+K)
             if let Some((query, items)) = command_palette {
-                div { class: "palette-overlay",
+                div { class: "palette-overlay-wrap",
+                    div { class: "palette-overlay",
                     div { class: "palette-input-row",
                         CadIconSvg { icon: CadIcon::Search, size: 15 }
                         input {
@@ -1374,6 +1381,7 @@ pub fn Viewport() -> Element {
                             }
                         }
                     }
+                }
                 }
             }
 

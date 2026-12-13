@@ -12,14 +12,16 @@ use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 
+use crate::components::widgets::popover_select::PopoverRegistry;
 use crate::state::{StudioState, compute_layout};
 
 const PORTAL_MARGIN_PX: f32 = 8.0;
 const PORTAL_ANCHOR_GAP_PX: f32 = 4.0;
 const PORTAL_ITEM_HEIGHT_PX: f32 = 28.0;
+const PORTAL_SEARCH_INPUT_HEIGHT_PX: f32 = 34.0;
 const PORTAL_CHROME_PAD_PX: f32 = 10.0;
 const DEFAULT_POPOVER_WIDTH_PX: f32 = 180.0;
-const DEFAULT_POPOVER_MAX_HEIGHT_PX: f32 = 280.0;
+const DEFAULT_POPOVER_MAX_HEIGHT_PX: f32 = 260.0;
 
 /// Single selectable entry rendered inside [`ShellOverlayPortal`] by [`super::PopoverSelect`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,10 @@ pub struct OverlayPortalState {
     pub preferred_width: f32,
     /// Maximum popover height in logical CSS pixels.
     pub max_height: f32,
+    /// Whether the popover renders a live case-insensitive filter input at the top.
+    pub searchable: bool,
+    /// Current filter query when `searchable` is `true`.
+    pub search_query: String,
     /// Selection callback invoked when the user activates an option.
     pub on_select: Option<Callback<String>>,
 }
@@ -109,9 +115,35 @@ impl Default for OverlayPortalState {
             highlighted_idx: 0,
             preferred_width: DEFAULT_POPOVER_WIDTH_PX,
             max_height: DEFAULT_POPOVER_MAX_HEIGHT_PX,
+            searchable: false,
+            search_query: String::new(),
             on_select: None,
         }
     }
+}
+
+/// Filters `options` case-insensitively by `label`, `value` (slug), or `hint`, preserving original indices.
+#[must_use]
+pub fn filter_select_options<'a>(
+    options: &'a [SelectOption],
+    query: &str,
+) -> Vec<(usize, &'a SelectOption)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return options.iter().enumerate().collect();
+    }
+    options
+        .iter()
+        .enumerate()
+        .filter(|(_, opt)| {
+            opt.label.to_ascii_lowercase().contains(&q)
+                || opt.value.to_ascii_lowercase().contains(&q)
+                || opt
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
 }
 
 impl OverlayPortalState {
@@ -128,6 +160,7 @@ impl OverlayPortalState {
     }
 
     /// Opens a [`OverlayPortalKind::Select`] popover anchored to `anchor_rect`.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_select(
         &mut self,
         id: impl Into<String>,
@@ -135,25 +168,54 @@ impl OverlayPortalState {
         options: Vec<SelectOption>,
         selected: impl Into<String>,
         preferred_width: Option<f32>,
+        searchable: bool,
         on_select: Option<Callback<String>>,
     ) {
+        let next_id = id.into();
+        let preserve_query = searchable && self.active_id.as_deref() == Some(next_id.as_str());
+        let next_query = if preserve_query {
+            self.search_query.clone()
+        } else {
+            String::new()
+        };
         let selected = selected.into();
-        let highlighted_idx = options
+        let filtered = filter_select_options(&options, if searchable { &next_query } else { "" });
+        let highlighted_idx = filtered
             .iter()
-            .position(|opt| !opt.disabled && opt.value == selected)
-            .or_else(|| options.iter().position(|opt| !opt.disabled))
-            .unwrap_or(0);
+            .find(|(_, opt)| !opt.disabled && opt.value == selected)
+            .or_else(|| filtered.iter().find(|(_, opt)| !opt.disabled))
+            .map_or(0, |(idx, _)| *idx);
         let width_hint = preferred_width
             .filter(|w| w.is_finite() && *w > 0.0)
             .unwrap_or_else(|| anchor_rect[2].max(DEFAULT_POPOVER_WIDTH_PX));
-        self.active_id = Some(id.into());
+        self.active_id = Some(next_id);
         self.anchor_rect = anchor_rect;
         self.kind = Some(OverlayPortalKind::Select(options));
         self.selected = selected;
         self.highlighted_idx = highlighted_idx;
         self.preferred_width = width_hint;
         self.max_height = DEFAULT_POPOVER_MAX_HEIGHT_PX;
+        self.searchable = searchable;
+        self.search_query = next_query;
         self.on_select = on_select;
+    }
+
+    /// Updates `search_query` for a searchable popover and keeps `highlighted_idx` on a visible enabled option.
+    pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.search_query = query.into();
+        let Some(OverlayPortalKind::Select(options)) = &self.kind else {
+            return;
+        };
+        let filtered = filter_select_options(options, &self.search_query);
+        let still_visible = filtered
+            .iter()
+            .any(|(idx, opt)| *idx == self.highlighted_idx && !opt.disabled);
+        if !still_visible {
+            self.highlighted_idx = filtered
+                .iter()
+                .find(|(_, opt)| !opt.disabled)
+                .map_or(0, |(idx, _)| *idx);
+        }
     }
 
     /// Updates the anchor rect when the active portal ID matches `id`.
@@ -171,28 +233,38 @@ impl OverlayPortalState {
         self.active_id = None;
         self.kind = None;
         self.highlighted_idx = 0;
+        self.searchable = false;
+        self.search_query.clear();
         self.on_select = None;
     }
 
-    /// Moves keyboard highlight by `delta` (`+1` or `-1`), skipping disabled entries and wrapping.
+    /// Moves keyboard highlight by `delta` (`+1` or `-1`), skipping disabled and filtered-out entries and wrapping.
     pub fn move_highlight(&mut self, delta: isize) {
         let Some(OverlayPortalKind::Select(options)) = &self.kind else {
             return;
         };
-        let len = options.len();
-        if len == 0 || options.iter().all(|o| o.disabled) {
+        let query = if self.searchable {
+            self.search_query.as_str()
+        } else {
+            ""
+        };
+        let enabled_indices: Vec<usize> = filter_select_options(options, query)
+            .into_iter()
+            .filter_map(|(idx, opt)| (!opt.disabled).then_some(idx))
+            .collect();
+        let len = enabled_indices.len();
+        if len == 0 {
             return;
         }
         let step: isize = if delta < 0 { -1 } else { 1 };
-        let mut idx = self.highlighted_idx.min(len - 1) as isize;
-        for _ in 0..len {
-            idx = (idx + step).rem_euclid(len as isize);
-            if let Some(opt) = options.get(idx as usize)
-                && !opt.disabled
-            {
-                self.highlighted_idx = idx as usize;
-                return;
-            }
+        let next_pos = enabled_indices
+            .iter()
+            .position(|idx| *idx == self.highlighted_idx)
+            .map_or(if step < 0 { len - 1 } else { 0 }, |pos| {
+                (pos as isize + step).rem_euclid(len as isize) as usize
+            });
+        if let Some(&next_idx) = enabled_indices.get(next_pos) {
+            self.highlighted_idx = next_idx;
         }
     }
 
@@ -202,12 +274,27 @@ impl OverlayPortalState {
         &mut self,
         idx_override: Option<usize>,
     ) -> Option<(String, Option<Callback<String>>)> {
-        let target_idx = idx_override.unwrap_or(self.highlighted_idx);
         let value = match &self.kind {
-            Some(OverlayPortalKind::Select(options)) => options
-                .get(target_idx)
-                .filter(|opt| !opt.disabled)
-                .map(|opt| opt.value.clone()),
+            Some(OverlayPortalKind::Select(options)) => {
+                if let Some(idx) = idx_override {
+                    options
+                        .get(idx)
+                        .filter(|opt| !opt.disabled)
+                        .map(|opt| opt.value.clone())
+                } else {
+                    let query = if self.searchable {
+                        self.search_query.as_str()
+                    } else {
+                        ""
+                    };
+                    let filtered = filter_select_options(options, query);
+                    filtered
+                        .iter()
+                        .find(|(idx, opt)| *idx == self.highlighted_idx && !opt.disabled)
+                        .or_else(|| filtered.iter().find(|(_, opt)| !opt.disabled))
+                        .map(|(_, opt)| opt.value.clone())
+                }
+            }
             None => None,
         }?;
         let cb = self.on_select;
@@ -315,31 +402,150 @@ fn logical_shell_viewport(state: &StudioState, window_ctx: Option<&Arc<dyn Windo
 #[component]
 pub fn ShellOverlayPortal() -> Element {
     let mut portal = use_context::<Signal<OverlayPortalState>>();
-    let state = use_context::<Signal<StudioState>>();
+    let mut state = use_context::<Signal<StudioState>>();
+    let popover_registry = try_consume_context::<PopoverRegistry>();
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
     let has_window = window_ctx.is_some();
 
-    let snap = portal.read().clone();
-    let Some(kind) = snap.kind else {
-        return rsx! {};
+    let (viewport_size, state_open_id) = {
+        let app = state.read();
+        (
+            logical_shell_viewport(&app, window_ctx.as_ref()),
+            app.open_popover_id.clone(),
+        )
     };
-    let Some(active_id) = snap.active_id else {
+
+    let snap = portal.read().clone();
+    let (
+        active_id,
+        kind,
+        selected,
+        highlighted_idx,
+        preferred_width,
+        max_height,
+        searchable,
+        search_query,
+        fallback_anchor,
+        fallback_cb,
+    ) = if let Some(ref target_id) = state_open_id {
+        if snap.is_open_for(target_id)
+            && let Some(kind) = snap.kind.clone()
+        {
+            (
+                target_id.clone(),
+                kind,
+                snap.selected,
+                snap.highlighted_idx,
+                snap.preferred_width,
+                snap.max_height,
+                snap.searchable,
+                snap.search_query,
+                snap.anchor_rect,
+                snap.on_select,
+            )
+        } else if let Some(desc) = popover_registry
+            .and_then(|reg| reg.entries.read().get(target_id).cloned())
+            .filter(|d| !d.disabled)
+        {
+            let hi = desc
+                .options
+                .iter()
+                .position(|opt| !opt.disabled && opt.value == desc.selected)
+                .or_else(|| desc.options.iter().position(|opt| !opt.disabled))
+                .unwrap_or(0);
+            let pref_w = desc
+                .preferred_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(DEFAULT_POPOVER_WIDTH_PX);
+            (
+                target_id.clone(),
+                OverlayPortalKind::Select(desc.options),
+                desc.selected,
+                hi,
+                pref_w,
+                DEFAULT_POPOVER_MAX_HEIGHT_PX,
+                desc.searchable,
+                String::new(),
+                [12.0, 42.0, pref_w, 26.0],
+                Some(desc.on_select),
+            )
+        } else {
+            return rsx! {};
+        }
+    } else if let (Some(kind), Some(active_id)) = (snap.kind, snap.active_id) {
+        (
+            active_id,
+            kind,
+            snap.selected,
+            snap.highlighted_idx,
+            snap.preferred_width,
+            snap.max_height,
+            snap.searchable,
+            snap.search_query,
+            snap.anchor_rect,
+            snap.on_select,
+        )
+    } else {
         return rsx! {};
     };
 
-    let viewport_size = {
+    let measured_anchor_rect = {
         let app = state.read();
-        logical_shell_viewport(&app, window_ctx.as_ref())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.live_dom_rects
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&active_id).copied())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = &app;
+            None::<[f32; 4]>
+        }
+    };
+    let effective_anchor_rect = measured_anchor_rect.unwrap_or(fallback_anchor);
+
+    let ensure_portal_hydrated = {
+        let active_id = active_id.clone();
+        let kind_clone = kind.clone();
+        let selected = selected.clone();
+        let search_query = search_query.clone();
+        move || {
+            if !portal.peek().is_open_for(&active_id) {
+                let OverlayPortalKind::Select(opts) = &kind_clone;
+                portal.write().open_select(
+                    active_id.clone(),
+                    effective_anchor_rect,
+                    opts.clone(),
+                    selected.clone(),
+                    Some(preferred_width),
+                    searchable,
+                    fallback_cb,
+                );
+                if searchable && !search_query.is_empty() {
+                    portal.write().set_search_query(search_query.clone());
+                }
+            }
+        }
     };
 
     match kind {
         OverlayPortalKind::Select(options) => {
-            let estimated_h = ((options.len().max(1) as f32) * PORTAL_ITEM_HEIGHT_PX
+            let filtered =
+                filter_select_options(&options, if searchable { &search_query } else { "" });
+            let search_h = if searchable {
+                PORTAL_SEARCH_INPUT_HEIGHT_PX
+            } else {
+                0.0
+            };
+            let estimated_h = ((filtered.len().max(1) as f32) * PORTAL_ITEM_HEIGHT_PX
+                + search_h
                 + PORTAL_CHROME_PAD_PX)
-                .min(snap.max_height);
+                .min(max_height);
             let clamped = clamp_popover_rect(
-                snap.anchor_rect,
-                [snap.preferred_width, estimated_h],
+                effective_anchor_rect,
+                [preferred_width, estimated_h],
                 viewport_size,
                 PORTAL_MARGIN_PX,
             );
@@ -347,6 +553,13 @@ pub fn ShellOverlayPortal() -> Element {
             let top_px = clamped[1];
             let width_px = clamped[2];
             let max_h_px = clamped[3];
+            let list_max_h_px = (max_h_px - search_h - PORTAL_CHROME_PAD_PX).max(40.0);
+
+            let mut hydrate_for_key = ensure_portal_hydrated.clone();
+            let mut hydrate_for_search_input = ensure_portal_hydrated.clone();
+            let mut hydrate_for_search_key = ensure_portal_hydrated.clone();
+            let hydrate_for_hover = ensure_portal_hydrated.clone();
+            let hydrate_for_click = ensure_portal_hydrated;
 
             rsx! {
                 div {
@@ -354,6 +567,12 @@ pub fn ShellOverlayPortal() -> Element {
                     class: "shell-overlay-portal",
                     "data-anchor-id": "{active_id}",
                     onmousedown: move |_| {
+                        if state.peek().text_input_focused {
+                            state.write().text_input_focused = false;
+                        }
+                        if state.peek().open_popover_id.is_some() {
+                            state.write().open_popover_id = None;
+                        }
                         portal.write().close();
                     },
                     div {
@@ -370,14 +589,23 @@ pub fn ShellOverlayPortal() -> Element {
                             match evt.key() {
                                 KbKey::Named(KbNamedKey::ArrowDown) => {
                                     evt.prevent_default();
+                                    hydrate_for_key();
                                     portal.write().move_highlight(1);
                                 }
                                 KbKey::Named(KbNamedKey::ArrowUp) => {
                                     evt.prevent_default();
+                                    hydrate_for_key();
                                     portal.write().move_highlight(-1);
                                 }
                                 KbKey::Named(KbNamedKey::Enter) => {
                                     evt.prevent_default();
+                                    hydrate_for_key();
+                                    if state.peek().text_input_focused {
+                                        state.write().text_input_focused = false;
+                                    }
+                                    if state.peek().open_popover_id.is_some() {
+                                        state.write().open_popover_id = None;
+                                    }
                                     if let Some((val, Some(cb))) =
                                         portal.write().take_selection(None)
                                     {
@@ -386,59 +614,145 @@ pub fn ShellOverlayPortal() -> Element {
                                 }
                                 KbKey::Named(KbNamedKey::Escape) => {
                                     evt.prevent_default();
+                                    if state.peek().text_input_focused {
+                                        state.write().text_input_focused = false;
+                                    }
+                                    if state.peek().open_popover_id.is_some() {
+                                        state.write().open_popover_id = None;
+                                    }
                                     portal.write().close();
                                 }
                                 _ => {}
                             }
                         },
-                        div { class: "shell-overlay-list",
-                            for (idx, opt) in options.iter().enumerate() {
-                                {
-                                    let is_selected = opt.value == snap.selected;
-                                    let is_highlighted = idx == snap.highlighted_idx;
-                                    let is_disabled = opt.disabled;
-                                    let mut cls = String::from("shell-overlay-item");
-                                    if is_selected {
-                                        cls.push_str(" selected");
-                                    }
-                                    if is_highlighted {
-                                        cls.push_str(" highlighted");
-                                    }
-                                    if is_disabled {
-                                        cls.push_str(" disabled");
-                                    }
-                                    let item_id = opt
-                                        .semantic_id
-                                        .clone()
-                                        .unwrap_or_else(|| format!("{active_id}.opt.{idx}"));
-                                    let hint_text = opt.hint.clone();
-                                    rsx! {
-                                        button {
-                                            key: "portal-opt-{idx}-{opt.value}",
-                                            id: "{item_id}",
-                                            class: "{cls}",
-                                            disabled: is_disabled,
-                                            onmouseenter: move |_| {
-                                                if !is_disabled {
-                                                    portal.write().highlighted_idx = idx;
+                        if searchable {
+                            div { class: "shell-overlay-search-wrap",
+                                input {
+                                    id: "{active_id}.search",
+                                    class: "shell-overlay-search",
+                                    r#type: "text",
+                                    placeholder: "Filter...",
+                                    value: "{search_query}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
+                                    oninput: move |evt: FormEvent| {
+                                        hydrate_for_search_input();
+                                        portal.write().set_search_query(evt.value());
+                                    },
+                                    onkeydown: move |evt: KeyboardEvent| {
+                                        if has_window {
+                                            return;
+                                        }
+                                        match evt.key() {
+                                            KbKey::Named(KbNamedKey::ArrowDown) => {
+                                                evt.prevent_default();
+                                                hydrate_for_search_key();
+                                                portal.write().move_highlight(1);
+                                            }
+                                            KbKey::Named(KbNamedKey::ArrowUp) => {
+                                                evt.prevent_default();
+                                                hydrate_for_search_key();
+                                                portal.write().move_highlight(-1);
+                                            }
+                                            KbKey::Named(KbNamedKey::Enter) => {
+                                                evt.prevent_default();
+                                                hydrate_for_search_key();
+                                                if state.peek().text_input_focused {
+                                                    state.write().text_input_focused = false;
                                                 }
-                                            },
-                                            onclick: move |_| {
-                                                if is_disabled {
-                                                    return;
+                                                if state.peek().open_popover_id.is_some() {
+                                                    state.write().open_popover_id = None;
                                                 }
                                                 if let Some((val, Some(cb))) =
-                                                    portal.write().take_selection(Some(idx))
+                                                    portal.write().take_selection(None)
                                                 {
                                                     cb.call(val);
                                                 }
-                                            },
-                                            span { class: "shell-overlay-item-label", "{opt.label}" }
-                                            if let Some(ref hint) = hint_text {
-                                                span { class: "shell-overlay-item-hint mono", "{hint}" }
                                             }
-                                            if is_selected {
-                                                span { class: "shell-overlay-item-check", "✓" }
+                                            KbKey::Named(KbNamedKey::Escape) => {
+                                                evt.prevent_default();
+                                                if state.peek().text_input_focused {
+                                                    state.write().text_input_focused = false;
+                                                }
+                                                if state.peek().open_popover_id.is_some() {
+                                                    state.write().open_popover_id = None;
+                                                }
+                                                portal.write().close();
+                                            }
+                                            _ => {}
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                        div {
+                            class: "shell-overlay-list",
+                            style: "max-height: {list_max_h_px:.1}px;",
+                            if filtered.is_empty() {
+                                div { class: "shell-overlay-empty", "No matches" }
+                            } else {
+                                for (idx, opt) in filtered {
+                                    {
+                                        let is_selected = opt.value == selected;
+                                        let is_highlighted = idx == highlighted_idx;
+                                        let is_disabled = opt.disabled;
+                                        let mut cls = String::from("shell-overlay-item");
+                                        if is_selected {
+                                            cls.push_str(" selected");
+                                        }
+                                        if is_highlighted {
+                                            cls.push_str(" highlighted");
+                                        }
+                                        if is_disabled {
+                                            cls.push_str(" disabled");
+                                        }
+                                        let item_id = opt
+                                            .semantic_id
+                                            .clone()
+                                            .unwrap_or_else(|| format!("{active_id}.opt.{idx}"));
+                                        let hint_text = opt.hint.clone();
+                                        let mut hydrate_hover = hydrate_for_hover.clone();
+                                        let mut hydrate_click = hydrate_for_click.clone();
+                                        rsx! {
+                                            button {
+                                                key: "portal-opt-{idx}-{opt.value}",
+                                                id: "{item_id}",
+                                                class: "{cls}",
+                                                disabled: is_disabled,
+                                                onmouseenter: move |_| {
+                                                    if !is_disabled {
+                                                        hydrate_hover();
+                                                        portal.write().highlighted_idx = idx;
+                                                    }
+                                                },
+                                                onclick: move |_| {
+                                                    if is_disabled {
+                                                        return;
+                                                    }
+                                                    hydrate_click();
+                                                    if state.peek().text_input_focused {
+                                                        state.write().text_input_focused = false;
+                                                    }
+                                                    if state.peek().open_popover_id.is_some() {
+                                                        state.write().open_popover_id = None;
+                                                    }
+                                                    if let Some((val, Some(cb))) =
+                                                        portal.write().take_selection(Some(idx))
+                                                    {
+                                                        cb.call(val);
+                                                    }
+                                                },
+                                                span { class: "shell-overlay-item-label", "{opt.label}" }
+                                                if let Some(ref hint) = hint_text {
+                                                    span { class: "shell-overlay-item-hint mono", "{hint}" }
+                                                }
+                                                if is_selected {
+                                                    span { class: "shell-overlay-item-check", "✓" }
+                                                }
                                             }
                                         }
                                     }
@@ -454,7 +768,60 @@ pub fn ShellOverlayPortal() -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::{PORTAL_ANCHOR_GAP_PX, clamp_popover_rect};
+    use super::{
+        OverlayPortalState, PORTAL_ANCHOR_GAP_PX, SelectOption, clamp_popover_rect,
+        filter_select_options,
+    };
+
+    #[test]
+    fn searchable_portal_filters_and_navigates_large_option_lists() {
+        let options: Vec<SelectOption> = (0..220)
+            .map(|i| {
+                let slug = if i == 137 {
+                    "al_6061_t6".to_owned()
+                } else {
+                    format!("mat_{i:03}")
+                };
+                let label = if i == 137 {
+                    "Aluminum 6061-T6".to_owned()
+                } else {
+                    format!("Material Alloy {i:03}")
+                };
+                SelectOption::new(slug.clone(), label).with_semantic_id(format!("sim.mat.{slug}"))
+            })
+            .collect();
+
+        assert_eq!(filter_select_options(&options, "").len(), 220);
+        let by_label = filter_select_options(&options, "ALUMINUM");
+        assert_eq!(by_label.len(), 1);
+        assert_eq!(by_label[0].0, 137);
+
+        let by_slug = filter_select_options(&options, "6061_t6");
+        assert_eq!(by_slug.len(), 1);
+        assert_eq!(by_slug[0].0, 137);
+
+        let mut portal = OverlayPortalState::default();
+        portal.open_select(
+            "sim.material",
+            [1020.0, 140.0, 220.0, 22.0],
+            options,
+            "mat_000",
+            Some(220.0),
+            true,
+            None,
+        );
+        assert!(portal.searchable);
+        portal.set_search_query("6061");
+        assert_eq!(portal.highlighted_idx, 137);
+        portal.move_highlight(1);
+        assert_eq!(portal.highlighted_idx, 137);
+
+        let selected = portal.take_selection(None);
+        assert_eq!(selected.map(|(val, _)| val), Some("al_6061_t6".to_owned()));
+        assert!(!portal.is_open());
+        assert!(!portal.searchable);
+        assert!(portal.search_query.is_empty());
+    }
 
     #[test]
     fn clamp_popover_rect_places_below_when_space_available() {

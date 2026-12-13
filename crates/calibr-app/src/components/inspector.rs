@@ -20,8 +20,8 @@ use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimStudyKind, StudioState,
-    explode_axis_from_label, explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimSetupState, SimStudyKind,
+    StudioState, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -189,11 +189,11 @@ pub fn Inspector() -> Element {
                             }
                         }
                         if !mode_chips.is_empty() {
-                            div { class: "chip-row",
+                            div { class: "checkbox-group",
                                 for (chip_idx, (chip_label, active)) in mode_chips.iter().enumerate() {
                                     button {
                                         key: "chip-{chip_idx}-{chip_label}",
-                                        class: if *active { "mode-chip active" } else { "mode-chip" },
+                                        class: "checkbox-row",
                                         onclick: move |_| {
                                             let mut app = state.write();
                                             if let InspectorPanel::FeatureEdit {
@@ -207,7 +207,11 @@ pub fn Inspector() -> Element {
                                             app.bump_geometry_revision();
                                             sync_bridge(&bridge.read(), &app);
                                         },
-                                        "{chip_label}"
+                                        span {
+                                            class: if *active { "checkbox-box checked" } else { "checkbox-box" },
+                                            if *active { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "{chip_label}" }
                                     }
                                 }
                             }
@@ -304,11 +308,12 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                                 if show_symmetric || show_merge {
-                                    div { class: "chip-row",
+                                    div { class: "checkbox-group",
                                         if show_symmetric {
                                             button {
                                                 id: "feature.symmetric",
-                                                class: if fb.symmetric { "mode-chip active" } else { "mode-chip" },
+                                                "data-semantic-id": "feature.symmetric",
+                                                class: "checkbox-row",
                                                 onmounted: move |evt| {
                                                     register_mounted_node(
                                                         mounted_nodes,
@@ -325,13 +330,18 @@ pub fn Inspector() -> Element {
                                                         b.symmetric = !b.symmetric;
                                                     }
                                                 },
-                                                "Symmetric"
+                                                span {
+                                                    class: if fb.symmetric { "checkbox-box checked" } else { "checkbox-box" },
+                                                    if fb.symmetric { "✓" }
+                                                }
+                                                span { class: "checkbox-label", "Symmetric" }
                                             }
                                         }
                                         if show_merge {
                                             button {
                                                 id: "feature.merge",
-                                                class: if fb.merge { "mode-chip active" } else { "mode-chip" },
+                                                "data-semantic-id": "feature.merge",
+                                                class: "checkbox-row",
                                                 onmounted: move |evt| {
                                                     register_mounted_node(
                                                         mounted_nodes,
@@ -348,15 +358,19 @@ pub fn Inspector() -> Element {
                                                         b.merge = !b.merge;
                                                     }
                                                 },
-                                                "Merge with Body"
+                                                span {
+                                                    class: if fb.merge { "checkbox-box checked" } else { "checkbox-box" },
+                                                    if fb.merge { "✓" }
+                                                }
+                                                span { class: "checkbox-label", "Merge with Body" }
                                             }
                                         }
                                     }
                                 }
                                 if show_through_all {
-                                    div { class: "chip-row",
+                                    div { class: "checkbox-group",
                                         button {
-                                            class: if fb.symmetric { "mode-chip active" } else { "mode-chip" },
+                                            class: "checkbox-row",
                                             onclick: move |_| {
                                                 let mut app = state.write();
                                                 if let InspectorPanel::FeatureBuilder(b) =
@@ -365,12 +379,16 @@ pub fn Inspector() -> Element {
                                                     b.symmetric = !b.symmetric;
                                                 }
                                             },
-                                            "Through All"
+                                            span {
+                                                class: if fb.symmetric { "checkbox-box checked" } else { "checkbox-box" },
+                                                if fb.symmetric { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Through All" }
                                         }
                                     }
                                 }
                                 if show_edge_modes {
-                                    div { class: "chip-row",
+                                    div { class: "segmented-control",
                                         for (mode_key, mode_label) in [
                                             ("sharp", "Sharp Edges"),
                                             ("selected", "Selected"),
@@ -379,9 +397,9 @@ pub fn Inspector() -> Element {
                                             button {
                                                 key: "edge-mode-{mode_key}",
                                                 class: if edge_mode.eq_ignore_ascii_case(mode_key) {
-                                                    "mode-chip active"
+                                                    "seg-btn active"
                                                 } else {
-                                                    "mode-chip"
+                                                    "seg-btn"
                                                 },
                                                 onclick: move |_| {
                                                     let mut app = state.write();
@@ -635,17 +653,16 @@ pub fn Inspector() -> Element {
                         }
                     },
                     InspectorPanel::SimSetup => {
-                        let quick_presets: [(&str, &str); 6] = [
-                            ("al_6061_t6", "Aluminum 6061-T6"),
-                            ("steel_1045", "Steel 1045"),
-                            ("ti_6al_4v", "Ti-6Al-4V"),
-                            ("pla_fdm", "PLA FDM"),
-                            ("petg_fdm", "PETG FDM"),
-                            ("silicone_60a", "Silicone 60A"),
-                        ];
                         let study_options: Vec<SelectOption> = SimStudyKind::ALL
                             .iter()
                             .map(|study| SelectOption::new(study.label(), study.label()))
+                            .collect();
+                        let material_options: Vec<SelectOption> = SimSetupState::available_presets()
+                            .into_iter()
+                            .map(|(slug, name)| {
+                                SelectOption::new(slug.clone(), name)
+                                    .with_semantic_id(format!("sim.mat.{slug}"))
+                            })
                             .collect();
                         let (iso_unit_label, iso_dim, iso_unit) = match sim_setup.plot_mode {
                             FeaPlotMode::VonMises | FeaPlotMode::PrincipalMax => {
@@ -679,52 +696,35 @@ pub fn Inspector() -> Element {
                                         }
                                     },
                                 }
-                                div { class: "sim-preset-grid",
-                                    for (slug, label) in quick_presets {
-                                        {
-                                            let mat_id = format!("sim.mat.{slug}");
-                                            let mat_id_mount = mat_id.clone();
-                                            rsx! {
-                                                button {
-                                                    key: "matlr-{slug}",
-                                                    id: "{mat_id}",
-                                                    class: if sim_setup.material_id == slug {
-                                                        "mode-chip active"
-                                                    } else {
-                                                        "mode-chip"
-                                                    },
-                                                    onmounted: move |evt| {
-                                                        register_mounted_node(
-                                                            mounted_nodes,
-                                                            state,
-                                                            mat_id_mount.clone(),
-                                                            evt.data(),
-                                                        );
-                                                    },
-                                                    onclick: move |_| {
-                                                        let mut app = state.write();
-                                                        if let Err(err) = app.dispatch_human_action(&StudioAction::SimApplyMaterial {
-                                                            slug: slug.to_owned(),
-                                                        }) {
-                                                            app.toast = Some((true, format!("{err}")));
-                                                        }
-                                                        sync_bridge(&bridge.read(), &app);
-                                                    },
-                                                    "{label}"
-                                                }
-                                            }
+                                PopoverSelect {
+                                    id: "sim.material".to_owned(),
+                                    label: "Material".to_owned(),
+                                    options: material_options,
+                                    selected: sim_setup.material_id.clone(),
+                                    placeholder: sim_setup.material_name.clone(),
+                                    compact: true,
+                                    searchable: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |slug: String| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::SimApplyMaterial { slug },
+                                        ) {
+                                            app.toast = Some((true, format!("{err}")));
                                         }
-                                    }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
                                 }
                                 div { class: "field-row",
                                     span { class: "field-label", "Order" }
-                                    div { class: "chip-row",
+                                    div { class: "segmented-control",
                                         button {
                                             id: "sim.order.tet4",
+                                            "data-semantic-id": "sim.order.tet4",
                                             class: if sim_setup.element_order == ElementOrder::Tet4 {
-                                                "mode-chip active"
+                                                "seg-btn active"
                                             } else {
-                                                "mode-chip"
+                                                "seg-btn"
                                             },
                                             onmounted: move |evt| {
                                                 register_mounted_node(
@@ -745,10 +745,11 @@ pub fn Inspector() -> Element {
                                         }
                                         button {
                                             id: "sim.order.tet10",
+                                            "data-semantic-id": "sim.order.tet10",
                                             class: if sim_setup.element_order == ElementOrder::Tet10Straight {
-                                                "mode-chip active"
+                                                "seg-btn active"
                                             } else {
-                                                "mode-chip"
+                                                "seg-btn"
                                             },
                                             onmounted: move |evt| {
                                                 register_mounted_node(
@@ -767,23 +768,6 @@ pub fn Inspector() -> Element {
                                             },
                                             "Tet10"
                                         }
-                                    }
-                                }
-                                div { class: "field-row",
-                                    span { class: "field-label", "Material" }
-                                    input {
-                                        class: "field-input",
-                                        r#type: "text",
-                                        value: "{sim_setup.material_name}",
-                                        onfocus: move |_| {
-                                            state.write().text_input_focused = true;
-                                        },
-                                        onblur: move |_| {
-                                            state.write().text_input_focused = false;
-                                        },
-                                        oninput: move |evt: FormEvent| {
-                                            state.write().sim_setup.material_name = evt.value();
-                                        },
                                     }
                                 }
                             UnitExprInput {
@@ -1108,7 +1092,7 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 }
-                                div { class: "chip-row",
+                                div { class: "segmented-control",
                                     for (mode, mode_slug, mode_label) in [
                                         (FeaPlotMode::VonMises, "von_mises", "Von Mises"),
                                         (FeaPlotMode::Displacement, "displacement", "Displacement"),
@@ -1117,14 +1101,16 @@ pub fn Inspector() -> Element {
                                         {
                                             let plot_id = format!("sim.plot.{mode_slug}");
                                             let plot_id_mount = plot_id.clone();
+                                            let plot_id_attr = plot_id.clone();
                                             rsx! {
                                                 button {
                                                     key: "plot-{mode_label}",
                                                     id: "{plot_id}",
+                                                    "data-semantic-id": "{plot_id_attr}",
                                                     class: if sim_setup.plot_mode == mode {
-                                                        "mode-chip active"
+                                                        "seg-btn active"
                                                     } else {
-                                                        "mode-chip"
+                                                        "seg-btn"
                                                     },
                                                     onmounted: move |evt| {
                                                         register_mounted_node(
@@ -1193,12 +1179,18 @@ pub fn Inspector() -> Element {
                                         span { class: "field-value mono", "{min_fos:.2}" }
                                     }
                                 }
-                                div { class: "chip-row",
+                                div { class: "checkbox-group",
                                     button {
-                                        class: if sim_setup.iso_clip_enabled {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
+                                        id: "sim.iso_clip",
+                                        "data-semantic-id": "sim.iso_clip",
+                                        class: "checkbox-row",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.iso_clip",
+                                                evt.data(),
+                                            );
                                         },
                                         onclick: move |_| {
                                             let mut app = state.write();
@@ -1206,13 +1198,27 @@ pub fn Inspector() -> Element {
                                             app.apply_fea_post_settings();
                                             sync_bridge(&bridge.read(), &app);
                                         },
-                                        if sim_setup.iso_clip_enabled { "ISO Clip: On" } else { "ISO Clip" }
+                                        span {
+                                            class: if sim_setup.iso_clip_enabled {
+                                                "checkbox-box checked"
+                                            } else {
+                                                "checkbox-box"
+                                            },
+                                            if sim_setup.iso_clip_enabled { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "ISO Clip" }
                                     }
                                     button {
-                                        class: if sim_setup.probe_mode {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
+                                        id: "sim.probe",
+                                        "data-semantic-id": "sim.probe",
+                                        class: "checkbox-row",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.probe",
+                                                evt.data(),
+                                            );
                                         },
                                         onclick: move |_| {
                                             let mut app = state.write();
@@ -1225,7 +1231,15 @@ pub fn Inspector() -> Element {
                                             app.toast = Some((false, msg));
                                             sync_bridge(&bridge.read(), &app);
                                         },
-                                        if sim_setup.probe_mode { "Probe: On" } else { "Stress Probe" }
+                                        span {
+                                            class: if sim_setup.probe_mode {
+                                                "checkbox-box checked"
+                                            } else {
+                                                "checkbox-box"
+                                            },
+                                            if sim_setup.probe_mode { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "Stress Probe" }
                                     }
                                 }
                                 if sim_setup.iso_clip_enabled {

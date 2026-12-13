@@ -747,6 +747,7 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) active_sim_collector: Option<SimCollectorTarget>,
     pub(crate) pending_sketch_plane_pick: bool,
     pub(crate) sketch_plane_offset_mm: f64,
+    pub(crate) open_popover_id: Option<String>,
     pub(crate) focused_semantic_id: Option<String>,
     pub(crate) design_study: crate::study::DesignStudyState,
     pub(crate) render_studio: crate::render_studio::RenderStudioState,

@@ -708,15 +708,108 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.sim-preset-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 3px;
+.segmented-control {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  width: 100%;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  padding: 2px;
+  gap: 2px;
+  box-sizing: border-box;
 }
 
-.sim-preset-grid .mode-chip {
-  padding: 2px 5px;
+.field-row .segmented-control {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+}
+
+.seg-btn {
+  flex: 1;
+  min-width: 0;
+  height: 2.2rem;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background-color: transparent;
+  color: var(--text-secondary);
+  font-size: 1.1rem;
+  font-weight: 500;
   text-align: center;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seg-btn:hover {
+  color: var(--text-primary);
+  background-color: var(--bg-hover);
+}
+
+.seg-btn.active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.checkbox-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0;
+}
+
+.checkbox-row {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  min-height: 2.2rem;
+  padding: 1px 2px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background-color: transparent;
+  color: var(--text-primary);
+  font-size: 1.15rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.checkbox-row:hover {
+  color: var(--accent);
+}
+
+.checkbox-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-input);
+  color: var(--text-inverse);
+  font-size: 1.0rem;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.checkbox-box.checked {
+  border-color: var(--accent);
+  background-color: var(--accent);
+  color: var(--text-inverse);
+}
+
+.checkbox-label {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1207,11 +1300,19 @@
   color: var(--text-muted);
 }
 
-.palette-overlay {
+.palette-overlay-wrap {
   position: absolute;
   top: 22px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.palette-overlay {
+  pointer-events: auto;
   width: 460px;
   max-width: 90%;
   border-radius: var(--radius-md);
@@ -1219,7 +1320,6 @@
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-modal);
   overflow: hidden;
-  z-index: 25;
 }
 
 .palette-input-row {
@@ -1512,11 +1612,19 @@
   color: var(--accent);
 }
 
-.dim-hud {
+.dim-hud-wrap {
   position: absolute;
   bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 15;
+}
+
+.dim-hud {
+  pointer-events: auto;
   min-width: 240px;
   padding: 8px 10px;
   border-radius: var(--radius-md);
@@ -1526,7 +1634,6 @@
   display: flex;
   flex-direction: column;
   gap: 5px;
-  z-index: 15;
 }
 
 .dim-hud-header {
@@ -1553,11 +1660,19 @@
   background-color: var(--accent-soft);
 }
 
-.wal-banner {
+.wal-banner-wrap {
   position: absolute;
   top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 22;
+}
+
+.wal-banner {
+  pointer-events: auto;
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -1569,7 +1684,6 @@
   color: var(--text-primary);
   font-size: 1.25rem;
   box-shadow: var(--shadow-modal);
-  z-index: 22;
 }
 
 .drop-overlay {
@@ -1744,6 +1858,9 @@
 .paper-space-border {
   position: relative;
   flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border: 1.5px solid var(--border-strong);
   border-radius: 2px;
   box-shadow: inset 0 0 0 4px var(--bg-app), inset 0 0 0 5px var(--border-subtle);
@@ -1774,10 +1891,6 @@
 }
 
 .paper-empty-prompt {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
   pointer-events: auto;
   display: flex;
   flex-direction: column;
@@ -3294,12 +3407,19 @@
   line-height: 1.4;
 }
 
-.tutorial-hud {
+.tutorial-hud-wrap {
   position: fixed;
-  left: 50%;
+  left: 0;
+  right: 0;
   bottom: 38px;
-  transform: translateX(-50%);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
   z-index: 60;
+}
+
+.tutorial-hud {
+  pointer-events: auto;
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -3375,13 +3495,47 @@
   outline: none;
 }
 
+.shell-overlay-search-wrap {
+  padding: 2px 2px 4px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 3px;
+  flex-shrink: 0;
+}
+
+.shell-overlay-search {
+  width: 100%;
+  height: 2.4rem;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 1.15rem;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.shell-overlay-search:focus {
+  border-color: var(--accent);
+}
+
 .shell-overlay-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1;
+  min-height: 0;
+  max-height: 260px;
   overflow-y: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) var(--bg-input);
+}
+
+.shell-overlay-empty {
+  padding: 8px 10px;
+  color: var(--text-muted);
+  font-size: 1.15rem;
+  text-align: center;
 }
 
 .shell-overlay-item {
@@ -3903,6 +4057,12 @@
   border-color: #94a3b8;
 }
 
+[data-theme="light"] .shell-overlay-search {
+  background-color: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
 [data-theme="light"] .popover-select-trigger,
 [data-theme="light"] .numeric-slider-input,
 [data-theme="light"] .virtual-grid-cell-btn,
@@ -4330,11 +4490,19 @@
 }
 
 /* 3D Datum-Plane Picker Floating Bar */
-.datum-picker-bar {
+.datum-picker-wrap {
   position: absolute;
   bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 16;
+}
+
+.datum-picker-bar {
+  pointer-events: auto;
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -4344,7 +4512,6 @@
   border: 1px solid var(--border-strong);
   background-color: var(--bg-hud);
   box-shadow: var(--shadow-modal);
-  z-index: 16;
 }
 
 .datum-picker-title {

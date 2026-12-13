@@ -83,6 +83,7 @@ pub struct PersistentStudioRenderer {
     phys_height: u32,
     scale: f32,
     last_dom_digest: Option<[u8; 32]>,
+    last_open_popover_id: Option<String>,
     last_base_digest: Option<[u8; 32]>,
     last_base_motion: Option<bool>,
     base_generation: u64,
@@ -184,7 +185,7 @@ impl PersistentStudioRenderer {
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| "studio renderer RGBA buffer size overflow".to_string())?;
 
-        Ok(Self {
+        let mut renderer = Self {
             doc,
             mounted,
             renderer: VelloCpuImageRenderer::new(phys_width, phys_height),
@@ -200,6 +201,7 @@ impl PersistentStudioRenderer {
             phys_height,
             scale,
             last_dom_digest: Some(initial_dom_digest),
+            last_open_popover_id: initial_state.open_popover_id.clone(),
             last_base_digest: None,
             last_base_motion: None,
             base_generation: 0,
@@ -207,7 +209,62 @@ impl PersistentStudioRenderer {
             last_pointer_dirty_rect: None,
             settle_count: 1,
             raster_count: 0,
-        })
+        };
+        renderer.sync_open_popover_layout(initial_state, metrics.viewport_rect);
+        Ok(renderer)
+    }
+
+    fn element_rect_logical(&self, semantic_id: &str) -> Option<[f32; 4]> {
+        let inner = self.doc.inner.borrow();
+        let node_id = inner.get_element_by_id(semantic_id)?;
+        let rect = inner.get_client_bounding_rect(node_id)?;
+        let x = rect.x as f32;
+        let y = rect.y as f32;
+        let w = rect.width as f32;
+        let h = rect.height as f32;
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.5 && h > 0.5 {
+            Some([x, y, w, h])
+        } else {
+            None
+        }
+    }
+
+    fn sync_open_popover_layout(&mut self, state: &StudioState, viewport_rect: [u32; 4]) {
+        if let Some(ref pop_id) = state.open_popover_id {
+            let mut rect_updated = false;
+            if let Some(rect) = self.element_rect_logical(pop_id)
+                && let Ok(mut guard) = state.live_dom_rects.lock()
+            {
+                let differs = guard.get(pop_id).is_none_or(|prev| {
+                    (prev[0] - rect[0]).abs() > 0.5
+                        || (prev[1] - rect[1]).abs() > 0.5
+                        || (prev[2] - rect[2]).abs() > 0.5
+                        || (prev[3] - rect[3]).abs() > 0.5
+                });
+                if differs {
+                    guard.insert(pop_id.clone(), rect);
+                    rect_updated = true;
+                }
+            }
+            let portal_open = self.element_rect_physical("shell.overlay_portal").is_some();
+            if !portal_open || rect_updated {
+                let next_state = prepare_render_state(state, viewport_rect);
+                *self.mounted.pending_state.borrow_mut() = Some(next_state);
+                if let Some(waker) = self.mounted.waker.borrow().as_ref() {
+                    waker.wake_by_ref();
+                }
+                let _ = self.doc.poll(None);
+                self.doc.resolve_and_settle(0.0, None);
+                self.settle_count = self.settle_count.saturating_add(1);
+            }
+        } else if self.last_open_popover_id.is_some()
+            && self.element_rect_physical("shell.overlay_portal").is_some()
+        {
+            let _ = self.doc.poll(None);
+            self.doc.resolve_and_settle(0.0, None);
+            self.settle_count = self.settle_count.saturating_add(1);
+        }
+        self.last_open_popover_id = state.open_popover_id.clone();
     }
 
     /// Physical framebuffer dimensions `(width, height)` in pixels.
@@ -310,6 +367,7 @@ impl PersistentStudioRenderer {
             self.doc.resolve_and_settle(0.0, None);
             self.last_dom_digest = Some(dom_digest);
             self.settle_count = self.settle_count.saturating_add(1);
+            self.sync_open_popover_layout(state, metrics.viewport_rect);
         } else if base_changed {
             let next_state = prepare_render_state(state, metrics.viewport_rect);
             sync_bridge(&self.bridge, &next_state);
@@ -618,6 +676,12 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     hash_str(&mut dom_h, &state.active_layer);
     hash_str(&mut dom_h, &state.export_path);
     hash_str(&mut dom_h, &state.copilot.prompt_input);
+    if let Some(ref pop_id) = state.open_popover_id {
+        dom_h.update(&[1]);
+        hash_str(&mut dom_h, pop_id);
+    } else {
+        dom_h.update(&[0]);
+    }
 
     let mut w = HasherWriter(&mut dom_h);
     let _ = serde_json::to_writer(&mut w, &state.theme);
@@ -1427,7 +1491,8 @@ mod tests {
         let sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
         for id in [
             "tool.fea",
-            "sim.mat.al_6061_t6",
+            "sim.study_kind",
+            "sim.material",
             "sim.order.tet4",
             "sim.order.tet10",
             "sim.fixed_set",
@@ -1438,6 +1503,8 @@ mod tests {
             "sim.plot.von_mises",
             "sim.plot.displacement",
             "sim.plot.fos",
+            "sim.iso_clip",
+            "sim.probe",
         ] {
             assert!(
                 sim_renderer.element_rect_physical(id).is_some(),
@@ -1777,6 +1844,118 @@ mod tests {
         assert_ne!(
             d_fixed, d_sheet,
             "scene.drawing_sheet must invalidate dom_h"
+        );
+
+        state.open_popover_id = Some("topbar.workspace-switcher".to_owned());
+        let d_pop = state_render_digests(&state, vp).0;
+        assert_ne!(d_sheet, d_pop, "open_popover_id must invalidate dom_h");
+        Ok(())
+    }
+
+    #[test]
+    fn drawing_insert_base_view_and_datum_picker_rects_are_centered_without_translate_offset()
+    -> Result<(), String> {
+        let mut draw_state = StudioState::default();
+        draw_state.set_workspace(WorkspaceMode::Drawing);
+        let draw_vp = compute_layout(&draw_state, 1280, 720).viewport_rect;
+        let vp_cx = draw_vp[0] as f32 + (draw_vp[2] as f32) * 0.5;
+        let draw_renderer = PersistentStudioRenderer::new(&draw_state, 1280, 720, 1.0)?;
+        let base_btn = draw_renderer
+            .element_rect_physical("drawing.insert_base_view")
+            .ok_or_else(|| "missing drawing.insert_base_view".to_owned())?;
+        let base_cx = base_btn[0] + base_btn[2] * 0.5;
+        assert!(
+            base_btn[0] < vp_cx && base_btn[0] + base_btn[2] > vp_cx,
+            "drawing.insert_base_view {base_btn:?} must span viewport center x={vp_cx}"
+        );
+        assert!(
+            (base_cx - vp_cx).abs() < 4.0,
+            "drawing.insert_base_view center {base_cx} diverged from viewport center {vp_cx}"
+        );
+
+        let mut datum_state = StudioState::blank();
+        datum_state.enter_sketch_session();
+        let datum_vp = compute_layout(&datum_state, 1280, 720).viewport_rect;
+        let datum_vp_cx = datum_vp[0] as f32 + (datum_vp[2] as f32) * 0.5;
+        let datum_renderer = PersistentStudioRenderer::new(&datum_state, 1280, 720, 1.0)?;
+        let xy_rect = datum_renderer
+            .element_rect_physical("sketch.pick_plane.xy")
+            .ok_or_else(|| "missing sketch.pick_plane.xy".to_owned())?;
+        let cancel_rect = datum_renderer
+            .element_rect_physical("sketch.pick_plane.cancel")
+            .ok_or_else(|| "missing sketch.pick_plane.cancel".to_owned())?;
+        assert!(
+            xy_rect[0] < datum_vp_cx && cancel_rect[0] + cancel_rect[2] > datum_vp_cx,
+            "datum-picker-bar buttons xy={xy_rect:?} cancel={cancel_rect:?} must span viewport center x={datum_vp_cx}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_popover_id_syncs_workspace_switcher_and_searchable_sim_material_dropdowns()
+    -> Result<(), String> {
+        let mut state = StudioState::default();
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        assert!(
+            renderer.element_rect_physical("workspace.sim").is_none(),
+            "workspace.sim option must be closed initially"
+        );
+
+        state.open_popover_id = Some("topbar.workspace-switcher".to_owned());
+        let _ = renderer.render_frame(&state, false, None)?;
+        let portal_rect = renderer
+            .element_rect_physical("shell.overlay_portal")
+            .ok_or_else(|| "missing shell.overlay_portal when popover open".to_owned())?;
+        assert!(portal_rect[2] > 100.0 && portal_rect[3] > 100.0);
+        let trigger_rect = renderer
+            .element_rect_physical("topbar.workspace-switcher")
+            .ok_or_else(|| "missing topbar.workspace-switcher".to_owned())?;
+        let sim_opt_rect = renderer
+            .element_rect_physical("workspace.sim")
+            .ok_or_else(|| "missing workspace.sim option when popover open".to_owned())?;
+        let draw_opt_rect = renderer
+            .element_rect_physical("workspace.drawing")
+            .ok_or_else(|| "missing workspace.drawing option when popover open".to_owned())?;
+        assert!(
+            sim_opt_rect[1] > trigger_rect[1] + trigger_rect[3]
+                && (sim_opt_rect[0] - trigger_rect[0]).abs() < 24.0,
+            "workspace.sim {sim_opt_rect:?} should anchor below trigger {trigger_rect:?}"
+        );
+        assert!(draw_opt_rect[1] > draw_opt_rect[3]);
+
+        state.set_workspace(WorkspaceMode::Sim);
+        assert!(
+            state.open_popover_id.is_none(),
+            "set_workspace must clear open_popover_id"
+        );
+        state.open_sim_setup_inspector();
+        state.open_popover_id = Some("sim.material".to_owned());
+        let _ = renderer.render_frame(&state, false, None)?;
+        let mat_trigger = renderer
+            .element_rect_physical("sim.material")
+            .ok_or_else(|| "missing sim.material trigger".to_owned())?;
+        let search_rect = renderer
+            .element_rect_physical("sim.material.search")
+            .ok_or_else(|| "missing sim.material.search input".to_owned())?;
+        let al_rect = renderer
+            .element_rect_physical("sim.mat.al_6061_t6")
+            .ok_or_else(|| "missing sim.mat.al_6061_t6 option".to_owned())?;
+        assert!(
+            search_rect[1] > mat_trigger[1] + mat_trigger[3] && al_rect[1] > search_rect[1],
+            "sim.material.search {search_rect:?} and sim.mat.al_6061_t6 {al_rect:?} should stack below {mat_trigger:?}"
+        );
+
+        state.dismiss_overlays();
+        assert!(
+            state.open_popover_id.is_none(),
+            "dismiss_overlays must clear open_popover_id"
+        );
+        let _ = renderer.render_frame(&state, false, None)?;
+        assert!(
+            renderer
+                .element_rect_physical("shell.overlay_portal")
+                .is_none(),
+            "shell.overlay_portal must unmount after dismiss_overlays"
         );
         Ok(())
     }

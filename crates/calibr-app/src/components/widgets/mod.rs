@@ -16,9 +16,10 @@ pub use numeric_slider::{
     NumericSlider, NumericSliderProps, clamp_and_snap_value, format_slider_value,
     fraction_to_value, value_to_fraction,
 };
-pub use popover_select::{PopoverSelect, PopoverSelectProps};
+pub use popover_select::{PopoverDescriptor, PopoverRegistry, PopoverSelect, PopoverSelectProps};
 pub use portal::{
     OverlayPortalKind, OverlayPortalState, SelectOption, ShellOverlayPortal, clamp_popover_rect,
+    filter_select_options,
 };
 pub use unit_expr_input::{UnitExprInput, UnitExprInputProps};
 pub use virtual_grid::{

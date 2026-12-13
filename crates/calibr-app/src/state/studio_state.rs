@@ -123,6 +123,8 @@ pub struct StudioState {
     pub active_mode_pill_open: bool,
     /// Opens the bottom Nav Preset selector popup when `true`.
     pub nav_menu_open: bool,
+    /// Semantic ID of a `PopoverSelect` currently forced open via declarative `StudioState`.
+    pub open_popover_id: Option<String>,
     /// Logical UI DPI scale factor (`1.0` for 100%, `1.5` for 150%).
     pub dpi_scale: f32,
     /// Optional live `Sketch2d` automatically projected onto `viewport_rect` during compositing.
@@ -369,6 +371,7 @@ impl Default for StudioState {
             overlay: OverlayScene::new(),
             active_mode_pill_open: false,
             nav_menu_open: false,
+            open_popover_id: None,
             dpi_scale: 1.0,
             active_sketch: None,
             active_measures: Vec::new(),

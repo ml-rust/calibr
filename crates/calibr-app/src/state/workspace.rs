@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use cadr::brep::{BrepModel, SolidId};
+use cadr::brep::{BrepModel, SolidId, TessellatedMesh};
 use cadr::mesh::HalfEdgeMesh;
 use calibr::assembly::{KinematicJoint, MateSpec};
 use calibr::features::PartEvaluation;
@@ -11,7 +11,7 @@ use calibr::model::{BodyId, ConfigId, ContentHash, CstDocument, LifecycleState};
 use calibr::sim::MoldToolingReport;
 use calibr::sketch::{IconCullConfig, Sketch2d};
 use calibr::step::StepImportReport;
-use calibr::view::{CadScene, GpuOverlayLine3d, MeasureResult, NavPreset};
+use calibr::view::{CadScene, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset};
 use serde::{Deserialize, Serialize};
 
 use super::{ExplodeStepEntry, SimSetupState, StudioState};
@@ -717,26 +717,44 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) scene: CadScene,
     pub(crate) active_sketch: Option<(Sketch2d, IconCullConfig)>,
     pub(crate) features: Vec<FeatureTreeRow>,
+    pub(crate) rollback_index: Option<usize>,
     pub(crate) bodies: Vec<BodyTreeRow>,
+    pub(crate) hole_bodies: BTreeSet<u64>,
     pub(crate) params: Vec<ParamRow>,
     pub(crate) collapsed_bodies: BTreeSet<u64>,
     pub(crate) inspector: InspectorPanel,
     pub(crate) sketch_dof_label: String,
     pub(crate) selection_label: String,
+    pub(crate) unit_label: String,
     pub(crate) paper_sheets: Vec<String>,
     pub(crate) active_sheet_index: usize,
     pub(crate) mesh_bodies: BTreeMap<BodyId, HalfEdgeMesh>,
     pub(crate) converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
     pub(crate) assembly_mates: Vec<MateSpec>,
     pub(crate) assembly_joints: Vec<KinematicJoint>,
+    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, TessellatedMesh>,
     pub(crate) exploded_view: bool,
+    pub(crate) exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
+    pub(crate) exploded_base_positions: BTreeMap<BodyId, Vec<[f64; 3]>>,
     pub(crate) explode_steps: Vec<ExplodeStepEntry>,
     pub(crate) explode_factor: f64,
+    pub(crate) explode_selected_step: Option<usize>,
+    pub(crate) explode_draft_body_id: Option<u64>,
+    pub(crate) explode_draft_axis: String,
+    pub(crate) explode_draft_distance_mm: f64,
+    pub(crate) explode_draft_distance_text: String,
     pub(crate) sim_setup: SimSetupState,
     pub(crate) design_study: crate::study::DesignStudyState,
     pub(crate) render_studio: crate::render_studio::RenderStudioState,
     pub(crate) ergo: crate::ergo::ErgoPanelState,
     pub(crate) print_preflight: crate::print_preflight::PrintPreflightState,
+    pub(crate) active_measures: Vec<(MeasureResult, MeasurePrecision)>,
+    pub(crate) world_triad_anchor: Option<[f64; 3]>,
+    pub(crate) mass_summary: Option<String>,
+    pub(crate) drafting_layers: Vec<String>,
+    pub(crate) active_layer: String,
+    pub(crate) drafting_blocks: Vec<String>,
+    pub(crate) drafting_xrefs: Vec<String>,
     pub(crate) overlay_3d_lines: Vec<GpuOverlayLine3d>,
     pub(crate) sim_mesh_wireframe_lines: Vec<([f32; 3], [f32; 3])>,
     pub(crate) world_callouts: Vec<WorldCallout>,

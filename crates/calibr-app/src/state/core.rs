@@ -719,26 +719,44 @@ impl StudioState {
             scene: self.scene.clone(),
             active_sketch: self.active_sketch.clone(),
             features: self.features.clone(),
+            rollback_index: self.rollback_index,
             bodies: self.bodies.clone(),
+            hole_bodies: self.hole_bodies.clone(),
             params: self.params.clone(),
             collapsed_bodies: self.collapsed_bodies.clone(),
             inspector: self.inspector.clone(),
             sketch_dof_label: self.sketch_dof_label.clone(),
             selection_label: self.selection_label.clone(),
+            unit_label: self.unit_label.clone(),
             paper_sheets: self.paper_sheets.clone(),
             active_sheet_index: self.active_sheet_index,
             mesh_bodies: self.mesh_bodies.clone(),
             converted_brep_bodies: self.converted_brep_bodies.clone(),
             assembly_mates: self.assembly_mates.clone(),
             assembly_joints: self.assembly_joints.clone(),
+            kinematic_base_meshes: self.kinematic_base_meshes.clone(),
             exploded_view: self.exploded_view,
+            exploded_offsets: self.exploded_offsets.clone(),
+            exploded_base_positions: self.exploded_base_positions.clone(),
             explode_steps: self.explode_steps.clone(),
             explode_factor: self.explode_factor,
+            explode_selected_step: self.explode_selected_step,
+            explode_draft_body_id: self.explode_draft_body_id,
+            explode_draft_axis: self.explode_draft_axis.clone(),
+            explode_draft_distance_mm: self.explode_draft_distance_mm,
+            explode_draft_distance_text: self.explode_draft_distance_text.clone(),
             sim_setup: self.sim_setup.clone(),
             design_study: self.design_study.clone(),
             render_studio: self.render_studio.clone(),
             ergo: self.ergo.clone(),
             print_preflight: self.print_preflight.clone(),
+            active_measures: self.active_measures.clone(),
+            world_triad_anchor: self.world_triad_anchor,
+            mass_summary: self.mass_summary.clone(),
+            drafting_layers: self.drafting_layers.clone(),
+            active_layer: self.active_layer.clone(),
+            drafting_blocks: self.drafting_blocks.clone(),
+            drafting_xrefs: self.drafting_xrefs.clone(),
             overlay_3d_lines: self.overlay_3d_lines.clone(),
             sim_mesh_wireframe_lines: self.sim_mesh_wireframe_lines.clone(),
             world_callouts: self.world_callouts.clone(),
@@ -762,26 +780,44 @@ impl StudioState {
         self.scene = snap.scene;
         self.active_sketch = snap.active_sketch;
         self.features = snap.features;
+        self.rollback_index = snap.rollback_index;
         self.bodies = snap.bodies;
+        self.hole_bodies = snap.hole_bodies;
         self.params = snap.params;
         self.collapsed_bodies = snap.collapsed_bodies;
         self.inspector = snap.inspector;
         self.sketch_dof_label = snap.sketch_dof_label;
         self.selection_label = snap.selection_label;
+        self.unit_label = snap.unit_label;
         self.paper_sheets = snap.paper_sheets;
         self.active_sheet_index = snap.active_sheet_index;
         self.mesh_bodies = snap.mesh_bodies;
         self.converted_brep_bodies = snap.converted_brep_bodies;
         self.assembly_mates = snap.assembly_mates;
         self.assembly_joints = snap.assembly_joints;
+        self.kinematic_base_meshes = snap.kinematic_base_meshes;
         self.exploded_view = snap.exploded_view;
+        self.exploded_offsets = snap.exploded_offsets;
+        self.exploded_base_positions = snap.exploded_base_positions;
         self.explode_steps = snap.explode_steps;
         self.explode_factor = snap.explode_factor;
+        self.explode_selected_step = snap.explode_selected_step;
+        self.explode_draft_body_id = snap.explode_draft_body_id;
+        self.explode_draft_axis = snap.explode_draft_axis;
+        self.explode_draft_distance_mm = snap.explode_draft_distance_mm;
+        self.explode_draft_distance_text = snap.explode_draft_distance_text;
         self.sim_setup = snap.sim_setup;
         self.design_study = snap.design_study;
         self.render_studio = snap.render_studio;
         self.ergo = snap.ergo;
         self.print_preflight = snap.print_preflight;
+        self.active_measures = snap.active_measures;
+        self.world_triad_anchor = snap.world_triad_anchor;
+        self.mass_summary = snap.mass_summary;
+        self.drafting_layers = snap.drafting_layers;
+        self.active_layer = snap.active_layer;
+        self.drafting_blocks = snap.drafting_blocks;
+        self.drafting_xrefs = snap.drafting_xrefs;
         self.overlay_3d_lines = snap.overlay_3d_lines;
         self.sim_mesh_wireframe_lines = snap.sim_mesh_wireframe_lines;
         self.world_callouts = snap.world_callouts;
@@ -881,26 +917,50 @@ impl StudioState {
             scene: blank_scene,
             active_sketch: None,
             features: Vec::new(),
+            rollback_index: None,
             bodies: Vec::new(),
+            hole_bodies: BTreeSet::new(),
             params: Vec::new(),
             collapsed_bodies: BTreeSet::new(),
             inspector: InspectorPanel::Hidden,
             sketch_dof_label: "Manifold Ready".to_string(),
             selection_label: "0 selected".to_string(),
+            unit_label: "mm".to_string(),
             paper_sheets: vec!["Sheet 1".to_string()],
             active_sheet_index: 0,
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),
             assembly_mates: Vec::new(),
             assembly_joints: Vec::new(),
+            kinematic_base_meshes: BTreeMap::new(),
             exploded_view: false,
+            exploded_offsets: BTreeMap::new(),
+            exploded_base_positions: BTreeMap::new(),
             explode_steps: Vec::new(),
             explode_factor: 0.0,
+            explode_selected_step: None,
+            explode_draft_body_id: None,
+            explode_draft_axis: "+X".to_string(),
+            explode_draft_distance_mm: 40.0,
+            explode_draft_distance_text: "40.0".to_string(),
             sim_setup: super::SimSetupState::default(),
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),
             print_preflight: crate::print_preflight::PrintPreflightState::default(),
+            active_measures: Vec::new(),
+            world_triad_anchor: None,
+            mass_summary: None,
+            drafting_layers: vec![
+                "0".to_string(),
+                "VISIBLE".to_string(),
+                "HIDDEN".to_string(),
+                "CENTER".to_string(),
+                "DIM".to_string(),
+            ],
+            active_layer: "VISIBLE".to_string(),
+            drafting_blocks: Vec::new(),
+            drafting_xrefs: Vec::new(),
             overlay_3d_lines: Vec::new(),
             sim_mesh_wireframe_lines: Vec::new(),
             world_callouts: Vec::new(),

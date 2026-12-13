@@ -121,6 +121,37 @@
     },
     {
       "chapter": "03 Material & FEA",
+      "title": "Assign Fixed Support",
+      "narration": "Constrain the mounting back face (X-min) as a fixed support.",
+      "action": {
+        "action": "sim_set_fixed_support",
+        "face_set": "X-min"
+      },
+      "target_semantic_id": "sim.fixed_set",
+      "duration_ms": 800,
+      "motion": false,
+      "assert": {
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
+      "title": "Assign Structural Load",
+      "narration": "Apply a 1000 N downward load on the cantilever flange face (X-max).",
+      "action": {
+        "action": "sim_set_load",
+        "face_set": "X-max",
+        "force_n": [0.0, 0.0, -1000.0]
+      },
+      "target_semantic_id": "sim.load_set",
+      "duration_ms": 800,
+      "motion": false,
+      "assert": {
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
       "title": "Solve Linear Static FEA",
       "narration": "Run the linear static finite-element solver to evaluate Von Mises stress and factor of safety.",
       "action": {

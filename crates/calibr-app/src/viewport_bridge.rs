@@ -73,6 +73,10 @@ pub struct ViewportSnapshot {
     pub lifecycle: LifecycleState,
     /// Optional live `Sketch2d` projected onto the viewport.
     pub active_sketch: Option<(Sketch2d, IconCullConfig)>,
+    /// `true` when Sketch mode is awaiting 3D datum-plane selection (`XY`/`XZ`/`YZ`).
+    pub pending_sketch_plane_pick: bool,
+    /// Signed datum-plane normal offset in millimetres while picking a sketch plane.
+    pub sketch_plane_offset_mm: f64,
     /// Active toolbar icon used for live sketch crosshair and rubber-band preview rendering.
     pub active_tool: Option<CadIcon>,
     /// First-click 2D anchor point `[u, v]` for interactive sketch rubber-band preview.
@@ -169,6 +173,12 @@ impl ViewportSnapshot {
             in_drawing_workspace,
             lifecycle: state.lifecycle,
             active_sketch,
+            pending_sketch_plane_pick: if in_drawing_workspace {
+                false
+            } else {
+                state.pending_sketch_plane_pick
+            },
+            sketch_plane_offset_mm: state.sketch_plane_offset_mm,
             active_tool: if in_drawing_workspace {
                 None
             } else {
@@ -320,7 +330,9 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
             || guard.latest.sketch_revision != state.sketch_revision
             || guard.latest.theme != state.theme
             || guard.latest.lifecycle != state.lifecycle
-            || guard.latest.in_drawing_workspace != (state.workspace == WorkspaceMode::Drawing))
+            || guard.latest.in_drawing_workspace != (state.workspace == WorkspaceMode::Drawing)
+            || guard.latest.pending_sketch_plane_pick != state.pending_sketch_plane_pick
+            || (guard.latest.sketch_plane_offset_mm - state.sketch_plane_offset_mm).abs() > 1e-6)
     {
         guard.latest = Arc::new(ViewportSnapshot::from_state(state));
         guard.dirty = true;
@@ -592,8 +604,94 @@ pub(crate) fn build_overlay_scene(
         }
     }
 
+    if snap.pending_sketch_plane_pick {
+        for spec in datum_plane_specs(snap) {
+            let mut projected = Vec::with_capacity(4);
+            for corner in spec.corners {
+                if let Some(p) = snap.scene.camera.project_point(corner, vp_w, vp_h) {
+                    projected.push([p[0], p[1]]);
+                }
+            }
+            if projected.len() == 4 {
+                combined.push(OverlayPrimitive::PolygonFill {
+                    outer: projected.clone(),
+                    holes: Vec::new(),
+                    color: spec.fill_color,
+                });
+                combined.push(OverlayPrimitive::Polyline {
+                    points: projected,
+                    closed: true,
+                    color: spec.edge_color,
+                    width: 1.5 * scale,
+                    dashed: false,
+                });
+            }
+            if let Some(lbl_pt) = snap.scene.camera.project_point(spec.label_pos, vp_w, vp_h) {
+                combined.push(OverlayPrimitive::DimensionCallout {
+                    anchor_a: [lbl_pt[0], lbl_pt[1]],
+                    anchor_b: [lbl_pt[0], lbl_pt[1]],
+                    text_pos: [lbl_pt[0], lbl_pt[1]],
+                    label: spec.label.to_owned(),
+                    color: spec.edge_color,
+                });
+            }
+        }
+    }
+
     combined.primitives.extend(snap.overlay.primitives.clone());
     combined
+}
+
+struct DatumPlaneSpec {
+    label: &'static str,
+    corners: [[f64; 3]; 4],
+    label_pos: [f64; 3],
+    edge_color: [f32; 4],
+    fill_color: [f32; 4],
+}
+
+fn datum_plane_specs(snap: &ViewportSnapshot) -> [DatumPlaneSpec; 3] {
+    let s = StudioState::datum_plane_extent_for_scene(&snap.scene);
+    let off = if snap.sketch_plane_offset_mm.is_finite() {
+        snap.sketch_plane_offset_mm
+    } else {
+        0.0
+    };
+    let (xy_col, xz_col, yz_col) = match snap.theme {
+        ThemeMode::Light => (
+            [0.10, 0.42, 0.88, 0.92],
+            [0.06, 0.58, 0.32, 0.92],
+            [0.80, 0.16, 0.16, 0.92],
+        ),
+        ThemeMode::Dark => (
+            [0.32, 0.64, 1.0, 0.92],
+            [0.24, 0.84, 0.50, 0.92],
+            [0.96, 0.36, 0.36, 0.92],
+        ),
+    };
+    [
+        DatumPlaneSpec {
+            label: "XY",
+            corners: [[-s, -s, off], [s, -s, off], [s, s, off], [-s, s, off]],
+            label_pos: [s * 0.72, -s * 0.72, off],
+            edge_color: xy_col,
+            fill_color: [xy_col[0], xy_col[1], xy_col[2], 0.14],
+        },
+        DatumPlaneSpec {
+            label: "XZ",
+            corners: [[-s, off, -s], [s, off, -s], [s, off, s], [-s, off, s]],
+            label_pos: [s * 0.72, off, s * 0.72],
+            edge_color: xz_col,
+            fill_color: [xz_col[0], xz_col[1], xz_col[2], 0.14],
+        },
+        DatumPlaneSpec {
+            label: "YZ",
+            corners: [[off, -s, -s], [off, s, -s], [off, s, s], [off, -s, s]],
+            label_pos: [off, s * 0.72, s * 0.72],
+            edge_color: yz_col,
+            fill_color: [yz_col[0], yz_col[1], yz_col[2], 0.14],
+        },
+    ]
 }
 
 /// Appends `steps` chorded 3D line segments approximating a circular arc on `plane`.
@@ -839,6 +937,18 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
     }
 
     lines.extend(build_sketch_preview_3d_lines(snap));
+
+    if snap.pending_sketch_plane_pick {
+        for spec in datum_plane_specs(snap) {
+            for i in 0..4 {
+                lines.push(GpuOverlayLine3d {
+                    start: spec.corners[i],
+                    end: spec.corners[(i + 1) % 4],
+                    color: spec.edge_color,
+                });
+            }
+        }
+    }
 
     lines
 }

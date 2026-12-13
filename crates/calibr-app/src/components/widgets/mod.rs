@@ -4,6 +4,7 @@ pub mod drag_reorder;
 pub mod numeric_slider;
 pub mod popover_select;
 pub mod portal;
+pub mod unit_expr_input;
 pub mod virtual_grid;
 pub mod virtual_list;
 
@@ -19,6 +20,7 @@ pub use popover_select::{PopoverSelect, PopoverSelectProps};
 pub use portal::{
     OverlayPortalKind, OverlayPortalState, SelectOption, ShellOverlayPortal, clamp_popover_rect,
 };
+pub use unit_expr_input::{UnitExprInput, UnitExprInputProps};
 pub use virtual_grid::{
     GridCellEdit, GridColumnSpec, GridRowData, VirtualDataGrid, VirtualDataGridProps,
     next_editable_cell,

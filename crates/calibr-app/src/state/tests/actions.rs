@@ -256,7 +256,7 @@ fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus(
                         // Retry on the appropriate geometry-populated fixture.
                         let mut geo_st = if matches!(
                             label,
-                            "Region Union" | "Region Cut" | "Region Intersect"
+                            "Region Union" | "Region Cut" | "Region Intersect" | "Finish Sketch"
                         ) {
                             sketch_regions_base.clone()
                         } else if mode == WorkspaceMode::Surface
@@ -394,7 +394,7 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         assert!(st.features.is_empty());
     }
 
-    // Step 1 (HTTP AXP 1-RTT): Switch to Sketch workspace.
+    // Step 1 (HTTP AXP 1-RTT): Switch to Sketch workspace (enters 3D datum-plane picker), then start XY sketch.
     let res = post_action(StudioAction::WorkspaceSet {
         workspace: "sketch".to_owned(),
     })
@@ -403,6 +403,20 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     {
         let st = live_state.lock().await;
         assert_eq!(st.workspace, WorkspaceMode::Sketch);
+        assert!(st.pending_sketch_plane_pick);
+        assert!(st.active_sketch.is_none());
+    }
+    let res = post_action(StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: None,
+        body_id: None,
+        face_index: None,
+    })
+    .await?;
+    assert!(res.ok);
+    {
+        let st = live_state.lock().await;
+        assert!(!st.pending_sketch_plane_pick);
         assert!(st.active_sketch.is_some());
     }
 
@@ -991,6 +1005,20 @@ fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
     assert!(mesh_res.data["nodes"].as_u64().unwrap_or(0) > 0);
     assert!(mesh_res.data["elements"].as_u64().unwrap_or(0) > 0);
 
+    let fix_res = fea_state.dispatch_action(&StudioAction::SimSetFixedSupport {
+        face_set: Some("X-min".to_owned()),
+        body_id: None,
+        face_index: None,
+    })?;
+    assert!(fix_res.ok);
+    let load_res = fea_state.dispatch_action(&StudioAction::SimSetLoad {
+        force_n: Some([0.0, 0.0, -1000.0]),
+        face_set: Some("X-max".to_owned()),
+        body_id: None,
+        face_index: None,
+    })?;
+    assert!(load_res.ok);
+
     let fea_res = fea_state.dispatch_action(&StudioAction::SimRunFea)?;
     assert!(fea_res.ok);
     assert!(
@@ -1420,6 +1448,8 @@ fn stale_compute_result_is_discarded_after_geometry_edit_but_kept_after_camera_o
 
     let mut state = StudioState::default();
     state.open_sample("fea-l-bracket")?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
 
     // 1. Camera orbit (scene_revision only) MUST NOT invalidate an in-flight FEA job.
     let (fea_in1, fea_stamp1) = state.prepare_fea_solve_input_stamped(None)?;
@@ -1509,6 +1539,8 @@ fn superseded_job_id_late_arrival_preserves_active_job_state()
 
     let mut state = StudioState::default();
     state.open_sample("fea-l-bracket")?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
 
     // 1. FEA: start job 1, cancel + supersede with job 2, feed job 1 failure late.
     let fea_c1 = Arc::new(AtomicBool::new(false));
@@ -1670,6 +1702,8 @@ fn doc_save_and_doc_open_confinement_rejects_traversal_and_escapes()
 fn select_face_edge_body_and_fea_face_load_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = StudioState::default();
     state.open_sample("fea-l-bracket")?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
     let host = state.ensure_axp_host()?;
     let dir = std::env::temp_dir().join(format!("calibr_sel_fea_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2105,8 +2139,19 @@ fn sim_toolbar_buttons_open_setup_without_auto_executing_solver_or_mesher() -> R
             "toolbar '{tool_label}' must not auto-generate mesh"
         );
         assert!(state.scene.scalar_legend.is_none());
-        assert_eq!(state.sim_setup.fixed_set, "X-min");
-        assert_eq!(state.sim_setup.load_set, "X-max");
+        assert!(state.sim_setup.fixed_set.is_empty());
+        assert!(state.sim_setup.load_set.is_empty());
+        match tool_label {
+            "Fixture" => assert_eq!(
+                state.active_sim_collector,
+                Some(crate::state::SimCollectorTarget::Fixed)
+            ),
+            "Load" => assert_eq!(
+                state.active_sim_collector,
+                Some(crate::state::SimCollectorTarget::Load)
+            ),
+            _ => {}
+        }
     }
 
     let _ = state.dispatch_action(&StudioAction::ToolInvoke {

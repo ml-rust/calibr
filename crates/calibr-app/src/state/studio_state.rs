@@ -21,7 +21,8 @@ use super::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
     DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel,
     MassPropsCache, OnboardingTutorial, ParamRow, PersistentAssistantRuntime, SidebarDragItem,
-    SimSetupState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    SimCollectorTarget, SimSetupState, SketchSessionState, WorkspaceMode, WorkspaceProfile,
+    WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult};
@@ -197,6 +198,12 @@ pub struct StudioState {
     pub last_pick_index: usize,
     /// Configurable structural FEA setup (element order, material, supports, and loads).
     pub sim_setup: SimSetupState,
+    /// Active Class B face-selection collector in `InspectorPanel::SimSetup`, if any.
+    pub active_sim_collector: Option<SimCollectorTarget>,
+    /// `true` when Sketch mode is waiting for the user to pick a 3D datum plane (`XY`/`XZ`/`YZ`) or planar face.
+    pub pending_sketch_plane_pick: bool,
+    /// Signed normal offset in millimetres applied when picking a datum plane for a new sketch.
+    pub sketch_plane_offset_mm: f64,
     /// Interactive parametric Design Study & Multi-Objective Optimization state.
     pub design_study: crate::study::DesignStudyState,
     /// Interactive Render Studio state (HDRI lighting, lens DOF, materials, progressive path tracing).
@@ -397,6 +404,9 @@ impl Default for StudioState {
             last_pick_hits: Vec::new(),
             last_pick_index: 0,
             sim_setup: SimSetupState::default(),
+            active_sim_collector: None,
+            pending_sketch_plane_pick: false,
+            sketch_plane_offset_mm: 0.0,
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),

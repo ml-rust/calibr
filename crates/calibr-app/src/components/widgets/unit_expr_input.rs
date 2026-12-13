@@ -1,0 +1,109 @@
+//! Class A [`UnitExprInput`] primitive (inset expression box + focus ring + trailing unit badge).
+
+use dioxus_native::prelude::*;
+
+use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::state::StudioState;
+
+/// Props for [`UnitExprInput`].
+#[derive(Props, Clone, PartialEq)]
+pub struct UnitExprInputProps {
+    /// Optional semantic DOM identifier registered with `LiveMountedNodes`.
+    #[props(default)]
+    pub id: Option<String>,
+    /// Row field label rendered beside the inset input box.
+    pub label: String,
+    /// Current formatted value or expression string.
+    pub value: String,
+    /// Trailing unit badge text (`"mm"`, `"deg"`, `"N"`, `"MPa"`, `"GPa"`, `"ratio"`).
+    #[props(default)]
+    pub unit: String,
+    /// Optional external focus ring override.
+    #[props(default)]
+    pub focused: bool,
+    /// Optional live-typing handler invoked on `oninput`.
+    #[props(default)]
+    pub on_input: Option<EventHandler<String>>,
+    /// Optional commit handler invoked on `onchange` or blur when dirty.
+    #[props(default)]
+    pub on_commit: Option<EventHandler<String>>,
+}
+
+/// Class A inset editable box (`.unit-expr-wrap` + `.field-input` + trailing `.unit-badge`).
+#[component]
+pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
+    let mut state = use_context::<Signal<StudioState>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
+    let mut is_focused = use_signal(|| false);
+    let mut draft = use_signal(|| None::<String>);
+
+    let display_val = draft
+        .read()
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| props.value.clone());
+    let wrap_cls = if *is_focused.read() || props.focused {
+        "unit-expr-wrap focused"
+    } else {
+        "unit-expr-wrap"
+    };
+    let id_mount = props.id.clone();
+    let on_input = props.on_input;
+    let on_commit = props.on_commit;
+
+    rsx! {
+        div { class: "field-row",
+            span { class: "field-label", "{props.label}" }
+            div { class: "{wrap_cls}",
+                input {
+                    id: props.id.clone(),
+                    class: "field-input",
+                    r#type: "text",
+                    value: "{display_val}",
+                    onmounted: move |evt| {
+                        if let Some(ref node_id) = id_mount {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                node_id.clone(),
+                                evt.data(),
+                            );
+                        }
+                    },
+                    onfocus: move |_| {
+                        is_focused.set(true);
+                        state.write().text_input_focused = true;
+                    },
+                    onblur: move |_| {
+                        is_focused.set(false);
+                        state.write().text_input_focused = false;
+                        if let Some(val) = draft.write().take()
+                            && let Some(cb) = &on_commit
+                        {
+                            cb.call(val);
+                        }
+                    },
+                    oninput: move |evt: FormEvent| {
+                        let next_val = evt.value();
+                        if on_commit.is_some() {
+                            draft.set(Some(next_val.clone()));
+                        }
+                        if let Some(cb) = &on_input {
+                            cb.call(next_val);
+                        }
+                    },
+                    onchange: move |evt: FormEvent| {
+                        let next_val = evt.value();
+                        draft.set(None);
+                        if let Some(cb) = &on_commit {
+                            cb.call(next_val);
+                        }
+                    },
+                }
+                if !props.unit.is_empty() {
+                    span { class: "unit-badge", "{props.unit}" }
+                }
+            }
+        }
+    }
+}

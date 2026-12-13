@@ -530,6 +530,49 @@
     },
     {
       "chapter": "04 Structural FEA",
+      "title": "Assign Fixed Support",
+      "narration": "Assign X-min as the fixed structural support.",
+      "action": {
+        "action": "sim_set_fixed_support",
+        "face_set": "X-min"
+      },
+      "target_semantic_id": "sim.fixed_set",
+      "duration_ms": 1800,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "04 Structural FEA",
+      "title": "Assign Structural Load",
+      "narration": "Apply a 1000 N downward force on X-max.",
+      "action": {
+        "action": "sim_set_load",
+        "face_set": "X-max",
+        "force_n": [0.0, 0.0, -1000.0]
+      },
+      "target_semantic_id": "sim.load_set",
+      "duration_ms": 1800,
+      "motion": false,
+      "transition": {
+        "glide_ms": 450,
+        "click_ms": 650,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "04 Structural FEA",
       "title": "Solve Linear Static FEA",
       "narration": "Run the study to display Von Mises stress.",
       "action": {

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use blitz_traits::events::BlitzPointerId;
+use calibr::model::{Dimension, Unit};
 use calibr::view::{NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
@@ -20,6 +21,7 @@ use dioxus_native::{CustomWidgetAttr, NodeHandle};
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mounted_node};
+use crate::components::widgets::UnitExprInput;
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
@@ -287,6 +289,10 @@ pub fn Viewport() -> Element {
         viewport_live.sync_from_state_if_needed(&app);
         out
     };
+    let (pending_sketch_plane_pick, sketch_plane_offset_mm) = {
+        let app = state.read();
+        (app.pending_sketch_plane_pick, app.sketch_plane_offset_mm)
+    };
 
     let proj_label = match projection {
         ProjectionMode::Perspective => "Persp",
@@ -413,6 +419,23 @@ pub fn Viewport() -> Element {
                             app.set_viewport_size(w, h);
                         }
                         if btn == Some(PointerButtonKind::Primary)
+                            && app.pending_sketch_plane_pick
+                            && let Some(plane) = app.pick_datum_plane_at(coords.x, coords.y)
+                        {
+                            consumed = true;
+                            let offset = app.sketch_plane_offset_mm;
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::SketchStart {
+                                plane: Some(plane.to_owned()),
+                                offset_mm: Some(offset),
+                                body_id: None,
+                                face_index: None,
+                            }) {
+                                app.toast = Some((true, format!("{err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                            live_down.reset_from_state(&app);
+                            None
+                        } else if btn == Some(PointerButtonKind::Primary)
                             && app.begin_gizmo_drag(coords.x, coords.y)
                         {
                             consumed = true;
@@ -699,6 +722,102 @@ pub fn Viewport() -> Element {
                             },
                             "Exit Isolate"
                         }
+                    }
+                }
+            }
+
+            // 3D Datum-Plane Picker Bar when entering Sketch without an active sketch/face
+            if !zen_mode && workspace == WorkspaceMode::Sketch && pending_sketch_plane_pick {
+                div {
+                    class: "datum-picker-bar",
+                    onmousedown: move |evt| evt.stop_propagation(),
+                    span { class: "datum-picker-title", "Sketch Plane" }
+                    for (plane_slug, plane_label, sem_id, tone_cls) in [
+                        ("xy", "XY", "sketch.pick_plane.xy", "datum-plane-btn plane-xy"),
+                        ("xz", "XZ", "sketch.pick_plane.xz", "datum-plane-btn plane-xz"),
+                        ("yz", "YZ", "sketch.pick_plane.yz", "datum-plane-btn plane-yz"),
+                    ] {
+                        {
+                            let sem_mount = sem_id.to_owned();
+                            rsx! {
+                                button {
+                                    key: "datum-{plane_slug}",
+                                    id: "{sem_id}",
+                                    class: "{tone_cls}",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            sem_mount.clone(),
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let offset = app.sketch_plane_offset_mm;
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::SketchStart {
+                                                plane: Some(plane_slug.to_owned()),
+                                                offset_mm: Some(offset),
+                                                body_id: None,
+                                                face_index: None,
+                                            },
+                                        ) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "{plane_label}"
+                                }
+                            }
+                        }
+                    }
+                    UnitExprInput {
+                        id: Some("sketch.pick_plane.offset".to_owned()),
+                        label: "Offset".to_owned(),
+                        value: format!("{sketch_plane_offset_mm:.1}"),
+                        unit: "mm".to_owned(),
+                        on_input: move |raw: String| {
+                            let mut app = state.write();
+                            if let Ok(v) =
+                                app.eval_inline_expr(&raw, Some(Dimension::LENGTH), Unit::Mm)
+                            {
+                                app.sketch_plane_offset_mm = v;
+                                app.bump_sketch_revision();
+                                sync_bridge(&bridge.read(), &app);
+                            }
+                        },
+                        on_commit: move |raw: String| {
+                            let mut app = state.write();
+                            match app.eval_inline_expr(&raw, Some(Dimension::LENGTH), Unit::Mm) {
+                                Ok(v) => {
+                                    app.sketch_plane_offset_mm = v;
+                                    app.bump_sketch_revision();
+                                    sync_bridge(&bridge.read(), &app);
+                                }
+                                Err(err) => {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                            }
+                        },
+                    }
+                    button {
+                        id: "sketch.pick_plane.cancel",
+                        class: "secondary-btn",
+                        onmounted: move |evt| {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                "sketch.pick_plane.cancel",
+                                evt.data(),
+                            );
+                        },
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.sketch_finish(true);
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "Cancel"
                     }
                 }
             }

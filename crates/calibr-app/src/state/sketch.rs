@@ -9,7 +9,7 @@ use calibr::sketch::{
     fillet_corner, fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d,
     solve_sketch, trim_segment,
 };
-use calibr::view::{OrbitCamera, StandardView};
+use calibr::view::{CadScene, OrbitCamera, StandardView};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::SketchPointRef;
 use numr::dtype::DType;
@@ -138,11 +138,115 @@ impl StudioState {
     // Sketch & Drafting2D Workspace Actions
     // -------------------------------------------------------------------------
 
+    /// Returns the world-space half-extent of the 3D datum-plane triad quads for `scene`.
+    #[must_use]
+    pub(crate) fn datum_plane_extent_for_scene(scene: &CadScene) -> f64 {
+        scene.bounding_box().map_or(36.0, |(bmin, bmax)| {
+            let span = (bmax[0] - bmin[0])
+                .max(bmax[1] - bmin[1])
+                .max(bmax[2] - bmin[2]);
+            (span * 0.45).clamp(24.0, 90.0)
+        })
+    }
+
     pub(super) fn ensure_active_sketch(&mut self) -> &mut Sketch2d {
+        self.pending_sketch_plane_pick = false;
         &mut self
             .active_sketch
             .get_or_insert_with(|| (Sketch2d::new(SketchPlane::xy()), IconCullConfig::default()))
             .0
+    }
+
+    /// Returns `true` when at least one planar B-Rep face is currently selected in the scene.
+    #[must_use]
+    pub fn has_selected_planar_face(&self) -> bool {
+        let Some(eval) = self.last_eval.as_ref() else {
+            return false;
+        };
+        self.scene
+            .selection
+            .selected_faces
+            .iter()
+            .any(|&(bid, fid)| {
+                eval.bodies
+                    .get(&bid)
+                    .is_some_and(|b| b.solid.planar_face_profile(fid).is_ok())
+            })
+    }
+
+    /// Intersects the viewport ray at `(px, py)` against the 3D `XY`/`XZ`/`YZ` datum-plane quads,
+    /// returning the closest hit plane slug (`"xy"`, `"xz"`, or `"yz"`).
+    #[must_use]
+    pub fn pick_datum_plane_at(&self, px: f64, py: f64) -> Option<&'static str> {
+        let (ray_origin, ray_dir) = self.ray_for_pixel(px, py);
+        let extent = Self::datum_plane_extent_for_scene(&self.scene);
+        let offset = if self.sketch_plane_offset_mm.is_finite() {
+            self.sketch_plane_offset_mm
+        } else {
+            0.0
+        };
+        struct DatumCandidate {
+            slug: &'static str,
+            origin: [f64; 3],
+            normal: [f64; 3],
+            u_idx: usize,
+            v_idx: usize,
+        }
+        let candidates = [
+            DatumCandidate {
+                slug: "xy",
+                origin: [0.0, 0.0, offset],
+                normal: [0.0, 0.0, 1.0],
+                u_idx: 0,
+                v_idx: 1,
+            },
+            DatumCandidate {
+                slug: "xz",
+                origin: [0.0, offset, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                u_idx: 0,
+                v_idx: 2,
+            },
+            DatumCandidate {
+                slug: "yz",
+                origin: [offset, 0.0, 0.0],
+                normal: [1.0, 0.0, 0.0],
+                u_idx: 1,
+                v_idx: 2,
+            },
+        ];
+        let mut best: Option<(f64, &'static str)> = None;
+        for cand in candidates {
+            let denom = ray_dir[0] * cand.normal[0]
+                + ray_dir[1] * cand.normal[1]
+                + ray_dir[2] * cand.normal[2];
+            if denom.abs() < 1e-8 {
+                continue;
+            }
+            let diff = [
+                cand.origin[0] - ray_origin[0],
+                cand.origin[1] - ray_origin[1],
+                cand.origin[2] - ray_origin[2],
+            ];
+            let t =
+                (diff[0] * cand.normal[0] + diff[1] * cand.normal[1] + diff[2] * cand.normal[2])
+                    / denom;
+            if !t.is_finite() || t <= 0.0 {
+                continue;
+            }
+            let hit = [
+                ray_origin[0] + ray_dir[0] * t,
+                ray_origin[1] + ray_dir[1] * t,
+                ray_origin[2] + ray_dir[2] * t,
+            ];
+            if hit[cand.u_idx].abs() <= extent
+                && hit[cand.v_idx].abs() <= extent
+                && best.is_none_or(|(best_t, _)| t < best_t)
+            {
+                best = Some((t, cand.slug));
+            }
+        }
+        best.map(|(_, slug)| slug)
     }
 
     pub(super) fn refresh_sketch_dof(&mut self) {
@@ -575,6 +679,7 @@ impl StudioState {
             Sketch2d::new(SketchPlane::xy())
         };
 
+        self.pending_sketch_plane_pick = false;
         self.active_sketch = Some((sketch, IconCullConfig::default()));
         self.workspace = WorkspaceMode::Sketch;
         self.sketch_draw_anchor = None;
@@ -910,6 +1015,8 @@ impl StudioState {
                 )));
             }
         };
+        self.pending_sketch_plane_pick = false;
+        self.sketch_plane_offset_mm = offset;
         self.active_sketch = Some((Sketch2d::new(sketch_plane), IconCullConfig::default()));
         self.workspace = WorkspaceMode::Sketch;
         self.sketch_draw_anchor = None;
@@ -1174,6 +1281,7 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if `discard` is `false` and no active sketch exists or solving fails.
     pub fn sketch_finish(&mut self, discard: bool) -> Result<usize, AppError> {
+        self.pending_sketch_plane_pick = false;
         let return_ws = self
             .sketch_session
             .take()

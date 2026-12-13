@@ -6,7 +6,7 @@ use cadr::brep::{EdgeId, FaceId};
 use calibr::model::BodyId;
 use calibr::view::{HoverState, OrbitCamera, PickEntity, PickHit, ProjectionMode, SceneBvh};
 
-use super::{InspectorPanel, MassPropsCache, StudioState};
+use super::{InspectorPanel, MassPropsCache, SimCollectorTarget, StudioState};
 use crate::document::compute_scene_mass_props;
 use crate::error::AppError;
 
@@ -148,7 +148,25 @@ impl StudioState {
         if let Some(&hit) = self.last_pick_hits.first() {
             let total = self.last_pick_hits.len();
             self.apply_pick_hit(hit, Some((0, total)));
-            if self.inspector == InspectorPanel::ExplodedView {
+            if let Some(target) = self.active_sim_collector
+                && self.inspector == InspectorPanel::SimSetup
+                && let Some(face_hit) = self
+                    .last_pick_hits
+                    .iter()
+                    .find(|h| matches!(h.entity, PickEntity::Face(_)))
+                && let PickEntity::Face(face_id) = face_hit.entity
+            {
+                let res = match target {
+                    SimCollectorTarget::Fixed => self
+                        .sim_set_fixed_support(None, Some((face_hit.body_id.0, face_id.index()))),
+                    SimCollectorTarget::Load => {
+                        self.sim_set_load(None, None, Some((face_hit.body_id.0, face_id.index())))
+                    }
+                };
+                if res.is_ok() {
+                    self.active_sim_collector = None;
+                }
+            } else if self.inspector == InspectorPanel::ExplodedView {
                 self.select_explode_body(hit.body_id.0);
             }
         } else {

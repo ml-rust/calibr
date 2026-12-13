@@ -11,8 +11,9 @@ use super::fea_solve::{
     von_mises_stress_mpa,
 };
 use super::{
-    ComputeRevisionStamp, FeaSolveInput, FeaSolveOutput, InspectorPanel, SimMeshInput,
-    SimMeshOutput, StudioState, execute_fea_solve, execute_sim_mesh, extract_face_boundary_box,
+    ComputeRevisionStamp, FeaSolveInput, FeaSolveOutput, InspectorPanel, SimCollectorTarget,
+    SimMeshInput, SimMeshOutput, StudioState, execute_fea_solve, execute_sim_mesh,
+    extract_face_boundary_box,
 };
 use crate::error::AppError;
 
@@ -36,6 +37,20 @@ impl StudioState {
             return Err(AppError::Render(
                 "an FEA mesh or solve job is already running".to_string(),
             ));
+        }
+        if self.sim_setup.fixed_set.trim().is_empty() {
+            let msg = "Select a Fixed Support face in SimSetup before running FEA".to_string();
+            self.active_sim_collector = Some(SimCollectorTarget::Fixed);
+            self.inspector = InspectorPanel::SimSetup;
+            self.toast = Some((true, msg.clone()));
+            return Err(AppError::Cli(msg));
+        }
+        if self.sim_setup.load_set.trim().is_empty() {
+            let msg = "Select a Load face in SimSetup before running FEA".to_string();
+            self.active_sim_collector = Some(SimCollectorTarget::Load);
+            self.inspector = InspectorPanel::SimSetup;
+            self.toast = Some((true, msg.clone()));
+            return Err(AppError::Cli(msg));
         }
         if self.last_eval.is_none() {
             if !self.history.doc.features().is_empty() {
@@ -465,6 +480,7 @@ impl StudioState {
         } else {
             self.sim_assign_fixed_support();
         }
+        self.active_sim_collector = None;
         Ok(())
     }
 
@@ -528,6 +544,7 @@ impl StudioState {
                 f[0], f[1], f[2], self.sim_setup.load_set
             ),
         ));
+        self.active_sim_collector = None;
         self.bump_sketch_revision();
         Ok(())
     }
@@ -722,100 +739,111 @@ impl StudioState {
         };
 
         self.overlay_3d_lines.clear();
+        self.colored_callouts.clear();
+
+        let has_fixed = !self.sim_setup.fixed_set.trim().is_empty();
+        let has_load = !self.sim_setup.load_set.trim().is_empty();
+        if !has_fixed && !has_load {
+            return;
+        }
 
         // Surface-normal-aligned fixed-support pyramid & ground hatch outside fixed face.
-        let fix_col = match self.theme {
-            ThemeMode::Light => [0.04, 0.55, 0.28, 1.0],
-            ThemeMode::Dark => [0.18, 0.85, 0.45, 1.0],
-        };
-        let (ft1, ft2) = orthonormal_tangent_basis(fix_normal);
-        let s = arrow_len * 0.28;
-        let apex = [
-            fix_pt[0] + fix_normal[0] * 0.8,
-            fix_pt[1] + fix_normal[1] * 0.8,
-            fix_pt[2] + fix_normal[2] * 0.8,
-        ];
-        let base_c = [
-            apex[0] + fix_normal[0] * (s * 0.85),
-            apex[1] + fix_normal[1] * (s * 0.85),
-            apex[2] + fix_normal[2] * (s * 0.85),
-        ];
-        let half_b = s * 0.65;
-        let corners = [
-            offset2(base_c, ft1, half_b, ft2, half_b),
-            offset2(base_c, ft1, -half_b, ft2, half_b),
-            offset2(base_c, ft1, -half_b, ft2, -half_b),
-            offset2(base_c, ft1, half_b, ft2, -half_b),
-        ];
-        for i in 0..4 {
-            self.overlay_3d_lines.push(GpuOverlayLine3d {
-                start: apex,
-                end: corners[i],
-                color: fix_col,
-            });
-            self.overlay_3d_lines.push(GpuOverlayLine3d {
-                start: corners[i],
-                end: corners[(i + 1) % 4],
-                color: fix_col,
-            });
-        }
-        for frac in [-0.7, 0.0, 0.7] {
-            let h_start = offset2(base_c, ft1, frac * half_b, ft2, 0.0);
-            let h_end = [
-                h_start[0] + fix_normal[0] * (s * 0.32) - ft1[0] * (s * 0.28),
-                h_start[1] + fix_normal[1] * (s * 0.32) - ft1[1] * (s * 0.28),
-                h_start[2] + fix_normal[2] * (s * 0.32) - ft1[2] * (s * 0.28),
+        if has_fixed {
+            let fix_col = match self.theme {
+                ThemeMode::Light => [0.04, 0.55, 0.28, 1.0],
+                ThemeMode::Dark => [0.18, 0.85, 0.45, 1.0],
+            };
+            let (ft1, ft2) = orthonormal_tangent_basis(fix_normal);
+            let s = arrow_len * 0.28;
+            let apex = [
+                fix_pt[0] + fix_normal[0] * 0.8,
+                fix_pt[1] + fix_normal[1] * 0.8,
+                fix_pt[2] + fix_normal[2] * 0.8,
             ];
-            self.overlay_3d_lines.push(GpuOverlayLine3d {
-                start: h_start,
-                end: h_end,
-                color: fix_col,
-            });
+            let base_c = [
+                apex[0] + fix_normal[0] * (s * 0.85),
+                apex[1] + fix_normal[1] * (s * 0.85),
+                apex[2] + fix_normal[2] * (s * 0.85),
+            ];
+            let half_b = s * 0.65;
+            let corners = [
+                offset2(base_c, ft1, half_b, ft2, half_b),
+                offset2(base_c, ft1, -half_b, ft2, half_b),
+                offset2(base_c, ft1, -half_b, ft2, -half_b),
+                offset2(base_c, ft1, half_b, ft2, -half_b),
+            ];
+            for i in 0..4 {
+                self.overlay_3d_lines.push(GpuOverlayLine3d {
+                    start: apex,
+                    end: corners[i],
+                    color: fix_col,
+                });
+                self.overlay_3d_lines.push(GpuOverlayLine3d {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                    color: fix_col,
+                });
+            }
+            for frac in [-0.7, 0.0, 0.7] {
+                let h_start = offset2(base_c, ft1, frac * half_b, ft2, 0.0);
+                let h_end = [
+                    h_start[0] + fix_normal[0] * (s * 0.32) - ft1[0] * (s * 0.28),
+                    h_start[1] + fix_normal[1] * (s * 0.32) - ft1[1] * (s * 0.28),
+                    h_start[2] + fix_normal[2] * (s * 0.32) - ft1[2] * (s * 0.28),
+                ];
+                self.overlay_3d_lines.push(GpuOverlayLine3d {
+                    start: h_start,
+                    end: h_end,
+                    color: fix_col,
+                });
+            }
         }
 
-        // Red structural load arrow (shaft + 4 arrowhead chevron wings).
-        let load_col = match self.theme {
-            ThemeMode::Light => [0.78, 0.11, 0.11, 1.0],
-            ThemeMode::Dark => [0.96, 0.28, 0.24, 1.0],
-        };
-        self.overlay_3d_lines.push(GpuOverlayLine3d {
-            start: load_tail,
-            end: load_tip,
-            color: load_col,
-        });
-        let (lu, lv) = orthonormal_tangent_basis(dir);
-        let head_len = arrow_len * 0.28;
-        let head_r = arrow_len * 0.12;
-        let head_base = [
-            load_tip[0] - dir[0] * head_len,
-            load_tip[1] - dir[1] * head_len,
-            load_tip[2] - dir[2] * head_len,
-        ];
-        for wing_end in [
-            offset2(head_base, lu, head_r, lv, 0.0),
-            offset2(head_base, lu, -head_r, lv, 0.0),
-            offset2(head_base, lu, 0.0, lv, head_r),
-            offset2(head_base, lu, 0.0, lv, -head_r),
-        ] {
+        // Red structural load arrow (shaft + 4 arrowhead chevron wings) + force callout.
+        if has_load {
+            let load_col = match self.theme {
+                ThemeMode::Light => [0.78, 0.11, 0.11, 1.0],
+                ThemeMode::Dark => [0.96, 0.28, 0.24, 1.0],
+            };
             self.overlay_3d_lines.push(GpuOverlayLine3d {
-                start: load_tip,
-                end: wing_end,
+                start: load_tail,
+                end: load_tip,
                 color: load_col,
             });
-        }
+            let (lu, lv) = orthonormal_tangent_basis(dir);
+            let head_len = arrow_len * 0.28;
+            let head_r = arrow_len * 0.12;
+            let head_base = [
+                load_tip[0] - dir[0] * head_len,
+                load_tip[1] - dir[1] * head_len,
+                load_tip[2] - dir[2] * head_len,
+            ];
+            for wing_end in [
+                offset2(head_base, lu, head_r, lv, 0.0),
+                offset2(head_base, lu, -head_r, lv, 0.0),
+                offset2(head_base, lu, 0.0, lv, head_r),
+                offset2(head_base, lu, 0.0, lv, -head_r),
+            ] {
+                self.overlay_3d_lines.push(GpuOverlayLine3d {
+                    start: load_tip,
+                    end: wing_end,
+                    color: load_col,
+                });
+            }
 
-        // Force magnitude callout beside the load arrow tail.
-        let force_label = format_force_label(f, f_mag);
-        let callout_col = match self.theme {
-            ThemeMode::Light => [0.73, 0.11, 0.11, 1.0],
-            ThemeMode::Dark => [0.97, 0.44, 0.44, 1.0],
-        };
-        let label_pos = [
-            load_tail[0] + load_normal[0] * (arrow_len * 0.18),
-            load_tail[1] + load_normal[1] * (arrow_len * 0.18),
-            load_tail[2] + load_normal[2] * (arrow_len * 0.18) + arrow_len * 0.12,
-        ];
-        self.colored_callouts = vec![((load_tail, load_tail, label_pos, force_label), callout_col)];
+            let force_label = format_force_label(f, f_mag);
+            let callout_col = match self.theme {
+                ThemeMode::Light => [0.73, 0.11, 0.11, 1.0],
+                ThemeMode::Dark => [0.97, 0.44, 0.44, 1.0],
+            };
+            let label_pos = [
+                load_tail[0] + load_normal[0] * (arrow_len * 0.18),
+                load_tail[1] + load_normal[1] * (arrow_len * 0.18),
+                load_tail[2] + load_normal[2] * (arrow_len * 0.18) + arrow_len * 0.12,
+            ];
+            self.colored_callouts =
+                vec![((load_tail, load_tail, label_pos, force_label), callout_col)];
+        }
     }
 }
 

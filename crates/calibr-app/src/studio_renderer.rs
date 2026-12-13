@@ -1657,6 +1657,22 @@ mod tests {
                 .is_some(),
             "missing 'drawing.insert_base_view' CTA in empty Drawing workspace"
         );
+
+        let mut datum_state = StudioState::blank();
+        datum_state.enter_sketch_session();
+        let datum_renderer = PersistentStudioRenderer::new(&datum_state, 1280, 720, 1.0)?;
+        for sem_id in [
+            "sketch.pick_plane.xy",
+            "sketch.pick_plane.xz",
+            "sketch.pick_plane.yz",
+            "sketch.pick_plane.offset",
+            "sketch.pick_plane.cancel",
+        ] {
+            assert!(
+                datum_renderer.element_rect_physical(sem_id).is_some(),
+                "missing datum-plane picker element '{sem_id}'"
+            );
+        }
         Ok(())
     }
 }

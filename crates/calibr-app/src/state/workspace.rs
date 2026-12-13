@@ -14,7 +14,7 @@ use calibr::step::StepImportReport;
 use calibr::view::{CadScene, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset};
 use serde::{Deserialize, Serialize};
 
-use super::{ExplodeStepEntry, SimSetupState, StudioState};
+use super::{ExplodeStepEntry, SimCollectorTarget, SimSetupState, StudioState};
 use crate::components::icons::CadIcon;
 use crate::document::CommandHistory;
 use crate::settings::PopupGeometry;
@@ -744,6 +744,9 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) explode_draft_distance_mm: f64,
     pub(crate) explode_draft_distance_text: String,
     pub(crate) sim_setup: SimSetupState,
+    pub(crate) active_sim_collector: Option<SimCollectorTarget>,
+    pub(crate) pending_sketch_plane_pick: bool,
+    pub(crate) sketch_plane_offset_mm: f64,
     pub(crate) design_study: crate::study::DesignStudyState,
     pub(crate) render_studio: crate::render_studio::RenderStudioState,
     pub(crate) ergo: crate::ergo::ErgoPanelState,

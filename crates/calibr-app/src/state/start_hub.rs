@@ -576,6 +576,9 @@ impl StudioState {
             });
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
+        self.pending_sketch_plane_pick = false;
+        self.sketch_plane_offset_mm = 0.0;
+        self.active_sim_collector = None;
         self.mesh_bodies.clear();
         self.converted_brep_bodies.clear();
         self.active_sketch = None;
@@ -590,6 +593,9 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.pending_sketch_plane_pick = false;
+        self.sketch_plane_offset_mm = 0.0;
+        self.active_sim_collector = None;
         self.scene.scalar_legend = None;
         self.scene.drawing_sheet = None;
         self.overlay_3d_lines.clear();
@@ -654,6 +660,9 @@ impl StudioState {
         }
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
+        self.pending_sketch_plane_pick = false;
+        self.sketch_plane_offset_mm = 0.0;
+        self.active_sim_collector = None;
         self.mesh_bodies.clear();
         self.converted_brep_bodies.clear();
         self.active_sketch = None;

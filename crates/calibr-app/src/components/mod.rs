@@ -25,5 +25,5 @@ pub use root::{RootApp, StudioRoot, StudioRootProps};
 pub use start_hub::StartHub;
 pub use widgets::{
     NumericSlider, OverlayPortalState, PointerDragReorder, PopoverSelect, SelectOption,
-    ShellOverlayPortal, VirtualDataGrid, VirtualList, VirtualTree,
+    ShellOverlayPortal, UnitExprInput, VirtualDataGrid, VirtualList, VirtualTree,
 };

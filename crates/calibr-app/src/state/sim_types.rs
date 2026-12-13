@@ -64,6 +64,15 @@ const fn default_fos_threshold() -> f64 {
     2.0
 }
 
+/// Target boundary-condition collector focused for interactive 3D face picking in `SimSetup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SimCollectorTarget {
+    /// Fixed Dirichlet support face collector (`sim_setup.fixed_set`).
+    Fixed,
+    /// Structural load application face collector (`sim_setup.load_set`).
+    Load,
+}
+
 /// Configurable structural simulation setup parameters and live post-processing state for FEA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SimSetupState {
@@ -229,8 +238,8 @@ impl SimSetupState {
             thermal_conductivity_w_mk,
             cte_per_k,
             delta_temp_c: 45.0,
-            fixed_set: "X-min".to_string(),
-            load_set: "X-max".to_string(),
+            fixed_set: String::new(),
+            load_set: String::new(),
             load_force_n: [0.0, 0.0, -1000.0],
             is_solving: false,
             active_cancel: None,

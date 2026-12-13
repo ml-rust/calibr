@@ -18,108 +18,12 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
-use crate::components::widgets::{PopoverSelect, SelectOption};
+use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, SimStudyKind, StudioState, explode_axis_from_label,
-    explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimStudyKind, StudioState,
+    explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
-
-/// Props for Class A [`UnitExprInput`] editable numeric/unit expression fields.
-#[derive(Props, Clone, PartialEq)]
-struct UnitExprInputProps {
-    #[props(default)]
-    id: Option<String>,
-    label: String,
-    value: String,
-    #[props(default)]
-    unit: String,
-    #[props(default)]
-    focused: bool,
-    #[props(default)]
-    on_input: Option<EventHandler<String>>,
-    #[props(default)]
-    on_commit: Option<EventHandler<String>>,
-}
-
-/// Class A inset editable box (`.unit-expr-wrap` + `.field-input` + trailing `.unit-badge`).
-#[component]
-fn UnitExprInput(props: UnitExprInputProps) -> Element {
-    let mut state = use_context::<Signal<StudioState>>();
-    let mounted_nodes = use_context::<LiveMountedNodes>();
-    let mut is_focused = use_signal(|| false);
-    let mut draft = use_signal(|| None::<String>);
-
-    let display_val = draft
-        .read()
-        .as_ref()
-        .cloned()
-        .unwrap_or_else(|| props.value.clone());
-    let wrap_cls = if *is_focused.read() || props.focused {
-        "unit-expr-wrap focused"
-    } else {
-        "unit-expr-wrap"
-    };
-    let id_mount = props.id.clone();
-    let on_input = props.on_input;
-    let on_commit = props.on_commit;
-
-    rsx! {
-        div { class: "field-row",
-            span { class: "field-label", "{props.label}" }
-            div { class: "{wrap_cls}",
-                input {
-                    id: props.id.clone(),
-                    class: "field-input",
-                    r#type: "text",
-                    value: "{display_val}",
-                    onmounted: move |evt| {
-                        if let Some(ref node_id) = id_mount {
-                            register_mounted_node(
-                                mounted_nodes,
-                                state,
-                                node_id.clone(),
-                                evt.data(),
-                            );
-                        }
-                    },
-                    onfocus: move |_| {
-                        is_focused.set(true);
-                        state.write().text_input_focused = true;
-                    },
-                    onblur: move |_| {
-                        is_focused.set(false);
-                        state.write().text_input_focused = false;
-                        if let Some(val) = draft.write().take()
-                            && let Some(cb) = &on_commit
-                        {
-                            cb.call(val);
-                        }
-                    },
-                    oninput: move |evt: FormEvent| {
-                        let next_val = evt.value();
-                        if on_commit.is_some() {
-                            draft.set(Some(next_val.clone()));
-                        }
-                        if let Some(cb) = &on_input {
-                            cb.call(next_val);
-                        }
-                    },
-                    onchange: move |evt: FormEvent| {
-                        let next_val = evt.value();
-                        draft.set(None);
-                        if let Some(cb) = &on_commit {
-                            cb.call(next_val);
-                        }
-                    },
-                }
-                if !props.unit.is_empty() {
-                    span { class: "unit-badge", "{props.unit}" }
-                }
-            }
-        }
-    }
-}
 
 /// Right contextual inspector panel (`264 px`).
 #[component]
@@ -131,6 +35,7 @@ pub fn Inspector() -> Element {
     let (
         panel,
         sim_setup,
+        active_sim_collector,
         pull_direction,
         min_draft_deg,
         explode_steps,
@@ -151,6 +56,7 @@ pub fn Inspector() -> Element {
         (
             app.inspector.clone(),
             app.sim_setup.clone(),
+            app.active_sim_collector,
             app.scene.pull_direction,
             app.scene.min_draft_deg,
             app.explode_steps.clone(),
@@ -983,64 +889,116 @@ pub fn Inspector() -> Element {
                                     }
                                 },
                             }
-                            div { class: "field-row",
+                            div {
+                                id: "sim.fixed_set",
+                                "data-semantic-id": "sim.fixed_set",
+                                class: if active_sim_collector == Some(SimCollectorTarget::Fixed) {
+                                    "collector-row active"
+                                } else {
+                                    "collector-row"
+                                },
+                                onmounted: move |evt| {
+                                    register_mounted_node(
+                                        mounted_nodes,
+                                        state,
+                                        "sim.fixed_set",
+                                        evt.data(),
+                                    );
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if app.active_sim_collector == Some(SimCollectorTarget::Fixed) {
+                                        app.active_sim_collector = None;
+                                    } else {
+                                        app.active_sim_collector = Some(SimCollectorTarget::Fixed);
+                                        app.toast = Some((
+                                            false,
+                                            "Click a 3D face in the viewport to assign Fixed Support"
+                                                .to_string(),
+                                        ));
+                                    }
+                                },
                                 span { class: "field-label", "Fixed Set" }
-                                input {
-                                    id: "sim.fixed_set",
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.fixed_set}",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.fixed_set",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        let mut app = state.write();
-                                        app.sim_setup.fixed_set = evt.value();
-                                        app.update_sim_overlay_arrows();
-                                        app.bump_sketch_revision();
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
+                                div { class: "collector-chips",
+                                    if sim_setup.fixed_set.trim().is_empty() {
+                                        span {
+                                            class: "collector-placeholder",
+                                            "Click face in viewport..."
+                                        }
+                                    } else {
+                                        span { class: "collector-chip",
+                                            span { "{sim_setup.fixed_set}" }
+                                            button {
+                                                class: "collector-chip-remove",
+                                                title: "Clear Fixed Support",
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    let mut app = state.write();
+                                                    app.sim_setup.fixed_set.clear();
+                                                    app.update_sim_overlay_arrows();
+                                                    app.bump_sketch_revision();
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                "×"
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            div { class: "field-row",
+                            div {
+                                id: "sim.load_set",
+                                "data-semantic-id": "sim.load_set",
+                                class: if active_sim_collector == Some(SimCollectorTarget::Load) {
+                                    "collector-row active"
+                                } else {
+                                    "collector-row"
+                                },
+                                onmounted: move |evt| {
+                                    register_mounted_node(
+                                        mounted_nodes,
+                                        state,
+                                        "sim.load_set",
+                                        evt.data(),
+                                    );
+                                },
+                                onclick: move |_| {
+                                    let mut app = state.write();
+                                    if app.active_sim_collector == Some(SimCollectorTarget::Load) {
+                                        app.active_sim_collector = None;
+                                    } else {
+                                        app.active_sim_collector = Some(SimCollectorTarget::Load);
+                                        app.toast = Some((
+                                            false,
+                                            "Click a 3D face in the viewport to assign Structural Load"
+                                                .to_string(),
+                                        ));
+                                    }
+                                },
                                 span { class: "field-label", "Load Set" }
-                                input {
-                                    id: "sim.load_set",
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.load_set}",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.load_set",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        let mut app = state.write();
-                                        app.sim_setup.load_set = evt.value();
-                                        app.update_sim_overlay_arrows();
-                                        app.bump_sketch_revision();
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
+                                div { class: "collector-chips",
+                                    if sim_setup.load_set.trim().is_empty() {
+                                        span {
+                                            class: "collector-placeholder",
+                                            "Click face in viewport..."
+                                        }
+                                    } else {
+                                        span { class: "collector-chip",
+                                            span { "{sim_setup.load_set}" }
+                                            button {
+                                                class: "collector-chip-remove",
+                                                title: "Clear Load Set",
+                                                onclick: move |evt| {
+                                                    evt.stop_propagation();
+                                                    let mut app = state.write();
+                                                    app.sim_setup.load_set.clear();
+                                                    app.update_sim_overlay_arrows();
+                                                    app.bump_sketch_revision();
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                "×"
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             UnitExprInput {

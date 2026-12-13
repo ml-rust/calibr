@@ -7,13 +7,16 @@ use calibr_axp::StudioAction;
 use crate::error::AppError;
 use crate::state::fea_solve::select_boundary_nodes_with_box;
 use crate::state::{
-    InspectorPanel, SimSetupState, StudioState, WorkspaceMode, extract_face_boundary_box,
+    InspectorPanel, SimCollectorTarget, SimSetupState, StudioState, WorkspaceMode,
+    extract_face_boundary_box,
 };
 
 #[test]
 fn live_fea_populates_vertex_scalars_and_positive_von_mises_legend() -> Result<(), AppError> {
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
 
     let peak_mpa = state.run_live_fea()?;
     assert!(
@@ -47,14 +50,17 @@ fn configurable_sim_setup_scales_fea_stress_and_populates_gpu_overlay_arrows()
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
 
-    // Run FEA with default Al 6061, -1000 N
+    // Run FEA with Aluminum 6061-T6, -1000 N
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
     let peak_1x = state.run_live_fea()?;
     assert!(peak_1x > 0.0);
     assert!(!state.overlay_3d_lines.is_empty());
 
     // Double the load and switch to Steel 1045 -> linear elastic peak VM stress doubles (~2x)
     state.sim_setup = SimSetupState::steel_1045();
-    state.sim_setup.load_force_n = [0.0, 0.0, -2000.0];
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -2000.0]), Some("X-max"), None)?;
     let (nodes, elems) = state.sim_generate_mesh()?;
     assert!(nodes >= 4 && elems >= 1);
 
@@ -168,6 +174,8 @@ fn side_mirror_housing_sample_evaluates_and_analyzes_mold_draft_cleanly() -> Res
 fn fea_fp64_reactions_instant_fos_plot_switch_and_stress_probe() -> Result<(), AppError> {
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
 
     let peak_vm = state.run_live_fea()?;
     assert!(peak_vm.is_finite() && peak_vm > 0.0);
@@ -262,6 +270,8 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
         workspace: "simulation".to_owned(),
     })?;
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
     let _ = state.run_live_fea()?;
     assert_eq!(state.workspace, WorkspaceMode::Sim);
     assert_eq!(state.inspector, InspectorPanel::SimSetup);
@@ -322,6 +332,8 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
         .map_err(|e| AppError::Render(e.to_string()))?;
 
     state.set_workspace(WorkspaceMode::Sim);
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
     state.update_sim_overlay_arrows();
 
     let red_lines: Vec<_> = state
@@ -370,6 +382,54 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
     assert!(!state.sim_mesh_wireframe_lines.is_empty());
     state.set_workspace(WorkspaceMode::Drawing);
     assert!(state.sim_mesh_wireframe_lines.is_empty());
+    assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.colored_callouts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sim_setup_defaults_unassigned_blocks_solve_until_set_and_routes_collector_face_picks()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // Fresh SimSetupState has empty fixed_set and load_set (no silent pre-selection).
+    assert!(state.sim_setup.fixed_set.is_empty());
+    assert!(state.sim_setup.load_set.is_empty());
+
+    // Running FEA before setting BCs returns a clear error and focuses Fixed collector.
+    let err = state.run_live_fea();
+    assert!(err.is_err());
+    assert_eq!(state.active_sim_collector, Some(SimCollectorTarget::Fixed));
+    assert!(state.toast.as_ref().is_some_and(|(is_err, _)| *is_err));
+
+    // Clicking a 3D face while active_sim_collector is Fixed assigns fixed_set via pick_at.
+    state.set_workspace(WorkspaceMode::Sim);
+    state.open_sim_setup_inspector();
+    state.active_sim_collector = Some(SimCollectorTarget::Fixed);
+    let (w, h) = state.viewport_size;
+    state.pick_at(f64::from(w) * 0.5, f64::from(h) * 0.5);
+    assert!(
+        state.sim_setup.fixed_set.starts_with("Face "),
+        "expected pick_at to populate fixed_set chip, got `{}`",
+        state.sim_setup.fixed_set
+    );
+    assert_eq!(state.active_sim_collector, None);
+
+    // Clicking a 3D face while active_sim_collector is Load assigns load_set via pick_at.
+    state.active_sim_collector = Some(SimCollectorTarget::Load);
+    state.pick_at(f64::from(w) * 0.55, f64::from(h) * 0.45);
+    assert!(
+        state.sim_setup.load_set.starts_with("Face "),
+        "expected pick_at to populate load_set chip, got `{}`",
+        state.sim_setup.load_set
+    );
+    assert_eq!(state.active_sim_collector, None);
+
+    // Clearing the chip resets to empty string and removes callouts.
+    state.sim_setup.fixed_set.clear();
+    state.sim_setup.load_set.clear();
+    state.update_sim_overlay_arrows();
     assert!(state.overlay_3d_lines.is_empty());
     assert!(state.colored_callouts.is_empty());
     Ok(())

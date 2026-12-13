@@ -54,7 +54,7 @@ pub use part_types::{
     MakerShapeKind, explode_axis_from_label, explode_axis_label,
 };
 pub(crate) use sim_types::MassPropsCache;
-pub use sim_types::{SimSetupState, SimStudyKind};
+pub use sim_types::{SimCollectorTarget, SimSetupState, SimStudyKind};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;
 pub use viewport_live::{

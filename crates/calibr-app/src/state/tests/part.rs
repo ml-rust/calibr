@@ -1406,8 +1406,12 @@ fn camera_restores_perspective_isometric_leaving_sketch_and_opening_sample() -> 
         state.scene.camera.target
     );
 
-    // Re-enter blank Sketch -> Ortho Top, then open 3D sample -> Perspective Isometric fitted.
+    // Re-enter blank Sketch -> pending datum-plane pick, then start XY -> Ortho Top, then open 3D sample -> Perspective Isometric fitted.
+    state.active_sketch = None;
     state.set_workspace(WorkspaceMode::Sketch);
+    assert!(state.pending_sketch_plane_pick);
+    state.sketch_start(Some("xy"), None)?;
+    assert!(!state.pending_sketch_plane_pick);
     assert_eq!(state.scene.camera.projection, ProjectionMode::Orthographic);
     state.open_sample("mounting-bracket")?;
     assert_eq!(state.scene.camera.projection, ProjectionMode::Perspective);
@@ -2014,5 +2018,57 @@ fn drawing_workspace_isolates_paper_space_and_clears_toast_on_switch() -> Result
             .iter()
             .all(|&px| px == [255, 255, 255, 255])
     );
+    Ok(())
+}
+
+#[test]
+fn datum_plane_picker_activates_ray_intersects_dismisses_and_roundtrips_tabs()
+-> Result<(), AppError> {
+    use crate::state::SimCollectorTarget;
+
+    let mut state = StudioState::blank();
+    assert!(!state.pending_sketch_plane_pick);
+
+    // Entering Sketch with no active sketch and no pre-selected planar face enters datum-plane pick mode.
+    state.enter_sketch_session();
+    assert_eq!(state.workspace, WorkspaceMode::Sketch);
+    assert!(state.pending_sketch_plane_pick);
+    assert!(state.active_sketch.is_none());
+
+    // Ray-plane intersection hits a datum plane from the isometric 3D camera.
+    let (w, h) = state.viewport_size;
+    let hit_plane = state.pick_datum_plane_at(f64::from(w) * 0.5, f64::from(h) * 0.5);
+    assert!(
+        matches!(hit_plane, Some("xy" | "xz" | "yz")),
+        "expected datum plane hit near viewport center, got {hit_plane:?}"
+    );
+
+    // Cancel dismisses datum-plane pick and returns to parent workspace.
+    let _ = state.sketch_finish(true)?;
+    assert!(!state.pending_sketch_plane_pick);
+    assert_eq!(state.workspace, WorkspaceMode::Part);
+
+    // Tab snapshot isolates pending_sketch_plane_pick, sketch_plane_offset_mm, and active_sim_collector.
+    state.enter_sketch_session();
+    state.sketch_plane_offset_mm = 12.5;
+    state.active_sim_collector = Some(SimCollectorTarget::Load);
+    let idx_b = state.new_document_tab();
+    assert_eq!(idx_b, 1);
+    assert!(!state.pending_sketch_plane_pick);
+    assert!((state.sketch_plane_offset_mm - 0.0).abs() < 1e-12);
+    assert_eq!(state.active_sim_collector, None);
+
+    assert!(state.switch_document_tab(0));
+    assert!(state.pending_sketch_plane_pick);
+    assert!((state.sketch_plane_offset_mm - 12.5).abs() < 1e-12);
+    assert_eq!(state.active_sim_collector, Some(SimCollectorTarget::Load));
+
+    // SketchStart clears pending_sketch_plane_pick and preserves offset_mm.
+    state.sketch_start_with_offset(Some("xz"), Some(12.5), None)?;
+    assert!(!state.pending_sketch_plane_pick);
+    let (sk, _) = state.active_sketch.as_ref().ok_or_else(|| {
+        AppError::Render("missing sketch after sketch_start_with_offset".to_owned())
+    })?;
+    assert!((sk.plane.origin[1] - 12.5).abs() < 1e-9);
     Ok(())
 }

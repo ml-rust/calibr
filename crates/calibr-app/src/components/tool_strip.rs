@@ -8,7 +8,9 @@ use crate::automation::ui_semantic_slug;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption};
-use crate::state::{FeatureBuilderKind, StudioState, WorkspaceMode, WorkspaceProfile};
+use crate::state::{
+    FeatureBuilderKind, SimCollectorTarget, StudioState, WorkspaceMode, WorkspaceProfile,
+};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 /// One button descriptor inside the Row 2 context-sensitive tool strip.
@@ -905,7 +907,16 @@ pub fn execute_toolbar_action(
 
     match label {
         // --- Sim & Sim/CAM ---
-        "FEA" | "Mesh" | "Fixture" | "Fix Support" | "Load" | "Apply Load" => {
+        "FEA" | "Mesh" => {
+            app.active_sim_collector = None;
+            app.open_sim_setup_inspector();
+        }
+        "Fixture" | "Fix Support" => {
+            app.active_sim_collector = Some(SimCollectorTarget::Fixed);
+            app.open_sim_setup_inspector();
+        }
+        "Load" | "Apply Load" => {
+            app.active_sim_collector = Some(SimCollectorTarget::Load);
             app.open_sim_setup_inspector();
         }
         "Von Mises" => {

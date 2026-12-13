@@ -273,6 +273,7 @@ impl StudioState {
         if next_workspace == WorkspaceMode::Sim {
             return;
         }
+        self.active_sim_collector = None;
         let had_sim_setup = self.inspector == InspectorPanel::SimSetup;
         if had_sim_setup {
             self.inspector = InspectorPanel::Hidden;
@@ -339,18 +340,20 @@ impl StudioState {
                 });
             }
             if self.active_sketch.is_none() {
-                let _ = self.ensure_active_sketch();
-                self.refresh_sketch_dof();
-            }
-            if self.scene.bodies.is_empty()
-                && self
-                    .active_sketch
-                    .as_ref()
-                    .is_none_or(|(sk, _)| sk.segments.is_empty())
-            {
-                self.frame_blank_sketch_camera();
+                if self.has_selected_planar_face() {
+                    let _ = self.start_sketch_on_selected_face();
+                    self.pending_sketch_plane_pick = false;
+                } else {
+                    self.pending_sketch_plane_pick = true;
+                    self.sketch_plane_offset_mm = 0.0;
+                    self.sketch_dof_label = "Select a sketch plane (XY, XZ, YZ)".to_string();
+                    self.bump_sketch_revision();
+                }
+            } else {
+                self.pending_sketch_plane_pick = false;
             }
         } else {
+            self.pending_sketch_plane_pick = false;
             self.sketch_session = None;
             if prev_workspace == WorkspaceMode::Sketch
                 && matches!(
@@ -579,6 +582,8 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.pending_sketch_plane_pick = false;
+        self.active_sim_collector = None;
         self.command_palette = None;
         self.active_mode_pill_open = false;
         self.nav_menu_open = false;
@@ -747,6 +752,9 @@ impl StudioState {
             explode_draft_distance_mm: self.explode_draft_distance_mm,
             explode_draft_distance_text: self.explode_draft_distance_text.clone(),
             sim_setup: self.sim_setup.clone(),
+            active_sim_collector: self.active_sim_collector,
+            pending_sketch_plane_pick: self.pending_sketch_plane_pick,
+            sketch_plane_offset_mm: self.sketch_plane_offset_mm,
             design_study: self.design_study.clone(),
             render_studio: self.render_studio.clone(),
             ergo: self.ergo.clone(),
@@ -808,6 +816,9 @@ impl StudioState {
         self.explode_draft_distance_mm = snap.explode_draft_distance_mm;
         self.explode_draft_distance_text = snap.explode_draft_distance_text;
         self.sim_setup = snap.sim_setup;
+        self.active_sim_collector = snap.active_sim_collector;
+        self.pending_sketch_plane_pick = snap.pending_sketch_plane_pick;
+        self.sketch_plane_offset_mm = snap.sketch_plane_offset_mm;
         self.design_study = snap.design_study;
         self.render_studio = snap.render_studio;
         self.ergo = snap.ergo;
@@ -945,6 +956,9 @@ impl StudioState {
             explode_draft_distance_mm: 40.0,
             explode_draft_distance_text: "40.0".to_string(),
             sim_setup: super::SimSetupState::default(),
+            active_sim_collector: None,
+            pending_sketch_plane_pick: false,
+            sketch_plane_offset_mm: 0.0,
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),

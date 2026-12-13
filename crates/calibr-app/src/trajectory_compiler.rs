@@ -1794,7 +1794,7 @@ mod tests {
         assert_eq!(traj.motion_fps, Some(60));
         assert_eq!(traj.pace_wpm, Some(140));
         assert_eq!(traj.theme.as_deref(), Some("light"));
-        assert_eq!(traj.steps.len(), 27);
+        assert_eq!(traj.steps.len(), 29);
         assert!(
             traj.steps
                 .iter()
@@ -1873,7 +1873,7 @@ mod tests {
             report.steps
         );
         assert_eq!(report.failed_steps, 0);
-        assert_eq!(report.total_steps, 27);
+        assert_eq!(report.total_steps, 29);
         for step in &report.steps {
             verify_non_black_png(&out_dir.join(&step.frame_path))?;
         }

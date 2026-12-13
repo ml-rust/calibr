@@ -911,6 +911,55 @@ impl KernelSolid {
         unwrap_ptn_resolution(resolution, feature)
     }
 
+    /// Resolves a vertex [`EntityAnchor`] against `history` without silent fallback.
+    pub fn resolve_vertex_anchor(
+        &self,
+        history: &[EvolutionHistory],
+        anchor: &EntityAnchor,
+        feature: FeatureId,
+    ) -> Result<VertexId, FeatureError> {
+        let resolution =
+            PtnResolver::new().resolve_vertex_anchor_in_model(&self.model, history, anchor)?;
+        unwrap_ptn_resolution(resolution, feature)
+    }
+
+    /// Finds the vertex whose coordinates lie closest to `point` within `tol`.
+    pub fn matching_vertex_near(
+        &self,
+        point: [f64; 3],
+        tol: f64,
+    ) -> Result<VertexId, FeatureError> {
+        check_finite3(point, "vertex probe point")?;
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "vertex probe tolerance must be finite and non-negative, got {tol}"
+            )));
+        }
+        let mut best: Option<(f64, VertexId)> = None;
+        for vid in self.vertex_ids() {
+            if let Some(v) = self.model.vertices.get(vid) {
+                let dist = norm3(sub3(v.point, point));
+                if dist <= tol {
+                    match best {
+                        None => best = Some((dist, vid)),
+                        Some((best_dist, best_vid))
+                            if dist < best_dist - 1e-12
+                                || ((dist - best_dist).abs() <= 1e-12 && vid < best_vid) =>
+                        {
+                            best = Some((dist, vid));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        best.map(|(_, vid)| vid).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "no vertex matched within {tol} mm of point {point:?}"
+            ))
+        })
+    }
+
     /// Evaluates the 3D midpoint of `edge_id` along its curve domain.
     pub fn edge_midpoint(&self, edge_id: EdgeId) -> Result<[f64; 3], FeatureError> {
         let edge = self
@@ -2951,6 +3000,139 @@ pub(crate) fn kernel_assemble_sheet_metal_solid(
     Ok((ks, sew_rep.history))
 }
 
+fn copy_solid_faces_excluding_seam(
+    solid: &KernelSolid,
+    seam_origin: [f64; 3],
+    seam_normal: [f64; 3],
+    dst: &mut BrepModel,
+    temp_shell: ShellId,
+    sew_list: &mut Vec<FaceId>,
+) -> Result<usize, FeatureError> {
+    solid.validate()?;
+    let src = &solid.model;
+    let mut v_map: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let mut e_map: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    let mut skipped = 0usize;
+
+    for old_fid in solid.face_ids() {
+        if let Ok((f_orig, f_norm)) = solid.face_plane_info(old_fid)
+            && dot3(f_norm, seam_normal) > 1.0 - 1e-5
+            && dot3(sub3(f_orig, seam_origin), seam_normal).abs() <= 1e-5
+        {
+            skipped += 1;
+            continue;
+        }
+        let old_face = src
+            .faces
+            .get(old_fid)
+            .ok_or_else(|| BrepError::InvalidEntityId(format!("missing face {old_fid:?}")))?;
+        let copy_loop = |lid,
+                         dst: &mut BrepModel,
+                         v_map: &mut BTreeMap<VertexId, VertexId>,
+                         e_map: &mut BTreeMap<EdgeId, EdgeId>|
+         -> Result<Vec<(EdgeId, bool, Option<Curve2d>)>, FeatureError> {
+            let ces = src.loop_coedges(lid)?;
+            let mut mapped = Vec::with_capacity(ces.len());
+            for ce_id in ces {
+                let ce = src.coedges.get(ce_id).ok_or_else(|| {
+                    BrepError::InvalidEntityId(format!("missing coedge {ce_id:?}"))
+                })?;
+                let new_eid = intern_patch_edge(src, dst, v_map, e_map, ce.edge)?;
+                mapped.push((new_eid, ce.sense, ce.pcurve.clone()));
+            }
+            Ok(mapped)
+        };
+        let mapped_outer = copy_loop(old_face.outer_loop, dst, &mut v_map, &mut e_map)?;
+        let mut mapped_inners = Vec::with_capacity(old_face.inner_loops.len());
+        for &in_lid in &old_face.inner_loops {
+            mapped_inners.push(copy_loop(in_lid, dst, &mut v_map, &mut e_map)?);
+        }
+        let new_fid = dst.add_face_with_loops(
+            temp_shell,
+            old_face.surface.clone(),
+            old_face.sense,
+            &mapped_outer,
+            &mapped_inners,
+        )?;
+        sew_list.push(new_fid);
+    }
+    Ok(skipped)
+}
+
+/// Joins two manifold solids meeting flush across a shared planar seam `(seam_origin, seam_normal)`
+/// where `solid_a` has outward normal `-seam_normal` and `solid_b` has outward normal `+seam_normal`.
+pub(crate) fn kernel_sew_flush_solids(
+    solid_a: &KernelSolid,
+    solid_b: &KernelSolid,
+    seam_origin: [f64; 3],
+    seam_normal: [f64; 3],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let n_hat = normalize3(seam_normal, "flush seam normal")?;
+    let neg_n = neg3(n_hat);
+    let mut model = BrepModel::new();
+    let (temp_solid, temp_shell) = model.create_solid_shell();
+    let mut sew_list = Vec::new();
+
+    let skipped_a = copy_solid_faces_excluding_seam(
+        solid_a,
+        seam_origin,
+        neg_n,
+        &mut model,
+        temp_shell,
+        &mut sew_list,
+    )?;
+    let skipped_b = copy_solid_faces_excluding_seam(
+        solid_b,
+        seam_origin,
+        n_hat,
+        &mut model,
+        temp_shell,
+        &mut sew_list,
+    )?;
+    if skipped_a == 0 || skipped_b == 0 {
+        return Err(FeatureError::NonManifold(format!(
+            "flush seam sewing expected seam faces on both halves (skipped_a={skipped_a}, skipped_b={skipped_b})"
+        )));
+    }
+
+    let sew_cfg = SewConfig {
+        max_tolerance: 1e-4,
+        min_tolerance: DEFAULT_EXACT_TOL,
+        allow_flip_normals: true,
+        split_t_junctions: true,
+        sample_count: 17,
+        origin_feature: Some(origin),
+    };
+    let sew_rep = sew_faces(&mut model, &sew_list, &sew_cfg)?;
+    model.shells.remove(temp_shell);
+    model.solids.remove(temp_solid);
+
+    let [solid_id] = sew_rep.solids.as_slice() else {
+        return Err(FeatureError::NonManifold(format!(
+            "flush seam sewing expected 1 closed solid, got {} solids, {} open shells, {} free edges, {} non-manifold edges",
+            sew_rep.solids.len(),
+            sew_rep.open_shells.len(),
+            sew_rep.free_edges.len(),
+            sew_rep.non_manifold_edges.len(),
+        )));
+    };
+    if !sew_rep.open_shells.is_empty()
+        || !sew_rep.free_edges.is_empty()
+        || !sew_rep.non_manifold_edges.is_empty()
+    {
+        return Err(FeatureError::NonManifold(format!(
+            "flush seam sewing left open/non-manifold boundaries (open_shells={}, free_edges={}, non-manifold={})",
+            sew_rep.open_shells.len(),
+            sew_rep.free_edges.len(),
+            sew_rep.non_manifold_edges.len(),
+        )));
+    }
+    let ks = KernelSolid::new(model, *solid_id)?;
+    ks.validate()?;
+    Ok((ks, sew_rep.history))
+}
+
 fn vpt(model: &BrepModel, id: VertexId) -> Result<[f64; 3], BrepError> {
     model
         .vertices
@@ -3680,10 +3862,233 @@ pub fn kernel_hole(
     Ok((ks, hist))
 }
 
-/// Cuts a self-supporting teardrop hole along `direction` (with roof peak aligned toward
-/// `up_axis` projected onto the hole entry plane) from `target`.
+fn hole_axial_bounds(
+    target: &KernelSolid,
+    entry_point: [f64; 3],
+    d_unit: [f64; 3],
+    outer_diam: f64,
+    csink_overhang_cap: Option<f64>,
+) -> Result<(f64, f64), FeatureError> {
+    let (bmin, bmax) = target.bounding_box()?;
+    let mut proj_min = f64::INFINITY;
+    let mut proj_max = f64::NEG_INFINITY;
+    for ix in [bmin[0], bmax[0]] {
+        for iy in [bmin[1], bmax[1]] {
+            for iz in [bmin[2], bmax[2]] {
+                let s = dot3(sub3([ix, iy, iz], entry_point), d_unit);
+                proj_min = proj_min.min(s);
+                proj_max = proj_max.max(s);
+            }
+        }
+    }
+    if !proj_max.is_finite() || proj_max <= 1e-6 {
+        return Err(FeatureError::InvalidParameter(
+            "hole direction does not enter target solid bounding box".to_string(),
+        ));
+    }
+    let span = (proj_max - proj_min).max(outer_diam).max(1.0);
+    let overhang = csink_overhang_cap.unwrap_or_else(|| (0.15 * span).clamp(0.05, 1.0));
+    let exit_margin = (0.25 * span).clamp(0.1, 2.0);
+    Ok((overhang, proj_max + exit_margin))
+}
+
+/// Builds the standalone revolved analytic cutter solid for a [`HoleSpec`] against `target`.
+pub(crate) fn build_hole_cutter_solid(
+    target: &KernelSolid,
+    spec: HoleSpec,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    target.validate()?;
+    check_finite3(spec.entry_point, "hole entry_point")?;
+    let d_unit = normalize3(spec.direction, "hole direction")?;
+
+    let (outer_diam, csink_overhang_cap) = match spec.kind {
+        HoleKind::Simple {
+            diameter,
+            depth,
+            tip_angle,
+        } => {
+            if !diameter.is_finite() || diameter <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "hole diameter must be finite and positive, got {diameter}"
+                )));
+            }
+            if let Some(d) = depth
+                && (!d.is_finite() || d <= 1e-6)
+            {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "hole depth must be finite and positive, got {d}"
+                )));
+            }
+            if let Some(alpha) = tip_angle {
+                if depth.is_none() {
+                    return Err(FeatureError::InvalidParameter(
+                        "through-hole cannot specify tip_angle".to_string(),
+                    ));
+                }
+                if !alpha.is_finite() || alpha <= 1e-6 || alpha >= PI - 1e-6 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "hole tip_angle must be finite in (0, PI), got {alpha}"
+                    )));
+                }
+            }
+            (diameter, None)
+        }
+        HoleKind::Counterbore {
+            diameter,
+            depth,
+            cbore_diameter,
+            cbore_depth,
+        } => {
+            if !diameter.is_finite()
+                || diameter <= 1e-6
+                || !cbore_diameter.is_finite()
+                || cbore_diameter <= diameter + 1e-6
+            {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "counterbore diameter ({cbore_diameter}) must exceed bore diameter ({diameter})"
+                )));
+            }
+            if !cbore_depth.is_finite() || cbore_depth <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "counterbore depth must be finite and positive, got {cbore_depth}"
+                )));
+            }
+            if let Some(d) = depth
+                && (!d.is_finite() || d <= cbore_depth + 1e-6)
+            {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "counterbore total depth ({d}) must exceed cbore_depth ({cbore_depth})"
+                )));
+            }
+            (cbore_diameter, None)
+        }
+        HoleKind::Countersink {
+            diameter,
+            depth,
+            csink_diameter,
+            csink_angle,
+        } => {
+            if !diameter.is_finite()
+                || diameter <= 1e-6
+                || !csink_diameter.is_finite()
+                || csink_diameter <= diameter + 1e-6
+            {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "countersink diameter ({csink_diameter}) must exceed bore diameter ({diameter})"
+                )));
+            }
+            if !csink_angle.is_finite() || csink_angle <= 1e-6 || csink_angle >= PI - 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "countersink angle must be finite in (0, PI), got {csink_angle}"
+                )));
+            }
+            let half_tan = (0.5 * csink_angle).tan();
+            let h_csink = 0.5 * (csink_diameter - diameter) / half_tan;
+            if !h_csink.is_finite() || h_csink <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(
+                    "countersink cone axial height is degenerate".to_string(),
+                ));
+            }
+            if let Some(d) = depth
+                && (!d.is_finite() || d <= h_csink + 1e-6)
+            {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "countersink total depth ({d}) must exceed countersink height ({h_csink:.6})"
+                )));
+            }
+            let oh = (0.15 * csink_diameter / half_tan.max(0.25)).clamp(0.02, 0.5 * csink_diameter);
+            (csink_diameter, Some(oh))
+        }
+    };
+
+    let (oh, z_through) = hole_axial_bounds(
+        target,
+        spec.entry_point,
+        d_unit,
+        outer_diam,
+        csink_overhang_cap,
+    )?;
+
+    let pts: Vec<[f64; 2]> = match spec.kind {
+        HoleKind::Simple {
+            diameter,
+            depth,
+            tip_angle: None,
+        } => {
+            let r = 0.5 * diameter;
+            let z_end = depth.unwrap_or(z_through);
+            vec![[0.0, -oh], [r, -oh], [r, z_end], [0.0, z_end]]
+        }
+        HoleKind::Simple {
+            diameter,
+            depth: Some(d),
+            tip_angle: Some(alpha),
+        } => {
+            let r = 0.5 * diameter;
+            let h_tip = r / (0.5 * alpha).tan();
+            vec![[0.0, -oh], [r, -oh], [r, d], [0.0, d + h_tip]]
+        }
+        HoleKind::Simple {
+            depth: None,
+            tip_angle: Some(_),
+            ..
+        } => {
+            return Err(FeatureError::InvalidParameter(
+                "through-hole cannot specify tip_angle".to_string(),
+            ));
+        }
+        HoleKind::Counterbore {
+            diameter,
+            depth,
+            cbore_diameter,
+            cbore_depth,
+        } => {
+            let r = 0.5 * diameter;
+            let r_cb = 0.5 * cbore_diameter;
+            let z_end = depth.unwrap_or_else(|| z_through.max(cbore_depth + 0.5));
+            vec![
+                [0.0, -oh],
+                [r_cb, -oh],
+                [r_cb, cbore_depth],
+                [r, cbore_depth],
+                [r, z_end],
+                [0.0, z_end],
+            ]
+        }
+        HoleKind::Countersink {
+            diameter,
+            depth,
+            csink_diameter,
+            csink_angle,
+        } => {
+            let r = 0.5 * diameter;
+            let r_cs = 0.5 * csink_diameter;
+            let half_tan = (0.5 * csink_angle).tan();
+            let h_csink = (r_cs - r) / half_tan;
+            let r_top = r_cs + oh * half_tan;
+            let z_end = depth.unwrap_or_else(|| z_through.max(h_csink + 0.5));
+            vec![
+                [0.0, -oh],
+                [r_top, -oh],
+                [r, h_csink],
+                [r, z_end],
+                [0.0, z_end],
+            ]
+        }
+    };
+
+    let (r_dir, _) = orthonormal_basis_from_normal(d_unit)?;
+    let loop_2d = ProfileLoop2d::polygon(&pts)?;
+    let prof = Profile2d::new(spec.entry_point, r_dir, d_unit, loop_2d, Vec::new())?;
+    kernel_revolve(
+        &prof,
+        RevolveConfig::new(spec.entry_point, d_unit, TAU, spec.origin),
+    )
+}
+
+/// Builds the standalone teardrop cutter solid for `target`.
 #[allow(clippy::too_many_arguments)]
-pub fn kernel_teardrop_hole(
+pub(crate) fn build_teardrop_cutter_solid(
     target: &KernelSolid,
     entry_point: [f64; 3],
     direction: [f64; 3],
@@ -3775,9 +4180,34 @@ pub fn kernel_teardrop_hole(
     };
     let cutter_origin = add3(entry_point, scale3(d_unit, -overhang));
     let profile = Profile2d::new(cutter_origin, u_axis, v_axis, outer, Vec::new())?;
-    let (cutter_solid, _) = kernel_extrude(
+    kernel_extrude(
         &profile,
         ExtrudeConfig::new(z_end + overhang, false, origin),
+    )
+}
+
+/// Cuts a self-supporting teardrop hole along `direction` (with roof peak aligned toward
+/// `up_axis` projected onto the hole entry plane) from `target`.
+#[allow(clippy::too_many_arguments)]
+pub fn kernel_teardrop_hole(
+    target: &KernelSolid,
+    entry_point: [f64; 3],
+    direction: [f64; 3],
+    diameter_mm: f64,
+    depth_mm: Option<f64>,
+    overhang_angle_deg: f64,
+    up_axis: [f64; 3],
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let (cutter_solid, _) = build_teardrop_cutter_solid(
+        target,
+        entry_point,
+        direction,
+        diameter_mm,
+        depth_mm,
+        overhang_angle_deg,
+        up_axis,
+        origin,
     )?;
     let (out_solid, hist) = kernel_boolean(target, &cutter_solid, BooleanOp::Difference)?;
     let any_cutter_survived = hist
@@ -3793,19 +4223,14 @@ pub fn kernel_teardrop_hole(
     Ok((out_solid, hist))
 }
 
-/// Locates the through-hole exit point on `base_before_hole` along `(entry_point, direction)`
-/// and cuts a far-side counterbore or countersink `seat` inward along `-direction`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn kernel_far_side_seat(
+fn resolve_far_side_seat_exit(
     base_before_hole: &KernelSolid,
-    after_main_hole: &KernelSolid,
     entry_point: [f64; 3],
     direction: [f64; 3],
     bore_diameter_mm: f64,
     front_seat_depth_mm: f64,
     seat: FarSideSeatSpec,
-    origin: OriginFeature,
-) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+) -> Result<([f64; 3], [f64; 3]), FeatureError> {
     check_finite3(entry_point, "far-side hole entry_point")?;
     let d_unit = normalize3(direction, "far-side hole direction")?;
     let (bmin, bmax) = base_before_hole.bounding_box()?;
@@ -3863,17 +4288,6 @@ pub(crate) fn kernel_far_side_seat(
                     "far_side_counterbore depth ({depth_mm}) plus front seat ({front_seat_depth_mm}) exceeds plate thickness ({axis_span})"
                 )));
             }
-            let spec = HoleSpec::new(
-                exit_point,
-                inward_dir,
-                HoleKind::Simple {
-                    diameter: diameter_mm,
-                    depth: Some(depth_mm),
-                    tip_angle: None,
-                },
-                origin,
-            );
-            kernel_hole(after_main_hole, spec)
         }
         FarSideSeatSpec::Countersink {
             diameter_mm,
@@ -3890,9 +4304,7 @@ pub(crate) fn kernel_far_side_seat(
                 )));
             }
             let half_tan = (0.5 * angle_deg.to_radians()).tan();
-            let r_cs = 0.5 * diameter_mm;
-            let r_bore = 0.5 * bore_diameter_mm;
-            let h_csink = (r_cs - r_bore) / half_tan;
+            let h_csink = (0.5 * diameter_mm - 0.5 * bore_diameter_mm) / half_tan;
             if !h_csink.is_finite() || h_csink <= 1e-6 {
                 return Err(FeatureError::InvalidParameter(
                     "far_side_countersink height is degenerate".to_string(),
@@ -3903,15 +4315,115 @@ pub(crate) fn kernel_far_side_seat(
                     "far_side_countersink height ({h_csink}) plus front seat ({front_seat_depth_mm}) exceeds plate thickness ({axis_span})"
                 )));
             }
+        }
+    }
+    Ok((exit_point, inward_dir))
+}
+
+/// Builds the standalone far-side counterbore or countersink cutter solid for `base_before_hole`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_far_side_seat_cutter_solid(
+    base_before_hole: &KernelSolid,
+    entry_point: [f64; 3],
+    direction: [f64; 3],
+    bore_diameter_mm: f64,
+    front_seat_depth_mm: f64,
+    seat: FarSideSeatSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let (exit_point, inward_dir) = resolve_far_side_seat_exit(
+        base_before_hole,
+        entry_point,
+        direction,
+        bore_diameter_mm,
+        front_seat_depth_mm,
+        seat,
+    )?;
+    match seat {
+        FarSideSeatSpec::Counterbore {
+            diameter_mm,
+            depth_mm,
+        } => {
+            let spec = HoleSpec::new(
+                exit_point,
+                inward_dir,
+                HoleKind::Simple {
+                    diameter: diameter_mm,
+                    depth: Some(depth_mm),
+                    tip_angle: None,
+                },
+                origin,
+            );
+            build_hole_cutter_solid(base_before_hole, spec)
+        }
+        FarSideSeatSpec::Countersink {
+            diameter_mm,
+            angle_deg,
+        } => {
+            let half_tan = (0.5 * angle_deg.to_radians()).tan();
+            let r_cs = 0.5 * diameter_mm;
             let oh = (0.15 * diameter_mm / half_tan.max(0.25)).clamp(0.02, 0.5 * diameter_mm);
             let r_top = r_cs + oh * half_tan;
             let h_apex = r_cs / half_tan;
             let (r_dir, _) = orthonormal_basis_from_normal(inward_dir)?;
             let rz_loop = ProfileLoop2d::polygon(&[[0.0, -oh], [r_top, -oh], [0.0, h_apex]])?;
             let prof = Profile2d::new(exit_point, r_dir, inward_dir, rz_loop, Vec::new())?;
-            let (cone_cutter, _) = kernel_revolve(
+            kernel_revolve(
                 &prof,
                 RevolveConfig::new(exit_point, inward_dir, TAU, origin),
+            )
+        }
+    }
+}
+
+/// Locates the through-hole exit point on `base_before_hole` along `(entry_point, direction)`
+/// and cuts a far-side counterbore or countersink `seat` inward along `-direction`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn kernel_far_side_seat(
+    base_before_hole: &KernelSolid,
+    after_main_hole: &KernelSolid,
+    entry_point: [f64; 3],
+    direction: [f64; 3],
+    bore_diameter_mm: f64,
+    front_seat_depth_mm: f64,
+    seat: FarSideSeatSpec,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let (exit_point, inward_dir) = resolve_far_side_seat_exit(
+        base_before_hole,
+        entry_point,
+        direction,
+        bore_diameter_mm,
+        front_seat_depth_mm,
+        seat,
+    )?;
+
+    match seat {
+        FarSideSeatSpec::Counterbore {
+            diameter_mm,
+            depth_mm,
+        } => {
+            let spec = HoleSpec::new(
+                exit_point,
+                inward_dir,
+                HoleKind::Simple {
+                    diameter: diameter_mm,
+                    depth: Some(depth_mm),
+                    tip_angle: None,
+                },
+                origin,
+            );
+            kernel_hole(after_main_hole, spec)
+        }
+        FarSideSeatSpec::Countersink { .. } => {
+            let (cone_cutter, _) = build_far_side_seat_cutter_solid(
+                base_before_hole,
+                entry_point,
+                direction,
+                bore_diameter_mm,
+                front_seat_depth_mm,
+                seat,
+                origin,
             )?;
             let (out_solid, hist) =
                 kernel_boolean(after_main_hole, &cone_cutter, BooleanOp::Difference)?;
@@ -4227,7 +4739,9 @@ pub fn kernel_draft(
             new_v_pts.insert(vid, old_pt);
             continue;
         };
-        if inc_f.iter().all(|fid| !draft_set.contains(fid)) {
+        if inc_f.iter().all(|fid| !draft_set.contains(fid))
+            || dot3(sub3(old_pt, neutral_origin), d_hat).abs() <= 1e-9
+        {
             new_v_pts.insert(vid, old_pt);
             continue;
         }

@@ -5,6 +5,7 @@ mod checkpoint;
 pub mod direct_edit;
 pub mod error;
 pub mod evaluator;
+pub mod hole_standards;
 pub mod kernel;
 pub mod pattern;
 pub mod sheet_metal;
@@ -16,6 +17,11 @@ pub use evaluator::{
     BodyState, DatumAxis, DatumPlane, DatumPoint, EvaluatorConfig, PartEvaluation, RegenCacheStats,
     TappedHoleMetadata, evaluate_document, evaluate_document_with_ops,
     evaluate_document_with_ops_and_store, evaluate_document_with_store,
+};
+pub use hole_standards::{
+    ANSI_UNIFIED_ROWS, HoleFitClass, HoleStandardKind, HoleStandardRef, HoleStandardRow,
+    HoleStandardSystem, ISO_METRIC_ROWS, lookup_row, lookup_row_any, resolve_hole_standard_spec,
+    rows_for_system, standard_sizes,
 };
 pub use kernel::{
     CylinderFaceInfo, HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap,
@@ -30,7 +36,10 @@ pub use kernel::{
     profile2d_to_nurbs_section, propagate_tangent_chain, retarget_direct_edit_history,
     shift_profile_along_normal, text3d_analytical_volume, transform_solid,
 };
-pub use pattern::{PatternResult, eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
+pub use pattern::{
+    PatternResult, eval_circular_pattern, eval_circular_pattern_with_skips, eval_linear_pattern,
+    eval_linear_pattern_grid, eval_mirror_feature,
+};
 /// Re-exported `rayon` parallel runtime primitives when feature `rayon` is enabled.
 #[cfg(feature = "rayon")]
 pub use rayon;
@@ -48,16 +57,16 @@ pub use sheet_metal::{
 };
 pub use spec::{
     AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, BoundaryContinuitySpec,
-    BoundarySurfaceSpec, ChamferOp, CircularPatternOp, ConeSpec, DatumAxisSource, DatumAxisSpec,
-    DatumPlaneRef, DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec,
-    DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeEndCondition, ExtrudeOp, FaceSelector,
-    FarSideSeatSpec, FeatureOp, FeatureTargetBody, FilletOp, FilletRadiusLaw, GroupSpec,
-    HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, LoftSurfaceSpec, MirrorOp,
-    NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec,
-    OffsetSolidSpec, PrismSpec, ProfileHoleSpec, ProfileSource, RevolveOp, RibSide, RibSpec,
-    SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec, ShellSpec,
-    SketchFeatureOp, SketchPlaneSpec, SphereSpec, SurfaceExtendSideSpec, SurfaceExtendSpec,
-    SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec, Text3dSpec, ThickenSpec,
-    ThreadClearancePreset, TorusSpec, VariableFilletSpec, WedgeSpec, parse_entity_anchor,
-    parse_feature_op,
+    BoundarySurfaceSpec, ChamferMode, ChamferOp, CircularPatternOp, ConeSpec, DatumAxisSource,
+    DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec, DatumPointSource, DatumPointSpec, DraftSpec,
+    DropToWorkplaneSpec, EdgeSelection, EdgeSelector, ExtrudeDirection2, ExtrudeEndCondition,
+    ExtrudeOp, FaceSelector, FarSideSeatSpec, FeatureOp, FeatureTargetBody, FilletOp,
+    FilletRadiusLaw, GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp,
+    LoftSurfaceSpec, MirrorOp, NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec,
+    NurbsSweepFeatureSpec, OffsetSolidSpec, PrismSpec, ProfileHoleSpec, ProfileSource, RevolveOp,
+    RibSide, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
+    ShellSpec, SketchFeatureOp, SketchPlaneSpec, SphereSpec, SurfaceExtendSideSpec,
+    SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec, SweepSurfaceSpec, Text3dSpec, ThickenSpec,
+    ThreadClearancePreset, TorusSpec, VariableFilletSpec, VertexSelector, WedgeSpec,
+    parse_entity_anchor, parse_feature_op,
 };

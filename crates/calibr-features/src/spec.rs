@@ -13,7 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::direct_edit::DirectEditOp;
 use crate::error::FeatureError;
+use crate::hole_standards::{
+    HoleFitClass, HoleStandardKind, HoleStandardRef, HoleStandardSystem, lookup_row, lookup_row_any,
+};
 use crate::sheet_metal::{BendAllowanceModel, BendDirection, FlangeEdge, HemKind, ReliefKind};
+
+fn default_tangent_angle_tol_deg() -> f64 {
+    5.0
+}
 
 /// Semantic role of a body in solid/hole grouping workflows.
 #[derive(
@@ -357,6 +364,20 @@ pub struct SketchFeatureOp {
     pub inline_profile: Option<ProfileSource>,
 }
 
+/// Selector resolving a single B-Rep vertex on a target solid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum VertexSelector {
+    /// Resolve via a persistent topological naming anchor.
+    Anchor(Box<EntityAnchor>),
+    /// Resolve the vertex whose coordinates lie closest within `tolerance_mm` of `point_mm`.
+    NearPoint {
+        /// 3D probe point `[x, y, z]` in millimeters.
+        point_mm: [f64; 3],
+        /// Distance tolerance in millimeters (`>= 0`).
+        tolerance_mm: f64,
+    },
+}
+
 /// Termination condition governing linear extrusion depth.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum ExtrudeEndCondition {
@@ -367,6 +388,31 @@ pub enum ExtrudeEndCondition {
     ThroughAll,
     /// Terminate the extrusion cleanly on a resolved planar face of the target body.
     UpToFace(FaceSelector),
+    /// Terminate at the first solid face encountered along the extrusion direction.
+    UpToNext,
+    /// Terminate at a resolved B-Rep vertex projected onto the extrusion normal.
+    UpToVertex(VertexSelector),
+    /// Terminate at a signed offset distance in millimeters from a resolved planar face.
+    OffsetFromSurface {
+        /// Target planar face selector.
+        face: FaceSelector,
+        /// Signed offset from the target face along the extrusion direction in millimeters.
+        offset_mm: f64,
+    },
+}
+
+/// Optional secondary-direction specification for asymmetric dual-direction extrusions.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ExtrudeDirection2 {
+    /// Termination end condition along the negative extrusion normal.
+    #[serde(default)]
+    pub end_condition: ExtrudeEndCondition,
+    /// Explicit distance in millimeters when `end_condition` is `Blind`.
+    #[serde(default)]
+    pub distance_mm: f64,
+    /// Optional draft taper angle in degrees along Direction 2.
+    #[serde(default)]
+    pub draft_deg: Option<f64>,
 }
 
 /// Parametric linear extrusion feature specification.
@@ -394,9 +440,12 @@ pub struct ExtrudeOp {
     /// Optional asymmetric backward extrusion depth in millimeters (`-neg_depth` along normal).
     #[serde(default)]
     pub neg_depth: Option<f64>,
-    /// Termination end condition (`Blind`, `ThroughAll`, or `UpToFace`).
+    /// Termination end condition (`Blind`, `ThroughAll`, `UpToFace`, `UpToNext`, `UpToVertex`, `OffsetFromSurface`).
     #[serde(default)]
     pub end_condition: ExtrudeEndCondition,
+    /// Optional second-direction extrusion settings (`-normal` direction).
+    #[serde(default)]
+    pub direction2: Option<ExtrudeDirection2>,
 }
 
 /// Parametric solid revolution feature specification.
@@ -417,6 +466,15 @@ pub struct RevolveOp {
     /// Semantic solid or hole role assigned when creating a new body.
     #[serde(default)]
     pub role: BodyRole,
+    /// When `true`, revolves symmetrically `[-angle_rad / 2, +angle_rad / 2]` around the sketch plane.
+    #[serde(default)]
+    pub symmetric: bool,
+    /// Optional thin-wall thickness in millimeters revolving open or closed profiles as a hollow wall.
+    #[serde(default)]
+    pub thin_wall_mm: Option<f64>,
+    /// Optional termination condition (`UpToFace` supported for planar stop faces).
+    #[serde(default)]
+    pub end_condition: Option<ExtrudeEndCondition>,
 }
 
 /// Counterbore or countersink seat cut on the far (exit) face of a through-hole.
@@ -513,6 +571,12 @@ pub struct HoleOp {
     /// Optional counterbore or countersink seat cut inward from the far-side exit face on through-holes.
     #[serde(default)]
     pub far_side_seat: Option<FarSideSeatSpec>,
+    /// Optional ISO Metric or ANSI Unified fastener standard metadata.
+    #[serde(default)]
+    pub standard: Option<HoleStandardRef>,
+    /// Optional additional entry points `[x, y, z]` in millimeters for multi-hole sketch patterns.
+    #[serde(default)]
+    pub extra_entry_points_mm: Vec<[f64; 3]>,
 }
 
 /// Strategy for selecting B-Rep edges for fillet or chamfer operations.
@@ -544,6 +608,30 @@ pub struct FilletOp {
     pub edges: EdgeSelection,
     /// Fillet radius in millimeters (`> 0`).
     pub radius_mm: f64,
+    /// When `true`, expands resolved seed edges along G1 tangent-continuous chains.
+    #[serde(default)]
+    pub tangent_chain: bool,
+    /// Angular tolerance in degrees for tangent-chain propagation (default `5.0`).
+    #[serde(default = "default_tangent_angle_tol_deg")]
+    pub tangent_angle_tol_deg: f64,
+    /// Optional per-edge variable-radius laws overriding constant `radius_mm` when non-empty.
+    #[serde(default)]
+    pub variable_radii: Vec<(EdgeSelector, FilletRadiusLaw)>,
+}
+
+/// Chamfer sizing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum ChamferMode {
+    /// Explicit setback distances `(d1_mm, d2_mm)` along adjacent faces.
+    #[default]
+    TwoDistances,
+    /// Single setback distance `distance_mm` paired with bevel `angle_deg` (`d2 = d1 * tan(angle)`).
+    DistanceAngle {
+        /// Primary setback distance in millimeters (`> 0`).
+        distance_mm: f64,
+        /// Chamfer angle in degrees `(0, 90)`.
+        angle_deg: f64,
+    },
 }
 
 /// Asymmetric edge chamfer specification.
@@ -557,6 +645,15 @@ pub struct ChamferOp {
     pub d1_mm: f64,
     /// Setback along second adjacent face in millimeters (`> 0`).
     pub d2_mm: f64,
+    /// Chamfer sizing mode (`TwoDistances` or `DistanceAngle`).
+    #[serde(default)]
+    pub mode: ChamferMode,
+    /// When `true`, expands resolved seed edges along G1 tangent-continuous chains.
+    #[serde(default)]
+    pub tangent_chain: bool,
+    /// Angular tolerance in degrees for tangent-chain propagation (default `5.0`).
+    #[serde(default = "default_tangent_angle_tol_deg")]
+    pub tangent_angle_tol_deg: f64,
 }
 
 /// Solid Boolean operation variant.
@@ -583,18 +680,18 @@ pub struct BooleanOpSpec {
     pub consume_tool: bool,
 }
 
-/// Linear solid pattern specification.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Linear solid or feature pattern specification (1D or 2D grid).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinearPatternOp {
     /// Body containing the seed solid to pattern.
     pub source_body: BodyId,
     /// Output target body policy (set `MergeInto(base)` to add/cut patterned tool into another body).
     pub target: FeatureTargetBody,
-    /// Linear direction vector.
+    /// Linear direction 1 vector.
     pub direction: [f64; 3],
-    /// Pitch between adjacent instances in millimeters (`> 0`).
+    /// Pitch between adjacent instances along direction 1 in millimeters (`> 0`).
     pub spacing_mm: f64,
-    /// Total number of instances including the seed (`>= 1`).
+    /// Total number of instances along direction 1 including the seed (`>= 1`).
     pub count: usize,
     /// Keep patterned instances as separate bodies rather than attempting union merge.
     pub separate_bodies: bool,
@@ -602,10 +699,28 @@ pub struct LinearPatternOp {
     pub subtract: bool,
     /// Optional flag removing `source_body` when patterning into a different target body.
     pub consume_source: bool,
+    /// Optional secondary direction vector for 2D grid patterns.
+    #[serde(default)]
+    pub direction2: Option<[f64; 3]>,
+    /// Optional pitch along direction 2 in millimeters (`> 0`).
+    #[serde(default)]
+    pub spacing2_mm: Option<f64>,
+    /// Optional instance count along direction 2 (`>= 1`).
+    #[serde(default)]
+    pub count2: Option<usize>,
+    /// Grid indices `(i, j)` omitted from the pattern (`0`-based).
+    #[serde(default)]
+    pub skip_instances: Vec<(usize, usize)>,
+    /// Optional upstream feature IDs to pattern instead of the entire `source_body`.
+    #[serde(default)]
+    pub source_features: Vec<FeatureId>,
+    /// Optional additional bodies patterned alongside `source_body`.
+    #[serde(default)]
+    pub extra_bodies: Vec<BodyId>,
 }
 
-/// Circular solid pattern specification.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Circular solid or feature pattern specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CircularPatternOp {
     /// Body containing the seed solid to pattern.
     pub source_body: BodyId,
@@ -625,10 +740,19 @@ pub struct CircularPatternOp {
     pub subtract: bool,
     /// Remove `source_body` after merging into a distinct target body.
     pub consume_source: bool,
+    /// Zero-based instance indices omitted from the pattern.
+    #[serde(default)]
+    pub skip_instances: Vec<usize>,
+    /// Optional upstream feature IDs to pattern instead of the entire `source_body`.
+    #[serde(default)]
+    pub source_features: Vec<FeatureId>,
+    /// Optional additional bodies patterned alongside `source_body`.
+    #[serde(default)]
+    pub extra_bodies: Vec<BodyId>,
 }
 
 /// Planar mirror specification.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MirrorOp {
     /// Body containing the solid to mirror.
     pub source_body: BodyId,
@@ -642,6 +766,12 @@ pub struct MirrorOp {
     pub keep_original: bool,
     /// When `true` and `keep_original == true`, union original and mirror across overlapping seam.
     pub merge: bool,
+    /// Optional upstream feature IDs to mirror instead of the entire `source_body`.
+    #[serde(default)]
+    pub source_features: Vec<FeatureId>,
+    /// Optional additional bodies mirrored alongside `source_body`.
+    #[serde(default)]
+    pub extra_bodies: Vec<BodyId>,
 }
 
 /// Selector resolving a single B-Rep face on a target solid.
@@ -735,6 +865,12 @@ pub struct VariableFilletSpec {
     pub body: BodyId,
     /// Ordered `(edge_selector, radius_law)` pairs applied simultaneously.
     pub edge_laws: Vec<(EdgeSelector, FilletRadiusLaw)>,
+    /// When `true`, expands resolved seed edges along G1 tangent-continuous chains.
+    #[serde(default)]
+    pub tangent_chain: bool,
+    /// Angular tolerance in degrees for tangent-chain propagation (default `5.0`).
+    #[serde(default = "default_tangent_angle_tol_deg")]
+    pub tangent_angle_tol_deg: f64,
 }
 
 /// Closed 3D NURBS curve specification for sweep profiles and loft cross-sections.
@@ -1573,7 +1709,11 @@ pub fn parse_feature_op(
                     }
                     d
                 }
-                ExtrudeEndCondition::ThroughAll | ExtrudeEndCondition::UpToFace(_) => {
+                ExtrudeEndCondition::ThroughAll
+                | ExtrudeEndCondition::UpToFace(_)
+                | ExtrudeEndCondition::UpToNext
+                | ExtrudeEndCondition::UpToVertex(_)
+                | ExtrudeEndCondition::OffsetFromSurface { .. } => {
                     opt_len(decl, params, &["distance", "depth", "thickness", "height"])?
                         .unwrap_or(0.0)
                 }
@@ -1582,6 +1722,7 @@ pub fn parse_feature_op(
             let draft_deg = opt_deg(decl, params, &["draft_deg", "draft", "draft_angle"])?;
             let thin_wall_mm = opt_len(decl, params, &["thin_wall_mm", "thin_wall", "wall"])?;
             let neg_depth = opt_len(decl, params, &["neg_depth", "depth_neg", "back_depth"])?;
+            let direction2 = parse_extrude_direction2(decl, params)?;
             let profile = parse_profile_source(decl, params, Some(decl.name.clone()))?;
             let target = resolve_generative_target(decl, default_body, cut)?;
             let role = opt_body_role(decl)?;
@@ -1596,6 +1737,7 @@ pub fn parse_feature_op(
                 thin_wall_mm,
                 neg_depth,
                 end_condition,
+                direction2,
             }))
         }
         "revolve" => {
@@ -1606,6 +1748,15 @@ pub fn parse_feature_op(
             let axis_dir =
                 opt_dir_vec3(decl, params, &["axis_dir", "axis"])?.unwrap_or([0.0, 1.0, 0.0]);
             let angle_rad = opt_angle(decl, params, &["angle", "sweep"])?.unwrap_or(TAU);
+            let symmetric = opt_bool(decl, "symmetric")?.unwrap_or(false);
+            let thin_wall_mm = opt_len(decl, params, &["thin_wall_mm", "thin_wall", "wall"])?;
+            let end_condition = if decl.params.contains_key("up_to_face")
+                || decl.params.contains_key("end_condition")
+            {
+                Some(parse_extrude_end_condition(decl, params)?)
+            } else {
+                None
+            };
             let target = resolve_generative_target(decl, default_body, cut)?;
             let role = opt_body_role(decl)?;
             Ok(FeatureOp::Revolve(RevolveOp {
@@ -1616,6 +1767,9 @@ pub fn parse_feature_op(
                 cut,
                 target,
                 role,
+                symmetric,
+                thin_wall_mm,
+                end_condition,
             }))
         }
         "sphere" => parse_sphere_op(decl, params, default_body),
@@ -1629,23 +1783,70 @@ pub fn parse_feature_op(
         "drop_to_workplane" | "drop" => parse_drop_to_workplane_op(decl, params, default_body),
         "hole" => parse_hole_op(decl, params, default_body),
         "fillet" => {
-            let radius_mm = req_len(decl, params, &["radius", "r"])?;
-            let edges = parse_edge_selection(decl, params)?;
+            let tol_mm = opt_len(decl, params, &["edge_tol", "tolerance"])?.unwrap_or(1e-3);
+            let tangent_chain = opt_bool(decl, "tangent_chain")?.unwrap_or(false);
+            let tangent_angle_tol_deg =
+                opt_deg(decl, params, &["tangent_angle_tol_deg", "tangent_tol"])?
+                    .unwrap_or_else(default_tangent_angle_tol_deg);
+            let variable_radii = if let Some(raw_laws) =
+                opt_string(decl, "variable_radii").or_else(|| opt_string(decl, "edge_laws"))
+            {
+                parse_edge_laws_list(&raw_laws, params, tol_mm, decl.id)?
+            } else {
+                Vec::new()
+            };
+            let radius_mm = if variable_radii.is_empty() {
+                req_len(decl, params, &["radius", "r"])?
+            } else {
+                opt_len(decl, params, &["radius", "r"])?.unwrap_or(1.0)
+            };
+            let edges = if decl.params.contains_key("edges") {
+                parse_edge_selection(decl, params)?
+            } else if !variable_radii.is_empty() {
+                EdgeSelection::AllEdges
+            } else {
+                parse_edge_selection(decl, params)?
+            };
             Ok(FeatureOp::Fillet(FilletOp {
                 target_body: default_body,
                 edges,
                 radius_mm,
+                tangent_chain,
+                tangent_angle_tol_deg,
+                variable_radii,
             }))
         }
         "chamfer" => {
-            let (d1_mm, d2_mm) = if decl.params.contains_key("d1") || decl.params.contains_key("d2")
+            let tangent_chain = opt_bool(decl, "tangent_chain")?.unwrap_or(false);
+            let tangent_angle_tol_deg =
+                opt_deg(decl, params, &["tangent_angle_tol_deg", "tangent_tol"])?
+                    .unwrap_or_else(default_tangent_angle_tol_deg);
+            let (d1_mm, d2_mm, mode) = if let Some(angle_deg) =
+                opt_deg(decl, params, &["angle", "angle_deg", "chamfer_angle"])?
             {
+                if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg >= 90.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "chamfer feature {} angle_deg must be in (0, 90), got {angle_deg}",
+                        decl.id
+                    )));
+                }
+                let dist = req_len(decl, params, &["distance", "setback", "d", "d1"])?;
+                let d2 = dist * angle_deg.to_radians().tan();
+                (
+                    dist,
+                    d2,
+                    ChamferMode::DistanceAngle {
+                        distance_mm: dist,
+                        angle_deg,
+                    },
+                )
+            } else if decl.params.contains_key("d1") || decl.params.contains_key("d2") {
                 let d1 = req_len(decl, params, &["d1"])?;
                 let d2 = opt_len(decl, params, &["d2"])?.unwrap_or(d1);
-                (d1, d2)
+                (d1, d2, ChamferMode::TwoDistances)
             } else {
                 let d = req_len(decl, params, &["distance", "setback", "d"])?;
-                (d, d)
+                (d, d, ChamferMode::TwoDistances)
             };
             let edges = parse_edge_selection(decl, params)?;
             Ok(FeatureOp::Chamfer(ChamferOp {
@@ -1653,6 +1854,9 @@ pub fn parse_feature_op(
                 edges,
                 d1_mm,
                 d2_mm,
+                mode,
+                tangent_chain,
+                tangent_angle_tol_deg,
             }))
         }
         "boolean" => {
@@ -1695,6 +1899,8 @@ pub fn parse_feature_op(
                 None if merge && keep_original => FeatureTargetBody::MergeInto(source_body),
                 None => FeatureTargetBody::NewBody(default_body),
             };
+            let source_features = parse_feature_id_list(decl, &["source_features", "features"])?;
+            let extra_bodies = parse_body_id_list(decl, &["extra_bodies", "bodies"])?;
             Ok(FeatureOp::Mirror(MirrorOp {
                 source_body,
                 target,
@@ -1702,6 +1908,8 @@ pub fn parse_feature_op(
                 plane_normal,
                 keep_original,
                 merge,
+                source_features,
+                extra_bodies,
             }))
         }
         "offset_face" => {
@@ -1871,6 +2079,46 @@ fn parse_offset_solid_op(
     Ok(FeatureOp::OffsetSolid(OffsetSolidSpec { body, distance }))
 }
 
+fn parse_edge_laws_list(
+    raw_laws: &str,
+    params: &ParameterTable,
+    tol_mm: f64,
+    fid: FeatureId,
+) -> Result<Vec<(EdgeSelector, FilletRadiusLaw)>, FeatureError> {
+    let trimmed = raw_laws.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let entries = split_top_level_items(inner, ';');
+    let entries = if entries.len() == 1 {
+        split_top_level_items(inner, ',')
+    } else {
+        entries
+    };
+    let mut edge_laws = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let item = strip_quotes(entry.trim());
+        if item.is_empty() {
+            continue;
+        }
+        let (sel_raw, law_raw) = item.split_once('=').ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "variable_fillet feature {fid} edge_laws entry `{item}` must have `<edge> = <law>` form"
+            ))
+        })?;
+        let sel = parse_single_edge_selector(sel_raw.trim(), params, tol_mm)?;
+        let law = parse_radius_law_expr(law_raw.trim(), params)?;
+        edge_laws.push((sel, law));
+    }
+    if edge_laws.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "variable_fillet feature {fid} requires at least one edge law"
+        )));
+    }
+    Ok(edge_laws)
+}
+
 fn parse_variable_fillet_op(
     decl: &FeatureDecl,
     params: &ParameterTable,
@@ -1878,44 +2126,17 @@ fn parse_variable_fillet_op(
 ) -> Result<FeatureOp, FeatureError> {
     let body = opt_body_id(decl, &["body", "target", "target_body"])?.unwrap_or(default_body);
     let tol_mm = opt_len(decl, params, &["edge_tol", "tolerance"])?.unwrap_or(1e-3);
+    let tangent_chain = opt_bool(decl, "tangent_chain")?.unwrap_or(false);
+    let tangent_angle_tol_deg = opt_deg(decl, params, &["tangent_angle_tol_deg", "tangent_tol"])?
+        .unwrap_or_else(default_tangent_angle_tol_deg);
 
     if let Some(raw_laws) = opt_string(decl, "edge_laws") {
-        let trimmed = raw_laws.trim();
-        let inner = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(trimmed);
-        let entries = split_top_level_items(inner, ';');
-        let entries = if entries.len() == 1 {
-            split_top_level_items(inner, ',')
-        } else {
-            entries
-        };
-        let mut edge_laws = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let item = strip_quotes(entry.trim());
-            if item.is_empty() {
-                continue;
-            }
-            let (sel_raw, law_raw) = item.split_once('=').ok_or_else(|| {
-                FeatureError::InvalidParameter(format!(
-                    "variable_fillet feature {} edge_laws entry `{item}` must have `<edge> = <law>` form",
-                    decl.id
-                ))
-            })?;
-            let sel = parse_single_edge_selector(sel_raw.trim(), params, tol_mm)?;
-            let law = parse_radius_law_expr(law_raw.trim(), params)?;
-            edge_laws.push((sel, law));
-        }
-        if edge_laws.is_empty() {
-            return Err(FeatureError::InvalidParameter(format!(
-                "variable_fillet feature {} requires at least one edge law",
-                decl.id
-            )));
-        }
+        let edge_laws = parse_edge_laws_list(&raw_laws, params, tol_mm, decl.id)?;
         return Ok(FeatureOp::VariableFillet(VariableFilletSpec {
             body,
             edge_laws,
+            tangent_chain,
+            tangent_angle_tol_deg,
         }));
     }
 
@@ -1925,6 +2146,8 @@ fn parse_variable_fillet_op(
     Ok(FeatureOp::VariableFillet(VariableFilletSpec {
         body,
         edge_laws,
+        tangent_chain,
+        tangent_angle_tol_deg,
     }))
 }
 
@@ -3226,6 +3449,7 @@ fn parse_box_op(
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     }))
 }
 
@@ -3262,6 +3486,7 @@ fn parse_cylinder_op(
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     }))
 }
 
@@ -3290,6 +3515,7 @@ fn parse_extrude_rect_op(
     let thin_wall_mm = opt_len(decl, params, &["thin_wall_mm", "thin_wall", "wall"])?;
     let neg_depth = opt_len(decl, params, &["neg_depth", "depth_neg", "back_depth"])?;
     let end_condition = parse_extrude_end_condition(decl, params)?;
+    let direction2 = parse_extrude_direction2(decl, params)?;
 
     Ok(FeatureOp::Extrude(ExtrudeOp {
         profile: ProfileSource::Rect {
@@ -3307,6 +3533,7 @@ fn parse_extrude_rect_op(
         thin_wall_mm,
         neg_depth,
         end_condition,
+        direction2,
     }))
 }
 
@@ -3870,6 +4097,7 @@ fn parse_hole_op(
     let kind_kw = opt_string(decl, "kind")
         .or_else(|| opt_string(decl, "type"))
         .or_else(|| opt_string(decl, "shape"));
+    let standard_ref = parse_hole_standard_ref(decl, kind_kw.as_deref())?;
     let is_teardrop = opt_bool(decl, "teardrop")?.unwrap_or(false)
         || kind_kw
             .as_deref()
@@ -3911,6 +4139,35 @@ fn parse_hole_op(
             },
             diameter_mm,
         )
+    } else if let Some(ref std_ref) = standard_ref {
+        let row = lookup_row(std_ref.system, &std_ref.size).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "unknown hole standard size `{}` in feature {} `{}`",
+                std_ref.size, decl.id, decl.name
+            ))
+        })?;
+        let mut h_kind = row.to_hole_kind_spec(std_ref.kind, std_ref.fit, depth_mm);
+        if let Some(d_override) = opt_len(decl, params, &["diameter", "d"])? {
+            match &mut h_kind {
+                HoleKindSpec::Simple { diameter_mm, .. }
+                | HoleKindSpec::Counterbore { diameter_mm, .. }
+                | HoleKindSpec::Countersink { diameter_mm, .. } => *diameter_mm = d_override,
+                HoleKindSpec::Tapped {
+                    minor_diameter_mm, ..
+                } => *minor_diameter_mm = d_override,
+                HoleKindSpec::Teardrop { diameter_mm, .. } => *diameter_mm = d_override,
+            }
+        }
+        let bore_d = match h_kind {
+            HoleKindSpec::Simple { diameter_mm, .. }
+            | HoleKindSpec::Counterbore { diameter_mm, .. }
+            | HoleKindSpec::Countersink { diameter_mm, .. }
+            | HoleKindSpec::Teardrop { diameter_mm, .. } => diameter_mm,
+            HoleKindSpec::Tapped {
+                minor_diameter_mm, ..
+            } => minor_diameter_mm,
+        };
+        (h_kind, bore_d)
     } else if let Some(pitch_mm) = opt_len(decl, params, &["pitch", "pitch_mm", "thread_pitch"])? {
         let minor_diameter_mm = req_len(
             decl,
@@ -3965,6 +4222,13 @@ fn parse_hole_op(
         None => None,
     };
     let entry_point_mm = opt_len_vec3(decl, params, &["entry_point", "center", "origin"])?;
+    let extra_entry_points_mm = if let Some(raw_pts) =
+        opt_string(decl, "extra_entry_points").or_else(|| opt_string(decl, "extra_points"))
+    {
+        parse_len_points3(&raw_pts, params)?
+    } else {
+        Vec::new()
+    };
     let face_offset_uv_mm = opt_len_vec2(decl, params, &["face_offset_uv", "uv_offset"])?;
     let direction = opt_dir_vec3(decl, params, &["direction", "dir"])?;
 
@@ -3983,6 +4247,74 @@ fn parse_hole_op(
         direction,
         kind,
         far_side_seat,
+        standard: standard_ref,
+        extra_entry_points_mm,
+    }))
+}
+
+fn parse_hole_standard_ref(
+    decl: &FeatureDecl,
+    kind_kw: Option<&str>,
+) -> Result<Option<HoleStandardRef>, FeatureError> {
+    let std_raw = opt_string(decl, "standard").or_else(|| opt_string(decl, "hole_standard"));
+    let size_raw = opt_string(decl, "size")
+        .or_else(|| opt_string(decl, "thread_size"))
+        .or_else(|| opt_string(decl, "fastener"));
+    if std_raw.is_none() && size_raw.is_none() {
+        return Ok(None);
+    }
+    let size = size_raw.ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "hole feature {} `{}` specifies `standard` without `size`",
+            decl.id, decl.name
+        ))
+    })?;
+    let system = if let Some(raw) = std_raw {
+        HoleStandardSystem::parse(&raw).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "unknown hole standard `{raw}` in feature {} `{}`",
+                decl.id, decl.name
+            ))
+        })?
+    } else if let Some(row) = lookup_row_any(&size) {
+        row.system
+    } else {
+        return Err(FeatureError::InvalidParameter(format!(
+            "unknown hole standard size `{size}` in feature {} `{}`",
+            decl.id, decl.name
+        )));
+    };
+    let fit = match opt_string(decl, "fit").or_else(|| opt_string(decl, "clearance_fit")) {
+        Some(raw) => HoleFitClass::parse(&raw).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "unknown hole fit class `{raw}` in feature {} `{}`",
+                decl.id, decl.name
+            ))
+        })?,
+        None => HoleFitClass::Normal,
+    };
+    let raw_kind = kind_kw
+        .map(str::to_string)
+        .or_else(|| opt_string(decl, "hole_kind"));
+    let kind = match raw_kind {
+        Some(raw) => HoleStandardKind::parse(&raw).ok_or_else(|| {
+            FeatureError::InvalidParameter(format!(
+                "unknown standard hole kind `{raw}` in feature {} `{}`",
+                decl.id, decl.name
+            ))
+        })?,
+        None if decl.params.contains_key("cbore_diameter") => HoleStandardKind::Counterbore,
+        None if decl.params.contains_key("csink_diameter") => HoleStandardKind::Countersink,
+        None if decl.params.contains_key("pitch") || decl.params.contains_key("tapped") => {
+            HoleStandardKind::Tapped
+        }
+        None => HoleStandardKind::Clearance,
+    };
+    Ok(Some(HoleStandardRef {
+        system,
+        size,
+        fit,
+        kind,
     }))
 }
 
@@ -4256,6 +4588,12 @@ fn parse_linear_pattern_op(
     let direction = req_dir_vec3(decl, params, &["direction", "dir"])?;
     let spacing_mm = req_len(decl, params, &["spacing", "pitch"])?;
     let count = req_usize(decl, params, &["count"])?;
+    let direction2 = opt_dir_vec3(decl, params, &["direction2", "dir2"])?;
+    let spacing2_mm = opt_len(decl, params, &["spacing2", "pitch2"])?;
+    let count2 = opt_usize(decl, params, &["count2"])?;
+    let skip_instances = parse_skip_grid_indices(decl)?;
+    let source_features = parse_feature_id_list(decl, &["source_features", "features"])?;
+    let extra_bodies = parse_body_id_list(decl, &["extra_bodies", "bodies"])?;
     let common = parse_pattern_common(decl, default_body, source_body)?;
 
     Ok(FeatureOp::LinearPattern(LinearPatternOp {
@@ -4267,6 +4605,12 @@ fn parse_linear_pattern_op(
         separate_bodies: common.separate_bodies,
         subtract: common.subtract,
         consume_source: common.consume_source,
+        direction2,
+        spacing2_mm,
+        count2,
+        skip_instances,
+        source_features,
+        extra_bodies,
     }))
 }
 
@@ -4299,6 +4643,9 @@ fn parse_circular_pattern_op(
         }
     };
 
+    let skip_instances = parse_skip_linear_indices(decl)?;
+    let source_features = parse_feature_id_list(decl, &["source_features", "features"])?;
+    let extra_bodies = parse_body_id_list(decl, &["extra_bodies", "bodies"])?;
     let common = parse_pattern_common(decl, default_body, source_body)?;
 
     Ok(FeatureOp::CircularPattern(CircularPatternOp {
@@ -4311,6 +4658,9 @@ fn parse_circular_pattern_op(
         separate_bodies: common.separate_bodies,
         subtract: common.subtract,
         consume_source: common.consume_source,
+        skip_instances,
+        source_features,
+        extra_bodies,
     }))
 }
 
@@ -4958,11 +5308,262 @@ fn req_mm_expr(
     opt_mm_expr(decl, params, keys)?.ok_or_else(|| missing_param(decl, "length", keys))
 }
 
+fn parse_single_vertex_selector(
+    raw: &str,
+    params: &ParameterTable,
+    tol_mm: f64,
+) -> Result<VertexSelector, FeatureError> {
+    let t = strip_quotes(raw.trim());
+    if let Some(pt_raw) = t.strip_prefix("near:") {
+        Ok(VertexSelector::NearPoint {
+            point_mm: parse_len_vec3_str(pt_raw, params)?,
+            tolerance_mm: tol_mm,
+        })
+    } else if t.starts_with('[') || t.starts_with('(') {
+        Ok(VertexSelector::NearPoint {
+            point_mm: parse_len_vec3_str(t, params)?,
+            tolerance_mm: tol_mm,
+        })
+    } else {
+        Ok(VertexSelector::Anchor(Box::new(parse_entity_anchor(
+            t,
+            EntityKindDto::Vertex,
+        )?)))
+    }
+}
+
+fn parse_feature_id_list(
+    decl: &FeatureDecl,
+    keys: &[&str],
+) -> Result<Vec<FeatureId>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = opt_string(decl, k) {
+            let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            let mut out = Vec::new();
+            for tok in inner.split([',', ';']) {
+                let clean = strip_quotes(tok.trim());
+                if clean.is_empty() {
+                    continue;
+                }
+                let id = clean.parse::<u64>().map(FeatureId).map_err(|_| {
+                    FeatureError::InvalidParameter(format!(
+                        "invalid feature id `{clean}` in `{k}` of feature {}",
+                        decl.id
+                    ))
+                })?;
+                out.push(id);
+            }
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn parse_body_id_list(decl: &FeatureDecl, keys: &[&str]) -> Result<Vec<BodyId>, FeatureError> {
+    for k in keys {
+        if let Some(raw) = opt_string(decl, k) {
+            let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            let mut out = Vec::new();
+            for tok in inner.split([',', ';']) {
+                let clean = strip_quotes(tok.trim());
+                if clean.is_empty() {
+                    continue;
+                }
+                let id = clean.parse::<u64>().map(BodyId).map_err(|_| {
+                    FeatureError::InvalidParameter(format!(
+                        "invalid body id `{clean}` in `{k}` of feature {}",
+                        decl.id
+                    ))
+                })?;
+                out.push(id);
+            }
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn parse_skip_linear_indices(decl: &FeatureDecl) -> Result<Vec<usize>, FeatureError> {
+    let Some(raw) = opt_string(decl, "skip_instances").or_else(|| opt_string(decl, "skip")) else {
+        return Ok(Vec::new());
+    };
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut out = Vec::new();
+    for tok in inner.split([',', ';']) {
+        let clean = strip_quotes(tok.trim());
+        if clean.is_empty() {
+            continue;
+        }
+        let idx = clean.parse::<usize>().map_err(|_| {
+            FeatureError::InvalidParameter(format!(
+                "invalid skip index `{clean}` in feature {}",
+                decl.id
+            ))
+        })?;
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+fn parse_skip_grid_indices(decl: &FeatureDecl) -> Result<Vec<(usize, usize)>, FeatureError> {
+    let Some(raw) = opt_string(decl, "skip_instances").or_else(|| opt_string(decl, "skip")) else {
+        return Ok(Vec::new());
+    };
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut out = Vec::new();
+    for tok in inner.split([',', ';']) {
+        let clean = strip_quotes(tok.trim());
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = clean.split_once(':') {
+            let i = a.trim().parse::<usize>().map_err(|_| {
+                FeatureError::InvalidParameter(format!(
+                    "invalid skip grid index `{clean}` in feature {}",
+                    decl.id
+                ))
+            })?;
+            let j = b.trim().parse::<usize>().map_err(|_| {
+                FeatureError::InvalidParameter(format!(
+                    "invalid skip grid index `{clean}` in feature {}",
+                    decl.id
+                ))
+            })?;
+            out.push((i, j));
+        } else {
+            let i = clean.parse::<usize>().map_err(|_| {
+                FeatureError::InvalidParameter(format!(
+                    "invalid skip index `{clean}` in feature {}",
+                    decl.id
+                ))
+            })?;
+            out.push((i, 0));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_extrude_direction2(
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+) -> Result<Option<ExtrudeDirection2>, FeatureError> {
+    let dist2 = opt_len(
+        decl,
+        params,
+        &["direction2_distance", "dir2_distance", "distance2"],
+    )?;
+    let cond2_raw = opt_string(decl, "direction2_end_condition")
+        .or_else(|| opt_string(decl, "dir2_end_condition"));
+    let face2_raw = opt_string(decl, "direction2_up_to_face");
+    if dist2.is_none() && cond2_raw.is_none() && face2_raw.is_none() {
+        return Ok(None);
+    }
+    let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+    let end_condition = if let Some(raw_f) = face2_raw {
+        ExtrudeEndCondition::UpToFace(parse_single_face_selector(&raw_f, params, tol_mm)?)
+    } else if let Some(raw_c) = cond2_raw {
+        parse_end_condition_string(
+            &raw_c,
+            decl,
+            params,
+            tol_mm,
+            &["direction2_surface_offset", "dir2_offset"],
+        )?
+    } else {
+        ExtrudeEndCondition::Blind
+    };
+    let draft_deg = opt_deg(
+        decl,
+        params,
+        &[
+            "direction2_draft_deg",
+            "direction2_draft",
+            "direction2_draft_angle",
+            "dir2_draft",
+            "dir2_draft_deg",
+            "dir2_draft_angle",
+        ],
+    )?;
+    Ok(Some(ExtrudeDirection2 {
+        end_condition,
+        distance_mm: dist2.unwrap_or(0.0),
+        draft_deg,
+    }))
+}
+
+fn parse_end_condition_string(
+    raw: &str,
+    decl: &FeatureDecl,
+    params: &ParameterTable,
+    tol_mm: f64,
+    offset_keys: &[&str],
+) -> Result<ExtrudeEndCondition, FeatureError> {
+    let clean = strip_quotes(raw.trim());
+    let lower = clean.to_ascii_lowercase();
+    if lower == "blind" {
+        return Ok(ExtrudeEndCondition::Blind);
+    }
+    if lower == "through_all" || lower == "through" {
+        return Ok(ExtrudeEndCondition::ThroughAll);
+    }
+    if lower == "up_to_next" || lower == "next" {
+        return Ok(ExtrudeEndCondition::UpToNext);
+    }
+    if let Some(rest) = clean
+        .strip_prefix("up_to_vertex:")
+        .or_else(|| clean.strip_prefix("vertex:"))
+    {
+        let sel = parse_single_vertex_selector(rest.trim(), params, tol_mm)?;
+        return Ok(ExtrudeEndCondition::UpToVertex(sel));
+    }
+    if let Some(rest) = clean
+        .strip_prefix("offset_from_surface:")
+        .or_else(|| clean.strip_prefix("offset:"))
+    {
+        let face = parse_single_face_selector(rest.trim(), params, tol_mm)?;
+        let offset_mm = opt_len(decl, params, offset_keys)?.unwrap_or(0.0);
+        return Ok(ExtrudeEndCondition::OffsetFromSurface { face, offset_mm });
+    }
+    if lower == "offset_from_surface" {
+        let raw_face = req_string(decl, &["up_to_face", "offset_face", "surface"])?;
+        let face = parse_single_face_selector(&raw_face, params, tol_mm)?;
+        let offset_mm = req_len(decl, params, offset_keys)?;
+        return Ok(ExtrudeEndCondition::OffsetFromSurface { face, offset_mm });
+    }
+    if let Some(rest) = clean
+        .strip_prefix("up_to_face:")
+        .or_else(|| clean.strip_prefix("up_to:"))
+    {
+        let sel = parse_single_face_selector(rest.trim(), params, tol_mm)?;
+        return Ok(ExtrudeEndCondition::UpToFace(sel));
+    }
+    Err(FeatureError::InvalidParameter(format!(
+        "invalid end_condition `{clean}` in feature {} `{}`",
+        decl.id, decl.name
+    )))
+}
+
 fn parse_extrude_end_condition(
     decl: &FeatureDecl,
     params: &ParameterTable,
 ) -> Result<ExtrudeEndCondition, FeatureError> {
     let tol_mm = opt_len(decl, params, &["face_tol", "tolerance"])?.unwrap_or(1e-3);
+    if let Some(raw_vtx) = opt_string(decl, "up_to_vertex") {
+        let sel = parse_single_vertex_selector(&raw_vtx, params, tol_mm)?;
+        return Ok(ExtrudeEndCondition::UpToVertex(sel));
+    }
+    if opt_bool(decl, "up_to_next")?.unwrap_or(false) {
+        return Ok(ExtrudeEndCondition::UpToNext);
+    }
+    if let Some(offset_mm) = opt_len(
+        decl,
+        params,
+        &["surface_offset", "offset_from_surface_mm", "face_offset"],
+    )? {
+        let raw_face = req_string(decl, &["up_to_face", "offset_face", "surface"])?;
+        let face = parse_single_face_selector(&raw_face, params, tol_mm)?;
+        return Ok(ExtrudeEndCondition::OffsetFromSurface { face, offset_mm });
+    }
     if let Some(raw_face) = opt_string(decl, "up_to_face") {
         let sel = parse_single_face_selector(&raw_face, params, tol_mm)?;
         return Ok(ExtrudeEndCondition::UpToFace(sel));
@@ -4971,25 +5572,13 @@ fn parse_extrude_end_condition(
         return Ok(ExtrudeEndCondition::ThroughAll);
     }
     if let Some(raw) = opt_string(decl, "end_condition") {
-        let clean = strip_quotes(raw.trim());
-        let lower = clean.to_ascii_lowercase();
-        if lower == "blind" {
-            return Ok(ExtrudeEndCondition::Blind);
-        }
-        if lower == "through_all" || lower == "through" {
-            return Ok(ExtrudeEndCondition::ThroughAll);
-        }
-        if let Some(rest) = clean
-            .strip_prefix("up_to_face:")
-            .or_else(|| clean.strip_prefix("up_to:"))
-        {
-            let sel = parse_single_face_selector(rest.trim(), params, tol_mm)?;
-            return Ok(ExtrudeEndCondition::UpToFace(sel));
-        }
-        return Err(FeatureError::InvalidParameter(format!(
-            "invalid end_condition `{clean}` in feature {} `{}`",
-            decl.id, decl.name
-        )));
+        return parse_end_condition_string(
+            &raw,
+            decl,
+            params,
+            tol_mm,
+            &["surface_offset", "offset_from_surface_mm", "face_offset"],
+        );
     }
     Ok(ExtrudeEndCondition::Blind)
 }

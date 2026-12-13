@@ -11,15 +11,15 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cadr::brep::{EntityKind, LocalRole, OriginFeature, PersistentRef};
 use calibr_features::{
-    BendAllowanceModel, BendDirection, BodyRole, BooleanKind, BooleanOpSpec, ChamferOp,
-    CircularPatternOp, ConeSpec, DirectEditOp, EdgeSelection, EdgeSelector, EvaluatorConfig,
-    ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp,
-    FilletRadiusLaw, FlangeEdge, HemKind, HoleKindSpec, HoleOp, KernelSolid, LinearPatternOp,
-    MirrorOp, NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec,
-    OffsetSolidSpec, PartEvaluation, ProfileSource, ReliefKind, RevolveOp, RibSide, RibSpec,
-    SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec, ShellSpec,
-    SketchPlaneSpec, SphereSpec, SurfaceExtendSideSpec, SurfaceExtendSpec, SweepSurfaceSpec,
-    ThickenSpec, TorusSpec, VariableFilletSpec, compute_bend, evaluate_document,
+    BendAllowanceModel, BendDirection, BodyRole, BooleanKind, BooleanOpSpec, ChamferMode,
+    ChamferOp, CircularPatternOp, ConeSpec, DirectEditOp, EdgeSelection, EdgeSelector,
+    EvaluatorConfig, ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody,
+    FilletOp, FilletRadiusLaw, FlangeEdge, HemKind, HoleKindSpec, HoleOp, KernelSolid,
+    LinearPatternOp, MirrorOp, NurbsLoftEndCondition, NurbsLoftFeatureSpec, NurbsSectionSpec,
+    NurbsSweepFeatureSpec, OffsetSolidSpec, PartEvaluation, ProfileSource, ReliefKind, RevolveOp,
+    RibSide, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
+    ShellSpec, SketchPlaneSpec, SphereSpec, SurfaceExtendSideSpec, SurfaceExtendSpec,
+    SweepSurfaceSpec, ThickenSpec, TorusSpec, VariableFilletSpec, compute_bend, evaluate_document,
     evaluate_document_with_ops,
 };
 use calibr_model::{BodyId, ConfigId, CstDocument, EntityAnchor, FeatureId};
@@ -252,6 +252,7 @@ fn rect_extrude(
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     })
 }
 
@@ -331,6 +332,7 @@ fn run_family_1() -> OracleResult<usize> {
                 thin_wall_mm: None,
                 neg_depth: None,
                 end_condition: ExtrudeEndCondition::Blind,
+                direction2: None,
             }),
         )])?;
         verify_body_oracle(
@@ -375,6 +377,7 @@ fn run_family_1() -> OracleResult<usize> {
                 thin_wall_mm: None,
                 neg_depth: None,
                 end_condition: ExtrudeEndCondition::Blind,
+                direction2: None,
             }),
         )])?;
         verify_body_oracle(
@@ -421,6 +424,7 @@ fn run_family_1() -> OracleResult<usize> {
                 thin_wall_mm: None,
                 neg_depth: None,
                 end_condition: ExtrudeEndCondition::Blind,
+                direction2: None,
             }),
         )])?;
         let cy = (1500.0 * 15.0 - 600.0 * 20.0) / 900.0;
@@ -468,6 +472,7 @@ fn run_family_1() -> OracleResult<usize> {
                 thin_wall_mm: None,
                 neg_depth: None,
                 end_condition: ExtrudeEndCondition::Blind,
+                direction2: None,
             }),
         )])?;
         verify_body_oracle(
@@ -521,6 +526,7 @@ fn run_family_1() -> OracleResult<usize> {
                     thin_wall_mm: None,
                     neg_depth: None,
                     end_condition: ExtrudeEndCondition::ThroughAll,
+                    direction2: None,
                 }),
             ),
         ])?;
@@ -628,6 +634,7 @@ fn run_family_1() -> OracleResult<usize> {
                 thin_wall_mm: None,
                 neg_depth: None,
                 end_condition: ExtrudeEndCondition::Blind,
+                direction2: None,
             }),
         )])?;
         verify_body_oracle(
@@ -681,6 +688,7 @@ fn run_family_1() -> OracleResult<usize> {
                 thin_wall_mm: None,
                 neg_depth: None,
                 end_condition: ExtrudeEndCondition::Blind,
+                direction2: None,
             }),
         )])?;
         verify_body_oracle(
@@ -715,6 +723,8 @@ fn hole_op(entry: [f64; 3], kind: HoleKindSpec) -> FeatureOp {
         direction: Some([0.0, 0.0, -1.0]),
         kind,
         far_side_seat: None,
+        standard: None,
+        extra_entry_points_mm: Vec::new(),
     })
 }
 
@@ -1269,6 +1279,9 @@ fn run_family_3() -> OracleResult<usize> {
                 cut: false,
                 target: FeatureTargetBody::NewBody(BodyId(1)),
                 role: BodyRole::Solid,
+                symmetric: false,
+                thin_wall_mm: None,
+                end_condition: None,
             }),
         )])?;
         verify_body_oracle(
@@ -1305,6 +1318,9 @@ fn run_family_3() -> OracleResult<usize> {
                 cut: false,
                 target: FeatureTargetBody::NewBody(BodyId(1)),
                 role: BodyRole::Solid,
+                symmetric: false,
+                thin_wall_mm: None,
+                end_condition: None,
             }),
         )])?;
         verify_body_oracle(
@@ -1344,6 +1360,9 @@ fn run_family_3() -> OracleResult<usize> {
                 cut: false,
                 target: FeatureTargetBody::NewBody(BodyId(1)),
                 role: BodyRole::Solid,
+                symmetric: false,
+                thin_wall_mm: None,
+                end_condition: None,
             }),
         )])?;
         let vol = 0.5 * PI * (r2 * r2 - r1 * r1) * h;
@@ -1387,6 +1406,9 @@ fn run_family_3() -> OracleResult<usize> {
                 cut: false,
                 target: FeatureTargetBody::NewBody(BodyId(1)),
                 role: BodyRole::Solid,
+                symmetric: false,
+                thin_wall_mm: None,
+                end_condition: None,
             }),
         )])?;
         let v1 = PI * (400.0 - 25.0) * 5.0;
@@ -1425,6 +1447,9 @@ fn run_family_3() -> OracleResult<usize> {
                 cut: false,
                 target: FeatureTargetBody::NewBody(BodyId(1)),
                 role: BodyRole::Solid,
+                symmetric: false,
+                thin_wall_mm: None,
+                end_condition: None,
             }),
         )])?;
         let v_outer = (PI * 10.0 / 3.0) * (18.0 * 18.0 + 18.0 * 14.0 + 14.0 * 14.0);
@@ -1639,6 +1664,9 @@ fn run_family_4() -> OracleResult<usize> {
                     edges: EdgeSelection::NearPoints(vec![([10.0, 0.0, 20.0], 0.5)]),
                     d1_mm: 3.0,
                     d2_mm: 3.0,
+                    mode: ChamferMode::TwoDistances,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
                 }),
             ),
         ])?;
@@ -1686,6 +1714,9 @@ fn run_family_4() -> OracleResult<usize> {
                     edges: EdgeSelection::NearPoints(vec![([15.0, 0.0, 15.0], 0.5)]),
                     d1_mm: 2.0,
                     d2_mm: 4.0,
+                    mode: ChamferMode::TwoDistances,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
                 }),
             ),
         ])?;
@@ -1743,6 +1774,9 @@ fn run_family_4() -> OracleResult<usize> {
                     ]),
                     d1_mm: 2.0,
                     d2_mm: 2.0,
+                    mode: ChamferMode::TwoDistances,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
                 }),
             ),
         ])?;
@@ -1786,6 +1820,9 @@ fn run_family_4() -> OracleResult<usize> {
                     target_body: BodyId(1),
                     edges: EdgeSelection::NearPoints(vec![([10.0, 0.0, 20.0], 0.5)]),
                     radius_mm: r,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
+                    variable_radii: Vec::new(),
                 }),
             ),
         ])?;
@@ -1840,6 +1877,9 @@ fn run_family_4() -> OracleResult<usize> {
                         ([15.0, 20.0, 15.0], 0.5),
                     ]),
                     radius_mm: r,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
+                    variable_radii: Vec::new(),
                 }),
             ),
         ])?;
@@ -1892,6 +1932,9 @@ fn run_family_4() -> OracleResult<usize> {
                         ([0.0, 18.0, 6.0], 0.5),
                     ]),
                     radius_mm: r,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
+                    variable_radii: Vec::new(),
                 }),
             ),
         ])?;
@@ -1943,6 +1986,9 @@ fn run_family_4() -> OracleResult<usize> {
                     ]),
                     d1_mm: d,
                     d2_mm: d,
+                    mode: ChamferMode::TwoDistances,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
                 }),
             ),
         ])?;
@@ -1993,6 +2039,9 @@ fn run_family_4() -> OracleResult<usize> {
                         ([10.0, 0.0, 20.0], 0.5),
                     ]),
                     radius_mm: r,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
+                    variable_radii: Vec::new(),
                 }),
             ),
         ])?;
@@ -2044,6 +2093,8 @@ fn run_family_4() -> OracleResult<usize> {
                         },
                         FilletRadiusLaw::Linear { start: r0, end: r1 },
                     )],
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
                 }),
             ),
         ])?;
@@ -2108,6 +2159,9 @@ fn run_family_4() -> OracleResult<usize> {
                         ([20.0, 30.0, 20.0], 0.5),
                     ]),
                     radius_mm: r,
+                    tangent_chain: false,
+                    tangent_angle_tol_deg: 5.0,
+                    variable_radii: Vec::new(),
                 }),
             ),
         ])?;
@@ -2643,6 +2697,12 @@ fn run_family_6() -> OracleResult<usize> {
                         separate_bodies: false,
                         subtract: false,
                         consume_source: true,
+                        direction2: None,
+                        spacing2_mm: None,
+                        count2: None,
+                        skip_instances: Vec::new(),
+                        source_features: Vec::new(),
+                        extra_bodies: Vec::new(),
                     }),
                 ),
             ],
@@ -2713,6 +2773,12 @@ fn run_family_6() -> OracleResult<usize> {
                         separate_bodies: false,
                         subtract: true,
                         consume_source: true,
+                        direction2: None,
+                        spacing2_mm: None,
+                        count2: None,
+                        skip_instances: Vec::new(),
+                        source_features: Vec::new(),
+                        extra_bodies: Vec::new(),
                     }),
                 ),
             ],
@@ -2762,6 +2828,12 @@ fn run_family_6() -> OracleResult<usize> {
                     separate_bodies: true,
                     subtract: false,
                     consume_source: false,
+                    direction2: None,
+                    spacing2_mm: None,
+                    count2: None,
+                    skip_instances: Vec::new(),
+                    source_features: Vec::new(),
+                    extra_bodies: Vec::new(),
                 }),
             ),
         ])?;
@@ -2827,6 +2899,9 @@ fn run_family_6() -> OracleResult<usize> {
                         separate_bodies: false,
                         subtract: false,
                         consume_source: true,
+                        skip_instances: Vec::new(),
+                        source_features: Vec::new(),
+                        extra_bodies: Vec::new(),
                     }),
                 ),
             ],
@@ -2898,6 +2973,9 @@ fn run_family_6() -> OracleResult<usize> {
                         separate_bodies: false,
                         subtract: true,
                         consume_source: true,
+                        skip_instances: Vec::new(),
+                        source_features: Vec::new(),
+                        extra_bodies: Vec::new(),
                     }),
                 ),
             ],
@@ -2959,6 +3037,8 @@ fn run_family_6() -> OracleResult<usize> {
                     plane_normal: [1.0, 0.0, 0.0],
                     keep_original: true,
                     merge: true,
+                    source_features: Vec::new(),
+                    extra_bodies: Vec::new(),
                 }),
             ),
         ])?;
@@ -3011,6 +3091,8 @@ fn run_family_6() -> OracleResult<usize> {
                         plane_normal: [1.0, 0.0, 0.0],
                         keep_original: false,
                         merge: false,
+                        source_features: Vec::new(),
+                        extra_bodies: Vec::new(),
                     }),
                 ),
             ],

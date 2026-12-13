@@ -79,6 +79,97 @@ pub fn eval_linear_pattern(
     )
 }
 
+/// Evaluates a 1D or 2D grid linear pattern with optional Direction 2 and skipped `(i, j)` instances.
+///
+/// Instance `(0, 0)` is the unshifted `seed`. When `skip_instances` contains `(i, j)` for `i + j > 0`,
+/// that instance is omitted; if `(0, 0)` is skipped, the first remaining non-skipped instance acts as
+/// the base solid for merging when `separate_bodies == false`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_linear_pattern_grid(
+    seed: &KernelSolid,
+    seed_history: &[EvolutionHistory],
+    direction1: [f64; 3],
+    spacing1_mm: f64,
+    count1: usize,
+    direction2: Option<[f64; 3]>,
+    spacing2_mm: Option<f64>,
+    count2: Option<usize>,
+    skip_instances: &[(usize, usize)],
+    separate_bodies: bool,
+    origin: OriginFeature,
+    parallel: bool,
+) -> Result<PatternResult, FeatureError> {
+    if count1 == 0 {
+        return Err(FeatureError::InvalidParameter(
+            "linear pattern count must be at least 1".to_string(),
+        ));
+    }
+    if !spacing1_mm.is_finite() || spacing1_mm <= 0.0 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "linear pattern spacing_mm must be finite and positive, got {spacing1_mm}"
+        )));
+    }
+    let u1 = normalize_dir3(direction1, "linear pattern direction")?;
+    let c2 = count2.unwrap_or(1);
+    if c2 == 0 {
+        return Err(FeatureError::InvalidParameter(
+            "linear pattern direction2 count must be at least 1".to_string(),
+        ));
+    }
+    let (u2, s2) = if c2 > 1 {
+        let d2 = direction2.ok_or_else(|| {
+            FeatureError::InvalidParameter(
+                "linear pattern direction2 vector required when count2 > 1".to_string(),
+            )
+        })?;
+        let sp2 = spacing2_mm.ok_or_else(|| {
+            FeatureError::InvalidParameter(
+                "linear pattern spacing2_mm required when count2 > 1".to_string(),
+            )
+        })?;
+        if !sp2.is_finite() || sp2 <= 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "linear pattern spacing2_mm must be finite and positive, got {sp2}"
+            )));
+        }
+        (normalize_dir3(d2, "linear pattern direction2")?, sp2)
+    } else {
+        ([0.0, 1.0, 0.0], 0.0)
+    };
+
+    let skip_set: std::collections::BTreeSet<(usize, usize)> =
+        skip_instances.iter().copied().collect();
+    let include_seed = !skip_set.contains(&(0, 0));
+    let mut xforms = Vec::new();
+    for j in 0..c2 {
+        for i in 0..count1 {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            if skip_set.contains(&(i, j)) {
+                continue;
+            }
+            let d1 = spacing1_mm * (i as f64);
+            let d2 = s2 * (j as f64);
+            xforms.push(KernelTransform::translation([
+                u1[0] * d1 + u2[0] * d2,
+                u1[1] * d1 + u2[1] * d2,
+                u1[2] * d1 + u2[2] * d2,
+            ]));
+        }
+    }
+
+    evaluate_xform_pattern_with_seed_flag(
+        seed,
+        seed_history,
+        include_seed,
+        &xforms,
+        separate_bodies,
+        origin,
+        parallel,
+    )
+}
+
 /// Evaluates a circular pattern of `count` instances spaced by `step_angle_rad` around `(axis_origin, axis_dir)`.
 ///
 /// When compiled with feature `rayon` and `parallel == true`, instance transforms (`1..count`)
@@ -129,6 +220,59 @@ pub fn eval_circular_pattern(
     )
 }
 
+/// Evaluates a circular pattern of `count` instances with optional `skip_instances` indices (`0..count`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_circular_pattern_with_skips(
+    seed: &KernelSolid,
+    seed_history: &[EvolutionHistory],
+    axis_origin: [f64; 3],
+    axis_dir: [f64; 3],
+    step_angle_rad: f64,
+    count: usize,
+    skip_instances: &[usize],
+    separate_bodies: bool,
+    origin: OriginFeature,
+    parallel: bool,
+) -> Result<PatternResult, FeatureError> {
+    if count == 0 {
+        return Err(FeatureError::InvalidParameter(
+            "circular pattern count must be at least 1".to_string(),
+        ));
+    }
+    if !step_angle_rad.is_finite()
+        || step_angle_rad.abs() <= DIR_EPS
+        || step_angle_rad.abs() > TAU + 1e-6
+    {
+        return Err(FeatureError::InvalidParameter(format!(
+            "circular pattern step_angle_rad must be finite and non-zero within [-TAU, TAU], got {step_angle_rad}"
+        )));
+    }
+    let skip_set: std::collections::BTreeSet<usize> = skip_instances.iter().copied().collect();
+    let include_seed = !skip_set.contains(&0);
+    let mut xforms = Vec::new();
+    for idx in 1..count {
+        if skip_set.contains(&idx) {
+            continue;
+        }
+        let angle = step_angle_rad * (idx as f64);
+        xforms.push(KernelTransform::rotation_axis_angle(
+            axis_origin,
+            axis_dir,
+            angle,
+        )?);
+    }
+
+    evaluate_xform_pattern_with_seed_flag(
+        seed,
+        seed_history,
+        include_seed,
+        &xforms,
+        separate_bodies,
+        origin,
+        parallel,
+    )
+}
+
 /// Evaluates a planar mirror feature across the plane passing through `plane_origin` with `plane_normal`.
 pub fn eval_mirror_feature(
     seed: &KernelSolid,
@@ -170,6 +314,31 @@ fn evaluate_xform_pattern(
     origin: OriginFeature,
     parallel: bool,
 ) -> Result<PatternResult, FeatureError> {
+    evaluate_xform_pattern_with_seed_flag(
+        seed,
+        seed_history,
+        true,
+        xforms,
+        separate_bodies,
+        origin,
+        parallel,
+    )
+}
+
+fn evaluate_xform_pattern_with_seed_flag(
+    seed: &KernelSolid,
+    seed_history: &[EvolutionHistory],
+    include_seed: bool,
+    xforms: &[KernelTransform],
+    separate_bodies: bool,
+    origin: OriginFeature,
+    parallel: bool,
+) -> Result<PatternResult, FeatureError> {
+    if !include_seed && xforms.is_empty() {
+        return Err(FeatureError::InvalidParameter(
+            "pattern skipped all instances; at least one instance must remain".to_string(),
+        ));
+    }
     if xforms.is_empty() {
         return Ok(PatternResult {
             solids: vec![seed.clone()],
@@ -181,10 +350,13 @@ fn evaluate_xform_pattern(
     let instances = compute_transformed_instances(seed, xforms, origin, parallel)?;
 
     if separate_bodies {
-        let mut solids = Vec::with_capacity(1 + instances.len());
-        let mut inst_hists = Vec::with_capacity(1 + instances.len());
-        solids.push(seed.clone());
-        inst_hists.push(seed_history.to_vec());
+        let extra = usize::from(include_seed);
+        let mut solids = Vec::with_capacity(extra + instances.len());
+        let mut inst_hists = Vec::with_capacity(extra + instances.len());
+        if include_seed {
+            solids.push(seed.clone());
+            inst_hists.push(seed_history.to_vec());
+        }
         for (solid, hist) in instances {
             solids.push(solid);
             inst_hists.push(vec![hist]);
@@ -194,6 +366,15 @@ fn evaluate_xform_pattern(
             merged_histories: Vec::new(),
             instance_histories: inst_hists,
         });
+    }
+
+    if !include_seed {
+        let mut inst_iter = instances.into_iter();
+        let (first_solid, first_hist) = inst_iter.next().ok_or_else(|| {
+            FeatureError::InvalidParameter("pattern produced zero remaining instances".to_string())
+        })?;
+        let rest: Vec<(KernelSolid, EvolutionHistory)> = inst_iter.collect();
+        return reduce_instances_union(&first_solid, &[first_hist], rest, origin);
     }
 
     reduce_instances_union(seed, seed_history, instances, origin)

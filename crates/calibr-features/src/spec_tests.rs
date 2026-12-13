@@ -153,6 +153,7 @@ fn parse_feature_op_handles_curved_brep_features() -> Result<(), Box<dyn std::er
         FeatureOp::VariableFillet(VariableFilletSpec {
             body: BodyId(1),
             ref edge_laws,
+            ..
         }) if matches!(
             edge_laws.as_slice(),
             [(

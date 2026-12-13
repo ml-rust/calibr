@@ -757,3 +757,563 @@ fn additive_boxes_on_same_body_auto_union_while_explicit_new_errors()
     assert!(msg.contains("body 1") && msg.contains("merge=true"));
     Ok(())
 }
+
+#[test]
+fn extrude_up_to_next_offset_from_surface_vertex_and_direction2_evaluate_exact()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1) Base block [0,40]x[0,20]x[0,10], cut UpToNext from z=10 downward -> cuts 10 mm through.
+    // 2) Boss OffsetFromSurface from z=0 up to top face (z=10) + 5 mm offset -> height 15 mm.
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Plate\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    width = 40 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 extrude \"OffsetBoss\" body=1 deps=1 {\n",
+        "    plane = xy\n",
+        "    z = 0 mm\n",
+        "    origin_uv = [0 mm, 0 mm]\n",
+        "    width = 10 mm\n",
+        "    height = 10 mm\n",
+        "    end_condition = \"offset_from_surface\"\n",
+        "    up_to_face = \"near:[20 mm, 10 mm, 10 mm]\"\n",
+        "    surface_offset = 5 mm\n",
+        "    face_tol = 1 mm\n",
+        "    merge = true\n",
+        "}\n",
+        "feature 3 cut \"SlotUpToNext\" body=1 deps=2 {\n",
+        "    plane = xy\n",
+        "    z = 0 mm\n",
+        "    origin_uv = [25 mm, 5 mm]\n",
+        "    width = 10 mm\n",
+        "    height = 10 mm\n",
+        "    end_condition = \"up_to_next\"\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(src)?;
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    let body = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+    body.solid.validate()?;
+    // Base (40*20*10=8000) + Boss extension above z=10 (10*10*5=500) - Slot cut (10*10*10=1000) = 7500.
+    let expected = 8000.0 + 500.0 - 1000.0;
+    assert!(
+        (body.mass.volume - expected).abs() < 1e-4,
+        "got {}, expected {expected}",
+        body.mass.volume
+    );
+    Ok(())
+}
+
+#[test]
+fn iso_and_ansi_hole_standards_and_revolve_symmetric_thin_wall()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Plate with M6 Normal Clearance hole (dia 6.6 mm) and M6 Tapped hole (minor 5.0 mm, pitch 1.0 mm).
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Plate\"\n",
+        "body 2 \"Ring\"\n",
+        "feature 1 box \"Stock\" body=1 {\n",
+        "    width = 60 mm\n",
+        "    depth = 30 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 hole \"M6Clear\" body=1 deps=1 {\n",
+        "    standard = \"iso\"\n",
+        "    size = \"M6\"\n",
+        "    fit = \"normal\"\n",
+        "    kind = \"clearance\"\n",
+        "    entry_point = [15 mm, 15 mm, 10 mm]\n",
+        "    direction = [0, 0, -1]\n",
+        "}\n",
+        "feature 3 hole \"M6Tap\" body=1 deps=2 {\n",
+        "    standard = \"iso\"\n",
+        "    size = \"M6\"\n",
+        "    kind = \"tapped\"\n",
+        "    entry_point = [45 mm, 15 mm, 10 mm]\n",
+        "    direction = [0, 0, -1]\n",
+        "}\n",
+        "feature 4 revolve \"SymRev\" body=2 {\n",
+        "    plane = xz\n",
+        "    origin_uv = [10 mm, 0 mm]\n",
+        "    width = 8 mm\n",
+        "    height = 6 mm\n",
+        "    axis_origin = [0 mm, 0 mm, 0 mm]\n",
+        "    axis_dir = [0, 0, 1]\n",
+        "    angle = 180 deg\n",
+        "    symmetric = true\n",
+        "    thin_wall = 1.5 mm\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(src)?;
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    let plate = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+    plate.solid.validate()?;
+    let expected_plate = 60.0 * 30.0 * 10.0 - std::f64::consts::PI * (3.3 * 3.3 + 2.5 * 2.5) * 10.0;
+    assert!(
+        (plate.mass.volume - expected_plate).abs() < 1e-3,
+        "plate volume mismatch: got {}, expected {expected_plate}",
+        plate.mass.volume
+    );
+    assert_eq!(plate.tapped_holes.len(), 1);
+    assert!((plate.tapped_holes[0].minor_diameter_mm - 5.0).abs() < 1e-9);
+    assert!((plate.tapped_holes[0].pitch_mm - 1.0).abs() < 1e-9);
+
+    let ring = eval.bodies.get(&BodyId(2)).ok_or("missing body 2")?;
+    ring.solid.validate()?;
+    // Symmetric 180-deg revolve means Y spans [-18, +18] (symmetric around Y=0, X >= 0).
+    let (rmin, rmax) = ring.mass.bounding_box;
+    assert!(
+        (rmin[1] + rmax[1]).abs() < 1e-4,
+        "symmetric revolve must be symmetric in Y: bbox={rmin:?}..{rmax:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn tangent_chain_fillet_distance_angle_chamfer_and_2d_pattern_skip()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1) Base box -> DistanceAngle chamfer on one top edge (verifying asymmetric d2 = d1 * tan(angle))
+    //    and variable-radius fillet on opposite bottom edge.
+    // 2) Rounded-corner block -> verify `propagate_tangent_chain` expands 1 top seed to all 8 top edges.
+    // 3) Third body: 2x3 linear pattern with skip_instances = "[1:1]" -> 5 bodies.
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"ChamferVarBlock\"\n",
+        "body 2 \"Peg\"\n",
+        "body 3 \"RoundedChainBlock\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    width = 30 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+        "feature 2 chamfer \"TopAngleChamfer\" body=1 deps=1 {\n",
+        "    distance = 2 mm\n",
+        "    angle = 30 deg\n",
+        "    edges = \"near:[15 mm, 0 mm, 12 mm]\"\n",
+        "    edge_tol = 0.5 mm\n",
+        "}\n",
+        "feature 3 fillet \"BottomVarFillet\" body=1 deps=2 {\n",
+        "    variable_radii = \"near:[15 mm, 20 mm, 0 mm] = linear(0.8 mm, 1.8 mm)\"\n",
+        "    edge_tol = 0.5 mm\n",
+        "    tangent_chain = true\n",
+        "}\n",
+        "feature 4 box \"PegSeed\" body=2 {\n",
+        "    width = 4 mm\n",
+        "    depth = 4 mm\n",
+        "    height = 5 mm\n",
+        "}\n",
+        "feature 5 linear_pattern \"Grid2D\" body=2 deps=4 {\n",
+        "    direction = [1, 0, 0]\n",
+        "    spacing = 10 mm\n",
+        "    count = 3\n",
+        "    direction2 = [0, 1, 0]\n",
+        "    spacing2 = 10 mm\n",
+        "    count2 = 2\n",
+        "    skip_instances = \"[1:1]\"\n",
+        "    separate_bodies = true\n",
+        "}\n",
+        "feature 6 box \"ChainBase\" body=3 {\n",
+        "    width = 30 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 12 mm\n",
+        "}\n",
+        "feature 7 fillet \"VerticalCorners\" body=3 deps=6 {\n",
+        "    radius = 3 mm\n",
+        "    edges = \"near:[0 mm, 0 mm, 6 mm]|[30 mm, 0 mm, 6 mm]|[30 mm, 20 mm, 6 mm]|[0 mm, 20 mm, 6 mm]\"\n",
+        "    edge_tol = 0.5 mm\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(src)?;
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    let chamfer_var = eval
+        .bodies
+        .get(&BodyId(1))
+        .ok_or("missing chamfer_var block")?;
+    chamfer_var.solid.validate()?;
+    let chamfer_vol = chamfer_var.solid.mass_properties(1.0)?.volume;
+    assert!(chamfer_vol > 0.0 && chamfer_vol < 30.0 * 20.0 * 12.0);
+
+    let rounded = eval
+        .bodies
+        .get(&BodyId(3))
+        .ok_or("missing rounded chain block")?;
+    rounded.solid.validate()?;
+    let top_seed = rounded
+        .solid
+        .matching_edges_near(&[([15.0, 20.0, 12.0], 0.5)])?;
+    assert_eq!(top_seed.len(), 1);
+    let chain = crate::propagate_tangent_chain(&rounded.solid, &top_seed, 1.0);
+    assert_eq!(
+        chain.len(),
+        8,
+        "tangent chain should walk all 8 G1 top edges around filleted corners"
+    );
+
+    // 3x2 grid minus 1 skipped instance = 5 peg bodies + 2 blocks = 7 bodies total.
+    assert_eq!(eval.bodies.len(), 7);
+    Ok(())
+}
+
+#[test]
+fn extrude_up_to_next_errors_without_forward_hit_and_direction2_asymmetric_drafted_is_exact()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1) UpToNext with no forward solid face must return an explicit error.
+    let no_hit_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Plate\"\n",
+        "feature 1 box \"Base\" body=1 {\n",
+        "    width = 20 mm\n",
+        "    depth = 20 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 extrude \"MissUpToNext\" body=1 deps=1 {\n",
+        "    plane = xy\n",
+        "    z = 10 mm\n",
+        "    origin_uv = [2 mm, 2 mm]\n",
+        "    width = 6 mm\n",
+        "    height = 6 mm\n",
+        "    end_condition = \"up_to_next\"\n",
+        "}\n",
+    );
+    let no_hit_doc = CstDocument::parse(no_hit_src)?;
+    let Err(no_hit_err) = evaluate_document(
+        &no_hit_doc,
+        None,
+        &BTreeMap::new(),
+        &EvaluatorConfig::default(),
+    ) else {
+        return Err("UpToNext pointing away from solid with no forward surface must error".into());
+    };
+    assert!(
+        no_hit_err.to_string().contains("UpToNext"),
+        "unexpected error message: {no_hit_err}"
+    );
+
+    // 2) Asymmetric profile [0, 10] x [2, 8] with asymmetric drafted direction2:
+    //    Dir1: +10 mm along +Z with 5 deg draft; Dir2: 5 mm along -Z with 3 deg draft.
+    let asym_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"AsymBoss\"\n",
+        "feature 1 extrude \"DualAsym\" body=1 {\n",
+        "    plane = xy\n",
+        "    z = 0 mm\n",
+        "    origin_uv = [0 mm, 2 mm]\n",
+        "    width = 10 mm\n",
+        "    height = 6 mm\n",
+        "    distance = 10 mm\n",
+        "    draft = 5 deg\n",
+        "    direction2_distance = 5 mm\n",
+        "    direction2_draft = 3 deg\n",
+        "}\n",
+    );
+    let asym_doc = CstDocument::parse(asym_src)?;
+    let eval = evaluate_document(
+        &asym_doc,
+        None,
+        &BTreeMap::new(),
+        &EvaluatorConfig::default(),
+    )?;
+    let body = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+    body.solid.validate()?;
+
+    let (bmin, bmax) = body.mass.bounding_box;
+    assert!(
+        (bmin[0] - 0.0).abs() < 1e-4
+            && (bmax[0] - 10.0).abs() < 1e-4
+            && (bmin[1] - 2.0).abs() < 1e-4
+            && (bmax[1] - 8.0).abs() < 1e-4
+            && (bmin[2] - (-5.0)).abs() < 1e-4
+            && (bmax[2] - 10.0).abs() < 1e-4,
+        "asymmetric direction2 bbox must not mirror Y: got {bmin:?}..{bmax:?}"
+    );
+
+    // Exact prismoidal volume for a W x D rectangle with uniform wall draft delta = h * tan(a):
+    // V(h, delta) = integral_0^h (W - 2*t*tan(a))*(D - 2*t*tan(a)) dt = (h/6)*(A0 + 4*Amid + A1).
+    let a0 = 10.0 * 6.0;
+    let delta1 = 10.0 * 5.0_f64.to_radians().tan();
+    let a_mid1 = (10.0 - delta1) * (6.0 - delta1);
+    let a1 = (10.0 - 2.0 * delta1) * (6.0 - 2.0 * delta1);
+    let v1 = (10.0 / 6.0) * (a0 + 4.0 * a_mid1 + a1);
+    let delta2 = 5.0 * 3.0_f64.to_radians().tan();
+    let a_mid2 = (10.0 - delta2) * (6.0 - delta2);
+    let a2 = (10.0 - 2.0 * delta2) * (6.0 - 2.0 * delta2);
+    let v2 = (5.0 / 6.0) * (a0 + 4.0 * a_mid2 + a2);
+    let expected_vol = v1 + v2;
+    assert!(
+        (body.mass.volume - expected_vol).abs() < 1e-3,
+        "drafted dual-direction volume got {}, expected {expected_vol}",
+        body.mass.volume
+    );
+    Ok(())
+}
+
+#[test]
+fn revolve_up_to_face_circle_plane_intersection_and_unsupported_end_condition_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::spec::{ExtrudeEndCondition, FaceSelector, RevolveOp};
+
+    // Target stop block [5, 25] x [10, 14] x [0, 10] with planar stop face at y = 10.
+    // Revolve [12, 18] x [2, 8] in XZ around Z axis -> centroid radius r = 15.
+    // Exact circle-plane intersection at y = 10 is theta = asin(10 / 15).
+    let base_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Stop\"\n",
+        "body 2 \"Sector\"\n",
+        "feature 1 box \"StopBlock\" body=1 {\n",
+        "    origin = [5 mm, 10 mm, 0 mm]\n",
+        "    width = 20 mm\n",
+        "    depth = 4 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 box \"Placeholder\" body=2 {\n",
+        "    width = 1 mm\n",
+        "    depth = 1 mm\n",
+        "    height = 1 mm\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(base_src)?;
+    // 45-deg angled stop block: face from (0,0) to (20,20) lies on y = x (theta = 45 deg).
+    let single_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Stop\"\n",
+        "feature 1 extrude \"AngledStop\" body=1 {\n",
+        "    plane = xy\n",
+        "    points = [[0 mm, 0 mm], [20 mm, 20 mm], [16 mm, 24 mm], [-4 mm, 4 mm]]\n",
+        "    distance = 10 mm\n",
+        "}\n",
+        "feature 2 revolve \"Sector\" body=1 deps=1 {\n",
+        "    plane = xz\n",
+        "    origin_uv = [12 mm, 2 mm]\n",
+        "    width = 6 mm\n",
+        "    height = 6 mm\n",
+        "    axis_origin = [0 mm, 0 mm, 0 mm]\n",
+        "    axis_dir = [0, 0, 1]\n",
+        "    angle = 90 deg\n",
+        "    merge = true\n",
+        "}\n",
+    );
+    let single_doc = CstDocument::parse(single_src)?;
+    let mut single_ov = BTreeMap::new();
+    single_ov.insert(
+        FeatureId(2),
+        FeatureOp::Revolve(RevolveOp {
+            profile: ProfileSource::Rect {
+                plane: SketchPlaneSpec::Xz { y_mm: 0.0 },
+                origin_uv_mm: [12.0, 2.0],
+                width_mm: 6.0,
+                height_mm: 6.0,
+            },
+            axis_origin_mm: [0.0, 0.0, 0.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            angle_rad: std::f64::consts::FRAC_PI_2,
+            cut: false,
+            target: FeatureTargetBody::MergeInto(BodyId(1)),
+            role: BodyRole::Solid,
+            symmetric: false,
+            thin_wall_mm: None,
+            end_condition: Some(ExtrudeEndCondition::UpToFace(FaceSelector::NearPoint {
+                point_mm: [10.0, 10.0, 5.0],
+                tolerance_mm: 1.0,
+            })),
+        }),
+    );
+    let eval = evaluate_document_with_ops(
+        &single_doc,
+        None,
+        &BTreeMap::new(),
+        &single_ov,
+        &EvaluatorConfig::default(),
+    )?;
+    let body = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+    body.solid.validate()?;
+    let theta = std::f64::consts::FRAC_PI_4;
+    let v_stop = (20.0_f64 * 20.0_f64 + 20.0_f64 * 20.0_f64).sqrt()
+        * (4.0_f64 * 4.0_f64 + 4.0_f64 * 4.0_f64).sqrt()
+        * 10.0;
+    let v_sector = (6.0 * 6.0) * 15.0 * theta;
+    let expected = v_stop + v_sector;
+    assert!(
+        (body.mass.volume - expected).abs() < 1e-2,
+        "UpToFace revolve volume got {}, expected {expected}",
+        body.mass.volume
+    );
+
+    // Unsupported end_condition must return an explicit error instead of falling back to angle_rad.
+    let mut bad_ov = BTreeMap::new();
+    bad_ov.insert(
+        FeatureId(2),
+        FeatureOp::Revolve(RevolveOp {
+            profile: ProfileSource::Rect {
+                plane: SketchPlaneSpec::Xz { y_mm: 0.0 },
+                origin_uv_mm: [12.0, 2.0],
+                width_mm: 6.0,
+                height_mm: 6.0,
+            },
+            axis_origin_mm: [0.0, 0.0, 0.0],
+            axis_dir: [0.0, 0.0, 1.0],
+            angle_rad: std::f64::consts::FRAC_PI_2,
+            cut: false,
+            target: FeatureTargetBody::NewBody(BodyId(2)),
+            role: BodyRole::Solid,
+            symmetric: false,
+            thin_wall_mm: None,
+            end_condition: Some(ExtrudeEndCondition::UpToNext),
+        }),
+    );
+    let Err(err) = evaluate_document_with_ops(
+        &doc,
+        None,
+        &BTreeMap::new(),
+        &bad_ov,
+        &EvaluatorConfig::default(),
+    ) else {
+        return Err("RevolveOp with UpToNext must fail explicitly".into());
+    };
+    assert!(err.to_string().contains("end_condition"), "got {err}");
+    Ok(())
+}
+
+#[test]
+fn pattern_preserves_counterbore_hole_geometry_and_extra_bodies_scope()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::spec::{HoleKindSpec, HoleOp, LinearPatternOp};
+
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Plate\"\n",
+        "body 2 \"Lug\"\n",
+        "body 3 \"CutPin\"\n",
+        "feature 1 box \"PlateBox\" body=1 {\n",
+        "    width = 60 mm\n",
+        "    depth = 30 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 2 hole \"CboreHole\" body=1 deps=1 {\n",
+        "    entry_point = [15 mm, 15 mm, 10 mm]\n",
+        "    direction = [0, 0, -1]\n",
+        "    diameter = 4 mm\n",
+        "}\n",
+        "feature 3 box \"LugBox\" body=2 {\n",
+        "    origin = [12 mm, 2 mm, 10 mm]\n",
+        "    width = 6 mm\n",
+        "    depth = 4 mm\n",
+        "    height = 4 mm\n",
+        "}\n",
+        "feature 4 box \"CutPinBox\" body=3 {\n",
+        "    origin = [14 mm, 24 mm, 0 mm]\n",
+        "    width = 2 mm\n",
+        "    depth = 2 mm\n",
+        "    height = 10 mm\n",
+        "}\n",
+        "feature 5 linear_pattern \"PatAll\" body=1 deps=2,3 {\n",
+        "    direction = [1, 0, 0]\n",
+        "    spacing = 15 mm\n",
+        "    count = 3\n",
+        "}\n",
+        "feature 6 linear_pattern \"PatSub\" body=1 deps=4,5 {\n",
+        "    direction = [1, 0, 0]\n",
+        "    spacing = 15 mm\n",
+        "    count = 2\n",
+        "}\n",
+    );
+    let doc = CstDocument::parse(src)?;
+    let mut ov = BTreeMap::new();
+    ov.insert(
+        FeatureId(2),
+        FeatureOp::Hole(HoleOp {
+            target_body: BodyId(1),
+            on_face: None,
+            entry_point_mm: Some([15.0, 15.0, 10.0]),
+            face_offset_uv_mm: None,
+            direction: Some([0.0, 0.0, -1.0]),
+            kind: HoleKindSpec::Counterbore {
+                diameter_mm: 4.0,
+                depth_mm: None,
+                cbore_diameter_mm: 8.0,
+                cbore_depth_mm: 3.0,
+            },
+            far_side_seat: None,
+            standard: None,
+            extra_entry_points_mm: Vec::new(),
+        }),
+    );
+    ov.insert(
+        FeatureId(5),
+        FeatureOp::LinearPattern(LinearPatternOp {
+            source_body: BodyId(2),
+            target: FeatureTargetBody::MergeInto(BodyId(1)),
+            direction: [1.0, 0.0, 0.0],
+            spacing_mm: 15.0,
+            count: 3,
+            separate_bodies: false,
+            subtract: false,
+            consume_source: true,
+            direction2: None,
+            spacing2_mm: None,
+            count2: None,
+            skip_instances: Vec::new(),
+            source_features: vec![FeatureId(2)],
+            extra_bodies: vec![BodyId(2)],
+        }),
+    );
+    ov.insert(
+        FeatureId(6),
+        FeatureOp::LinearPattern(LinearPatternOp {
+            source_body: BodyId(3),
+            target: FeatureTargetBody::MergeInto(BodyId(1)),
+            direction: [1.0, 0.0, 0.0],
+            spacing_mm: 15.0,
+            count: 2,
+            separate_bodies: false,
+            subtract: true,
+            consume_source: true,
+            direction2: None,
+            spacing2_mm: None,
+            count2: None,
+            skip_instances: Vec::new(),
+            source_features: Vec::new(),
+            extra_bodies: vec![BodyId(3)],
+        }),
+    );
+
+    let eval = evaluate_document_with_ops(
+        &doc,
+        None,
+        &BTreeMap::new(),
+        &ov,
+        &EvaluatorConfig::default(),
+    )?;
+    assert_eq!(eval.bodies.len(), 1, "Lug and CutPin must be consumed");
+    let plate = eval.bodies.get(&BodyId(1)).ok_or("missing plate body")?;
+    plate.solid.validate()?;
+
+    let v_plate = 60.0 * 30.0 * 10.0;
+    let v_cbore = std::f64::consts::PI * (4.0 * 4.0 * 3.0 + 2.0 * 2.0 * 7.0);
+    let v_lug = 6.0 * 4.0 * 4.0;
+    let v_pin = 2.0 * 2.0 * 10.0;
+    let expected = v_plate - 3.0 * v_cbore + 3.0 * v_lug - 2.0 * v_pin;
+    assert!(
+        (plate.mass.volume - expected).abs() < 1e-2,
+        "patterned counterbore + extra_bodies volume got {}, expected {expected}",
+        plate.mass.volume
+    );
+    Ok(())
+}

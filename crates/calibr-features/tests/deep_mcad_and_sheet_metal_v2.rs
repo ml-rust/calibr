@@ -73,6 +73,7 @@ fn extrude_draft_5_deg_matches_exact_frustum_volume() -> Result<(), Box<dyn std:
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
 
     let eval = eval_ops_with_sketches(
@@ -108,6 +109,7 @@ fn extrude_draft_5_deg_matches_exact_frustum_volume() -> Result<(), Box<dyn std:
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
     let eval_c = eval_ops_with_sketches(
         &[(1, "drafted_cyl", FeatureOp::Extrude(ex_cyl))],
@@ -150,6 +152,7 @@ fn extrude_thin_wall_2mm_matches_exact_hollow_wall_volume() -> Result<(), Box<dy
         thin_wall_mm: Some(t),
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
 
     let eval = eval_ops_with_sketches(
@@ -185,6 +188,7 @@ fn extrude_thin_wall_2mm_matches_exact_hollow_wall_volume() -> Result<(), Box<dy
         thin_wall_mm: Some(2.0),
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
     let eval_open =
         eval_ops_with_sketches(&[(1, "open_thin", FeatureOp::Extrude(ex_open))], &sketches)?;
@@ -224,6 +228,7 @@ fn extrude_asymmetric_two_sided_and_up_to_face_exact() -> Result<(), Box<dyn std
         thin_wall_mm: None,
         neg_depth: Some(d_neg),
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
     let eval = eval_ops_with_sketches(
         &[(1, "asym_extrude", FeatureOp::Extrude(ex_asym))],
@@ -259,6 +264,7 @@ fn extrude_asymmetric_two_sided_and_up_to_face_exact() -> Result<(), Box<dyn std
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
     let cut_up_to = ExtrudeOp {
         profile: ProfileSource::Rect {
@@ -279,6 +285,7 @@ fn extrude_asymmetric_two_sided_and_up_to_face_exact() -> Result<(), Box<dyn std
             point_mm: [20.0, 20.0, 20.0],
             tolerance_mm: 1e-3,
         }),
+        direction2: None,
     };
     let eval_up = eval_ops_with_sketches(
         &[
@@ -320,6 +327,7 @@ fn tapped_hole_exact_minor_diameter_volume_and_thread_metadata()
         thin_wall_mm: None,
         neg_depth: None,
         end_condition: ExtrudeEndCondition::Blind,
+        direction2: None,
     };
     let tapped = HoleOp {
         target_body: BodyId(1),
@@ -333,6 +341,8 @@ fn tapped_hole_exact_minor_diameter_volume_and_thread_metadata()
             depth_mm: None,
         },
         far_side_seat: None,
+        standard: None,
+        extra_entry_points_mm: Vec::new(),
     };
 
     let eval = eval_ops_with_sketches(

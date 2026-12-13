@@ -6,7 +6,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 use cadr::brep::{
     BooleanOp, BrepError, EvolutionHistory, ExtrudeConfig, FaceId, HoleKind, HoleSpec,
     MassProperties, OriginFeature, PathChain, PathSegment3d, Profile2d, ProfileLoop2d,
-    ProfileSegment2d, RevolveConfig,
+    ProfileSegment2d, RevolveConfig, TessellationLod, TriangleBvh,
 };
 use cadr::nurbs::NurbsCurve2d;
 use calibr_model::{
@@ -22,32 +22,36 @@ use crate::checkpoint::{decode_eval_output, encode_eval_output, hash_feature_op}
 use crate::direct_edit::apply_direct_edit;
 use crate::error::FeatureError;
 use crate::kernel::{
-    HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap, enrich_step_history,
-    hash_mass_properties, kernel_boolean, kernel_boolean_multi, kernel_boundary_surface,
-    kernel_chamfer, kernel_combine_mass, kernel_cone, kernel_draft, kernel_extrude,
-    kernel_extrude_drafted, kernel_far_side_seat, kernel_fillet, kernel_helix_thread, kernel_hole,
-    kernel_loft_surface, kernel_nurbs_loft, kernel_nurbs_sweep, kernel_offset_solid, kernel_prism,
-    kernel_revolve, kernel_rib, kernel_shell, kernel_sphere, kernel_surface_extend,
-    kernel_surface_knit, kernel_surface_trim, kernel_sweep_profile_chain_solid,
-    kernel_sweep_surface, kernel_teardrop_hole, kernel_text3d, kernel_thicken, kernel_torus,
-    kernel_variable_fillet, kernel_wedge, make_thin_wall_profile, profile2d_to_nurbs_section,
-    shift_profile_along_normal, transform_solid,
+    HistoryRoleKind, KernelSolid, KernelTransform, bboxes_overlap,
+    build_far_side_seat_cutter_solid, build_hole_cutter_solid, build_teardrop_cutter_solid,
+    enrich_step_history, hash_mass_properties, kernel_boolean, kernel_boolean_multi,
+    kernel_boundary_surface, kernel_chamfer, kernel_combine_mass, kernel_cone, kernel_draft,
+    kernel_extrude, kernel_extrude_drafted, kernel_far_side_seat, kernel_fillet,
+    kernel_helix_thread, kernel_hole, kernel_loft_surface, kernel_nurbs_loft, kernel_nurbs_sweep,
+    kernel_offset_solid, kernel_prism, kernel_revolve, kernel_rib, kernel_sew_flush_solids,
+    kernel_shell, kernel_sphere, kernel_surface_extend, kernel_surface_knit, kernel_surface_trim,
+    kernel_sweep_profile_chain_solid, kernel_sweep_surface, kernel_teardrop_hole, kernel_text3d,
+    kernel_thicken, kernel_torus, kernel_variable_fillet, kernel_wedge, make_thin_wall_profile,
+    profile2d_to_nurbs_section, propagate_tangent_chain, shift_profile_along_normal,
+    transform_solid,
 };
-use crate::pattern::{eval_circular_pattern, eval_linear_pattern, eval_mirror_feature};
+use crate::pattern::{
+    PatternResult, eval_circular_pattern_with_skips, eval_linear_pattern_grid, eval_mirror_feature,
+};
 use crate::sheet_metal::{
     FlangeSpec, FlatPattern, HemSpec, JogSpec, SheetMetalModel, SheetMetalPart,
     build_sheet_metal_model_solid, unfold_sheet_metal_model,
 };
 use crate::spec::{
-    AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, BoundarySurfaceSpec,
-    CircularPatternOp, DatumAxisSource, DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec,
+    AlignMode, AlignSpec, BodyRole, BooleanKind, BooleanOpSpec, BoundarySurfaceSpec, ChamferMode,
+    ChamferOp, CircularPatternOp, DatumAxisSource, DatumAxisSpec, DatumPlaneRef, DatumPlaneSpec,
     DatumPointSource, DatumPointSpec, DraftSpec, DropToWorkplaneSpec, EdgeSelection, EdgeSelector,
     ExtrudeEndCondition, ExtrudeOp, FaceSelector, FeatureOp, FeatureTargetBody, FilletOp,
     GroupSpec, HelixThreadSpec, HoleKindSpec, HoleOp, LinearPatternOp, LoftSurfaceSpec, MirrorOp,
     NurbsLoftFeatureSpec, NurbsSectionSpec, NurbsSweepFeatureSpec, OffsetSolidSpec, ProfileSource,
     RevolveOp, RibSpec, SheetBaseFlangeSpec, SheetEdgeFlangeSpec, SheetHemSpec, SheetJogSpec,
     ShellSpec, SketchPlaneSpec, SurfaceExtendSpec, SurfaceKnitSpec, SurfaceTrimSpec,
-    SweepSurfaceSpec, ThickenSpec, VariableFilletSpec, parse_feature_op,
+    SweepSurfaceSpec, ThickenSpec, VariableFilletSpec, VertexSelector, parse_feature_op,
 };
 
 const STEEL_DENSITY_KG_M3: f64 = 7850.0;
@@ -670,6 +674,12 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
                 lp.separate_bodies,
                 lp.consume_source,
             );
+            for &eb in &lp.extra_bodies {
+                touch.reads.insert(eb);
+            }
+            if !lp.source_features.is_empty() || !lp.extra_bodies.is_empty() {
+                touch.global_alloc = true;
+            }
         }
         FeatureOp::CircularPattern(cp) => {
             touch.touch_pattern(
@@ -678,11 +688,23 @@ fn feature_touch(op: &FeatureOp) -> BodyTouch {
                 cp.separate_bodies,
                 cp.consume_source,
             );
+            for &eb in &cp.extra_bodies {
+                touch.reads.insert(eb);
+            }
+            if !cp.source_features.is_empty() || !cp.extra_bodies.is_empty() {
+                touch.global_alloc = true;
+            }
         }
         FeatureOp::Mirror(m) => {
             touch.reads.insert(m.source_body);
             touch.touch_target(m.target);
-            if m.keep_original && !m.merge {
+            for &eb in &m.extra_bodies {
+                touch.reads.insert(eb);
+            }
+            if (m.keep_original && !m.merge)
+                || !m.source_features.is_empty()
+                || !m.extra_bodies.is_empty()
+            {
                 touch.global_alloc = true;
             }
         }
@@ -706,6 +728,7 @@ struct DagEvalState {
 
 struct WaveEvalCtx<'a> {
     slots: &'a BTreeMap<BodyId, LiveBodySlot>,
+    ops: &'a BTreeMap<FeatureId, FeatureOp>,
     sketch_registry: &'a BTreeMap<String, ProfileSource>,
     sketches: &'a BTreeMap<String, Sketch2d>,
     datums: &'a DatumRegistry,
@@ -848,6 +871,7 @@ fn evaluate_dag_waves(
 
         let wave_ctx = WaveEvalCtx {
             slots: &slots,
+            ops,
             sketch_registry,
             sketches,
             datums: &datums,
@@ -1042,15 +1066,7 @@ fn evaluate_single_feature(
         FeatureOp::DropToWorkplane(d) => eval_drop_to_workplane_feature(fid, d, slots, origin),
         FeatureOp::Hole(h) => eval_hole_feature(fid, h, slots, origin),
         FeatureOp::Fillet(fil) => eval_fillet_feature(fid, fil, slots, origin),
-        FeatureOp::Chamfer(ch) => eval_chamfer_feature(
-            fid,
-            ch.target_body,
-            &ch.edges,
-            ch.d1_mm,
-            ch.d2_mm,
-            slots,
-            origin,
-        ),
+        FeatureOp::Chamfer(ch) => eval_chamfer_feature(fid, ch, slots, origin),
         FeatureOp::Draft(dr) => eval_draft_feature(fid, dr, slots, origin),
         FeatureOp::Rib(rb) => eval_rib_feature(fid, rb, slots, ctx.datums, origin),
         FeatureOp::HelixThread(ht) => eval_helix_thread_feature(fid, ht, slots, origin),
@@ -1074,12 +1090,12 @@ fn evaluate_single_feature(
         FeatureOp::SheetJog(sj) => eval_sheet_jog_feature(fid, sj, slots, ctx.sheet_models, origin),
         FeatureOp::Boolean(b) => eval_boolean_feature(fid, b, slots, origin),
         FeatureOp::LinearPattern(lp) => {
-            eval_linear_pattern_feature(fid, lp, slots, origin, ctx.parallel, next_auto_body_id)
+            eval_linear_pattern_feature(fid, lp, ctx, origin, ctx.parallel, next_auto_body_id)
         }
         FeatureOp::CircularPattern(cp) => {
-            eval_circular_pattern_feature(fid, cp, slots, origin, ctx.parallel, next_auto_body_id)
+            eval_circular_pattern_feature(fid, cp, ctx, origin, ctx.parallel, next_auto_body_id)
         }
-        FeatureOp::Mirror(mir) => eval_mirror_op(fid, mir, slots, origin, next_auto_body_id),
+        FeatureOp::Mirror(mir) => eval_mirror_op(fid, mir, ctx, origin, next_auto_body_id),
         FeatureOp::DirectEdit {
             target_body,
             op: de_op,
@@ -1427,12 +1443,537 @@ fn eval_drop_to_workplane_feature(
     })
 }
 
-fn eval_extrude_feature(
+fn extrude_target_body_id(target: FeatureTargetBody) -> BodyId {
+    match target {
+        FeatureTargetBody::MergeInto(bid)
+        | FeatureTargetBody::NewBody(bid)
+        | FeatureTargetBody::Auto(bid) => bid,
+    }
+}
+
+fn profile_centroid_3d(profile: &Profile2d) -> [f64; 3] {
+    let pts = &profile.outer.segments;
+    if pts.is_empty() {
+        return profile.plane_origin;
+    }
+    let mut su = 0.0_f64;
+    let mut sv = 0.0_f64;
+    let mut count = 0usize;
+    for seg in pts {
+        if let Ok(p) = seg.start_point() {
+            su += p[0];
+            sv += p[1];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return profile.plane_origin;
+    }
+    let n = count as f64;
+    let cu = su / n;
+    let cv = sv / n;
+    [
+        profile.plane_origin[0] + cu * profile.u_axis[0] + cv * profile.v_axis[0],
+        profile.plane_origin[1] + cu * profile.u_axis[1] + cv * profile.v_axis[1],
+        profile.plane_origin[2] + cu * profile.u_axis[2] + cv * profile.v_axis[2],
+    ]
+}
+
+fn resolve_vertex_selector(
+    solid: &KernelSolid,
+    history: &[EvolutionHistory],
+    selector: &VertexSelector,
+    fid: FeatureId,
+) -> Result<[f64; 3], FeatureError> {
+    let vid = match selector {
+        VertexSelector::Anchor(anchor) => solid.resolve_vertex_anchor(history, anchor, fid)?,
+        VertexSelector::NearPoint {
+            point_mm,
+            tolerance_mm,
+        } => solid.matching_vertex_near(*point_mm, *tolerance_mm)?,
+    };
+    let v = solid
+        .model
+        .vertices
+        .get(vid)
+        .ok_or_else(|| FeatureError::InvalidParameter(format!("missing vertex {vid:?}")))?;
+    Ok(v.point)
+}
+
+fn discretize_profile_loop_2d(lp: &ProfileLoop2d) -> Result<Vec<[f64; 2]>, FeatureError> {
+    let mut pts = Vec::new();
+    for seg in &lp.segments {
+        match seg {
+            ProfileSegment2d::Line { start, .. } => pts.push(*start),
+            ProfileSegment2d::Arc { .. } | ProfileSegment2d::Nurbs(_) => {
+                let (t0, t1) = seg.domain();
+                for k in 0..8 {
+                    let t = t0 + (t1 - t0) * (k as f64 / 8.0);
+                    pts.push(seg.eval(t)?);
+                }
+            }
+            ProfileSegment2d::Circle { .. } => {
+                let (t0, t1) = seg.domain();
+                for k in 0..16 {
+                    let t = t0 + (t1 - t0) * (k as f64 / 16.0);
+                    pts.push(seg.eval(t)?);
+                }
+            }
+        }
+    }
+    Ok(pts)
+}
+
+fn point_in_polygon_2d(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let pi = poly[i];
+        let pj = poly[j];
+        let crosses_y = (pi[1] > pt[1]) != (pj[1] > pt[1]);
+        if crosses_y {
+            let x_int = pj[0] + (pt[1] - pj[1]) * (pi[0] - pj[0]) / (pi[1] - pj[1]);
+            if pt[0] < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn sample_profile_interior_points_3d(profile: &Profile2d) -> Result<Vec<[f64; 3]>, FeatureError> {
+    let outer_poly = discretize_profile_loop_2d(&profile.outer)?;
+    if outer_poly.is_empty() {
+        return Ok(vec![profile.plane_origin]);
+    }
+    let mut hole_polys = Vec::with_capacity(profile.holes.len());
+    for hole in &profile.holes {
+        hole_polys.push(discretize_profile_loop_2d(hole)?);
+    }
+
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    let mut su = 0.0;
+    let mut sv = 0.0;
+    for &p in &outer_poly {
+        u_min = u_min.min(p[0]);
+        u_max = u_max.max(p[0]);
+        v_min = v_min.min(p[1]);
+        v_max = v_max.max(p[1]);
+        su += p[0];
+        sv += p[1];
+    }
+    let centroid = [
+        su / (outer_poly.len() as f64),
+        sv / (outer_poly.len() as f64),
+    ];
+    let is_inside = |pt: [f64; 2]| -> bool {
+        point_in_polygon_2d(pt, &outer_poly)
+            && !hole_polys.iter().any(|hp| point_in_polygon_2d(pt, hp))
+    };
+
+    let mut samples_uv = Vec::new();
+    if is_inside(centroid) {
+        samples_uv.push(centroid);
+    }
+    let du = u_max - u_min;
+    let dv = v_max - v_min;
+    if du > 1e-9 && dv > 1e-9 {
+        for ix in 0..5 {
+            for iy in 0..5 {
+                let u = u_min + ((ix as f64 + 0.5) / 5.0) * du;
+                let v = v_min + ((iy as f64 + 0.5) / 5.0) * dv;
+                if is_inside([u, v]) {
+                    samples_uv.push([u, v]);
+                }
+            }
+        }
+    }
+    if samples_uv.is_empty() {
+        let step_scale = du.min(dv).max(1e-3);
+        for i in 0..outer_poly.len() {
+            let a = outer_poly[i];
+            let b = outer_poly[(i + 1) % outer_poly.len()];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len <= 1e-9 {
+                continue;
+            }
+            let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+            let n_in = [-dy / len, dx / len];
+            for frac in [0.05, 0.25] {
+                let cand = [
+                    mid[0] + frac * step_scale * n_in[0],
+                    mid[1] + frac * step_scale * n_in[1],
+                ];
+                if is_inside(cand) {
+                    samples_uv.push(cand);
+                    break;
+                }
+            }
+        }
+    }
+    if samples_uv.is_empty() {
+        samples_uv.push(centroid);
+    }
+
+    let mut pts_3d = Vec::with_capacity(samples_uv.len());
+    for uv in samples_uv {
+        pts_3d.push(profile.lift_point(uv, 0.0)?);
+    }
+    Ok(pts_3d)
+}
+
+fn resolve_face_plane_signed_dist(
+    base: &LiveBodySlot,
+    selector: &FaceSelector,
+    norm_profile: &Profile2d,
+    n_hat: [f64; 3],
+    fid: FeatureId,
+) -> Result<f64, FeatureError> {
+    let face_id = resolve_face_selector(&base.solid, &base.history, selector, fid)?;
+    if let Ok((face_origin, face_normal)) = base.solid.face_plane_info(face_id) {
+        let denom =
+            n_hat[0] * face_normal[0] + n_hat[1] * face_normal[1] + n_hat[2] * face_normal[2];
+        if denom.abs() <= 1e-6 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude {fid} target face plane is perpendicular to extrusion normal"
+            )));
+        }
+        let delta = [
+            face_origin[0] - norm_profile.plane_origin[0],
+            face_origin[1] - norm_profile.plane_origin[1],
+            face_origin[2] - norm_profile.plane_origin[2],
+        ];
+        let signed_dist =
+            (delta[0] * face_normal[0] + delta[1] * face_normal[1] + delta[2] * face_normal[2])
+                / denom;
+        if !signed_dist.is_finite() {
+            return Err(FeatureError::InvalidParameter(format!(
+                "extrude {fid} face intersection distance is non-finite"
+            )));
+        }
+        return Ok(signed_dist);
+    }
+
+    // Curved / non-planar target face: raycast against target face triangles via BVH.
+    let mesh = base
+        .solid
+        .model
+        .tessellate_solid(base.solid.solid, TessellationLod::Fine)?;
+    let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
+    let origins = sample_profile_interior_points_3d(norm_profile)?;
+    let mut best_fwd: Option<f64> = None;
+    let mut best_bwd: Option<f64> = None;
+    for orig in origins {
+        for hit in bvh.ray_intersect_all(orig, n_hat, -f64::INFINITY, f64::INFINITY, 1e-6, 1e-6) {
+            if mesh.triangle_faces.get(hit.triangle_index) != Some(&face_id) || !hit.t.is_finite() {
+                continue;
+            }
+            if hit.t > 1e-4 {
+                best_fwd = Some(best_fwd.map_or(hit.t, |cur| cur.min(hit.t)));
+            } else if hit.t < -1e-4 {
+                best_bwd = Some(best_bwd.map_or(hit.t, |cur| cur.max(hit.t)));
+            }
+        }
+    }
+    best_fwd.or(best_bwd).ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "extrude {fid} target surface {face_id:?} was not hit along extrusion normal"
+        ))
+    })
+}
+
+fn resolve_extrude_up_to_next(
+    base: &LiveBodySlot,
+    norm_profile: &Profile2d,
+    n_hat: [f64; 3],
+    fid: FeatureId,
+) -> Result<f64, FeatureError> {
+    let dir_len = (n_hat[0] * n_hat[0] + n_hat[1] * n_hat[1] + n_hat[2] * n_hat[2]).sqrt();
+    if !dir_len.is_finite() || dir_len <= 1e-12 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "extrude {fid} UpToNext extrusion direction is degenerate"
+        )));
+    }
+    let dir = [n_hat[0] / dir_len, n_hat[1] / dir_len, n_hat[2] / dir_len];
+    let mesh = base
+        .solid
+        .model
+        .tessellate_solid(base.solid.solid, TessellationLod::Fine)?;
+    if mesh.welded_triangles.is_empty() {
+        return Err(FeatureError::InvalidParameter(format!(
+            "extrude {fid} UpToNext target solid has empty tessellation"
+        )));
+    }
+    let bvh = TriangleBvh::from_mesh(&mesh.welded_positions, &mesh.welded_triangles);
+    let origins = sample_profile_interior_points_3d(norm_profile)?;
+
+    let mut best_hit: Option<(f64, FaceId, [f64; 3])> = None;
+    for orig in origins {
+        if let Some(hit) = bvh.ray_intersect(orig, dir, 1e-4, f64::INFINITY)
+            && hit.t.is_finite()
+            && hit.t > 1e-4
+            && let Some(&face_id) = mesh.triangle_faces.get(hit.triangle_index)
+        {
+            let pt = [
+                orig[0] + hit.t * dir[0],
+                orig[1] + hit.t * dir[1],
+                orig[2] + hit.t * dir[2],
+            ];
+            let is_closer = best_hit.is_none_or(|(best_t, _, _)| hit.t < best_t);
+            if is_closer {
+                best_hit = Some((hit.t, face_id, pt));
+            }
+        }
+    }
+
+    best_hit.map(|(t, _face_id, _pt)| t).ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "extrude {fid} UpToNext found no forward surface hit along extrusion direction"
+        ))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_extrude_span_for_condition(
+    fid: FeatureId,
+    norm_profile: &Profile2d,
+    n_hat: [f64; 3],
+    target: FeatureTargetBody,
+    cut: bool,
+    symmetric: bool,
+    distance_mm: f64,
+    neg_depth: Option<f64>,
+    end_condition: &ExtrudeEndCondition,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+) -> Result<(Profile2d, f64, bool), FeatureError> {
+    match end_condition {
+        ExtrudeEndCondition::Blind => {
+            if let Some(d_neg) = neg_depth {
+                if !d_neg.is_finite() || d_neg < 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "extrude {fid} neg_depth must be finite and non-negative, got {d_neg}"
+                    )));
+                }
+                if symmetric && d_neg > 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "extrude {fid} cannot combine symmetric=true with positive neg_depth"
+                    )));
+                }
+                if d_neg > 0.0 {
+                    let shifted = shift_profile_along_normal(norm_profile, -d_neg)?;
+                    Ok((shifted, distance_mm + d_neg, false))
+                } else {
+                    Ok((norm_profile.clone(), distance_mm, symmetric))
+                }
+            } else if cut && !symmetric {
+                let target_bid = extrude_target_body_id(target);
+                if let Some((s_min, s_max)) = project_body_along_normal(
+                    slots.get(&target_bid),
+                    norm_profile.plane_origin,
+                    n_hat,
+                ) && s_max <= 1e-6
+                    && s_min < -1e-6
+                {
+                    let shifted = shift_profile_along_normal(norm_profile, -distance_mm)?;
+                    Ok((shifted, distance_mm, false))
+                } else {
+                    Ok((norm_profile.clone(), distance_mm, false))
+                }
+            } else {
+                Ok((norm_profile.clone(), distance_mm, symmetric))
+            }
+        }
+        ExtrudeEndCondition::ThroughAll => {
+            let target_bid = extrude_target_body_id(target);
+            if slots.contains_key(&target_bid) {
+                if let Some((s_min, s_max)) = project_body_along_normal(
+                    slots.get(&target_bid),
+                    norm_profile.plane_origin,
+                    n_hat,
+                ) {
+                    if symmetric {
+                        let lo = s_min.min(0.0) - 1.0;
+                        let hi = s_max.max(0.0) + 1.0;
+                        let shifted = shift_profile_along_normal(norm_profile, lo)?;
+                        Ok((shifted, hi - lo, false))
+                    } else if s_max > 0.0 {
+                        Ok((norm_profile.clone(), s_max + 1.0, false))
+                    } else {
+                        let lo = s_min - 1.0;
+                        let shifted = shift_profile_along_normal(norm_profile, lo)?;
+                        Ok((shifted, (-lo).max(1.0), false))
+                    }
+                } else {
+                    Ok((norm_profile.clone(), distance_mm.max(1.0), symmetric))
+                }
+            } else {
+                if distance_mm <= 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "extrude {fid} ThroughAll without existing target body requires positive distance_mm"
+                    )));
+                }
+                Ok((norm_profile.clone(), distance_mm, symmetric))
+            }
+        }
+        ExtrudeEndCondition::UpToFace(selector) => {
+            let target_bid = extrude_target_body_id(target);
+            let base = slots
+                .get(&target_bid)
+                .ok_or(FeatureError::MissingBody(target_bid))?;
+            let signed_dist =
+                resolve_face_plane_signed_dist(base, selector, norm_profile, n_hat, fid)?;
+            if signed_dist.abs() <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "extrude {fid} UpToFace target plane coincides with sketch plane (dist={signed_dist})"
+                )));
+            }
+            if signed_dist > 0.0 {
+                Ok((norm_profile.clone(), signed_dist, false))
+            } else {
+                let shifted = shift_profile_along_normal(norm_profile, signed_dist)?;
+                Ok((shifted, -signed_dist, false))
+            }
+        }
+        ExtrudeEndCondition::UpToNext => {
+            let target_bid = extrude_target_body_id(target);
+            let base = slots
+                .get(&target_bid)
+                .ok_or(FeatureError::MissingBody(target_bid))?;
+            let signed_dist = resolve_extrude_up_to_next(base, norm_profile, n_hat, fid)?;
+            if signed_dist > 0.0 {
+                Ok((norm_profile.clone(), signed_dist, false))
+            } else {
+                let shifted = shift_profile_along_normal(norm_profile, signed_dist)?;
+                Ok((shifted, -signed_dist, false))
+            }
+        }
+        ExtrudeEndCondition::UpToVertex(v_sel) => {
+            let target_bid = extrude_target_body_id(target);
+            let base = slots
+                .get(&target_bid)
+                .ok_or(FeatureError::MissingBody(target_bid))?;
+            let v_pt = resolve_vertex_selector(&base.solid, &base.history, v_sel, fid)?;
+            let delta = [
+                v_pt[0] - norm_profile.plane_origin[0],
+                v_pt[1] - norm_profile.plane_origin[1],
+                v_pt[2] - norm_profile.plane_origin[2],
+            ];
+            let signed_dist = delta[0] * n_hat[0] + delta[1] * n_hat[1] + delta[2] * n_hat[2];
+            if !signed_dist.is_finite() || signed_dist.abs() <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "extrude {fid} UpToVertex lies on the sketch plane (dist={signed_dist})"
+                )));
+            }
+            if signed_dist > 0.0 {
+                Ok((norm_profile.clone(), signed_dist, false))
+            } else {
+                let shifted = shift_profile_along_normal(norm_profile, signed_dist)?;
+                Ok((shifted, -signed_dist, false))
+            }
+        }
+        ExtrudeEndCondition::OffsetFromSurface { face, offset_mm } => {
+            if !offset_mm.is_finite() {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "extrude {fid} OffsetFromSurface offset_mm must be finite, got {offset_mm}"
+                )));
+            }
+            let target_bid = extrude_target_body_id(target);
+            let base = slots
+                .get(&target_bid)
+                .ok_or(FeatureError::MissingBody(target_bid))?;
+            let face_dist = resolve_face_plane_signed_dist(base, face, norm_profile, n_hat, fid)?;
+            let signed_dist = face_dist + *offset_mm;
+            if !signed_dist.is_finite() || signed_dist.abs() <= 1e-6 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "extrude {fid} OffsetFromSurface produces zero depth (dist={signed_dist})"
+                )));
+            }
+            if signed_dist > 0.0 {
+                Ok((norm_profile.clone(), signed_dist, false))
+            } else {
+                let shifted = shift_profile_along_normal(norm_profile, signed_dist)?;
+                Ok((shifted, -signed_dist, false))
+            }
+        }
+    }
+}
+
+fn reflect_profile_loop_u(lp: &ProfileLoop2d) -> Result<ProfileLoop2d, FeatureError> {
+    let mut segs = Vec::with_capacity(lp.segments.len());
+    for seg in &lp.segments {
+        let flipped = match seg {
+            ProfileSegment2d::Line { start, end } => ProfileSegment2d::Line {
+                start: [-start[0], start[1]],
+                end: [-end[0], end[1]],
+            },
+            ProfileSegment2d::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => ProfileSegment2d::Arc {
+                center: [-center[0], center[1]],
+                radius: *radius,
+                start_angle: PI - *start_angle,
+                sweep: -*sweep,
+            },
+            ProfileSegment2d::Circle {
+                center,
+                radius,
+                ccw,
+            } => ProfileSegment2d::Circle {
+                center: [-center[0], center[1]],
+                radius: *radius,
+                ccw: !*ccw,
+            },
+            ProfileSegment2d::Nurbs(nc) => {
+                let ctrl: Vec<[f64; 3]> = nc
+                    .control_points()
+                    .iter()
+                    .map(|&[wu, wv, w]| [-wu, wv, w])
+                    .collect();
+                ProfileSegment2d::Nurbs(
+                    NurbsCurve2d::new(nc.degree(), nc.knots().to_vec(), ctrl)
+                        .map_err(BrepError::from)?,
+                )
+            }
+        };
+        segs.push(flipped);
+    }
+    Ok(ProfileLoop2d::new(segs, lp.segment_ids.clone())?)
+}
+
+fn flip_profile_for_neg_normal(profile: &Profile2d) -> Result<Profile2d, FeatureError> {
+    let neg_u = [-profile.u_axis[0], -profile.u_axis[1], -profile.u_axis[2]];
+    let outer = reflect_profile_loop_u(&profile.outer)?;
+    let mut holes = Vec::with_capacity(profile.holes.len());
+    for hole in &profile.holes {
+        holes.push(reflect_profile_loop_u(hole)?);
+    }
+    Ok(Profile2d::new(
+        profile.plane_origin,
+        neg_u,
+        profile.v_axis,
+        outer,
+        holes,
+    )?)
+}
+
+fn build_extrude_tool_solid(
     fid: FeatureId,
     ex: &ExtrudeOp,
     ctx: &WaveEvalCtx<'_>,
-) -> Result<EvalOutput, FeatureError> {
-    let origin = OriginFeature::new(fid.0, 0);
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
     let base_profile = resolve_extrude_profile(ex, ctx)?;
     let profile = if let Some(t) = ex.thin_wall_mm {
         if !t.is_finite() || t <= 0.0 {
@@ -1440,7 +1981,6 @@ fn eval_extrude_feature(
                 "extrude {fid} thin_wall_mm must be finite and positive, got {t}"
             )));
         }
-        // Open sketches are already thickened in `resolve_extrude_profile`.
         if base_profile.holes.is_empty() && is_open_sketch_profile(&ex.profile, ctx.sketches) {
             base_profile
         } else {
@@ -1453,138 +1993,152 @@ fn eval_extrude_feature(
     let norm_profile = profile.validate_and_normalize()?;
     let n_hat = norm_profile.plane_normal()?;
 
-    let (work_profile, effective_dist, effective_sym) = match &ex.end_condition {
-        ExtrudeEndCondition::Blind => {
-            if let Some(d_neg) = ex.neg_depth {
-                if !d_neg.is_finite() || d_neg < 0.0 {
-                    return Err(FeatureError::InvalidParameter(format!(
-                        "extrude {fid} neg_depth must be finite and non-negative, got {d_neg}"
-                    )));
-                }
-                if ex.symmetric && d_neg > 0.0 {
-                    return Err(FeatureError::InvalidParameter(format!(
-                        "extrude {fid} cannot combine symmetric=true with positive neg_depth"
-                    )));
-                }
-                if d_neg > 0.0 {
-                    let shifted = shift_profile_along_normal(&norm_profile, -d_neg)?;
-                    (shifted, ex.distance_mm + d_neg, false)
-                } else {
-                    (norm_profile, ex.distance_mm, ex.symmetric)
-                }
-            } else if ex.cut && !ex.symmetric {
-                let target_bid = match ex.target {
-                    FeatureTargetBody::MergeInto(bid)
-                    | FeatureTargetBody::NewBody(bid)
-                    | FeatureTargetBody::Auto(bid) => bid,
-                };
-                if let Some((s_min, s_max)) = project_body_along_normal(
-                    ctx.slots.get(&target_bid),
-                    norm_profile.plane_origin,
-                    n_hat,
-                ) && s_max <= 1e-6
-                    && s_min < -1e-6
-                {
-                    let shifted = shift_profile_along_normal(&norm_profile, -ex.distance_mm)?;
-                    (shifted, ex.distance_mm, false)
-                } else {
-                    (norm_profile, ex.distance_mm, false)
-                }
-            } else {
-                (norm_profile, ex.distance_mm, ex.symmetric)
-            }
-        }
-        ExtrudeEndCondition::ThroughAll => {
-            let target_bid = match ex.target {
-                FeatureTargetBody::MergeInto(bid)
-                | FeatureTargetBody::NewBody(bid)
-                | FeatureTargetBody::Auto(bid) => bid,
-            };
-            if ctx.slots.contains_key(&target_bid) {
-                if let Some((s_min, s_max)) = project_body_along_normal(
-                    ctx.slots.get(&target_bid),
-                    norm_profile.plane_origin,
-                    n_hat,
-                ) {
-                    if ex.symmetric {
-                        let lo = s_min.min(0.0) - 1.0;
-                        let hi = s_max.max(0.0) + 1.0;
-                        let shifted = shift_profile_along_normal(&norm_profile, lo)?;
-                        (shifted, hi - lo, false)
-                    } else if s_max > 0.0 {
-                        (norm_profile, s_max + 1.0, false)
-                    } else {
-                        let lo = s_min - 1.0;
-                        let shifted = shift_profile_along_normal(&norm_profile, lo)?;
-                        (shifted, (-lo).max(1.0), false)
-                    }
-                } else {
-                    (norm_profile, ex.distance_mm.max(1.0), ex.symmetric)
-                }
-            } else {
-                if ex.distance_mm <= 0.0 {
-                    return Err(FeatureError::InvalidParameter(format!(
-                        "extrude {fid} ThroughAll without existing target body requires positive distance_mm"
-                    )));
-                }
-                (norm_profile, ex.distance_mm, ex.symmetric)
-            }
-        }
-        ExtrudeEndCondition::UpToFace(selector) => {
-            let target_bid = match ex.target {
-                FeatureTargetBody::MergeInto(bid)
-                | FeatureTargetBody::NewBody(bid)
-                | FeatureTargetBody::Auto(bid) => bid,
-            };
-            let base = ctx
-                .slots
-                .get(&target_bid)
-                .ok_or(FeatureError::MissingBody(target_bid))?;
-            let face_id = resolve_face_selector(&base.solid, &base.history, selector, fid)?;
-            let (face_origin, face_normal) = base.solid.face_plane_info(face_id)?;
-            let denom =
-                n_hat[0] * face_normal[0] + n_hat[1] * face_normal[1] + n_hat[2] * face_normal[2];
-            if denom.abs() <= 1e-6 {
-                return Err(FeatureError::InvalidParameter(format!(
-                    "extrude {fid} UpToFace target plane is perpendicular to extrusion normal"
-                )));
-            }
-            let delta = [
-                face_origin[0] - norm_profile.plane_origin[0],
-                face_origin[1] - norm_profile.plane_origin[1],
-                face_origin[2] - norm_profile.plane_origin[2],
-            ];
-            let signed_dist =
-                (delta[0] * face_normal[0] + delta[1] * face_normal[1] + delta[2] * face_normal[2])
-                    / denom;
-            if !signed_dist.is_finite() || signed_dist.abs() <= 1e-6 {
-                return Err(FeatureError::InvalidParameter(format!(
-                    "extrude {fid} UpToFace target plane coincides with sketch plane (dist={signed_dist})"
-                )));
-            }
-            if signed_dist > 0.0 {
-                (norm_profile, signed_dist, false)
-            } else {
-                let shifted = shift_profile_along_normal(&norm_profile, signed_dist)?;
-                (shifted, -signed_dist, false)
-            }
-        }
-    };
+    if let Some(ref dir2) = ex.direction2 {
+        let (p1, d1, s1) = resolve_extrude_span_for_condition(
+            fid,
+            &norm_profile,
+            n_hat,
+            ex.target,
+            ex.cut,
+            false,
+            ex.distance_mm,
+            None,
+            &ex.end_condition,
+            ctx.slots,
+        )?;
+        let neg_n = [-n_hat[0], -n_hat[1], -n_hat[2]];
+        let flipped_profile = flip_profile_for_neg_normal(&norm_profile)?;
+        let (p2, d2, s2) = resolve_extrude_span_for_condition(
+            fid,
+            &flipped_profile,
+            neg_n,
+            ex.target,
+            ex.cut,
+            false,
+            dir2.distance_mm,
+            None,
+            &dir2.end_condition,
+            ctx.slots,
+        )?;
 
-    let (tool_solid, tool_hist) = if let Some(draft_deg) = ex.draft_deg {
+        let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let off1 = dot3(
+            [
+                p1.plane_origin[0] - norm_profile.plane_origin[0],
+                p1.plane_origin[1] - norm_profile.plane_origin[1],
+                p1.plane_origin[2] - norm_profile.plane_origin[2],
+            ],
+            n_hat,
+        );
+        let off2_neg = dot3(
+            [
+                p2.plane_origin[0] - norm_profile.plane_origin[0],
+                p2.plane_origin[1] - norm_profile.plane_origin[1],
+                p2.plane_origin[2] - norm_profile.plane_origin[2],
+            ],
+            neg_n,
+        );
+        let a1 = off1;
+        let b1 = off1 + d1;
+        let a2 = -(off2_neg + d2);
+        let b2 = -off2_neg;
+
+        if ex.draft_deg.is_none() && dir2.draft_deg.is_none() && !s1 && !s2 {
+            if d2 <= 1e-6 {
+                return kernel_extrude(&p1, ExtrudeConfig::new(d1, s1, origin));
+            }
+            if d1 <= 1e-6 {
+                return kernel_extrude(&p2, ExtrudeConfig::new(d2, s2, origin));
+            }
+            if a1.max(a2) <= b1.min(b2) + 1e-6 {
+                let lo = a1.min(a2);
+                let hi = b1.max(b2);
+                let shifted = shift_profile_along_normal(&norm_profile, lo)?;
+                return kernel_extrude(&shifted, ExtrudeConfig::new(hi - lo, false, origin));
+            }
+        }
+
+        if d1 <= 1e-6 && d2 <= 1e-6 {
+            return kernel_extrude(&p1, ExtrudeConfig::new(d1, s1, origin));
+        }
+        if d2 <= 1e-6 {
+            return if let Some(draft_deg) = ex.draft_deg {
+                kernel_extrude_drafted(&p1, d1, s1, draft_deg, origin)
+            } else {
+                kernel_extrude(&p1, ExtrudeConfig::new(d1, s1, origin))
+            };
+        }
+        if d1 <= 1e-6 {
+            return if let Some(draft2) = dir2.draft_deg {
+                kernel_extrude_drafted(&p2, d2, s2, draft2, origin)
+            } else {
+                kernel_extrude(&p2, ExtrudeConfig::new(d2, s2, origin))
+            };
+        }
+
+        let (solid1, hist1) = if let Some(draft_deg) = ex.draft_deg {
+            kernel_extrude_drafted(&p1, d1, s1, draft_deg, origin)?
+        } else {
+            kernel_extrude(&p1, ExtrudeConfig::new(d1, s1, origin))?
+        };
+        let step_origin = OriginFeature::new(origin.feature_id, origin.step.saturating_add(1));
+        let (solid2, hist2) = if let Some(draft2) = dir2.draft_deg {
+            kernel_extrude_drafted(&p2, d2, s2, draft2, step_origin)?
+        } else {
+            kernel_extrude(&p2, ExtrudeConfig::new(d2, s2, step_origin))?
+        };
+        let (merged, mut bool_hist) = if (a1 - b2).abs() <= 1e-6 {
+            kernel_sew_flush_solids(&solid1, &solid2, p1.plane_origin, n_hat, step_origin)?
+        } else {
+            kernel_boolean(&solid1, &solid2, BooleanOp::Union)?
+        };
+        enrich_step_history(
+            Some((&solid1, std::slice::from_ref(&hist1))),
+            Some((&solid2, std::slice::from_ref(&hist2))),
+            &merged,
+            step_origin,
+            HistoryRoleKind::Boolean,
+            &mut bool_hist,
+        )?;
+        return Ok((merged, bool_hist));
+    }
+
+    let (work_profile, effective_dist, effective_sym) = resolve_extrude_span_for_condition(
+        fid,
+        &norm_profile,
+        n_hat,
+        ex.target,
+        ex.cut,
+        ex.symmetric,
+        ex.distance_mm,
+        ex.neg_depth,
+        &ex.end_condition,
+        ctx.slots,
+    )?;
+
+    if let Some(draft_deg) = ex.draft_deg {
         kernel_extrude_drafted(
             &work_profile,
             effective_dist,
             effective_sym,
             draft_deg,
             origin,
-        )?
+        )
     } else {
         kernel_extrude(
             &work_profile,
             ExtrudeConfig::new(effective_dist, effective_sym, origin),
-        )?
-    };
+        )
+    }
+}
+
+fn eval_extrude_feature(
+    fid: FeatureId,
+    ex: &ExtrudeOp,
+    ctx: &WaveEvalCtx<'_>,
+) -> Result<EvalOutput, FeatureError> {
+    let origin = OriginFeature::new(fid.0, 0);
+    let (tool_solid, tool_hist) = build_extrude_tool_solid(fid, ex, ctx, origin)?;
 
     apply_generative_target(
         ex.target, ex.cut, ex.role, fid, origin, tool_solid, tool_hist, ctx.slots,
@@ -1734,17 +2288,262 @@ fn seg_left_normal(a: [f64; 2], b: [f64; 2]) -> Result<[f64; 2], FeatureError> {
     Ok([-dy / len, dx / len])
 }
 
+fn rotate_vec3_around_axis(v: [f64; 3], axis: [f64; 3], angle_rad: f64) -> [f64; 3] {
+    let (s, c) = angle_rad.sin_cos();
+    let k_dot_v = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let k_cross_v = [
+        axis[1] * v[2] - axis[2] * v[1],
+        axis[2] * v[0] - axis[0] * v[2],
+        axis[0] * v[1] - axis[1] * v[0],
+    ];
+    [
+        v[0] * c + k_cross_v[0] * s + axis[0] * k_dot_v * (1.0 - c),
+        v[1] * c + k_cross_v[1] * s + axis[1] * k_dot_v * (1.0 - c),
+        v[2] * c + k_cross_v[2] * s + axis[2] * k_dot_v * (1.0 - c),
+    ]
+}
+
+fn rotate_point_around_axis(
+    p: [f64; 3],
+    origin: [f64; 3],
+    axis_unit: [f64; 3],
+    angle_rad: f64,
+) -> [f64; 3] {
+    let rel = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+    let rot = rotate_vec3_around_axis(rel, axis_unit, angle_rad);
+    [origin[0] + rot[0], origin[1] + rot[1], origin[2] + rot[2]]
+}
+
+fn build_revolve_tool_solid(
+    fid: FeatureId,
+    rev: &RevolveOp,
+    ctx: &WaveEvalCtx<'_>,
+    origin: OriginFeature,
+) -> Result<(KernelSolid, EvolutionHistory), FeatureError> {
+    let base_profile = if let Some(t) = rev.thin_wall_mm
+        && let ProfileSource::Sketch { name, .. } = &rev.profile
+        && let Some(sk) = ctx.sketches.get(name)
+        && is_open_sketch_profile(&rev.profile, ctx.sketches)
+    {
+        thicken_open_sketch(sk, t)?
+    } else {
+        resolve_profile(&rev.profile, ctx.sketch_registry, ctx.sketches, ctx.datums)?
+    };
+    let profile = if let Some(t) = rev.thin_wall_mm {
+        if !t.is_finite() || t <= 0.0 {
+            return Err(FeatureError::InvalidParameter(format!(
+                "revolve {fid} thin_wall_mm must be finite and positive, got {t}"
+            )));
+        }
+        if base_profile.holes.is_empty() && is_open_sketch_profile(&rev.profile, ctx.sketches) {
+            base_profile
+        } else {
+            make_thin_wall_profile(&base_profile, t)?
+        }
+    } else {
+        base_profile
+    };
+
+    let ax_len = (rev.axis_dir[0] * rev.axis_dir[0]
+        + rev.axis_dir[1] * rev.axis_dir[1]
+        + rev.axis_dir[2] * rev.axis_dir[2])
+        .sqrt();
+    if !ax_len.is_finite() || ax_len <= 1e-12 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "revolve {fid} axis_dir has zero length"
+        )));
+    }
+    let axis_unit = [
+        rev.axis_dir[0] / ax_len,
+        rev.axis_dir[1] / ax_len,
+        rev.axis_dir[2] / ax_len,
+    ];
+
+    let sweep_angle = match &rev.end_condition {
+        None | Some(ExtrudeEndCondition::Blind) => rev.angle_rad,
+        Some(ExtrudeEndCondition::UpToFace(selector)) => {
+            resolve_revolve_up_to_face_angle(fid, rev, &profile, axis_unit, selector, ctx.slots)?
+        }
+        Some(other) => {
+            return Err(FeatureError::UnsupportedFeature(format!(
+                "revolve {fid} does not support end_condition {other:?}"
+            )));
+        }
+    };
+
+    let work_profile = if rev.symmetric && sweep_angle < std::f64::consts::TAU - 1e-6 {
+        let half = -0.5 * sweep_angle;
+        Profile2d::new(
+            rotate_point_around_axis(profile.plane_origin, rev.axis_origin_mm, axis_unit, half),
+            rotate_vec3_around_axis(profile.u_axis, axis_unit, half),
+            rotate_vec3_around_axis(profile.v_axis, axis_unit, half),
+            profile.outer.clone(),
+            profile.holes.clone(),
+        )?
+    } else {
+        profile
+    };
+
+    kernel_revolve(
+        &work_profile,
+        RevolveConfig::new(rev.axis_origin_mm, rev.axis_dir, sweep_angle, origin),
+    )
+}
+
+fn resolve_revolve_up_to_face_angle(
+    fid: FeatureId,
+    rev: &RevolveOp,
+    profile: &Profile2d,
+    axis_unit: [f64; 3],
+    selector: &FaceSelector,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+) -> Result<f64, FeatureError> {
+    let target_bid = extrude_target_body_id(rev.target);
+    let base = slots
+        .get(&target_bid)
+        .ok_or(FeatureError::MissingBody(target_bid))?;
+    let face_id = resolve_face_selector(&base.solid, &base.history, selector, fid)?;
+    let (face_origin, face_normal) = base.solid.face_plane_info(face_id)?;
+    let n_len = (face_normal[0] * face_normal[0]
+        + face_normal[1] * face_normal[1]
+        + face_normal[2] * face_normal[2])
+        .sqrt();
+    if !n_len.is_finite() || n_len <= 1e-12 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "revolve {fid} UpToFace target face has degenerate normal"
+        )));
+    }
+    let nf = [
+        face_normal[0] / n_len,
+        face_normal[1] / n_len,
+        face_normal[2] / n_len,
+    ];
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+
+    let mut candidates_p0 = vec![profile_centroid_3d(profile)];
+    if let Ok(samples) = sample_profile_interior_points_3d(profile) {
+        candidates_p0.extend(samples);
+    }
+    let chosen = candidates_p0.into_iter().find_map(|p0| {
+        let rel = sub3(p0, rev.axis_origin_mm);
+        let d_ax = dot3(rel, axis_unit);
+        let u_vec = [
+            rel[0] - d_ax * axis_unit[0],
+            rel[1] - d_ax * axis_unit[1],
+            rel[2] - d_ax * axis_unit[2],
+        ];
+        let u_len = dot3(u_vec, u_vec).sqrt();
+        if u_len > 1e-6 {
+            let c_center = [
+                rev.axis_origin_mm[0] + d_ax * axis_unit[0],
+                rev.axis_origin_mm[1] + d_ax * axis_unit[1],
+                rev.axis_origin_mm[2] + d_ax * axis_unit[2],
+            ];
+            Some((c_center, u_vec))
+        } else {
+            None
+        }
+    });
+    let Some((c_center, u_vec)) = chosen else {
+        return Err(FeatureError::InvalidParameter(format!(
+            "revolve {fid} UpToFace profile lies entirely on the revolution axis"
+        )));
+    };
+    let v_vec = [
+        axis_unit[1] * u_vec[2] - axis_unit[2] * u_vec[1],
+        axis_unit[2] * u_vec[0] - axis_unit[0] * u_vec[2],
+        axis_unit[0] * u_vec[1] - axis_unit[1] * u_vec[0],
+    ];
+
+    let a = dot3(u_vec, nf);
+    let b = dot3(v_vec, nf);
+    let d = dot3(sub3(face_origin, c_center), nf);
+    let r_amp = a.hypot(b);
+    if !r_amp.is_finite() || r_amp <= 1e-9 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "revolve {fid} UpToFace target plane is parallel to profile revolution circle"
+        )));
+    }
+    let ratio = d / r_amp;
+    if !ratio.is_finite() || ratio.abs() > 1.0 + 1e-6 {
+        return Err(FeatureError::InvalidParameter(format!(
+            "revolve {fid} UpToFace target plane does not intersect profile revolution circle"
+        )));
+    }
+
+    let phi = b.atan2(a);
+    let delta = ratio.clamp(-1.0, 1.0).acos();
+    let mut angles = Vec::new();
+    for raw in [phi + delta, phi - delta] {
+        let mut ang = raw.rem_euclid(TAU);
+        if ang <= 1e-6 {
+            ang += TAU;
+        }
+        if !angles
+            .iter()
+            .any(|existing: &f64| (*existing - ang).abs() <= 1e-6)
+        {
+            angles.push(ang);
+        }
+    }
+    angles.sort_by(f64::total_cmp);
+
+    let mesh = base
+        .solid
+        .model
+        .tessellate_solid(base.solid.solid, TessellationLod::Fine)?;
+    let face_tris: Vec<[[f64; 3]; 3]> = mesh
+        .welded_triangles
+        .iter()
+        .zip(mesh.triangle_faces.iter())
+        .filter_map(|(&[ia, ib, ic], &tri_fid)| {
+            if tri_fid == face_id {
+                Some([
+                    mesh.welded_positions[ia],
+                    mesh.welded_positions[ib],
+                    mesh.welded_positions[ic],
+                ])
+            } else {
+                None
+            }
+        })
+        .collect();
+    let face_bvh = TriangleBvh::build(&face_tris);
+    let hit_point_at = |ang: f64| -> [f64; 3] {
+        let (s, c) = ang.sin_cos();
+        [
+            c_center[0] + c * u_vec[0] + s * v_vec[0],
+            c_center[1] + c * u_vec[1] + s * v_vec[1],
+            c_center[2] + c * u_vec[2] + s * v_vec[2],
+        ]
+    };
+
+    if !face_bvh.is_empty() {
+        for &ang in &angles {
+            let p_hit = hit_point_at(ang);
+            if let Some(closest) = face_bvh.point_distance_sq(p_hit)
+                && closest.distance_sq <= 1e-2
+            {
+                return Ok(ang);
+            }
+        }
+    }
+
+    angles.into_iter().next().ok_or_else(|| {
+        FeatureError::InvalidParameter(format!(
+            "revolve {fid} UpToFace yielded no valid sweep angle"
+        ))
+    })
+}
+
 fn eval_revolve_feature(
     fid: FeatureId,
     rev: &RevolveOp,
     ctx: &WaveEvalCtx<'_>,
 ) -> Result<EvalOutput, FeatureError> {
     let origin = OriginFeature::new(fid.0, 0);
-    let profile = resolve_profile(&rev.profile, ctx.sketch_registry, ctx.sketches, ctx.datums)?;
-    let (tool_solid, tool_hist) = kernel_revolve(
-        &profile,
-        RevolveConfig::new(rev.axis_origin_mm, rev.axis_dir, rev.angle_rad, origin),
-    )?;
+    let (tool_solid, tool_hist) = build_revolve_tool_solid(fid, rev, ctx, origin)?;
 
     apply_generative_target(
         rev.target, rev.cut, rev.role, fid, origin, tool_solid, tool_hist, ctx.slots,
@@ -1858,23 +2657,21 @@ fn apply_generative_target(
     }
 }
 
-fn eval_hole_feature(
+fn resolve_hole_entry_and_dir(
     fid: FeatureId,
-    h: &HoleOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
-    origin: OriginFeature,
-) -> Result<EvalOutput, FeatureError> {
-    let base = slots
-        .get(&h.target_body)
-        .ok_or(FeatureError::MissingBody(h.target_body))?;
-
-    let (entry_point, direction) = if let Some(anchor) = &h.on_face {
+    on_face: Option<&calibr_model::EntityAnchor>,
+    entry_point_mm: Option<[f64; 3]>,
+    face_offset_uv_mm: Option<[f64; 2]>,
+    direction: Option<[f64; 3]>,
+    base: &LiveBodySlot,
+) -> Result<([f64; 3], [f64; 3]), FeatureError> {
+    if let Some(anchor) = on_face {
         let face_id = base.solid.resolve_face_anchor(&base.history, anchor, fid)?;
         let (face_origin, out_normal) = base.solid.face_plane_info(face_id)?;
         let sig = base.solid.face_signature(face_id)?;
 
-        let mut entry = h.entry_point_mm.unwrap_or(sig.centroid);
-        if let Some(uv_off) = h.face_offset_uv_mm {
+        let mut entry = entry_point_mm.unwrap_or(sig.centroid);
+        if let Some(uv_off) = face_offset_uv_mm {
             let (prof, _) = base.solid.planar_face_profile(face_id)?;
             entry[0] += uv_off[0] * prof.u_axis[0] + uv_off[1] * prof.v_axis[0];
             entry[1] += uv_off[0] * prof.u_axis[1] + uv_off[1] * prof.v_axis[1];
@@ -1889,22 +2686,21 @@ fn eval_hole_feature(
             entry[1] - dist_to_plane * out_normal[1],
             entry[2] - dist_to_plane * out_normal[2],
         ];
-        let dir = h
-            .direction
-            .unwrap_or([-out_normal[0], -out_normal[1], -out_normal[2]]);
-        (entry, dir)
+        let dir = direction.unwrap_or([-out_normal[0], -out_normal[1], -out_normal[2]]);
+        Ok((entry, dir))
     } else {
-        let entry = h.entry_point_mm.ok_or_else(|| {
+        let entry = entry_point_mm.ok_or_else(|| {
             FeatureError::InvalidParameter(format!("hole {fid} missing entry_point_mm"))
         })?;
-        let dir = h.direction.ok_or_else(|| {
+        let dir = direction.ok_or_else(|| {
             FeatureError::InvalidParameter(format!("hole {fid} missing direction"))
         })?;
-        (entry, dir)
-    };
+        Ok((entry, dir))
+    }
+}
 
-    let mut tapped_meta: Option<TappedHoleMetadata> = None;
-    let (bore_diameter_mm, front_seat_depth_mm, is_blind) = match h.kind {
+fn hole_bore_and_seat_info(h: &HoleOp) -> (f64, f64, bool) {
+    match h.kind {
         HoleKindSpec::Simple {
             diameter_mm,
             depth_mm,
@@ -1940,7 +2736,30 @@ fn eval_hole_feature(
             depth_mm,
             ..
         } => (diameter_mm, 0.0, depth_mm.is_some()),
-    };
+    }
+}
+
+fn eval_hole_feature(
+    fid: FeatureId,
+    h: &HoleOp,
+    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    origin: OriginFeature,
+) -> Result<EvalOutput, FeatureError> {
+    let base = slots
+        .get(&h.target_body)
+        .ok_or(FeatureError::MissingBody(h.target_body))?;
+
+    let (entry_point, direction) = resolve_hole_entry_and_dir(
+        fid,
+        h.on_face.as_ref(),
+        h.entry_point_mm,
+        h.face_offset_uv_mm,
+        h.direction,
+        base,
+    )?;
+
+    let mut tapped_meta: Option<TappedHoleMetadata> = None;
+    let (bore_diameter_mm, front_seat_depth_mm, is_blind) = hole_bore_and_seat_info(h);
 
     if h.far_side_seat.is_some() && is_blind {
         return Err(FeatureError::InvalidParameter(format!(
@@ -2117,6 +2936,58 @@ fn eval_hole_feature(
     if let Some(meta) = tapped_meta {
         output.emitted_tapped_hole = Some((h.target_body, meta));
     }
+    if !h.extra_entry_points_mm.is_empty() {
+        let mut cur_solid = output
+            .updated_bodies
+            .first()
+            .map(|b| b.solid.clone())
+            .unwrap_or_else(|| base.solid.clone());
+        let mut cur_history = output
+            .updated_bodies
+            .first()
+            .map(|b| b.history.clone())
+            .unwrap_or_else(|| base.history.clone());
+        let mut emitted = output.emitted_histories.clone();
+        for (extra_idx, &extra_pt) in h.extra_entry_points_mm.iter().enumerate() {
+            let step_origin = OriginFeature::new(
+                origin.feature_id,
+                origin.step.saturating_add(2 + extra_idx as u32),
+            );
+            let single = HoleOp {
+                target_body: h.target_body,
+                on_face: h.on_face.clone(),
+                entry_point_mm: Some(extra_pt),
+                face_offset_uv_mm: None,
+                direction: Some(direction),
+                kind: h.kind,
+                far_side_seat: h.far_side_seat,
+                standard: h.standard.clone(),
+                extra_entry_points_mm: Vec::new(),
+            };
+            let temp_slot = LiveBodySlot {
+                name: base.name.clone(),
+                role: base.role,
+                solid: cur_solid.clone(),
+                history: cur_history.clone(),
+            };
+            let mut temp_slots = BTreeMap::new();
+            temp_slots.insert(h.target_body, temp_slot);
+            let sub_out = eval_hole_feature(fid, &single, &temp_slots, step_origin)?;
+            if let Some(ub) = sub_out.updated_bodies.into_iter().next() {
+                cur_solid = ub.solid;
+                cur_history = ub.history;
+            }
+            emitted.extend(sub_out.emitted_histories);
+        }
+        output.updated_bodies = vec![UpdatedBody {
+            id: h.target_body,
+            name: None,
+            role: None,
+            solid: cur_solid,
+            history: cur_history,
+        }];
+        output.emitted_histories = emitted;
+    }
     Ok(output)
 }
 
@@ -2129,8 +3000,32 @@ fn eval_fillet_feature(
     let base = slots
         .get(&fil.target_body)
         .ok_or(FeatureError::MissingBody(fil.target_body))?;
-    let edge_ids = resolve_edge_selection(&base.solid, &base.history, &fil.edges, fid)?;
-    let (out_solid, hist) = kernel_fillet(&base.solid, &edge_ids, fil.radius_mm)?;
+    let (out_solid, hist) = if !fil.variable_radii.is_empty() {
+        let mut resolved = Vec::new();
+        let mut seen_edges = BTreeSet::new();
+        for (sel, law) in &fil.variable_radii {
+            let seeds = resolve_edge_selector(&base.solid, &base.history, sel, fid)?;
+            let expanded = if fil.tangent_chain {
+                propagate_tangent_chain(&base.solid, &seeds, fil.tangent_angle_tol_deg)
+            } else {
+                seeds
+            };
+            for eid in expanded {
+                if seen_edges.insert(eid) {
+                    resolved.push((eid, law.clone()));
+                }
+            }
+        }
+        kernel_variable_fillet(&base.solid, &resolved)?
+    } else {
+        let seeds = resolve_edge_selection(&base.solid, &base.history, &fil.edges, fid)?;
+        let edge_ids = if fil.tangent_chain {
+            propagate_tangent_chain(&base.solid, &seeds, fil.tangent_angle_tol_deg)
+        } else {
+            seeds
+        };
+        kernel_fillet(&base.solid, &edge_ids, fil.radius_mm)?
+    };
     finalize_single_body_edit(
         fid,
         fil.target_body,
@@ -2144,21 +3039,42 @@ fn eval_fillet_feature(
 
 fn eval_chamfer_feature(
     fid: FeatureId,
-    target_body: BodyId,
-    edges: &EdgeSelection,
-    d1_mm: f64,
-    d2_mm: f64,
+    ch: &ChamferOp,
     slots: &BTreeMap<BodyId, LiveBodySlot>,
     origin: OriginFeature,
 ) -> Result<EvalOutput, FeatureError> {
     let base = slots
-        .get(&target_body)
-        .ok_or(FeatureError::MissingBody(target_body))?;
-    let edge_ids = resolve_edge_selection(&base.solid, &base.history, edges, fid)?;
+        .get(&ch.target_body)
+        .ok_or(FeatureError::MissingBody(ch.target_body))?;
+    let seeds = resolve_edge_selection(&base.solid, &base.history, &ch.edges, fid)?;
+    let edge_ids = if ch.tangent_chain {
+        propagate_tangent_chain(&base.solid, &seeds, ch.tangent_angle_tol_deg)
+    } else {
+        seeds
+    };
+    let (d1_mm, d2_mm) = match ch.mode {
+        ChamferMode::TwoDistances => (ch.d1_mm, ch.d2_mm),
+        ChamferMode::DistanceAngle {
+            distance_mm,
+            angle_deg,
+        } => {
+            if !distance_mm.is_finite() || distance_mm <= 0.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "chamfer {fid} distance_mm must be positive, got {distance_mm}"
+                )));
+            }
+            if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg >= 90.0 {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "chamfer {fid} angle_deg must be in (0, 90), got {angle_deg}"
+                )));
+            }
+            (distance_mm, distance_mm * angle_deg.to_radians().tan())
+        }
+    };
     let (out_solid, hist) = kernel_chamfer(&base.solid, &edge_ids, d1_mm, d2_mm)?;
     finalize_single_body_edit(
         fid,
-        target_body,
+        ch.target_body,
         base,
         out_solid,
         hist,
@@ -2230,9 +3146,18 @@ fn eval_variable_fillet_feature(
         )));
     }
     let mut resolved = Vec::new();
+    let mut seen_edges = BTreeSet::new();
     for (sel, law) in &vf.edge_laws {
-        for eid in resolve_edge_selector(&base.solid, &base.history, sel, fid)? {
-            resolved.push((eid, law.clone()));
+        let seeds = resolve_edge_selector(&base.solid, &base.history, sel, fid)?;
+        let expanded = if vf.tangent_chain {
+            propagate_tangent_chain(&base.solid, &seeds, vf.tangent_angle_tol_deg)
+        } else {
+            seeds
+        };
+        for eid in expanded {
+            if seen_edges.insert(eid) {
+                resolved.push((eid, law.clone()));
+            }
         }
     }
     let (out_solid, hist) = kernel_variable_fillet(&base.solid, &resolved)?;
@@ -3274,117 +4199,629 @@ struct PatternTargetSpec<'a> {
     next_auto_body_id: u64,
 }
 
+fn build_hole_tool_solid(
+    sf_id: FeatureId,
+    h: &HoleOp,
+    ctx: &WaveEvalCtx<'_>,
+    origin: OriginFeature,
+    base_solid: Option<&KernelSolid>,
+) -> Result<Vec<(KernelSolid, EvolutionHistory)>, FeatureError> {
+    let base = ctx
+        .slots
+        .get(&h.target_body)
+        .ok_or(FeatureError::MissingBody(h.target_body))?;
+    let ref_solid = base_solid.unwrap_or(&base.solid);
+
+    let (primary_entry, primary_dir) = resolve_hole_entry_and_dir(
+        sf_id,
+        h.on_face.as_ref(),
+        h.entry_point_mm,
+        h.face_offset_uv_mm,
+        h.direction,
+        base,
+    )?;
+    let (bore_diameter_mm, front_seat_depth_mm, is_blind) = hole_bore_and_seat_info(h);
+    if h.far_side_seat.is_some() && is_blind {
+        return Err(FeatureError::InvalidParameter(format!(
+            "hole {sf_id} cannot specify a far_side_seat on a blind hole"
+        )));
+    }
+
+    let mut placements = vec![(primary_entry, primary_dir)];
+    for &extra_pt in &h.extra_entry_points_mm {
+        let (pt, dir) = resolve_hole_entry_and_dir(
+            sf_id,
+            h.on_face.as_ref(),
+            Some(extra_pt),
+            None,
+            Some(primary_dir),
+            base,
+        )?;
+        placements.push((pt, dir));
+    }
+
+    let mut tools =
+        Vec::with_capacity(placements.len() * if h.far_side_seat.is_some() { 2 } else { 1 });
+    let mut step_cursor = origin.step;
+    for (entry_point, direction) in placements {
+        let step_origin = OriginFeature::new(origin.feature_id, step_cursor);
+        step_cursor = step_cursor.saturating_add(1);
+        let (main_solid, main_hist) = match h.kind {
+            HoleKindSpec::Simple {
+                diameter_mm,
+                depth_mm,
+                tip_angle_rad,
+            } => build_hole_cutter_solid(
+                ref_solid,
+                HoleSpec::new(
+                    entry_point,
+                    direction,
+                    HoleKind::Simple {
+                        diameter: diameter_mm,
+                        depth: depth_mm,
+                        tip_angle: tip_angle_rad,
+                    },
+                    step_origin,
+                ),
+            )?,
+            HoleKindSpec::Counterbore {
+                diameter_mm,
+                depth_mm,
+                cbore_diameter_mm,
+                cbore_depth_mm,
+            } => build_hole_cutter_solid(
+                ref_solid,
+                HoleSpec::new(
+                    entry_point,
+                    direction,
+                    HoleKind::Counterbore {
+                        diameter: diameter_mm,
+                        depth: depth_mm,
+                        cbore_diameter: cbore_diameter_mm,
+                        cbore_depth: cbore_depth_mm,
+                    },
+                    step_origin,
+                ),
+            )?,
+            HoleKindSpec::Countersink {
+                diameter_mm,
+                depth_mm,
+                csink_diameter_mm,
+                csink_angle_rad,
+            } => build_hole_cutter_solid(
+                ref_solid,
+                HoleSpec::new(
+                    entry_point,
+                    direction,
+                    HoleKind::Countersink {
+                        diameter: diameter_mm,
+                        depth: depth_mm,
+                        csink_diameter: csink_diameter_mm,
+                        csink_angle: csink_angle_rad,
+                    },
+                    step_origin,
+                ),
+            )?,
+            HoleKindSpec::Tapped {
+                pitch_mm,
+                minor_diameter_mm,
+                depth_mm,
+            } => {
+                if !pitch_mm.is_finite() || pitch_mm <= 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "tapped hole {sf_id} pitch_mm must be finite and positive, got {pitch_mm}"
+                    )));
+                }
+                if !minor_diameter_mm.is_finite() || minor_diameter_mm <= 0.0 {
+                    return Err(FeatureError::InvalidParameter(format!(
+                        "tapped hole {sf_id} minor_diameter_mm must be finite and positive, got {minor_diameter_mm}"
+                    )));
+                }
+                build_hole_cutter_solid(
+                    ref_solid,
+                    HoleSpec::new(
+                        entry_point,
+                        direction,
+                        HoleKind::Simple {
+                            diameter: minor_diameter_mm,
+                            depth: depth_mm,
+                            tip_angle: None,
+                        },
+                        step_origin,
+                    ),
+                )?
+            }
+            HoleKindSpec::Teardrop {
+                diameter_mm,
+                depth_mm,
+                overhang_angle_deg,
+                up_axis,
+            } => build_teardrop_cutter_solid(
+                ref_solid,
+                entry_point,
+                direction,
+                diameter_mm,
+                depth_mm,
+                overhang_angle_deg,
+                up_axis,
+                step_origin,
+            )?,
+        };
+        tools.push((main_solid, main_hist));
+
+        if let Some(seat) = h.far_side_seat {
+            let seat_origin = OriginFeature::new(origin.feature_id, step_cursor);
+            step_cursor = step_cursor.saturating_add(1);
+            let (seat_solid, seat_hist) = build_far_side_seat_cutter_solid(
+                ref_solid,
+                entry_point,
+                direction,
+                bore_diameter_mm,
+                front_seat_depth_mm,
+                seat,
+                seat_origin,
+            )?;
+            tools.push((seat_solid, seat_hist));
+        }
+    }
+    Ok(tools)
+}
+
+fn build_feature_tool_solids(
+    sf_id: FeatureId,
+    ctx: &WaveEvalCtx<'_>,
+    origin: OriginFeature,
+    base_solid: Option<&KernelSolid>,
+) -> Result<Vec<(KernelSolid, EvolutionHistory, bool)>, FeatureError> {
+    let op = ctx
+        .ops
+        .get(&sf_id)
+        .ok_or(FeatureError::MissingFeature(sf_id))?;
+    match op {
+        FeatureOp::Extrude(ex) => {
+            let (solid, hist) = build_extrude_tool_solid(sf_id, ex, ctx, origin)?;
+            Ok(vec![(solid, hist, ex.cut)])
+        }
+        FeatureOp::Revolve(rev) => {
+            let (solid, hist) = build_revolve_tool_solid(sf_id, rev, ctx, origin)?;
+            Ok(vec![(solid, hist, rev.cut)])
+        }
+        FeatureOp::Hole(h) => {
+            let tools = build_hole_tool_solid(sf_id, h, ctx, origin, base_solid)?;
+            Ok(tools
+                .into_iter()
+                .map(|(solid, hist)| (solid, hist, true))
+                .collect())
+        }
+        other => Err(FeatureError::InvalidParameter(format!(
+            "feature {sf_id} ({other:?}) cannot be patterned as a standalone feature tool"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_feature_level_pattern(
+    fid: FeatureId,
+    target_bid: BodyId,
+    source_features: &[FeatureId],
+    ctx: &WaveEvalCtx<'_>,
+    origin: OriginFeature,
+    working_slots: &mut BTreeMap<BodyId, LiveBodySlot>,
+    combined: &mut EvalOutput,
+    make_pattern: impl Fn(
+        &KernelSolid,
+        &[EvolutionHistory],
+        OriginFeature,
+    ) -> Result<PatternResult, FeatureError>,
+) -> Result<(), FeatureError> {
+    let base = working_slots
+        .get(&target_bid)
+        .ok_or(FeatureError::MissingBody(target_bid))?
+        .clone();
+    let mut cur_solid = base.solid.clone();
+    let mut cur_history = base.history.clone();
+
+    for (f_idx, &sf_id) in source_features.iter().enumerate() {
+        let feat_origin = OriginFeature::new(origin.feature_id, (f_idx as u32) * 1000);
+        let tool_list = build_feature_tool_solids(sf_id, ctx, feat_origin, Some(&cur_solid))?;
+        let mut step_cursor = feat_origin.step;
+        for (tool_solid, tool_hist, is_cut) in tool_list {
+            let tool_origin = OriginFeature::new(origin.feature_id, step_cursor);
+            let pat = make_pattern(&tool_solid, std::slice::from_ref(&tool_hist), tool_origin)?;
+            let bool_op = if is_cut {
+                BooleanOp::Difference
+            } else {
+                BooleanOp::Union
+            };
+            step_cursor = step_cursor.saturating_add(1);
+            for (inst_idx, (inst_solid, inst_hist)) in pat
+                .solids
+                .into_iter()
+                .zip(pat.instance_histories)
+                .enumerate()
+            {
+                let b_origin = OriginFeature::new(origin.feature_id, step_cursor);
+                step_cursor = step_cursor.saturating_add(1);
+                let (mut solids, mut bool_hist) =
+                    kernel_boolean_multi(&cur_solid, &inst_solid, bool_op)?;
+                if solids.len() != 1 {
+                    return Err(FeatureError::NonManifold(format!(
+                        "feature pattern {fid} instance {inst_idx} expected 1 solid, got {}",
+                        solids.len()
+                    )));
+                }
+                let next_solid = solids.pop().ok_or_else(|| {
+                    FeatureError::NonManifold(
+                        "feature pattern boolean returned no solid".to_string(),
+                    )
+                })?;
+                enrich_step_history(
+                    Some((&cur_solid, &cur_history)),
+                    Some((&inst_solid, &inst_hist)),
+                    &next_solid,
+                    b_origin,
+                    HistoryRoleKind::Boolean,
+                    &mut bool_hist,
+                )?;
+                cur_solid = next_solid;
+                cur_history.push(bool_hist.clone());
+                combined.emitted_histories.push(bool_hist);
+            }
+        }
+    }
+
+    if let Some(slot) = working_slots.get_mut(&target_bid) {
+        slot.solid = cur_solid.clone();
+        slot.history = cur_history.clone();
+    }
+    combined.updated_bodies.push(UpdatedBody {
+        id: target_bid,
+        name: None,
+        role: None,
+        solid: cur_solid,
+        history: cur_history,
+    });
+    Ok(())
+}
+
+fn dedup_extra_bodies(primary: Option<BodyId>, extra_bodies: &[BodyId]) -> Vec<BodyId> {
+    let mut ids = Vec::new();
+    if let Some(p) = primary {
+        ids.push(p);
+    }
+    for &eb in extra_bodies {
+        if !ids.contains(&eb) {
+            ids.push(eb);
+        }
+    }
+    ids
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pattern_bodies(
+    fid: FeatureId,
+    primary_source_body: BodyId,
+    body_ids: &[BodyId],
+    op_target: FeatureTargetBody,
+    subtract: bool,
+    consume_source: bool,
+    origin: OriginFeature,
+    step_base: u32,
+    working_slots: &mut BTreeMap<BodyId, LiveBodySlot>,
+    combined: &mut EvalOutput,
+    cursor_next_id: &mut u64,
+    make_pat: impl Fn(&LiveBodySlot, bool, OriginFeature) -> Result<PatternResult, FeatureError>,
+) -> Result<(), FeatureError> {
+    for (b_idx, &bid) in body_ids.iter().enumerate() {
+        let source = working_slots
+            .get(&bid)
+            .ok_or(FeatureError::MissingBody(bid))?
+            .clone();
+        let is_primary = bid == primary_source_body;
+        let target = match op_target {
+            FeatureTargetBody::MergeInto(tb) if tb != bid => FeatureTargetBody::MergeInto(tb),
+            _ if is_primary => op_target,
+            _ => FeatureTargetBody::NewBody(bid),
+        };
+        let merging_into_other = is_merging_into_other(target, bid, working_slots);
+        let step_origin = OriginFeature::new(
+            origin.feature_id,
+            step_base.saturating_add((b_idx as u32) * 1000),
+        );
+        let pat = make_pat(&source, merging_into_other, step_origin)?;
+        let consume_this = consume_source
+            && (is_primary || matches!(target, FeatureTargetBody::MergeInto(tb) if tb != bid));
+        let out = finalize_pattern_target(
+            PatternTargetSpec {
+                fid,
+                source_name: &source.name,
+                source_body: bid,
+                target,
+                subtract,
+                consume_source: consume_this,
+                origin: step_origin,
+                next_auto_body_id: *cursor_next_id,
+            },
+            pat,
+            working_slots,
+        )?;
+        for rem_id in &out.removed_bodies {
+            working_slots.remove(rem_id);
+            combined.updated_bodies.retain(|ub| ub.id != *rem_id);
+            if !combined.removed_bodies.contains(rem_id) {
+                combined.removed_bodies.push(*rem_id);
+            }
+        }
+        for ub in out.updated_bodies {
+            *cursor_next_id = (*cursor_next_id).max(ub.id.0.saturating_add(1));
+            if let Some(slot) = working_slots.get_mut(&ub.id) {
+                slot.solid = ub.solid.clone();
+                slot.history = ub.history.clone();
+                if let Some(ref nm) = ub.name {
+                    slot.name = nm.clone();
+                }
+                if let Some(r) = ub.role {
+                    slot.role = r;
+                }
+            } else {
+                working_slots.insert(
+                    ub.id,
+                    LiveBodySlot {
+                        name: ub
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("Body {}", ub.id.0)),
+                        role: ub.role.unwrap_or(BodyRole::Solid),
+                        solid: ub.solid.clone(),
+                        history: ub.history.clone(),
+                    },
+                );
+            }
+            if let Some(existing) = combined.updated_bodies.iter_mut().find(|e| e.id == ub.id) {
+                *existing = ub;
+            } else {
+                combined.updated_bodies.push(ub);
+            }
+        }
+        combined.emitted_histories.extend(out.emitted_histories);
+    }
+    Ok(())
+}
+
 fn eval_linear_pattern_feature(
     fid: FeatureId,
     lp: &LinearPatternOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
     parallel: bool,
     next_auto_body_id: u64,
 ) -> Result<EvalOutput, FeatureError> {
-    let source = slots
-        .get(&lp.source_body)
-        .ok_or(FeatureError::MissingBody(lp.source_body))?;
-    let merging_into_other = is_merging_into_other(lp.target, lp.source_body, slots);
-    let pat = eval_linear_pattern(
-        &source.solid,
-        &source.history,
-        lp.direction,
-        lp.spacing_mm,
-        lp.count,
-        lp.separate_bodies || merging_into_other,
-        origin,
-        parallel,
-    )?;
-    finalize_pattern_target(
-        PatternTargetSpec {
+    let mut working_slots = ctx.slots.clone();
+    let mut combined = EvalOutput::empty(fid);
+    let mut cursor_next_id = next_auto_body_id;
+
+    let body_ids = if !lp.source_features.is_empty() {
+        let target_bid = extrude_target_body_id(lp.target);
+        let mut skip_with_seed = lp.skip_instances.clone();
+        if !skip_with_seed.contains(&(0, 0)) {
+            skip_with_seed.push((0, 0));
+        }
+        eval_feature_level_pattern(
             fid,
-            source_name: &source.name,
-            source_body: lp.source_body,
-            target: lp.target,
-            subtract: lp.subtract,
-            consume_source: lp.consume_source,
+            target_bid,
+            &lp.source_features,
+            ctx,
             origin,
-            next_auto_body_id,
+            &mut working_slots,
+            &mut combined,
+            |tool_solid, tool_hist, st_origin| {
+                eval_linear_pattern_grid(
+                    tool_solid,
+                    tool_hist,
+                    lp.direction,
+                    lp.spacing_mm,
+                    lp.count,
+                    lp.direction2,
+                    lp.spacing2_mm,
+                    lp.count2,
+                    &skip_with_seed,
+                    true,
+                    st_origin,
+                    parallel,
+                )
+            },
+        )?;
+        dedup_extra_bodies(None, &lp.extra_bodies)
+    } else {
+        dedup_extra_bodies(Some(lp.source_body), &lp.extra_bodies)
+    };
+
+    let step_base = if lp.source_features.is_empty() {
+        0
+    } else {
+        (lp.source_features.len() as u32) * 1000
+    };
+    apply_pattern_bodies(
+        fid,
+        lp.source_body,
+        &body_ids,
+        lp.target,
+        lp.subtract,
+        lp.consume_source,
+        origin,
+        step_base,
+        &mut working_slots,
+        &mut combined,
+        &mut cursor_next_id,
+        |source, merging_into_other, st_origin| {
+            eval_linear_pattern_grid(
+                &source.solid,
+                &source.history,
+                lp.direction,
+                lp.spacing_mm,
+                lp.count,
+                lp.direction2,
+                lp.spacing2_mm,
+                lp.count2,
+                &lp.skip_instances,
+                lp.separate_bodies || merging_into_other,
+                st_origin,
+                parallel,
+            )
         },
-        pat,
-        slots,
-    )
+    )?;
+    Ok(combined)
 }
 
 fn eval_circular_pattern_feature(
     fid: FeatureId,
     cp: &CircularPatternOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
     parallel: bool,
     next_auto_body_id: u64,
 ) -> Result<EvalOutput, FeatureError> {
-    let source = slots
-        .get(&cp.source_body)
-        .ok_or(FeatureError::MissingBody(cp.source_body))?;
-    let merging_into_other = is_merging_into_other(cp.target, cp.source_body, slots);
-    let pat = eval_circular_pattern(
-        &source.solid,
-        &source.history,
-        cp.axis_origin_mm,
-        cp.axis_dir,
-        cp.step_angle_rad,
-        cp.count,
-        cp.separate_bodies || merging_into_other,
-        origin,
-        parallel,
-    )?;
-    finalize_pattern_target(
-        PatternTargetSpec {
+    let mut working_slots = ctx.slots.clone();
+    let mut combined = EvalOutput::empty(fid);
+    let mut cursor_next_id = next_auto_body_id;
+
+    let body_ids = if !cp.source_features.is_empty() {
+        let target_bid = extrude_target_body_id(cp.target);
+        let mut skip_with_seed = cp.skip_instances.clone();
+        if !skip_with_seed.contains(&0) {
+            skip_with_seed.push(0);
+        }
+        eval_feature_level_pattern(
             fid,
-            source_name: &source.name,
-            source_body: cp.source_body,
-            target: cp.target,
-            subtract: cp.subtract,
-            consume_source: cp.consume_source,
+            target_bid,
+            &cp.source_features,
+            ctx,
             origin,
-            next_auto_body_id,
+            &mut working_slots,
+            &mut combined,
+            |tool_solid, tool_hist, st_origin| {
+                eval_circular_pattern_with_skips(
+                    tool_solid,
+                    tool_hist,
+                    cp.axis_origin_mm,
+                    cp.axis_dir,
+                    cp.step_angle_rad,
+                    cp.count,
+                    &skip_with_seed,
+                    true,
+                    st_origin,
+                    parallel,
+                )
+            },
+        )?;
+        dedup_extra_bodies(None, &cp.extra_bodies)
+    } else {
+        dedup_extra_bodies(Some(cp.source_body), &cp.extra_bodies)
+    };
+
+    let step_base = if cp.source_features.is_empty() {
+        0
+    } else {
+        (cp.source_features.len() as u32) * 1000
+    };
+    apply_pattern_bodies(
+        fid,
+        cp.source_body,
+        &body_ids,
+        cp.target,
+        cp.subtract,
+        cp.consume_source,
+        origin,
+        step_base,
+        &mut working_slots,
+        &mut combined,
+        &mut cursor_next_id,
+        |source, merging_into_other, st_origin| {
+            eval_circular_pattern_with_skips(
+                &source.solid,
+                &source.history,
+                cp.axis_origin_mm,
+                cp.axis_dir,
+                cp.step_angle_rad,
+                cp.count,
+                &cp.skip_instances,
+                cp.separate_bodies || merging_into_other,
+                st_origin,
+                parallel,
+            )
         },
-        pat,
-        slots,
-    )
+    )?;
+    Ok(combined)
 }
 
 fn eval_mirror_op(
     fid: FeatureId,
     mir: &MirrorOp,
-    slots: &BTreeMap<BodyId, LiveBodySlot>,
+    ctx: &WaveEvalCtx<'_>,
     origin: OriginFeature,
     next_auto_body_id: u64,
 ) -> Result<EvalOutput, FeatureError> {
-    let source = slots
-        .get(&mir.source_body)
-        .ok_or(FeatureError::MissingBody(mir.source_body))?;
-    let merging_into_other = is_merging_into_other(mir.target, mir.source_body, slots);
-    let pat = eval_mirror_feature(
-        &source.solid,
-        &source.history,
-        mir.plane_origin_mm,
-        mir.plane_normal,
-        mir.keep_original && !merging_into_other,
-        mir.merge && !merging_into_other,
-        origin,
-    )?;
-    finalize_pattern_target(
-        PatternTargetSpec {
+    let mut working_slots = ctx.slots.clone();
+    let mut combined = EvalOutput::empty(fid);
+    let mut cursor_next_id = next_auto_body_id;
+
+    let body_ids = if !mir.source_features.is_empty() {
+        let target_bid = extrude_target_body_id(mir.target);
+        eval_feature_level_pattern(
             fid,
-            source_name: &source.name,
-            source_body: mir.source_body,
-            target: mir.target,
-            subtract: false,
-            consume_source: false,
+            target_bid,
+            &mir.source_features,
+            ctx,
             origin,
-            next_auto_body_id,
+            &mut working_slots,
+            &mut combined,
+            |tool_solid, tool_hist, st_origin| {
+                eval_mirror_feature(
+                    tool_solid,
+                    tool_hist,
+                    mir.plane_origin_mm,
+                    mir.plane_normal,
+                    false,
+                    false,
+                    st_origin,
+                )
+            },
+        )?;
+        dedup_extra_bodies(None, &mir.extra_bodies)
+    } else {
+        dedup_extra_bodies(Some(mir.source_body), &mir.extra_bodies)
+    };
+
+    let step_base = if mir.source_features.is_empty() {
+        0
+    } else {
+        (mir.source_features.len() as u32) * 1000
+    };
+    apply_pattern_bodies(
+        fid,
+        mir.source_body,
+        &body_ids,
+        mir.target,
+        false,
+        false,
+        origin,
+        step_base,
+        &mut working_slots,
+        &mut combined,
+        &mut cursor_next_id,
+        |source, merging_into_other, st_origin| {
+            eval_mirror_feature(
+                &source.solid,
+                &source.history,
+                mir.plane_origin_mm,
+                mir.plane_normal,
+                mir.keep_original && !merging_into_other,
+                mir.merge && !merging_into_other,
+                st_origin,
+            )
         },
-        pat,
-        slots,
-    )
+    )?;
+    Ok(combined)
 }
 
 fn finalize_pattern_target(
@@ -3417,7 +4854,10 @@ fn finalize_pattern_target(
                 let step_u32 = u32::try_from(idx).map_err(|_| {
                     FeatureError::InvalidParameter("pattern merge step overflows u32".to_string())
                 })?;
-                let step_origin = OriginFeature::new(spec.origin.feature_id, step_u32);
+                let step_origin = OriginFeature::new(
+                    spec.origin.feature_id,
+                    spec.origin.step.saturating_add(step_u32),
+                );
                 let (mut solids, mut bool_hist) =
                     kernel_boolean_multi(&cur_solid, &inst_solid, op)?;
                 if solids.len() != 1 {

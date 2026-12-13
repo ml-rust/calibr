@@ -305,6 +305,9 @@ fn build_impeller_feature_ops(params: &ImpellerParams) -> Result<ImpellerOpsResu
             cut: false,
             target: FeatureTargetBody::NewBody(BodyId(1)),
             role: BodyRole::Solid,
+            symmetric: false,
+            thin_wall_mm: None,
+            end_condition: None,
         }),
     );
 
@@ -345,6 +348,7 @@ fn build_impeller_feature_ops(params: &ImpellerParams) -> Result<ImpellerOpsResu
             thin_wall_mm: None,
             neg_depth: None,
             end_condition: ExtrudeEndCondition::Blind,
+            direction2: None,
         }),
     );
 
@@ -406,6 +410,9 @@ fn build_impeller_feature_ops(params: &ImpellerParams) -> Result<ImpellerOpsResu
             cut: true,
             target: FeatureTargetBody::MergeInto(BodyId(2)),
             role: BodyRole::Solid,
+            symmetric: false,
+            thin_wall_mm: None,
+            end_condition: None,
         }),
     );
 
@@ -422,6 +429,9 @@ fn build_impeller_feature_ops(params: &ImpellerParams) -> Result<ImpellerOpsResu
             separate_bodies: false,
             subtract: false,
             consume_source: true,
+            skip_instances: Vec::new(),
+            source_features: Vec::new(),
+            extra_bodies: Vec::new(),
         }),
     );
 
@@ -435,6 +445,9 @@ fn build_impeller_feature_ops(params: &ImpellerParams) -> Result<ImpellerOpsResu
                 concave_only: true,
             },
             radius_mm: params.root_fillet_mm,
+            tangent_chain: false,
+            tangent_angle_tol_deg: 5.0,
+            variable_radii: Vec::new(),
         }),
     );
 
@@ -906,6 +919,9 @@ pub fn build_housing_and_cover(
             cut: false,
             target: FeatureTargetBody::NewBody(BodyId(1)),
             role: BodyRole::Solid,
+            symmetric: false,
+            thin_wall_mm: None,
+            end_condition: None,
         }),
     );
     h_ops.insert(
@@ -927,6 +943,7 @@ pub fn build_housing_and_cover(
             thin_wall_mm: None,
             neg_depth: None,
             end_condition: ExtrudeEndCondition::Blind,
+            direction2: None,
         }),
     );
     h_ops.insert(
@@ -941,6 +958,9 @@ pub fn build_housing_and_cover(
             separate_bodies: false,
             subtract: true,
             consume_source: true,
+            skip_instances: Vec::new(),
+            source_features: Vec::new(),
+            extra_bodies: Vec::new(),
         }),
     );
 
@@ -1004,6 +1024,9 @@ pub fn build_housing_and_cover(
             cut: false,
             target: FeatureTargetBody::NewBody(BodyId(1)),
             role: BodyRole::Solid,
+            symmetric: false,
+            thin_wall_mm: None,
+            end_condition: None,
         }),
     );
     c_ops.insert(
@@ -1023,6 +1046,7 @@ pub fn build_housing_and_cover(
             thin_wall_mm: None,
             neg_depth: None,
             end_condition: ExtrudeEndCondition::Blind,
+            direction2: None,
         }),
     );
     c_ops.insert(
@@ -1037,6 +1061,9 @@ pub fn build_housing_and_cover(
             separate_bodies: false,
             subtract: true,
             consume_source: true,
+            skip_instances: Vec::new(),
+            source_features: Vec::new(),
+            extra_bodies: Vec::new(),
         }),
     );
 
@@ -1096,6 +1123,7 @@ fn build_key_body(imp: &ImpellerParams) -> Result<BodyState, BenchError> {
             thin_wall_mm: None,
             neg_depth: None,
             end_condition: ExtrudeEndCondition::Blind,
+            direction2: None,
         }),
     );
 

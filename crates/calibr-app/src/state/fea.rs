@@ -119,10 +119,7 @@ impl StudioState {
                 .fold(0.0_f32, f32::max);
             self.apply_fea_post_settings();
             let sf_val = self.sim_setup.min_fos.unwrap_or(99.9);
-            self.sketch_dof_label = format!(
-                "FEA ({} · {}) · SF {sf_val:.2}",
-                output.backend_label, output.setup_snapshot.material_name
-            );
+            self.sketch_dof_label = format!("FEA · SF {sf_val:.2}");
             let extra = if let Some(blf) = output.buckling_load_factor {
                 format!(" · BLF {blf:.2}")
             } else if !self.sim_setup.h_adaptive_steps.is_empty() {

@@ -63,7 +63,12 @@ fn configurable_sim_setup_scales_fea_stress_and_populates_gpu_overlay_arrows()
         peak_2x > peak_1x * 1.5,
         "expected doubling load to increase peak VM stress (1x={peak_1x}, 2x={peak_2x})"
     );
-    assert!(state.sketch_dof_label.contains("Steel 1045"));
+    assert!(
+        state.sketch_dof_label.starts_with("FEA · SF "),
+        "unexpected FEA status label: {}",
+        state.sketch_dof_label
+    );
+    assert_eq!(state.sim_setup.material_name, "Steel 1045");
     Ok(())
 }
 

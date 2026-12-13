@@ -126,6 +126,12 @@ pub fn Inspector() -> Element {
                                         class: "field-input",
                                         r#type: "text",
                                         value: "{val}",
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
                                         oninput: {
                                             let field_idx = idx;
                                             move |evt: FormEvent| {
@@ -781,6 +787,12 @@ pub fn Inspector() -> Element {
                                         class: "field-input",
                                         r#type: "text",
                                         value: "{sim_setup.material_name}",
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
                                         oninput: move |evt: FormEvent| {
                                             state.write().sim_setup.material_name = evt.value();
                                         },
@@ -792,6 +804,12 @@ pub fn Inspector() -> Element {
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{sim_setup.youngs_modulus_mpa:.0}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         if let Ok(v) = evt.value().trim().parse::<f64>()
                                             && v > 0.0
@@ -807,6 +825,12 @@ pub fn Inspector() -> Element {
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{sim_setup.poissons_ratio:.3}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         if let Ok(v) = evt.value().trim().parse::<f64>()
                                             && (0.01..0.49).contains(&v)
@@ -822,6 +846,12 @@ pub fn Inspector() -> Element {
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{sim_setup.yield_mpa:.1}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         if let Ok(v) = evt.value().trim().parse::<f64>()
                                             && v > 0.0
@@ -845,6 +875,12 @@ pub fn Inspector() -> Element {
                                             "sim.fixed_set",
                                             evt.data(),
                                         );
+                                    },
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
                                     },
                                     oninput: move |evt: FormEvent| {
                                         let mut app = state.write();
@@ -870,6 +906,12 @@ pub fn Inspector() -> Element {
                                             evt.data(),
                                         );
                                     },
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         let mut app = state.write();
                                         app.sim_setup.load_set = evt.value();
@@ -893,6 +935,12 @@ pub fn Inspector() -> Element {
                                             "sim.force_fz",
                                             evt.data(),
                                         );
+                                    },
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
                                     },
                                     oninput: move |evt: FormEvent| {
                                         if let Ok(v) = evt.value().trim().parse::<f64>() {
@@ -1011,6 +1059,12 @@ pub fn Inspector() -> Element {
                                         class: "field-input",
                                         r#type: "text",
                                         value: "{sim_setup.fos_threshold:.1}",
+                                        onfocus: move |_| {
+                                            state.write().text_input_focused = true;
+                                        },
+                                        onblur: move |_| {
+                                            state.write().text_input_focused = false;
+                                        },
                                         oninput: move |evt: FormEvent| {
                                             if let Ok(v) = evt.value().trim().parse::<f64>()
                                                 && v.is_finite()
@@ -1072,6 +1126,12 @@ pub fn Inspector() -> Element {
                                             class: "field-input",
                                             r#type: "text",
                                             value: "{sim_setup.iso_clip_min:.2}",
+                                            onfocus: move |_| {
+                                                state.write().text_input_focused = true;
+                                            },
+                                            onblur: move |_| {
+                                                state.write().text_input_focused = false;
+                                            },
                                             oninput: move |evt: FormEvent| {
                                                 if let Ok(v) = evt.value().trim().parse::<f64>()
                                                     && v.is_finite()
@@ -1292,6 +1352,12 @@ pub fn Inspector() -> Element {
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{tolerance_mm:.4}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         if let Ok(v) = evt.value().trim().parse::<f64>()
                                             && v > 0.0

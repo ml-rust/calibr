@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "id": "mounting_bracket_1440p60",
+  "title": "Mounting Bracket 1440p60 Design & FEA Tutorial",
+  "description": "Construct a parametric 6061-T6 L-shaped mounting bracket step by step, inspect it in 3D, mesh and solve linear static FEA, and generate a four-view HLR engineering drawing.",
+  "resolution": [2560, 1440],
+  "ui_scale": 2.0,
+  "motion_fps": 60,
+  "pace_wpm": 140,
+  "steps": [
+    {
+      "chapter": "01 Workspace Setup",
+      "title": "Enter Part Workbench",
+      "narration": "Open the Part modeling workbench to begin constructing the parametric L-bracket.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "part"
+      },
+      "target_semantic_id": "workspace.part",
+      "duration_ms": 2000,
+      "motion": false,
+      "transition": {
+        "glide_ms": 280,
+        "click_ms": 120,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "part",
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "02 Parametric Modeling",
+      "title": "Create Base Flange",
+      "narration": "Extrude the eighty-by-forty-by-ten millimeter horizontal base flange on Body 1.",
+      "action": {
+        "action": "doc_apply_cst",
+        "cst_source": "calibr 1\nunits mm\nlifecycle in_work\n\nbody 1 \"MountingBracket\"\n\nfeature 1 box \"base_flange\" body=1 {\n    origin = [0, 0, 0]\n    width = 80\n    depth = 40\n    height = 10\n}\n"
+      },
+      "target_semantic_id": "tool.extrude",
+      "duration_ms": 2500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 300,
+        "click_ms": 120,
+        "camera_ms": 450
+      },
+      "assert": {
+        "body_count": 1,
+        "volume_mm3": [31900.0, 32100.0],
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "02 Parametric Modeling",
+      "title": "Add Upright Mounting Wall",
+      "narration": "Auto-union the fifty millimeter tall upright mounting wall onto the base flange.",
+      "action": {
+        "action": "doc_apply_cst",
+        "cst_source": "calibr 1\nunits mm\nlifecycle in_work\n\nbody 1 \"MountingBracket\"\n\nfeature 1 box \"base_flange\" body=1 {\n    origin = [0, 0, 0]\n    width = 80\n    depth = 40\n    height = 10\n}\n\nfeature 2 box \"upright_wall\" body=1 deps=1 {\n    origin = [0, 0, 10]\n    width = 12\n    depth = 40\n    height = 50\n}\n"
+      },
+      "target_semantic_id": "tool.extrude",
+      "duration_ms": 2500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 280,
+        "click_ms": 120,
+        "camera_ms": 450
+      },
+      "assert": {
+        "body_count": 1,
+        "volume_mm3": [55900.0, 56100.0],
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "02 Parametric Modeling",
+      "title": "Cut Front Blind Slot",
+      "narration": "Cut the twenty-by-six millimeter blind mounting slot fifteen millimeters deep into the flange.",
+      "action": {
+        "action": "doc_apply_cst",
+        "cst_source": "calibr 1\nunits mm\nlifecycle in_work\n\nbody 1 \"MountingBracket\"\n\nfeature 1 box \"base_flange\" body=1 {\n    origin = [0, 0, 0]\n    width = 80\n    depth = 40\n    height = 10\n}\n\nfeature 2 box \"upright_wall\" body=1 deps=1 {\n    origin = [0, 0, 10]\n    width = 12\n    depth = 40\n    height = 50\n}\n\nfeature 3 cut \"mounting_slot\" body=1 deps=2 {\n    plane = xz\n    origin_uv = [30, 2]\n    width = 20\n    height = 6\n    distance = 15\n}\n"
+      },
+      "target_semantic_id": "tool.cut",
+      "duration_ms": 2500,
+      "motion": true,
+      "transition": {
+        "glide_ms": 280,
+        "click_ms": 120,
+        "camera_ms": 450
+      },
+      "assert": {
+        "body_count": 1,
+        "volume_mm3": [53800.0, 54600.0],
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "02 Parametric Modeling",
+      "title": "Smooth Isometric Inspection Orbit",
+      "narration": "Frame the finished bracket cleanly and orbit into a clear isometric inspection pose.",
+      "action": {
+        "action": "view_fit"
+      },
+      "target_semantic_id": "hud.fit",
+      "camera": {
+        "eye": [140.0, -110.0, 110.0],
+        "target": [35.0, 20.0, 25.0],
+        "up": [0.0, 0.0, 1.0],
+        "fov_y": 40.0
+      },
+      "duration_ms": 2800,
+      "motion": true,
+      "transition": {
+        "glide_ms": 320,
+        "click_ms": 140,
+        "camera_ms": 900
+      },
+      "assert": {
+        "body_count": 1,
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "03 Structural Simulation",
+      "title": "Switch to Simulation Workbench",
+      "narration": "Switch to the Simulation workbench for material assignment, meshing, and structural analysis.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "simulation"
+      },
+      "target_semantic_id": "workspace.sim",
+      "duration_ms": 2200,
+      "motion": false,
+      "transition": {
+        "glide_ms": 320,
+        "click_ms": 140,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Structural Simulation",
+      "title": "Assign 6061-T6 Aluminum",
+      "narration": "Assign the 6061-T6 aluminum alloy preset so stiffness and yield limits match flight hardware.",
+      "action": {
+        "action": "sim_apply_material",
+        "slug": "al_6061_t6"
+      },
+      "duration_ms": 2200,
+      "motion": false,
+      "transition": {
+        "glide_ms": 0,
+        "click_ms": 0,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Structural Simulation",
+      "title": "Generate Tet4 Mesh",
+      "narration": "Generate a conformal four-node tetrahedral finite-element mesh across the bracket volume.",
+      "action": {
+        "action": "sim_generate_mesh"
+      },
+      "target_semantic_id": "tool.mesh",
+      "duration_ms": 2200,
+      "motion": false,
+      "transition": {
+        "glide_ms": 300,
+        "click_ms": 140,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Structural Simulation",
+      "title": "Solve Linear Static FEA",
+      "narration": "Run the linear static solver and inspect the Von Mises stress contours and safety factor.",
+      "action": {
+        "action": "sim_run_fea"
+      },
+      "target_semantic_id": "tool.run-fea",
+      "duration_ms": 2500,
+      "motion": false,
+      "transition": {
+        "glide_ms": 300,
+        "click_ms": 140,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "04 Engineering Drawing",
+      "title": "Switch to Drawing Workbench",
+      "narration": "Switch to the Drawing workbench with the simulation inspector automatically closed.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "drawing"
+      },
+      "target_semantic_id": "workspace.drawing",
+      "duration_ms": 2200,
+      "motion": false,
+      "transition": {
+        "glide_ms": 320,
+        "click_ms": 140,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "drawing",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "04 Engineering Drawing",
+      "title": "Generate Four-View HLR Sheet",
+      "narration": "Project the four-view hidden-line engineering drawing with automatic dimensions and title block.",
+      "action": {
+        "action": "drawing_generate",
+        "include_section": false,
+        "include_dims": true,
+        "show_title_block": true
+      },
+      "target_semantic_id": "workspace.drawing",
+      "duration_ms": 2500,
+      "motion": false,
+      "transition": {
+        "glide_ms": 260,
+        "click_ms": 120,
+        "camera_ms": 0
+      },
+      "assert": {
+        "workspace": "drawing",
+        "body_count": 1
+      }
+    }
+  ]
+}

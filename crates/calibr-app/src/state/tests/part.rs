@@ -2072,3 +2072,90 @@ fn datum_plane_picker_activates_ray_intersects_dismisses_and_roundtrips_tabs()
     assert!((sk.plane.origin[1] - 12.5).abs() < 1e-9);
     Ok(())
 }
+
+#[test]
+fn drafting_bar_hides_during_datum_picker_and_front_face_beats_datum_quad() -> Result<(), AppError>
+{
+    use calibr_axp::StudioAction;
+
+    let mut state = StudioState::blank();
+    state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: Some(0.0),
+        body_id: None,
+        face_index: None,
+    })?;
+    state.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [-20.0, -20.0],
+        max: [20.0, 20.0],
+    })?;
+    state.dispatch_action(&StudioAction::SketchFinish { discard: false })?;
+    state.dispatch_action(&StudioAction::FeatureBuilderOpen {
+        kind: "extrude".to_owned(),
+    })?;
+    state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "primary".to_owned(),
+        value: "20".to_owned(),
+    })?;
+    state.dispatch_action(&StudioAction::FeatureBuilderApply)?;
+
+    state.set_viewport_size(1000, 700);
+    state.scene.camera.eye = [80.0, -80.0, 100.0];
+    state.scene.camera.target = [0.0, 0.0, 10.0];
+    state.scene.camera.up = [0.0, 0.0, 1.0];
+    state.scene.selection.selected_faces.clear();
+
+    // Entering Sketch with no selected face shows datum picker and hides drafting cmd bar.
+    state.set_workspace(WorkspaceMode::Sketch);
+    assert!(state.pending_sketch_plane_pick);
+    assert!(
+        !state.is_drafting_bar_visible(),
+        "drafting bar must be hidden while datum-plane picker is open"
+    );
+
+    // Click center of the top face at Z=20, directly in front of the XY datum quad at Z=0.
+    let proj = state
+        .scene
+        .camera
+        .project_point([0.0, 0.0, 20.0], 1000, 700)
+        .ok_or_else(|| AppError::Render("failed to project top face center".to_owned()))?;
+    assert!(state.pick_sketch_plane_or_face_at(f64::from(proj[0]), f64::from(proj[1])));
+    assert!(!state.pending_sketch_plane_pick);
+    assert!(
+        state.is_drafting_bar_visible(),
+        "drafting bar must reappear once sketch plane/face is picked"
+    );
+    let (sk, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("expected sketch started on top face".to_owned()))?;
+    assert!(
+        (sk.plane.origin[2] - 20.0).abs() < 1e-6,
+        "front planar face at Z=20 must beat XY datum quad at Z=0, got origin {:?}",
+        sk.plane.origin
+    );
+
+    // Direct DrawingGenerate from Sketch/Part clears stale focus/toast/datum flags cleanly.
+    state.set_workspace(WorkspaceMode::Part);
+    state.focused_semantic_id = Some("feature.primary".to_owned());
+    state.toast = Some((true, "Stale Part error".to_owned()));
+    state.dispatch_action(&StudioAction::DrawingGenerate {
+        include_section: false,
+        include_dims: Some(true),
+        show_title_block: Some(true),
+        export_format: None,
+        export_path: None,
+    })?;
+    assert_eq!(state.workspace, WorkspaceMode::Drawing);
+    assert_eq!(state.focused_semantic_id, None);
+    assert!(!state.pending_sketch_plane_pick);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(is_err, msg)| !is_err && msg.contains("HLR drawing")),
+        "expected fresh drawing toast instead of stale Part error, got {:?}",
+        state.toast
+    );
+    Ok(())
+}

@@ -340,6 +340,7 @@ pub fn compile_trajectory(
         let sched = schedules[idx];
         let mut checks = BTreeMap::new();
         let mut failure_reasons = Vec::new();
+        state.toast = None;
 
         let step_metrics = compute_layout(&state, logical_w, logical_h);
         state.set_viewport_size(step_metrics.viewport_rect[2], step_metrics.viewport_rect[3]);

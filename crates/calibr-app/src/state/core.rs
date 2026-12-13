@@ -462,6 +462,7 @@ impl StudioState {
     #[must_use]
     pub const fn is_drafting_bar_visible(&self) -> bool {
         !self.zen_mode
+            && !self.pending_sketch_plane_pick
             && !matches!(self.workspace, WorkspaceMode::Drawing)
             && (matches!(self.active_profile, WorkspaceProfile::Drafting2d)
                 || self.in_sketch_session())

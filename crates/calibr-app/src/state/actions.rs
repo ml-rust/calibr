@@ -2282,14 +2282,19 @@ impl StudioState {
                 export_format,
                 export_path,
             } => {
+                let prev_workspace = self.workspace;
                 let view_count = self.rebuild_drawing_sheet(
                     *include_section,
                     include_dims.unwrap_or(true),
                     show_title_block.unwrap_or(true),
                 )?;
-                let prev_workspace = self.workspace;
-                self.workspace = WorkspaceMode::Drawing;
-                self.clear_sim_ui_on_workspace_switch(prev_workspace, WorkspaceMode::Drawing);
+                if prev_workspace != WorkspaceMode::Drawing {
+                    self.set_workspace(WorkspaceMode::Drawing);
+                    self.toast = Some((
+                        false,
+                        format!("Projected {view_count} live HLR drawing views"),
+                    ));
+                }
                 let mut out_data = json!({
                     "view_count": view_count,
                     "workspace": self.workspace.label(),

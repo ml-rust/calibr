@@ -602,8 +602,11 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
         | (u16::from(state.osnap_enabled) << 9)
         | (u16::from(state.ortho_enabled) << 10)
         | (u16::from(state.import_in_progress) << 11)
-        | (u16::from(state.wal_recovery_available) << 12);
+        | (u16::from(state.wal_recovery_available) << 12)
+        | (u16::from(state.pending_sketch_plane_pick) << 13)
+        | (u16::from(state.scene.drawing_sheet.is_some()) << 14);
     dom_h.update(&dom_flags.to_le_bytes());
+    dom_h.update(&state.sketch_plane_offset_mm.to_bits().to_le_bytes());
 
     hash_str(&mut dom_h, &state.doc_title);
     hash_str(&mut dom_h, &state.active_config);
@@ -630,6 +633,30 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &state.mass_summary);
     let _ = serde_json::to_writer(&mut w, &state.copilot.active_tab);
     let _ = serde_json::to_writer(&mut w, &state.copilot.popup);
+    let _ = serde_json::to_writer(&mut w, &state.active_sim_collector);
+    let sim = &state.sim_setup;
+    let _ = serde_json::to_writer(&mut w, &sim.study_kind);
+    let _ = serde_json::to_writer(&mut w, &sim.element_order);
+    let _ = serde_json::to_writer(&mut w, &sim.plot_mode);
+    let _ = serde_json::to_writer(&mut w, &sim.min_fos);
+    let _ = serde_json::to_writer(&mut w, &sim.last_probe);
+    let _ = serde_json::to_writer(&mut w, &sim.total_reaction_n);
+    hash_str(&mut dom_h, &sim.material_id);
+    hash_str(&mut dom_h, &sim.material_name);
+    hash_str(&mut dom_h, &sim.fixed_set);
+    hash_str(&mut dom_h, &sim.load_set);
+    hash_f64_slice(
+        &mut dom_h,
+        &[
+            sim.youngs_modulus_mpa,
+            sim.poissons_ratio,
+            sim.yield_mpa,
+            sim.fos_threshold,
+            sim.iso_clip_min,
+        ],
+    );
+    hash_f64_slice(&mut dom_h, &sim.load_force_n);
+    dom_h.update(&[u8::from(sim.iso_clip_enabled)]);
 
     if let Some(hud) = &state.dim_hud {
         dom_h.update(&[1]);
@@ -1686,6 +1713,71 @@ mod tests {
                 "missing datum-plane picker element '{sem_id}'"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn state_render_digests_invalidates_dom_on_sim_sketch_and_drawing_changes() -> Result<(), String>
+    {
+        use crate::state::{SimCollectorTarget, SimStudyKind};
+        use calibr::sim::ElementOrder;
+
+        let mut state = StudioState::default();
+        state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+        let vp = [0, 0, 1280, 720];
+
+        let d0 = state_render_digests(&state, vp).0;
+
+        state.active_sim_collector = Some(SimCollectorTarget::Fixed);
+        let d_collector = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d0, d_collector,
+            "active_sim_collector must invalidate dom_h"
+        );
+
+        state.pending_sketch_plane_pick = true;
+        let d_pick = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d_collector, d_pick,
+            "pending_sketch_plane_pick must invalidate dom_h"
+        );
+
+        state.sketch_plane_offset_mm = 15.0;
+        let d_offset = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d_pick, d_offset,
+            "sketch_plane_offset_mm must invalidate dom_h"
+        );
+
+        state.sim_setup.element_order = ElementOrder::Tet10Curved;
+        let d_order = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d_offset, d_order,
+            "sim_setup.element_order must invalidate dom_h"
+        );
+
+        state.sim_setup.study_kind = SimStudyKind::Modal;
+        let d_study = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d_order, d_study,
+            "sim_setup.study_kind must invalidate dom_h"
+        );
+
+        state.sim_setup.fixed_set = "X-min".to_owned();
+        let d_fixed = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d_study, d_fixed,
+            "sim_setup.fixed_set must invalidate dom_h"
+        );
+
+        let _ = state
+            .rebuild_drawing_sheet(false, true, true)
+            .map_err(|e| e.to_string())?;
+        let d_sheet = state_render_digests(&state, vp).0;
+        assert_ne!(
+            d_fixed, d_sheet,
+            "scene.drawing_sheet must invalidate dom_h"
+        );
         Ok(())
     }
 }

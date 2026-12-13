@@ -9,9 +9,10 @@ use calibr::sketch::{
     fillet_corner, fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d,
     solve_sketch, trim_segment,
 };
-use calibr::view::{CadScene, OrbitCamera, StandardView};
+use calibr::view::{CadScene, OrbitCamera, PickEntity, StandardView};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::SketchPointRef;
+use calibr_axp::StudioAction;
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
@@ -178,6 +179,10 @@ impl StudioState {
     /// returning the closest hit plane slug (`"xy"`, `"xz"`, or `"yz"`).
     #[must_use]
     pub fn pick_datum_plane_at(&self, px: f64, py: f64) -> Option<&'static str> {
+        self.pick_datum_plane_hit(px, py).map(|(_, slug)| slug)
+    }
+
+    fn pick_datum_plane_hit(&self, px: f64, py: f64) -> Option<(f64, &'static str)> {
         let (ray_origin, ray_dir) = self.ray_for_pixel(px, py);
         let extent = Self::datum_plane_extent_for_scene(&self.scene);
         let offset = if self.sketch_plane_offset_mm.is_finite() {
@@ -246,7 +251,64 @@ impl StudioState {
                 best = Some((t, cand.slug));
             }
         }
-        best.map(|(_, slug)| slug)
+        best
+    }
+
+    /// Resolves a primary viewport click while `pending_sketch_plane_pick` is active, comparing
+    /// closest planar B-Rep face ray distance against datum-plane quad hits so foreground body faces
+    /// win over datum planes behind them.
+    pub fn pick_sketch_plane_or_face_at(&mut self, px: f64, py: f64) -> bool {
+        if !self.pending_sketch_plane_pick {
+            return false;
+        }
+        let datum_hit = self.pick_datum_plane_hit(px, py);
+        let (origin, dir) = self.ray_for_pixel(px, py);
+        let edge_tol = self.pixel_pick_tolerance(6.0);
+        let vert_tol = self.pixel_pick_tolerance(9.0);
+        let bvh = self.cached_bvh();
+        let hits = bvh.pick_ray(origin, dir, edge_tol, vert_tol);
+        let planar_face_hit = hits
+            .into_iter()
+            .filter_map(|hit| {
+                let PickEntity::Face(face_id) = hit.entity else {
+                    return None;
+                };
+                let is_planar = self
+                    .last_eval
+                    .as_ref()
+                    .and_then(|eval| eval.bodies.get(&hit.body_id))
+                    .is_some_and(|b| b.solid.planar_face_profile(face_id).is_ok());
+                is_planar.then_some((hit.distance, hit.body_id, face_id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+
+        if let Some((face_t, bid, fid)) = planar_face_hit
+            && datum_hit.is_none_or(|(datum_t, _)| face_t <= datum_t + 1e-6)
+        {
+            self.scene.selection.selected_bodies.clear();
+            self.scene.selection.selected_faces.clear();
+            self.scene.selection.selected_edges.clear();
+            self.scene.selection.selected_faces.insert((bid, fid));
+            self.selection_label = format!("Face {} (Body {})", fid.index(), bid.0);
+            if let Err(err) = self.start_sketch_on_selected_face() {
+                self.toast = Some((true, format!("{err}")));
+            }
+            return true;
+        }
+
+        if let Some((_, plane)) = datum_hit {
+            let offset = self.sketch_plane_offset_mm;
+            if let Err(err) = self.dispatch_human_action(&StudioAction::SketchStart {
+                plane: Some(plane.to_owned()),
+                offset_mm: Some(offset),
+                body_id: None,
+                face_index: None,
+            }) {
+                self.toast = Some((true, format!("{err}")));
+            }
+            return true;
+        }
+        false
     }
 
     pub(super) fn refresh_sketch_dof(&mut self) {

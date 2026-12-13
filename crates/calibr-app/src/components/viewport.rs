@@ -454,18 +454,9 @@ pub fn Viewport() -> Element {
                         }
                         if btn == Some(PointerButtonKind::Primary)
                             && app.pending_sketch_plane_pick
-                            && let Some(plane) = app.pick_datum_plane_at(coords.x, coords.y)
+                            && app.pick_sketch_plane_or_face_at(coords.x, coords.y)
                         {
                             consumed = true;
-                            let offset = app.sketch_plane_offset_mm;
-                            if let Err(err) = app.dispatch_human_action(&StudioAction::SketchStart {
-                                plane: Some(plane.to_owned()),
-                                offset_mm: Some(offset),
-                                body_id: None,
-                                face_index: None,
-                            }) {
-                                app.toast = Some((true, format!("{err}")));
-                            }
                             sync_bridge(&bridge.read(), &app);
                             live_down.reset_from_state(&app);
                             None

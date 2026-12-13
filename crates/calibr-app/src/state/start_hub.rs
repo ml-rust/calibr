@@ -2,6 +2,8 @@
 
 use calibr::model::CstDocument;
 use calibr::view::{OrbitCamera, ThemeMode};
+use calibr_axp::{OnboardingTutorialSpec, StudioAction, TutorialPredicate, TutorialStep};
+use serde::{Deserialize, Serialize};
 
 use super::{InspectorPanel, SimSetupState, StudioState, WorkspaceMode};
 use crate::document::CommandHistory;
@@ -24,16 +26,89 @@ pub struct StartHubSample {
 }
 
 /// Interactive step-by-step CST onboarding tutorial state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OnboardingTutorial {
     /// Stable tutorial identifier (for example `"sketch-extrude"`).
-    pub id: &'static str,
+    pub id: String,
     /// Human-readable tutorial title.
-    pub title: &'static str,
-    /// Ordered instructional steps displayed as the user progresses.
-    pub steps: Vec<String>,
+    pub title: String,
+    /// Ordered interactive steps displayed as the user progresses.
+    pub steps: Vec<TutorialStep>,
     /// Zero-based index of the currently active step in `steps`.
+    #[serde(default)]
     pub current_step: usize,
+}
+
+impl From<OnboardingTutorialSpec> for OnboardingTutorial {
+    fn from(spec: OnboardingTutorialSpec) -> Self {
+        Self {
+            id: spec.id,
+            title: spec.title,
+            steps: spec.steps,
+            current_step: spec.current_step,
+        }
+    }
+}
+
+impl From<&OnboardingTutorial> for OnboardingTutorialSpec {
+    fn from(tut: &OnboardingTutorial) -> Self {
+        Self {
+            id: tut.id.clone(),
+            title: tut.title.clone(),
+            steps: tut.steps.clone(),
+            current_step: tut.current_step,
+        }
+    }
+}
+
+impl OnboardingTutorial {
+    /// Parses and validates an [`OnboardingTutorial`] from a serialized `tutorial.json` payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error string if JSON decoding fails or required fields are invalid.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let spec: OnboardingTutorialSpec =
+            serde_json::from_str(raw).map_err(|err| format!("invalid tutorial JSON: {err}"))?;
+        if spec.id.trim().is_empty() {
+            return Err("tutorial id must not be empty".to_owned());
+        }
+        if spec.title.trim().is_empty() {
+            return Err("tutorial title must not be empty".to_owned());
+        }
+        if spec.steps.is_empty() {
+            return Err("tutorial steps must not be empty".to_owned());
+        }
+        if spec.current_step >= spec.steps.len() {
+            return Err(format!(
+                "tutorial current_step ({}) out of bounds for {} steps",
+                spec.current_step,
+                spec.steps.len()
+            ));
+        }
+        Ok(Self::from(spec))
+    }
+
+    /// Returns a reference to the currently active [`TutorialStep`], if `current_step` is in bounds.
+    #[must_use]
+    pub fn current_step_ref(&self) -> Option<&TutorialStep> {
+        self.steps.get(self.current_step)
+    }
+
+    /// Evaluates whether `pred` is satisfied by the current `state`.
+    #[must_use]
+    pub fn evaluate_predicate(pred: &TutorialPredicate, state: &StudioState) -> bool {
+        match pred {
+            TutorialPredicate::BodyCountAtLeast { count } => state.bodies.len() >= *count,
+            TutorialPredicate::WorkspaceIs { workspace } => state
+                .workspace
+                .label()
+                .eq_ignore_ascii_case(workspace.trim()),
+            TutorialPredicate::FeatureCountAtLeast { count } => state.features.len() >= *count,
+            TutorialPredicate::HasSketch => state.active_sketch.is_some(),
+        }
+    }
 }
 
 /// Returns the 5 curated parametric Start Hub sample documents.
@@ -288,46 +363,167 @@ pub fn start_hub_samples() -> Vec<StartHubSample> {
 pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
     vec![
         OnboardingTutorial {
-            id: "sketch-extrude",
-            title: "Parametric Sketch & Extrude",
+            id: "sketch-extrude".to_owned(),
+            title: "Parametric Sketch & Extrude".to_owned(),
             steps: vec![
-                "Switch to the Sketch workspace (key 3) and draw a closed rectangle profile.".to_string(),
-                "Add horizontal/vertical constraints and verify DOF reaches zero in the status strip.".to_string(),
-                "Switch to Part (key 1) and run Extrude Boss to build a parametric solid.".to_string(),
-                "Add a corner Fillet or through Hole, then test Ctrl+Z / Ctrl+Y undo history.".to_string(),
+                TutorialStep {
+                    title: "Switch to Sketch".to_owned(),
+                    narration: "Switch to the Sketch workspace (key 3) to start a planar sketch."
+                        .to_owned(),
+                    action: Some(StudioAction::WorkspaceSet {
+                        workspace: "sketch".to_owned(),
+                    }),
+                    target_semantic_id: Some("workspace.sketch".to_owned()),
+                    predicate: Some(TutorialPredicate::WorkspaceIs {
+                        workspace: "sketch".to_owned(),
+                    }),
+                },
+                TutorialStep {
+                    title: "Draw Closed Profile".to_owned(),
+                    narration:
+                        "Draw a closed rectangle profile and verify DOF reaches zero in the status strip."
+                            .to_owned(),
+                    action: Some(StudioAction::SketchDrawRect {
+                        min: [0.0, 0.0],
+                        max: [40.0, 25.0],
+                    }),
+                    target_semantic_id: Some("tool.rect".to_owned()),
+                    predicate: Some(TutorialPredicate::HasSketch),
+                },
+                TutorialStep {
+                    title: "Enter Part Workbench".to_owned(),
+                    narration:
+                        "Switch to Part (key 1) and prepare to extrude a parametric solid."
+                            .to_owned(),
+                    action: Some(StudioAction::WorkspaceSet {
+                        workspace: "part".to_owned(),
+                    }),
+                    target_semantic_id: Some("workspace.part".to_owned()),
+                    predicate: Some(TutorialPredicate::WorkspaceIs {
+                        workspace: "part".to_owned(),
+                    }),
+                },
+                TutorialStep {
+                    title: "Build Parametric Solid".to_owned(),
+                    narration:
+                        "Extrude or open a parametric sample, then inspect the feature tree and undo history."
+                            .to_owned(),
+                    action: Some(StudioAction::DocOpenSample {
+                        sample_id: "mounting-bracket".to_owned(),
+                    }),
+                    target_semantic_id: Some("hud.fit".to_owned()),
+                    predicate: Some(TutorialPredicate::BodyCountAtLeast { count: 1 }),
+                },
             ],
             current_step: 0,
         },
         OnboardingTutorial {
-            id: "parametric-equations",
-            title: "Equation-Driven Dimensions",
+            id: "parametric-equations".to_owned(),
+            title: "Equation-Driven Dimensions".to_owned(),
             steps: vec![
-                "Open the Mounting Bracket or Parametric Coin Sorter sample.".to_string(),
-                "Press N to open the Quick Dimensions HUD and edit a parameter expression.".to_string(),
-                "Commit with Enter to trigger cached CST regeneration via ModelStore.".to_string(),
-                "Open the Inspector (Ctrl+1) to inspect mass and volume deltas.".to_string(),
+                TutorialStep {
+                    title: "Open Sample Model".to_owned(),
+                    narration: "Open the Mounting Bracket parametric sample.".to_owned(),
+                    action: Some(StudioAction::DocOpenSample {
+                        sample_id: "mounting-bracket".to_owned(),
+                    }),
+                    target_semantic_id: Some("workspace.part".to_owned()),
+                    predicate: Some(TutorialPredicate::BodyCountAtLeast { count: 1 }),
+                },
+                TutorialStep {
+                    title: "Edit Parameter Expression".to_owned(),
+                    narration:
+                        "Press N or update a named parameter expression to regenerate the model."
+                            .to_owned(),
+                    action: Some(StudioAction::ParamSet {
+                        name: "flange_w".to_owned(),
+                        value: "72 mm".to_owned(),
+                    }),
+                    target_semantic_id: Some("left.params".to_owned()),
+                    predicate: Some(TutorialPredicate::FeatureCountAtLeast { count: 1 }),
+                },
+                TutorialStep {
+                    title: "Fit Viewport".to_owned(),
+                    narration: "Fit the updated solid cleanly into the 3D viewport.".to_owned(),
+                    action: Some(StudioAction::ViewFit),
+                    target_semantic_id: Some("hud.fit".to_owned()),
+                    predicate: None,
+                },
             ],
             current_step: 0,
         },
         OnboardingTutorial {
-            id: "sheet-metal-unfold",
-            title: "Sheet-Metal Bend & Unfold",
+            id: "sheet-metal-unfold".to_owned(),
+            title: "Sheet-Metal Bend & Unfold".to_owned(),
             steps: vec![
-                "Load the Sheet-Metal U-Bracket sample in the SheetMetal workspace.".to_string(),
-                "Inspect the thickness (2.0 mm) and K-factor (0.44) parameters in the Left Dock.".to_string(),
-                "Click Flat Pattern in the tool strip to compute bend allowances and cut length.".to_string(),
-                "Export the unfolded profile to DXF or SVG via Ctrl+Shift+E.".to_string(),
+                TutorialStep {
+                    title: "Switch to SheetMetal".to_owned(),
+                    narration: "Open the SheetMetal workspace to inspect bends and K-factor."
+                        .to_owned(),
+                    action: Some(StudioAction::WorkspaceSet {
+                        workspace: "sheetmetal".to_owned(),
+                    }),
+                    target_semantic_id: Some("workspace.sheetmetal".to_owned()),
+                    predicate: Some(TutorialPredicate::WorkspaceIs {
+                        workspace: "sheetmetal".to_owned(),
+                    }),
+                },
+                TutorialStep {
+                    title: "Load Sheet-Metal Sample".to_owned(),
+                    narration: "Load the Sheet-Metal Bracket sample and inspect parameters."
+                        .to_owned(),
+                    action: Some(StudioAction::DocOpenSample {
+                        sample_id: "sheet-metal-bracket".to_owned(),
+                    }),
+                    target_semantic_id: Some("left.tree".to_owned()),
+                    predicate: Some(TutorialPredicate::BodyCountAtLeast { count: 1 }),
+                },
+                TutorialStep {
+                    title: "Inspect Isometric View".to_owned(),
+                    narration: "Switch to Isometric view to review bend radii and flanges."
+                        .to_owned(),
+                    action: Some(StudioAction::ViewStandard {
+                        view: "iso".to_owned(),
+                    }),
+                    target_semantic_id: Some("hud.iso".to_owned()),
+                    predicate: None,
+                },
             ],
             current_step: 0,
         },
         OnboardingTutorial {
-            id: "fea-stress-check",
-            title: "Static FEA Stress Check",
+            id: "fea-stress-check".to_owned(),
+            title: "Static FEA Stress Check".to_owned(),
             steps: vec![
-                "Load the 6061-T6 FEA L-Bracket sample in the Sim workspace.".to_string(),
-                "Assign a Fixed Support and Structural Load in the Sim Setup inspector.".to_string(),
-                "Generate the tetrahedral mesh and run the Von Mises static solver.".to_string(),
-                "Inspect peak Von Mises stress and safety factor in the scalar colorbar.".to_string(),
+                TutorialStep {
+                    title: "Load Bracket Geometry".to_owned(),
+                    narration: "Load the 6061-T6 L-Bracket sample before running FEA.".to_owned(),
+                    action: Some(StudioAction::DocOpenSample {
+                        sample_id: "mounting-bracket".to_owned(),
+                    }),
+                    target_semantic_id: Some("workspace.part".to_owned()),
+                    predicate: Some(TutorialPredicate::BodyCountAtLeast { count: 1 }),
+                },
+                TutorialStep {
+                    title: "Enter Simulation Workbench".to_owned(),
+                    narration: "Switch to the Sim workspace to configure loads and mesh density."
+                        .to_owned(),
+                    action: Some(StudioAction::WorkspaceSet {
+                        workspace: "sim".to_owned(),
+                    }),
+                    target_semantic_id: Some("workspace.sim".to_owned()),
+                    predicate: Some(TutorialPredicate::WorkspaceIs {
+                        workspace: "sim".to_owned(),
+                    }),
+                },
+                TutorialStep {
+                    title: "Solve Linear Static FEA".to_owned(),
+                    narration: "Generate the tetrahedral mesh and run the Von Mises static solver."
+                        .to_owned(),
+                    action: Some(StudioAction::SimRunFea),
+                    target_semantic_id: Some("inspector.panel".to_owned()),
+                    predicate: None,
+                },
             ],
             current_step: 0,
         },
@@ -497,16 +693,53 @@ impl StudioState {
         else {
             return false;
         };
-        let first_step = tutorial
-            .steps
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "Follow the guided steps.".to_string());
-        let title = tutorial.title;
+        self.activate_tutorial(tutorial);
+        true
+    }
+
+    /// Starts an interactive onboarding tutorial directly from a serialized [`OnboardingTutorialSpec`].
+    pub fn start_tutorial_from_spec(&mut self, spec: OnboardingTutorialSpec) {
+        let mut tutorial = OnboardingTutorial::from(spec);
+        if tutorial.steps.is_empty() {
+            self.active_tutorial = None;
+            return;
+        }
+        if tutorial.current_step >= tutorial.steps.len() {
+            tutorial.current_step = 0;
+        }
+        self.activate_tutorial(tutorial);
+    }
+
+    fn activate_tutorial(&mut self, tutorial: OnboardingTutorial) {
+        let step_num = tutorial.current_step + 1;
+        let step_text = tutorial.current_step_ref().map_or_else(
+            || "Follow the guided steps.".to_owned(),
+            |s| s.narration.clone(),
+        );
+        let title = tutorial.title.clone();
         self.active_tutorial = Some(tutorial);
         self.show_start_hub = false;
-        self.toast = Some((false, format!("Tutorial [{title}] Step 1: {first_step}")));
-        true
+        self.toast = Some((
+            false,
+            format!("Tutorial [{title}] Step {step_num}: {step_text}"),
+        ));
+    }
+
+    /// Executes the active onboarding tutorial step's `Show Me` action through `dispatch_action`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when no active step has an executable action or dispatch fails.
+    pub fn run_tutorial_show_me(&mut self) -> Result<(), String> {
+        let action = self
+            .active_tutorial
+            .as_ref()
+            .and_then(OnboardingTutorial::current_step_ref)
+            .and_then(|step| step.action.clone())
+            .ok_or_else(|| "active tutorial step has no Show Me action".to_owned())?;
+        self.dispatch_action(&action)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     /// Advances the active onboarding tutorial by one step, completing and clearing it after the last step.
@@ -516,7 +749,7 @@ impl StudioState {
         };
         let next = tutorial.current_step + 1;
         if next >= tutorial.steps.len() {
-            let title = tutorial.title;
+            let title = tutorial.title.clone();
             self.active_tutorial = None;
             self.toast = Some((false, format!("Completed tutorial: {title}")));
             return false;
@@ -524,8 +757,8 @@ impl StudioState {
         tutorial.current_step = next;
         let step_num = next + 1;
         let total = tutorial.steps.len();
-        let step_text = tutorial.steps[next].clone();
-        let title = tutorial.title;
+        let step_text = tutorial.steps[next].narration.clone();
+        let title = tutorial.title.clone();
         self.toast = Some((
             false,
             format!("Tutorial [{title}] Step {step_num}/{total}: {step_text}"),

@@ -1374,14 +1374,22 @@ impl StudioState {
                 )
             }
             StudioAction::TutorialShowMe => {
-                let active = self.active_tutorial.is_some();
+                let step_title = self
+                    .active_tutorial
+                    .as_ref()
+                    .and_then(crate::state::OnboardingTutorial::current_step_ref)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_default();
+                self.run_tutorial_show_me().map_err(AppError::Cli)?;
+                let step = self.active_tutorial.as_ref().map(|t| t.current_step);
                 (
-                    if active {
-                        "Tutorial step has no runnable demonstration action".to_owned()
-                    } else {
-                        "No active tutorial".to_owned()
-                    },
-                    json!({ "executed": false, "active": active }),
+                    format!("Executed tutorial Show Me for '{step_title}'"),
+                    json!({
+                        "executed": true,
+                        "step_title": step_title,
+                        "tutorial_step": step,
+                        "active": self.active_tutorial.is_some(),
+                    }),
                 )
             }
             StudioAction::AssistantSetTab { tab } => {
@@ -2406,6 +2414,23 @@ impl StudioState {
                 (summary, data)
             }
         };
+
+        if !matches!(
+            action,
+            StudioAction::TutorialStart { .. }
+                | StudioAction::TutorialAdvance
+                | StudioAction::TutorialDismiss
+                | StudioAction::TutorialShowMe
+        ) && let Some(pred) = self
+            .active_tutorial
+            .as_ref()
+            .and_then(crate::state::OnboardingTutorial::current_step_ref)
+            .and_then(|step| step.predicate.as_ref())
+            .cloned()
+            && crate::state::OnboardingTutorial::evaluate_predicate(&pred, self)
+        {
+            self.advance_tutorial_step();
+        }
 
         self.sync_automation();
         #[cfg(not(target_arch = "wasm32"))]

@@ -751,6 +751,72 @@ fn closing_unit1_sidebar_status_overlays_tutorials_and_assistant_actions_work()
     assert_eq!(tut_dismiss.data["active"], json!(false));
     assert!(state.active_tutorial.is_none());
 
+    // 5b. JSON-driven OnboardingTutorial round-trip, predicate auto-advance, and Show Me
+    let custom_spec = calibr_axp::OnboardingTutorialSpec {
+        id: "json-tutorial".to_owned(),
+        title: "JSON Tutorial".to_owned(),
+        steps: vec![
+            calibr_axp::TutorialStep {
+                title: "Open Sketch".to_owned(),
+                narration: "Switch to Sketch workspace.".to_owned(),
+                action: Some(StudioAction::WorkspaceSet {
+                    workspace: "sketch".to_owned(),
+                }),
+                target_semantic_id: Some("workspace.sketch".to_owned()),
+                predicate: Some(calibr_axp::TutorialPredicate::WorkspaceIs {
+                    workspace: "sketch".to_owned(),
+                }),
+            },
+            calibr_axp::TutorialStep {
+                title: "Build Sample".to_owned(),
+                narration: "Open Mounting Bracket sample.".to_owned(),
+                action: Some(StudioAction::DocOpenSample {
+                    sample_id: "mounting-bracket".to_owned(),
+                }),
+                target_semantic_id: Some("workspace.part".to_owned()),
+                predicate: Some(calibr_axp::TutorialPredicate::BodyCountAtLeast { count: 1 }),
+            },
+            calibr_axp::TutorialStep {
+                title: "Done".to_owned(),
+                narration: "Final review step.".to_owned(),
+                action: None,
+                target_semantic_id: None,
+                predicate: None,
+            },
+        ],
+        current_step: 0,
+    };
+    let spec_json =
+        serde_json::to_string(&custom_spec).map_err(|err| AppError::Render(err.to_string()))?;
+    let parsed_tut =
+        crate::state::OnboardingTutorial::from_json(&spec_json).map_err(AppError::Cli)?;
+    assert_eq!(parsed_tut.id, "json-tutorial");
+    assert_eq!(parsed_tut.steps.len(), 3);
+
+    state.start_tutorial_from_spec(custom_spec);
+    assert_eq!(
+        state.active_tutorial.as_ref().map(|t| t.current_step),
+        Some(0)
+    );
+
+    // Triggering step 0's predicate via dispatch_action auto-advances once to step 1.
+    let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "sketch".to_owned(),
+    })?;
+    assert_eq!(
+        state.active_tutorial.as_ref().map(|t| t.current_step),
+        Some(1)
+    );
+
+    // TutorialShowMe on step 1 runs DocOpenSample and auto-advances once to step 2 (no double-advance).
+    let show_me_res = state.dispatch_action(&StudioAction::TutorialShowMe)?;
+    assert_eq!(show_me_res.data["executed"], json!(true));
+    assert_eq!(
+        state.active_tutorial.as_ref().map(|t| t.current_step),
+        Some(2)
+    );
+    let _ = state.dispatch_action(&StudioAction::TutorialDismiss)?;
+
     // 6. Assistant Drawer: AssistantSetTab, AssistantRunPlaybook, AssistantNewThread, PendingPatch
     let tab_res = state.dispatch_action(&StudioAction::AssistantSetTab {
         tab: "playbooks".to_owned(),

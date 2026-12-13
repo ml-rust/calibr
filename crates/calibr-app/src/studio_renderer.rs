@@ -428,9 +428,47 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     }
     if let Some(tut) = &state.active_tutorial {
         dom_h.update(&[1]);
-        hash_str(&mut dom_h, tut.id);
-        hash_str(&mut dom_h, tut.title);
+        hash_str(&mut dom_h, &tut.id);
+        hash_str(&mut dom_h, &tut.title);
         dom_h.update(&(tut.steps.len() as u64).to_le_bytes());
+        dom_h.update(&(tut.current_step as u64).to_le_bytes());
+        if let Some(target_id) = tut
+            .current_step_ref()
+            .and_then(|step| step.target_semantic_id.as_deref())
+        {
+            dom_h.update(&[1]);
+            hash_str(&mut dom_h, target_id);
+        } else {
+            dom_h.update(&[0]);
+        }
+    } else {
+        dom_h.update(&[0]);
+    }
+    if let Some((icon, title, shortcut, desc)) = &state.tooltip {
+        dom_h.update(&[1]);
+        hash_str(&mut dom_h, &format!("{icon:?}"));
+        hash_str(&mut dom_h, title);
+        hash_str(&mut dom_h, shortcut);
+        hash_str(&mut dom_h, desc);
+    } else {
+        dom_h.update(&[0]);
+    }
+    dom_h.update(&[u8::from(state.copilot.is_running)]);
+    dom_h.update(&(state.active_sheet_index as u64).to_le_bytes());
+    dom_h.update(
+        &state
+            .isolated_body
+            .map_or(u64::MAX, |id| id.0)
+            .to_le_bytes(),
+    );
+    if let Some(last_msg) = state.copilot.messages.last() {
+        dom_h.update(&[
+            1,
+            u8::from(last_msg.is_user),
+            u8::from(last_msg.traces_expanded),
+        ]);
+        hash_str(&mut dom_h, &last_msg.text);
+        dom_h.update(&(last_msg.tool_traces.len() as u64).to_le_bytes());
     } else {
         dom_h.update(&[0]);
     }

@@ -467,10 +467,37 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         }
     });
 
-    let (theme, zen_mode, left_open, right_open, show_start_hub, active_tutorial, ui_zoom_percent) = {
+    let (
+        theme,
+        zen_mode,
+        left_open,
+        right_open,
+        show_start_hub,
+        active_tutorial,
+        ui_zoom_percent,
+        spotlight_target,
+    ) = {
         let app = state.read();
         #[cfg(not(target_arch = "wasm32"))]
         app.sync_automation();
+        let spotlight = app
+            .active_tutorial
+            .as_ref()
+            .filter(|_| !app.show_start_hub)
+            .and_then(|tut| tut.current_step_ref())
+            .and_then(|step| step.target_semantic_id.as_deref())
+            .and_then(|target_id| {
+                let tree = crate::automation::compute_ui_tree(
+                    &app,
+                    (0, 0),
+                    (app.viewport_size.0.max(1), app.viewport_size.1.max(1)),
+                    1.0,
+                );
+                tree.elements
+                    .into_iter()
+                    .find(|el| el.id == target_id && el.visible)
+                    .map(|el| (target_id.to_owned(), el.rect_physical))
+            });
         (
             app.theme,
             app.zen_mode,
@@ -479,6 +506,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             app.show_start_hub,
             app.active_tutorial.clone(),
             app.ui_zoom_percent,
+            spotlight,
         )
     };
 
@@ -562,16 +590,53 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 {
                     let step_num = tut.current_step + 1;
                     let total = tut.steps.len();
-                    let step_text = tut
-                        .steps
-                        .get(tut.current_step)
-                        .cloned()
+                    let active_step = tut.current_step_ref().cloned();
+                    let step_text = active_step
+                        .as_ref()
+                        .map(|s| {
+                            if s.title.is_empty() {
+                                s.narration.clone()
+                            } else {
+                                format!("{}: {}", s.title, s.narration)
+                            }
+                        })
                         .unwrap_or_default();
+                    let has_action = active_step.as_ref().is_some_and(|s| s.action.is_some());
                     let is_last = step_num >= total;
                     rsx! {
+                        if let Some((target_id, [rx, ry, rw, rh])) = spotlight_target {
+                            div {
+                                id: "tutorial.spotlight",
+                                class: "tutorial-spotlight-ring",
+                                "data-target": "{target_id}",
+                                style: "position: fixed; left: {rx}px; top: {ry}px; width: {rw}px; height: {rh}px; pointer-events: none; border: 2px solid #38bdf8; border-radius: 6px; box-sizing: border-box; z-index: 950;",
+                            }
+                        }
                         div { class: "tutorial-hud",
                             span { class: "start-hub-progress-badge", "{tut.title} · {step_num}/{total}" }
                             span { class: "tutorial-hud-text", "{step_text}" }
+                            if has_action {
+                                button {
+                                    id: "tutorial.show_me",
+                                    class: "secondary-btn",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "tutorial.show_me",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(
+                                            &calibr_axp::StudioAction::TutorialShowMe,
+                                        );
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Show Me"
+                                }
+                            }
                             button {
                                 id: "tutorial.advance",
                                 class: "primary-btn",

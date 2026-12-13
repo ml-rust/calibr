@@ -244,7 +244,9 @@ pub fn StartHub() -> Element {
                             div { class: "start-hub-tutorial-list",
                                 for tut in tutorials {
                                     {
-                                        let tut_id = tut.id;
+                                        let tut_id = tut.id.clone();
+                                        let tut_id_mount = tut_id.clone();
+                                        let tut_id_click = tut_id.clone();
                                         let total = tut.steps.len();
                                         let is_active = active_tutorial
                                             .as_ref()
@@ -260,12 +262,14 @@ pub fn StartHub() -> Element {
                                             && active.id == tut.id
                                         {
                                             active
-                                                .steps
-                                                .get(active.current_step)
-                                                .cloned()
+                                                .current_step_ref()
+                                                .map(|s| s.narration.clone())
                                                 .unwrap_or_default()
                                         } else {
-                                            tut.steps.first().cloned().unwrap_or_default()
+                                            tut.steps
+                                                .first()
+                                                .map(|s| s.narration.clone())
+                                                .unwrap_or_default()
                                         };
                                         rsx! {
                                             div {
@@ -288,7 +292,7 @@ pub fn StartHub() -> Element {
                                                             register_mounted_node(
                                                                 mounted_nodes,
                                                                 state,
-                                                                format!("hub.tutorial.{tut_id}"),
+                                                                format!("hub.tutorial.{tut_id_mount}"),
                                                                 evt.data(),
                                                             );
                                                         },
@@ -301,7 +305,7 @@ pub fn StartHub() -> Element {
                                                             } else {
                                                                 let _ = app.dispatch_human_action(
                                                                     &StudioAction::TutorialStart {
-                                                                        tutorial_id: tut_id.to_owned(),
+                                                                        tutorial_id: tut_id_click.clone(),
                                                                     },
                                                                 );
                                                             }

@@ -492,3 +492,61 @@ fn parse_by_feature_origin_edge_selectors_and_rejects_malformed()
     }
     Ok(())
 }
+
+#[test]
+fn bare_numbers_inherit_document_units_in_params_and_tuples()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cases = [("mm", 1.0_f64), ("cm", 10.0_f64), ("in", 25.4_f64)];
+    for (unit_label, scale_mm) in cases {
+        let src = format!(
+            "calibr 1\n\
+             units {unit_label}\n\
+             lifecycle in_work\n\
+             param base_w = 4\n\
+             param doubled = base_w * 2\n\
+             body 1 \"Plate\"\n\
+             feature 1 box \"Plate\" body=1 {{ width = doubled, depth = 3, height = 2, origin = (1, 2, 0) }}\n"
+        );
+        let doc = CstDocument::parse(&src)?;
+        let resolved = FamilyTable::from_document(&doc)?.resolve(&doc, None)?;
+        let op = parse_feature_op(doc.features()[0], &resolved.parameters)?;
+        match op {
+            FeatureOp::Extrude(ex) => {
+                assert!((ex.distance_mm - 2.0 * scale_mm).abs() < 1e-9);
+                assert_eq!(ex.target, FeatureTargetBody::Auto(BodyId(1)));
+                match ex.profile {
+                    ProfileSource::Rect {
+                        plane: SketchPlaneSpec::Custom { origin_mm, .. },
+                        width_mm,
+                        height_mm,
+                        ..
+                    } => {
+                        assert!((width_mm - 8.0 * scale_mm).abs() < 1e-9);
+                        assert!((height_mm - 3.0 * scale_mm).abs() < 1e-9);
+                        assert!((origin_mm[0] - scale_mm).abs() < 1e-9);
+                        assert!((origin_mm[1] - 2.0 * scale_mm).abs() < 1e-9);
+                        assert_eq!(origin_mm[2], 0.0);
+                    }
+                    other => return Err(format!("expected Rect profile, got {other:?}").into()),
+                }
+            }
+            other => return Err(format!("expected Extrude, got {other:?}").into()),
+        }
+    }
+
+    let missing_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Plate\"\n",
+        "feature 7 box \"MountPlate\" body=1 { width = 20, height = 5 }\n",
+    );
+    let doc = CstDocument::parse(missing_src)?;
+    let resolved = FamilyTable::from_document(&doc)?.resolve(&doc, None)?;
+    let err = parse_feature_op(doc.features()[0], &resolved.parameters)
+        .err()
+        .ok_or("expected missing depth error")?;
+    let msg = err.to_string();
+    assert!(msg.contains("7") && msg.contains("MountPlate") && msg.contains("depth"));
+    Ok(())
+}

@@ -475,7 +475,7 @@ impl BodyTouch {
             FeatureTargetBody::NewBody(bid) => {
                 self.writes.insert(bid);
             }
-            FeatureTargetBody::MergeInto(bid) => {
+            FeatureTargetBody::MergeInto(bid) | FeatureTargetBody::Auto(bid) => {
                 self.reads.insert(bid);
                 self.writes.insert(bid);
             }
@@ -1472,40 +1472,54 @@ fn eval_extrude_feature(
                 } else {
                     (norm_profile, ex.distance_mm, ex.symmetric)
                 }
+            } else if ex.cut && !ex.symmetric {
+                let target_bid = match ex.target {
+                    FeatureTargetBody::MergeInto(bid)
+                    | FeatureTargetBody::NewBody(bid)
+                    | FeatureTargetBody::Auto(bid) => bid,
+                };
+                if let Some((s_min, s_max)) = project_body_along_normal(
+                    ctx.slots.get(&target_bid),
+                    norm_profile.plane_origin,
+                    n_hat,
+                ) && s_max <= 1e-6
+                    && s_min < -1e-6
+                {
+                    let shifted = shift_profile_along_normal(&norm_profile, -ex.distance_mm)?;
+                    (shifted, ex.distance_mm, false)
+                } else {
+                    (norm_profile, ex.distance_mm, false)
+                }
             } else {
                 (norm_profile, ex.distance_mm, ex.symmetric)
             }
         }
         ExtrudeEndCondition::ThroughAll => {
             let target_bid = match ex.target {
-                FeatureTargetBody::MergeInto(bid) | FeatureTargetBody::NewBody(bid) => bid,
+                FeatureTargetBody::MergeInto(bid)
+                | FeatureTargetBody::NewBody(bid)
+                | FeatureTargetBody::Auto(bid) => bid,
             };
-            if let Some(base) = ctx.slots.get(&target_bid) {
-                let mut s_min = f64::INFINITY;
-                let mut s_max = f64::NEG_INFINITY;
-                for vid in base.solid.vertex_ids() {
-                    if let Some(v) = base.solid.model.vertices.get(vid) {
-                        let p = v.point;
-                        let s = (p[0] - norm_profile.plane_origin[0]) * n_hat[0]
-                            + (p[1] - norm_profile.plane_origin[1]) * n_hat[1]
-                            + (p[2] - norm_profile.plane_origin[2]) * n_hat[2];
-                        s_min = s_min.min(s);
-                        s_max = s_max.max(s);
+            if ctx.slots.contains_key(&target_bid) {
+                if let Some((s_min, s_max)) = project_body_along_normal(
+                    ctx.slots.get(&target_bid),
+                    norm_profile.plane_origin,
+                    n_hat,
+                ) {
+                    if ex.symmetric {
+                        let lo = s_min.min(0.0) - 1.0;
+                        let hi = s_max.max(0.0) + 1.0;
+                        let shifted = shift_profile_along_normal(&norm_profile, lo)?;
+                        (shifted, hi - lo, false)
+                    } else if s_max > 0.0 {
+                        (norm_profile, s_max + 1.0, false)
+                    } else {
+                        let lo = s_min - 1.0;
+                        let shifted = shift_profile_along_normal(&norm_profile, lo)?;
+                        (shifted, (-lo).max(1.0), false)
                     }
-                }
-                if !s_min.is_finite() || !s_max.is_finite() {
-                    (norm_profile, ex.distance_mm.max(1.0), ex.symmetric)
-                } else if ex.symmetric {
-                    let lo = s_min.min(0.0) - 1.0;
-                    let hi = s_max.max(0.0) + 1.0;
-                    let shifted = shift_profile_along_normal(&norm_profile, lo)?;
-                    (shifted, hi - lo, false)
-                } else if s_max > 0.0 {
-                    (norm_profile, s_max + 1.0, false)
                 } else {
-                    let lo = s_min - 1.0;
-                    let shifted = shift_profile_along_normal(&norm_profile, lo)?;
-                    (shifted, (-lo).max(1.0), false)
+                    (norm_profile, ex.distance_mm.max(1.0), ex.symmetric)
                 }
             } else {
                 if ex.distance_mm <= 0.0 {
@@ -1518,8 +1532,9 @@ fn eval_extrude_feature(
         }
         ExtrudeEndCondition::UpToFace(selector) => {
             let target_bid = match ex.target {
-                FeatureTargetBody::MergeInto(bid) => bid,
-                FeatureTargetBody::NewBody(bid) => bid,
+                FeatureTargetBody::MergeInto(bid)
+                | FeatureTargetBody::NewBody(bid)
+                | FeatureTargetBody::Auto(bid) => bid,
             };
             let base = ctx
                 .slots
@@ -1736,6 +1751,27 @@ fn eval_revolve_feature(
     )
 }
 
+fn project_body_along_normal(
+    slot: Option<&LiveBodySlot>,
+    origin: [f64; 3],
+    n_hat: [f64; 3],
+) -> Option<(f64, f64)> {
+    let base = slot?;
+    let mut s_min = f64::INFINITY;
+    let mut s_max = f64::NEG_INFINITY;
+    for vid in base.solid.vertex_ids() {
+        if let Some(v) = base.solid.model.vertices.get(vid) {
+            let p = v.point;
+            let s = (p[0] - origin[0]) * n_hat[0]
+                + (p[1] - origin[1]) * n_hat[1]
+                + (p[2] - origin[2]) * n_hat[2];
+            s_min = s_min.min(s);
+            s_max = s_max.max(s);
+        }
+    }
+    (s_min.is_finite() && s_max.is_finite()).then_some((s_min, s_max))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_generative_target(
     target: FeatureTargetBody,
@@ -1754,6 +1790,11 @@ fn apply_generative_target(
                     "cut feature {fid} cannot target NewBody({bid})"
                 )));
             }
+            if slots.contains_key(&bid) {
+                return Err(FeatureError::InvalidParameter(format!(
+                    "feature {fid} explicitly sets `merge=false`/`mode=new` on occupied body {bid}; set `merge=true` (or omit `merge`) to union into body {bid}, or target a distinct `body=<next>`"
+                )));
+            }
             Ok(EvalOutput {
                 updated_bodies: vec![UpdatedBody {
                     id: bid,
@@ -1766,7 +1807,7 @@ fn apply_generative_target(
                 ..EvalOutput::empty(fid)
             })
         }
-        FeatureTargetBody::MergeInto(bid) => {
+        FeatureTargetBody::MergeInto(bid) | FeatureTargetBody::Auto(bid) => {
             let Some(base) = slots.get(&bid) else {
                 if cut {
                     return Err(FeatureError::MissingBody(bid));
@@ -3217,7 +3258,8 @@ fn is_merging_into_other(
 ) -> bool {
     matches!(
         target,
-        FeatureTargetBody::MergeInto(bid) if bid != source_body && slots.contains_key(&bid)
+        FeatureTargetBody::MergeInto(bid) | FeatureTargetBody::Auto(bid)
+            if bid != source_body && slots.contains_key(&bid)
     )
 }
 
@@ -3419,7 +3461,9 @@ fn finalize_pattern_target(
                 ..EvalOutput::empty(spec.fid)
             })
         }
-        FeatureTargetBody::NewBody(primary_bid) | FeatureTargetBody::MergeInto(primary_bid) => {
+        FeatureTargetBody::NewBody(primary_bid)
+        | FeatureTargetBody::MergeInto(primary_bid)
+        | FeatureTargetBody::Auto(primary_bid) => {
             if pat.solids.len() == 1 && !pat.merged_histories.is_empty() {
                 let mut next_hist = slots
                     .get(&spec.source_body)

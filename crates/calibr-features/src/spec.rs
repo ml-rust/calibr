@@ -5,8 +5,8 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cadr::brep::{EntityKind, LocalRole, OriginFeature, PersistentRef, Profile2d};
 use calibr_model::{
-    BodyId, Dimension, EntityAnchor, EntityKindDto, FeatureDecl, FeatureId, ParameterTable, Unit,
-    to_unit,
+    BodyId, Dimension, EntityAnchor, EntityKindDto, FeatureDecl, FeatureId, ParameterTable,
+    Quantity, Unit, to_unit,
 };
 use calibr_sketch::{Sketch2d, SketchPlane, extract_profiles};
 use serde::{Deserialize, Serialize};
@@ -32,10 +32,12 @@ pub enum BodyRole {
 /// Body destination policy for generative or patterned features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FeatureTargetBody {
-    /// Creates or assigns the generated solid as body `BodyId`.
+    /// Creates or assigns the generated solid as body `BodyId` (refuses overwriting an existing body).
     NewBody(BodyId),
     /// Performs a union or cut into existing solid body `BodyId`.
     MergeInto(BodyId),
+    /// Unions with `BodyId` when it already exists, or creates `BodyId` when absent.
+    Auto(BodyId),
 }
 
 /// Supporting 3D plane specification for inline sketch profiles.
@@ -1682,7 +1684,7 @@ pub fn parse_feature_op(
         "mirror" => {
             let source_body =
                 opt_body_id(decl, &["source", "source_body"])?.unwrap_or(default_body);
-            let merge = opt_bool(decl, "merge")?.unwrap_or(true);
+            let merge = target_merge_preference(decl)?.unwrap_or(true);
             let keep_original = opt_bool(decl, "keep_original")?.unwrap_or(true);
             let plane_origin_mm =
                 opt_len_vec3(decl, params, &["plane_origin", "origin"])?.unwrap_or([0.0, 0.0, 0.0]);
@@ -4215,7 +4217,7 @@ fn parse_pattern_common(
     let separate_bodies = opt_bool(decl, "separate_bodies")?.unwrap_or(false);
     let subtract = opt_bool(decl, "subtract")?.unwrap_or(false);
     let consume_source = opt_bool(decl, "consume_source")?.unwrap_or(false);
-    let merge = is_merge_mode(decl)? || subtract;
+    let merge = target_merge_preference(decl)?.unwrap_or(false) || subtract;
     let target = match opt_body_id(decl, &["target", "target_body"])? {
         Some(tid) if merge || tid != source_body => FeatureTargetBody::MergeInto(tid),
         Some(tid) => FeatureTargetBody::NewBody(tid),
@@ -4235,11 +4237,13 @@ fn resolve_generative_target(
     default_body: BodyId,
     cut: bool,
 ) -> Result<FeatureTargetBody, FeatureError> {
-    let merge = cut || is_merge_mode(decl)?;
-    Ok(if merge {
-        FeatureTargetBody::MergeInto(default_body)
-    } else {
-        FeatureTargetBody::NewBody(default_body)
+    if cut {
+        return Ok(FeatureTargetBody::MergeInto(default_body));
+    }
+    Ok(match target_merge_preference(decl)? {
+        Some(true) => FeatureTargetBody::MergeInto(default_body),
+        Some(false) => FeatureTargetBody::NewBody(default_body),
+        None => FeatureTargetBody::Auto(default_body),
     })
 }
 
@@ -4747,30 +4751,31 @@ fn parse_opt_u32(tok: Option<&str>, default: u32, ctx: &str) -> Result<u32, Feat
     }
 }
 
-fn is_merge_mode(decl: &FeatureDecl) -> Result<bool, FeatureError> {
+fn target_merge_preference(decl: &FeatureDecl) -> Result<Option<bool>, FeatureError> {
     if let Some(m) = opt_bool(decl, "merge")? {
-        return Ok(m);
+        return Ok(Some(m));
     }
     if let Some(mode) = opt_string(decl, "mode") {
         match mode.trim().to_ascii_lowercase().as_str() {
-            "merge" | "add" | "union" | "cut" => return Ok(true),
-            "new" | "new_body" => return Ok(false),
+            "merge" | "add" | "union" | "cut" => return Ok(Some(true)),
+            "new" | "new_body" => return Ok(Some(false)),
             other => {
                 return Err(FeatureError::InvalidParameter(format!(
-                    "unknown target mode `{other}` in feature {}",
-                    decl.id
+                    "feature {} `{}` has unknown target mode `{other}`; expected `merge`, `add`, `union`, `cut`, `new`, or `new_body`",
+                    decl.id, decl.name
                 )));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn missing_param(decl: &FeatureDecl, label: &str, keys: &[&str]) -> FeatureError {
     FeatureError::InvalidParameter(format!(
-        "feature {} `{}` missing required {label} `{}`",
+        "feature {} `{}` (kind `{}`) missing required {label} parameter `{}`",
         decl.id,
         decl.name,
+        decl.kind,
         keys.join("`|`")
     ))
 }
@@ -4868,7 +4873,13 @@ fn opt_len(
 ) -> Result<Option<f64>, FeatureError> {
     for k in keys {
         if let Some(raw) = decl.params.get(*k) {
-            return Ok(Some(eval_len_expr(strip_quotes(raw.trim()), params)?));
+            let val = eval_len_expr(strip_quotes(raw.trim()), params).map_err(|err| {
+                FeatureError::InvalidParameter(format!(
+                    "feature {} `{}` invalid length `{raw}` for `{k}`: {err}",
+                    decl.id, decl.name
+                ))
+            })?;
+            return Ok(Some(val));
         }
     }
     Ok(None)
@@ -5048,8 +5059,9 @@ fn req_dir_vec3(
 
 fn eval_len_expr(expr_text: &str, params: &ParameterTable) -> Result<f64, FeatureError> {
     let qty = params.eval_expr(expr_text)?;
-    if qty.dim == Dimension::DIMENSIONLESS && qty.value == 0.0 {
-        return Ok(0.0);
+    if qty.dim == Dimension::DIMENSIONLESS {
+        let with_default = Quantity::from_unit(qty.value, params.default_unit())?;
+        return Ok(to_unit(with_default, Unit::Mm)?);
     }
     Ok(to_unit(qty, Unit::Mm)?)
 }
@@ -5066,7 +5078,7 @@ fn parse_len_vec2_str(raw: &str, params: &ParameterTable) -> Result<[f64; 2], Fe
     let parts = parse_bracket_items(raw);
     if parts.len() != 2 {
         return Err(FeatureError::InvalidParameter(format!(
-            "expected 2D length vector `[u, v]`, got `{raw}`"
+            "expected 2D length vector `(u, v)` or `[u, v]` (for example `(10, 20)`), got `{raw}`"
         )));
     }
     Ok([
@@ -5079,7 +5091,7 @@ fn parse_len_vec3_str(raw: &str, params: &ParameterTable) -> Result<[f64; 3], Fe
     let parts = parse_bracket_items(raw);
     if parts.len() != 3 {
         return Err(FeatureError::InvalidParameter(format!(
-            "expected 3D length vector `[x, y, z]`, got `{raw}`"
+            "expected 3D length vector `(x, y, z)` or `[x, y, z]` (for example `(0, 0, 0)`), got `{raw}`"
         )));
     }
     Ok([
@@ -5103,7 +5115,7 @@ fn parse_dir_vec3_str(raw: &str, params: &ParameterTable) -> Result<[f64; 3], Fe
     let parts = parse_bracket_items(raw);
     if parts.len() != 3 {
         return Err(FeatureError::InvalidParameter(format!(
-            "expected 3D direction vector `[dx, dy, dz]`, got `{raw}`"
+            "expected 3D direction vector `(dx, dy, dz)`, `[dx, dy, dz]`, or axis name (`+x`/`-x`/`+y`/`-y`/`+z`/`-z`), got `{raw}`"
         )));
     }
     let mut out = [0.0_f64; 3];

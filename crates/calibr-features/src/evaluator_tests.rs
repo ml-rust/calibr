@@ -687,3 +687,73 @@ fn group_union_on_flush_coaxial_bracket_and_disjoint_bolts_succeeds()
     );
     Ok(())
 }
+
+#[test]
+fn blind_cut_on_xz_plane_cuts_into_body_without_symmetric_flag()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Block\"\n",
+        "feature 1 box \"Base\" body=1 { origin = (0, 0, 0), width = 60, depth = 40, height = 30 }\n",
+        "feature 2 cut \"Slot\" body=1 deps=1 { plane = \"xz\", origin_uv = (20, 10), width = 20, height = 20, distance = 15 }\n",
+    );
+    let doc = CstDocument::parse(src)?;
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    let body = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+    body.solid.validate()?;
+    // Base = 60*40*30 = 72_000 mm^3; blind cut of 20*20*15 = 6_000 mm^3 -> 66_000 mm^3.
+    let expected = 72_000.0 - 6_000.0;
+    assert!(
+        (body.mass.volume - expected).abs() < 1e-3,
+        "expected volume {expected}, got {}",
+        body.mass.volume
+    );
+    Ok(())
+}
+
+#[test]
+fn additive_boxes_on_same_body_auto_union_while_explicit_new_errors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let union_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Combined\"\n",
+        "feature 1 box \"Base\" body=1 { origin = (0, 0, 0), width = 40, depth = 20, height = 10 }\n",
+        "feature 2 box \"Boss\" body=1 deps=1 { origin = (10, 0, 10), width = 20, depth = 20, height = 15 }\n",
+    );
+    let doc = CstDocument::parse(union_src)?;
+    let eval = evaluate_document(&doc, None, &BTreeMap::new(), &EvaluatorConfig::default())?;
+    assert_eq!(eval.bodies.len(), 1);
+    let body = eval.bodies.get(&BodyId(1)).ok_or("missing body 1")?;
+    body.solid.validate()?;
+    let expected = 40.0 * 20.0 * 10.0 + 20.0 * 20.0 * 15.0;
+    assert!(
+        (body.mass.volume - expected).abs() < 1e-3,
+        "expected combined volume {expected}, got {}",
+        body.mass.volume
+    );
+
+    let err_src = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"Combined\"\n",
+        "feature 1 box \"Base\" body=1 { origin = (0, 0, 0), width = 40, depth = 20, height = 10 }\n",
+        "feature 2 box \"Conflict\" body=1 deps=1 { origin = (10, 0, 10), width = 20, depth = 20, height = 15, merge = false }\n",
+    );
+    let err_doc = CstDocument::parse(err_src)?;
+    let err = evaluate_document(
+        &err_doc,
+        None,
+        &BTreeMap::new(),
+        &EvaluatorConfig::default(),
+    )
+    .err()
+    .ok_or("expected error when merge=false targets occupied body 1")?;
+    let msg = err.to_string();
+    assert!(msg.contains("body 1") && msg.contains("merge=true"));
+    Ok(())
+}

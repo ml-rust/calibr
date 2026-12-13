@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cadr::brep::{
-    BrepError, BrepModel, Curve, FaceId, SolidId, Surface, TessellationConfig, TessellationLod,
-    TriangleBvh, tessellate_solid,
+    BrepError, BrepModel, Curve, EdgeId, FaceId, SolidId, Surface, TessellationConfig,
+    TessellationLod, VertexId, tessellate_solid,
 };
 use cadr::predicates::{Orientation, incircle, insphere, orient2d, orient3d, orient3d_exact_sign};
 use calibr_model::{
@@ -78,6 +78,14 @@ pub struct TetMesh {
     pub order: ElementOrder,
     /// Mesh node indices (corners and boundary midsides) lying on each B-Rep [`FaceId`].
     pub boundary_face_nodes: BTreeMap<FaceId, BTreeSet<usize>>,
+    /// Outward-oriented boundary corner triangles `[n0, n1, n2]` per B-Rep [`FaceId`].
+    pub boundary_face_tris: BTreeMap<FaceId, Vec<[usize; 3]>>,
+    /// Mesh node indices (corners and `Tet10` midsides) lying on each B-Rep [`EdgeId`].
+    pub boundary_edge_nodes: BTreeMap<EdgeId, BTreeSet<usize>>,
+    /// Discretized boundary corner edge segments `[n0, n1]` per B-Rep [`EdgeId`].
+    pub boundary_edge_segs: BTreeMap<EdgeId, Vec<[usize; 2]>>,
+    /// Mesh node index for each B-Rep [`VertexId`].
+    pub vertex_nodes: BTreeMap<VertexId, usize>,
     /// Named node sets (such as `x_min`, `x_max`, `y_min`, `y_max`, `z_min`, `z_max`).
     pub named_sets: BTreeMap<String, BTreeSet<usize>>,
 }
@@ -235,6 +243,12 @@ impl TetMesh {
 
     /// Returns all outward-oriented boundary triangles belonging to B-Rep `face`.
     pub fn boundary_triangles_for_face(&self, face: FaceId) -> Vec<[usize; 3]> {
+        if let Some(tris) = self.boundary_face_tris.get(&face) {
+            return tris.clone();
+        }
+        if !self.boundary_face_tris.is_empty() {
+            return Vec::new();
+        }
         let Some(nodes) = self.boundary_face_nodes.get(&face) else {
             return Vec::new();
         };
@@ -544,6 +558,10 @@ pub fn generate_tet_mesh_from_box(
         elements,
         order,
         boundary_face_nodes: BTreeMap::new(),
+        boundary_face_tris: BTreeMap::new(),
+        boundary_edge_nodes: BTreeMap::new(),
+        boundary_edge_segs: BTreeMap::new(),
+        vertex_nodes: BTreeMap::new(),
         named_sets,
     };
 
@@ -558,19 +576,26 @@ pub fn generate_tet_mesh_from_box(
 }
 
 /// Generates a watertight conforming `Tet4` or `Tet10` volumetric mesh from a closed manifold
-/// B-Rep `solid`, preserving [`FaceId`] boundary sets and projecting `Tet10Curved` midsides.
+/// B-Rep `solid`, preserving [`FaceId`], [`EdgeId`], and [`VertexId`] provenance and projecting
+/// `Tet10Curved` midsides.
 pub fn generate_tet_mesh_from_solid(
     model: &BrepModel,
     solid: SolidId,
     target_edge_mm: f64,
     order: ElementOrder,
 ) -> Result<TetMesh, SimError> {
-    if !target_edge_mm.is_finite() || target_edge_mm <= 0.0 {
-        return Err(SimError::InvalidParameter(format!(
-            "target_edge_mm must be finite and positive, got {target_edge_mm}"
-        )));
-    }
+    let sizing = MeshSizingField::uniform(target_edge_mm)?;
+    let (mesh, _) = generate_tet_mesh_from_solid_with_sizing(model, solid, order, &sizing, None)?;
+    Ok(mesh)
+}
 
+pub(crate) fn generate_tet_mesh_from_solid_with_sizing(
+    model: &BrepModel,
+    solid: SolidId,
+    order: ElementOrder,
+    sizing: &MeshSizingField,
+    imprint_stage: Option<graded::ImprintStage>,
+) -> Result<(TetMesh, AnalysisImprintMap), SimError> {
     let trace = std::env::var_os("CALIBR_SIM_TRACE").is_some();
     let mut t_step = trace.then(std::time::Instant::now);
 
@@ -593,10 +618,14 @@ pub fn generate_tet_mesh_from_solid(
         *t = std::time::Instant::now();
     }
 
+    let has_brep_imprint = imprint_stage
+        .as_ref()
+        .is_some_and(|s| s.region_used_brep_imprint.values().any(|&u| u));
+    let chord_factor = if has_brep_imprint { 0.015 } else { 0.03 };
     let tess_cfg = TessellationConfig {
-        chordal_tolerance: (0.03 * target_edge_mm).clamp(1e-3, 6.0),
+        chordal_tolerance: (chord_factor * sizing.h_min()).clamp(1e-3, 6.0),
         angular_tolerance: std::f64::consts::FRAC_PI_4,
-        max_edge_length: Some(target_edge_mm),
+        max_edge_length: Some(sizing.h_global),
         min_edge_subdivisions: 1,
     };
     let tess = tessellate_solid(model, solid, TessellationLod::Custom(tess_cfg))?;
@@ -612,6 +641,13 @@ pub fn generate_tet_mesh_from_solid(
         .into_iter()
         .zip(tess.triangle_faces)
         .collect();
+    let mut edge_chains: BTreeMap<EdgeId, Vec<usize>> = tess
+        .edges
+        .into_iter()
+        .map(|e| (e.edge, e.vertex_indices))
+        .collect();
+    let orig_vertices = tess.vertices;
+
     if let Some(t) = t_step.as_mut() {
         eprintln!(
             "[mesher] tessellate_solid: pts={}, surf_tris={} in {} ms",
@@ -622,11 +658,36 @@ pub fn generate_tet_mesh_from_solid(
         *t = std::time::Instant::now();
     }
 
-    // Refine large planar face interior triangles before 3D tetrahedralization.
-    refine_planar_surface_triangles(model, &mut pts, &mut surf_tris, target_edge_mm)?;
+    let fallback_footprints: Vec<(Vec<FaceId>, &LocalizedRegionSpec)> = imprint_stage
+        .as_ref()
+        .map(|stage| {
+            stage
+                .fallback_regions
+                .iter()
+                .filter_map(|&idx| {
+                    let reg = stage.regions.get(idx)?;
+                    let subfids = stage
+                        .host_face_subfaces
+                        .get(&reg.host_face())
+                        .cloned()
+                        .unwrap_or_else(|| vec![reg.host_face()]);
+                    Some((subfids, reg))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    graded::refine_surface_triangles_graded(
+        model,
+        &mut pts,
+        &mut surf_tris,
+        &mut edge_chains,
+        sizing,
+        &fallback_footprints,
+    )?;
     if let Some(t) = t_step.as_mut() {
         eprintln!(
-            "[mesher] refine_planar_surface_triangles: pts={}, surf_tris={} in {} ms",
+            "[mesher] refine_surface_triangles_graded: pts={}, surf_tris={} in {} ms",
             pts.len(),
             surf_tris.len(),
             t.elapsed().as_millis()
@@ -634,17 +695,17 @@ pub fn generate_tet_mesh_from_solid(
         *t = std::time::Instant::now();
     }
 
-    let interior_pts = generate_interior_points(&pts, &surf_tris, target_edge_mm);
+    let interior_pts = graded::generate_interior_points_graded(&pts, &surf_tris, sizing);
     if let Some(t) = t_step.as_mut() {
         eprintln!(
-            "[mesher] generate_interior_points: interior_pts={} in {} ms",
+            "[mesher] generate_interior_points_graded: interior_pts={} in {} ms",
             interior_pts.len(),
             t.elapsed().as_millis()
         );
         *t = std::time::Instant::now();
     }
 
-    let mut del = Delaunay3d::new(pts.clone(), &surf_tris)?;
+    let mut del = Delaunay3d::new(pts.clone(), &surf_tris, edge_chains)?;
     for v in 0..pts.len() {
         del.insert_point(v)?;
     }
@@ -693,7 +754,8 @@ pub fn generate_tet_mesh_from_solid(
     }
 
     // Extract strictly interior tets inside the closed surface membrane using solid-angle winding.
-    let (raw_nodes, raw_tets, raw_surf_tris) = del.extract_interior_mesh()?;
+    let (raw_nodes, raw_tets, raw_surf_tris, compact_edge_chains, old_to_new) =
+        del.extract_interior_mesh()?;
     if raw_tets.is_empty() {
         return Err(SimError::MeshQuality(
             "3D tetrahedralization recovered zero interior elements".to_string(),
@@ -703,7 +765,7 @@ pub fn generate_tet_mesh_from_solid(
     let (nodes, elements, edge_mids) = match order {
         ElementOrder::Tet4 => (
             raw_nodes,
-            raw_tets.into_iter().map(|t| t.to_vec()).collect(),
+            raw_tets.iter().map(|t| t.to_vec()).collect(),
             BTreeMap::new(),
         ),
         ElementOrder::Tet10Straight => {
@@ -725,8 +787,48 @@ pub fn generate_tet_mesh_from_solid(
         );
     }
 
+    // Compute exact outward triangle orientation from owning interior tetrahedra.
+    let mut face_counts: BTreeMap<[usize; 3], (usize, [usize; 3], usize)> = BTreeMap::new();
+    for elem in &raw_tets {
+        let faces = [
+            ([elem[0], elem[2], elem[1]], elem[3]),
+            ([elem[0], elem[1], elem[3]], elem[2]),
+            ([elem[1], elem[2], elem[3]], elem[0]),
+            ([elem[2], elem[0], elem[3]], elem[1]),
+        ];
+        for (tri, opp) in faces {
+            let key = sorted_tri_key(tri[0], tri[1], tri[2]);
+            face_counts
+                .entry(key)
+                .and_modify(|e| e.0 += 1)
+                .or_insert((1, tri, opp));
+        }
+    }
+
     let mut boundary_face_nodes: BTreeMap<FaceId, BTreeSet<usize>> = BTreeMap::new();
+    let mut boundary_face_tris: BTreeMap<FaceId, Vec<[usize; 3]>> = BTreeMap::new();
     for (tri, fid) in &raw_surf_tris {
+        let key = sorted_tri_key(tri[0], tri[1], tri[2]);
+        let outward_tri = if let Some(&(count, t, opp)) = face_counts.get(&key)
+            && count == 1
+        {
+            let p0 = nodes[t[0]];
+            let p1 = nodes[t[1]];
+            let p2 = nodes[t[2]];
+            let p_opp = nodes[opp];
+            if dot3(cross3(sub3(p1, p0), sub3(p2, p0)), sub3(p_opp, p0)) > 0.0 {
+                [t[0], t[2], t[1]]
+            } else {
+                t
+            }
+        } else {
+            *tri
+        };
+        boundary_face_tris
+            .entry(*fid)
+            .or_default()
+            .push(outward_tri);
+
         let entry = boundary_face_nodes.entry(*fid).or_default();
         for &vi in tri {
             entry.insert(vi);
@@ -743,11 +845,44 @@ pub fn generate_tet_mesh_from_solid(
         }
     }
 
+    let mut boundary_edge_nodes: BTreeMap<EdgeId, BTreeSet<usize>> = BTreeMap::new();
+    let mut boundary_edge_segs: BTreeMap<EdgeId, Vec<[usize; 2]>> = BTreeMap::new();
+    for (eid, chain) in compact_edge_chains {
+        let mut segs = Vec::with_capacity(chain.len().saturating_sub(1));
+        let mut enodes = BTreeSet::new();
+        for &vi in &chain {
+            enodes.insert(vi);
+        }
+        for w in chain.windows(2) {
+            segs.push([w[0], w[1]]);
+            if matches!(
+                order,
+                ElementOrder::Tet10Straight | ElementOrder::Tet10Curved
+            ) && let Some(&mid) = edge_mids.get(&sorted_edge_key(w[0], w[1]))
+            {
+                enodes.insert(mid);
+            }
+        }
+        boundary_edge_segs.insert(eid, segs);
+        boundary_edge_nodes.insert(eid, enodes);
+    }
+
+    let mut vertex_nodes: BTreeMap<VertexId, usize> = BTreeMap::new();
+    for (vid, old_idx) in orig_vertices {
+        if let Some(&new_idx) = old_to_new.get(&old_idx) {
+            vertex_nodes.insert(vid, new_idx);
+        }
+    }
+
     let mesh = TetMesh {
         nodes,
         elements,
         order,
         boundary_face_nodes,
+        boundary_face_tris,
+        boundary_edge_nodes,
+        boundary_edge_segs,
+        vertex_nodes,
         named_sets: BTreeMap::new(),
     };
 
@@ -758,7 +893,26 @@ pub fn generate_tet_mesh_from_solid(
             report.inverted_elements, report.min_volume_mm3, report.min_gauss_det_j
         )));
     }
-    Ok(mesh)
+
+    let imprint_map = match imprint_stage {
+        Some(stage) => graded::finalize_imprint_map(model, stage, &mesh, &edge_mids),
+        None => {
+            let mut host_face_subfaces = BTreeMap::new();
+            let mut face_surfaces = BTreeMap::new();
+            for &fid in mesh.boundary_face_tris.keys() {
+                host_face_subfaces.insert(fid, vec![fid]);
+                if let Some(face) = model.faces.get(fid) {
+                    face_surfaces.insert(fid, (face.surface.clone(), face.sense));
+                }
+            }
+            AnalysisImprintMap {
+                host_face_subfaces,
+                face_surfaces,
+                ..AnalysisImprintMap::default()
+            }
+        }
+    };
+    Ok((mesh, imprint_map))
 }
 
 pub(crate) fn sorted_edge_key(a: usize, b: usize) -> (usize, usize) {
@@ -1076,176 +1230,6 @@ fn project_and_untangle_curved_midsides(
     Ok(())
 }
 
-fn refine_planar_surface_triangles(
-    model: &BrepModel,
-    pts: &mut Vec<[f64; 3]>,
-    surf_tris: &mut Vec<([usize; 3], FaceId)>,
-    target_edge_mm: f64,
-) -> Result<(), SimError> {
-    let mut by_face: BTreeMap<FaceId, Vec<[usize; 3]>> = BTreeMap::new();
-    for &(tri, fid) in surf_tris.iter() {
-        by_face.entry(fid).or_default().push(tri);
-    }
-
-    let mut refined_tris = Vec::with_capacity(surf_tris.len() * 2);
-    for (fid, mut tris) in by_face {
-        let Some(face) = model.faces.get(fid) else {
-            return Err(SimError::Brep(BrepError::InvalidEntityId(format!(
-                "missing face {fid:?}"
-            ))));
-        };
-        if let Surface::Plane {
-            origin,
-            u_axis,
-            v_axis,
-            ..
-        } = face.surface
-        {
-            let face_normal = face.face_normal_at(0.0, 0.0);
-            let n_len = norm3(face_normal);
-            let n_unit = if n_len > 0.0 {
-                scale3(face_normal, n_len.recip())
-            } else {
-                [0.0, 0.0, 0.0]
-            };
-            let project_onto_plane = |p: [f64; 3]| -> [f64; 3] {
-                if n_len > 0.0 {
-                    sub3(p, scale3(n_unit, dot3(sub3(p, origin), n_unit)))
-                } else {
-                    p
-                }
-            };
-            for tri in &mut tris {
-                *tri = orient_planar_tri(pts, face_normal, *tri);
-            }
-
-            let proj_2d = |p: [f64; 3]| -> [f64; 2] {
-                let d = sub3(p, origin);
-                [dot3(d, u_axis), dot3(d, v_axis)]
-            };
-
-            let max_allowed = 1.35 * target_edge_mm;
-            for _pass in 0..6 {
-                lawson_flip_planar(pts, &mut tris, proj_2d)?;
-
-                let mut edge_to_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-                for (ti, tri) in tris.iter().enumerate() {
-                    for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                        edge_to_tris
-                            .entry(sorted_edge_key(a, b))
-                            .or_default()
-                            .push(ti);
-                    }
-                }
-
-                let mut long_interior_edges: Vec<(f64, usize, usize, usize, usize)> = Vec::new();
-                for ((a, b), inc) in &edge_to_tris {
-                    if inc.len() == 2 {
-                        let len = norm3(sub3(pts[*b], pts[*a]));
-                        if len > max_allowed {
-                            long_interior_edges.push((len, *a, *b, inc[0], inc[1]));
-                        }
-                    }
-                }
-                long_interior_edges.sort_by(|lhs, rhs| rhs.0.total_cmp(&lhs.0));
-
-                let mut touched = vec![false; tris.len()];
-                let mut replacements: Vec<([usize; 3], bool)> =
-                    tris.iter().map(|&t| (t, true)).collect();
-                let mut did_split = false;
-
-                for (_, a, b, t0, t1) in long_interior_edges {
-                    if touched[t0] || touched[t1] {
-                        continue;
-                    }
-                    let c0 = third_vertex(tris[t0], a, b);
-                    let c1 = third_vertex(tris[t1], a, b);
-                    let (Some(opp0), Some(opp1)) = (c0, c1) else {
-                        continue;
-                    };
-                    let pa = pts[a];
-                    let pb = pts[b];
-                    let mid = project_onto_plane([
-                        0.5 * (pa[0] + pb[0]),
-                        0.5 * (pa[1] + pb[1]),
-                        0.5 * (pa[2] + pb[2]),
-                    ]);
-                    let m_idx = pts.len();
-                    pts.push(mid);
-                    touched[t0] = true;
-                    touched[t1] = true;
-                    replacements[t0].1 = false;
-                    replacements[t1].1 = false;
-
-                    for new_t in [
-                        orient_planar_tri(pts, face_normal, [a, m_idx, opp0]),
-                        orient_planar_tri(pts, face_normal, [m_idx, b, opp0]),
-                        orient_planar_tri(pts, face_normal, [b, m_idx, opp1]),
-                        orient_planar_tri(pts, face_normal, [m_idx, a, opp1]),
-                    ] {
-                        replacements.push((new_t, true));
-                    }
-                    did_split = true;
-                }
-
-                if !did_split {
-                    // Check for oversized triangles bounded purely by shorter edges; insert centroids.
-                    for ti in 0..tris.len() {
-                        if touched[ti] {
-                            continue;
-                        }
-                        let [i0, i1, i2] = tris[ti];
-                        let p0 = pts[i0];
-                        let p1 = pts[i1];
-                        let p2 = pts[i2];
-                        let area = 0.5 * norm3(cross3(sub3(p1, p0), sub3(p2, p0)));
-                        let area_thresh = 0.75 * target_edge_mm * target_edge_mm;
-                        let e01 = norm3(sub3(p1, p0));
-                        let e12 = norm3(sub3(p2, p1));
-                        let e20 = norm3(sub3(p0, p2));
-                        let h_min = 2.0 * area / e01.max(e12).max(e20).max(1e-12);
-                        if area > area_thresh && h_min > 0.35 * target_edge_mm {
-                            let c_pt = project_onto_plane([
-                                (p0[0] + p1[0] + p2[0]) / 3.0,
-                                (p0[1] + p1[1] + p2[1]) / 3.0,
-                                (p0[2] + p1[2] + p2[2]) / 3.0,
-                            ]);
-                            let c_idx = pts.len();
-                            pts.push(c_pt);
-                            touched[ti] = true;
-                            replacements[ti].1 = false;
-                            replacements.push(([i0, i1, c_idx], true));
-                            replacements.push(([i1, i2, c_idx], true));
-                            replacements.push(([i2, i0, c_idx], true));
-                            did_split = true;
-                        }
-                    }
-                }
-
-                tris = replacements
-                    .into_iter()
-                    .filter_map(|(t, keep)| keep.then_some(t))
-                    .collect();
-
-                if !did_split {
-                    break;
-                }
-            }
-            lawson_flip_planar(pts, &mut tris, proj_2d)?;
-            for tri in &mut tris {
-                *tri = orient_planar_tri(pts, face_normal, *tri);
-            }
-        }
-
-        for tri in tris {
-            refined_tris.push((tri, fid));
-        }
-    }
-
-    *surf_tris = refined_tris;
-    Ok(())
-}
-
 fn orient_planar_tri(pts: &[[f64; 3]], normal: [f64; 3], mut tri: [usize; 3]) -> [usize; 3] {
     let n = cross3(
         sub3(pts[tri[1]], pts[tri[0]]),
@@ -1365,93 +1349,6 @@ fn lawson_flip_planar(
     Ok(())
 }
 
-fn generate_interior_points(
-    pts: &[[f64; 3]],
-    surf_tris: &[([usize; 3], FaceId)],
-    target_edge_mm: f64,
-) -> Vec<[f64; 3]> {
-    let (mut bmin, mut bmax) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for &p in pts {
-        for d in 0..3 {
-            bmin[d] = bmin[d].min(p[d]);
-            bmax[d] = bmax[d].max(p[d]);
-        }
-    }
-    let dx = (bmax[0] - bmin[0]).max(1e-6);
-    let dy = (bmax[1] - bmin[1]).max(1e-6);
-    let dz = (bmax[2] - bmin[2]).max(1e-6);
-
-    const MAX_AXIS_DIVS: f64 = 128.0;
-    const MAX_INTERIOR_GRID_BUDGET: f64 = 65_536.0;
-
-    let mut nx_f = (dx / target_edge_mm).round().clamp(1.0, MAX_AXIS_DIVS);
-    let mut ny_f = (dy / target_edge_mm).round().clamp(1.0, MAX_AXIS_DIVS);
-    let mut nz_f = (dz / target_edge_mm).round().clamp(1.0, MAX_AXIS_DIVS);
-    let total_cells = nx_f * ny_f * nz_f;
-    if total_cells > MAX_INTERIOR_GRID_BUDGET {
-        let scale = (MAX_INTERIOR_GRID_BUDGET / total_cells).cbrt();
-        nx_f = (nx_f * scale).floor().clamp(1.0, MAX_AXIS_DIVS);
-        ny_f = (ny_f * scale).floor().clamp(1.0, MAX_AXIS_DIVS);
-        nz_f = (nz_f * scale).floor().clamp(1.0, MAX_AXIS_DIVS);
-    }
-    let nx = nx_f as usize;
-    let ny = ny_f as usize;
-    let nz = nz_f as usize;
-    if nx <= 1 || ny <= 1 || nz <= 1 {
-        return Vec::new();
-    }
-
-    let min_clearance_sq = (0.32 * target_edge_mm) * (0.32 * target_edge_mm);
-    let raw_tris: Vec<[usize; 3]> = surf_tris.iter().map(|&(tri, _)| tri).collect();
-    let bvh = TriangleBvh::from_mesh(pts, &raw_tris);
-
-    let eval_grid_point = |iz: usize, iy: usize, ix: usize| -> Option<[f64; 3]> {
-        let z = bmin[2] + dz * (iz as f64) / (nz as f64);
-        let y = bmin[1] + dy * (iy as f64) / (ny as f64);
-        let x = bmin[0] + dx * (ix as f64) / (nx as f64);
-        let p = [x, y, z];
-
-        let too_close = bvh
-            .point_distance_sq(p)
-            .is_some_and(|hit| hit.distance_sq < min_clearance_sq);
-        (!too_close && winding_number(p, pts, surf_tris) > 0.5).then_some(p)
-    };
-
-    #[cfg(feature = "rayon")]
-    {
-        use rayon::prelude::*;
-        let cz = nz - 1;
-        let cy = ny - 1;
-        let cx = nx - 1;
-        let stride_z = cy * cx;
-        let total = cz * stride_z;
-        (0..total)
-            .into_par_iter()
-            .filter_map(|flat_idx| {
-                let iz = 1 + flat_idx / stride_z;
-                let rem = flat_idx % stride_z;
-                let iy = 1 + rem / cx;
-                let ix = 1 + rem % cx;
-                eval_grid_point(iz, iy, ix)
-            })
-            .collect()
-    }
-    #[cfg(not(feature = "rayon"))]
-    {
-        let mut interior = Vec::new();
-        for iz in 1..nz {
-            for iy in 1..ny {
-                for ix in 1..nx {
-                    if let Some(p) = eval_grid_point(iz, iy, ix) {
-                        interior.push(p);
-                    }
-                }
-            }
-        }
-        interior
-    }
-}
-
 fn winding_number(p: [f64; 3], pts: &[[f64; 3]], surf_tris: &[([usize; 3], FaceId)]) -> f64 {
     solid_angle_winding(p, pts, surf_tris.iter().map(|&(t, _)| t))
 }
@@ -1485,11 +1382,18 @@ fn make_positive_tet(pts: &[[f64; 3]], mut v: [usize; 4]) -> Result<Option<[usiz
     }
 }
 
-type InteriorTetMeshData = (Vec<[f64; 3]>, Vec<[usize; 4]>, Vec<([usize; 3], FaceId)>);
+type InteriorTetMeshData = (
+    Vec<[f64; 3]>,
+    Vec<[usize; 4]>,
+    Vec<([usize; 3], FaceId)>,
+    BTreeMap<EdgeId, Vec<usize>>,
+    BTreeMap<usize, usize>,
+);
 
 struct Delaunay3d {
     pts: Vec<[f64; 3]>,
     surf_tris: Vec<([usize; 3], FaceId)>,
+    edge_chains: BTreeMap<EdgeId, Vec<usize>>,
     tets: Vec<TetCell>,
     vert_tets: Vec<BTreeSet<usize>>,
     free_tets: Vec<usize>,
@@ -1500,7 +1404,11 @@ struct Delaunay3d {
 }
 
 impl Delaunay3d {
-    fn new(mut pts: Vec<[f64; 3]>, surf_tris: &[([usize; 3], FaceId)]) -> Result<Self, SimError> {
+    fn new(
+        mut pts: Vec<[f64; 3]>,
+        surf_tris: &[([usize; 3], FaceId)],
+        edge_chains: BTreeMap<EdgeId, Vec<usize>>,
+    ) -> Result<Self, SimError> {
         let (mut bmin, mut bmax) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for &p in &pts {
             for d in 0..3 {
@@ -1540,6 +1448,7 @@ impl Delaunay3d {
         Ok(Self {
             pts,
             surf_tris: surf_tris.to_vec(),
+            edge_chains,
             tets: vec![TetCell {
                 v: root_v,
                 nbr: [None; 4],
@@ -2433,60 +2342,13 @@ impl Delaunay3d {
         split_map: &BTreeMap<(usize, usize), usize>,
         centroid_splits: &BTreeMap<usize, usize>,
     ) {
-        let old_surf = std::mem::take(&mut self.surf_tris);
-        let mut new_surf =
-            Vec::with_capacity(old_surf.len() + split_map.len() * 2 + centroid_splits.len() * 2);
-
-        for (idx, (tri, fid)) in old_surf.into_iter().enumerate() {
-            let [v0, v1, v2] = tri;
-            let m01 = split_map.get(&sorted_edge_key(v0, v1)).copied();
-            let m12 = split_map.get(&sorted_edge_key(v1, v2)).copied();
-            let m20 = split_map.get(&sorted_edge_key(v2, v0)).copied();
-
-            if let Some(&c_idx) = centroid_splits.get(&idx) {
-                for (ea, eb, m_opt) in [(v0, v1, m01), (v1, v2, m12), (v2, v0, m20)] {
-                    if let Some(m) = m_opt {
-                        new_surf.push(([ea, m, c_idx], fid));
-                        new_surf.push(([m, eb, c_idx], fid));
-                    } else {
-                        new_surf.push(([ea, eb, c_idx], fid));
-                    }
-                }
-                continue;
-            }
-
-            match (m01, m12, m20) {
-                (None, None, None) => new_surf.push((tri, fid)),
-                (Some(m), None, None) => {
-                    new_surf.push(([v0, m, v2], fid));
-                    new_surf.push(([m, v1, v2], fid));
-                }
-                (None, Some(m), None) => {
-                    new_surf.push(([v1, m, v0], fid));
-                    new_surf.push(([m, v2, v0], fid));
-                }
-                (None, None, Some(m)) => {
-                    new_surf.push(([v2, m, v1], fid));
-                    new_surf.push(([m, v0, v1], fid));
-                }
-                (Some(mab), None, Some(mca)) => {
-                    push_quad_split(&self.pts, &mut new_surf, [v0, v1, v2], mab, mca, fid);
-                }
-                (Some(mab), Some(m12_v), None) => {
-                    push_quad_split(&self.pts, &mut new_surf, [v1, v2, v0], m12_v, mab, fid);
-                }
-                (None, Some(m12_v), Some(mca)) => {
-                    push_quad_split(&self.pts, &mut new_surf, [v2, v0, v1], mca, m12_v, fid);
-                }
-                (Some(ma), Some(mb), Some(mc)) => {
-                    new_surf.push(([v0, ma, mc], fid));
-                    new_surf.push(([ma, v1, mb], fid));
-                    new_surf.push(([mb, v2, mc], fid));
-                    new_surf.push(([ma, mb, mc], fid));
-                }
-            }
-        }
-        self.surf_tris = new_surf;
+        graded::insert_edge_splits_into_chains(&mut self.edge_chains, split_map);
+        graded::split_surface_tris_conformal(
+            &self.pts,
+            &mut self.surf_tris,
+            split_map,
+            centroid_splits,
+        );
     }
 
     fn recover_boundary_faces(
@@ -4142,9 +4004,33 @@ impl Delaunay3d {
             }
         }
 
-        Ok((compact_nodes, compact_tets, compact_surf))
+        let mut compact_edge_chains: BTreeMap<EdgeId, Vec<usize>> = BTreeMap::new();
+        for (eid, chain) in self.edge_chains {
+            let mapped: Vec<usize> = chain
+                .into_iter()
+                .filter_map(|old_v| old_to_new.get(&old_v).copied())
+                .collect();
+            if !mapped.is_empty() {
+                compact_edge_chains.insert(eid, mapped);
+            }
+        }
+
+        Ok((
+            compact_nodes,
+            compact_tets,
+            compact_surf,
+            compact_edge_chains,
+            old_to_new,
+        ))
     }
 }
+
+#[path = "mesher_graded.rs"]
+mod graded;
+pub use graded::{
+    AnalysisImprintMap, LocalizedRegionSpec, MeshControlRegion, MeshControlSpec, MeshSizingField,
+    SizingSource, generate_tet_mesh_with_controls,
+};
 
 #[path = "mesher_recovery.rs"]
 mod recovery;

@@ -193,6 +193,10 @@ fn torque_nodal_loads_exact_net_torque_and_zero_force() {
         elements: Vec::new(),
         order: ElementOrder::Tet4,
         boundary_face_nodes: Default::default(),
+        boundary_face_tris: Default::default(),
+        boundary_edge_nodes: Default::default(),
+        boundary_edge_segs: Default::default(),
+        vertex_nodes: Default::default(),
         named_sets: Default::default(),
     };
     let node_indices: Vec<usize> = (0..n_ring).collect();
@@ -235,6 +239,10 @@ fn bearing_nodal_loads_exact_net_force_along_load_dir() {
         elements: Vec::new(),
         order: ElementOrder::Tet4,
         boundary_face_nodes: Default::default(),
+        boundary_face_tris: Default::default(),
+        boundary_edge_nodes: Default::default(),
+        boundary_edge_segs: Default::default(),
+        vertex_nodes: Default::default(),
         named_sets: Default::default(),
     };
     let node_indices: Vec<usize> = (0..n_ring).collect();

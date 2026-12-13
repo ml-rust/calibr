@@ -701,6 +701,10 @@ fn build_bolted_flange_mesh(housing: &HousingParams) -> Result<BuiltFlangeMesh, 
         elements,
         order: ElementOrder::Tet4,
         boundary_face_nodes: BTreeMap::new(),
+        boundary_face_tris: BTreeMap::new(),
+        boundary_edge_nodes: BTreeMap::new(),
+        boundary_edge_segs: BTreeMap::new(),
+        vertex_nodes: BTreeMap::new(),
         named_sets: BTreeMap::new(),
     };
     let qr = mesh.quality_report();

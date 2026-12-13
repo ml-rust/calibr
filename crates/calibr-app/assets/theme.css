@@ -3889,3 +3889,195 @@
 [data-theme="light"] .numeric-slider-thumb {
   border-color: #ffffff;
 }
+
+/* Multi-Document TopBar Tab Strip & Contextual Sketch Ribbon */
+.doc-tabs {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.doc-tab {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  height: 2.6rem;
+  min-width: 0;
+  max-width: 18rem;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-secondary);
+  flex-shrink: 1;
+}
+
+.doc-tab:hover {
+  border-color: var(--border-strong);
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.doc-tab.active {
+  border-color: var(--accent-border);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-bar);
+}
+
+.doc-tab-select {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 4px;
+  border: none;
+  background-color: transparent;
+  color: inherit;
+  font-size: 1.15rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.doc-tab.active .doc-tab-select {
+  font-weight: 600;
+}
+
+.doc-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.doc-tab-dirty {
+  color: var(--accent);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.doc-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.6rem;
+  height: 1.6rem;
+  border: none;
+  border-radius: 3px;
+  background-color: transparent;
+  color: var(--text-muted);
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.doc-tab-close:hover {
+  background-color: var(--danger-soft);
+  color: var(--danger);
+}
+
+.doc-tab-new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 1.4rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.doc-tab-new:hover {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tool-strip.sketch-ribbon .tool-btn {
+  padding: 0 4px;
+  gap: 2px;
+  font-size: 1.1rem;
+}
+
+.tool-strip.sketch-ribbon .popover-select-trigger.compact {
+  padding: 0 5px;
+  gap: 3px;
+  font-size: 1.1rem;
+}
+
+.tool-btn.tool-finish-sketch {
+  background-color: var(--success-soft);
+  border-color: var(--success);
+  color: var(--success);
+  font-weight: 600;
+}
+
+.tool-btn.tool-finish-sketch:hover {
+  background-color: var(--success);
+  color: #ffffff;
+}
+
+.tool-btn.tool-cancel-sketch {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.tool-btn.tool-cancel-sketch:hover {
+  background-color: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.tool-glyph-ok,
+.tool-glyph-cancel {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+[data-theme="light"] .doc-tab {
+  background-color: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+[data-theme="light"] .doc-tab.active {
+  background-color: #ffffff;
+  border-color: var(--accent-border);
+  color: #0f172a;
+}
+
+[data-theme="light"] .doc-tab-new {
+  background-color: #ffffff;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+
+[data-theme="light"] .tool-btn.tool-finish-sketch {
+  background-color: rgba(4, 120, 87, 0.14);
+  border-color: #047857;
+  color: #047857;
+}
+
+[data-theme="light"] .tool-btn.tool-finish-sketch:hover {
+  background-color: #047857;
+  color: #ffffff;
+}

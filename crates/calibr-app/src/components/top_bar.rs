@@ -1,5 +1,5 @@
-//! Row 1 Top Bar: Brand mark, document breadcrumb, lifecycle badge, config selector,
-//! 7 workspace mode tabs, `Commands... Ctrl+K` pill, Undo/Redo, Zen, and Theme toggle.
+//! Row 1 Top Bar: Brand mark, Workspace Switcher (`PopoverSelect`), lifecycle badge,
+//! Multi-Document Tab Strip, `Search Ctrl K`, Assistant, Undo/Redo, Zen, and Theme toggle.
 
 use calibr::model::LifecycleState;
 use calibr::view::ThemeMode;
@@ -9,7 +9,8 @@ use dioxus_native::prelude::*;
 use crate::automation::ui_semantic_slug;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
-use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
+use crate::components::widgets::{PopoverSelect, SelectOption};
+use crate::state::{StudioState, WorkspaceMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[cfg(target_os = "macos")]
@@ -25,13 +26,12 @@ pub fn TopBar() -> Element {
     let mounted_nodes = use_context::<LiveMountedNodes>();
 
     let (
-        doc_title,
-        is_dirty,
+        doc_tabs,
         lifecycle,
         active_config,
         configs_len,
-        workspace,
-        active_profile,
+        switcher_workspace,
+        in_sketch,
         theme,
         zen_mode,
         copilot_open,
@@ -39,23 +39,17 @@ pub fn TopBar() -> Element {
     ) = {
         let app = state.read();
         (
-            app.doc_title.clone(),
-            app.is_dirty(),
+            app.doc_tab_summaries(),
             app.lifecycle,
             app.active_config.clone(),
             app.configs.len(),
-            app.workspace,
-            app.active_profile,
+            app.active_switcher_workspace(),
+            app.in_sketch_session(),
             app.theme,
             app.zen_mode,
             app.copilot.open,
             app.show_start_hub,
         )
-    };
-    let display_title = if is_dirty {
-        format!("{doc_title}*")
-    } else {
-        doc_title
     };
 
     let (lifecycle_label, lifecycle_cls) = match lifecycle {
@@ -65,6 +59,26 @@ pub fn TopBar() -> Element {
         LifecycleState::Obsolete => ("OBSOLETE", "lifecycle-badge lifecycle-obsolete"),
     };
 
+    let workspace_options: Vec<SelectOption> = WorkspaceMode::SWITCHER
+        .iter()
+        .map(|mode| {
+            let opt = SelectOption::new(mode.switcher_slug(), mode.label())
+                .with_semantic_id(format!("workspace.{}", ui_semantic_slug(mode.label())));
+            if matches!(mode, WorkspaceMode::Sim) {
+                opt.with_hint("FEA/CFD")
+            } else {
+                opt
+            }
+        })
+        .collect();
+    let selected_ws_slug = switcher_workspace.switcher_slug().to_owned();
+    let switcher_label = if in_sketch {
+        format!("{} · Sketch", switcher_workspace.label())
+    } else {
+        String::new()
+    };
+    let show_close_btns = doc_tabs.len() > 1;
+
     rsx! {
         header { class: "top-bar",
             div { class: "top-bar-left",
@@ -72,84 +86,115 @@ pub fn TopBar() -> Element {
                     BrandMark { size: 18 }
                     span { class: "brand-name", "Calibr" }
                 }
-                span { class: "breadcrumb-sep", "/" }
-                span { class: "doc-title", "{display_title}" }
+                PopoverSelect {
+                    id: "topbar.workspace-switcher".to_owned(),
+                    label: switcher_label,
+                    options: workspace_options,
+                    selected: selected_ws_slug,
+                    compact: true,
+                    preferred_width: Some(168.0),
+                    on_select: move |ws_slug: String| {
+                        let mut app = state.write();
+                        let _ = app.dispatch_human_action(&StudioAction::WorkspaceSet {
+                            workspace: ws_slug,
+                        });
+                        sync_bridge(&bridge.read(), &app);
+                    },
+                }
                 span { class: "{lifecycle_cls}",
                     if lifecycle == LifecycleState::Released {
                         CadIconSvg { icon: CadIcon::Lock, size: 11 }
                     }
                     "{lifecycle_label}"
                 }
-                button {
-                    class: "config-pill",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        if let Err(err) = app.dispatch_human_action(&StudioAction::ConfigCycle) {
-                            app.toast = Some((true, format!("Config switch failed: {err}")));
-                        }
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    CadIconSvg { icon: CadIcon::Layers, size: 12 }
-                    span { "{active_config}" }
-                    if configs_len > 1 {
+                if configs_len > 1 {
+                    button {
+                        class: "config-pill",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::ConfigCycle) {
+                                app.toast = Some((true, format!("Config switch failed: {err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        CadIconSvg { icon: CadIcon::Layers, size: 12 }
+                        span { "{active_config}" }
                         span { class: "tool-caret", "▾" }
                     }
-                }
-                button {
-                    id: "topbar.profile",
-                    onmounted: move |evt| {
-                        register_mounted_node(mounted_nodes, state, "topbar.profile", evt.data());
-                    },
-                    class: if active_profile == WorkspaceProfile::Mcad {
-                        "profile-pill"
-                    } else {
-                        "profile-pill active"
-                    },
-                    title: "Switch Workspace Profile (MCAD / Direct / Maker / Drafting 2D / Sim/CAM / Viz)",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::ProfileCycle);
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    CadIconSvg { icon: CadIcon::Cube, size: 12 }
-                    span { "{active_profile.label()}" }
-                    span { class: "tool-caret", "▾" }
                 }
             }
 
             div { class: "top-bar-center",
-                nav { class: "workspace-tabs",
-                    for mode in WorkspaceMode::ALL {
+                nav {
+                    id: "topbar.doc-tabs",
+                    class: "doc-tabs",
+                    onmounted: move |evt| {
+                        register_mounted_node(mounted_nodes, state, "topbar.doc-tabs", evt.data());
+                    },
+                    for (idx, tab) in doc_tabs.iter().enumerate() {
                         {
-                            let ws_id = format!("workspace.{}", ui_semantic_slug(mode.label()));
-                            let ws_id_mount = ws_id.clone();
+                            let tab_id = format!("topbar.doc-tab.{idx}");
+                            let tab_id_mount = tab_id.clone();
+                            let close_id = format!("topbar.doc-tab-close.{idx}");
+                            let tab_cls = if tab.active { "doc-tab active" } else { "doc-tab" };
                             rsx! {
-                                button {
-                                    key: "{mode.label()}",
-                                    id: "{ws_id}",
-                                    class: if workspace == mode { "ws-tab active" } else { "ws-tab" },
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            ws_id_mount.clone(),
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        let _ = app.dispatch_human_action(
-                                            &StudioAction::WorkspaceSet {
-                                                workspace: mode.label().to_owned(),
+                                div {
+                                    key: "doc-tab-{tab.id}",
+                                    class: "{tab_cls}",
+                                    button {
+                                        id: "{tab_id}",
+                                        class: "doc-tab-select",
+                                        title: "{tab.title}",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                tab_id_mount.clone(),
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if app.switch_document_tab(idx) {
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                        span { class: "doc-tab-title", "{tab.title}" }
+                                        if tab.dirty {
+                                            span { class: "doc-tab-dirty", "*" }
+                                        }
+                                    }
+                                    if show_close_btns {
+                                        button {
+                                            id: "{close_id}",
+                                            class: "doc-tab-close",
+                                            title: "Close Document Tab",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if app.close_document_tab(idx) {
+                                                    sync_bridge(&bridge.read(), &app);
+                                                }
                                             },
-                                        );
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    CadIconSvg { icon: mode.icon(), size: 11 }
-                                    span { "{mode.label()}" }
+                                            "×"
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                    button {
+                        id: "topbar.doc-new",
+                        class: "doc-tab-new",
+                        title: "New Document Tab",
+                        onmounted: move |evt| {
+                            register_mounted_node(mounted_nodes, state, "topbar.doc-new", evt.data());
+                        },
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            let _ = app.new_document_tab();
+                            sync_bridge(&bridge.read(), &app);
+                        },
+                        "+"
                     }
                 }
             }

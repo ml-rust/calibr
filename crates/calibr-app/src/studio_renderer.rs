@@ -1217,18 +1217,22 @@ mod tests {
     }
 
     #[test]
-    fn element_rect_physical_resolves_distinct_workspace_tabs_and_scales_hidpi()
+    fn element_rect_physical_resolves_distinct_topbar_controls_and_scales_hidpi()
     -> Result<(), String> {
-        let state = StudioState::blank();
+        let mut state = StudioState::blank();
+        let _ = state.new_document_tab();
 
         let renderer_1x = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
         assert_eq!(renderer_1x.physical_dimensions(), (1280, 720));
-        let part_1x = renderer_1x
-            .element_rect_physical("workspace.part")
-            .ok_or_else(|| "missing workspace.part at 1280x720@1.0".to_owned())?;
-        let asm_1x = renderer_1x
-            .element_rect_physical("workspace.assembly")
-            .ok_or_else(|| "missing workspace.assembly at 1280x720@1.0".to_owned())?;
+        let sw_1x = renderer_1x
+            .element_rect_physical("topbar.workspace-switcher")
+            .ok_or_else(|| "missing topbar.workspace-switcher at 1280x720@1.0".to_owned())?;
+        let tab0_1x = renderer_1x
+            .element_rect_physical("topbar.doc-tab.0")
+            .ok_or_else(|| "missing topbar.doc-tab.0 at 1280x720@1.0".to_owned())?;
+        let tab1_1x = renderer_1x
+            .element_rect_physical("topbar.doc-tab.1")
+            .ok_or_else(|| "missing topbar.doc-tab.1 at 1280x720@1.0".to_owned())?;
         assert!(renderer_1x.element_rect_physical("left.tree").is_none());
 
         let expected_1x = crate::screenshots::inspect_rendered_dom_rects(
@@ -1236,106 +1240,119 @@ mod tests {
             1280,
             720,
             1.0,
-            &["workspace.part", "workspace.assembly"],
+            &[
+                "topbar.workspace-switcher",
+                "topbar.doc-tab.0",
+                "topbar.doc-tab.1",
+            ],
         )
         .map_err(|err| err.to_string())?;
-        let actual_part_1x = expected_1x
-            .get("workspace.part")
-            .ok_or_else(|| "missing inspect rect for workspace.part".to_owned())?;
-        for (i, (&got, &exp)) in part_1x.iter().zip(actual_part_1x.iter()).enumerate() {
+        let actual_sw_1x = expected_1x
+            .get("topbar.workspace-switcher")
+            .ok_or_else(|| "missing inspect rect for topbar.workspace-switcher".to_owned())?;
+        for (i, (&got, &exp)) in sw_1x.iter().zip(actual_sw_1x.iter()).enumerate() {
             assert!(
                 (got - exp).abs() <= 0.5,
-                "element_rect_physical mismatch at index {i}: {part_1x:?} vs {actual_part_1x:?}"
+                "element_rect_physical mismatch at index {i}: {sw_1x:?} vs {actual_sw_1x:?}"
             );
         }
         assert!(
-            part_1x[0] + part_1x[2] <= asm_1x[0] + 1.0,
-            "expected workspace.part ({part_1x:?}) left of workspace.assembly ({asm_1x:?})"
-        );
-        let center_1x = [part_1x[0] + part_1x[2] * 0.5, part_1x[1] + part_1x[3] * 0.5];
-        assert!(
-            center_1x[0] >= actual_part_1x[0]
-                && center_1x[0] <= actual_part_1x[0] + actual_part_1x[2]
-                && center_1x[1] >= actual_part_1x[1]
-                && center_1x[1] <= actual_part_1x[1] + actual_part_1x[3]
+            sw_1x[0] + sw_1x[2] <= tab0_1x[0] + 1.0,
+            "expected workspace-switcher ({sw_1x:?}) left of doc-tab.0 ({tab0_1x:?})"
         );
         assert!(
-            center_1x[0] < asm_1x[0],
-            "part center {center_1x:?} must not land inside assembly ({asm_1x:?})"
+            tab0_1x[0] + tab0_1x[2] <= tab1_1x[0] + 1.0,
+            "expected doc-tab.0 ({tab0_1x:?}) left of doc-tab.1 ({tab1_1x:?})"
         );
 
         let renderer_2x = PersistentStudioRenderer::new(&state, 1280, 720, 2.0)?;
         assert_eq!(renderer_2x.physical_dimensions(), (2560, 1440));
-        let part_2x = renderer_2x
-            .element_rect_physical("workspace.part")
-            .ok_or_else(|| "missing workspace.part at 2560x1440@2.0".to_owned())?;
-        let asm_2x = renderer_2x
-            .element_rect_physical("workspace.assembly")
-            .ok_or_else(|| "missing workspace.assembly at 2560x1440@2.0".to_owned())?;
-        for (i, (&got_2x, &got_1x)) in part_2x.iter().zip(part_1x.iter()).enumerate() {
+        let sw_2x = renderer_2x
+            .element_rect_physical("topbar.workspace-switcher")
+            .ok_or_else(|| "missing topbar.workspace-switcher at 2560x1440@2.0".to_owned())?;
+        let tab0_2x = renderer_2x
+            .element_rect_physical("topbar.doc-tab.0")
+            .ok_or_else(|| "missing topbar.doc-tab.0 at 2560x1440@2.0".to_owned())?;
+        for (i, (&got_2x, &got_1x)) in sw_2x.iter().zip(sw_1x.iter()).enumerate() {
             assert!(
                 (got_2x - got_1x * 2.0).abs() <= 1.0,
-                "expected 2x physical scaling at index {i}: 1x={part_1x:?}, 2x={part_2x:?}"
+                "expected 2x physical scaling at index {i}: 1x={sw_1x:?}, 2x={sw_2x:?}"
             );
         }
         assert!(
-            part_2x[0] + part_2x[2] <= asm_2x[0] + 2.0,
-            "expected 2x workspace.part ({part_2x:?}) left of workspace.assembly ({asm_2x:?})"
+            sw_2x[0] + sw_2x[2] <= tab0_2x[0] + 2.0,
+            "expected 2x workspace-switcher ({sw_2x:?}) left of doc-tab.0 ({tab0_2x:?})"
         );
-        let center_2x = [part_2x[0] + part_2x[2] * 0.5, part_2x[1] + part_2x[3] * 0.5];
-        assert!(
-            center_2x[0] >= part_2x[0]
-                && center_2x[0] <= part_2x[0] + part_2x[2]
-                && center_2x[1] >= part_2x[1]
-                && center_2x[1] <= part_2x[1] + part_2x[3]
-        );
-        assert!(center_2x[0] < asm_2x[0]);
         Ok(())
     }
 
     #[test]
-    fn top_bar_sections_do_not_overlap_at_1280x720_and_2560x1440() -> Result<(), String> {
+    fn top_bar_sections_and_sketch_ribbon_do_not_clip_at_1024x768_and_2560x1440()
+    -> Result<(), String> {
         let mut state = StudioState::blank();
         state.doc_title = "mounting_bracket.calibr".to_string();
 
-        for (scale, expected_phys) in [
-            (1.0_f32, (1280_u32, 720_u32)),
-            (2.0_f32, (2560_u32, 1440_u32)),
+        for (w, h, scale, expected_phys) in [
+            (1024_u32, 768_u32, 1.0_f32, (1024_u32, 768_u32)),
+            (1280_u32, 720_u32, 1.0_f32, (1280_u32, 720_u32)),
+            (1280_u32, 720_u32, 2.0_f32, (2560_u32, 1440_u32)),
         ] {
-            let renderer = PersistentStudioRenderer::new(&state, 1280, 720, scale)?;
+            let renderer = PersistentStudioRenderer::new(&state, w, h, scale)?;
             assert_eq!(renderer.physical_dimensions(), expected_phys);
 
-            let profile = renderer
-                .element_rect_physical("topbar.profile")
-                .ok_or_else(|| format!("missing topbar.profile at scale={scale}"))?;
-            let part = renderer
-                .element_rect_physical("workspace.part")
-                .ok_or_else(|| format!("missing workspace.part at scale={scale}"))?;
-            let drawing = renderer
-                .element_rect_physical("workspace.drawing")
-                .ok_or_else(|| format!("missing workspace.drawing at scale={scale}"))?;
-            let sim = renderer
-                .element_rect_physical("workspace.sim")
-                .ok_or_else(|| format!("missing workspace.sim at scale={scale}"))?;
-            let render = renderer
-                .element_rect_physical("workspace.render")
-                .ok_or_else(|| format!("missing workspace.render at scale={scale}"))?;
+            let switcher = renderer
+                .element_rect_physical("topbar.workspace-switcher")
+                .ok_or_else(|| format!("missing topbar.workspace-switcher at {w}x{h}@{scale}"))?;
+            let tabs = renderer
+                .element_rect_physical("topbar.doc-tabs")
+                .ok_or_else(|| format!("missing topbar.doc-tabs at {w}x{h}@{scale}"))?;
+            let tab_new = renderer
+                .element_rect_physical("topbar.doc-new")
+                .ok_or_else(|| format!("missing topbar.doc-new at {w}x{h}@{scale}"))?;
             let home = renderer
                 .element_rect_physical("topbar.home")
-                .ok_or_else(|| format!("missing topbar.home at scale={scale}"))?;
+                .ok_or_else(|| format!("missing topbar.home at {w}x{h}@{scale}"))?;
+            let create_sketch = renderer
+                .element_rect_physical("tool.create-sketch")
+                .ok_or_else(|| format!("missing tool.create-sketch at {w}x{h}@{scale}"))?;
 
             assert!(
-                profile[0] + profile[2] <= part[0],
-                "scale={scale}: .top-bar-left profile ({profile:?}) overlaps workspace.part ({part:?})"
+                switcher[0] + switcher[2] <= tabs[0] + 1.0,
+                "{w}x{h}@{scale}: workspace-switcher ({switcher:?}) overlaps doc-tabs ({tabs:?})"
             );
-            for (tab_name, tab_rect) in [
-                ("workspace.drawing", drawing),
-                ("workspace.sim", sim),
-                ("workspace.render", render),
+            assert!(
+                tabs[0] + tabs[2] <= home[0] + 1.0,
+                "{w}x{h}@{scale}: doc-tabs ({tabs:?}) overlaps topbar.home ({home:?})"
+            );
+            assert!(
+                tab_new[0] + tab_new[2] <= home[0] + 1.0,
+                "{w}x{h}@{scale}: doc-new ({tab_new:?}) overlaps topbar.home ({home:?})"
+            );
+            assert!(
+                create_sketch[0] >= 0.0 && create_sketch[2] > 0.0,
+                "{w}x{h}@{scale}: invalid tool.create-sketch rect {create_sketch:?}"
+            );
+        }
+
+        // Contextual Sketch ribbon must fit with zero right-edge clipping at 1024x768@1.0 and 2560x1440@2.0.
+        let mut sketch_state = StudioState::blank();
+        sketch_state.enter_sketch_session();
+        for (w, h, scale) in [(1024_u32, 768_u32, 1.0_f32), (1280_u32, 720_u32, 2.0_f32)] {
+            let renderer = PersistentStudioRenderer::new(&sketch_state, w, h, scale)?;
+            let phys_w = (w as f32) * scale;
+            for id in [
+                "tool.finish-sketch",
+                "tool.cancel-sketch",
+                "tool.line",
+                "tool.dimension",
+                "tool.region",
             ] {
+                let rect = renderer
+                    .element_rect_physical(id)
+                    .ok_or_else(|| format!("missing {id} in sketch ribbon at {w}x{h}@{scale}"))?;
                 assert!(
-                    tab_rect[0] + tab_rect[2] <= home[0],
-                    "scale={scale}: {tab_name} ({tab_rect:?}) overlaps topbar.home ({home:?})"
+                    rect[0] >= 0.0 && rect[0] + rect[2] <= phys_w + 1.0,
+                    "{w}x{h}@{scale}: sketch tool '{id}' clipped edge ({rect:?}, phys_w={phys_w})"
                 );
             }
         }

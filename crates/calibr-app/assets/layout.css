@@ -48,11 +48,11 @@ textarea {
 /* Row 1: 38px Top Bar */
 .top-bar {
   display: grid;
-  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   height: 3.8rem;
-  padding: 0 6px;
+  padding: 0 8px;
   background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
   min-width: 0;
@@ -65,21 +65,24 @@ textarea {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
 .top-bar-left {
+  gap: 5px;
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .top-bar-center {
-  justify-content: center;
+  justify-content: flex-start;
   overflow: hidden;
 }
 
 .top-bar-right {
   justify-content: flex-end;
+  flex-shrink: 0;
 }
 
 /* Row 2: 36px Context-Sensitive CAD Tool Strip */
@@ -97,6 +100,11 @@ textarea {
   overflow: hidden;
 }
 
+.tool-strip.sketch-ribbon {
+  gap: 1px;
+  padding: 0 5px;
+}
+
 .tool-group {
   display: flex;
   flex-direction: row;
@@ -105,12 +113,20 @@ textarea {
   flex-shrink: 0;
 }
 
+.tool-strip.sketch-ribbon .tool-group {
+  gap: 1px;
+}
+
 .tool-divider {
   width: 1px;
   height: 20px;
   margin: 0 4px;
   background-color: var(--border-subtle);
   flex-shrink: 0;
+}
+
+.tool-strip.sketch-ribbon .tool-divider {
+  margin: 0 1px;
 }
 
 /* Middle Workbench Band */

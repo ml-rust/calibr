@@ -17,8 +17,7 @@ use crate::components::tool_strip::active_tool_groups;
 use crate::error::AppError;
 use crate::state::{
     CopilotTab, InspectorPanel, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, StudioState,
-    TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, compute_layout, scale_chrome_px,
-    shared_axp_tokio_rt,
+    TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, compute_layout, scale_chrome_px, shared_axp_tokio_rt,
 };
 
 /// Local AXP run-directory application slug used for manifest publication and discovery.
@@ -299,34 +298,56 @@ pub fn compute_ui_tree(
         }
     }
 
-    // 2. Top-bar workspace tabs
+    // 2. Top-bar Workspace Switcher & Multi-Document Tab Strip
     {
-        let tab_specs: [(&str, WorkspaceMode, f32); 9] = [
-            ("workspace.part", WorkspaceMode::Part, 62.0),
-            ("workspace.surface", WorkspaceMode::Surface, 76.0),
-            ("workspace.sketch", WorkspaceMode::Sketch, 70.0),
-            ("workspace.assembly", WorkspaceMode::Assembly, 84.0),
-            ("workspace.drawing", WorkspaceMode::Drawing, 78.0),
-            ("workspace.sheetmetal", WorkspaceMode::SheetMetal, 94.0),
-            ("workspace.sim", WorkspaceMode::Sim, 56.0),
-            ("workspace.inspect", WorkspaceMode::Inspect, 74.0),
-            ("workspace.render", WorkspaceMode::Render, 68.0),
-        ];
-        let tab_gap = 2.0;
-        let total_w: f32 = tab_specs.iter().map(|(_, _, w)| *w).sum::<f32>() + tab_gap * 8.0;
-        let mut cursor_x = ((win_w - total_w) * 0.5).max(220.0);
-        let tab_h = 26.0;
-        let tab_y = (row1_h - tab_h) * 0.5;
-        for (id, _mode, w) in tab_specs {
+        let item_h = 22.0;
+        let item_y = (row1_h - item_h) * 0.5;
+        let switcher_x = 74.0;
+        let switcher_w = 104.0;
+        elements.push(UiElementRect {
+            id: "topbar.workspace-switcher".to_owned(),
+            role: "combobox".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect(
+                "topbar.workspace-switcher",
+                switcher_x,
+                item_y,
+                switcher_w,
+                item_h,
+            ),
+        });
+
+        let tabs = state.doc_tab_summaries();
+        let tabs_x = 290.0;
+        let tabs_w = (win_w - tabs_x - 320.0).max(120.0);
+        elements.push(UiElementRect {
+            id: "topbar.doc-tabs".to_owned(),
+            role: "tablist".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.doc-tabs", tabs_x, item_y, tabs_w, 26.0),
+        });
+        let mut cursor_x = tabs_x + 2.0;
+        for (idx, tab) in tabs.iter().enumerate() {
+            let tab_w = (24.0 + (tab.title.len() as f32) * 6.5).clamp(72.0, 180.0);
+            let tab_id = format!("topbar.doc-tab.{idx}");
             elements.push(UiElementRect {
-                id: id.to_owned(),
+                id: tab_id.clone(),
                 role: "tab".to_owned(),
                 enabled: in_workspace,
                 visible: in_workspace,
-                rect_physical: resolve_rect(id, cursor_x, tab_y, w, tab_h),
+                rect_physical: resolve_rect(&tab_id, cursor_x, item_y, tab_w, 26.0),
             });
-            cursor_x += w + tab_gap;
+            cursor_x += tab_w + 3.0;
         }
+        elements.push(UiElementRect {
+            id: "topbar.doc-new".to_owned(),
+            role: "button".to_owned(),
+            enabled: in_workspace,
+            visible: in_workspace,
+            rect_physical: resolve_rect("topbar.doc-new", cursor_x, item_y, 24.0, 24.0),
+        });
     }
 
     // 3. Top-bar Assistant toggle button
@@ -347,6 +368,7 @@ pub fn compute_ui_tree(
 
     // 3b. Row 2 visible context-sensitive toolbar buttons (`tool.<slug>`)
     if in_workspace && !state.zen_mode {
+        let in_sketch = state.in_sketch_session();
         let groups = active_tool_groups(
             state.active_profile,
             state.workspace,
@@ -363,7 +385,11 @@ pub fn compute_ui_tree(
                 let btn_w =
                     (34.0 + (tool.label.len() as f32) * 6.8 + if tool.flyout { 12.0 } else { 0.0 })
                         .max(48.0);
-                let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
+                let tool_id = if tool.label == "Cancel" && in_sketch {
+                    "tool.cancel-sketch".to_owned()
+                } else {
+                    format!("tool.{}", ui_semantic_slug(tool.label))
+                };
                 let rect_physical = resolve_rect(&tool_id, cursor_x, row2_y, btn_w, btn_h);
                 elements.push(UiElementRect {
                     id: tool_id,
@@ -374,6 +400,16 @@ pub fn compute_ui_tree(
                 });
                 cursor_x += btn_w + 4.0;
             }
+        }
+        if in_sketch {
+            let region_w = 68.0_f32;
+            elements.push(UiElementRect {
+                id: "tool.region".to_owned(),
+                role: "combobox".to_owned(),
+                enabled: true,
+                visible: true,
+                rect_physical: resolve_rect("tool.region", cursor_x, row2_y, region_w, btn_h),
+            });
         }
     }
 
@@ -625,6 +661,7 @@ pub fn sync_automation_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::WorkspaceMode;
 
     #[test]
     fn compute_ui_tree_bounds_and_safe_open_center_avoid_docked_assistant() {
@@ -655,7 +692,7 @@ mod tests {
             hub_tree
                 .elements
                 .iter()
-                .any(|e| e.id == "workspace.part" && !e.visible)
+                .any(|e| e.id == "topbar.workspace-switcher" && !e.visible)
         );
 
         // Workspace mode with Assistant closed: safe_open_center is full viewport center.
@@ -721,11 +758,14 @@ mod tests {
 
         let tree = compute_ui_tree(&state, (0, 0), (1440, 900), 1.0);
         for expected_id in [
+            "tool.finish-sketch",
+            "tool.cancel-sketch",
             "tool.line",
             "tool.rect",
             "tool.circle",
             "tool.arc",
             "tool.spline",
+            "tool.region",
             "hud.shading",
             "hud.projection",
             "hud.fit",
@@ -753,19 +793,25 @@ mod tests {
     fn compute_ui_tree_prefers_measured_live_dom_rects_over_synthetic_fallback() {
         let state = StudioState::blank();
         if let Ok(mut rects) = state.live_dom_rects.lock() {
-            rects.insert("workspace.drawing".to_owned(), [712.0, 6.0, 82.0, 26.0]);
+            rects.insert(
+                "topbar.workspace-switcher".to_owned(),
+                [76.0, 8.0, 108.0, 22.0],
+            );
         }
         let tree = compute_ui_tree(&state, (100, 50), (1440, 900), 1.5);
-        let drawing = tree.elements.iter().find(|e| e.id == "workspace.drawing");
-        assert!(drawing.is_some());
-        if let Some(el) = drawing {
+        let switcher = tree
+            .elements
+            .iter()
+            .find(|e| e.id == "topbar.workspace-switcher");
+        assert!(switcher.is_some());
+        if let Some(el) = switcher {
             assert_eq!(
                 el.rect_physical,
                 [
-                    100 + (712.0_f32 * 1.5).round() as i32,
-                    50 + (6.0_f32 * 1.5).round() as i32,
-                    (82.0_f32 * 1.5).round() as i32,
-                    (26.0_f32 * 1.5).round() as i32,
+                    100 + (76.0_f32 * 1.5).round() as i32,
+                    50 + (8.0_f32 * 1.5).round() as i32,
+                    (108.0_f32 * 1.5).round() as i32,
+                    (22.0_f32 * 1.5).round() as i32,
                 ]
             );
         }

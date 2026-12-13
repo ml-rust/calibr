@@ -850,12 +850,15 @@ mod tests {
         assert!(res.ok);
 
         let sketch_ids = [
-            "workspace.sketch",
+            "topbar.workspace-switcher",
+            "tool.finish-sketch",
+            "tool.cancel-sketch",
             "tool.line",
             "tool.rect",
             "tool.circle",
             "tool.arc",
             "tool.spline",
+            "tool.region",
             "hud.fit",
             "hud.iso",
         ];
@@ -898,7 +901,7 @@ mod tests {
             "expected non-uniform rendered pixels after Extrude apply"
         );
 
-        // 3. All 9 Workspace Tabs + Every Visible Row 2 Toolbar Button
+        // 3. All Workspaces + Every Visible Row 2 Toolbar Button
         let mut ws_state = StudioState::blank();
         for mode in WorkspaceMode::ALL {
             let res = ws_state.dispatch_action(&StudioAction::WorkspaceSet {
@@ -906,15 +909,27 @@ mod tests {
             })?;
             assert!(res.ok, "WorkspaceSet failed for {mode:?}");
 
-            let mut wanted = vec![format!("workspace.{}", ui_semantic_slug(mode.label()))];
+            let mut wanted = vec![
+                "topbar.workspace-switcher".to_owned(),
+                "topbar.doc-tabs".to_owned(),
+                "topbar.doc-new".to_owned(),
+            ];
             for group in active_tool_groups(
                 ws_state.active_profile,
                 ws_state.workspace,
                 !ws_state.mesh_bodies.is_empty(),
             ) {
                 for tool in *group {
-                    wanted.push(format!("tool.{}", ui_semantic_slug(tool.label)));
+                    let id = if tool.label == "Cancel" && mode == WorkspaceMode::Sketch {
+                        "tool.cancel-sketch".to_owned()
+                    } else {
+                        format!("tool.{}", ui_semantic_slug(tool.label))
+                    };
+                    wanted.push(id);
                 }
+            }
+            if mode == WorkspaceMode::Sketch {
+                wanted.push("tool.region".to_owned());
             }
             let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
             let ws_rects = inspect_rendered_dom_rects(
@@ -989,15 +1004,17 @@ mod tests {
         use super::inspect_rendered_dom_rects;
         use crate::automation::ui_semantic_slug;
         use crate::components::tool_strip::active_tool_groups;
-        use crate::state::{StudioState, WorkspaceMode};
+        use crate::state::StudioState;
 
         let state = StudioState::blank();
-        let workspace_tab_ids: Vec<String> = WorkspaceMode::ALL
-            .iter()
-            .map(|mode| format!("workspace.{}", ui_semantic_slug(mode.label())))
-            .collect();
+        let topbar_ids = vec![
+            "topbar.workspace-switcher".to_owned(),
+            "topbar.doc-tabs".to_owned(),
+            "topbar.doc-tab.0".to_owned(),
+            "topbar.doc-new".to_owned(),
+        ];
 
-        let mut wanted: Vec<String> = workspace_tab_ids.clone();
+        let mut wanted: Vec<String> = topbar_ids.clone();
         for group in active_tool_groups(
             state.active_profile,
             state.workspace,
@@ -1011,7 +1028,7 @@ mod tests {
         wanted.push("hud.iso".to_owned());
         let wanted_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
 
-        for (width, height, scale) in [(1024_u32, 640_u32, 1.0_f32), (1280_u32, 720_u32, 1.5_f32)] {
+        for (width, height, scale) in [(1024_u32, 768_u32, 1.0_f32), (1280_u32, 720_u32, 1.5_f32)] {
             let rects = inspect_rendered_dom_rects(&state, width, height, scale, &wanted_refs)?;
             for &id in &wanted_refs {
                 let rect = rects.get(id);
@@ -1027,15 +1044,15 @@ mod tests {
                 }
             }
 
-            for tab_id in &workspace_tab_ids {
-                if let Some(r) = rects.get(tab_id.as_str()) {
+            for id in &topbar_ids {
+                if let Some(r) = rects.get(id.as_str()) {
                     assert!(
                         r[0] >= 0.0 && r[0] + r[2] <= width as f32 + 1.0,
-                        "{width}x{height}@{scale}x: workspace tab '{tab_id}' clipped horizontally: {r:?}"
+                        "{width}x{height}@{scale}x: topbar control '{id}' clipped horizontally: {r:?}"
                     );
                     assert!(
                         r[3] <= 38.5,
-                        "{width}x{height}@{scale}x: workspace tab '{tab_id}' exceeded top-bar height: {r:?}"
+                        "{width}x{height}@{scale}x: topbar control '{id}' exceeded top-bar height: {r:?}"
                     );
                 }
             }
@@ -1050,7 +1067,7 @@ mod tests {
         use super::inspect_rendered_dom_rects;
         use crate::state::StudioState;
 
-        let wanted = ["status.ui-zoom", "workspace.part"];
+        let wanted = ["status.ui-zoom", "topbar.workspace-switcher"];
         let mut heights = Vec::new();
 
         for zoom in [90_u16, 100_u16, 125_u16] {
@@ -1081,31 +1098,29 @@ mod tests {
         );
         assert!(
             heights[0][1] < heights[1][1] && heights[1][1] < heights[2][1],
-            "expected workspace.part height to increase with zoom: {:?}",
+            "expected topbar.workspace-switcher height to increase with zoom: {:?}",
             heights
         );
 
         let mut state_125 = StudioState::blank();
         state_125.ui_zoom_percent = 125;
-        let tab_ids = [
-            "workspace.part",
-            "workspace.surface",
-            "workspace.sketch",
-            "workspace.assembly",
-            "workspace.drawing",
-            "workspace.sheetmetal",
-            "workspace.sim",
-            "workspace.inspect",
-            "workspace.render",
+        let topbar_ids = [
+            "topbar.workspace-switcher",
+            "topbar.doc-tabs",
+            "topbar.doc-tab.0",
+            "topbar.doc-new",
+            "topbar.home",
+            "topbar.search",
+            "topbar.assistant",
         ];
-        let mut wanted_125 = Vec::with_capacity(tab_ids.len() + 1);
-        wanted_125.extend_from_slice(&tab_ids);
+        let mut wanted_125 = Vec::with_capacity(topbar_ids.len() + 1);
+        wanted_125.extend_from_slice(&topbar_ids);
         wanted_125.push("status.ui-zoom");
         let rects_125 = inspect_rendered_dom_rects(&state_125, 1280, 720, 1.0, &wanted_125)?;
-        for &tab_id in &tab_ids {
-            let Some(r) = rects_125.get(tab_id) else {
+        for &id in &topbar_ids {
+            let Some(r) = rects_125.get(id) else {
                 return Err(AppError::Cli(format!(
-                    "1280x720@125%: missing workspace tab '{tab_id}'"
+                    "1280x720@125%: missing topbar element '{id}'"
                 )));
             };
             assert!(
@@ -1115,11 +1130,11 @@ mod tests {
                     && r[3].is_finite()
                     && r[2] > 0.0
                     && r[3] > 0.0,
-                "1280x720@125%: expected positive finite rect for '{tab_id}', got {r:?}"
+                "1280x720@125%: expected positive finite rect for '{id}', got {r:?}"
             );
             assert!(
                 r[0] + r[2] <= 1280.0 + 1.0,
-                "1280x720@125%: workspace tab '{tab_id}' overflowed 1280px width: {r:?}"
+                "1280x720@125%: topbar element '{id}' overflowed 1280px width: {r:?}"
             );
         }
         let Some(zoom_rect) = rects_125.get("status.ui-zoom") else {
@@ -1135,7 +1150,7 @@ mod tests {
             "1280x720@125%: expected status.ui-zoom height >= 24.0, got {zoom_rect:?}"
         );
 
-        let compact_wanted = ["status.ui-zoom", "workspace.part", "hud.fit"];
+        let compact_wanted = ["status.ui-zoom", "topbar.workspace-switcher", "hud.fit"];
         let rects_compact =
             inspect_rendered_dom_rects(&state_125, 1024, 640, 1.0, &compact_wanted)?;
         for &id in &compact_wanted {

@@ -7,6 +7,7 @@ use dioxus_native::prelude::*;
 use crate::automation::ui_semantic_slug;
 use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::widgets::{PopoverSelect, SelectOption};
 use crate::state::{FeatureBuilderKind, StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -371,6 +372,29 @@ pub fn visible_tool_labels(profile: WorkspaceProfile, mode: WorkspaceMode) -> Ve
         .collect()
 }
 
+const EXTRA_COMPAT_TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        icon: CadIcon::Heal,
+        label: "STEP",
+        flyout: true,
+    },
+    ToolSpec {
+        icon: CadIcon::Extrude,
+        label: "Region Union",
+        flyout: false,
+    },
+    ToolSpec {
+        icon: CadIcon::CutExtrude,
+        label: "Region Cut",
+        flyout: false,
+    },
+    ToolSpec {
+        icon: CadIcon::Diff,
+        label: "Region Intersect",
+        flyout: false,
+    },
+];
+
 /// Resolves a Row 2 toolbar button [`ToolSpec`] by label, prioritizing the active strip
 /// for `(profile, workspace, has_mesh_bodies)` before searching all known tool descriptors.
 #[must_use]
@@ -388,6 +412,12 @@ pub fn resolve_toolbar_spec(
     if let Some(spec) = active_groups
         .iter()
         .flat_map(|g| g.iter())
+        .find(|s| s.label.eq_ignore_ascii_case(target))
+    {
+        return Some(*spec);
+    }
+    if let Some(spec) = EXTRA_COMPAT_TOOLS
+        .iter()
         .find(|s| s.label.eq_ignore_ascii_case(target))
     {
         return Some(*spec);
@@ -424,6 +454,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
     match mode {
         WorkspaceMode::Part => &[
             &[
+                ToolSpec {
+                    icon: CadIcon::Sketch,
+                    label: "Create Sketch",
+                    flyout: false,
+                },
                 ToolSpec {
                     icon: CadIcon::Extrude,
                     label: "Extrude",
@@ -479,18 +514,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: true,
                 },
             ],
-            &[
-                ToolSpec {
-                    icon: CadIcon::Heal,
-                    label: "STEP",
-                    flyout: true,
-                },
-                ToolSpec {
-                    icon: CadIcon::Export,
-                    label: "Export",
-                    flyout: false,
-                },
-            ],
+            &[ToolSpec {
+                icon: CadIcon::Export,
+                label: "Export",
+                flyout: false,
+            }],
         ],
         WorkspaceMode::Surface => &[
             &[
@@ -553,6 +581,18 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
         WorkspaceMode::Sketch => &[
             &[
                 ToolSpec {
+                    icon: CadIcon::Check,
+                    label: "Finish Sketch",
+                    flyout: false,
+                },
+                ToolSpec {
+                    icon: CadIcon::Error,
+                    label: "Cancel",
+                    flyout: false,
+                },
+            ],
+            &[
+                ToolSpec {
                     icon: CadIcon::Line,
                     label: "Line",
                     flyout: false,
@@ -612,26 +652,14 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
                     flyout: false,
                 },
             ],
-            &[
-                ToolSpec {
-                    icon: CadIcon::Extrude,
-                    label: "Region Union",
-                    flyout: false,
-                },
-                ToolSpec {
-                    icon: CadIcon::CutExtrude,
-                    label: "Region Cut",
-                    flyout: false,
-                },
-                ToolSpec {
-                    icon: CadIcon::Diff,
-                    label: "Region Intersect",
-                    flyout: false,
-                },
-            ],
         ],
         WorkspaceMode::Assembly => &[
             &[
+                ToolSpec {
+                    icon: CadIcon::Sketch,
+                    label: "Create Sketch",
+                    flyout: false,
+                },
                 ToolSpec {
                     icon: CadIcon::Assembly,
                     label: "Insert Part",
@@ -697,6 +725,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
         ],
         WorkspaceMode::SheetMetal => &[
             &[
+                ToolSpec {
+                    icon: CadIcon::Sketch,
+                    label: "Create Sketch",
+                    flyout: false,
+                },
                 ToolSpec {
                     icon: CadIcon::SheetMetal,
                     label: "Base Flange",
@@ -868,8 +901,7 @@ pub fn execute_toolbar_action(
     icon: CadIcon,
 ) -> Result<(), crate::error::AppError> {
     app.active_tool = Some(icon);
-    let is_2d = app.workspace == WorkspaceMode::Sketch
-        || app.active_profile == WorkspaceProfile::Drafting2d;
+    let is_2d = app.in_sketch_session() || app.active_profile == WorkspaceProfile::Drafting2d;
 
     match label {
         // --- Sim & Sim/CAM ---
@@ -1025,6 +1057,15 @@ pub fn execute_toolbar_action(
         }
 
         // --- Sketch & Drafting 2D ---
+        "Create Sketch" => {
+            app.enter_sketch_session();
+        }
+        "Finish Sketch" => {
+            let _ = app.sketch_finish(false)?;
+        }
+        "Cancel" => {
+            let _ = app.sketch_finish(true)?;
+        }
         "Line" | "Rect" | "Circle" | "Arc" | "Spline" => {
             app.enter_sketch_tool(icon);
         }
@@ -1181,10 +1222,11 @@ pub fn ToolStrip() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
-    let (workspace, active_profile, active_tool, has_mesh_bodies) = {
+    let (workspace, in_sketch, active_profile, active_tool, has_mesh_bodies) = {
         let app = state.read();
         (
             app.workspace,
+            app.in_sketch_session(),
             app.active_profile,
             app.active_tool,
             !app.mesh_bodies.is_empty(),
@@ -1192,9 +1234,14 @@ pub fn ToolStrip() -> Element {
     };
 
     let groups = active_tool_groups(active_profile, workspace, has_mesh_bodies);
+    let strip_cls = if in_sketch {
+        "tool-strip sketch-ribbon"
+    } else {
+        "tool-strip"
+    };
 
     rsx! {
-        div { class: "tool-strip",
+        div { class: "{strip_cls}",
             for (g_idx, group) in groups.iter().enumerate() {
                 if g_idx > 0 {
                     div { class: "tool-divider" }
@@ -1202,17 +1249,27 @@ pub fn ToolStrip() -> Element {
                 div { class: "tool-group",
                     for tool in *group {
                         {
-                            let tool_id = format!("tool.{}", ui_semantic_slug(tool.label));
+                            let tool_id = if tool.label == "Cancel" && in_sketch {
+                                "tool.cancel-sketch".to_owned()
+                            } else {
+                                format!("tool.{}", ui_semantic_slug(tool.label))
+                            };
                             let tool_id_mount = tool_id.clone();
+                            let btn_cls = if tool.label == "Finish Sketch" {
+                                "tool-btn tool-finish-sketch"
+                            } else if tool.label == "Cancel" {
+                                "tool-btn tool-cancel-sketch"
+                            } else if active_tool == Some(tool.icon) {
+                                "tool-btn active"
+                            } else {
+                                "tool-btn"
+                            };
+                            let icon_px = if in_sketch { 13 } else { 17 };
                             rsx! {
                                 button {
                                     key: "{tool.label}",
                                     id: "{tool_id}",
-                                    class: if active_tool == Some(tool.icon) {
-                                        "tool-btn active"
-                                    } else {
-                                        "tool-btn"
-                                    },
+                                    class: "{btn_cls}",
                                     onmounted: move |evt| {
                                         register_mounted_node(
                                             mounted_nodes,
@@ -1232,13 +1289,47 @@ pub fn ToolStrip() -> Element {
                                         }
                                         sync_bridge(&bridge.read(), &app);
                                     },
-                                    CadIconSvg { icon: tool.icon, size: 17 }
+                                    if tool.label == "Finish Sketch" {
+                                        span { class: "tool-glyph-ok", "✓" }
+                                    } else if tool.label == "Cancel" {
+                                        span { class: "tool-glyph-cancel", "×" }
+                                    } else {
+                                        CadIconSvg { icon: tool.icon, size: icon_px }
+                                    }
                                     span { "{tool.label}" }
                                     if tool.flyout {
                                         span { class: "tool-caret", "▾" }
                                     }
                                 }
                             }
+                        }
+                    }
+                    if in_sketch && g_idx == groups.len().saturating_sub(1) {
+                        PopoverSelect {
+                            id: "tool.region".to_owned(),
+                            label: "Region".to_owned(),
+                            options: vec![
+                                SelectOption::new("Region Union", "Region Union")
+                                    .with_semantic_id("tool.region-union"),
+                                SelectOption::new("Region Cut", "Region Cut")
+                                    .with_semantic_id("tool.region-cut"),
+                                SelectOption::new("Region Intersect", "Region Intersect")
+                                    .with_semantic_id("tool.region-intersect"),
+                            ],
+                            selected: String::new(),
+                            compact: true,
+                            preferred_width: Some(156.0),
+                            on_select: move |region_label: String| {
+                                let mut app = state.write();
+                                if let Err(err) = app.dispatch_human_action(
+                                    &StudioAction::ToolInvoke {
+                                        label: region_label,
+                                    },
+                                ) {
+                                    app.toast = Some((true, format!("{err}")));
+                                }
+                                sync_bridge(&bridge.read(), &app);
+                            },
                         }
                     }
                 }
@@ -1315,9 +1406,12 @@ mod tests {
                 >= 3
         );
         let sketch_labels = visible_tool_labels(WorkspaceProfile::Mcad, WorkspaceMode::Sketch);
-        assert!(sketch_labels.contains(&"Region Union"));
-        assert!(sketch_labels.contains(&"Region Cut"));
-        assert!(sketch_labels.contains(&"Region Intersect"));
+        assert!(sketch_labels.contains(&"Finish Sketch"));
+        assert!(sketch_labels.contains(&"Cancel"));
+        assert!(sketch_labels.contains(&"Line"));
+        assert!(sketch_labels.contains(&"Dimension"));
+        let part_labels = visible_tool_labels(WorkspaceProfile::Mcad, WorkspaceMode::Part);
+        assert_eq!(part_labels.first().copied(), Some("Create Sketch"));
     }
 
     #[test]

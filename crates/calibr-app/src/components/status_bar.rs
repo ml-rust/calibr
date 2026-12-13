@@ -49,6 +49,7 @@ pub fn StatusBar() -> Element {
         unit_label,
         dof_label,
         workspace,
+        in_sketch,
         active_profile,
         nav_preset,
         selection_label,
@@ -75,6 +76,7 @@ pub fn StatusBar() -> Element {
             app.unit_label.clone(),
             app.sketch_dof_label.clone(),
             app.workspace,
+            app.in_sketch_session(),
             app.active_profile,
             app.nav_preset,
             app.selection_label.clone(),
@@ -88,7 +90,7 @@ pub fn StatusBar() -> Element {
     };
     let show_dof_chip = !dof_label.is_empty()
         && (!dof_label.contains("Sketch DOF")
-            || workspace == WorkspaceMode::Sketch
+            || in_sketch
             || (active_profile == WorkspaceProfile::Drafting2d
                 && workspace != WorkspaceMode::Drawing));
     let (max_timeline_chips, label_budget) = if show_dof_chip && dof_label.chars().count() > 10 {

@@ -526,8 +526,8 @@ impl StudioState {
     /// sketch draw tool (`Line`, `Rectangle`, `Circle`, `Arc`, or `Spline`) is selected.
     #[must_use]
     pub const fn is_sketch_draw_tool_active(&self) -> bool {
-        let in_2d = matches!(self.workspace, WorkspaceMode::Sketch)
-            || matches!(self.active_profile, WorkspaceProfile::Drafting2d);
+        let in_2d =
+            self.in_sketch_session() || matches!(self.active_profile, WorkspaceProfile::Drafting2d);
         in_2d
             && matches!(
                 self.active_tool,
@@ -544,16 +544,14 @@ impl StudioState {
     /// Enters interactive canvas sketch draw mode for `icon` (`Line`, `Rectangle`, `Circle`,
     /// `Arc`, or `Spline`) without inserting hardcoded geometry.
     pub fn enter_sketch_tool(&mut self, icon: CadIcon) {
+        if !self.in_sketch_session() && self.active_profile != WorkspaceProfile::Drafting2d {
+            self.enter_sketch_session();
+        }
         let _ = self.ensure_active_sketch();
         self.active_tool = Some(icon);
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
-        if self.workspace != WorkspaceMode::Sketch
-            && self.active_profile != WorkspaceProfile::Drafting2d
-        {
-            self.workspace = WorkspaceMode::Sketch;
-        }
         self.refresh_sketch_dof();
         let prompt = match icon {
             CadIcon::Line => "Line tool: click start and end points on the canvas (Esc to exit)",
@@ -1107,12 +1105,21 @@ impl StudioState {
     }
 
     /// Finishes (solves and stages closed profiles) or discards the active 2D sketch and returns
-    /// to 3D `Part` workspace mode.
+    /// to the parent workbench (`Part` by default).
     ///
     /// # Errors
     ///
     /// Returns [`AppError`] if `discard` is `false` and no active sketch exists or solving fails.
     pub fn sketch_finish(&mut self, discard: bool) -> Result<usize, AppError> {
+        let return_ws = self
+            .sketch_session
+            .take()
+            .map_or(WorkspaceMode::Part, |s| s.return_workspace);
+        let next_ws = if matches!(return_ws, WorkspaceMode::Sketch) {
+            WorkspaceMode::Part
+        } else {
+            return_ws
+        };
         if discard {
             self.active_sketch = None;
             self.active_tool = None;
@@ -1120,9 +1127,10 @@ impl StudioState {
             self.sketch_hover_point = None;
             self.sketch_scribble_points.clear();
             self.sketch_dof_label.clear();
-            self.workspace = WorkspaceMode::Part;
-            self.snap_view(StandardView::Isometric);
+            self.workspace = next_ws;
+            self.restore_3d_camera();
             self.bump_sketch_revision();
+            self.sync_active_tab_metadata();
             self.toast = Some((false, "Sketch discarded".to_owned()));
             return Ok(0);
         }
@@ -1148,8 +1156,9 @@ impl StudioState {
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
         self.refresh_sketch_dof();
-        self.workspace = WorkspaceMode::Part;
-        self.snap_view(StandardView::Isometric);
+        self.workspace = next_ws;
+        self.restore_3d_camera();
+        self.sync_active_tab_metadata();
         self.toast = Some((
             false,
             format!("Sketch finished ({profile_count} closed profile(s) staged)"),

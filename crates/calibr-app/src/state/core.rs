@@ -1,15 +1,17 @@
 //! Core `StudioState` plumbing: revisions, sheets, ids, and palette toggling.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use calibr::model::{BodyId, CstItem, FeatureId};
-use calibr::view::{OrbitCamera, ProjectionMode, ShadingMode, StandardView, ThemeMode};
+use calibr::view::{NavPreset, OrbitCamera, ProjectionMode, ShadingMode, StandardView, ThemeMode};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::{ActivityPhase, ActorKind};
 
 use super::{
-    InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+    DocumentSessionSnapshot, DocumentTabEntry, DocumentTabSummary, InspectorPanel,
+    SketchSessionState, StudioState, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
 };
+use crate::document::CommandHistory;
 use crate::error::AppError;
 
 impl StudioState {
@@ -261,6 +263,37 @@ impl StudioState {
         }
     }
 
+    /// Returns `true` when a modal contextual 2D sketch session is currently active.
+    #[must_use]
+    pub const fn in_sketch_session(&self) -> bool {
+        self.sketch_session.is_some() || matches!(self.workspace, WorkspaceMode::Sketch)
+    }
+
+    /// Returns the top-level workbench shown in the Workspace Switcher (never `Sketch`).
+    #[must_use]
+    pub const fn active_switcher_workspace(&self) -> WorkspaceMode {
+        if let Some(session) = self.sketch_session {
+            if matches!(session.return_workspace, WorkspaceMode::Sketch) {
+                WorkspaceMode::Part
+            } else {
+                session.return_workspace
+            }
+        } else if matches!(self.workspace, WorkspaceMode::Sketch) {
+            WorkspaceMode::Part
+        } else {
+            self.workspace
+        }
+    }
+
+    /// Enters a modal contextual 2D sketch session, remembering the current workbench to restore on exit.
+    pub fn enter_sketch_session(&mut self) {
+        let return_ws = self.active_switcher_workspace();
+        self.sketch_session = Some(SketchSessionState {
+            return_workspace: return_ws,
+        });
+        self.set_workspace(WorkspaceMode::Sketch);
+    }
+
     /// Switches active workspace mode (`Part`, `Surface`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, `Render`).
     pub fn set_workspace(&mut self, mode: WorkspaceMode) {
         let prev_workspace = self.workspace;
@@ -273,6 +306,16 @@ impl StudioState {
         self.workspace = mode;
         self.active_tool = None;
         if mode == WorkspaceMode::Sketch {
+            if self.sketch_session.is_none() {
+                let return_ws = if prev_workspace == WorkspaceMode::Sketch {
+                    WorkspaceMode::Part
+                } else {
+                    prev_workspace
+                };
+                self.sketch_session = Some(SketchSessionState {
+                    return_workspace: return_ws,
+                });
+            }
             if self.active_sketch.is_none() {
                 let _ = self.ensure_active_sketch();
                 self.refresh_sketch_dof();
@@ -285,19 +328,22 @@ impl StudioState {
             {
                 self.frame_blank_sketch_camera();
             }
-        } else if prev_workspace == WorkspaceMode::Sketch
-            && matches!(
-                mode,
-                WorkspaceMode::Part
-                    | WorkspaceMode::Surface
-                    | WorkspaceMode::Assembly
-                    | WorkspaceMode::SheetMetal
-                    | WorkspaceMode::Sim
-                    | WorkspaceMode::Inspect
-                    | WorkspaceMode::Render
-            )
-        {
-            self.restore_3d_camera();
+        } else {
+            self.sketch_session = None;
+            if prev_workspace == WorkspaceMode::Sketch
+                && matches!(
+                    mode,
+                    WorkspaceMode::Part
+                        | WorkspaceMode::Surface
+                        | WorkspaceMode::Assembly
+                        | WorkspaceMode::SheetMetal
+                        | WorkspaceMode::Sim
+                        | WorkspaceMode::Inspect
+                        | WorkspaceMode::Render
+                )
+            {
+                self.restore_3d_camera();
+            }
         }
         if mode == WorkspaceMode::Drawing || prev_workspace == WorkspaceMode::Drawing {
             self.bump_scene_revision();
@@ -307,12 +353,12 @@ impl StudioState {
             self.scene.shading = ShadingMode::RealisticPbr;
             self.bump_scene_revision();
         }
+        self.sync_active_tab_metadata();
     }
 
-    /// Switches active [`WorkspaceProfile`], updates default [`NavPreset`](calibr::view::NavPreset), and refreshes command ranking.
+    /// Switches active [`WorkspaceProfile`] and refreshes command ranking without overwriting `nav_preset`.
     pub fn set_profile(&mut self, profile: WorkspaceProfile) {
         self.active_profile = profile;
-        self.nav_preset = profile.default_nav_preset();
         self.active_tool = None;
         if let Some((ref query, ref mut items)) = self.command_palette {
             let ranked = palette_items_for_profile(profile);
@@ -334,6 +380,19 @@ impl StudioState {
                 self.nav_preset.label()
             ),
         ));
+    }
+
+    /// Updates and persists the active viewport [`NavPreset`] independently of workspace/profile.
+    pub fn set_nav_preset(&mut self, preset: NavPreset) -> NavPreset {
+        self.nav_preset = preset;
+        self.copilot.settings.studio.nav_preset =
+            crate::settings::nav_preset_slug(preset).to_owned();
+        self.toast = Some((false, format!("Navigation preset: {}", preset.label())));
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        if !self.automation_enabled {
+            let _ = self.copilot.settings.save_default();
+        }
+        preset
     }
 
     /// Cycles to the next [`WorkspaceProfile`] in canonical selector order.
@@ -375,7 +434,7 @@ impl StudioState {
         !self.zen_mode
             && !matches!(self.workspace, WorkspaceMode::Drawing)
             && (matches!(self.active_profile, WorkspaceProfile::Drafting2d)
-                || matches!(self.workspace, WorkspaceMode::Sketch))
+                || self.in_sketch_session())
     }
 
     pub(super) fn next_feature_id(&self) -> FeatureId {
@@ -582,5 +641,309 @@ impl StudioState {
             let _ = self.copilot.settings.save_default();
         }
         invert
+    }
+
+    fn ensure_open_tabs_initialized(&mut self) {
+        if self.open_tabs.is_empty() {
+            self.open_tabs.push(DocumentTabEntry {
+                id: 1,
+                title: self.doc_title.clone(),
+                dirty: self.is_dirty(),
+                workspace: self.workspace,
+                session: None,
+            });
+            self.active_tab_idx = 0;
+            self.next_tab_id = self.next_tab_id.max(2);
+        } else if self.active_tab_idx >= self.open_tabs.len() {
+            self.active_tab_idx = 0;
+        }
+    }
+
+    pub(crate) fn sync_active_tab_metadata(&mut self) {
+        if self.open_tabs.is_empty() {
+            return;
+        }
+        let idx = self.active_tab_idx.min(self.open_tabs.len() - 1);
+        let title = self.doc_title.clone();
+        let dirty = self.is_dirty();
+        let workspace = self.workspace;
+        if let Some(tab) = self.open_tabs.get_mut(idx) {
+            tab.title = title;
+            tab.dirty = dirty;
+            tab.workspace = workspace;
+            tab.session = None;
+        }
+    }
+
+    fn capture_active_tab_snapshot(&self) -> DocumentSessionSnapshot {
+        DocumentSessionSnapshot {
+            doc_title: self.doc_title.clone(),
+            lifecycle: self.lifecycle,
+            configs: self.configs.clone(),
+            active_config: self.active_config.clone(),
+            active_config_id: self.active_config_id,
+            baseline_doc: self.baseline_doc.clone(),
+            workspace: self.workspace,
+            sketch_session: self.sketch_session,
+            history: self.history.clone(),
+            last_eval: self.last_eval.clone(),
+            last_eval_digest: self.last_eval_digest,
+            scene: self.scene.clone(),
+            active_sketch: self.active_sketch.clone(),
+            features: self.features.clone(),
+            bodies: self.bodies.clone(),
+            params: self.params.clone(),
+            collapsed_bodies: self.collapsed_bodies.clone(),
+            inspector: self.inspector.clone(),
+            sketch_dof_label: self.sketch_dof_label.clone(),
+            selection_label: self.selection_label.clone(),
+            paper_sheets: self.paper_sheets.clone(),
+            active_sheet_index: self.active_sheet_index,
+            mesh_bodies: self.mesh_bodies.clone(),
+            converted_brep_bodies: self.converted_brep_bodies.clone(),
+            assembly_mates: self.assembly_mates.clone(),
+            assembly_joints: self.assembly_joints.clone(),
+            exploded_view: self.exploded_view,
+            explode_steps: self.explode_steps.clone(),
+            explode_factor: self.explode_factor,
+            sim_setup: self.sim_setup.clone(),
+            design_study: self.design_study.clone(),
+            render_studio: self.render_studio.clone(),
+            ergo: self.ergo.clone(),
+            print_preflight: self.print_preflight.clone(),
+            overlay_3d_lines: self.overlay_3d_lines.clone(),
+            sim_mesh_wireframe_lines: self.sim_mesh_wireframe_lines.clone(),
+            world_callouts: self.world_callouts.clone(),
+            colored_callouts: self.colored_callouts.clone(),
+            witness_lines: self.witness_lines.clone(),
+        }
+    }
+
+    fn restore_tab_snapshot(&mut self, snap: DocumentSessionSnapshot) {
+        self.doc_title = snap.doc_title;
+        self.lifecycle = snap.lifecycle;
+        self.configs = snap.configs;
+        self.active_config = snap.active_config;
+        self.active_config_id = snap.active_config_id;
+        self.baseline_doc = snap.baseline_doc;
+        self.workspace = snap.workspace;
+        self.sketch_session = snap.sketch_session;
+        self.history = snap.history;
+        self.last_eval = snap.last_eval;
+        self.last_eval_digest = snap.last_eval_digest;
+        self.scene = snap.scene;
+        self.active_sketch = snap.active_sketch;
+        self.features = snap.features;
+        self.bodies = snap.bodies;
+        self.params = snap.params;
+        self.collapsed_bodies = snap.collapsed_bodies;
+        self.inspector = snap.inspector;
+        self.sketch_dof_label = snap.sketch_dof_label;
+        self.selection_label = snap.selection_label;
+        self.paper_sheets = snap.paper_sheets;
+        self.active_sheet_index = snap.active_sheet_index;
+        self.mesh_bodies = snap.mesh_bodies;
+        self.converted_brep_bodies = snap.converted_brep_bodies;
+        self.assembly_mates = snap.assembly_mates;
+        self.assembly_joints = snap.assembly_joints;
+        self.exploded_view = snap.exploded_view;
+        self.explode_steps = snap.explode_steps;
+        self.explode_factor = snap.explode_factor;
+        self.sim_setup = snap.sim_setup;
+        self.design_study = snap.design_study;
+        self.render_studio = snap.render_studio;
+        self.ergo = snap.ergo;
+        self.print_preflight = snap.print_preflight;
+        self.overlay_3d_lines = snap.overlay_3d_lines;
+        self.sim_mesh_wireframe_lines = snap.sim_mesh_wireframe_lines;
+        self.world_callouts = snap.world_callouts;
+        self.colored_callouts = snap.colored_callouts;
+        self.witness_lines = snap.witness_lines;
+        self.active_tool = None;
+        self.active_gizmo_handles.clear();
+        self.active_gizmo_drag = None;
+        self.sketch_draw_anchor = None;
+        self.sketch_hover_point = None;
+        self.sketch_scribble_points.clear();
+        self.isolated_body = None;
+        self.isolated_instance = None;
+        self.pre_isolation_visibility.clear();
+        self.bump_geometry_revision();
+        self.bump_sketch_revision();
+    }
+
+    /// Returns ordered summaries of all open document tabs for the TopBar tab strip.
+    #[must_use]
+    pub fn doc_tab_summaries(&self) -> Vec<DocumentTabSummary> {
+        if self.open_tabs.is_empty() {
+            return vec![DocumentTabSummary {
+                id: 1,
+                title: self.doc_title.clone(),
+                dirty: self.is_dirty(),
+                workspace: self.workspace,
+                active: true,
+            }];
+        }
+        let active_idx = self.active_tab_idx.min(self.open_tabs.len() - 1);
+        self.open_tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let is_active = idx == active_idx;
+                DocumentTabSummary {
+                    id: entry.id,
+                    title: if is_active {
+                        self.doc_title.clone()
+                    } else {
+                        entry.title.clone()
+                    },
+                    dirty: if is_active {
+                        self.is_dirty()
+                    } else {
+                        entry.dirty
+                    },
+                    workspace: if is_active {
+                        self.workspace
+                    } else {
+                        entry.workspace
+                    },
+                    active: is_active,
+                }
+            })
+            .collect()
+    }
+
+    fn suspend_active_tab(&mut self) {
+        let prev_idx = self.active_tab_idx;
+        let title = self.doc_title.clone();
+        let dirty = self.is_dirty();
+        let workspace = self.workspace;
+        let snapshot = self.capture_active_tab_snapshot();
+        if let Some(prev_tab) = self.open_tabs.get_mut(prev_idx) {
+            prev_tab.title = title;
+            prev_tab.dirty = dirty;
+            prev_tab.workspace = workspace;
+            prev_tab.session = Some(Box::new(snapshot));
+        }
+    }
+
+    /// Opens a fresh blank Part document tab and switches focus to it.
+    pub fn new_document_tab(&mut self) -> usize {
+        self.ensure_open_tabs_initialized();
+        self.suspend_active_tab();
+
+        let new_id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let new_title = format!("untitled_{new_id}.calibr");
+        let blank_doc = crate::document::blank_cst_document();
+        let mut blank_scene = calibr::view::CadScene::new();
+        blank_scene.theme = self.theme;
+        let fresh = DocumentSessionSnapshot {
+            doc_title: new_title.clone(),
+            lifecycle: calibr::model::LifecycleState::InWork,
+            configs: vec!["Default".to_string()],
+            active_config: "Default".to_string(),
+            active_config_id: None,
+            baseline_doc: blank_doc.clone(),
+            workspace: WorkspaceMode::Part,
+            sketch_session: None,
+            history: CommandHistory::new(blank_doc, crate::document::DEFAULT_UNDO_CAPACITY),
+            last_eval: None,
+            last_eval_digest: None,
+            scene: blank_scene,
+            active_sketch: None,
+            features: Vec::new(),
+            bodies: Vec::new(),
+            params: Vec::new(),
+            collapsed_bodies: BTreeSet::new(),
+            inspector: InspectorPanel::Hidden,
+            sketch_dof_label: "Manifold Ready".to_string(),
+            selection_label: "0 selected".to_string(),
+            paper_sheets: vec!["Sheet 1".to_string()],
+            active_sheet_index: 0,
+            mesh_bodies: BTreeMap::new(),
+            converted_brep_bodies: BTreeMap::new(),
+            assembly_mates: Vec::new(),
+            assembly_joints: Vec::new(),
+            exploded_view: false,
+            explode_steps: Vec::new(),
+            explode_factor: 0.0,
+            sim_setup: super::SimSetupState::default(),
+            design_study: crate::study::DesignStudyState::default(),
+            render_studio: crate::render_studio::RenderStudioState::default(),
+            ergo: crate::ergo::ErgoPanelState::default(),
+            print_preflight: crate::print_preflight::PrintPreflightState::default(),
+            overlay_3d_lines: Vec::new(),
+            sim_mesh_wireframe_lines: Vec::new(),
+            world_callouts: Vec::new(),
+            colored_callouts: Vec::new(),
+            witness_lines: Vec::new(),
+        };
+        self.restore_tab_snapshot(fresh);
+        self.open_tabs.push(DocumentTabEntry {
+            id: new_id,
+            title: new_title,
+            dirty: false,
+            workspace: WorkspaceMode::Part,
+            session: None,
+        });
+        self.active_tab_idx = self.open_tabs.len() - 1;
+        self.show_start_hub = false;
+        self.active_tab_idx
+    }
+
+    /// Switches to the open document tab at `idx`, suspending the previously active tab.
+    pub fn switch_document_tab(&mut self, idx: usize) -> bool {
+        self.ensure_open_tabs_initialized();
+        if idx >= self.open_tabs.len() || idx == self.active_tab_idx {
+            return false;
+        }
+        self.suspend_active_tab();
+        let next_session = self
+            .open_tabs
+            .get_mut(idx)
+            .and_then(|tab| tab.session.take());
+        self.active_tab_idx = idx;
+        if let Some(session) = next_session {
+            self.restore_tab_snapshot(*session);
+        }
+        self.sync_active_tab_metadata();
+        true
+    }
+
+    /// Closes the document tab at `idx` when more than one tab is open.
+    pub fn close_document_tab(&mut self, idx: usize) -> bool {
+        self.ensure_open_tabs_initialized();
+        if self.open_tabs.len() <= 1 || idx >= self.open_tabs.len() {
+            return false;
+        }
+        if idx == self.active_tab_idx {
+            let next_idx = if idx > 0 { idx - 1 } else { 1 };
+            let _ = self.switch_document_tab(next_idx);
+        }
+        self.open_tabs.remove(idx);
+        if self.active_tab_idx > idx {
+            self.active_tab_idx -= 1;
+        }
+        if self.active_tab_idx >= self.open_tabs.len() {
+            self.active_tab_idx = self.open_tabs.len().saturating_sub(1);
+        }
+        self.sync_active_tab_metadata();
+        true
+    }
+
+    /// Snapshot adapter returning the active [`ViewportSnapshot`](crate::viewport_bridge::ViewportSnapshot)
+    /// for `PersistentStudioRenderer` and `SharedViewportBridge`.
+    #[must_use]
+    pub fn active_workspace_snapshot(&self) -> crate::viewport_bridge::ViewportSnapshot {
+        crate::viewport_bridge::ViewportSnapshot::from_state(self)
+    }
+
+    /// Snapshot adapter returning the active [`StudioAutomationState`](calibr_axp::StudioAutomationState)
+    /// for `calibr-axp` and `LiveStudioController`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn active_automation_snapshot(&self) -> calibr_axp::StudioAutomationState {
+        crate::automation::build_studio_automation_state(self)
     }
 }

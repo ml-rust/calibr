@@ -19,9 +19,9 @@ use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 
 use super::{
     ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
-    ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel, MassPropsCache,
-    OnboardingTutorial, ParamRow, PersistentAssistantRuntime, SidebarDragItem, SimSetupState,
-    WorkspaceMode, WorkspaceProfile, WorldCallout,
+    DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel,
+    MassPropsCache, OnboardingTutorial, ParamRow, PersistentAssistantRuntime, SidebarDragItem,
+    SimSetupState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult};
@@ -48,6 +48,14 @@ pub struct StudioState {
     pub baseline_doc: CstDocument,
     /// Active workspace tab (`Part`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`).
     pub workspace: WorkspaceMode,
+    /// Active modal contextual sketch session, storing the parent workbench to restore on exit.
+    pub sketch_session: Option<SketchSessionState>,
+    /// Open document tabs in the center TopBar strip (`session` is `None` for `active_tab_idx`).
+    pub(crate) open_tabs: Vec<DocumentTabEntry>,
+    /// Zero-based index of the currently active document tab inside `open_tabs`.
+    pub active_tab_idx: usize,
+    /// Monotonic tab identifier allocator.
+    pub(crate) next_tab_id: u64,
     /// Active workflow profile (`Mcad`, `Direct`, `Maker`, `Drafting2d`, `SimCam`, `Viz`).
     pub active_profile: WorkspaceProfile,
     /// Object snap toggle (`F3`) for 2D drafting and sketching.
@@ -313,6 +321,10 @@ impl Default for StudioState {
             active_config_id: Some(ConfigId(1)),
             baseline_doc: crate::document::default_cst_document(),
             workspace: WorkspaceMode::Part,
+            sketch_session: None,
+            open_tabs: Vec::new(),
+            active_tab_idx: 0,
+            next_tab_id: 2,
             active_profile: WorkspaceProfile::Mcad,
             osnap_enabled: true,
             ortho_enabled: false,

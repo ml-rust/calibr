@@ -361,7 +361,7 @@ pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
                     action: Some(StudioAction::WorkspaceSet {
                         workspace: "sketch".to_owned(),
                     }),
-                    target_semantic_id: Some("workspace.sketch".to_owned()),
+                    target_semantic_id: Some("tool.create-sketch".to_owned()),
                     predicate: Some(TutorialPredicate::WorkspaceIs {
                         workspace: "sketch".to_owned(),
                     }),
@@ -386,7 +386,7 @@ pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
                     action: Some(StudioAction::WorkspaceSet {
                         workspace: "part".to_owned(),
                     }),
-                    target_semantic_id: Some("workspace.part".to_owned()),
+                    target_semantic_id: Some("tool.finish-sketch".to_owned()),
                     predicate: Some(TutorialPredicate::WorkspaceIs {
                         workspace: "part".to_owned(),
                     }),
@@ -415,7 +415,7 @@ pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
                     action: Some(StudioAction::DocOpenSample {
                         sample_id: "mounting-bracket".to_owned(),
                     }),
-                    target_semantic_id: Some("workspace.part".to_owned()),
+                    target_semantic_id: Some("topbar.workspace-switcher".to_owned()),
                     predicate: Some(TutorialPredicate::BodyCountAtLeast { count: 1 }),
                 },
                 TutorialStep {
@@ -451,7 +451,7 @@ pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
                     action: Some(StudioAction::WorkspaceSet {
                         workspace: "sheetmetal".to_owned(),
                     }),
-                    target_semantic_id: Some("workspace.sheetmetal".to_owned()),
+                    target_semantic_id: Some("topbar.workspace-switcher".to_owned()),
                     predicate: Some(TutorialPredicate::WorkspaceIs {
                         workspace: "sheetmetal".to_owned(),
                     }),
@@ -489,7 +489,7 @@ pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
                     action: Some(StudioAction::DocOpenSample {
                         sample_id: "mounting-bracket".to_owned(),
                     }),
-                    target_semantic_id: Some("workspace.part".to_owned()),
+                    target_semantic_id: Some("topbar.workspace-switcher".to_owned()),
                     predicate: Some(TutorialPredicate::BodyCountAtLeast { count: 1 }),
                 },
                 TutorialStep {
@@ -499,7 +499,7 @@ pub fn start_hub_tutorials() -> Vec<OnboardingTutorial> {
                     action: Some(StudioAction::WorkspaceSet {
                         workspace: "sim".to_owned(),
                     }),
-                    target_semantic_id: Some("workspace.sim".to_owned()),
+                    target_semantic_id: Some("topbar.workspace-switcher".to_owned()),
                     predicate: Some(TutorialPredicate::WorkspaceIs {
                         workspace: "sim".to_owned(),
                     }),
@@ -529,6 +529,7 @@ impl StudioState {
         settings.studio.ui_zoom_percent = normalized_zoom;
         state.ui_zoom_percent = normalized_zoom;
         state.invert_scroll_zoom = settings.studio.invert_scroll_zoom;
+        state.nav_preset = crate::settings::parse_nav_preset(&settings.studio.nav_preset);
         let resolved_theme = settings.studio.theme.resolve(detect_os_theme_hint());
         state.apply_resolved_theme(resolved_theme);
         let mut popup = settings.copilot_popup;
@@ -569,6 +570,10 @@ impl StudioState {
         self.pre_isolation_visibility.clear();
         self.collapsed_bodies.clear();
         self.workspace = mode;
+        self.sketch_session =
+            (mode == WorkspaceMode::Sketch).then_some(super::SketchSessionState {
+                return_workspace: WorkspaceMode::Part,
+            });
         self.active_tool = None;
         self.inspector = InspectorPanel::Hidden;
         self.mesh_bodies.clear();
@@ -603,6 +608,7 @@ impl StudioState {
 
         self.doc_title = title.to_string();
         self.set_cst_document(crate::document::blank_cst_document());
+        self.sync_active_tab_metadata();
         self.scene.camera = OrbitCamera::default();
         if mode == WorkspaceMode::Sketch {
             let _ = self.ensure_active_sketch();

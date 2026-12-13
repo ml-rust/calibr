@@ -1256,7 +1256,8 @@ impl StudioState {
             StudioAction::StatusCycleNavPreset => {
                 let all = NavPreset::all();
                 let idx = all.iter().position(|&p| p == self.nav_preset).unwrap_or(0);
-                self.nav_preset = all[(idx + 1) % all.len()];
+                let next = all[(idx + 1) % all.len()];
+                self.set_nav_preset(next);
                 let preset = self.nav_preset.label();
                 (
                     format!("Navigation preset: {preset}"),

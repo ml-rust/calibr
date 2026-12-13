@@ -1,14 +1,22 @@
 //! Workspace modes, profiles, layout metrics, inspector panels, and drag/prompt state.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cadr::brep::{BrepModel, SolidId};
+use cadr::mesh::HalfEdgeMesh;
+use calibr::assembly::{KinematicJoint, MateSpec};
+use calibr::features::PartEvaluation;
+use calibr::model::{BodyId, ConfigId, ContentHash, CstDocument, LifecycleState};
 use calibr::sim::MoldToolingReport;
+use calibr::sketch::{IconCullConfig, Sketch2d};
 use calibr::step::StepImportReport;
-use calibr::view::{MeasureResult, NavPreset};
+use calibr::view::{CadScene, GpuOverlayLine3d, MeasureResult, NavPreset};
 use serde::{Deserialize, Serialize};
 
-use super::StudioState;
+use super::{ExplodeStepEntry, SimSetupState, StudioState};
 use crate::components::icons::CadIcon;
+use crate::document::CommandHistory;
 use crate::settings::PopupGeometry;
 
 /// Top-bar Row 1 height in logical pixels.
@@ -53,7 +61,7 @@ pub enum WorkspaceMode {
 }
 
 impl WorkspaceMode {
-    /// All 9 workspace tabs in canonical top-bar order.
+    /// All 9 workspace variants in legacy compatibility order.
     pub const ALL: [Self; 9] = [
         Self::Part,
         Self::Surface,
@@ -65,6 +73,34 @@ impl WorkspaceMode {
         Self::Inspect,
         Self::Render,
     ];
+
+    /// Top-level workbenches exposed in the `TopBar` Workspace Switcher (`Sketch` is contextual modal).
+    pub const SWITCHER: [Self; 8] = [
+        Self::Part,
+        Self::Surface,
+        Self::Assembly,
+        Self::Drawing,
+        Self::SheetMetal,
+        Self::Sim,
+        Self::Inspect,
+        Self::Render,
+    ];
+
+    /// Stable switcher value slug (`"part"`, `"surface"`, `"assembly"`, ...).
+    #[must_use]
+    pub const fn switcher_slug(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Surface => "surface",
+            Self::Sketch => "sketch",
+            Self::Assembly => "assembly",
+            Self::Drawing => "drawing",
+            Self::SheetMetal => "sheetmetal",
+            Self::Sim => "sim",
+            Self::Inspect => "inspect",
+            Self::Render => "render",
+        }
+    }
 
     /// Short segmented-tab label displayed beside the workspace vector icon.
     #[must_use]
@@ -640,6 +676,82 @@ pub struct FilePromptState {
     pub mode: FilePromptMode,
     /// Editable filesystem path string.
     pub path_input: String,
+}
+
+/// Modal contextual 2D sketch session tracking the parent workbench to restore on exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SketchSessionState {
+    /// Parent 3D workspace active before entering the modal sketch session.
+    pub return_workspace: WorkspaceMode,
+}
+
+/// Lightweight read-only summary of one open document tab rendered in the center TopBar strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentTabSummary {
+    /// Stable monotonic tab identifier.
+    pub id: u64,
+    /// Document title shown on the tab.
+    pub title: String,
+    /// Whether the document has uncommitted edits.
+    pub dirty: bool,
+    /// Active workspace inside this document tab.
+    pub workspace: WorkspaceMode,
+    /// Whether this tab is currently active.
+    pub active: bool,
+}
+
+/// Full suspended state snapshot for an inactive multi-document tab.
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentSessionSnapshot {
+    pub(crate) doc_title: String,
+    pub(crate) lifecycle: LifecycleState,
+    pub(crate) configs: Vec<String>,
+    pub(crate) active_config: String,
+    pub(crate) active_config_id: Option<ConfigId>,
+    pub(crate) baseline_doc: CstDocument,
+    pub(crate) workspace: WorkspaceMode,
+    pub(crate) sketch_session: Option<SketchSessionState>,
+    pub(crate) history: CommandHistory,
+    pub(crate) last_eval: Option<Arc<PartEvaluation>>,
+    pub(crate) last_eval_digest: Option<ContentHash>,
+    pub(crate) scene: CadScene,
+    pub(crate) active_sketch: Option<(Sketch2d, IconCullConfig)>,
+    pub(crate) features: Vec<FeatureTreeRow>,
+    pub(crate) bodies: Vec<BodyTreeRow>,
+    pub(crate) params: Vec<ParamRow>,
+    pub(crate) collapsed_bodies: BTreeSet<u64>,
+    pub(crate) inspector: InspectorPanel,
+    pub(crate) sketch_dof_label: String,
+    pub(crate) selection_label: String,
+    pub(crate) paper_sheets: Vec<String>,
+    pub(crate) active_sheet_index: usize,
+    pub(crate) mesh_bodies: BTreeMap<BodyId, HalfEdgeMesh>,
+    pub(crate) converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
+    pub(crate) assembly_mates: Vec<MateSpec>,
+    pub(crate) assembly_joints: Vec<KinematicJoint>,
+    pub(crate) exploded_view: bool,
+    pub(crate) explode_steps: Vec<ExplodeStepEntry>,
+    pub(crate) explode_factor: f64,
+    pub(crate) sim_setup: SimSetupState,
+    pub(crate) design_study: crate::study::DesignStudyState,
+    pub(crate) render_studio: crate::render_studio::RenderStudioState,
+    pub(crate) ergo: crate::ergo::ErgoPanelState,
+    pub(crate) print_preflight: crate::print_preflight::PrintPreflightState,
+    pub(crate) overlay_3d_lines: Vec<GpuOverlayLine3d>,
+    pub(crate) sim_mesh_wireframe_lines: Vec<([f32; 3], [f32; 3])>,
+    pub(crate) world_callouts: Vec<WorldCallout>,
+    pub(crate) colored_callouts: Vec<(WorldCallout, [f32; 4])>,
+    pub(crate) witness_lines: Vec<([f64; 3], [f64; 3], [f32; 4])>,
+}
+
+/// Internal entry in `StudioState::open_tabs` (`session` is `None` for the live active tab).
+#[derive(Debug, Clone)]
+pub(crate) struct DocumentTabEntry {
+    pub(crate) id: u64,
+    pub(crate) title: String,
+    pub(crate) dirty: bool,
+    pub(crate) workspace: WorkspaceMode,
+    pub(crate) session: Option<Box<DocumentSessionSnapshot>>,
 }
 
 /// Reference-counted initial state wrapper implementing `PartialEq` by pointer identity for Dioxus props.

@@ -94,7 +94,7 @@ fn undo_redo_mutates_and_restores_cst_document_state() -> Result<(), AppError> {
 }
 
 #[test]
-fn profile_switch_updates_nav_preset_and_prioritizes_palette_commands() {
+fn profile_switch_preserves_nav_preset_and_prioritizes_palette_commands() {
     let mut state = StudioState::default();
     assert_eq!(state.active_profile, WorkspaceProfile::Mcad);
     assert_eq!(state.nav_preset, NavPreset::Calibr);
@@ -103,7 +103,7 @@ fn profile_switch_updates_nav_preset_and_prioritizes_palette_commands() {
     for profile in WorkspaceProfile::ALL {
         state.set_profile(profile);
         assert_eq!(state.active_profile, profile);
-        assert_eq!(state.nav_preset, profile.default_nav_preset());
+        assert_eq!(state.nav_preset, NavPreset::Calibr);
         let ranked = palette_items_for_profile(profile);
         assert!(!ranked.is_empty());
         if let Some((_, ref live_items)) = state.command_palette {
@@ -113,6 +113,10 @@ fn profile_switch_updates_nav_preset_and_prioritizes_palette_commands() {
             );
         }
     }
+
+    state.set_nav_preset(NavPreset::ClassicCad);
+    assert_eq!(state.nav_preset, NavPreset::ClassicCad);
+    assert_eq!(state.copilot.settings.studio.nav_preset, "classic_cad");
 
     let maker_top = palette_items_for_profile(WorkspaceProfile::Maker);
     assert!(
@@ -895,7 +899,8 @@ fn direct_workspace_profile_defaults_palette_and_move_face_gizmo_patch() -> Resu
     let mut state = StudioState::default();
     state.set_profile(WorkspaceProfile::Direct);
     assert_eq!(state.active_profile, WorkspaceProfile::Direct);
-    assert_eq!(state.nav_preset, NavPreset::RightDrag);
+    // NavPreset remains decoupled from WorkspaceProfile switches.
+    assert_eq!(state.nav_preset, NavPreset::Calibr);
 
     let _ = state.evaluate_and_sync_scene()?;
     let (bid, fid) = {
@@ -1605,4 +1610,46 @@ fn orbit_by_and_pan_by_follow_grab_object_screen_directions() {
         "expected down-drag pan to shift camera up (+Z), got target={:?}",
         state.scene.camera.target
     );
+}
+
+#[test]
+fn multi_document_tabs_preserve_isolated_sessions_and_close_cleanly() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.doc_title = "bracket.calibr".to_owned();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.apply_param_edit("tab_a", "42 mm")?;
+    assert_eq!(state.doc_tab_summaries().len(), 1);
+    assert!(!state.close_document_tab(0));
+
+    let idx_b = state.new_document_tab();
+    assert_eq!(idx_b, 1);
+    assert_eq!(state.doc_tab_summaries().len(), 2);
+    assert!(state.doc_title.starts_with("untitled_"));
+    assert!(state.bodies.is_empty());
+
+    assert!(state.switch_document_tab(0));
+    assert_eq!(state.doc_title, "bracket.calibr");
+    assert!(state.params.iter().any(|p| p.name == "tab_a"));
+
+    assert!(state.close_document_tab(1));
+    assert_eq!(state.doc_tab_summaries().len(), 1);
+    assert_eq!(state.doc_title, "bracket.calibr");
+    Ok(())
+}
+
+#[test]
+fn modal_contextual_sketch_session_returns_to_parent_workspace() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.set_workspace(WorkspaceMode::SheetMetal);
+    state.enter_sketch_session();
+    assert!(state.in_sketch_session());
+    assert_eq!(state.workspace, WorkspaceMode::Sketch);
+    assert_eq!(state.active_switcher_workspace(), WorkspaceMode::SheetMetal);
+
+    state.sketch_add_rect(25.0, 15.0)?;
+    let profiles = state.sketch_finish(false)?;
+    assert_eq!(profiles, 1);
+    assert!(!state.in_sketch_session());
+    assert_eq!(state.workspace, WorkspaceMode::SheetMetal);
+    Ok(())
 }

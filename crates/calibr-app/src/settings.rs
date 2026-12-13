@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use calibr::view::ThemeMode;
+use calibr::view::{NavPreset, ThemeMode};
 use calibr_axp::{LlmConfig, LlmProviderPreset, RedactedSecret};
 use serde::{Deserialize, Serialize};
 
@@ -1164,6 +1164,42 @@ const fn default_true() -> bool {
 
 fn default_nav_preset() -> String {
     "calibr".to_owned()
+}
+
+/// Converts a persisted navigation preset identifier into a [`NavPreset`].
+#[must_use]
+pub fn parse_nav_preset(raw: &str) -> NavPreset {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "classic" | "classic_cad" | "classiccad" | "classic cad" => NavPreset::ClassicCad,
+        "trackpad" => NavPreset::Trackpad,
+        "right_drag" | "rightdrag" | "right drag" | "right-drag" => NavPreset::RightDrag,
+        "middle_orbit" | "middleorbit" | "middle orbit" => NavPreset::MiddleOrbit,
+        "shift_middle_pan" | "shiftmiddlepan" | "shift+middle pan" => NavPreset::ShiftMiddlePan,
+        "shift_middle_orbit" | "shiftmiddleorbit" | "shift+middle orbit" => {
+            NavPreset::ShiftMiddleOrbit
+        }
+        "alt_left_orbit" | "altleftorbit" | "alt+left orbit" => NavPreset::AltLeftOrbit,
+        "middle_right_chord_orbit" | "middlerightchordorbit" | "middle+right orbit" => {
+            NavPreset::MiddleRightChordOrbit
+        }
+        _ => NavPreset::Calibr,
+    }
+}
+
+/// Returns the canonical persistence slug for `preset`.
+#[must_use]
+pub const fn nav_preset_slug(preset: NavPreset) -> &'static str {
+    match preset {
+        NavPreset::Calibr => "calibr",
+        NavPreset::ClassicCad => "classic_cad",
+        NavPreset::Trackpad => "trackpad",
+        NavPreset::RightDrag => "right_drag",
+        NavPreset::MiddleOrbit => "middle_orbit",
+        NavPreset::ShiftMiddlePan => "shift_middle_pan",
+        NavPreset::ShiftMiddleOrbit => "shift_middle_orbit",
+        NavPreset::AltLeftOrbit => "alt_left_orbit",
+        NavPreset::MiddleRightChordOrbit => "middle_right_chord_orbit",
+    }
 }
 
 fn default_unit() -> String {

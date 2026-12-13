@@ -56,11 +56,12 @@ pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{SimSetupState, SimStudyKind};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;
-pub(crate) use workspace::scale_chrome_px;
 pub use workspace::{
-    BodyTreeRow, CommandPaletteItem, CommandPaletteState, FeatureBuilderKind, FeatureBuilderState,
-    FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState, InspectorPanel,
-    LEFT_DOCK_WIDTH_PX, LayoutMetrics, ParamRow, PopupDragMode, PopupDragState,
-    RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SidebarDragItem, TOOL_STRIP_ROW2_PX,
-    TOP_BAR_ROW1_PX, WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout,
+    BodyTreeRow, CommandPaletteItem, CommandPaletteState, DocumentTabSummary, FeatureBuilderKind,
+    FeatureBuilderState, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
+    InspectorPanel, LEFT_DOCK_WIDTH_PX, LayoutMetrics, ParamRow, PopupDragMode, PopupDragState,
+    RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SidebarDragItem, SketchSessionState,
+    TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    compute_layout,
 };
+pub(crate) use workspace::{DocumentSessionSnapshot, DocumentTabEntry, scale_chrome_px};

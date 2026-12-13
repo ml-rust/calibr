@@ -7,7 +7,7 @@ use axp_proto::{
     EnforcementTier, JobPayload, JobStartRequest, JobStatusProto, SessionCloseRequest,
     SessionOpenRequest, StateReadRequest,
 };
-use calibr::view::{ProjectionMode, ShadingMode};
+use calibr::view::{NavPreset, ProjectionMode, ShadingMode};
 use calibr_axp::{
     ActivityBus, CalibrAxpHost, HOST_PRESENCE_URI, HostActor, HostPresence, LiveStudioController,
     STATE_URI_STUDIO_STATE, StudioAction, StudioActionResult, StudioAutomationState,
@@ -125,7 +125,8 @@ fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus(
         })?;
         assert!(res.ok, "ProfileSet failed for {profile:?}");
         assert_eq!(nav_state.active_profile, profile);
-        assert_eq!(nav_state.nav_preset, profile.default_nav_preset());
+        // NavPreset is decoupled from WorkspaceProfile switches.
+        assert_eq!(nav_state.nav_preset, NavPreset::Calibr);
     }
 
     // Cycling profile walks cleanly across all 6 profiles and wraps around.
@@ -759,7 +760,7 @@ fn closing_unit1_sidebar_status_overlays_tutorials_and_assistant_actions_work()
                 action: Some(StudioAction::WorkspaceSet {
                     workspace: "sketch".to_owned(),
                 }),
-                target_semantic_id: Some("workspace.sketch".to_owned()),
+                target_semantic_id: Some("tool.create-sketch".to_owned()),
                 predicate: Some(calibr_axp::TutorialPredicate::WorkspaceIs {
                     workspace: "sketch".to_owned(),
                 }),
@@ -770,7 +771,7 @@ fn closing_unit1_sidebar_status_overlays_tutorials_and_assistant_actions_work()
                 action: Some(StudioAction::DocOpenSample {
                     sample_id: "mounting-bracket".to_owned(),
                 }),
-                target_semantic_id: Some("workspace.part".to_owned()),
+                target_semantic_id: Some("topbar.workspace-switcher".to_owned()),
                 predicate: Some(calibr_axp::TutorialPredicate::BodyCountAtLeast { count: 1 }),
             },
             calibr_axp::TutorialStep {

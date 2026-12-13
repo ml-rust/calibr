@@ -402,12 +402,52 @@ pub fn offset_segments(
                     radius: new_r,
                 }
             }
-            SketchSegmentKind::Nurbs(_)
-            | SketchSegmentKind::Ellipse { .. }
-            | SketchSegmentKind::Slot { .. }
-            | SketchSegmentKind::Polygon { .. } => {
+            SketchSegmentKind::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let new_r = radius + distance;
+                if new_r <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "offset distance {distance} collapses slot radius {radius}"
+                    )));
+                }
+                SketchSegmentKind::Slot {
+                    center_a: *center_a,
+                    center_b: *center_b,
+                    radius: new_r,
+                }
+            }
+            SketchSegmentKind::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                if *sides < 3 {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon requires sides >= 3, got {sides}"
+                    )));
+                }
+                let cos_half = (PI / (*sides as f64)).cos();
+                let new_r = radius + distance / cos_half.max(1e-6);
+                if new_r <= DEGEN_LEN_TOL {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "offset distance {distance} collapses polygon radius {radius}"
+                    )));
+                }
+                SketchSegmentKind::Polygon {
+                    center: *center,
+                    radius: new_r,
+                    sides: *sides,
+                    rotation: *rotation,
+                }
+            }
+            SketchSegmentKind::Nurbs(_) | SketchSegmentKind::Ellipse { .. } => {
                 return Err(SketchError::InvalidOperation(
-                    "offset_segments supports line, arc, and circle segments only".to_string(),
+                    "offset_segments does not support NURBS or ellipse segments directly"
+                        .to_string(),
                 ));
             }
         };
@@ -1068,6 +1108,35 @@ mod tests {
         assert_eq!(rep.status, ConstraintStatus::WellConstrained);
         assert!(dist2(sk.get_segment(m_id)?.kind.start_point()?, [-5.0, 2.0]) < 1e-8);
         assert!(dist2(sk.get_segment(m_id)?.kind.end_point()?, [-7.0, 6.0]) < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn offset_segments_supports_slot_and_polygon_and_rejects_ellipse() -> Result<(), SketchError> {
+        let mut sk = Sketch2d::xy();
+        let slot = sk.add_slot([0.0, 0.0], [8.0, 0.0], 2.0, false, false)?;
+        let poly = sk.add_polygon([0.0, 10.0], 4.0, 6, 0.0, false, false)?;
+        let out = offset_segments(&mut sk, &[slot, poly], 1.5)?;
+        assert_eq!(out.len(), 2);
+
+        match sk.get_segment(out[0])?.kind {
+            SketchSegmentKind::Slot { radius, .. } => assert!((radius - 3.5).abs() < 1e-9),
+            _ => return Err(SketchError::InvalidOperation("expected slot".to_owned())),
+        }
+        match sk.get_segment(out[1])?.kind {
+            SketchSegmentKind::Polygon { radius, sides, .. } => {
+                assert_eq!(sides, 6);
+                let cos_half = (PI / 6.0).cos();
+                let expected_r = 4.0 + 1.5 / cos_half;
+                assert!((radius - expected_r).abs() < 1e-9);
+                assert!((radius * cos_half - 4.0 * cos_half - 1.5).abs() < 1e-9);
+            }
+            _ => return Err(SketchError::InvalidOperation("expected polygon".to_owned())),
+        }
+
+        let ell = sk.add_ellipse([0.0, 0.0], [5.0, 0.0], 2.5, false, false)?;
+        let err = offset_segments(&mut sk, &[ell], 0.5);
+        assert!(matches!(err, Err(SketchError::InvalidOperation(_))));
         Ok(())
     }
 }

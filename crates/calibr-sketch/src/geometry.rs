@@ -657,6 +657,118 @@ impl SketchSegmentKind {
             }
         }
     }
+
+    /// Discretizes this segment into an ordered 2D polyline `(points, closed)` for viewport rendering.
+    pub fn sample_polyline(
+        &self,
+        min_curve_steps: usize,
+    ) -> Result<(Vec<[f64; 2]>, bool), SketchError> {
+        let curve_steps = min_curve_steps.max(8);
+        match self {
+            Self::Line { start, end } => Ok((vec![*start, *end], false)),
+            Self::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                let n = ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(8, 64);
+                let mut pts = Vec::with_capacity(n + 1);
+                for k in 0..=n {
+                    let ang = start_angle + sweep * (k as f64) / (n as f64);
+                    let (s, c) = ang.sin_cos();
+                    pts.push([center[0] + radius * c, center[1] + radius * s]);
+                }
+                Ok((pts, false))
+            }
+            Self::Circle { center, radius } => {
+                let n = curve_steps.max(32);
+                let mut pts = Vec::with_capacity(n);
+                for k in 0..n {
+                    let ang = TAU * (k as f64) / (n as f64);
+                    let (s, c) = ang.sin_cos();
+                    pts.push([center[0] + radius * c, center[1] + radius * s]);
+                }
+                Ok((pts, true))
+            }
+            Self::Nurbs(nc) => {
+                let n = curve_steps.max(32);
+                let (t0, t1) = nc.domain();
+                let mut pts = Vec::with_capacity(n + 1);
+                for k in 0..=n {
+                    let t = (t0 + (t1 - t0) * (k as f64) / (n as f64)).clamp(t0, t1);
+                    pts.push(
+                        nc.eval(t)
+                            .map_err(|e| SketchError::DegenerateGeometry(e.to_string()))?,
+                    );
+                }
+                Ok((pts, false))
+            }
+            Self::Ellipse {
+                center,
+                major_end,
+                minor_radius,
+            } => {
+                let n = curve_steps.max(48);
+                let (a, u_hat, v_hat) = ellipse_frame(*center, *major_end)?;
+                let mut pts = Vec::with_capacity(n);
+                for k in 0..n {
+                    let (s, c) = (TAU * (k as f64) / (n as f64)).sin_cos();
+                    pts.push([
+                        center[0] + a * c * u_hat[0] + minor_radius * s * v_hat[0],
+                        center[1] + a * c * u_hat[1] + minor_radius * s * v_hat[1],
+                    ]);
+                }
+                Ok((pts, true))
+            }
+            Self::Slot {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let pieces = slot_boundary_segments(*center_a, *center_b, *radius)?;
+                let arc_steps = (curve_steps / 2).clamp(12, 32);
+                let mut pts = Vec::with_capacity(2 + 2 * arc_steps);
+                for piece in &pieces {
+                    match piece {
+                        Self::Line { start, .. } => pts.push(*start),
+                        Self::Arc {
+                            center,
+                            radius,
+                            start_angle,
+                            sweep,
+                        } => {
+                            for k in 0..arc_steps {
+                                let ang = start_angle + sweep * (k as f64) / (arc_steps as f64);
+                                let (s, c) = ang.sin_cos();
+                                pts.push([center[0] + radius * c, center[1] + radius * s]);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok((pts, true))
+            }
+            Self::Polygon {
+                center,
+                radius,
+                sides,
+                rotation,
+            } => {
+                if *sides < 3 {
+                    return Err(SketchError::DegenerateGeometry(format!(
+                        "polygon requires sides >= 3, got {sides}"
+                    )));
+                }
+                let n = *sides as usize;
+                let mut pts = Vec::with_capacity(n);
+                for k in 0..n {
+                    pts.push(polygon_vertex(*center, *radius, *sides, *rotation, k));
+                }
+                Ok((pts, true))
+            }
+        }
+    }
 }
 
 fn ellipse_frame(
@@ -1085,9 +1197,20 @@ impl Sketch2d {
     }
 
     /// Validates and adds a constraint, returning its monotonic [`SketchConstraintId`].
+    #[inline]
     pub fn add_constraint(
         &mut self,
         constraint: SketchConstraint,
+    ) -> Result<SketchConstraintId, SketchError> {
+        self.add_constraint_with_meta(constraint, false, None)
+    }
+
+    /// Validates and adds a constraint with explicit `driven` mode and optional `expr` text.
+    pub fn add_constraint_with_meta(
+        &mut self,
+        constraint: SketchConstraint,
+        driven: bool,
+        expr: Option<String>,
     ) -> Result<SketchConstraintId, SketchError> {
         validate_constraint(self, &constraint)?;
         let id = SketchConstraintId(self.next_constraint_id);
@@ -1101,6 +1224,8 @@ impl Sketch2d {
                 id,
                 constraint,
                 enabled: true,
+                driven,
+                expr,
             },
         );
         self.dirty = true;
@@ -1271,6 +1396,170 @@ impl Sketch2d {
             .ok_or_else(|| SketchError::UnknownEntity(format!("{id}")))?;
         entry.enabled = enabled;
         self.dirty = true;
+        Ok(())
+    }
+
+    /// Toggles whether a constraint is `driven` (reference readout) vs driving, and updates its
+    /// measured value when switched to driven.
+    pub fn set_constraint_driven(
+        &mut self,
+        id: SketchConstraintId,
+        driven: bool,
+    ) -> Result<(), SketchError> {
+        if driven {
+            let measured = {
+                let entry = self.get_constraint(id)?;
+                self.measure_constraint_value(&entry.constraint)?
+            };
+            if let Some(val) = measured {
+                self.set_constraint_value(id, val)?;
+            }
+        }
+        let entry = self
+            .constraints
+            .get_mut(&id)
+            .ok_or_else(|| SketchError::UnknownEntity(format!("{id}")))?;
+        entry.driven = driven;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Updates the optional parametric expression metadata stored on a constraint entry.
+    pub fn set_constraint_expr(
+        &mut self,
+        id: SketchConstraintId,
+        expr: Option<String>,
+    ) -> Result<(), SketchError> {
+        let entry = self
+            .constraints
+            .get_mut(&id)
+            .ok_or_else(|| SketchError::UnknownEntity(format!("{id}")))?;
+        entry.expr = expr;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Updates the numeric value payload of a dimensional constraint and validates it.
+    pub fn set_constraint_value(
+        &mut self,
+        id: SketchConstraintId,
+        value: f64,
+    ) -> Result<(), SketchError> {
+        let updated = {
+            let entry = self.get_constraint(id)?;
+            match entry.constraint {
+                SketchConstraint::Distance(a, b, _) => SketchConstraint::Distance(a, b, value),
+                SketchConstraint::HorizontalDistance(a, b, _) => {
+                    SketchConstraint::HorizontalDistance(a, b, value)
+                }
+                SketchConstraint::VerticalDistance(a, b, _) => {
+                    SketchConstraint::VerticalDistance(a, b, value)
+                }
+                SketchConstraint::Radius(s, _) => SketchConstraint::Radius(s, value),
+                SketchConstraint::Diameter(s, _) => SketchConstraint::Diameter(s, value),
+                SketchConstraint::Angle(a, b, _) => SketchConstraint::Angle(a, b, value),
+                _ => {
+                    return Err(SketchError::InvalidOperation(format!(
+                        "constraint {id} has no numeric dimension value"
+                    )));
+                }
+            }
+        };
+        validate_constraint(self, &updated)?;
+        if let Some(entry) = self.constraints.get_mut(&id) {
+            entry.constraint = updated;
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Measures the current geometric scalar value for a dimensional constraint, or returns `None`
+    /// for geometric constraints without a scalar dimension.
+    pub fn measure_constraint_value(
+        &self,
+        constraint: &SketchConstraint,
+    ) -> Result<Option<f64>, SketchError> {
+        let val = match *constraint {
+            SketchConstraint::Distance(a, b, _) => {
+                let pa = self.resolve_point_handle(a)?;
+                let pb = self.resolve_point_handle(b)?;
+                Some(dist2(pa, pb))
+            }
+            SketchConstraint::HorizontalDistance(a, b, _) => {
+                let pa = self.resolve_point_handle(a)?;
+                let pb = self.resolve_point_handle(b)?;
+                Some((pb[0] - pa[0]).abs())
+            }
+            SketchConstraint::VerticalDistance(a, b, _) => {
+                let pa = self.resolve_point_handle(a)?;
+                let pb = self.resolve_point_handle(b)?;
+                Some((pb[1] - pa[1]).abs())
+            }
+            SketchConstraint::Radius(sid, _) | SketchConstraint::Diameter(sid, _) => {
+                let r = match self.get_segment(sid)?.kind {
+                    SketchSegmentKind::Circle { radius, .. }
+                    | SketchSegmentKind::Arc { radius, .. }
+                    | SketchSegmentKind::Slot { radius, .. }
+                    | SketchSegmentKind::Polygon { radius, .. } => radius,
+                    _ => {
+                        return Err(SketchError::InvalidOperation(format!(
+                            "segment {sid} has no radius"
+                        )));
+                    }
+                };
+                Some(if matches!(constraint, SketchConstraint::Diameter(..)) {
+                    2.0 * r
+                } else {
+                    r
+                })
+            }
+            SketchConstraint::Angle(sa, sb, _) => {
+                let (
+                    SketchSegmentKind::Line { start: a0, end: a1 },
+                    SketchSegmentKind::Line { start: b0, end: b1 },
+                ) = (&self.get_segment(sa)?.kind, &self.get_segment(sb)?.kind)
+                else {
+                    return Err(SketchError::InvalidOperation(
+                        "angle measurement requires two line segments".to_string(),
+                    ));
+                };
+                let d1 = [a1[0] - a0[0], a1[1] - a0[1]];
+                let d2 = [b1[0] - b0[0], b1[1] - b0[1]];
+                let cross = d1[0] * d2[1] - d1[1] * d2[0];
+                let dot = d1[0] * d2[0] + d1[1] * d2[1];
+                Some(cross.atan2(dot))
+            }
+            _ => None,
+        };
+        Ok(val)
+    }
+
+    /// Recomputes measured values for all enabled `driven` constraints from current geometry.
+    pub fn update_driven_constraint_values(&mut self) -> Result<(), SketchError> {
+        let ids: Vec<SketchConstraintId> = self
+            .constraints
+            .iter()
+            .filter_map(|(&id, e)| (e.enabled && e.driven).then_some(id))
+            .collect();
+        for id in ids {
+            let measured = {
+                let entry = self.get_constraint(id)?;
+                self.measure_constraint_value(&entry.constraint)?
+            };
+            if let Some(val) = measured
+                && let Some(entry) = self.constraints.get_mut(&id)
+            {
+                match &mut entry.constraint {
+                    SketchConstraint::Distance(_, _, v)
+                    | SketchConstraint::HorizontalDistance(_, _, v)
+                    | SketchConstraint::VerticalDistance(_, _, v)
+                    | SketchConstraint::Radius(_, v)
+                    | SketchConstraint::Diameter(_, v)
+                    | SketchConstraint::Angle(_, _, v) => *v = val,
+                    _ => {}
+                }
+            }
+        }
         Ok(())
     }
 

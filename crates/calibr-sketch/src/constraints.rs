@@ -21,6 +21,10 @@ pub enum SketchConstraint {
     Coincident(PointHandle, PointHandle),
     /// Constrains Euclidean distance between two point handles (`1` scalar equation).
     Distance(PointHandle, PointHandle, f64),
+    /// Constrains horizontal distance (`|x_a - x_b|`) between two point handles (`1` scalar equation).
+    HorizontalDistance(PointHandle, PointHandle, f64),
+    /// Constrains vertical distance (`|y_a - y_b|`) between two point handles (`1` scalar equation).
+    VerticalDistance(PointHandle, PointHandle, f64),
     /// Constrains a segment to lie horizontally (`dy = 0`).
     Horizontal(SketchSegmentId),
     /// Constrains a segment to lie vertically (`dx = 0`).
@@ -47,8 +51,10 @@ pub enum SketchConstraint {
     Midpoint(PointHandle, SketchSegmentId),
     /// Constrains two point handles to be symmetric across a line segment (`2` scalar equations).
     Symmetric(PointHandle, PointHandle, SketchSegmentId),
-    /// Constrains the radius of an arc or circle to `f64`.
+    /// Constrains the radius of an arc, circle, slot, or polygon to `f64`.
     Radius(SketchSegmentId, f64),
+    /// Constrains the diameter (`2 * radius`) of an arc, circle, slot, or polygon to `f64`.
+    Diameter(SketchSegmentId, f64),
 }
 
 impl SketchConstraint {
@@ -58,10 +64,13 @@ impl SketchConstraint {
         let matches_seg = |s: SketchSegmentId| entity == SketchEntityRef::Segment(s);
         match *self {
             Self::Fixed(e) => e == entity,
-            Self::Coincident(a, b) | Self::Distance(a, b, _) => {
-                matches_handle(a) || matches_handle(b)
+            Self::Coincident(a, b)
+            | Self::Distance(a, b, _)
+            | Self::HorizontalDistance(a, b, _)
+            | Self::VerticalDistance(a, b, _) => matches_handle(a) || matches_handle(b),
+            Self::Horizontal(s) | Self::Vertical(s) | Self::Radius(s, _) | Self::Diameter(s, _) => {
+                matches_seg(s)
             }
-            Self::Horizontal(s) | Self::Vertical(s) | Self::Radius(s, _) => matches_seg(s),
             Self::Parallel(a, b)
             | Self::Perpendicular(a, b)
             | Self::Angle(a, b, _)
@@ -77,8 +86,8 @@ impl SketchConstraint {
     }
 }
 
-/// Stored constraint entry paired with its identifier and active toggle.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Stored constraint entry paired with its identifier, active toggle, and optional driving/expr metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SketchConstraintEntry {
     /// Unique constraint identifier.
     pub id: SketchConstraintId,
@@ -86,6 +95,12 @@ pub struct SketchConstraintEntry {
     pub constraint: SketchConstraint,
     /// When `false`, the constraint is excluded from compilation and diagnostics.
     pub enabled: bool,
+    /// When `true`, the constraint is a reference (driven) readout skipped during solving.
+    #[serde(default)]
+    pub driven: bool,
+    /// Optional parametric expression driving this constraint's numeric value (e.g. `"width * 0.5"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<String>,
 }
 
 /// Validates that all entity handles and numeric parameters in `constraint` are valid in `sketch`.
@@ -106,6 +121,16 @@ pub fn validate_constraint(
         }
     };
     let check_handle = |h: PointHandle| -> Result<(), SketchError> {
+        if let PointHandle::SegmentStart(sid) | PointHandle::SegmentEnd(sid) = h
+            && matches!(
+                sketch.get_segment(sid)?.kind,
+                SketchSegmentKind::Slot { .. }
+            )
+        {
+            return Err(SketchError::InvalidOperation(format!(
+                "closed slot segment {sid} has no distinct endpoint handle; reference center instead"
+            )));
+        }
         let _ = sketch.resolve_point_handle(h)?;
         Ok(())
     };
@@ -115,6 +140,18 @@ pub fn validate_constraint(
             SketchSegmentKind::Line { .. } => Ok(()),
             _ => Err(SketchError::InvalidOperation(format!(
                 "constraint requires a line segment, got {id}"
+            ))),
+        }
+    };
+    let check_orientation_seg = |id: SketchSegmentId| -> Result<(), SketchError> {
+        let seg = sketch.get_segment(id)?;
+        match seg.kind {
+            SketchSegmentKind::Line { .. }
+            | SketchSegmentKind::Arc { .. }
+            | SketchSegmentKind::Slot { .. }
+            | SketchSegmentKind::Ellipse { .. } => Ok(()),
+            _ => Err(SketchError::InvalidOperation(format!(
+                "constraint requires a line, arc, slot, or ellipse segment, got {id}"
             ))),
         }
     };
@@ -136,6 +173,18 @@ pub fn validate_constraint(
             ))),
         }
     };
+    let check_radius_seg = |id: SketchSegmentId| -> Result<(), SketchError> {
+        let seg = sketch.get_segment(id)?;
+        match seg.kind {
+            SketchSegmentKind::Circle { .. }
+            | SketchSegmentKind::Arc { .. }
+            | SketchSegmentKind::Slot { .. }
+            | SketchSegmentKind::Polygon { .. } => Ok(()),
+            _ => Err(SketchError::InvalidOperation(format!(
+                "radius/diameter constraint requires a circle, arc, slot, or polygon segment, got {id}"
+            ))),
+        }
+    };
 
     match *constraint {
         SketchConstraint::Fixed(e) => check_entity(e),
@@ -143,7 +192,9 @@ pub fn validate_constraint(
             check_handle(a)?;
             check_handle(b)
         }
-        SketchConstraint::Distance(a, b, d) => {
+        SketchConstraint::Distance(a, b, d)
+        | SketchConstraint::HorizontalDistance(a, b, d)
+        | SketchConstraint::VerticalDistance(a, b, d) => {
             check_handle(a)?;
             check_handle(b)?;
             if !d.is_finite() || d < 0.0 {
@@ -153,7 +204,7 @@ pub fn validate_constraint(
             }
             Ok(())
         }
-        SketchConstraint::Horizontal(s) | SketchConstraint::Vertical(s) => check_line_or_arc(s),
+        SketchConstraint::Horizontal(s) | SketchConstraint::Vertical(s) => check_orientation_seg(s),
         SketchConstraint::Parallel(a, b) | SketchConstraint::Perpendicular(a, b) => {
             check_line(a)?;
             check_line(b)
@@ -229,10 +280,19 @@ pub fn validate_constraint(
             check_line(axis)
         }
         SketchConstraint::Radius(s, r) => {
-            check_circle_or_arc(s)?;
+            check_radius_seg(s)?;
             if !r.is_finite() || r <= DEGEN_LEN_TOL {
                 return Err(SketchError::InvalidOperation(format!(
                     "radius must be finite and positive, got {r}"
+                )));
+            }
+            Ok(())
+        }
+        SketchConstraint::Diameter(s, d) => {
+            check_radius_seg(s)?;
+            if !d.is_finite() || d <= 2.0 * DEGEN_LEN_TOL {
+                return Err(SketchError::InvalidOperation(format!(
+                    "diameter must be finite and positive, got {d}"
                 )));
             }
             Ok(())
@@ -680,12 +740,23 @@ enum EquationKind {
         p2: PointExpr,
         axis: usize,
     },
+    CoordOffset {
+        p1: PointExpr,
+        p2: PointExpr,
+        axis: usize,
+        offset: f64,
+    },
     ScalarDiff {
         a: ScalarExpr,
         b: ScalarExpr,
     },
     ScalarTarget {
         a: ScalarExpr,
+        target: f64,
+    },
+    ScalarScaleTarget {
+        a: ScalarExpr,
+        scale: f64,
         target: f64,
     },
     DistanceSq {
@@ -759,7 +830,9 @@ impl CompiledEquation {
             EquationKind::FixedScalar { var, .. } => {
                 set.insert(*var);
             }
-            EquationKind::CoordDiff { p1, p2, .. } | EquationKind::DistanceSq { p1, p2, .. } => {
+            EquationKind::CoordDiff { p1, p2, .. }
+            | EquationKind::CoordOffset { p1, p2, .. }
+            | EquationKind::DistanceSq { p1, p2, .. } => {
                 p1.collect_vars(&mut set);
                 p2.collect_vars(&mut set);
             }
@@ -767,7 +840,7 @@ impl CompiledEquation {
                 a.push_var(&mut set);
                 b.push_var(&mut set);
             }
-            EquationKind::ScalarTarget { a, .. } => {
+            EquationKind::ScalarTarget { a, .. } | EquationKind::ScalarScaleTarget { a, .. } => {
                 a.push_var(&mut set);
             }
             EquationKind::Parallel { l1, l2 }
@@ -835,6 +908,17 @@ impl CompiledEquation {
                 let v2 = p2.eval_and_grad(vars, -gx, -gy, &mut row);
                 v1[*axis] - v2[*axis]
             }
+            EquationKind::CoordOffset {
+                p1,
+                p2,
+                axis,
+                offset,
+            } => {
+                let (gx, gy) = if *axis == 0 { (1.0, 0.0) } else { (0.0, 1.0) };
+                let v1 = p1.eval_and_grad(vars, gx, gy, &mut row);
+                let v2 = p2.eval_and_grad(vars, -gx, -gy, &mut row);
+                (v1[*axis] - v2[*axis]) - *offset
+            }
             EquationKind::ScalarDiff { a, b } => {
                 a.add_grad(&mut row, 1.0);
                 b.add_grad(&mut row, -1.0);
@@ -843,6 +927,10 @@ impl CompiledEquation {
             EquationKind::ScalarTarget { a, target } => {
                 a.add_grad(&mut row, 1.0);
                 a.eval(vars) - *target
+            }
+            EquationKind::ScalarScaleTarget { a, scale, target } => {
+                a.add_grad(&mut row, *scale);
+                (*scale) * a.eval(vars) - *target
             }
             EquationKind::DistanceSq { p1, p2, dist_sq } => {
                 let v1 = p1.eval(vars);
@@ -1262,7 +1350,7 @@ impl CompiledSketchSystem {
         };
 
         for (&cid, entry) in &sketch.constraints {
-            if !entry.enabled {
+            if !entry.enabled || entry.driven {
                 continue;
             }
             validate_constraint(sketch, &entry.constraint)?;
@@ -1548,7 +1636,7 @@ impl CompiledSketchSystem {
             }
         }
         for entry in sketch.constraints.values() {
-            if !entry.enabled {
+            if !entry.enabled || entry.driven {
                 continue;
             }
             let check_handle = |h: PointHandle| match h {
@@ -1569,6 +1657,9 @@ impl CompiledSketchSystem {
                         return false;
                     }
                 }
+                SketchConstraint::HorizontalDistance(_, _, _)
+                | SketchConstraint::VerticalDistance(_, _, _)
+                | SketchConstraint::Diameter(_, _) => return false,
                 SketchConstraint::Horizontal(s) | SketchConstraint::Vertical(s) => {
                     if !matches!(
                         sketch.segments.get(&s).map(|seg| &seg.kind),
@@ -1831,6 +1922,9 @@ impl ExprBuilder<'_> {
                     frac: 0.0,
                 })
             }
+            (SketchSegmentKind::Slot { .. }, _) => Err(SketchError::InvalidOperation(format!(
+                "closed slot segment {sid} has no distinct endpoint handle; reference center instead"
+            ))),
             _ => Err(SketchError::UnknownEntity(format!("{sid}"))),
         }
     }
@@ -1906,13 +2000,92 @@ impl ExprBuilder<'_> {
 
     fn chord_endpoints(&self, sid: SketchSegmentId) -> Result<(PointExpr, PointExpr), SketchError> {
         let seg = self.sketch.get_segment(sid)?;
-        match seg.kind {
-            SketchSegmentKind::Line { .. } | SketchSegmentKind::Arc { .. } => Ok((
+        let span = self
+            .seg_spans
+            .get(&sid)
+            .ok_or_else(|| SketchError::UnknownEntity(format!("{sid}")))?;
+        match (&seg.kind, span) {
+            (SketchSegmentKind::Line { .. }, _) | (SketchSegmentKind::Arc { .. }, _) => Ok((
                 self.segment_endpoint(sid, false)?,
                 self.segment_endpoint(sid, true)?,
             )),
+            (
+                SketchSegmentKind::Slot {
+                    center_a, center_b, ..
+                },
+                SegmentVarSpan::Fixed,
+            ) => Ok((
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Const(center_a[0]),
+                    y: ScalarExpr::Const(center_a[1]),
+                },
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Const(center_b[0]),
+                    y: ScalarExpr::Const(center_b[1]),
+                },
+            )),
+            (SketchSegmentKind::Slot { .. }, SegmentVarSpan::Slot(b)) => Ok((
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Var(*b),
+                    y: ScalarExpr::Var(b + 1),
+                },
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Var(b + 2),
+                    y: ScalarExpr::Var(b + 3),
+                },
+            )),
+            (
+                SketchSegmentKind::Ellipse {
+                    center, major_end, ..
+                },
+                SegmentVarSpan::Fixed,
+            ) => Ok((
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Const(center[0]),
+                    y: ScalarExpr::Const(center[1]),
+                },
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Const(major_end[0]),
+                    y: ScalarExpr::Const(major_end[1]),
+                },
+            )),
+            (SketchSegmentKind::Ellipse { .. }, SegmentVarSpan::Ellipse(b)) => Ok((
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Var(*b),
+                    y: ScalarExpr::Var(b + 1),
+                },
+                PointExpr::Cartesian {
+                    x: ScalarExpr::Var(b + 2),
+                    y: ScalarExpr::Var(b + 3),
+                },
+            )),
             _ => Err(SketchError::InvalidOperation(format!(
-                "expected line or arc segment, got {sid}"
+                "expected line, arc, slot, or ellipse segment, got {sid}"
+            ))),
+        }
+    }
+
+    fn radius_expr(&self, sid: SketchSegmentId) -> Result<ScalarExpr, SketchError> {
+        let seg = self.sketch.get_segment(sid)?;
+        let span = self
+            .seg_spans
+            .get(&sid)
+            .ok_or_else(|| SketchError::UnknownEntity(format!("{sid}")))?;
+        match (&seg.kind, span) {
+            (SketchSegmentKind::Circle { radius, .. }, SegmentVarSpan::Fixed)
+            | (SketchSegmentKind::Arc { radius, .. }, SegmentVarSpan::Fixed)
+            | (SketchSegmentKind::Slot { radius, .. }, SegmentVarSpan::Fixed)
+            | (SketchSegmentKind::Polygon { radius, .. }, SegmentVarSpan::Fixed) => {
+                Ok(ScalarExpr::Const(*radius))
+            }
+            (SketchSegmentKind::Circle { .. }, SegmentVarSpan::Circle(b))
+            | (SketchSegmentKind::Arc { .. }, SegmentVarSpan::Arc(b)) => Ok(ScalarExpr::Var(b + 2)),
+            (SketchSegmentKind::Slot { .. }, SegmentVarSpan::Slot(b)) => Ok(ScalarExpr::Var(b + 4)),
+            (SketchSegmentKind::Polygon { .. }, SegmentVarSpan::Polygon(b)) => {
+                Ok(ScalarExpr::Var(b + 2))
+            }
+            _ => Err(SketchError::InvalidOperation(format!(
+                "expected circle, arc, slot, or polygon segment, got {sid}"
             ))),
         }
     }
@@ -2069,6 +2242,32 @@ impl ExprBuilder<'_> {
                     p1,
                     p2,
                     dist_sq: d * d,
+                }));
+            }
+            SketchConstraint::HorizontalDistance(h1, h2, d) => {
+                let p1 = self.point_handle(h1)?;
+                let p2 = self.point_handle(h2)?;
+                let v1 = p1.eval(self.vars);
+                let v2 = p2.eval(self.vars);
+                let signed = if v1[0] - v2[0] < 0.0 { -d } else { d };
+                out.push(CompiledEquation::new(EquationKind::CoordOffset {
+                    p1,
+                    p2,
+                    axis: 0,
+                    offset: signed,
+                }));
+            }
+            SketchConstraint::VerticalDistance(h1, h2, d) => {
+                let p1 = self.point_handle(h1)?;
+                let p2 = self.point_handle(h2)?;
+                let v1 = p1.eval(self.vars);
+                let v2 = p2.eval(self.vars);
+                let signed = if v1[1] - v2[1] < 0.0 { -d } else { d };
+                out.push(CompiledEquation::new(EquationKind::CoordOffset {
+                    p1,
+                    p2,
+                    axis: 1,
+                    offset: signed,
                 }));
             }
             SketchConstraint::Horizontal(sid) => {
@@ -2394,9 +2593,17 @@ impl ExprBuilder<'_> {
                 }));
             }
             SketchConstraint::Radius(sid, target) => {
-                let CircleExpr::Values { r, .. } = self.circle_expr(sid)?;
+                let r = self.radius_expr(sid)?;
                 out.push(CompiledEquation::new(EquationKind::ScalarTarget {
                     a: r,
+                    target,
+                }));
+            }
+            SketchConstraint::Diameter(sid, target) => {
+                let r = self.radius_expr(sid)?;
+                out.push(CompiledEquation::new(EquationKind::ScalarScaleTarget {
+                    a: r,
+                    scale: 2.0,
                     target,
                 }));
             }
@@ -2549,6 +2756,77 @@ mod tests {
             let tol = 1e-5 * (1.0 + b.abs());
             assert!((a - b).abs() < tol, "analytic {a} != fd {b}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn analytic_jacobian_matches_finite_differences_for_hv_distance_diameter_slot_polygon()
+    -> Result<(), SketchError> {
+        let mut sk = Sketch2d::xy();
+        let p0 = sk.add_point([0.0, 0.0], true, false)?;
+        let p1 = sk.add_point([4.0, 3.0], false, false)?;
+        let circ = sk.add_circle([1.0, 2.0], 2.5, false, false)?;
+        let slot = sk.add_slot([2.0, 1.0], [6.0, 2.5], 1.25, false, false)?;
+        let poly = sk.add_polygon([8.0, 4.0], 3.0, 6, 0.2, false, false)?;
+
+        sk.add_constraint(SketchConstraint::HorizontalDistance(
+            PointHandle::Point(p0),
+            PointHandle::Point(p1),
+            5.0,
+        ))?;
+        sk.add_constraint(SketchConstraint::VerticalDistance(
+            PointHandle::Point(p0),
+            PointHandle::Point(p1),
+            4.0,
+        ))?;
+        sk.add_constraint(SketchConstraint::Diameter(circ, 6.0))?;
+        sk.add_constraint(SketchConstraint::Diameter(slot, 3.0))?;
+        sk.add_constraint(SketchConstraint::Diameter(poly, 7.0))?;
+
+        let compiled = CompiledSketchSystem::compile(&sk)?;
+        assert_eq!(compiled.num_equations(), 5);
+        let eqs: Vec<usize> = (0..compiled.num_equations()).collect();
+        let vars: Vec<usize> = (0..compiled.num_vars()).collect();
+        let (_, j_ana) = compiled.eval_residual_and_jacobian(&compiled.vars, &eqs, &vars);
+        let j_fd = compiled.eval_finite_diff_jacobian(&compiled.vars, &eqs, &vars, 1e-6);
+
+        assert_eq!(j_ana.len(), j_fd.len());
+        for (a, b) in j_ana.iter().zip(&j_fd) {
+            let tol = 1e-5 * (1.0 + b.abs());
+            assert!((a - b).abs() < tol, "analytic {a} != fd {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slot_segment_start_and_driven_constraint_compilation() -> Result<(), SketchError> {
+        let mut sk = Sketch2d::xy();
+        let p0 = sk.add_point([0.0, 0.0], true, false)?;
+        let p1 = sk.add_point([3.0, 2.0], false, false)?;
+        let driven_id = sk.add_constraint_with_meta(
+            SketchConstraint::HorizontalDistance(
+                PointHandle::Point(p0),
+                PointHandle::Point(p1),
+                10.0,
+            ),
+            true,
+            Some("w * 0.5".to_owned()),
+        )?;
+        assert!(sk.get_constraint(driven_id)?.driven);
+        assert_eq!(
+            sk.get_constraint(driven_id)?.expr.as_deref(),
+            Some("w * 0.5")
+        );
+
+        let compiled = CompiledSketchSystem::compile(&sk)?;
+        assert_eq!(compiled.num_equations(), 0);
+
+        let slot = sk.add_slot([0.0, 0.0], [4.0, 0.0], 1.0, false, false)?;
+        let err = sk.add_constraint(SketchConstraint::Coincident(
+            PointHandle::SegmentStart(slot),
+            PointHandle::Point(p0),
+        ));
+        assert!(matches!(err, Err(SketchError::InvalidOperation(_))));
         Ok(())
     }
 }

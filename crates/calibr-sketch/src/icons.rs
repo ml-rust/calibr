@@ -182,7 +182,10 @@ const fn constraint_priority(c: &SketchConstraint) -> u8 {
     match c {
         SketchConstraint::Fixed(_) => 100,
         SketchConstraint::Distance(_, _, _)
+        | SketchConstraint::HorizontalDistance(_, _, _)
+        | SketchConstraint::VerticalDistance(_, _, _)
         | SketchConstraint::Radius(_, _)
+        | SketchConstraint::Diameter(_, _)
         | SketchConstraint::Angle(_, _, _) => 90,
         SketchConstraint::Coincident(_, _) => 80,
         SketchConstraint::Tangent(_, _) | SketchConstraint::Concentric(_, _) => 75,
@@ -203,7 +206,10 @@ fn constraint_anchor(sketch: &Sketch2d, c: &SketchConstraint) -> Option<[f64; 2]
             sketch.get_point(pid).ok().map(|p| p.xy)
         }
         SketchConstraint::Fixed(SketchEntityRef::Segment(sid)) => seg_mid(sid),
-        SketchConstraint::Coincident(a, b) | SketchConstraint::Distance(a, b, _) => {
+        SketchConstraint::Coincident(a, b)
+        | SketchConstraint::Distance(a, b, _)
+        | SketchConstraint::HorizontalDistance(a, b, _)
+        | SketchConstraint::VerticalDistance(a, b, _) => {
             let pa = sketch.resolve_point_handle(a).ok()?;
             let pb = sketch.resolve_point_handle(b).ok()?;
             Some([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])])
@@ -232,7 +238,7 @@ fn constraint_anchor(sketch: &Sketch2d, c: &SketchConstraint) -> Option<[f64; 2]
             let pb = sketch.resolve_point_handle(b).ok()?;
             Some([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])])
         }
-        SketchConstraint::Radius(sid, _) => {
+        SketchConstraint::Radius(sid, _) | SketchConstraint::Diameter(sid, _) => {
             let seg = sketch.get_segment(sid).ok()?;
             match &seg.kind {
                 SketchSegmentKind::Circle { center, radius } => {

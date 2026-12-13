@@ -156,6 +156,7 @@ where
     if compiled.can_delegate_to_cadr(sketch) {
         let (status, residual_norm, iterations) =
             solve_via_cadr::<R>(sketch, client, dtype, cfg, consistency_tol)?;
+        sketch.update_driven_constraint_values()?;
         sketch.clear_dirty();
         let diagnostics = analyze_sketch(sketch, consistency_tol)?;
         return Ok(SketchSolveReport {
@@ -179,6 +180,7 @@ where
         let r_all = compiled.eval_residuals(&compiled.vars);
         let residual_norm = l2_norm(&r_all);
         let status = classify_status(m, 0, 0, residual_norm, consistency_tol);
+        sketch.update_driven_constraint_values()?;
         sketch.clear_dirty();
         let diagnostics = analyze_sketch(sketch, consistency_tol)?;
         return Ok(SketchSolveReport {
@@ -191,6 +193,7 @@ where
     }
 
     if m == 0 {
+        sketch.update_driven_constraint_values()?;
         sketch.clear_dirty();
         let diagnostics = analyze_sketch(sketch, consistency_tol)?;
         return Ok(SketchSolveReport {
@@ -256,6 +259,7 @@ where
     let (status, residual_norm) =
         evaluate_global_status::<R>(client, &compiled, dtype, consistency_tol)?;
     compiled.writeback(sketch)?;
+    sketch.update_driven_constraint_values()?;
     sketch.clear_dirty();
     let diagnostics = analyze_sketch(sketch, consistency_tol)?;
 
@@ -300,6 +304,7 @@ where
         let r_all = compiled.eval_residuals(&compiled.vars);
         let residual_norm = l2_norm(&r_all);
         let status = classify_status(m_hard, 0, 0, residual_norm, consistency_tol);
+        sketch.update_driven_constraint_values()?;
         sketch.clear_dirty();
         let diagnostics = analyze_sketch(sketch, consistency_tol)?;
         return Ok(SketchSolveReport {
@@ -437,6 +442,7 @@ where
     let (status, residual_norm) =
         evaluate_global_status::<R>(client, &compiled, dtype, consistency_tol)?;
     compiled.writeback(sketch)?;
+    sketch.update_driven_constraint_values()?;
     sketch.clear_dirty();
     let diagnostics = analyze_sketch(sketch, consistency_tol)?;
 
@@ -866,7 +872,7 @@ where
     };
 
     for entry in sketch.constraints.values() {
-        if !entry.enabled {
+        if !entry.enabled || entry.driven {
             continue;
         }
         let c = match entry.constraint {
@@ -1273,7 +1279,7 @@ where
     }
 
     for entry in sketch.constraints.values() {
-        if !entry.enabled {
+        if !entry.enabled || entry.driven {
             continue;
         }
         match entry.constraint {
@@ -1311,7 +1317,7 @@ where
 
     let mut dist_by_root: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for entry in sketch.constraints.values() {
-        if !entry.enabled {
+        if !entry.enabled || entry.driven {
             continue;
         }
         if let SketchConstraint::Distance(a, b, d) = entry.constraint
@@ -1474,7 +1480,7 @@ impl OrientationGuard {
         let mut dist_by_handle: BTreeMap<PointHandle, BTreeSet<PointHandle>> = BTreeMap::new();
 
         for entry in sketch.constraints.values() {
-            if !entry.enabled {
+            if !entry.enabled || entry.driven {
                 continue;
             }
             match entry.constraint {
@@ -2327,6 +2333,136 @@ mod tests {
         let rep = solve_sketch::<CpuRuntime>(&mut sk_well, &client, DType::F64, &guarded_cfg)?;
         assert_eq!(rep.status, ConstraintStatus::WellConstrained);
         assert!(dist2(sk_well.get_point(wc)?.xy, [3.6, 4.8]) < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn driven_constraint_skipped_by_solver_and_updates_measured_value() -> Result<(), SketchError> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+
+        let mut sk = Sketch2d::xy();
+        let p0 = sk.add_point([0.0, 0.0], true, false)?;
+        let p1 = sk.add_point([3.0, 4.0], false, false)?;
+        sk.add_constraint(SketchConstraint::HorizontalDistance(
+            PointHandle::Point(p0),
+            PointHandle::Point(p1),
+            6.0,
+        ))?;
+        let driven_vy = sk.add_constraint_with_meta(
+            SketchConstraint::VerticalDistance(
+                PointHandle::Point(p0),
+                PointHandle::Point(p1),
+                99.0,
+            ),
+            true,
+            None,
+        )?;
+        let driven_dist = sk.add_constraint_with_meta(
+            SketchConstraint::Distance(PointHandle::Point(p0), PointHandle::Point(p1), 1.0),
+            true,
+            Some("diag".to_owned()),
+        )?;
+
+        let rep = solve_sketch::<CpuRuntime>(
+            &mut sk,
+            &client,
+            DType::F64,
+            &SketchSolverConfig::default(),
+        )?;
+        assert_eq!(rep.status, ConstraintStatus::UnderConstrained { dof: 1 });
+        assert!(rep.residual_norm < 1e-8);
+        let p1_xy = sk.get_point(p1)?.xy;
+        assert!((p1_xy[0] - 6.0).abs() < 1e-8);
+        // Driven vertical constraint must not pull Y away from 4.0.
+        assert!((p1_xy[1] - 4.0).abs() < 1e-8);
+
+        if let SketchConstraint::VerticalDistance(_, _, v) =
+            sk.get_constraint(driven_vy)?.constraint
+        {
+            assert!((v - 4.0).abs() < 1e-8, "measured VerticalDistance={v}");
+        } else {
+            return Err(SketchError::InvalidOperation(
+                "expected VerticalDistance".to_owned(),
+            ));
+        }
+        if let SketchConstraint::Distance(_, _, d) = sk.get_constraint(driven_dist)?.constraint {
+            assert!(
+                (d - 6.0_f64.hypot(4.0)).abs() < 1e-8,
+                "measured Distance={d}"
+            );
+        } else {
+            return Err(SketchError::InvalidOperation(
+                "expected Distance".to_owned(),
+            ));
+        }
+
+        // Switching to driving must enforce the target VerticalDistance.
+        sk.set_constraint_driven(driven_vy, false)?;
+        sk.set_constraint_value(driven_vy, 8.0)?;
+        let rep2 = solve_sketch::<CpuRuntime>(
+            &mut sk,
+            &client,
+            DType::F64,
+            &SketchSolverConfig::default(),
+        )?;
+        assert_eq!(rep2.status, ConstraintStatus::WellConstrained);
+        assert!(rep2.residual_norm < 1e-8);
+        assert!((sk.get_point(p1)?.xy[1] - 8.0).abs() < 1e-8);
+        if let SketchConstraint::Distance(_, _, d2) = sk.get_constraint(driven_dist)?.constraint {
+            assert!(
+                (d2 - 10.0).abs() < 1e-8,
+                "expected 6-8-10 hypotenuse, got {d2}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn horizontal_vertical_distance_and_diameter_solve_accurately() -> Result<(), SketchError> {
+        let device = CpuDevice::new();
+        let client = CpuRuntime::default_client(&device);
+
+        let mut sk = Sketch2d::xy();
+        let origin = sk.add_point([1.0, 2.0], true, false)?;
+        let corner = sk.add_point([4.0, 5.0], false, false)?;
+        let circ = sk.add_circle([0.0, 0.0], 2.0, false, false)?;
+        let slot = sk.add_slot([0.0, 0.0], [5.0, 0.0], 1.0, false, false)?;
+        let poly = sk.add_polygon([2.0, 2.0], 2.0, 6, 0.0, false, false)?;
+
+        sk.add_constraint(SketchConstraint::HorizontalDistance(
+            PointHandle::Point(origin),
+            PointHandle::Point(corner),
+            7.5,
+        ))?;
+        sk.add_constraint(SketchConstraint::VerticalDistance(
+            PointHandle::Point(origin),
+            PointHandle::Point(corner),
+            4.25,
+        ))?;
+        sk.add_constraint(SketchConstraint::Diameter(circ, 10.0))?;
+        sk.add_constraint(SketchConstraint::Diameter(slot, 3.0))?;
+        sk.add_constraint(SketchConstraint::Diameter(poly, 8.0))?;
+
+        let rep = solve_sketch::<CpuRuntime>(
+            &mut sk,
+            &client,
+            DType::F64,
+            &SketchSolverConfig::default(),
+        )?;
+        assert!(rep.residual_norm < 1e-8);
+        let c_xy = sk.get_point(corner)?.xy;
+        assert!((c_xy[0] - 8.5).abs() < 1e-8);
+        assert!((c_xy[1] - 6.25).abs() < 1e-8);
+        if let SketchSegmentKind::Circle { radius, .. } = sk.get_segment(circ)?.kind {
+            assert!((radius - 5.0).abs() < 1e-8);
+        }
+        if let SketchSegmentKind::Slot { radius, .. } = sk.get_segment(slot)?.kind {
+            assert!((radius - 1.5).abs() < 1e-8);
+        }
+        if let SketchSegmentKind::Polygon { radius, .. } = sk.get_segment(poly)?.kind {
+            assert!((radius - 4.0).abs() < 1e-8);
+        }
         Ok(())
     }
 }

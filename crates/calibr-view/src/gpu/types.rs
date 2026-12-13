@@ -480,24 +480,11 @@ pub fn build_overlay_2d_geometry_scaled(
                         let y0 = text_pos[1] - pad_y;
                         let x1 = text_pos[0] + txt_w + pad_x;
                         let y1 = text_pos[1] + txt_h + pad_y;
-                        push_2d_rect_quad(
-                            &mut quads,
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            [15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 0.78],
-                        );
-                        push_2d_quad_outline(
-                            &mut quads,
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            1.0 * scale,
-                            [0.78, 0.84, 0.92, 0.45],
-                        );
-                        push_2d_orlo_text(&mut quads, label, *text_pos, *color, font_size_px);
+                        let (pill_bg, pill_border, text_col) =
+                            crate::theme::callout_pill_colors(theme, *color);
+                        push_2d_rect_quad(&mut quads, x0, y0, x1, y1, pill_bg);
+                        push_2d_quad_outline(&mut quads, x0, y0, x1, y1, 1.0 * scale, pill_border);
+                        push_2d_orlo_text(&mut quads, label, *text_pos, text_col, font_size_px);
                     }
                 }
                 OverlayPrimitive::TriadGizmo {
@@ -723,7 +710,6 @@ fn append_viewcube_2d(
         return;
     }
 
-    let palette = ThemePalette::for_mode(theme);
     let cx = logical_w - margin - size * 0.5;
     let cy = margin + size * 0.5;
     let cube_half = 0.28 * size;
@@ -763,11 +749,7 @@ fn append_viewcube_2d(
         .collect();
     visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let base_fill = match theme {
-        ThemeMode::Dark => [0.22_f32, 0.25, 0.30],
-        ThemeMode::Light => [0.86_f32, 0.89, 0.93],
-    };
-    let border_col = palette.rim;
+    let (base_fill, border_col, text_col) = crate::theme::viewcube_colors(theme);
 
     for (facing, idxs, lbl) in visible_faces {
         let q = [pts[idxs[0]], pts[idxs[1]], pts[idxs[2]], pts[idxs[3]]];
@@ -796,7 +778,7 @@ fn append_viewcube_2d(
                 quads,
                 lbl,
                 [q_cx - 2.5 * dpi_scale, q_cy - 3.5 * dpi_scale],
-                palette.text_fg,
+                text_col,
                 dpi_scale,
             );
         }
@@ -936,10 +918,11 @@ fn append_scalar_colorbar_2d(
         } else {
             format!("{val:.1}")
         };
+        let (max_col, min_col) = crate::theme::colorbar_extremum_colors(theme);
         let tick_col = if i == 0 {
-            [0.98, 0.34, 0.30, 1.0]
+            max_col
         } else if i == 4 {
-            [0.32, 0.66, 0.98, 1.0]
+            min_col
         } else {
             fg_col
         };

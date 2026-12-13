@@ -25,9 +25,7 @@ use crate::section::{
     SectionPlane, clip_triangle_against_planes_with_scalars, collect_section_scalar_samples,
     compute_section_cap_segments, sample_section_scalar_idw,
 };
-use crate::theme::{
-    ThemeMode, ThemePalette, linear_to_srgb_chan, relative_luminance, rgba_hex, srgb_to_linear,
-};
+use crate::theme::{ThemeMode, ThemePalette, linear_to_srgb_chan, rgba_hex, srgb_to_linear};
 
 /// Offscreen rasterization configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,7 +616,7 @@ pub fn render_scene(
 
     // 5. Retained 2D overlay primitives.
     if let Some(ov) = overlay {
-        draw_overlay_scene(ov, &mut fb);
+        draw_overlay_scene(ov, scene.theme, &mut fb);
     }
 
     // 6. Screen-space corner orientation triad (bottom-left), 76x76 ViewCube (top-right),
@@ -627,7 +625,7 @@ pub fn render_scene(
         draw_corner_triad(scene, &mut fb);
     }
     if scene.show_viewcube {
-        draw_viewcube(scene, &palette, &mut fb);
+        draw_viewcube(scene, &mut fb);
     }
     if let Some(legend) = &scene.scalar_legend {
         draw_scalar_colorbar(
@@ -1898,7 +1896,7 @@ fn lerp4(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
     ]
 }
 
-fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
+fn draw_overlay_scene(overlay: &OverlayScene, theme: ThemeMode, fb: &mut FrameBuffer) {
     let ss = fb.ss;
     for prim in &overlay.primitives {
         match prim {
@@ -2003,7 +2001,7 @@ fn draw_overlay_scene(overlay: &OverlayScene, fb: &mut FrameBuffer) {
                 } else {
                     1.0
                 };
-                draw_callout_pill_text(label, *text_pos, *color, 13.0 * hud_scale, fb);
+                draw_callout_pill_text(label, *text_pos, *color, 13.0 * hud_scale, theme, fb);
             }
             OverlayPrimitive::TriadGizmo {
                 origin,
@@ -2185,7 +2183,7 @@ fn draw_badge(
     draw_overlay_circle(pos, r, color, 1.4 * hud_scale, false, fb);
 }
 
-fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer) {
+fn draw_viewcube(scene: &CadScene, fb: &mut FrameBuffer) {
     let ss = fb.ss;
     let size = 76.0_f32;
     let margin = 12.0_f32;
@@ -2235,11 +2233,7 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
         .collect();
     visible_faces.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let base_fill = match scene.theme {
-        ThemeMode::Dark => [0.22_f32, 0.25, 0.30],
-        ThemeMode::Light => [0.86_f32, 0.89, 0.93],
-    };
-    let border_col = palette.rim;
+    let (base_fill, border_col, text_col) = crate::theme::viewcube_colors(scene.theme);
     let vc_x0 = logical_w - margin - size;
     let vc_x1 = logical_w - margin;
     let vc_y0 = margin;
@@ -2314,13 +2308,7 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
                     .all(|&pt| point_in_poly_2d_f32(pt, &quad_log))
                 {
                     let draw_y = gy - (line_h - glyph_h) * 0.35;
-                    draw_orlo_text_px(
-                        lbl,
-                        [gx.round(), draw_y.round()],
-                        palette.text_fg,
-                        font_px,
-                        fb,
-                    );
+                    draw_orlo_text_px(lbl, [gx.round(), draw_y.round()], text_col, font_px, fb);
                 }
             }
         }
@@ -2354,13 +2342,14 @@ fn bitmap_text_width(text: &str, scale: f32) -> f32 {
     measure_orlo_mono(text, legacy_scale_to_font_px(scale)).0
 }
 
-/// Draws a rounded backdrop pill (`rgba(15, 20, 28, 0.78)` with `1px` crisp border)
-/// behind floating 3D callout labels so text achieves high contrast over bright geometry.
+/// Draws a theme-aware rounded backdrop pill with a `1px` border behind floating 3D
+/// callout labels so text meets WCAG AA contrast in both Dark and Light modes.
 fn draw_callout_pill_text(
     text: &str,
     pos_px: [f32; 2],
     color: [f32; 4],
     font_size_px: f32,
+    theme: ThemeMode,
     fb: &mut FrameBuffer,
 ) {
     if text.is_empty() {
@@ -2375,17 +2364,8 @@ fn draw_callout_pill_text(
     let x1 = pos_px[0] + txt_w + pad_x;
     let y1 = pos_px[1] + txt_h + pad_y;
 
-    let pill_bg = [15.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 0.78_f32];
-    let pill_border = [0.78_f32, 0.84, 0.92, 0.45];
+    let (pill_bg, pill_border, text_col) = crate::theme::callout_pill_colors(theme, color);
     draw_rounded_pill_px(fb, x0, y0, x1, y1, radius, pill_bg, pill_border);
-
-    // Ensure crisp text contrast against the dark backdrop pill in both Dark and Light themes.
-    let lum = relative_luminance([color[0], color[1], color[2]]);
-    let text_col = if lum < 0.28 {
-        [0.95_f32, 0.97, 0.99, color[3].clamp(0.0, 1.0)]
-    } else {
-        color
-    };
     draw_orlo_text_px(text, pos_px, text_col, font_size_px, fb);
 }
 
@@ -2646,10 +2626,11 @@ fn draw_scalar_colorbar(
         } else {
             format!("{val:.1}")
         };
+        let (max_col, min_col) = crate::theme::colorbar_extremum_colors(theme);
         let tick_col = if i == 0 {
-            [0.98, 0.34, 0.30, 1.0]
+            max_col
         } else if i == 4 {
-            [0.32, 0.66, 0.98, 1.0]
+            min_col
         } else {
             fg_col
         };
@@ -3694,24 +3675,25 @@ mod tests {
         };
         let frame = render_scene(&scene, None, &cfg)?;
 
-        // Top (`T`) label renders near ViewCube center with dark #111827 ink.
+        // Top (`T`) label renders near ViewCube center with dark #0F172A ink.
         let mut center_ink = 0usize;
         for py in 25..75 {
             for px in 180..202 {
                 let idx = (py * 240 + px) * 4;
-                if frame.rgba[idx] < 150 && frame.rgba[idx + 1] < 150 && frame.rgba[idx + 2] < 150 {
+                if frame.rgba[idx] < 130 && frame.rgba[idx + 1] < 130 && frame.rgba[idx + 2] < 130 {
                     center_ink += 1;
                 }
             }
         }
         assert!(center_ink >= 5);
 
-        // Right (`R`) sliver (`facing ~ 0.046 <= 0.25`) must emit zero dark glyph ink at x >= 205.
+        // Right (`R`) sliver (`facing ~ 0.046 <= 0.25`) must emit zero dark #0F172A glyph ink at x >= 205
+        // (while excluding #64748B border pixels `[100, 116, 139]`).
         let mut sliver_ink = 0usize;
         for py in 12..88 {
             for px in 205..228 {
                 let idx = (py * 240 + px) * 4;
-                if frame.rgba[idx] < 150 && frame.rgba[idx + 1] < 150 && frame.rgba[idx + 2] < 150 {
+                if frame.rgba[idx] < 98 && frame.rgba[idx + 1] < 114 && frame.rgba[idx + 2] < 135 {
                     sliver_ink += 1;
                 }
             }
@@ -3847,16 +3829,23 @@ mod tests {
     }
 
     #[test]
-    fn floating_3d_callout_renders_dark_backdrop_pill_over_bright_surface() -> Result<(), ViewError>
-    {
-        let mut scene = CadScene::new();
-        scene.theme = ThemeMode::Light;
-        scene.show_grid = false;
-        scene.show_viewcube = false;
-        scene.show_triad = false;
+    fn floating_3d_callout_renders_theme_contrast_pill_in_light_and_dark_modes()
+    -> Result<(), ViewError> {
+        let cfg = RenderConfig {
+            width: 240,
+            height: 140,
+            supersample: 1,
+        };
 
-        let mut ov = OverlayScene::new();
-        ov.push(OverlayPrimitive::DimensionCallout {
+        // Light mode: bright white pill backdrop (#FFFFFF) + dark ink (#0F172A).
+        let mut light_scene = CadScene::new();
+        light_scene.theme = ThemeMode::Light;
+        light_scene.show_grid = false;
+        light_scene.show_viewcube = false;
+        light_scene.show_triad = false;
+
+        let mut light_ov = OverlayScene::new();
+        light_ov.push(OverlayPrimitive::DimensionCallout {
             anchor_a: [20.0, 20.0],
             anchor_b: [20.0, 20.0],
             text_pos: [40.0, 60.0],
@@ -3864,36 +3853,69 @@ mod tests {
             color: ThemePalette::light().text_fg,
         });
 
-        let cfg = RenderConfig {
-            width: 240,
-            height: 140,
-            supersample: 1,
-        };
-        let bg_only = render_scene(&scene, None, &cfg)?;
-        let with_ov = render_scene(&scene, Some(&ov), &cfg)?;
+        let light_bg = render_scene(&light_scene, None, &cfg)?;
+        let light_with_ov = render_scene(&light_scene, Some(&light_ov), &cfg)?;
 
-        // Pill backdrop padding pixel at (37, 63) must be noticeably darker than the light background.
         let pad_idx = (63 * 240 + 37) * 4;
         assert!(
-            with_ov.rgba[pad_idx] < bg_only.rgba[pad_idx].saturating_sub(80),
-            "expected dark pill backdrop at (37, 63), got {:?} vs bg {:?}",
-            &with_ov.rgba[pad_idx..pad_idx + 4],
-            &bg_only.rgba[pad_idx..pad_idx + 4]
+            light_with_ov.rgba[pad_idx] >= light_bg.rgba[pad_idx]
+                && light_with_ov.rgba[pad_idx] >= 250,
+            "expected white pill backdrop at (37, 63), got {:?} vs bg {:?}",
+            &light_with_ov.rgba[pad_idx..pad_idx + 4],
+            &light_bg.rgba[pad_idx..pad_idx + 4]
         );
 
-        // Bright glyph pixels must exist inside the pill for high contrast.
+        let mut dark_glyph_pixels = 0usize;
+        for y in 60..72 {
+            for x in 40..160 {
+                let idx = (y * 240 + x) * 4;
+                if light_with_ov.rgba[idx] < 160 && light_with_ov.rgba[idx + 1] < 160 {
+                    dark_glyph_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            dark_glyph_pixels > 40,
+            "expected crisp dark glyph pixels inside white light-mode pill, found {dark_glyph_pixels}"
+        );
+
+        // Dark mode: dark pill backdrop (#0F141C) + bright ink (#F8FAFC).
+        let mut dark_scene = CadScene::new();
+        dark_scene.theme = ThemeMode::Dark;
+        dark_scene.show_grid = false;
+        dark_scene.show_viewcube = false;
+        dark_scene.show_triad = false;
+
+        let mut dark_ov = OverlayScene::new();
+        dark_ov.push(OverlayPrimitive::DimensionCallout {
+            anchor_a: [20.0, 20.0],
+            anchor_b: [20.0, 20.0],
+            text_pos: [40.0, 60.0],
+            label: "LOAD -1500 N Z".to_string(),
+            color: ThemePalette::dark().text_fg,
+        });
+
+        let dark_bg = render_scene(&dark_scene, None, &cfg)?;
+        let dark_with_ov = render_scene(&dark_scene, Some(&dark_ov), &cfg)?;
+        assert!(
+            dark_with_ov.rgba[pad_idx] <= dark_bg.rgba[pad_idx],
+            "expected dark pill backdrop at (37, 63), got {:?} vs bg {:?}",
+            &dark_with_ov.rgba[pad_idx..pad_idx + 4],
+            &dark_bg.rgba[pad_idx..pad_idx + 4]
+        );
+
         let mut bright_glyph_pixels = 0usize;
         for y in 60..72 {
             for x in 40..160 {
                 let idx = (y * 240 + x) * 4;
-                if with_ov.rgba[idx] > 180 && with_ov.rgba[idx + 1] > 180 {
+                if dark_with_ov.rgba[idx] > 180 && dark_with_ov.rgba[idx + 1] > 180 {
                     bright_glyph_pixels += 1;
                 }
             }
         }
         assert!(
             bright_glyph_pixels > 40,
-            "expected crisp light glyph pixels inside dark pill, found {bright_glyph_pixels}"
+            "expected crisp light glyph pixels inside dark-mode pill, found {bright_glyph_pixels}"
         );
         Ok(())
     }

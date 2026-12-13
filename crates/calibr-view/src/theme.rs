@@ -224,6 +224,59 @@ impl ThemePalette {
     }
 }
 
+/// Returns `(base_face_rgb, border_rgba, label_rgba)` for ViewCube rendering in `theme`.
+#[inline]
+pub(crate) const fn viewcube_colors(theme: ThemeMode) -> ([f32; 3], [f32; 4], [f32; 4]) {
+    match theme {
+        ThemeMode::Dark => (
+            [0.22_f32, 0.25, 0.30],
+            ThemePalette::dark().rim,
+            ThemePalette::dark().text_fg,
+        ),
+        ThemeMode::Light => (
+            [0.88_f32, 0.91, 0.95],
+            rgba_hex(0x64748B, 255),
+            rgba_hex(0x0F172A, 255),
+        ),
+    }
+}
+
+/// Returns `(pill_bg_rgba, pill_border_rgba, text_rgba)` for `DimensionCallout` pills,
+/// enforcing WCAG AA `>= 4.5:1` foreground contrast against the pill surface.
+#[inline]
+pub(crate) fn callout_pill_colors(
+    theme: ThemeMode,
+    requested_fg: [f32; 4],
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let (pill_bg, pill_border, fallback_fg) = match theme {
+        ThemeMode::Dark => (
+            rgba_hex(0x0F141C, 224),
+            [0.78_f32, 0.84, 0.92, 0.45],
+            rgba_hex(0xF8FAFC, 255),
+        ),
+        ThemeMode::Light => (
+            rgba_hex(0xFFFFFF, 240),
+            rgba_hex(0x94A3B8, 220),
+            rgba_hex(0x0F172A, 255),
+        ),
+    };
+    let text_col = if wcag_contrast_ratio(requested_fg, pill_bg) >= 4.5 {
+        requested_fg
+    } else {
+        fallback_fg
+    };
+    (pill_bg, pill_border, text_col)
+}
+
+/// Returns `(max_rgba, min_rgba)` tick label colors for the FEA scalar colorbar in `theme`.
+#[inline]
+pub(crate) const fn colorbar_extremum_colors(theme: ThemeMode) -> ([f32; 4], [f32; 4]) {
+    match theme {
+        ThemeMode::Dark => ([0.98, 0.34, 0.30, 1.0], [0.32, 0.66, 0.98, 1.0]),
+        ThemeMode::Light => (rgba_hex(0xB91C1C, 255), rgba_hex(0x1D4ED8, 255)),
+    }
+}
+
 impl Default for ThemePalette {
     #[inline]
     fn default() -> Self {
@@ -252,5 +305,20 @@ mod tests {
         assert!(wcag_contrast_ratio(light.text_muted, light.bg_top) > 4.5);
         assert!(wcag_contrast_ratio(light.accent_teal, light.bg_top) > 4.5);
         assert!(wcag_contrast_ratio(light.accent_teal, light.bg_bottom) > 4.5);
+
+        let (max_light, min_light) = colorbar_extremum_colors(ThemeMode::Light);
+        let light_card = rgba_hex(0xFAFAFC, 255);
+        assert!(wcag_contrast_ratio(max_light, light_card) >= 4.5);
+        assert!(wcag_contrast_ratio(min_light, light_card) >= 4.5);
+
+        let (pill_light_bg, _, pill_light_fg) =
+            callout_pill_colors(ThemeMode::Light, light.text_fg);
+        assert!(wcag_contrast_ratio(pill_light_fg, pill_light_bg) >= 4.5);
+        let (pill_dark_bg, _, pill_dark_fg) = callout_pill_colors(ThemeMode::Dark, dark.text_fg);
+        assert!(wcag_contrast_ratio(pill_dark_fg, pill_dark_bg) >= 4.5);
+
+        let (vc_face, vc_border, vc_lbl) = viewcube_colors(ThemeMode::Light);
+        assert!(wcag_contrast_ratio(vc_lbl, [vc_face[0], vc_face[1], vc_face[2], 1.0]) >= 4.5);
+        assert_eq!(vc_border, rgba_hex(0x64748B, 255));
     }
 }

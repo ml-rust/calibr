@@ -29,6 +29,8 @@ mod state_provider;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(not(target_arch = "wasm32"))]
+mod trajectory;
+#[cfg(not(target_arch = "wasm32"))]
 mod workflows;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -89,5 +91,10 @@ pub use review::{
 pub use sanitize::wrap_untrusted_cad_text;
 #[cfg(not(target_arch = "wasm32"))]
 pub use server::{CALIBR_CAD_PROFILE, MAX_AXP_HTTP_BODY_BYTES, build_loopback_router};
+#[cfg(not(target_arch = "wasm32"))]
+pub use trajectory::{
+    OnboardingTutorialSpec, StepAssertion, TRAJECTORY_SCHEMA_VERSION, Trajectory, TrajectoryCamera,
+    TrajectoryStep, TutorialPredicate, TutorialStep,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use workflows::{compute_cam_for_eval, compute_cfd_for_eval, compute_mbd_for_eval};

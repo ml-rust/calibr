@@ -1786,3 +1786,97 @@ fn viewport_live_60hz_hover_orbit_sketch_and_gizmo_zero_undo_and_atomic_commit()
     assert_eq!(state.layout_revision, layout_before_gizmo);
     Ok(())
 }
+
+#[test]
+fn document_tab_switching_isolates_per_document_fields_and_clears_stale_live_slice()
+-> Result<(), AppError> {
+    use calibr::view::{MeasurePrecision, MeasureTarget, measure_targets};
+
+    use crate::state::ViewportLiveSlice;
+    use crate::viewport_bridge::{new_shared_bridge, sync_bridge_live};
+
+    let mut state = StudioState::blank();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.rollback_index = Some(0);
+    state.hole_bodies.insert(1);
+    state.unit_label = "in".to_string();
+    state.exploded_offsets.insert(BodyId(1), [12.5, 0.0, 0.0]);
+    state
+        .exploded_base_positions
+        .insert(BodyId(1), vec![[0.0, 0.0, 0.0]]);
+    state.explode_selected_step = Some(3);
+    state.explode_draft_body_id = Some(1);
+    state.explode_draft_axis = "+Z".to_string();
+    state.explode_draft_distance_mm = 75.0;
+    state.explode_draft_distance_text = "75.0".to_string();
+    let measure = measure_targets(
+        &MeasureTarget::Point([0.0, 0.0, 0.0]),
+        &MeasureTarget::Point([10.0, 0.0, 0.0]),
+    );
+    state
+        .active_measures
+        .push((measure, MeasurePrecision::Millimetre(3)));
+    state.world_triad_anchor = Some([4.0, 5.0, 6.0]);
+    state.mass_summary = Some("Mass: 42.0 g".to_string());
+    state.drafting_layers.push("TAB_A_LAYER".to_string());
+    state.active_layer = "TAB_A_LAYER".to_string();
+    state.drafting_blocks.push("BOLT_M6".to_string());
+    state.drafting_xrefs.push("frame.dxf".to_string());
+
+    // Dirty live slice before external tab switch / undo clears stale dirty overrides.
+    let bridge = new_shared_bridge(&state);
+    let live = ViewportLiveSlice::new(&state);
+    live.orbit_by_live(40.0, 15.0);
+    let _ = sync_bridge_live(&bridge, &live);
+    let tab_a_eye = state.scene.camera.eye;
+
+    // Opening a new tab must give clean defaults rather than leaking Tab A fields.
+    let idx_b = state.new_document_tab();
+    assert_eq!(idx_b, 1);
+    assert_eq!(state.rollback_index, None);
+    assert!(state.hole_bodies.is_empty());
+    assert_eq!(state.unit_label, "mm");
+    assert!(state.exploded_offsets.is_empty());
+    assert!(state.exploded_base_positions.is_empty());
+    assert_eq!(state.explode_selected_step, None);
+    assert_eq!(state.explode_draft_body_id, None);
+    assert_eq!(state.explode_draft_axis, "+X");
+    assert!((state.explode_draft_distance_mm - 40.0).abs() < 1e-9);
+    assert_eq!(state.explode_draft_distance_text, "40.0");
+    assert!(state.active_measures.is_empty());
+    assert_eq!(state.world_triad_anchor, None);
+    assert_eq!(state.mass_summary, None);
+    assert!(!state.drafting_layers.iter().any(|l| l == "TAB_A_LAYER"));
+    assert_eq!(state.active_layer, "VISIBLE");
+    assert!(state.drafting_blocks.is_empty());
+    assert!(state.drafting_xrefs.is_empty());
+
+    // sync_from_state_if_needed must clear stale dirty flags when tab/layout revision changed.
+    live.sync_from_state_if_needed(&state);
+    assert!(live.snapshot_delta_for_bridge().is_none());
+
+    // Switching back to Tab A restores all per-document fields cleanly.
+    assert!(state.switch_document_tab(0));
+    assert_eq!(state.rollback_index, Some(0));
+    assert!(state.hole_bodies.contains(&1));
+    assert_eq!(state.unit_label, "in");
+    assert_eq!(
+        state.exploded_offsets.get(&BodyId(1)),
+        Some(&[12.5, 0.0, 0.0])
+    );
+    assert!(state.exploded_base_positions.contains_key(&BodyId(1)));
+    assert_eq!(state.explode_selected_step, Some(3));
+    assert_eq!(state.explode_draft_body_id, Some(1));
+    assert_eq!(state.explode_draft_axis, "+Z");
+    assert!((state.explode_draft_distance_mm - 75.0).abs() < 1e-9);
+    assert_eq!(state.explode_draft_distance_text, "75.0");
+    assert_eq!(state.active_measures.len(), 1);
+    assert_eq!(state.world_triad_anchor, Some([4.0, 5.0, 6.0]));
+    assert_eq!(state.mass_summary.as_deref(), Some("Mass: 42.0 g"));
+    assert!(state.drafting_layers.iter().any(|l| l == "TAB_A_LAYER"));
+    assert_eq!(state.active_layer, "TAB_A_LAYER");
+    assert_eq!(state.drafting_blocks, vec!["BOLT_M6".to_string()]);
+    assert_eq!(state.drafting_xrefs, vec!["frame.dxf".to_string()]);
+    assert_eq!(state.scene.camera.eye, tab_a_eye);
+    Ok(())
+}

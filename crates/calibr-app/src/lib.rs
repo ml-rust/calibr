@@ -60,10 +60,11 @@ pub use state::{
     ContextMenuState, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
     CopilotTab, DimHudState, DocumentTabSummary, DraftingCommand, FeatureTreeRow, FilePromptMode,
     FilePromptState, InitialStudioState, InspectorPanel, LayoutMetrics, MakerShapeKind,
-    OnboardingTutorial, ParamRow, PopupDragMode, PopupDragState, SidebarDragItem, SimSetupState,
-    SimStudyKind, SketchSessionState, StartHubSample, StudioState, ToolTraceEntry,
-    ViewportLiveData, ViewportLiveSlice, WorkspaceMode, WorkspaceProfile, WorldCallout,
-    compute_layout, palette_items_for_profile, start_hub_samples, start_hub_tutorials,
+    OnboardingTutorial, ParamRow, PointerButtonKind, PointerDragState, PopupDragMode,
+    PopupDragState, SidebarDragItem, SimSetupState, SimStudyKind, SketchSessionState,
+    StartHubSample, StudioState, ToolTraceEntry, ViewportLiveData, ViewportLiveSlice,
+    WorkspaceMode, WorkspaceProfile, WorldCallout, compute_layout, palette_items_for_profile,
+    start_hub_samples, start_hub_tutorials,
 };
 pub use studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,

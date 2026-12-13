@@ -8,7 +8,9 @@ use cadr::brep::TessellationLod;
 use calibr::features::EvaluatorConfig;
 use calibr::model::{BodyId, ConfigId, FeatureId};
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchPlane};
-use calibr::view::{CadScene, DisplayMaterial, HoverState, OrbitCamera, SceneBody, SceneBvh};
+use calibr::view::{
+    CadScene, DisplayMaterial, HoverState, NavAction, OrbitCamera, SceneBody, SceneBvh,
+};
 
 use super::core::{orbit_camera_by, pan_camera_by, zoom_camera_by};
 use super::explode::translate_scene_body_delta;
@@ -18,6 +20,34 @@ use super::sketch::{is_sketch_draw_tool_active_parts, step_sketch_pointer_move};
 use super::{ActiveGizmoDrag, StudioState, WorkspaceProfile, explode_axis_label};
 use crate::components::icons::CadIcon;
 use crate::viewport_bridge::SharedViewportBridge;
+
+/// Mouse button tracked during an interactive viewport pointer drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerButtonKind {
+    /// Left/primary mouse button.
+    Primary,
+    /// Right/secondary mouse button.
+    Secondary,
+    /// Middle/auxiliary mouse button.
+    Auxiliary,
+}
+
+/// Active viewport pointer drag state stored off-VDOM so `viewport` and `root` handlers share it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerDragState {
+    /// Resolved navigation drag mode (`Orbit`, `Pan`, `Zoom`), if any.
+    pub action: Option<NavAction>,
+    /// Mouse button that initiated the press.
+    pub button: Option<PointerButtonKind>,
+    /// Last pointer X coordinate in viewport-local pixels.
+    pub last_x: f64,
+    /// Last pointer Y coordinate in viewport-local pixels.
+    pub last_y: f64,
+    /// Cumulative pointer travel distance in pixels since press.
+    pub moved_px: f64,
+    /// `true` once drag engagement threshold has been crossed.
+    pub drag_engaged: bool,
+}
 
 /// Captured invariant context for off-VDOM 60 Hz gizmo drag preview evaluation.
 #[derive(Debug, Clone)]
@@ -97,6 +127,19 @@ pub struct ViewportLiveData {
     pub synced_sketch_revision: u64,
     /// Last `StudioState::geometry_revision` synchronized into this slice.
     pub synced_geometry_revision: u64,
+    /// Last `StudioState::layout_revision` synchronized into this slice.
+    pub synced_layout_revision: u64,
+    /// Active document tab identifier synchronized into this slice.
+    pub synced_active_tab_id: u64,
+    /// Shared viewport pointer drag state cleared on release inside or outside the canvas.
+    pub pointer_drag: PointerDragState,
+}
+
+fn active_tab_id_for_state(state: &StudioState) -> u64 {
+    state
+        .open_tabs
+        .get(state.active_tab_idx)
+        .map_or(1, |tab| tab.id)
 }
 
 impl ViewportLiveData {
@@ -130,6 +173,9 @@ impl ViewportLiveData {
             synced_scene_revision: state.scene_revision,
             synced_sketch_revision: state.sketch_revision,
             synced_geometry_revision: state.geometry_revision,
+            synced_layout_revision: state.layout_revision,
+            synced_active_tab_id: active_tab_id_for_state(state),
+            pointer_drag: PointerDragState::default(),
         }
     }
 }
@@ -201,16 +247,22 @@ impl ViewportLiveSlice {
         }
     }
 
-    /// Refreshes non-dirty live fields from `state` when `StudioState` revisions advanced outside `onmousemove`.
+    /// Refreshes live fields from `state`, clearing dirty live overrides when external revisions
+    /// (`scene_revision`, `sketch_revision`, `geometry_revision`, `layout_revision`, or active tab) change.
     pub fn sync_from_state_if_needed(&self, state: &StudioState) {
         let Ok(mut data) = self.data.lock() else {
             return;
         };
         let in_2d = state.in_sketch_session()
             || matches!(state.active_profile, WorkspaceProfile::Drafting2d);
-        if data.synced_scene_revision == state.scene_revision
-            && data.synced_sketch_revision == state.sketch_revision
-            && data.synced_geometry_revision == state.geometry_revision
+        let tab_id = active_tab_id_for_state(state);
+        let tab_or_layout_changed = data.synced_layout_revision != state.layout_revision
+            || data.synced_active_tab_id != tab_id;
+        let external_rev_changed = tab_or_layout_changed
+            || data.synced_scene_revision != state.scene_revision
+            || data.synced_sketch_revision != state.sketch_revision
+            || data.synced_geometry_revision != state.geometry_revision;
+        if !external_rev_changed
             && data.viewport_size == state.viewport_size
             && data.active_tool == state.active_tool
             && data.in_sketch_2d == in_2d
@@ -218,6 +270,19 @@ impl ViewportLiveSlice {
             && data.ortho_enabled == state.ortho_enabled
         {
             return;
+        }
+        if external_rev_changed {
+            data.camera_dirty = false;
+            data.hover_dirty = false;
+            data.sketch_dirty = false;
+            data.gizmo_dirty = false;
+            data.preview_bodies = None;
+            data.gizmo_context = None;
+            data.last_gizmo_screen = None;
+            data.gizmo_dim_label = None;
+            if tab_or_layout_changed {
+                data.pointer_drag = PointerDragState::default();
+            }
         }
         data.viewport_size = state.viewport_size;
         if !data.camera_dirty {
@@ -239,7 +304,9 @@ impl ViewportLiveSlice {
         if !data.gizmo_dirty {
             data.active_gizmo_drag = state.active_gizmo_drag.clone();
         }
-        if state.geometry_revision != data.bvh_geometry_revision {
+        if state.geometry_revision != data.bvh_geometry_revision
+            || data.synced_active_tab_id != tab_id
+        {
             data.bvh_cache = state.bvh_cache.clone();
             data.bvh_geometry_revision = state.geometry_revision;
             data.hover = state.scene.hover;
@@ -250,6 +317,44 @@ impl ViewportLiveSlice {
         data.synced_scene_revision = state.scene_revision;
         data.synced_sketch_revision = state.sketch_revision;
         data.synced_geometry_revision = state.geometry_revision;
+        data.synced_layout_revision = state.layout_revision;
+        data.synced_active_tab_id = tab_id;
+    }
+
+    /// Returns a snapshot of the shared pointer drag state.
+    #[must_use]
+    pub fn pointer_drag(&self) -> PointerDragState {
+        self.data
+            .lock()
+            .ok()
+            .map_or_else(PointerDragState::default, |d| d.pointer_drag)
+    }
+
+    /// Replaces the shared pointer drag state.
+    pub fn set_pointer_drag(&self, drag: PointerDragState) {
+        if let Ok(mut data) = self.data.lock() {
+            data.pointer_drag = drag;
+        }
+    }
+
+    /// Takes and resets the shared pointer drag state.
+    pub fn take_pointer_drag(&self) -> PointerDragState {
+        self.data
+            .lock()
+            .ok()
+            .map_or_else(PointerDragState::default, |mut d| {
+                std::mem::take(&mut d.pointer_drag)
+            })
+    }
+
+    /// Returns `true` when a viewport pointer press or navigation drag is currently in flight.
+    #[must_use]
+    pub fn has_active_pointer_drag(&self) -> bool {
+        self.data.lock().ok().is_some_and(|d| {
+            d.pointer_drag.action.is_some()
+                || d.pointer_drag.button.is_some()
+                || d.pointer_drag.drag_engaged
+        })
     }
 
     /// Unconditionally resets all live fields and dirty flags from `state` after `StudioState` syncs.

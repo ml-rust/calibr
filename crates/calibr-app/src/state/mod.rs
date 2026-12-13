@@ -58,7 +58,8 @@ pub use sim_types::{SimSetupState, SimStudyKind};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;
 pub use viewport_live::{
-    LiveBridgeDelta, LiveGizmoContext, LiveSketchDelta, ViewportLiveData, ViewportLiveSlice,
+    LiveBridgeDelta, LiveGizmoContext, LiveSketchDelta, PointerButtonKind, PointerDragState,
+    ViewportLiveData, ViewportLiveSlice,
 };
 pub use workspace::{
     BodyTreeRow, CommandPaletteItem, CommandPaletteState, DocumentTabSummary, FeatureBuilderKind,

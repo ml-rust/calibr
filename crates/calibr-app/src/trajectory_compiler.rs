@@ -8,11 +8,15 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use calibr::features::PartEvaluation;
+#[cfg(any(test, feature = "video-export"))]
+use calibr::view::OrbitCamera;
 use calibr_axp::{StepAssertion, StudioAction, Trajectory, TrajectoryCamera};
 use serde::{Deserialize, Serialize};
 
 use crate::automation::compute_ui_tree;
 use crate::render_studio::encode_rgba8_to_png;
+#[cfg(feature = "video-export")]
+use crate::state::{LayoutMetrics, WorkspaceMode};
 use crate::state::{StudioState, compute_layout};
 use crate::studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,
@@ -21,9 +25,141 @@ use crate::studio_renderer::{
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 720;
 const DEFAULT_UI_SCALE: f32 = 1.0;
+const DEFAULT_MOTION_FPS: u32 = 60;
+const MIN_TICK_UNIT: u64 = 60;
+const PACE_SETTLE_PADDING_MS: u64 = 800;
 const SSIM_C1: f64 = 6.5025;
 const SSIM_C2: f64 = 58.5225;
 const SSIM_BLOCK_SIZE: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StepSchedule {
+    start_ticks: u64,
+    total_ticks: u64,
+    #[cfg_attr(not(any(test, feature = "video-export")), allow(dead_code))]
+    frame_ticks: u64,
+    #[cfg_attr(not(any(test, feature = "video-export")), allow(dead_code))]
+    glide_ticks: u64,
+    #[cfg_attr(not(any(test, feature = "video-export")), allow(dead_code))]
+    click_ticks: u64,
+    #[cfg_attr(not(any(test, feature = "video-export")), allow(dead_code))]
+    camera_ticks: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    hold_ticks: u64,
+}
+
+impl StepSchedule {
+    const fn start_ms(self) -> u64 {
+        self.start_ticks / MIN_TICK_UNIT
+    }
+
+    const fn end_ticks(self) -> u64 {
+        self.start_ticks.saturating_add(self.total_ticks)
+    }
+
+    const fn end_ms(self) -> u64 {
+        self.end_ticks() / MIN_TICK_UNIT
+    }
+
+    const fn duration_ms(self) -> u64 {
+        self.total_ticks / MIN_TICK_UNIT
+    }
+}
+
+fn pace_wpm_ms(narration: &str, pace_wpm: Option<u32>) -> u64 {
+    let Some(wpm) = pace_wpm else {
+        return 0;
+    };
+    let word_count = narration.split_whitespace().count() as u64;
+    if word_count == 0 {
+        return 0;
+    }
+    let safe_wpm = u64::from(wpm.max(1));
+    let speech_ms = word_count.saturating_mul(60_000).div_ceil(safe_wpm);
+    speech_ms.saturating_add(PACE_SETTLE_PADDING_MS)
+}
+
+fn build_step_schedules(trajectory: &Trajectory) -> Vec<StepSchedule> {
+    let motion_fps = trajectory
+        .motion_fps
+        .unwrap_or(DEFAULT_MOTION_FPS)
+        .clamp(1, 120);
+    let frame_ticks = (60_000 / u64::from(motion_fps)).max(MIN_TICK_UNIT);
+    let mut out = Vec::with_capacity(trajectory.steps.len());
+    let mut cursor_ticks = 0u64;
+
+    for step in &trajectory.steps {
+        let effective_ms = step
+            .duration_ms
+            .max(pace_wpm_ms(&step.narration, trajectory.pace_wpm));
+        let total_ticks = effective_ms.saturating_mul(MIN_TICK_UNIT);
+        let min_hold_ticks = frame_ticks.min(total_ticks);
+        let max_motion_ticks = total_ticks.saturating_sub(min_hold_ticks);
+
+        let (raw_glide, raw_click, raw_camera) = match step.transition {
+            Some(tr) => (
+                tr.glide_ms.saturating_mul(MIN_TICK_UNIT),
+                tr.click_ms.saturating_mul(MIN_TICK_UNIT),
+                tr.camera_ms.saturating_mul(MIN_TICK_UNIT),
+            ),
+            None => (0, 0, 0),
+        };
+        let raw_sum = raw_glide
+            .saturating_add(raw_click)
+            .saturating_add(raw_camera);
+        let (glide_ticks, click_ticks, camera_ticks) = if raw_sum == 0 || max_motion_ticks == 0 {
+            (0, 0, 0)
+        } else if raw_sum <= max_motion_ticks {
+            (raw_glide, raw_click, raw_camera)
+        } else {
+            (
+                ((u128::from(raw_glide) * u128::from(max_motion_ticks)) / u128::from(raw_sum))
+                    as u64,
+                ((u128::from(raw_click) * u128::from(max_motion_ticks)) / u128::from(raw_sum))
+                    as u64,
+                ((u128::from(raw_camera) * u128::from(max_motion_ticks)) / u128::from(raw_sum))
+                    as u64,
+            )
+        };
+        let motion_sum = glide_ticks
+            .saturating_add(click_ticks)
+            .saturating_add(camera_ticks);
+        let hold_ticks = total_ticks.saturating_sub(motion_sum);
+
+        out.push(StepSchedule {
+            start_ticks: cursor_ticks,
+            total_ticks,
+            frame_ticks,
+            glide_ticks,
+            click_ticks,
+            camera_ticks,
+            hold_ticks,
+        });
+        cursor_ticks = cursor_ticks.saturating_add(total_ticks);
+    }
+    out
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn split_beat_frame_ticks(beat_ticks: u64, frame_ticks: u64) -> Vec<u64> {
+    if beat_ticks < MIN_TICK_UNIT {
+        return Vec::new();
+    }
+    if beat_ticks < frame_ticks {
+        return vec![beat_ticks];
+    }
+    let count = (beat_ticks / frame_ticks) as usize;
+    let mut out = vec![frame_ticks; count];
+    let rem = beat_ticks % frame_ticks;
+    if rem >= MIN_TICK_UNIT {
+        out.push(rem);
+    } else if rem > 0
+        && let Some(last) = out.last_mut()
+    {
+        *last = last.saturating_add(rem);
+    }
+    out
+}
 
 /// Target video container output mode for [`compile_trajectory`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -151,8 +287,9 @@ pub fn compile_trajectory(
     let [phys_res_w, phys_res_h] = trajectory
         .resolution
         .unwrap_or([DEFAULT_WIDTH, DEFAULT_HEIGHT]);
-    let scale = DEFAULT_UI_SCALE;
+    let scale = trajectory.ui_scale.unwrap_or(DEFAULT_UI_SCALE);
     let (logical_w, logical_h) = logical_size_from_physical(phys_res_w, phys_res_h, scale)?;
+    let schedules = build_step_schedules(trajectory);
 
     let mut state = StudioState::blank();
     let init_metrics = compute_layout(&state, logical_w, logical_h);
@@ -169,25 +306,93 @@ pub fn compile_trajectory(
     let (phys_w, phys_h) = renderer.physical_dimensions();
 
     #[cfg(feature = "video-export")]
-    let mut video_state =
-        create_video_recorder(trajectory, &opts.out_dir, opts.video, phys_w, phys_h)?;
+    let mut video_state = create_video_recorder(
+        trajectory,
+        &schedules,
+        &opts.out_dir,
+        opts.video,
+        phys_w,
+        phys_h,
+    )?;
 
     let mut step_reports = Vec::with_capacity(trajectory.steps.len());
+    #[cfg(feature = "video-export")]
+    let mut prev_pointer: Option<[f32; 2]> = None;
 
     for (idx, step) in trajectory.steps.iter().enumerate() {
+        let sched = schedules[idx];
         let mut checks = BTreeMap::new();
         let mut failure_reasons = Vec::new();
 
         let step_metrics = compute_layout(&state, logical_w, logical_h);
         state.set_viewport_size(step_metrics.viewport_rect[2], step_metrics.viewport_rect[3]);
 
-        if let Some(cam) = &step.camera
-            && let Err(err) = apply_trajectory_camera(&mut state, cam)
-        {
-            checks.insert("camera".to_owned(), false);
-            failure_reasons.push(err);
+        let pre_target_pos = step.target_semantic_id.as_deref().and_then(|target_id| {
+            resolve_step_pointer_pos(&renderer, &state, phys_w, phys_h, scale, target_id)
+        });
+
+        #[cfg(feature = "video-export")]
+        let mut spent_ticks = 0u64;
+
+        // Beat 1: Eased pointer glide from previous target to current semantic target.
+        #[cfg(feature = "video-export")]
+        if let Some((ref mut recorder, _)) = video_state {
+            let glide_frames = split_beat_frame_ticks(sched.glide_ticks, sched.frame_ticks);
+            if !glide_frames.is_empty()
+                && let Some(end_pos) = pre_target_pos
+            {
+                let start_pos =
+                    prev_pointer.unwrap_or_else(|| viewport_center_physical(&step_metrics, scale));
+                let n = glide_frames.len();
+                for (fi, &fticks) in glide_frames.iter().enumerate() {
+                    let t = (fi + 1) as f32 / n as f32;
+                    let e = ease_in_out_cubic(t);
+                    let ptr = SyntheticPointer {
+                        x: start_pos[0] + (end_pos[0] - start_pos[0]) * e,
+                        y: start_pos[1] + (end_pos[1] - start_pos[1]) * e,
+                        click_progress: None,
+                    };
+                    let rgba = renderer.render_frame(&state, true, Some(ptr))?;
+                    let fticks_i64 = i64::try_from(fticks)
+                        .map_err(|_| format!("glide frame ticks {fticks} overflows i64"))?;
+                    recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                    spent_ticks = spent_ticks.saturating_add(fticks);
+                }
+                prev_pointer = Some(end_pos);
+            }
         }
 
+        // Beat 2: Click-ripple at target center.
+        #[cfg(feature = "video-export")]
+        if let Some((ref mut recorder, _)) = video_state {
+            let click_frames = split_beat_frame_ticks(sched.click_ticks, sched.frame_ticks);
+            if !click_frames.is_empty()
+                && let Some(click_pos) = pre_target_pos
+            {
+                let n = click_frames.len();
+                for (fi, &fticks) in click_frames.iter().enumerate() {
+                    let t = if n <= 1 {
+                        0.5
+                    } else {
+                        fi as f32 / (n - 1) as f32
+                    };
+                    let ptr = SyntheticPointer {
+                        x: click_pos[0],
+                        y: click_pos[1],
+                        click_progress: Some(t),
+                    };
+                    let rgba = renderer.render_frame(&state, true, Some(ptr))?;
+                    let fticks_i64 = i64::try_from(fticks)
+                        .map_err(|_| format!("click frame ticks {fticks} overflows i64"))?;
+                    recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                    spent_ticks = spent_ticks.saturating_add(fticks);
+                }
+                prev_pointer = Some(click_pos);
+            }
+        }
+
+        // Beat 3: Action dispatch + optional post-action camera + spherical camera interpolation.
+        let pre_camera = state.scene.camera;
         if let Err(err) = state.dispatch_action(&step.action) {
             checks.insert("action".to_owned(), false);
             failure_reasons.push(format!(
@@ -197,6 +402,45 @@ pub fn compile_trajectory(
         } else {
             checks.insert("action".to_owned(), true);
         }
+
+        if let Some(cam) = &step.camera
+            && let Err(err) = apply_trajectory_camera(&mut state, cam)
+        {
+            checks.insert("camera".to_owned(), false);
+            failure_reasons.push(err);
+        }
+        let post_camera = state.scene.camera;
+
+        #[cfg(feature = "video-export")]
+        if let Some((ref mut recorder, _)) = video_state {
+            let cam_frames = split_beat_frame_ticks(sched.camera_ticks, sched.frame_ticks);
+            if !cam_frames.is_empty()
+                && state.workspace != WorkspaceMode::Drawing
+                && camera_changed(&pre_camera, &post_camera)
+            {
+                let beat3_ptr = pre_target_pos.map(|pos| SyntheticPointer {
+                    x: pos[0],
+                    y: pos[1],
+                    click_progress: None,
+                });
+                let n = cam_frames.len();
+                for (fi, &fticks) in cam_frames.iter().enumerate() {
+                    let t = (fi + 1) as f64 / n as f64;
+                    let e = ease_in_out_cubic_f64(t);
+                    state.scene.camera = interpolate_camera_spherical(&pre_camera, &post_camera, e);
+                    state.scene_revision = state.scene_revision.saturating_add(1);
+                    let rgba = renderer.render_frame(&state, true, beat3_ptr)?;
+                    let fticks_i64 = i64::try_from(fticks)
+                        .map_err(|_| format!("camera frame ticks {fticks} overflows i64"))?;
+                    recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                    spent_ticks = spent_ticks.saturating_add(fticks);
+                }
+                state.scene.camera = post_camera;
+                state.scene_revision = state.scene_revision.saturating_add(1);
+            }
+        }
+        #[cfg(not(feature = "video-export"))]
+        let _ = (&pre_camera, &post_camera, &step_metrics);
 
         let body_count = state.bodies.len();
         let volume_mm3 = state
@@ -209,14 +453,26 @@ pub fn compile_trajectory(
             .is_some_and(all_bodies_watertight);
         let workspace = state.workspace.label().to_owned();
 
-        let motion = step.motion.unwrap_or(false);
-        let rgba = if let Some(target_id) = step.target_semantic_id.as_deref() {
-            let _ = renderer.render_frame(&state, motion, None)?;
-            let pointer = resolve_step_pointer(&renderer, &state, phys_w, phys_h, scale, target_id);
-            renderer.render_frame(&state, motion, pointer)?
+        // Beat 4: Settled crisp still frame + VFR hold for remaining step ticks.
+        let (rgba, post_target_pos) = if let Some(target_id) = step.target_semantic_id.as_deref() {
+            let _ = renderer.render_frame(&state, false, None)?;
+            let pos = resolve_step_pointer_pos(&renderer, &state, phys_w, phys_h, scale, target_id)
+                .or(pre_target_pos);
+            let settled_ptr = pos.map(|p| SyntheticPointer {
+                x: p[0],
+                y: p[1],
+                click_progress: None,
+            });
+            (renderer.render_frame(&state, false, settled_ptr)?, pos)
         } else {
-            renderer.render_frame(&state, motion, None)?
+            (renderer.render_frame(&state, false, None)?, None)
         };
+        #[cfg(feature = "video-export")]
+        if let Some(pos) = post_target_pos.or(pre_target_pos) {
+            prev_pointer = Some(pos);
+        }
+        #[cfg(not(feature = "video-export"))]
+        let _ = post_target_pos;
 
         let rel_frame = format!("frames/step-{:02}.png", idx + 1);
         let frame_abs = opts.out_dir.join(&rel_frame);
@@ -226,7 +482,10 @@ pub fn compile_trajectory(
 
         #[cfg(feature = "video-export")]
         if let Some((ref mut recorder, _)) = video_state {
-            recorder.write_rgba_frame(rgba, step.duration_ms, false)?;
+            let hold_ticks = sched.total_ticks.saturating_sub(spent_ticks);
+            let hold_i64 = i64::try_from(hold_ticks)
+                .map_err(|_| format!("hold frame ticks {hold_ticks} overflows i64"))?;
+            recorder.write_rgba_frame_ticks(rgba, hold_i64, false)?;
         }
 
         let mut measured_ssim = None;
@@ -257,7 +516,7 @@ pub fn compile_trajectory(
             checks,
             failure_reasons,
             frame_path: rel_frame,
-            duration_ms: step.duration_ms,
+            duration_ms: sched.duration_ms(),
             body_count,
             volume_mm3,
             watertight,
@@ -294,7 +553,7 @@ pub fn compile_trajectory(
         .map_err(|err| format!("failed to write `{}`: {err}", tutorial_abs.display()))?;
 
     let captions_rel = "captions.srt".to_owned();
-    let captions_srt = render_captions_srt(trajectory);
+    let captions_srt = render_captions_srt(trajectory, &schedules);
     let captions_abs = opts.out_dir.join(&captions_rel);
     fs::write(&captions_abs, captions_srt)
         .map_err(|err| format!("failed to write `{}`: {err}", captions_abs.display()))?;
@@ -303,6 +562,7 @@ pub fn compile_trajectory(
     let script_md = render_voiceover_script(
         trajectory,
         &step_reports,
+        &schedules,
         [phys_w, phys_h],
         video_path.as_deref(),
         &captions_rel,
@@ -357,14 +617,15 @@ fn ensure_video_support(mode: TrajectoryVideoMode) -> Result<(), String> {
 #[cfg(feature = "video-export")]
 fn create_video_recorder(
     trajectory: &Trajectory,
+    schedules: &[StepSchedule],
     out_dir: &Path,
     mode: TrajectoryVideoMode,
     width: u32,
     height: u32,
 ) -> Result<Option<(crate::session_recorder::SessionRecorder<fs::File>, String)>, String> {
-    use vidr::media::{Chapter, ChapterSource, OutputKind};
+    use vidr::media::{ChapterSource, OutputKind};
 
-    use crate::session_recorder::{SessionRecorder, SessionRecorderConfig};
+    use crate::session_recorder::{SESSION_TIMEBASE_DEN, SessionRecorder, SessionRecorderConfig};
 
     let container = match mode {
         TrajectoryVideoMode::Mp4 => OutputKind::Mp4,
@@ -382,29 +643,50 @@ fn create_video_recorder(
         .open(&video_path)
         .map_err(|err| format!("failed to create `{}`: {err}", video_path.display()))?;
 
-    let raw_chapters = trajectory.chapters();
-    let total_ms: u64 = trajectory
-        .steps
-        .iter()
-        .fold(0u64, |acc, s| acc.saturating_add(s.duration_ms));
-    let mut chapters = Vec::with_capacity(raw_chapters.len());
-    for (idx, (title, start_ms)) in raw_chapters.iter().enumerate() {
-        let end_ms = raw_chapters
-            .get(idx + 1)
-            .map_or(total_ms, |(_, next_start)| *next_start);
-        chapters.push(Chapter {
-            start: *start_ms,
-            duration: Some(end_ms.saturating_sub(*start_ms)),
-            timescale: 1_000,
-            title: title.clone(),
-            source: ChapterSource::Chpl,
-        });
-    }
+    let chapters = build_video_chapters(
+        trajectory,
+        schedules,
+        SESSION_TIMEBASE_DEN,
+        ChapterSource::Chpl,
+    );
 
     let mut cfg = SessionRecorderConfig::new(width, height, container);
+    cfg.motion_fps = trajectory
+        .motion_fps
+        .unwrap_or(DEFAULT_MOTION_FPS)
+        .clamp(1, 120);
     cfg.chapters = chapters;
     let recorder = SessionRecorder::new(file, cfg)?;
     Ok(Some((recorder, rel_name)))
+}
+
+#[cfg(feature = "video-export")]
+fn build_video_chapters(
+    trajectory: &Trajectory,
+    schedules: &[StepSchedule],
+    timescale: u32,
+    source: vidr::media::ChapterSource,
+) -> Vec<vidr::media::Chapter> {
+    let mut ranges: Vec<(String, u64, u64)> = Vec::new();
+    for (step, sched) in trajectory.steps.iter().zip(schedules.iter()) {
+        if let Some((prev_title, _, prev_end)) = ranges.last_mut()
+            && prev_title == &step.chapter
+        {
+            *prev_end = sched.end_ticks();
+        } else {
+            ranges.push((step.chapter.clone(), sched.start_ticks, sched.end_ticks()));
+        }
+    }
+    ranges
+        .into_iter()
+        .map(|(title, start, end)| vidr::media::Chapter {
+            start,
+            duration: Some(end.saturating_sub(start)),
+            timescale,
+            title,
+            source,
+        })
+        .collect()
 }
 
 fn apply_trajectory_camera(state: &mut StudioState, cam: &TrajectoryCamera) -> Result<(), String> {
@@ -474,23 +756,171 @@ fn logical_size_from_physical(phys_w: u32, phys_h: u32, scale: f32) -> Result<(u
     Ok((logical_w, logical_h))
 }
 
-fn resolve_step_pointer(
+fn resolve_step_pointer_pos(
     renderer: &PersistentStudioRenderer,
     state: &StudioState,
     phys_w: u32,
     phys_h: u32,
     scale: f32,
     semantic_id: &str,
-) -> Option<SyntheticPointer> {
+) -> Option<[f32; 2]> {
     if let Some([x, y, w, h]) = renderer.element_rect_physical(semantic_id) {
-        return Some(SyntheticPointer {
-            x: x + w * 0.5,
-            y: y + h * 0.5,
-            click_progress: Some(0.4),
-        });
+        return Some([x + w * 0.5, y + h * 0.5]);
     }
     let tree = compute_ui_tree(state, (0, 0), (phys_w.max(1), phys_h.max(1)), scale);
-    resolve_pointer_from_ui_tree(&tree, semantic_id, Some(0.4))
+    resolve_pointer_from_ui_tree(&tree, semantic_id, None).map(|p| [p.x, p.y])
+}
+
+#[cfg(feature = "video-export")]
+fn viewport_center_physical(metrics: &LayoutMetrics, scale: f32) -> [f32; 2] {
+    let [vx, vy, vw, vh] = metrics.viewport_rect;
+    [
+        ((vx as f32) + (vw as f32) * 0.5) * scale,
+        ((vy as f32) + (vh as f32) * 0.5) * scale,
+    ]
+}
+
+#[cfg(feature = "video-export")]
+fn ease_in_out_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+    }
+}
+
+#[cfg(feature = "video-export")]
+fn ease_in_out_cubic_f64(t: f64) -> f64 {
+    let u = t.clamp(0.0, 1.0);
+    if u < 0.5 {
+        4.0 * u * u * u
+    } else {
+        1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+    }
+}
+
+#[cfg(feature = "video-export")]
+fn camera_changed(a: &OrbitCamera, b: &OrbitCamera) -> bool {
+    let eye_sq = (a.eye[0] - b.eye[0]).powi(2)
+        + (a.eye[1] - b.eye[1]).powi(2)
+        + (a.eye[2] - b.eye[2]).powi(2);
+    let target_sq = (a.target[0] - b.target[0]).powi(2)
+        + (a.target[1] - b.target[1]).powi(2)
+        + (a.target[2] - b.target[2]).powi(2);
+    eye_sq > 1e-8 || target_sq > 1e-8 || (a.fov_y - b.fov_y).abs() > 1e-4
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn norm3(v: [f64; 3]) -> f64 {
+    dot3(v, v).sqrt()
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = norm3(v);
+    if len.is_finite() && len > 1e-12 {
+        scale3(v, 1.0 / len)
+    } else {
+        fallback
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn slerp_unit3(u: [f64; 3], v: [f64; 3], t: f64, preferred_up: [f64; 3]) -> [f64; 3] {
+    let dot = dot3(u, v).clamp(-1.0, 1.0);
+    if dot > 0.999_999 {
+        return normalize_or(add3(scale3(u, 1.0 - t), scale3(v, t)), u);
+    }
+    if dot < -0.999_999 {
+        let mut ortho = cross3(u, preferred_up);
+        if norm3(ortho) <= 1e-6 {
+            let alt = if u[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            ortho = cross3(u, alt);
+        }
+        let ortho_unit = normalize_or(ortho, [0.0, 1.0, 0.0]);
+        let angle = std::f64::consts::PI * t;
+        return normalize_or(
+            add3(scale3(u, angle.cos()), scale3(ortho_unit, angle.sin())),
+            u,
+        );
+    }
+    let theta = dot.acos();
+    let sin_theta = theta.sin();
+    let w0 = ((1.0 - t) * theta).sin() / sin_theta;
+    let w1 = (t * theta).sin() / sin_theta;
+    normalize_or(add3(scale3(u, w0), scale3(v, w1)), u)
+}
+
+/// Smoothly interpolates `target` linearly, `(dir, dist)` via spherical slerp, and `fov_y` linearly.
+#[cfg(any(test, feature = "video-export"))]
+fn interpolate_camera_spherical(a: &OrbitCamera, b: &OrbitCamera, t: f64) -> OrbitCamera {
+    let u = t.clamp(0.0, 1.0);
+    let target = [
+        a.target[0] + (b.target[0] - a.target[0]) * u,
+        a.target[1] + (b.target[1] - a.target[1]) * u,
+        a.target[2] + (b.target[2] - a.target[2]) * u,
+    ];
+    let va = sub3(a.eye, a.target);
+    let vb = sub3(b.eye, b.target);
+    let dist_a = norm3(va).max(1e-9);
+    let dist_b = norm3(vb).max(1e-9);
+    let dir_a = normalize_or(va, [1.0, 0.0, 0.0]);
+    let dir_b = normalize_or(vb, [1.0, 0.0, 0.0]);
+    let up_a = normalize_or(a.up, [0.0, 0.0, 1.0]);
+    let up_b = normalize_or(b.up, [0.0, 0.0, 1.0]);
+
+    let dir = slerp_unit3(dir_a, dir_b, u, up_a);
+    let dist = dist_a + (dist_b - dist_a) * u;
+    let eye = add3(target, scale3(dir, dist));
+    let up = slerp_unit3(up_a, up_b, u, [0.0, 0.0, 1.0]);
+    let fov_y = a.fov_y + (b.fov_y - a.fov_y) * u;
+    let ortho_half_height = a.ortho_half_height + (b.ortho_half_height - a.ortho_half_height) * u;
+    let near = a.near + (b.near - a.near) * u;
+    let far = a.far + (b.far - a.far) * u;
+
+    let mut out = if u < 0.5 { *a } else { *b };
+    out.eye = eye;
+    out.target = target;
+    out.up = up;
+    out.fov_y = fov_y;
+    out.ortho_half_height = ortho_half_height;
+    out.near = near;
+    out.far = far;
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -761,13 +1191,13 @@ fn format_duration_mm_ss_ms(total_ms: u64) -> String {
     format!("{mins:02}:{secs:02}.{ms:03}")
 }
 
-fn render_captions_srt(trajectory: &Trajectory) -> String {
+fn render_captions_srt(trajectory: &Trajectory, schedules: &[StepSchedule]) -> String {
     let mut srt = String::new();
-    let mut start_ms = 0u64;
     let mut cue_num = 1usize;
 
-    for step in &trajectory.steps {
-        let end_ms = start_ms.saturating_add(step.duration_ms);
+    for (step, sched) in trajectory.steps.iter().zip(schedules.iter()) {
+        let start_ms = sched.start_ms();
+        let end_ms = sched.end_ms();
         let text = step.narration.trim();
         if !text.is_empty() {
             if !srt.is_empty() {
@@ -781,7 +1211,6 @@ fn render_captions_srt(trajectory: &Trajectory) -> String {
             );
             cue_num += 1;
         }
-        start_ms = end_ms;
     }
 
     srt
@@ -790,14 +1219,12 @@ fn render_captions_srt(trajectory: &Trajectory) -> String {
 fn render_voiceover_script(
     trajectory: &Trajectory,
     steps: &[StepReport],
+    schedules: &[StepSchedule],
     resolution: [u32; 2],
     video_path: Option<&str>,
     captions_path: &str,
 ) -> String {
-    let total_ms = trajectory
-        .steps
-        .iter()
-        .fold(0u64, |acc, s| acc.saturating_add(s.duration_ms));
+    let total_ms = schedules.last().map_or(0, |s| s.end_ms());
     let video_label = video_path.unwrap_or("none");
 
     let mut md = String::new();
@@ -815,9 +1242,10 @@ fn render_voiceover_script(
     );
 
     let mut current_chapter: Option<&str> = None;
-    let mut start_ms = 0u64;
-    for (idx, step) in trajectory.steps.iter().enumerate() {
-        let end_ms = start_ms.saturating_add(step.duration_ms);
+    for (idx, (step, sched)) in trajectory.steps.iter().zip(schedules.iter()).enumerate() {
+        let start_ms = sched.start_ms();
+        let end_ms = sched.end_ms();
+        let duration_ms = sched.duration_ms();
         if current_chapter != Some(step.chapter.as_str()) {
             current_chapter = Some(step.chapter.as_str());
             let _ = write!(md, "## {}\n\n", step.chapter);
@@ -830,7 +1258,7 @@ fn render_voiceover_script(
             step.title,
             format_script_timestamp(start_ms),
             format_script_timestamp(end_ms),
-            step.duration_ms,
+            duration_ms,
         );
 
         let narration = step.narration.trim();
@@ -866,8 +1294,6 @@ fn render_voiceover_script(
         let _ = writeln!(md, "- Motion: `{motion}`");
         let frame_rel = step_frame_path(steps, idx);
         let _ = write!(md, "- Keyframe: [{frame_rel}]({frame_rel})\n\n");
-
-        start_ms = end_ms;
     }
 
     md
@@ -1024,11 +1450,225 @@ mod tests {
             ],
         };
 
-        let srt = render_captions_srt(&traj);
+        let srt = render_captions_srt(&traj, &build_step_schedules(&traj));
         assert_eq!(
             srt,
             "1\n00:00:00,000 --> 00:00:00,800\nFirst line.\n\n2\n00:00:01,300 --> 00:00:02,500\nThird line.\n"
         );
+    }
+
+    #[test]
+    fn step_schedule_applies_pace_wpm_scales_transitions_and_aligns_outputs() {
+        use calibr_axp::{StepTransition, TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+        assert_eq!(pace_wpm_ms("one two three", None), 0);
+        assert_eq!(pace_wpm_ms("   ", Some(140)), 0);
+        assert_eq!(
+            pace_wpm_ms(
+                "one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
+                Some(140)
+            ),
+            6_800
+        );
+
+        let traj = Trajectory {
+            schema_version: TRAJECTORY_SCHEMA_VERSION,
+            id: "schedule_align".to_owned(),
+            title: "Schedule Align".to_owned(),
+            description: "Verify single schedule drives all outputs.".to_owned(),
+            resolution: Some([2560, 1440]),
+            ui_scale: Some(2.0),
+            motion_fps: Some(60),
+            pace_wpm: Some(140),
+            initial_cst: None,
+            steps: vec![
+                TrajectoryStep {
+                    chapter: "01 Intro".to_owned(),
+                    title: "Long Narration".to_owned(),
+                    narration: "one two three four five six seven eight nine ten eleven twelve thirteen fourteen".to_owned(),
+                    action: StudioAction::ViewFit,
+                    target_semantic_id: None,
+                    camera: None,
+                    duration_ms: 2_000,
+                    motion: Some(true),
+                    transition: Some(StepTransition {
+                        glide_ms: 300,
+                        click_ms: 140,
+                        camera_ms: 900,
+                    }),
+                    assert: None,
+                },
+                TrajectoryStep {
+                    chapter: "02 Fit".to_owned(),
+                    title: "Oversized Transition".to_owned(),
+                    narration: "fit".to_owned(),
+                    action: StudioAction::ViewFit,
+                    target_semantic_id: None,
+                    camera: None,
+                    duration_ms: 1_000,
+                    motion: Some(true),
+                    transition: Some(StepTransition {
+                        glide_ms: 900,
+                        click_ms: 500,
+                        camera_ms: 900,
+                    }),
+                    assert: None,
+                },
+            ],
+        };
+
+        let schedules = build_step_schedules(&traj);
+        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules[0].start_ticks, 0);
+        assert_eq!(schedules[0].duration_ms(), 6_800);
+        assert_eq!(schedules[0].frame_ticks, 1_000);
+        assert_eq!(
+            schedules[0].glide_ticks
+                + schedules[0].click_ticks
+                + schedules[0].camera_ticks
+                + schedules[0].hold_ticks,
+            schedules[0].total_ticks
+        );
+        assert!(schedules[0].hold_ticks >= schedules[0].frame_ticks);
+
+        // Step 2: 1_000 ms floor vs 1 word at 140 wpm (ceil(60_000/140)+800 = 1_229 ms).
+        assert_eq!(schedules[1].start_ticks, schedules[0].end_ticks());
+        assert_eq!(schedules[1].duration_ms(), 1_229);
+        assert_eq!(
+            schedules[1].glide_ticks
+                + schedules[1].click_ticks
+                + schedules[1].camera_ticks
+                + schedules[1].hold_ticks,
+            schedules[1].total_ticks
+        );
+        assert!(schedules[1].hold_ticks >= schedules[1].frame_ticks);
+        for beat in [
+            schedules[0].glide_ticks,
+            schedules[0].click_ticks,
+            schedules[0].camera_ticks,
+            schedules[1].glide_ticks,
+            schedules[1].click_ticks,
+            schedules[1].camera_ticks,
+        ] {
+            let frames = split_beat_frame_ticks(beat, schedules[0].frame_ticks);
+            assert_eq!(frames.iter().sum::<u64>(), beat);
+            assert!(frames.iter().all(|&t| t >= MIN_TICK_UNIT));
+        }
+
+        let srt = render_captions_srt(&traj, &schedules);
+        assert!(srt.contains("00:00:00,000 --> 00:00:06,800"));
+        assert!(srt.contains("00:00:06,800 --> 00:00:08,029"));
+
+        let script = render_voiceover_script(
+            &traj,
+            &[],
+            &schedules,
+            [2560, 1440],
+            Some("walkthrough.mp4"),
+            "captions.srt",
+        );
+        assert!(script.contains("`00:08.029` (`8029 ms`)"));
+        assert!(script.contains("00:00:00.000 - 00:00:06.800"));
+        assert!(script.contains("00:00:06.800 - 00:00:08.029"));
+
+        #[cfg(feature = "video-export")]
+        {
+            let chapters = build_video_chapters(
+                &traj,
+                &schedules,
+                crate::session_recorder::SESSION_TIMEBASE_DEN,
+                vidr::media::ChapterSource::Chpl,
+            );
+            assert_eq!(chapters.len(), 2);
+            assert_eq!(chapters[0].start, 0);
+            assert_eq!(chapters[0].duration, Some(408_000));
+            assert_eq!(chapters[0].timescale, 60_000);
+            assert_eq!(chapters[1].start, 408_000);
+            assert_eq!(chapters[1].duration, Some(73_740));
+        }
+    }
+
+    #[test]
+    fn spherical_camera_slerp_preserves_radius_on_180_degree_orbit() -> Result<(), String> {
+        let a = OrbitCamera {
+            eye: [100.0, 0.0, 20.0],
+            target: [0.0, 0.0, 20.0],
+            up: [0.0, 0.0, 1.0],
+            fov_y: 40.0_f64.to_radians(),
+            ..OrbitCamera::default()
+        };
+        let b = OrbitCamera {
+            eye: [-100.0, 0.0, 20.0],
+            target: [0.0, 0.0, 20.0],
+            up: [0.0, 0.0, 1.0],
+            fov_y: 50.0_f64.to_radians(),
+            ..OrbitCamera::default()
+        };
+
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let cam = interpolate_camera_spherical(&a, &b, t);
+            cam.validate().map_err(|err| format!("t={t}: {err}"))?;
+            let dist = norm3(sub3(cam.eye, cam.target));
+            assert!(
+                (dist - 100.0).abs() <= 1e-9,
+                "180-degree orbit at t={t} changed radius to {dist}"
+            );
+            let expected_fov = a.fov_y + (b.fov_y - a.fov_y) * t;
+            assert!((cam.fov_y - expected_fov).abs() <= 1e-12);
+        }
+
+        let mid = interpolate_camera_spherical(&a, &b, 0.5);
+        assert!(
+            mid.eye[1].abs() > 99.0,
+            "midpoint of 180-degree orbit must swing laterally, got {:?}",
+            mid.eye
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tutorial_1440p60_validates_and_passes_all_steps_without_video()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let traj_path =
+            repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
+        let raw = fs::read_to_string(&traj_path)?;
+        let traj = Trajectory::from_json_str(&raw)?;
+        assert_eq!(traj.resolution, Some([2560, 1440]));
+        assert_eq!(traj.ui_scale, Some(2.0));
+        assert_eq!(traj.motion_fps, Some(60));
+        assert_eq!(traj.pace_wpm, Some(140));
+        assert_eq!(traj.steps.len(), 11);
+
+        let schedules = build_step_schedules(&traj);
+        let total_ms = schedules.last().map_or(0, |s| s.end_ms());
+        assert!(
+            (50_000..=75_000).contains(&total_ms),
+            "expected human-paced 1440p60 tutorial duration in [50s, 75s], got {total_ms} ms"
+        );
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "calibr_tutorial_1440p60_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out_dir);
+        let opts = CompileTrajectoryOptions {
+            out_dir: out_dir.clone(),
+            video: TrajectoryVideoMode::None,
+            reference_frames_dir: None,
+        };
+        let report = compile_trajectory_file(&traj_path, &opts)?;
+        assert!(
+            report.passed,
+            "1440p60 tutorial failed assertions: {:?}",
+            report.steps
+        );
+        assert_eq!(report.failed_steps, 0);
+        assert_eq!(report.total_steps, 11);
+        for step in &report.steps {
+            verify_non_black_png(&out_dir.join(&step.frame_path))?;
+        }
+        let _ = fs::remove_dir_all(&out_dir);
+        Ok(())
     }
 
     #[test]

@@ -869,16 +869,48 @@ fn composite_synthetic_pointer(
         }
     };
 
-    // 1. Expanding anti-aliased click-ripple ring beneath the arrow cursor.
+    // 1. Two concentric anti-aliased click-ripple rings + inner press-dot pulse beneath the arrow cursor.
     if let Some(progress) = pointer.click_progress
         && progress.is_finite()
     {
         let t = progress.clamp(0.0, 1.0);
-        let radius = (6.0 + 20.0 * t) * s;
-        let half_stroke = 1.2 * s;
-        let ring_alpha = (1.0 - t).powf(0.75) * 0.88;
-        if ring_alpha > 0.01 {
-            let pad = radius + half_stroke + 2.0;
+        let primary_radius = (4.0 + 24.0 * ease_out_cubic(t)) * s;
+        let primary_half_stroke = 1.5 * s;
+        let primary_alpha = ripple_alpha_envelope(t);
+
+        let secondary = (t > 0.18)
+            .then(|| {
+                let t2 = ((t - 0.18) / 0.82).clamp(0.0, 1.0);
+                let radius = (4.0 + 22.0 * ease_out_cubic(t2)) * s;
+                let half_stroke = 1.1 * s;
+                let alpha = 0.72 * ripple_alpha_envelope(t2);
+                (radius, half_stroke, alpha)
+            })
+            .filter(|&(_, _, a)| a > 0.002);
+
+        let press_dot = (t < 0.30)
+            .then(|| {
+                let dt = (t / 0.30).clamp(0.0, 1.0);
+                let radius = (5.0 - 1.5 * dt) * s;
+                let fade = ((dt - 0.5).max(0.0) * 2.0).clamp(0.0, 1.0);
+                let alpha = 1.0 - fade * fade * (3.0 - 2.0 * fade);
+                (radius, alpha)
+            })
+            .filter(|&(_, a)| a > 0.002);
+
+        let mut max_reach = 0.0_f32;
+        if primary_alpha > 0.002 {
+            max_reach = max_reach.max(primary_radius + primary_half_stroke + 0.75);
+        }
+        if let Some((r2, hw2, _)) = secondary {
+            max_reach = max_reach.max(r2 + hw2 + 0.75);
+        }
+        if let Some((r_dot, _)) = press_dot {
+            max_reach = max_reach.max(r_dot + 0.75);
+        }
+
+        if max_reach > 0.0 {
+            let pad = max_reach + 1.5;
             let x0 = ((pointer.x - pad).floor() as i32).max(0);
             let y0 = ((pointer.y - pad).floor() as i32).max(0);
             let x1 = ((pointer.x + pad).ceil() as i32).min(width as i32 - 1);
@@ -889,10 +921,27 @@ fn composite_synthetic_pointer(
                     let dx = (px as f32 + 0.5) - pointer.x;
                     let dy = (py as f32 + 0.5) - pointer.y;
                     let dist = (dx * dx + dy * dy).sqrt();
-                    let cov = (half_stroke + 0.75 - (dist - radius).abs()).clamp(0.0, 1.0);
-                    let a = cov * ring_alpha;
-                    if a > 0.002 {
-                        blend_rgba_pixel(rgba, width, px as u32, py as u32, [56, 189, 248], a);
+                    if let Some((r_dot, a_dot)) = press_dot {
+                        let cov = (r_dot + 0.65 - dist).clamp(0.0, 1.0);
+                        let a = cov * a_dot;
+                        if a > 0.002 {
+                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [186, 230, 253], a);
+                        }
+                    }
+                    if let Some((r2, hw2, a2)) = secondary {
+                        let cov = (hw2 + 0.75 - (dist - r2).abs()).clamp(0.0, 1.0);
+                        let a = cov * a2;
+                        if a > 0.002 {
+                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [56, 189, 248], a);
+                        }
+                    }
+                    if primary_alpha > 0.002 {
+                        let cov = (primary_half_stroke + 0.75 - (dist - primary_radius).abs())
+                            .clamp(0.0, 1.0);
+                        let a = cov * primary_alpha;
+                        if a > 0.002 {
+                            blend_rgba_pixel(rgba, width, px as u32, py as u32, [56, 189, 248], a);
+                        }
                     }
                 }
             }
@@ -953,6 +1002,21 @@ fn composite_synthetic_pointer(
             (y1 - y0 + 1) as u32,
         ]
     })
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(3)
+}
+
+fn ripple_alpha_envelope(phase: f32) -> f32 {
+    let t = phase.clamp(0.0, 1.0);
+    if t <= 0.65 {
+        1.0
+    } else {
+        let fade = ((t - 0.65) / 0.35).clamp(0.0, 1.0);
+        1.0 - fade * fade * (3.0 - 2.0 * fade)
+    }
 }
 
 fn sd_polygon(p: [f32; 2], verts: &[[f32; 2]; 7]) -> f32 {
@@ -1255,6 +1319,100 @@ mod tests {
                 assert_eq!(renderer.settle_count(), settles0);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn click_ripple_covers_two_ring_bounds_and_fades_after_hold() -> Result<(), String> {
+        let w = 200u32;
+        let h = 200u32;
+        let cx = 100.0_f32;
+        let cy = 100.0_f32;
+        let base = vec![0u8; (w * h * 4) as usize];
+
+        let mut at_065 = base.clone();
+        let rect_065 = composite_synthetic_pointer(
+            &mut at_065,
+            w,
+            h,
+            1.0,
+            SyntheticPointer {
+                x: cx,
+                y: cy,
+                click_progress: Some(0.65),
+            },
+        )
+        .ok_or_else(|| "expected dirty rect at t=0.65".to_owned())?;
+        assert!(
+            rect_065[2] >= 56 && rect_065[3] >= 56,
+            "dirty rect must cover full two-ring ripple bounds, got {rect_065:?}"
+        );
+
+        let mut at_015 = base.clone();
+        let _ = composite_synthetic_pointer(
+            &mut at_015,
+            w,
+            h,
+            1.0,
+            SyntheticPointer {
+                x: cx,
+                y: cy,
+                click_progress: Some(0.15),
+            },
+        );
+        // Inner press dot at (-3, -3) away from arrow body must be lit during 0.0..0.30.
+        let dot_off = (97 * w as usize + 97) * 4;
+        assert!(
+            at_015[dot_off + 2] > 0,
+            "expected press-dot pixel at t=0.15"
+        );
+
+        let mut at_055 = base.clone();
+        let _ = composite_synthetic_pointer(
+            &mut at_055,
+            w,
+            h,
+            1.0,
+            SyntheticPointer {
+                x: cx,
+                y: cy,
+                click_progress: Some(0.55),
+            },
+        );
+        // Secondary trailing ring (t2=(0.55-0.18)/0.82≈0.45, radius≈22px) and primary (radius≈26px)
+        // both contribute to the left of the arrow at y=100.
+        let sec_r = (4.0 + 22.0 * ease_out_cubic((0.55 - 0.18) / 0.82)).round() as usize;
+        let pri_r = (4.0 + 24.0 * ease_out_cubic(0.55)).round() as usize;
+        let sec_off = (100 * w as usize + (100 - sec_r)) * 4;
+        let pri_off = (100 * w as usize + (100 - pri_r)) * 4;
+        assert!(at_055[sec_off + 2] > 0, "expected secondary ring pixel");
+        assert!(at_055[pri_off + 2] > 0, "expected primary ring pixel");
+
+        let mut at_100 = base.clone();
+        let _ = composite_synthetic_pointer(
+            &mut at_100,
+            w,
+            h,
+            1.0,
+            SyntheticPointer {
+                x: cx,
+                y: cy,
+                click_progress: Some(1.0),
+            },
+        );
+        let mut arrow_only = base;
+        let _ = composite_synthetic_pointer(
+            &mut arrow_only,
+            w,
+            h,
+            1.0,
+            SyntheticPointer {
+                x: cx,
+                y: cy,
+                click_progress: None,
+            },
+        );
+        assert_eq!(at_100, arrow_only, "ripple must fade to zero by t=1.0");
         Ok(())
     }
 

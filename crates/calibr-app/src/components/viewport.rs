@@ -21,10 +21,10 @@ use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mou
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
-    PopupDragMode, PopupDragState, StudioState, WorkspaceMode, WorkspaceProfile,
+    PopupDragMode, PopupDragState, StudioState, ViewportLiveSlice, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{
-    CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge,
+    CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge, sync_bridge_live,
 };
 
 const RIGHT_CLICK_DRAG_DEADZONE_PX: f64 = 4.0;
@@ -202,7 +202,11 @@ pub fn Viewport() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
-    let mut drag = use_signal(PointerDragState::default);
+    let viewport_live = use_hook(|| {
+        try_consume_context::<ViewportLiveSlice>()
+            .unwrap_or_else(|| ViewportLiveSlice::new(&state.read()))
+    });
+    let mut drag = use_hook(|| CopyValue::new(PointerDragState::default()));
     let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
     let vp_focus = try_consume_context::<Signal<Option<ViewportInputFocus>>>();
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
@@ -246,7 +250,7 @@ pub fn Viewport() -> Element {
         unit_label,
     ) = {
         let app = state.read();
-        (
+        let out = (
             app.scene.shading,
             app.scene.camera.projection,
             app.active_mode_pill_open,
@@ -278,7 +282,9 @@ pub fn Viewport() -> Element {
             app.active_sheet_index,
             app.doc_title.clone(),
             app.unit_label.clone(),
-        )
+        );
+        viewport_live.sync_from_state_if_needed(&app);
+        out
     };
 
     let proj_label = match projection {
@@ -287,6 +293,10 @@ pub fn Viewport() -> Element {
     };
     let in_drawing_sheet = workspace == WorkspaceMode::Drawing && has_drawing_sheet;
     let toast_raised = drafting_bar_visible || (!zen_mode && workspace == WorkspaceMode::Drawing);
+    let live_down = viewport_live.clone();
+    let live_move = viewport_live.clone();
+    let live_up = viewport_live.clone();
+    let live_wheel = viewport_live;
 
     rsx! {
         section {
@@ -356,6 +366,7 @@ pub fn Viewport() -> Element {
                     let mut consumed = false;
                     let action = {
                         let mut app = state.write();
+                        live_down.flush_to_state(&mut app);
                         app.context_menu = None;
                         #[cfg(not(target_arch = "wasm32"))]
                         app.publish_activity(
@@ -368,16 +379,25 @@ pub fn Viewport() -> Element {
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
-                        if btn == Some(MouseButton::Primary)
-                            && (app.begin_gizmo_drag(coords.x, coords.y)
-                                || app.sketch_pointer_down(coords.x, coords.y))
+                        if btn == Some(MouseButton::Primary) && app.begin_gizmo_drag(coords.x, coords.y)
                         {
                             consumed = true;
                             sync_bridge(&bridge.read(), &app);
+                            live_down.reset_from_state(&app);
+                            live_down.seed_gizmo_context_from_state(&app);
+                            None
+                        } else if btn == Some(MouseButton::Primary)
+                            && app.sketch_pointer_down(coords.x, coords.y)
+                        {
+                            consumed = true;
+                            sync_bridge(&bridge.read(), &app);
+                            live_down.reset_from_state(&app);
                             None
                         } else {
-                            map_mouse_button(btn)
-                                .and_then(|nb| app.nav_preset.resolve_drag(nb, nav_mods))
+                            let resolved = map_mouse_button(btn)
+                                .and_then(|nb| app.nav_preset.resolve_drag(nb, nav_mods));
+                            live_down.reset_from_state(&app);
+                            resolved
                         }
                     };
                     if consumed {
@@ -396,27 +416,21 @@ pub fn Viewport() -> Element {
                 onmousemove: move |evt| {
                     let coords = evt.element_coordinates();
                     let cur = *drag.read();
-                    let gizmo_or_sketch_active = {
-                        let app = state.read();
-                        app.active_gizmo_drag.is_some()
-                            || !app.sketch_scribble_points.is_empty()
-                            || (cur.action.is_none() && app.is_sketch_draw_tool_active())
-                    };
-                    if gizmo_or_sketch_active {
-                        let mut app = state.write();
-                        if let Some((w, h)) = bridge_size(&bridge.read()) {
-                            app.set_viewport_size(w, h);
-                        }
-                        if app.active_gizmo_drag.is_some() {
-                            app.update_gizmo_drag(coords.x, coords.y);
-                            sync_bridge(&bridge.read(), &app);
+                    if let Some((w, h)) = bridge_size(&bridge.read()) {
+                        live_move.set_viewport_size(w, h);
+                    }
+                    if live_move.is_gizmo_or_sketch_active(cur.action.is_none()) {
+                        if live_move.has_active_gizmo_drag() {
+                            if live_move.update_gizmo_drag_live(coords.x, coords.y) {
+                                sync_bridge_live(&bridge.read(), &live_move);
+                            }
                             return;
                         }
-                        if app.sketch_pointer_move(coords.x, coords.y) {
-                            sync_bridge(&bridge.read(), &app);
+                        if live_move.sketch_pointer_move_live(coords.x, coords.y) {
+                            sync_bridge_live(&bridge.read(), &live_move);
                             return;
                         }
-                        if app.is_sketch_draw_tool_active() {
+                        if live_move.is_sketch_draw_tool_active() {
                             return;
                         }
                     }
@@ -438,43 +452,16 @@ pub fn Viewport() -> Element {
                             return;
                         }
 
-                        let mut app = state.write();
-                        let action_label = match action {
-                            NavAction::Orbit => {
-                                app.orbit_by(dx, dy);
-                                "orbit"
-                            }
-                            NavAction::Pan => {
-                                app.pan_by(dx, dy);
-                                "pan"
-                            }
-                            NavAction::Zoom => {
-                                let (w, h) = app.viewport_size;
-                                let ndc_x = (coords.x / f64::from(w.max(1))) * 2.0 - 1.0;
-                                let ndc_y = 1.0 - (coords.y / f64::from(h.max(1))) * 2.0;
-                                app.zoom_by(dy, ndc_x, ndc_y);
-                                "zoom"
-                            }
-                        };
-                        #[cfg(not(target_arch = "wasm32"))]
-                        app.publish_activity(
-                            calibr_axp::ActorKind::Human,
-                            calibr_axp::ActivityPhase::PointerActive {
-                                action: action_label.to_owned(),
-                            },
-                            None,
-                        );
-                        sync_bridge(&bridge.read(), &app);
+                        match action {
+                            NavAction::Orbit => live_move.orbit_by_live(dx, dy),
+                            NavAction::Pan => live_move.pan_by_live(dx, dy),
+                            NavAction::Zoom => live_move.zoom_by_live(dy, coords.x, coords.y),
+                        }
+                        sync_bridge_live(&bridge.read(), &live_move);
                     } else if cur.button.is_none() {
                         // Live cached-BVH hover picking (repaints only when hovered entity changes).
-                        let mut app = state.write();
-                        if let Some((w, h)) = bridge_size(&bridge.read()) {
-                            app.set_viewport_size(w, h);
-                        }
-                        let before_rev = app.scene_revision;
-                        app.hover_at(coords.x, coords.y);
-                        if app.scene_revision != before_rev {
-                            sync_bridge(&bridge.read(), &app);
+                        if live_move.hover_at_live(&bridge.read(), coords.x, coords.y) {
+                            sync_bridge_live(&bridge.read(), &live_move);
                         }
                     } else {
                         let dx = coords.x - cur.last_x;
@@ -494,15 +481,18 @@ pub fn Viewport() -> Element {
                     drag.set(PointerDragState::default());
                     {
                         let mut app = state.write();
+                        live_up.flush_to_state(&mut app);
                         if app.active_gizmo_drag.is_some() {
                             if let Err(err) = app.commit_gizmo_drag() {
                                 app.toast = Some((true, format!("{err}")));
                             }
                             sync_bridge(&bridge.read(), &app);
+                            live_up.reset_from_state(&app);
                             return;
                         }
                         if app.sketch_pointer_up() {
                             sync_bridge(&bridge.read(), &app);
+                            live_up.reset_from_state(&app);
                             return;
                         }
                     }
@@ -529,6 +519,7 @@ pub fn Viewport() -> Element {
                                 None,
                             );
                             sync_bridge(&bridge.read(), &app);
+                            live_up.reset_from_state(&app);
                         } else if cur.button == Some(MouseButton::Secondary) {
                             let mut app = state.write();
                             if let Some((w, h)) = bridge_size(&bridge.read()) {
@@ -564,7 +555,12 @@ pub fn Viewport() -> Element {
                                 edge_id,
                             });
                             sync_bridge(&bridge.read(), &app);
+                            live_up.reset_from_state(&app);
                         }
+                    } else if cur.drag_engaged && cur.action.is_some() {
+                        let app = state.read();
+                        sync_bridge(&bridge.read(), &app);
+                        live_up.reset_from_state(&app);
                     }
                 },
                 onwheel: move |evt| {
@@ -576,6 +572,7 @@ pub fn Viewport() -> Element {
                     let ctrl = mods.ctrl() || mods.meta();
                     let coords = evt.element_coordinates();
                     let mut app = state.write();
+                    live_wheel.flush_to_state(&mut app);
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
                         app.set_viewport_size(w, h);
                     }
@@ -584,12 +581,14 @@ pub fn Viewport() -> Element {
                         let step = if delta_y >= 0.0 { 1 } else { -1 };
                         app.cycle_select_other(step);
                         sync_bridge(&bridge.read(), &app);
+                        live_wheel.reset_from_state(&app);
                         return;
                     }
                     // Route two-finger trackpad scroll deltas to pan when Trackpad preset is active.
                     if app.nav_preset.bindings().two_finger_pan && !ctrl && !alt {
                         app.pan_by(delta_x, -delta_y);
                         sync_bridge(&bridge.read(), &app);
+                        live_wheel.reset_from_state(&app);
                         return;
                     }
                     let (w, h) = app.viewport_size;
@@ -597,6 +596,7 @@ pub fn Viewport() -> Element {
                     let ndc_y = 1.0 - (coords.y / f64::from(h.max(1))) * 2.0;
                     app.zoom_wheel(delta_y, ndc_x, ndc_y);
                     sync_bridge(&bridge.read(), &app);
+                    live_wheel.reset_from_state(&app);
                 },
                 object {
                     id: "viewport.surface",

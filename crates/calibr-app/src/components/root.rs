@@ -31,8 +31,8 @@ use crate::settings::{
     update_window_geometry_from_state,
 };
 use crate::state::{
-    FilePromptMode, FilePromptState, InitialStudioState, StudioState, WorkspaceMode,
-    WorkspaceProfile,
+    FilePromptMode, FilePromptState, InitialStudioState, StudioState, ViewportLiveSlice,
+    WorkspaceMode, WorkspaceProfile,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::viewport_bridge::sanitize_scale;
@@ -275,6 +275,10 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let app = state.read();
         CopyValue::new(new_shared_bridge(&app))
     });
+    let viewport_live = use_context_provider(|| {
+        let app = state.read();
+        ViewportLiveSlice::new(&app)
+    });
     use_hook(|| {
         let should_capture = CAPTURE_MOUNTED_ROOT.with(std::cell::Cell::get);
         if should_capture {
@@ -329,7 +333,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 app.zen_mode,
                 app.left_dock_open,
                 app.viewport_size,
-                app.scene_revision,
+                app.layout_revision,
             );
             (app.automation_enabled, app.live_dom_rects.clone())
         };
@@ -564,17 +568,19 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     let app = state.read();
                     (
                         app.sidebar_drag_item.is_some(),
-                        app.active_gizmo_drag.is_some(),
+                        app.active_gizmo_drag.is_some() || viewport_live.has_active_gizmo_drag(),
                     )
                 };
                 if has_sidebar || has_gizmo {
                     let mut app = state.write();
+                    viewport_live.flush_to_state(&mut app);
                     app.sidebar_drag_item = None;
                     if app.active_gizmo_drag.is_some() {
                         if let Err(err) = app.commit_gizmo_drag() {
                             app.toast = Some((true, format!("{err}")));
                         }
                         sync_bridge(&bridge.read(), &app);
+                        viewport_live.reset_from_state(&app);
                         #[cfg(not(target_arch = "wasm32"))]
                         app.sync_live_axp_engine();
                     }

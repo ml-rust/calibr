@@ -9,10 +9,11 @@ use calibr::view::ThemeMode;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{Key as KbKey, NamedKey};
 use dioxus_native::prelude::*;
-use dioxus_native::winit::window::Window;
+use dioxus_native::winit::window::{Theme as WinitTheme, Window};
 
 use crate::components::markdown::render_markdown_blocks;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::settings::ThemePreference;
 use crate::state::{
     ConnectionStatus, CopilotMessage, CopilotPlaybookKind, CopilotTab, PopupDragMode,
     PopupDragState, StudioState, ToolTraceEntry, format_token_count,
@@ -168,6 +169,7 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = try_consume_context::<LiveMountedNodes>();
     let mut popup_drag = try_consume_context::<Signal<Option<PopupDragState>>>();
+    let os_window = try_consume_context::<Arc<dyn Window>>();
     let active_cancel: Signal<Option<Arc<AtomicBool>>> = use_signal(|| None);
     let elapsed_secs: Signal<u64> = use_signal(|| 0);
 
@@ -471,6 +473,41 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                 }
             } else if copilot.active_tab == CopilotTab::Settings {
                 div { class: "copilot-scroll assistant-settings-form",
+                    div { class: "assistant-section-label", "Theme" }
+                    div { class: "assistant-profile-pills",
+                        for pref in [
+                            ThemePreference::System,
+                            ThemePreference::Light,
+                            ThemePreference::Dark,
+                        ] {
+                            {
+                                let win_for_theme = os_window.clone();
+                                rsx! {
+                                    button {
+                                        key: "theme-{pref.label()}",
+                                        class: if copilot.settings.studio.theme == pref {
+                                            "mode-chip active"
+                                        } else {
+                                            "mode-chip"
+                                        },
+                                        onclick: move |_| {
+                                            let sys_mode = win_for_theme
+                                                .as_ref()
+                                                .and_then(|win| win.theme())
+                                                .map(|t| match t {
+                                                    WinitTheme::Light => ThemeMode::Light,
+                                                    WinitTheme::Dark => ThemeMode::Dark,
+                                                });
+                                            let mut app = state.write();
+                                            app.set_theme_preference(pref, sys_mode);
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "{pref.label()}"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     div { class: "assistant-section-label", "Interface Size" }
                     div { class: "assistant-profile-pills",
                         for pct in crate::settings::UI_ZOOM_PRESETS {

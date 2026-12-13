@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use calibr::view::ThemeMode;
 use calibr_axp::{LlmConfig, LlmProviderPreset, RedactedSecret};
 use serde::{Deserialize, Serialize};
 
@@ -557,39 +558,137 @@ pub fn update_window_geometry_from_state(
     })
 }
 
+/// User-selectable Studio workbench and 3D viewport theme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the host operating system appearance (default).
+    #[default]
+    System,
+    /// Force the light workbench and 3D viewport theme.
+    Light,
+    /// Force the dark workbench and 3D viewport theme.
+    Dark,
+}
+
+impl ThemePreference {
+    /// Human-readable label shown in Settings controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// Resolves this preference against an optional OS `system_theme`,
+    /// falling back deterministically to [`ThemeMode::Dark`] when headless.
+    #[must_use]
+    pub const fn resolve(self, system_theme: Option<ThemeMode>) -> ThemeMode {
+        match self {
+            Self::System => match system_theme {
+                Some(mode) => mode,
+                None => ThemeMode::Dark,
+            },
+            Self::Light => ThemeMode::Light,
+            Self::Dark => ThemeMode::Dark,
+        }
+    }
+}
+
+/// Reads a lightweight OS theme hint from environment variables when available,
+/// returning `None` in headless sessions so callers fall back deterministically.
+#[must_use]
+pub fn detect_os_theme_hint() -> Option<ThemeMode> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(gtk) = std::env::var("GTK_THEME") {
+            let trimmed = gtk.trim();
+            if !trimmed.is_empty() {
+                return Some(if trimmed.to_ascii_lowercase().contains("dark") {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                });
+            }
+        }
+    }
+    None
+}
+
 /// General Calibr Studio UI preferences and recent history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StudioPreferences {
-    /// Whether the dark workbench theme is active.
-    #[serde(default = "default_dark_theme")]
-    pub dark_theme: bool,
+    /// Selected workbench and viewport theme preference (`system`, `light`, or `dark`).
+    pub theme: ThemePreference,
     /// Preferred 3D viewport navigation preset identifier.
-    #[serde(default = "default_nav_preset")]
     pub nav_preset: String,
     /// Preferred default display unit label (for example `"mm"`).
-    #[serde(default = "default_unit")]
     pub default_unit: String,
     /// Recently opened document file paths.
-    #[serde(default)]
     pub recent_files: Vec<String>,
     /// Recent copilot prompt entries.
-    #[serde(default)]
     pub prompt_history: Vec<String>,
     /// Persisted main Studio window geometry (physical outer position, logical inner size).
-    #[serde(default)]
     pub window: Option<WindowGeometry>,
     /// Persisted Studio UI interface size percentage (`90`, `100`, `110`, or `125`).
-    #[serde(default = "default_ui_zoom_percent")]
     pub ui_zoom_percent: u16,
     /// Inverts scroll-wheel zoom direction when `true` (default `false`: scroll up zooms in).
-    #[serde(default)]
     pub invert_scroll_zoom: bool,
+}
+
+#[derive(Deserialize)]
+struct StudioPreferencesSerde {
+    #[serde(default)]
+    theme: Option<ThemePreference>,
+    #[serde(default)]
+    dark_theme: Option<bool>,
+    #[serde(default = "default_nav_preset")]
+    nav_preset: String,
+    #[serde(default = "default_unit")]
+    default_unit: String,
+    #[serde(default)]
+    recent_files: Vec<String>,
+    #[serde(default)]
+    prompt_history: Vec<String>,
+    #[serde(default)]
+    window: Option<WindowGeometry>,
+    #[serde(default = "default_ui_zoom_percent")]
+    ui_zoom_percent: u16,
+    #[serde(default)]
+    invert_scroll_zoom: bool,
+}
+
+impl<'de> Deserialize<'de> for StudioPreferences {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = StudioPreferencesSerde::deserialize(deserializer)?;
+        let theme = match (raw.theme, raw.dark_theme) {
+            (Some(pref), _) => pref,
+            (None, Some(false)) => ThemePreference::Light,
+            (None, Some(true)) => ThemePreference::Dark,
+            (None, None) => ThemePreference::System,
+        };
+        Ok(Self {
+            theme,
+            nav_preset: raw.nav_preset,
+            default_unit: raw.default_unit,
+            recent_files: raw.recent_files,
+            prompt_history: raw.prompt_history,
+            window: raw.window,
+            ui_zoom_percent: raw.ui_zoom_percent,
+            invert_scroll_zoom: raw.invert_scroll_zoom,
+        })
+    }
 }
 
 impl Default for StudioPreferences {
     fn default() -> Self {
         Self {
-            dark_theme: default_dark_theme(),
+            theme: ThemePreference::System,
             nav_preset: default_nav_preset(),
             default_unit: default_unit(),
             recent_files: Vec::new(),
@@ -1059,10 +1158,6 @@ const fn default_context_window_tokens() -> usize {
     DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS
 }
 
-const fn default_dark_theme() -> bool {
-    true
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -1116,7 +1211,7 @@ mod tests {
             open: true,
             docked_right: false,
         };
-        settings.studio.dark_theme = false;
+        settings.studio.theme = ThemePreference::Light;
         settings.studio.recent_files = vec!["/tmp/bracket.calibr".to_owned()];
 
         settings.save_to_path(&path)?;
@@ -1425,6 +1520,12 @@ mod tests {
         let legacy: StudioPreferences = serde_json::from_str(legacy_json)
             .map_err(|err| format!("failed to parse legacy StudioPreferences: {err}"))?;
         assert_eq!(legacy.window, None);
+        assert_eq!(legacy.theme, ThemePreference::Dark);
+
+        let legacy_light_json = r#"{"dark_theme":false}"#;
+        let legacy_light: StudioPreferences = serde_json::from_str(legacy_light_json)
+            .map_err(|err| format!("failed to parse legacy light StudioPreferences: {err}"))?;
+        assert_eq!(legacy_light.theme, ThemePreference::Light);
 
         let geom = WindowGeometry {
             x: Some(120),
@@ -1750,6 +1851,49 @@ mod tests {
         let inv_decoded: StudioPreferences =
             serde_json::from_str(&inv_json).map_err(|err| err.to_string())?;
         assert!(inv_decoded.invert_scroll_zoom);
+        Ok(())
+    }
+
+    #[test]
+    fn studio_preferences_defaults_to_system_and_persists_explicit_themes() -> Result<(), String> {
+        let defaults = StudioPreferences::default();
+        assert_eq!(defaults.theme, ThemePreference::System);
+
+        let empty: StudioPreferences = serde_json::from_str("{}").map_err(|err| err.to_string())?;
+        assert_eq!(empty.theme, ThemePreference::System);
+
+        assert_eq!(
+            ThemePreference::System.resolve(Some(ThemeMode::Light)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemePreference::System.resolve(Some(ThemeMode::Dark)),
+            ThemeMode::Dark
+        );
+        assert_eq!(ThemePreference::System.resolve(None), ThemeMode::Dark);
+        assert_eq!(
+            ThemePreference::Light.resolve(Some(ThemeMode::Dark)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemePreference::Dark.resolve(Some(ThemeMode::Light)),
+            ThemeMode::Dark
+        );
+
+        let dir = unique_test_dir("theme-pref")?;
+        let path = dir.join("settings.json");
+        for pref in [
+            ThemePreference::Light,
+            ThemePreference::Dark,
+            ThemePreference::System,
+        ] {
+            let mut settings = UserSettings::default();
+            settings.studio.theme = pref;
+            settings.save_to_path(&path)?;
+            let loaded = UserSettings::load_from_path(&path);
+            assert_eq!(loaded.studio.theme, pref);
+        }
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

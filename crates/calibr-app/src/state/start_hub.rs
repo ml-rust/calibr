@@ -1,7 +1,7 @@
 //! Start hub samples, tutorials, and `StudioState` start-hub actions.
 
 use calibr::model::CstDocument;
-use calibr::view::{OrbitCamera, ThemeMode};
+use calibr::view::OrbitCamera;
 use calibr_axp::{
     OnboardingTutorialSpec, StudioAction, TutorialPredicate, TutorialStep,
     is_tutorial_control_action,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{InspectorPanel, SimSetupState, StudioState, WorkspaceMode};
 use crate::document::CommandHistory;
 use crate::error::AppError;
-use crate::settings::{UserSettings, normalize_ui_zoom_percent};
+use crate::settings::{UserSettings, detect_os_theme_hint, normalize_ui_zoom_percent};
 
 /// Curated parametric sample document offered on the Start Hub.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,10 +529,8 @@ impl StudioState {
         settings.studio.ui_zoom_percent = normalized_zoom;
         state.ui_zoom_percent = normalized_zoom;
         state.invert_scroll_zoom = settings.studio.invert_scroll_zoom;
-        if !settings.studio.dark_theme {
-            state.theme = ThemeMode::Light;
-            state.scene.theme = ThemeMode::Light;
-        }
+        let resolved_theme = settings.studio.theme.resolve(detect_os_theme_hint());
+        state.apply_resolved_theme(resolved_theme);
         let mut popup = settings.copilot_popup;
         if !popup.docked_right {
             popup.clamp_to_viewport(state.viewport_size.0 as f32, state.viewport_size.1 as f32);

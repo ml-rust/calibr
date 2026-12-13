@@ -348,6 +348,34 @@ fn with_start_hub_starts_with_true_blank_document() {
 }
 
 #[test]
+fn theme_preference_and_toggle_keep_ui_scene_and_settings_in_sync() {
+    use crate::settings::ThemePreference;
+    use calibr::view::ThemeMode;
+
+    let mut state = StudioState::blank();
+    assert_eq!(state.copilot.settings.studio.theme, ThemePreference::System);
+    assert_eq!(state.theme, ThemeMode::Dark);
+    assert_eq!(state.scene.theme, ThemeMode::Dark);
+
+    let resolved_light =
+        state.set_theme_preference(ThemePreference::System, Some(ThemeMode::Light));
+    assert_eq!(resolved_light, ThemeMode::Light);
+    assert_eq!(state.theme, ThemeMode::Light);
+    assert_eq!(state.scene.theme, ThemeMode::Light);
+    assert_eq!(state.copilot.settings.studio.theme, ThemePreference::System);
+
+    state.toggle_theme();
+    assert_eq!(state.theme, ThemeMode::Dark);
+    assert_eq!(state.scene.theme, ThemeMode::Dark);
+    assert_eq!(state.copilot.settings.studio.theme, ThemePreference::Dark);
+
+    state.set_theme_preference(ThemePreference::Light, Some(ThemeMode::Dark));
+    assert_eq!(state.theme, ThemeMode::Light);
+    assert_eq!(state.scene.theme, ThemeMode::Light);
+    assert_eq!(state.copilot.settings.studio.theme, ThemePreference::Light);
+}
+
+#[test]
 fn create_new_document_for_mode_produces_blank_document_for_every_mode() -> Result<(), AppError> {
     let mut state = StudioState::with_start_hub();
     state.open_sample("mounting-bracket")?;

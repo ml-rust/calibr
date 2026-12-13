@@ -12,7 +12,7 @@ use dioxus_native::winit::event::{ElementState, WindowEvent};
 use dioxus_native::winit::keyboard::{Key, ModifiersState, NamedKey};
 #[cfg(not(target_arch = "wasm32"))]
 use dioxus_native::winit::monitor::MonitorHandle;
-use dioxus_native::winit::window::Window;
+use dioxus_native::winit::window::{Theme as WinitTheme, Window};
 
 use crate::components::icons::CadIcon;
 use crate::components::inspector::Inspector;
@@ -26,7 +26,8 @@ use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog
 use crate::scenes::default_launch_state;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::settings::{
-    MonitorRect, WindowGeometry, resolve_startup_window_geometry, update_window_geometry_from_state,
+    MonitorRect, ThemePreference, WindowGeometry, resolve_startup_window_geometry,
+    update_window_geometry_from_state,
 };
 use crate::state::{
     FilePromptMode, FilePromptState, InitialStudioState, StudioState, WorkspaceMode,
@@ -744,6 +745,13 @@ fn GlobalShortcutsHost() -> Element {
         let pending_for_init = pending_window_geom.clone();
         use_hook(move || {
             if let Some(win) = &win_for_init {
+                if state.peek().copilot.settings.studio.theme == ThemePreference::System
+                    && let Some(os_theme) = win.theme()
+                {
+                    let mode = winit_theme_to_mode(os_theme);
+                    state.write().apply_resolved_theme(mode);
+                    sync_bridge(&bridge.read(), &state.peek());
+                }
                 let scale = win.scale_factor() as f32;
                 if scale.is_finite() && scale > 0.0 {
                     state.write().dpi_scale = scale;
@@ -854,6 +862,16 @@ fn GlobalShortcutsHost() -> Element {
                     }
                 }
             }
+        }
+        WindowEvent::ThemeChanged(winit_theme) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if state.peek().copilot.settings.studio.theme == ThemePreference::System {
+                let mode = winit_theme_to_mode(*winit_theme);
+                state.write().apply_resolved_theme(mode);
+                sync_bridge(&bridge.read(), &state.peek());
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = winit_theme;
         }
         WindowEvent::ModifiersChanged(mods) => {
             modifiers.set(mods.state());
@@ -1146,6 +1164,13 @@ fn GlobalShortcutsHost() -> Element {
     });
 
     rsx! {}
+}
+
+const fn winit_theme_to_mode(theme: WinitTheme) -> ThemeMode {
+    match theme {
+        WinitTheme::Light => ThemeMode::Light,
+        WinitTheme::Dark => ThemeMode::Dark,
+    }
 }
 
 fn match_toolbar_shortcut(ch: &str, profile: WorkspaceProfile) -> Option<(&'static str, CadIcon)> {

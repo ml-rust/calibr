@@ -147,13 +147,13 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
-    /// Toggles Dark / Light theme across UI and 3D viewport.
-    pub fn toggle_theme(&mut self) {
-        self.theme = match self.theme {
-            ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
-        };
-        self.scene.theme = self.theme;
+    /// Applies a resolved [`ThemeMode`] across UI, 3D viewport, and exploded-view witness lines.
+    pub fn apply_resolved_theme(&mut self, mode: ThemeMode) {
+        if self.theme == mode && self.scene.theme == mode {
+            return;
+        }
+        self.theme = mode;
+        self.scene.theme = mode;
         if self.exploded_view {
             let trail_color = self.explode_trail_color();
             for line in &mut self.witness_lines {
@@ -161,6 +161,41 @@ impl StudioState {
             }
         }
         self.bump_scene_revision();
+    }
+
+    /// Updates and persists the user's [`ThemePreference`](crate::settings::ThemePreference),
+    /// resolving `System` against `system_theme` or [`detect_os_theme_hint`](crate::settings::detect_os_theme_hint).
+    pub fn set_theme_preference(
+        &mut self,
+        pref: crate::settings::ThemePreference,
+        system_theme: Option<ThemeMode>,
+    ) -> ThemeMode {
+        self.copilot.settings.studio.theme = pref;
+        let resolved = pref.resolve(system_theme.or_else(crate::settings::detect_os_theme_hint));
+        self.apply_resolved_theme(resolved);
+        self.toast = Some((false, format!("Theme: {}", pref.label())));
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        if !self.automation_enabled {
+            let _ = self.copilot.settings.save_default();
+        }
+        resolved
+    }
+
+    /// Toggles Dark / Light theme across UI and 3D viewport, persisting the explicit choice.
+    pub fn toggle_theme(&mut self) {
+        let next = match self.theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.copilot.settings.studio.theme = match next {
+            ThemeMode::Dark => crate::settings::ThemePreference::Dark,
+            ThemeMode::Light => crate::settings::ThemePreference::Light,
+        };
+        self.apply_resolved_theme(next);
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        if !self.automation_enabled {
+            let _ = self.copilot.settings.save_default();
+        }
     }
 
     /// Toggles the expanded/collapsed state of a body node in the Left Dock feature tree.

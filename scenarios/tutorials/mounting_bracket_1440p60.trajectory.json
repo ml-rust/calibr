@@ -12,7 +12,7 @@
     {
       "chapter": "01 Base Flange",
       "title": "Start Base Flange Sketch",
-      "narration": "Open a new XY sketch for the base flange.",
+      "narration": "Select the XY datum plane for the base flange sketch.",
       "action": {
         "action": "sketch_start",
         "plane": "xy",
@@ -42,7 +42,7 @@
       },
       "target_semantic_id": "tool.rect",
       "duration_ms": 2000,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -142,7 +142,7 @@
     {
       "chapter": "02 Upright Wall",
       "title": "Start Upright Wall Sketch",
-      "narration": "Start a sketch at ten millimeters elevation.",
+      "narration": "Start an XY datum plane sketch at ten millimeters elevation.",
       "action": {
         "action": "sketch_start",
         "plane": "xy",
@@ -172,7 +172,7 @@
       },
       "target_semantic_id": "tool.rect",
       "duration_ms": 2000,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -272,7 +272,7 @@
     {
       "chapter": "03 Blind Mounting Slot",
       "title": "Start Front Slot Sketch",
-      "narration": "Start a front XZ sketch for the slot.",
+      "narration": "Select the XZ datum plane for the mounting slot sketch.",
       "action": {
         "action": "sketch_start",
         "plane": "xz",
@@ -302,7 +302,7 @@
       },
       "target_semantic_id": "tool.rect",
       "duration_ms": 2000,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -401,15 +401,15 @@
     },
     {
       "chapter": "03 Blind Mounting Slot",
-      "title": "Fit and Orbit Isometric View",
-      "narration": "Fit the bracket and orbit into isometric view.",
+      "title": "Fit and Orbit 3/4 View",
+      "narration": "Fit the bracket and orbit into a three-quarter presentation view.",
       "action": {
         "action": "view_fit"
       },
       "target_semantic_id": "hud.fit",
       "camera": {
-        "eye": [155.0, -135.0, 145.0],
-        "target": [35.0, 20.0, 25.0],
+        "eye": [-75.0, -100.0, 105.0],
+        "target": [38.0, 20.0, 25.0],
         "up": [0.0, 0.0, 1.0],
         "fov_y": 40.0
       },
@@ -468,8 +468,8 @@
     },
     {
       "chapter": "04 Structural FEA",
-      "title": "Assign 6061-T6 Aluminum",
-      "narration": "Select the 6061-T6 aluminum alloy material preset.",
+      "title": "Assign Aluminum 6061-T6",
+      "narration": "Select the Aluminum 6061-T6 material preset.",
       "action": {
         "action": "sim_apply_material",
         "slug": "al_6061_t6"
@@ -531,7 +531,7 @@
     {
       "chapter": "04 Structural FEA",
       "title": "Assign Fixed Support",
-      "narration": "Assign X-min as the fixed structural support.",
+      "narration": "Click the Fixed face collector and assign X-min as support.",
       "action": {
         "action": "sim_set_fixed_support",
         "face_set": "X-min"
@@ -552,7 +552,7 @@
     {
       "chapter": "04 Structural FEA",
       "title": "Assign Structural Load",
-      "narration": "Apply a 1000 N downward force on X-max.",
+      "narration": "Click the Load face collector and apply a 1000 N downward force.",
       "action": {
         "action": "sim_set_load",
         "face_set": "X-max",
@@ -615,14 +615,14 @@
     {
       "chapter": "05 Engineering Drawing",
       "title": "Generate Four-View HLR Sheet",
-      "narration": "Click Base View to project the four-view drawing.",
+      "narration": "Click Insert Base View to project the four-view drawing.",
       "action": {
         "action": "drawing_generate",
         "include_section": false,
         "include_dims": true,
         "show_title_block": true
       },
-      "target_semantic_id": "tool.base-view",
+      "target_semantic_id": "drawing.insert_base_view",
       "duration_ms": 2200,
       "motion": false,
       "transition": {

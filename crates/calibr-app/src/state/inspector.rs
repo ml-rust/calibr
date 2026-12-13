@@ -228,6 +228,7 @@ impl StudioState {
         }
         self.active_tool = None;
         self.text_input_focused = false;
+        self.focused_semantic_id = None;
     }
 
     /// Evaluates and commits the currently open [`InspectorPanel::FeatureBuilder`] into the live

@@ -289,9 +289,43 @@ pub fn Viewport() -> Element {
         viewport_live.sync_from_state_if_needed(&app);
         out
     };
-    let (pending_sketch_plane_pick, sketch_plane_offset_mm) = {
+    let (pending_sketch_plane_pick, sketch_plane_offset_mm, sketch_live_dims) = {
         let app = state.read();
-        (app.pending_sketch_plane_pick, app.sketch_plane_offset_mm)
+        let live_dims = match (
+            app.workspace != WorkspaceMode::Drawing,
+            app.sketch_draw_anchor,
+            app.sketch_hover_point,
+        ) {
+            (true, Some(anchor), Some(hover)) => {
+                let w = (hover[0] - anchor[0]).abs();
+                let h = (hover[1] - anchor[1]).abs();
+                let label = format!("{w:.1} × {h:.1} mm");
+                let pos = app.active_sketch.as_ref().and_then(|(sk, _)| {
+                    let world = sk.plane.lift_point(hover);
+                    let (vp_w, vp_h) = app.viewport_size;
+                    let proj = app
+                        .scene
+                        .camera
+                        .project_point(world, vp_w.max(1), vp_h.max(1))?;
+                    if proj[0].is_finite() && proj[1].is_finite() {
+                        let max_x = f64::from(vp_w.saturating_sub(148)).max(12.0);
+                        let max_y = f64::from(vp_h.saturating_sub(56)).max(44.0);
+                        let x = f64::from(proj[0] + 14.0).clamp(12.0, max_x);
+                        let y = f64::from(proj[1] + 14.0).clamp(44.0, max_y);
+                        Some([x, y])
+                    } else {
+                        None
+                    }
+                });
+                Some((label, pos))
+            }
+            _ => None,
+        };
+        (
+            app.pending_sketch_plane_pick,
+            app.sketch_plane_offset_mm,
+            live_dims,
+        )
     };
 
     let proj_label = match projection {
@@ -723,6 +757,19 @@ pub fn Viewport() -> Element {
                             "Exit Isolate"
                         }
                     }
+                }
+            }
+
+            if !zen_mode
+                && let Some((ref dims_label, dims_pos)) = sketch_live_dims
+            {
+                div {
+                    class: "sketch-live-dims mono",
+                    style: match dims_pos {
+                        Some([x, y]) => format!("left: {x:.0}px; top: {y:.0}px;"),
+                        None => "left: 50%; top: 14px; transform: translateX(-50%);".to_owned(),
+                    },
+                    "{dims_label}"
                 }
             }
 

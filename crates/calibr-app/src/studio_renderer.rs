@@ -729,6 +729,19 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     }
     dom_h.update(&(state.copilot.messages.len() as u64).to_le_bytes());
     dom_h.update(&(state.rollback_index.unwrap_or(usize::MAX) as u64).to_le_bytes());
+    if let Some(ref fid) = state.focused_semantic_id {
+        dom_h.update(&[1]);
+        hash_str(&mut dom_h, fid);
+    } else {
+        dom_h.update(&[0]);
+    }
+    if let (Some(anchor), Some(hover)) = (state.sketch_draw_anchor, state.sketch_hover_point) {
+        dom_h.update(&[1]);
+        hash_f64_slice(&mut dom_h, &anchor);
+        hash_f64_slice(&mut dom_h, &hover);
+    } else {
+        dom_h.update(&[0]);
+    }
     let dom_digest = *dom_h.finalize().as_bytes();
 
     // Base (viewport + DOM) digest extends `dom_digest` with viewport-only camera/scene/overlay fields.

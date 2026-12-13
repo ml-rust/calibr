@@ -380,6 +380,7 @@ impl StudioState {
         }
         if prev_workspace != mode {
             self.toast = None;
+            self.focused_semantic_id = None;
             self.bump_layout_revision();
         }
         self.sync_active_tab_metadata();
@@ -598,6 +599,7 @@ impl StudioState {
         self.copilot.mention_picker_open = false;
         self.sidebar_drag_item = None;
         self.text_input_focused = false;
+        self.focused_semantic_id = None;
         if matches!(self.inspector, InspectorPanel::ExportModal { .. }) {
             self.inspector = InspectorPanel::Hidden;
         }
@@ -755,6 +757,7 @@ impl StudioState {
             active_sim_collector: self.active_sim_collector,
             pending_sketch_plane_pick: self.pending_sketch_plane_pick,
             sketch_plane_offset_mm: self.sketch_plane_offset_mm,
+            focused_semantic_id: self.focused_semantic_id.clone(),
             design_study: self.design_study.clone(),
             render_studio: self.render_studio.clone(),
             ergo: self.ergo.clone(),
@@ -819,6 +822,7 @@ impl StudioState {
         self.active_sim_collector = snap.active_sim_collector;
         self.pending_sketch_plane_pick = snap.pending_sketch_plane_pick;
         self.sketch_plane_offset_mm = snap.sketch_plane_offset_mm;
+        self.focused_semantic_id = snap.focused_semantic_id;
         self.design_study = snap.design_study;
         self.render_studio = snap.render_studio;
         self.ergo = snap.ergo;
@@ -959,6 +963,7 @@ impl StudioState {
             active_sim_collector: None,
             pending_sketch_plane_pick: false,
             sketch_plane_offset_mm: 0.0,
+            focused_semantic_id: None,
             design_study: crate::study::DesignStudyState::default(),
             render_studio: crate::render_studio::RenderStudioState::default(),
             ergo: crate::ergo::ErgoPanelState::default(),

@@ -263,6 +263,8 @@ pub struct StudioState {
     pub sidebar_drag_item: Option<SidebarDragItem>,
     /// `true` while any text/URL/key `<input>` has keyboard focus (suppresses single-key CAD shortcuts).
     pub text_input_focused: bool,
+    /// Semantic ID of a programmatically focused input control (drives Class A `.focused` ring).
+    pub focused_semantic_id: Option<String>,
     /// Full-overlay Start / Home Hub visibility (`false` by default for headless shot parity).
     pub show_start_hub: bool,
     /// Most-recently-used file paths or sample titles displayed in the Start Hub.
@@ -440,6 +442,7 @@ impl Default for StudioState {
             cached_sketch_dof: Arc::new(std::sync::Mutex::new(None)),
             sidebar_drag_item: None,
             text_input_focused: false,
+            focused_semantic_id: None,
             show_start_hub: false,
             recent_files: Vec::new(),
             wal_recovery_available: false,

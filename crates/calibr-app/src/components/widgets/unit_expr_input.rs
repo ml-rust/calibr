@@ -42,7 +42,13 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
         .as_ref()
         .cloned()
         .unwrap_or_else(|| props.value.clone());
-    let wrap_cls = if *is_focused.read() || props.focused {
+    let state_focused = props
+        .id
+        .as_deref()
+        .is_some_and(|id| state.read().focused_semantic_id.as_deref() == Some(id));
+    let is_active_focus = *is_focused.read() || props.focused || state_focused;
+    let show_virtual_caret = state_focused && !*is_focused.read();
+    let wrap_cls = if is_active_focus {
         "unit-expr-wrap focused"
     } else {
         "unit-expr-wrap"
@@ -99,6 +105,9 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                             cb.call(next_val);
                         }
                     },
+                }
+                if show_virtual_caret {
+                    span { class: "unit-expr-caret" }
                 }
                 if !props.unit.is_empty() {
                     span { class: "unit-badge", "{props.unit}" }

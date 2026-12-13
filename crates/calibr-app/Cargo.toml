@@ -20,6 +20,10 @@ path = "src/bin/calibr_screenshots.rs"
 name = "calibr-cu"
 path = "src/bin/calibr_cu.rs"
 
+[[bin]]
+name = "calibr-trajectory"
+path = "src/bin/calibr_trajectory.rs"
+
 [dependencies]
 anyrender = "0.15"
 anyrender_vello_cpu = "0.19"

@@ -16,6 +16,7 @@ pub mod settings;
 pub mod state;
 pub mod studio_renderer;
 pub mod study;
+pub mod trajectory_compiler;
 pub mod vault;
 pub mod viewport_bridge;
 pub mod viewport_capture;
@@ -69,6 +70,10 @@ pub use studio_renderer::{
 pub use study::{
     DesignStudyInput, DesignStudyState, StudyMethodKind, execute_design_study,
     extract_study_variables_from_doc, has_configured_fea,
+};
+pub use trajectory_compiler::{
+    CompileTrajectoryOptions, StepReport, TrajectoryReport, TrajectoryVideoMode,
+    compile_trajectory, compile_trajectory_file,
 };
 pub use viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, ViewportBridgeState, ViewportSnapshot,

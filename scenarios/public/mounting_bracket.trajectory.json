@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "id": "mounting_bracket_walkthrough",
+  "title": "Mounting Bracket Design Walkthrough",
+  "description": "Build a parametric 6061-T6 L-shaped mounting bracket with a blind slot cut, assign material, run linear static FEA, and generate an engineering drawing.",
+  "resolution": [640, 480],
+  "steps": [
+    {
+      "chapter": "01 Workspace Setup",
+      "title": "Enter Part Workbench",
+      "narration": "Switch to the Part modeling workbench to begin parametric solid construction.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "part"
+      },
+      "target_semantic_id": "workspace.part",
+      "duration_ms": 800,
+      "motion": false,
+      "assert": {
+        "workspace": "part",
+        "body_count": 0
+      }
+    },
+    {
+      "chapter": "02 Parametric Modeling",
+      "title": "Construct L-Bracket Solid",
+      "narration": "Create the horizontal base flange, auto-unioned upright mounting wall, and front blind rectangular slot cut on Body 1.",
+      "action": {
+        "action": "doc_apply_cst",
+        "cst_source": "calibr 1\nunits mm\nlifecycle in_work\n\nbody 1 \"MountingBracket\"\n\nfeature 1 box \"base_flange\" body=1 {\n    origin = [0, 0, 0]\n    width = 80\n    depth = 40\n    height = 10\n}\n\nfeature 2 box \"upright_wall\" body=1 deps=1 {\n    origin = [0, 0, 10]\n    width = 12\n    depth = 40\n    height = 50\n}\n\nfeature 3 cut \"mounting_slot\" body=1 deps=2 {\n    plane = xz\n    origin_uv = [30, 2]\n    width = 20\n    height = 6\n    distance = 15\n}\n"
+      },
+      "target_semantic_id": "hud.fit",
+      "camera": {
+        "eye": [140.0, -110.0, 110.0],
+        "target": [35.0, 20.0, 25.0],
+        "up": [0.0, 0.0, 1.0],
+        "fov_y": 40.0
+      },
+      "duration_ms": 1200,
+      "motion": true,
+      "assert": {
+        "body_count": 1,
+        "volume_mm3": [53800.0, 54600.0],
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "02 Parametric Modeling",
+      "title": "Fit Isometric View",
+      "narration": "Frame the finished mounting bracket cleanly in the 3D viewport.",
+      "action": {
+        "action": "view_fit"
+      },
+      "target_semantic_id": "hud.fit",
+      "duration_ms": 900,
+      "motion": true,
+      "assert": {
+        "body_count": 1,
+        "watertight": true
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
+      "title": "Assign 6061-T6 Aluminum",
+      "narration": "Assign the 6061-T6 aluminum alloy preset to Body 1 so mass properties and structural stiffness match flight hardware.",
+      "action": {
+        "action": "material_assign",
+        "preset": "al_6061_t6",
+        "body_id": 1
+      },
+      "target_semantic_id": "left.tree",
+      "duration_ms": 900,
+      "motion": false,
+      "assert": {
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
+      "title": "Generate Tetrahedral Mesh",
+      "narration": "Tessellate the solid into a conformal tetrahedral mesh in the Simulation workbench.",
+      "action": {
+        "action": "sim_generate_mesh"
+      },
+      "target_semantic_id": "workspace.sim",
+      "duration_ms": 900,
+      "motion": false,
+      "assert": {
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
+      "title": "Solve Linear Static FEA",
+      "narration": "Run the linear static finite-element solver to evaluate Von Mises stress and factor of safety.",
+      "action": {
+        "action": "sim_run_fea"
+      },
+      "target_semantic_id": "workspace.sim",
+      "duration_ms": 1000,
+      "motion": false,
+      "assert": {
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "04 Deliverables",
+      "title": "Generate Engineering Drawing",
+      "narration": "Project orthographic and isometric views with automatic dimensions and title block in the Drawing workbench.",
+      "action": {
+        "action": "drawing_generate",
+        "include_section": false,
+        "include_dims": true,
+        "show_title_block": true
+      },
+      "target_semantic_id": "workspace.drawing",
+      "duration_ms": 1000,
+      "motion": false,
+      "assert": {
+        "workspace": "drawing",
+        "body_count": 1
+      }
+    }
+  ]
+}

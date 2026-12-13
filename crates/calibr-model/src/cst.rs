@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ModelError;
-use crate::expr::{Expr, is_valid_param_name};
+use crate::expr::{Expr, ParameterTable, is_valid_param_name};
 use crate::ids::{BodyId, ConfigId, ContentHash, FeatureId};
 use crate::lifecycle::LifecycleState;
 use crate::units::{Unit, parse_unit};
@@ -1699,6 +1699,15 @@ impl CstDocument {
             .collect()
     }
 
+    /// Parses and resolves all named parameters inheriting [`DocumentHeader::units`].
+    pub fn parameter_table(&self) -> Result<ParameterTable, ModelError> {
+        let mut raw = BTreeMap::new();
+        for p in self.params() {
+            raw.insert(p.name.clone(), p.expr.clone());
+        }
+        ParameterTable::from_exprs_with_unit(&raw, self.header.units)
+    }
+
     /// Returns all body declarations in document order.
     pub fn bodies(&self) -> Vec<&BodyDecl> {
         self.items
@@ -2136,29 +2145,8 @@ fn parse_feature_decl(
                 let style = if inside_trimmed.is_empty() {
                     BlockStyle::SingleLineEmpty
                 } else {
-                    for seg in inside_trimmed.split(';') {
-                        let seg_trimmed = seg.trim();
-                        if seg_trimmed.is_empty() {
-                            continue;
-                        }
-                        let Some((k, v)) = seg_trimmed.split_once('=') else {
-                            return Err(parse_err(
-                                line_no,
-                                format!("expected `key = value` in inline block `{seg_trimmed}`"),
-                            ));
-                        };
-                        let key = k.trim();
-                        let val = v.trim();
-                        if key.is_empty() || val.is_empty() {
-                            return Err(parse_err(line_no, "empty key or value in feature block"));
-                        }
-                        if params.insert(key.to_string(), val.to_string()).is_some() {
-                            return Err(parse_err(
-                                line_no,
-                                format!("duplicate key `{key}` in feature `{id}`"),
-                            ));
-                        }
-                    }
+                    let feature_label = format!("feature `{id}`");
+                    insert_kv_entries(inside_trimmed, line_no, &feature_label, &mut params)?;
                     BlockStyle::SingleLineInline
                 };
                 let meta = BlockMeta {
@@ -2193,7 +2181,9 @@ fn parse_feature_decl(
             if !inner_trimmed.is_empty() {
                 return Err(parse_err(
                     line_no,
-                    "unexpected trailing tokens after `{` on multi-line feature block",
+                    format!(
+                        "unexpected trailing text `{inner_trimmed}` after `{{` in feature `{id}`; close with `}}` on this line or place entries on following lines"
+                    ),
                 ));
             }
 
@@ -2307,39 +2297,22 @@ fn parse_multiline_feature_block(
         if !b_indent.is_empty() {
             child_indent = b_indent.to_string();
         }
-        let Some((k, v)) = b_code.split_once('=') else {
-            return Err(parse_err(
-                cur_line_no,
-                format!("expected `key = value` inside feature `{id}`"),
-            ));
-        };
-        let key = k.trim();
-        let val = v.trim();
-        if key.is_empty() || val.is_empty() {
-            return Err(parse_err(
-                cur_line_no,
-                format!("empty key or value in feature `{id}`"),
-            ));
-        }
-        if params.insert(key.to_string(), val.to_string()).is_some() {
-            return Err(parse_err(
-                cur_line_no,
-                format!("duplicate key `{key}` in feature `{id}`"),
-            ));
-        }
-        block_lines.push(BlockLine::Entry {
-            key: key.to_string(),
-            raw: b_raw.to_string(),
-            indent: b_indent.to_string(),
-            comment_suffix: b_comment_suffix.to_string(),
-            eol: b_eol.to_string(),
-        });
+        let feature_label = format!("feature `{id}`");
+        let parsed_pairs = insert_kv_entries(b_code, cur_line_no, &feature_label, params)?;
+        push_parsed_block_lines(
+            &mut block_lines,
+            &parsed_pairs,
+            b_raw,
+            b_indent,
+            b_comment_suffix,
+            b_eol,
+        );
         cur += 1;
     }
 
     Err(parse_err(
         line_no,
-        format!("unterminated block for feature `{id}`"),
+        format!("unterminated block for feature `{id}`; missing closing `}}`"),
     ))
 }
 
@@ -2685,32 +2658,7 @@ fn parse_optional_kv_block(
                 let style = if inside_trimmed.is_empty() {
                     BlockStyle::SingleLineEmpty
                 } else {
-                    for seg in inside_trimmed.split(';') {
-                        let seg_trimmed = seg.trim();
-                        if seg_trimmed.is_empty() {
-                            continue;
-                        }
-                        let Some((k, v)) = seg_trimmed.split_once('=') else {
-                            return Err(parse_err(
-                                line_no,
-                                format!("expected `key = value` in inline {label} block"),
-                            ));
-                        };
-                        let key = k.trim();
-                        let val = v.trim();
-                        if key.is_empty() || val.is_empty() {
-                            return Err(parse_err(
-                                line_no,
-                                format!("empty key or value in {label} block"),
-                            ));
-                        }
-                        if entries.insert(key.to_string(), val.to_string()).is_some() {
-                            return Err(parse_err(
-                                line_no,
-                                format!("duplicate key `{key}` in {label}"),
-                            ));
-                        }
-                    }
+                    insert_kv_entries(inside_trimmed, line_no, label, &mut entries)?;
                     BlockStyle::SingleLineInline
                 };
                 return Ok(ParsedKvBlock {
@@ -2736,7 +2684,9 @@ fn parse_optional_kv_block(
             if !inner_trimmed.is_empty() {
                 return Err(parse_err(
                     line_no,
-                    format!("unexpected trailing tokens after `{{` on {label} block"),
+                    format!(
+                        "unexpected trailing text `{inner_trimmed}` after `{{` in {label} block; close with `}}` on this line or place entries on following lines"
+                    ),
                 ));
             }
 
@@ -2786,41 +2736,170 @@ fn parse_optional_kv_block(
                 if !b_indent.is_empty() {
                     child_indent = b_indent.to_string();
                 }
-                let Some((k, v)) = b_code.split_once('=') else {
-                    return Err(parse_err(
-                        cur_line_no,
-                        format!("expected `key = value` inside {label}"),
-                    ));
-                };
-                let key = k.trim();
-                let val = v.trim();
-                if key.is_empty() || val.is_empty() {
-                    return Err(parse_err(
-                        cur_line_no,
-                        format!("empty key or value in {label}"),
-                    ));
-                }
-                if entries.insert(key.to_string(), val.to_string()).is_some() {
-                    return Err(parse_err(
-                        cur_line_no,
-                        format!("duplicate key `{key}` in {label}"),
-                    ));
-                }
-                block_lines.push(BlockLine::Entry {
-                    key: key.to_string(),
-                    raw: b_raw.to_string(),
-                    indent: b_indent.to_string(),
-                    comment_suffix: b_comment_suffix.to_string(),
-                    eol: b_eol.to_string(),
-                });
+                let parsed_pairs = insert_kv_entries(b_code, cur_line_no, label, &mut entries)?;
+                push_parsed_block_lines(
+                    &mut block_lines,
+                    &parsed_pairs,
+                    b_raw,
+                    b_indent,
+                    b_comment_suffix,
+                    b_eol,
+                );
                 cur += 1;
             }
 
             Err(parse_err(
                 line_no,
-                format!("unterminated block for {label}"),
+                format!("unterminated block for {label}; missing closing `}}`"),
             ))
         }
+    }
+}
+
+/// Splits `segment` into top-level `key = value` entries delimited by `;`, or by `,`
+/// when followed by another `key = ...` assignment (or trailing comma), outside
+/// `(...)`, `[...]`, `{...}`, and double-quoted strings.
+fn split_kv_entries(segment: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in segment.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            ';' if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                let entry = segment[start..idx].trim();
+                if !entry.is_empty() {
+                    out.push(entry);
+                }
+                start = idx + ch.len_utf8();
+            }
+            ',' if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                let rest = &segment[idx + ch.len_utf8()..];
+                if rest.trim().is_empty() || starts_with_kv_assignment(rest) {
+                    let entry = segment[start..idx].trim();
+                    if !entry.is_empty() {
+                        out.push(entry);
+                    }
+                    start = idx + ch.len_utf8();
+                }
+            }
+            _ => {}
+        }
+    }
+    let tail = segment[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn starts_with_kv_assignment(rest: &str) -> bool {
+    let trimmed = rest.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    let after_ident = trimmed.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let after_ws = after_ident.trim_start();
+    after_ws.starts_with('=') && !after_ws.starts_with("==")
+}
+
+fn insert_kv_entries<'a>(
+    segment: &'a str,
+    line_no: usize,
+    label: &str,
+    map: &mut BTreeMap<String, String>,
+) -> Result<Vec<(&'a str, &'a str)>, ModelError> {
+    let mut pairs = Vec::new();
+    for seg in split_kv_entries(segment) {
+        let Some((k, v)) = seg.split_once('=') else {
+            return Err(parse_err(
+                line_no,
+                format!(
+                    "expected `key = value` in {label} (got `{seg}`; separate multiple entries with newlines, `;`, or `,`)"
+                ),
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() {
+            return Err(parse_err(
+                line_no,
+                format!("empty parameter key before `= {val}` in {label}; expected `key = value`"),
+            ));
+        }
+        if val.is_empty() {
+            return Err(parse_err(
+                line_no,
+                format!("missing value for key `{key}` in {label}; expected `{key} = <value>`"),
+            ));
+        }
+        if map.insert(key.to_string(), val.to_string()).is_some() {
+            return Err(parse_err(
+                line_no,
+                format!("duplicate key `{key}` in {label}"),
+            ));
+        }
+        pairs.push((key, val));
+    }
+    Ok(pairs)
+}
+
+fn push_parsed_block_lines(
+    block_lines: &mut Vec<BlockLine>,
+    pairs: &[(&str, &str)],
+    b_raw: &str,
+    b_indent: &str,
+    b_comment_suffix: &str,
+    b_eol: &str,
+) {
+    if pairs.len() == 1 {
+        block_lines.push(BlockLine::Entry {
+            key: pairs[0].0.to_string(),
+            raw: b_raw.to_string(),
+            indent: b_indent.to_string(),
+            comment_suffix: b_comment_suffix.to_string(),
+            eol: b_eol.to_string(),
+        });
+        return;
+    }
+    for (idx, (key, val)) in pairs.iter().enumerate() {
+        let suffix = if idx + 1 == pairs.len() {
+            b_comment_suffix
+        } else {
+            ""
+        };
+        let eol = if b_eol.is_empty() { "\n" } else { b_eol };
+        block_lines.push(BlockLine::Entry {
+            key: (*key).to_string(),
+            raw: format!("{b_indent}{key} = {val}{suffix}{eol}"),
+            indent: b_indent.to_string(),
+            comment_suffix: suffix.to_string(),
+            eol: eol.to_string(),
+        });
     }
 }
 
@@ -3307,6 +3386,71 @@ mod tests {
             "external_link 1 step \"B\" \"b.step\"\n",
         );
         assert!(CstDocument::parse(dup_src).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_comma_and_semicolon_kv_blocks_preserving_vectors_and_quotes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = concat!(
+            "calibr 1\n",
+            "units in\n",
+            "lifecycle in_work\n",
+            "param w = 4\n",
+            "body 1 \"Bracket\"\n",
+            "feature 1 box \"Base\" body=1 { width = 80, height = 20, origin = (0, 0, 0), depth = w }\n",
+            "feature 2 extrude \"Profile\" body=1 deps=1 {\n",
+            "    plane = \"xz\"; points = \"[(0,0),(10,0),(10,5)]\", distance = 12;\n",
+            "    symmetric = false\n",
+            "}\n",
+        );
+        let doc = CstDocument::parse(src)?;
+        let table = doc.parameter_table()?;
+        assert_eq!(table.default_unit(), Unit::In);
+        assert_eq!(doc.features().len(), 2);
+
+        let f1 = &doc.features()[0].params;
+        assert_eq!(f1.get("width").map(String::as_str), Some("80"));
+        assert_eq!(f1.get("height").map(String::as_str), Some("20"));
+        assert_eq!(f1.get("origin").map(String::as_str), Some("(0, 0, 0)"));
+        assert_eq!(f1.get("depth").map(String::as_str), Some("w"));
+
+        let f2 = &doc.features()[1].params;
+        assert_eq!(f2.get("plane").map(String::as_str), Some("\"xz\""));
+        assert_eq!(
+            f2.get("points").map(String::as_str),
+            Some("\"[(0,0),(10,0),(10,5)]\"")
+        );
+        assert_eq!(f2.get("distance").map(String::as_str), Some("12"));
+        assert_eq!(f2.get("symmetric").map(String::as_str), Some("false"));
+
+        let list_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Part\"\n",
+            "feature 1 fillet \"Blend\" body=1 { edges = edge:1:0:cap_start:0, edge:1:0:cap_start:3, radius = 2 }\n",
+        );
+        let list_doc = CstDocument::parse(list_src)?;
+        let f_blend = &list_doc.features()[0].params;
+        assert_eq!(
+            f_blend.get("edges").map(String::as_str),
+            Some("edge:1:0:cap_start:0, edge:1:0:cap_start:3")
+        );
+        assert_eq!(f_blend.get("radius").map(String::as_str), Some("2"));
+
+        let bad_src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Part\"\n",
+            "feature 1 box \"Bad\" body=1 { width = 80; stray_token }\n",
+        );
+        let err = CstDocument::parse(bad_src)
+            .err()
+            .ok_or("expected parse error for missing `=`")?;
+        let msg = err.to_string();
+        assert!(msg.contains("5") && msg.contains("stray_token") && msg.contains("key = value"));
         Ok(())
     }
 }

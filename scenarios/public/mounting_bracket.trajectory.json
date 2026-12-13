@@ -13,7 +13,7 @@
         "action": "workspace_set",
         "workspace": "part"
       },
-      "target_semantic_id": "workspace.part",
+      "target_semantic_id": "topbar.workspace-switcher",
       "duration_ms": 800,
       "motion": false,
       "assert": {
@@ -67,7 +67,7 @@
         "action": "workspace_set",
         "workspace": "simulation"
       },
-      "target_semantic_id": "workspace.sim",
+      "target_semantic_id": "topbar.workspace-switcher",
       "duration_ms": 800,
       "motion": false,
       "assert": {
@@ -143,7 +143,7 @@
         "include_dims": true,
         "show_title_block": true
       },
-      "target_semantic_id": "workspace.drawing",
+      "target_semantic_id": "topbar.workspace-switcher",
       "duration_ms": 1000,
       "motion": false,
       "assert": {

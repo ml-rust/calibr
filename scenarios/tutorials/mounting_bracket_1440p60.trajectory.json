@@ -18,7 +18,7 @@
         "plane": "xy",
         "offset_mm": 0.0
       },
-      "target_semantic_id": "workspace.sketch",
+      "target_semantic_id": "tool.create-sketch",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -61,7 +61,7 @@
         "action": "sketch_finish",
         "discard": false
       },
-      "target_semantic_id": "workspace.part",
+      "target_semantic_id": "tool.finish-sketch",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -148,7 +148,7 @@
         "plane": "xy",
         "offset_mm": 10.0
       },
-      "target_semantic_id": "workspace.sketch",
+      "target_semantic_id": "tool.create-sketch",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -191,7 +191,7 @@
         "action": "sketch_finish",
         "discard": false
       },
-      "target_semantic_id": "workspace.part",
+      "target_semantic_id": "tool.finish-sketch",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -278,7 +278,7 @@
         "plane": "xz",
         "offset_mm": 0.0
       },
-      "target_semantic_id": "workspace.sketch",
+      "target_semantic_id": "tool.create-sketch",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -321,7 +321,7 @@
         "action": "sketch_finish",
         "discard": false
       },
-      "target_semantic_id": "workspace.part",
+      "target_semantic_id": "tool.finish-sketch",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -433,7 +433,7 @@
         "action": "workspace_set",
         "workspace": "simulation"
       },
-      "target_semantic_id": "workspace.sim",
+      "target_semantic_id": "topbar.workspace-switcher",
       "duration_ms": 1800,
       "motion": false,
       "transition": {
@@ -556,7 +556,7 @@
         "action": "workspace_set",
         "workspace": "drawing"
       },
-      "target_semantic_id": "workspace.drawing",
+      "target_semantic_id": "topbar.workspace-switcher",
       "duration_ms": 1800,
       "motion": false,
       "transition": {

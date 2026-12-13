@@ -199,6 +199,24 @@ impl PersistentStudioRenderer {
         (self.phys_width, self.phys_height)
     }
 
+    /// Returns the laid-out physical framebuffer bounding rect `[x, y, width, height]`
+    /// for `semantic_id` from the settled Blitz DOM, or `None` if absent or zero-sized.
+    #[must_use]
+    pub fn element_rect_physical(&self, semantic_id: &str) -> Option<[f32; 4]> {
+        let inner = self.doc.inner.borrow();
+        let node_id = inner.get_element_by_id(semantic_id)?;
+        let rect = inner.get_client_bounding_rect(node_id)?;
+        let x = rect.x as f32 * self.scale;
+        let y = rect.y as f32 * self.scale;
+        let w = rect.width as f32 * self.scale;
+        let h = rect.height as f32 * self.scale;
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.5 && h > 0.5 {
+            Some([x, y, w, h])
+        } else {
+            None
+        }
+    }
+
     /// Number of DOM settle passes executed across this renderer's lifetime.
     #[must_use]
     pub const fn settle_count(&self) -> u64 {
@@ -798,5 +816,82 @@ mod tests {
                 click_progress: Some(0.25),
             })
         );
+    }
+
+    #[test]
+    fn element_rect_physical_resolves_distinct_workspace_tabs_and_scales_hidpi()
+    -> Result<(), String> {
+        let state = StudioState::blank();
+
+        let renderer_1x = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        assert_eq!(renderer_1x.physical_dimensions(), (1280, 720));
+        let part_1x = renderer_1x
+            .element_rect_physical("workspace.part")
+            .ok_or_else(|| "missing workspace.part at 1280x720@1.0".to_owned())?;
+        let asm_1x = renderer_1x
+            .element_rect_physical("workspace.assembly")
+            .ok_or_else(|| "missing workspace.assembly at 1280x720@1.0".to_owned())?;
+        assert!(renderer_1x.element_rect_physical("left.tree").is_none());
+
+        let expected_1x = crate::screenshots::inspect_rendered_dom_rects(
+            &state,
+            1280,
+            720,
+            1.0,
+            &["workspace.part", "workspace.assembly"],
+        )
+        .map_err(|err| err.to_string())?;
+        let actual_part_1x = expected_1x
+            .get("workspace.part")
+            .ok_or_else(|| "missing inspect rect for workspace.part".to_owned())?;
+        for (i, (&got, &exp)) in part_1x.iter().zip(actual_part_1x.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.5,
+                "element_rect_physical mismatch at index {i}: {part_1x:?} vs {actual_part_1x:?}"
+            );
+        }
+        assert!(
+            part_1x[0] + part_1x[2] <= asm_1x[0] + 1.0,
+            "expected workspace.part ({part_1x:?}) left of workspace.assembly ({asm_1x:?})"
+        );
+        let center_1x = [part_1x[0] + part_1x[2] * 0.5, part_1x[1] + part_1x[3] * 0.5];
+        assert!(
+            center_1x[0] >= actual_part_1x[0]
+                && center_1x[0] <= actual_part_1x[0] + actual_part_1x[2]
+                && center_1x[1] >= actual_part_1x[1]
+                && center_1x[1] <= actual_part_1x[1] + actual_part_1x[3]
+        );
+        assert!(
+            center_1x[0] < asm_1x[0],
+            "part center {center_1x:?} must not land inside assembly ({asm_1x:?})"
+        );
+
+        let renderer_2x = PersistentStudioRenderer::new(&state, 1280, 720, 2.0)?;
+        assert_eq!(renderer_2x.physical_dimensions(), (2560, 1440));
+        let part_2x = renderer_2x
+            .element_rect_physical("workspace.part")
+            .ok_or_else(|| "missing workspace.part at 2560x1440@2.0".to_owned())?;
+        let asm_2x = renderer_2x
+            .element_rect_physical("workspace.assembly")
+            .ok_or_else(|| "missing workspace.assembly at 2560x1440@2.0".to_owned())?;
+        for (i, (&got_2x, &got_1x)) in part_2x.iter().zip(part_1x.iter()).enumerate() {
+            assert!(
+                (got_2x - got_1x * 2.0).abs() <= 1.0,
+                "expected 2x physical scaling at index {i}: 1x={part_1x:?}, 2x={part_2x:?}"
+            );
+        }
+        assert!(
+            part_2x[0] + part_2x[2] <= asm_2x[0] + 2.0,
+            "expected 2x workspace.part ({part_2x:?}) left of workspace.assembly ({asm_2x:?})"
+        );
+        let center_2x = [part_2x[0] + part_2x[2] * 0.5, part_2x[1] + part_2x[3] * 0.5];
+        assert!(
+            center_2x[0] >= part_2x[0]
+                && center_2x[0] <= part_2x[0] + part_2x[2]
+                && center_2x[1] >= part_2x[1]
+                && center_2x[1] <= part_2x[1] + part_2x[3]
+        );
+        assert!(center_2x[0] < asm_2x[0]);
+        Ok(())
     }
 }

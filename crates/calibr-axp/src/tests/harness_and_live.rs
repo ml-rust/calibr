@@ -1447,6 +1447,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::TutorialStart { .. } => "tutorial_start",
             StudioAction::TutorialAdvance => "tutorial_advance",
             StudioAction::TutorialDismiss => "tutorial_dismiss",
+            StudioAction::TutorialShowMe => "tutorial_show_me",
             StudioAction::AssistantSetTab { .. } => "assistant_set_tab",
             StudioAction::AssistantRunPlaybook { .. } => "assistant_run_playbook",
             StudioAction::AssistantNewThread => "assistant_new_thread",
@@ -1630,6 +1631,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         },
         StudioAction::TutorialAdvance,
         StudioAction::TutorialDismiss,
+        StudioAction::TutorialShowMe,
         StudioAction::AssistantSetTab {
             tab: "chat".to_owned(),
         },
@@ -1778,7 +1780,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             gravity_m_s2: Some(9.806_65),
         },
     ];
-    assert_eq!(samples.len(), 111);
+    assert_eq!(samples.len(), 112);
 
     let schema = studio_action_input_schema();
     let branches = schema

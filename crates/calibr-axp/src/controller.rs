@@ -286,6 +286,8 @@ pub enum StudioAction {
     TutorialAdvance,
     /// Dismisses the active onboarding tutorial HUD.
     TutorialDismiss,
+    /// Executes the active onboarding tutorial step's `Show Me` demonstration action.
+    TutorialShowMe,
     /// Switches the active Assistant drawer tab (`"chat"|"playbooks"|"settings"`).
     AssistantSetTab {
         /// Target Assistant tab identifier.
@@ -655,6 +657,7 @@ impl StudioAction {
             Self::TutorialStart { .. } => "tutorial_start",
             Self::TutorialAdvance => "tutorial_advance",
             Self::TutorialDismiss => "tutorial_dismiss",
+            Self::TutorialShowMe => "tutorial_show_me",
             Self::AssistantSetTab { .. } => "assistant_set_tab",
             Self::AssistantRunPlaybook { .. } => "assistant_run_playbook",
             Self::AssistantNewThread => "assistant_new_thread",

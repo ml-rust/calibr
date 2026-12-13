@@ -1373,6 +1373,17 @@ impl StudioState {
                     json!({ "active": false }),
                 )
             }
+            StudioAction::TutorialShowMe => {
+                let active = self.active_tutorial.is_some();
+                (
+                    if active {
+                        "Tutorial step has no runnable demonstration action".to_owned()
+                    } else {
+                        "No active tutorial".to_owned()
+                    },
+                    json!({ "executed": false, "active": active }),
+                )
+            }
             StudioAction::AssistantSetTab { tab } => {
                 let parsed = parse_copilot_tab(tab)?;
                 self.copilot.active_tab = parsed;

@@ -496,6 +496,12 @@ pub(crate) fn studio_action_input_schema() -> Value {
             &[],
         ),
         branch(
+            "tutorial_show_me",
+            "Run the active onboarding tutorial step's Show Me demonstration action.",
+            props(&[]),
+            &[],
+        ),
+        branch(
             "assistant_set_tab",
             "Switch active Assistant drawer tab.",
             props(&[(

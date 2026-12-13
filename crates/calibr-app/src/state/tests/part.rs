@@ -15,7 +15,7 @@ use crate::state::fea_solve::mesh_aabb;
 use crate::state::part_types::explode_axis_index;
 use crate::state::{
     BodyTreeRow, DimHudState, DraftingCommand, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
-    StudioState, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+    StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
 };
 use crate::viewport_bridge::{ViewportSnapshot, build_overlay_3d_lines};
 
@@ -315,12 +315,24 @@ fn toolbar_actions_sketch_assembly_drawing_sheetmetal_inspect_and_sim_execute_re
     assert!(!sk.constraints.is_empty());
     assert!(state.sketch_dof_label.contains("Sketch DOF"));
 
-    // Assembly toolbar actions: Insert, Mate, Interference, Explode
+    // Assembly toolbar actions: Insert, Mate, Interference, Explode (setup-first then Apply)
     state.set_workspace(WorkspaceMode::Assembly);
     let before_bodies = state.scene.bodies.len();
     execute_toolbar_action(&mut state, "Insert Part", CadIcon::Assembly)?;
+    assert_eq!(state.scene.bodies.len(), before_bodies);
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::AssemblyInsert
+    ));
+    state.apply_tool_setup()?;
     assert!(state.scene.bodies.len() > before_bodies);
+
     execute_toolbar_action(&mut state, "Mate", CadIcon::Constraint)?;
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::AssemblyMate
+    ));
+    state.apply_tool_setup()?;
     assert!(state.sketch_dof_label.contains("Mate solved"));
     let report = state.assembly_check_interference()?;
     assert!(state.sketch_dof_label.contains("Interference:"));
@@ -366,10 +378,20 @@ fn toolbar_actions_sketch_assembly_drawing_sheetmetal_inspect_and_sim_execute_re
     assert!(dfm.faces_checked >= 6);
     assert!(state.sketch_dof_label.contains("DFM"));
 
-    // SheetMetal toolbar actions: Base Flange, Edge Flange, Unfold
+    // SheetMetal toolbar actions: Base Flange, Edge Flange, Unfold (setup-first then Apply)
     state.set_workspace(WorkspaceMode::SheetMetal);
     execute_toolbar_action(&mut state, "Base Flange", CadIcon::SheetMetal)?;
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::SheetBaseFlange
+    ));
+    state.apply_tool_setup()?;
     execute_toolbar_action(&mut state, "Edge Flange", CadIcon::Fillet)?;
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::SheetEdgeFlange
+    ));
+    state.apply_tool_setup()?;
     let flat = state.sheet_unfold_flat_pattern()?;
     assert!(flat.bounding_rect_mm[0] > 0.0 && flat.bounding_rect_mm[1] > 0.0);
     assert_eq!(flat.bend_lines.len(), 1);
@@ -393,13 +415,18 @@ fn palette_execution_drafting_commands_and_active_config_cycling_mutate_live_bre
     let mut state = StudioState::default();
     let _ = state.evaluate_and_sync_scene()?;
 
-    // Ctrl+K palette execution
+    // Ctrl+K palette execution opens FeatureBuilder without silent geometry mutation
     state.toggle_command_palette();
     state.filter_command_palette("extrude");
+    let before_palette_feats = state.history.doc.features().len();
     let executed = state.execute_palette_command("Extrude Boss")?;
     assert_eq!(executed, "Extrude Boss");
     assert!(state.command_palette.is_none());
-    assert!(state.history.doc.features().len() >= 2);
+    assert_eq!(state.history.doc.features().len(), before_palette_feats);
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::FeatureBuilder(fb) if fb.kind == FeatureBuilderKind::Extrude
+    ));
 
     // dispatch_drafting_command for 3D commands (HOLE, FILLET, UNDO, REDO)
     let before_feats = state.history.doc.features().len();
@@ -2339,5 +2366,311 @@ fn sketch_finish_centers_camera_on_sketch_centroid_and_bounds_large_scene() -> R
         cam_dist < full_dist * 0.25,
         "expected local sketch camera distance {cam_dist:.1} to stay bounded vs full scene {full_dist:.1}"
     );
+    Ok(())
+}
+
+#[test]
+fn g0d5_revolve_feature_uses_plane_origin_and_center() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    let fid = state.append_revolve_feature()?;
+    let feats = state.history.doc.features();
+    let rev = feats
+        .iter()
+        .find(|f| f.id == fid)
+        .ok_or_else(|| AppError::Render("missing revolve feature".to_owned()))?;
+    assert_eq!(rev.kind, "cylinder");
+    assert!(rev.params.contains_key("plane_origin"));
+    assert!(rev.params.contains_key("center"));
+    assert!(!rev.params.contains_key("origin"));
+    Ok(())
+}
+
+#[test]
+fn g0d5_feature_edit_checkboxes_patch_cst_flags() -> Result<(), AppError> {
+    let mut state = sample_box_state()?;
+    let _ = state.evaluate_and_sync_scene()?;
+    let first_fid = state
+        .features
+        .first()
+        .map(|f| f.id)
+        .ok_or_else(|| AppError::Render("missing feature row".to_owned()))?;
+    for row in &mut state.features {
+        row.is_selected = row.id == first_fid;
+    }
+    state.open_feature_inspector();
+
+    let sym = state.toggle_feature_edit_flag("Symmetric")?;
+    assert!(sym);
+    let merge = state.toggle_feature_edit_flag("Merge")?;
+    assert!(!merge);
+    let feats = state.history.doc.features();
+    let f = feats
+        .iter()
+        .find(|d| d.id.0 == first_fid)
+        .ok_or_else(|| AppError::Render("missing decl".to_owned()))?;
+    assert_eq!(f.params.get("symmetric").map(String::as_str), Some("true"));
+    assert_eq!(f.params.get("merge").map(String::as_str), Some("false"));
+
+    assert!(state.undo()?);
+    let feats_after = state.history.doc.features();
+    let f_after = feats_after
+        .iter()
+        .find(|d| d.id.0 == first_fid)
+        .ok_or_else(|| AppError::Render("missing decl after undo".to_owned()))?;
+    assert_eq!(f_after.params.get("merge").map(String::as_str), None);
+    Ok(())
+}
+
+#[test]
+fn g0d5_direct_edit_apply_requires_active_target_and_emits_cst_patch() -> Result<(), AppError> {
+    let mut state = sample_box_state()?;
+    let _ = state.evaluate_and_sync_scene()?;
+    let err = state.dispatch_action(&calibr_axp::StudioAction::DirectEditApply);
+    assert!(
+        err.is_err(),
+        "DirectEditApply must error when no direct edit is active"
+    );
+
+    let (bid, fid) = state
+        .last_eval
+        .as_ref()
+        .and_then(|ev| {
+            ev.bodies
+                .iter()
+                .next()
+                .and_then(|(bid, b)| b.solid.face_ids().into_iter().next().map(|fid| (*bid, fid)))
+        })
+        .ok_or_else(|| AppError::Render("missing solid face".to_owned()))?;
+    state.scene.selection.selected_faces.insert((bid, fid));
+    state.start_direct_edit_op("OffsetFace", "+3.0 mm");
+    let before = state.history.doc.features().len();
+    let res = state.dispatch_action(&calibr_axp::StudioAction::DirectEditApply)?;
+    assert!(res.ok);
+    assert_eq!(state.history.doc.features().len(), before + 1);
+    assert_eq!(
+        state.history.doc.features().last().map(|f| f.kind.as_str()),
+        Some("offset_face")
+    );
+    Ok(())
+}
+
+#[test]
+fn g0d5_sketch_add_spline_creates_real_nurbs_segment() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.sketch_add_spline()?;
+    let (sk, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active sketch".to_owned()))?;
+    assert_eq!(sk.segments.len(), 1);
+    let first_seg = sk
+        .segments
+        .values()
+        .next()
+        .ok_or_else(|| AppError::Render("missing spline segment".to_owned()))?;
+    assert!(matches!(first_seg.kind, SketchSegmentKind::Nurbs { .. }));
+    Ok(())
+}
+
+#[test]
+fn g0d5_lossless_arc_and_circle_extrude_persists_sketch_feature() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    state.sketch_add_circle(12.0)?;
+    state.open_feature_builder(FeatureBuilderKind::Extrude);
+    state.apply_feature_builder()?;
+
+    let feats = state.history.doc.features();
+    assert!(
+        feats
+            .iter()
+            .any(|f| f.kind == "sketch" && f.params.contains_key("sketch_json")),
+        "expected persisted sketch CST feature with sketch_json"
+    );
+    let ext = feats
+        .iter()
+        .find(|f| f.kind == "extrude")
+        .ok_or_else(|| AppError::Render("missing extrude feature".to_owned()))?;
+    assert!(ext.params.contains_key("sketch"));
+    assert!(ext.params.contains_key("region"));
+    assert!(!ext.params.contains_key("points"));
+    assert_eq!(state.bodies.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn g0d5_configs_never_inject_fake_three_configs_into_blank_document() {
+    let mut blank = StudioState::blank();
+    assert_eq!(blank.configs, vec!["Default".to_owned()]);
+    assert_eq!(blank.active_config, "Default");
+    let err = blank.apply_config("Heavy-Duty");
+    assert!(err.is_err());
+    assert!(blank.history.doc.configs().is_empty());
+    assert_eq!(blank.configs, vec!["Default".to_owned()]);
+}
+
+#[test]
+fn g0d5_drop_body_to_build_plate_records_undoable_cst_feature() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    let cst = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"FloatingBox\"\nfeature 1 box \"Box\" body=1 {\n    origin = [0 mm, 0 mm, 15 mm]\n    width = 20 mm\n    depth = 20 mm\n    height = 10 mm\n}\n";
+    let _ = state.dispatch_action(&calibr_axp::StudioAction::DocApplyCst {
+        cst_source: cst.to_owned(),
+    })?;
+    let (_, bmin_before) = (
+        0.0_f64,
+        state
+            .scene
+            .bounding_box()
+            .ok_or_else(|| AppError::Render("missing scene bbox".to_owned()))?
+            .0[2],
+    );
+    assert!((bmin_before - 15.0).abs() < 0.1);
+
+    assert!(state.drop_body_to_build_plate(BodyId(1)));
+    assert_eq!(
+        state.history.doc.features().last().map(|f| f.kind.as_str()),
+        Some("drop_to_workplane")
+    );
+    let (bmin_dropped, _) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing dropped bbox".to_owned()))?;
+    assert!(bmin_dropped[2].abs() < 0.1);
+
+    // Survives full re-eval and reverts cleanly on undo
+    let _ = state.evaluate_and_sync_scene()?;
+    let (bmin_reeval, _) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing reeval bbox".to_owned()))?;
+    assert!(bmin_reeval[2].abs() < 0.1);
+
+    assert!(state.undo()?);
+    let (bmin_undo, _) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing undo bbox".to_owned()))?;
+    assert!((bmin_undo[2] - 15.0).abs() < 0.1);
+    Ok(())
+}
+
+#[test]
+fn g0d5_insert_before_feature_respects_active_rollback_cursor() -> Result<(), AppError> {
+    let mut state = StudioState::blank();
+    let cst = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"B\"\nfeature 1 box \"F1\" body=1 {\n    width = 30 mm\n    depth = 30 mm\n    height = 10 mm\n}\nfeature 2 hole \"F2\" body=1 deps=1 {\n    diameter = 4 mm\n    depth = through\n    entry_point = [15 mm, 15 mm, 10 mm]\n    direction = [0, 0, -1]\n}\nfeature 3 chamfer \"F3\" body=1 deps=2 {\n    distance = 1 mm\n    edges = sharp\n}\n";
+    let _ = state.dispatch_action(&calibr_axp::StudioAction::DocApplyCst {
+        cst_source: cst.to_owned(),
+    })?;
+    state.set_rollback_cursor(Some(calibr::model::FeatureId(1)))?;
+    assert_eq!(
+        state.insert_before_feature(),
+        Some(calibr::model::FeatureId(2))
+    );
+
+    let inserted_fid = state.append_fillet_feature(2.0)?;
+    let order: Vec<u64> = state
+        .history
+        .doc
+        .features()
+        .iter()
+        .map(|f| f.id.0)
+        .collect();
+    assert_eq!(order, vec![1, inserted_fid.0, 2, 3]);
+    assert_eq!(state.history.doc.header().rollback, Some(inserted_fid));
+
+    assert!(state.undo()?);
+    let reverted_order: Vec<u64> = state
+        .history
+        .doc
+        .features()
+        .iter()
+        .map(|f| f.id.0)
+        .collect();
+    assert_eq!(reverted_order, vec![1, 2, 3]);
+    assert_eq!(
+        state.history.doc.header().rollback,
+        Some(calibr::model::FeatureId(1))
+    );
+    Ok(())
+}
+
+#[test]
+fn g0d5_apply_param_edit_preserves_units_and_rejects_dim_mismatch() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    state.apply_param_edit("width", "100")?;
+    let width_expr = state
+        .history
+        .doc
+        .params()
+        .into_iter()
+        .find(|p| p.name == "width")
+        .map(|p| p.expr.clone())
+        .ok_or_else(|| AppError::Render("missing width param".to_owned()))?;
+    assert_eq!(width_expr, "100 mm");
+
+    state.apply_param_edit("width", "80 * 1.5")?;
+    let scaled_expr = state
+        .history
+        .doc
+        .params()
+        .into_iter()
+        .find(|p| p.name == "width")
+        .map(|p| p.expr.clone())
+        .ok_or_else(|| AppError::Render("missing scaled width param".to_owned()))?;
+    assert_eq!(scaled_expr, "(80 * 1.5) * 1 mm");
+
+    let mismatch = state.apply_param_edit("width", "45 deg");
+    assert!(mismatch.is_err());
+    Ok(())
+}
+
+#[test]
+fn g0d5_toolbar_and_palette_open_setup_without_silent_mutation() -> Result<(), AppError> {
+    use crate::components::tool_strip::execute_toolbar_action;
+
+    let mut state = sample_box_state()?;
+    let _ = state.evaluate_and_sync_scene()?;
+    let base_hash = state.history.doc.content_hash();
+
+    state.set_workspace(WorkspaceMode::Part);
+    for (label, icon, expected_kind) in [
+        (
+            "Pattern",
+            CadIcon::PatternLinear,
+            ToolSetupKind::LinearPattern,
+        ),
+        ("Mirror", CadIcon::Mirror, ToolSetupKind::Mirror),
+        ("Boolean", CadIcon::Layers, ToolSetupKind::Boolean),
+    ] {
+        execute_toolbar_action(&mut state, label, icon)?;
+        assert_eq!(state.history.doc.content_hash(), base_hash);
+        assert!(matches!(
+            &state.inspector,
+            InspectorPanel::ToolSetup(ts) if ts.kind == expected_kind
+        ));
+    }
+
+    state.set_workspace(WorkspaceMode::Surface);
+    execute_toolbar_action(&mut state, "Loft Surface", CadIcon::Part)?;
+    assert_eq!(state.history.doc.content_hash(), base_hash);
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::SurfaceLoft
+    ));
+    state.apply_tool_setup()?;
+    assert_ne!(state.history.doc.content_hash(), base_hash);
+    assert!(state.bodies.iter().any(|b| b.is_open_surface));
+
+    let after_loft = state.history.doc.content_hash();
+    for cmd in [
+        "Add Box Primitive",
+        "2D Offset",
+        "2D Line",
+        "Move / Draft Face",
+    ] {
+        let _ = state.execute_palette_command(cmd)?;
+        assert_eq!(state.history.doc.content_hash(), after_loft);
+    }
     Ok(())
 }

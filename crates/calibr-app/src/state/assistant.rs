@@ -788,6 +788,7 @@ impl StudioState {
             InspectorPanel::RenderStudio => Some("RenderStudio".to_owned()),
             InspectorPanel::Ergonomics => Some("Ergonomics".to_owned()),
             InspectorPanel::PrintPreflight => Some("PrintPreflight".to_owned()),
+            InspectorPanel::ToolSetup(ts) => Some(format!("ToolSetup:{}", ts.kind.title())),
         };
 
         let active_sketch_dof = if let Some((sk, _)) = self.active_sketch.as_ref() {

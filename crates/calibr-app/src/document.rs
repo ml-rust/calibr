@@ -27,8 +27,8 @@ use calibr::io::{
     kicad_board_to_brep,
 };
 use calibr::model::{
-    BodyId, ConfigId, Configuration, CstDocument, CstItem, CstPatch, Expr, ModelStore,
-    ParameterTable, PatchOp, UndoEntry, UndoStack, Unit,
+    BodyId, ConfigId, Configuration, CstDocument, CstItem, CstPatch, Dimension, Expr, ModelError,
+    ModelStore, ParameterTable, PatchOp, Quantity, UndoEntry, UndoStack, Unit,
 };
 use calibr::step::{
     StepBody, StepBodyKind, StepExportConfig, StepImportConfig, StepImportReport, StepPlacement,
@@ -1457,6 +1457,132 @@ pub fn upsert_param_patch(name: impl Into<String>, expr: impl Into<String>) -> C
         name: name.into(),
         expr: expr.into(),
     })
+}
+
+fn first_expr_unit(expr: &Expr) -> Option<Unit> {
+    match expr {
+        Expr::QuantityLiteral { unit, .. } => Some(*unit),
+        Expr::Unary { expr, .. } => first_expr_unit(expr),
+        Expr::Binary { lhs, rhs, .. } => first_expr_unit(lhs).or_else(|| first_expr_unit(rhs)),
+        Expr::Call { args, .. } => args.iter().find_map(first_expr_unit),
+        Expr::Number(_) | Expr::Constant(_) | Expr::Param(_) => None,
+    }
+}
+
+fn default_unit_symbol_for_dim(dim: Dimension, doc_length_unit: Unit) -> Option<&'static str> {
+    if dim == Dimension::LENGTH {
+        Some(doc_length_unit.as_str())
+    } else if dim == Dimension::ANGLE {
+        Some(Unit::Deg.as_str())
+    } else if dim == Dimension::MASS {
+        Some(Unit::Kg.as_str())
+    } else if dim == Dimension::TIME {
+        Some(Unit::Second.as_str())
+    } else if dim == Dimension::TEMPERATURE {
+        Some(Unit::Kelvin.as_str())
+    } else if dim == Dimension::FORCE {
+        Some(Unit::Newton.as_str())
+    } else if dim == Dimension::PRESSURE {
+        Some(Unit::Pascal.as_str())
+    } else {
+        None
+    }
+}
+
+/// Resolves an edited parameter expression while preserving the existing parameter's physical unit/dimension.
+///
+/// Bare numbers or dimensionless expressions targeting an existing dimensional parameter automatically
+/// retain the parameter's existing unit (`"100"` for `"80 mm"` becomes `"100 mm"`).
+///
+/// # Errors
+///
+/// Returns [`AppError::Model`] when parsing fails, a cycle is introduced, or an explicit unit has
+/// an incompatible physical dimension.
+pub fn resolve_param_expr_with_unit(
+    doc: &CstDocument,
+    name: &str,
+    raw_expr: &str,
+) -> Result<String, AppError> {
+    let trimmed = raw_expr.trim();
+    let new_ast = Expr::parse(trimmed)?;
+
+    let mut raw_map = BTreeMap::new();
+    let mut old_raw_expr: Option<String> = None;
+    for item in doc.items() {
+        if let CstItem::Param(p) = item {
+            if p.name == name {
+                old_raw_expr = Some(p.expr.clone());
+            }
+            raw_map.insert(p.name.clone(), p.expr.clone());
+        }
+    }
+
+    let Some(old_expr_str) = old_raw_expr else {
+        raw_map.insert(name.to_string(), trimmed.to_string());
+        let _ = ParameterTable::from_exprs(&raw_map)?;
+        return Ok(trimmed.to_string());
+    };
+
+    let old_table = ParameterTable::from_exprs(&raw_map).ok();
+    let env: BTreeMap<String, Quantity> = old_table
+        .as_ref()
+        .map(|tbl| tbl.values().clone())
+        .unwrap_or_default();
+    let new_qty = new_ast.eval(&env)?;
+
+    let Some(old_qty) = old_table.as_ref().and_then(|tbl| tbl.get(name)) else {
+        raw_map.insert(name.to_string(), trimmed.to_string());
+        let _ = ParameterTable::from_exprs(&raw_map)?;
+        return Ok(trimmed.to_string());
+    };
+
+    let resolved = if new_qty.dim == old_qty.dim {
+        trimmed.to_string()
+    } else if new_qty.dim == Dimension::DIMENSIONLESS && old_qty.dim != Dimension::DIMENSIONLESS {
+        let doc_len = doc.header().units;
+        let preferred_unit = Expr::parse(&old_expr_str)
+            .ok()
+            .and_then(|ast| {
+                first_expr_unit(&ast)
+                    .filter(|u| u.dimension() == old_qty.dim)
+                    .map(Unit::as_str)
+            })
+            .or_else(|| default_unit_symbol_for_dim(old_qty.dim, doc_len))
+            .ok_or_else(|| ModelError::DimensionMismatch {
+                expected: old_qty.dim.to_string(),
+                actual: new_qty.dim.to_string(),
+            })?;
+        if matches!(new_ast, Expr::Number(_) | Expr::Constant(_)) {
+            format!("{trimmed} {preferred_unit}")
+        } else {
+            format!("({trimmed}) * 1 {preferred_unit}")
+        }
+    } else if old_qty.dim != Dimension::DIMENSIONLESS {
+        return Err(AppError::Model(ModelError::DimensionMismatch {
+            expected: old_qty.dim.to_string(),
+            actual: new_qty.dim.to_string(),
+        }));
+    } else {
+        trimmed.to_string()
+    };
+
+    raw_map.insert(name.to_string(), resolved.clone());
+    let _ = ParameterTable::from_exprs(&raw_map)?;
+    Ok(resolved)
+}
+
+/// Builds a parameter upsert [`CstPatch`] preserving existing unit metadata on `doc`.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the expression cannot be parsed or mismatches the parameter's dimension.
+pub fn upsert_param_patch_with_unit(
+    doc: &CstDocument,
+    name: &str,
+    raw_expr: &str,
+) -> Result<(String, CstPatch), AppError> {
+    let resolved = resolve_param_expr_with_unit(doc, name, raw_expr)?;
+    Ok((resolved.clone(), upsert_param_patch(name, resolved)))
 }
 
 /// Returns a display material cycling deterministically by body index.

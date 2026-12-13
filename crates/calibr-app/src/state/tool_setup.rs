@@ -1,0 +1,593 @@
+//! Interactive pre-execution `ToolSetup` state, defaults, and Apply dispatch for multi-parameter tools.
+
+use calibr::model::{Dimension, Unit};
+use serde::{Deserialize, Serialize};
+
+use super::{InspectorPanel, StudioState};
+use crate::error::AppError;
+
+/// Tool category configured inside [`InspectorPanel::ToolSetup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ToolSetupKind {
+    /// Linear body pattern (`count`, `spacing`, `axis`).
+    LinearPattern,
+    /// Planar mirror (`plane`).
+    Mirror,
+    /// Multi-body boolean / Maker group (`Union`, `Cut`, `Intersect`).
+    Boolean,
+    /// Maker box primitive (`width`, `depth`, `height`).
+    AddBox,
+    /// 2D sketch corner fillet (`radius`).
+    SketchFillet,
+    /// 2D sketch chain offset (`distance`).
+    SketchOffset,
+    /// 2D sketch trim confirmation.
+    SketchTrim,
+    /// 2D sketch extend confirmation.
+    SketchExtend,
+    /// Open NURBS loft surface creation.
+    SurfaceLoft,
+    /// Open NURBS sweep surface creation.
+    SurfaceSweep,
+    /// Coons/Gordon boundary fill open surface creation.
+    SurfaceBoundaryFill,
+    /// Surface thicken to watertight solid (`thickness`).
+    SurfaceThicken,
+    /// Surface trim with cutting tool surface.
+    SurfaceTrim,
+    /// Surface UV boundary extension (`distance`).
+    SurfaceExtend,
+    /// Mesh rigid translation (`dx`, `dy`, `dz`).
+    MeshMove,
+    /// Mesh duplicate body confirmation.
+    MeshCopy,
+    /// Mesh uniform scale (`factor`).
+    MeshScale,
+    /// Mesh capped plane cut (`offset`, `axis`).
+    MeshPlaneCut,
+    /// Volume-preserving Taubin smoothing (`iterations`).
+    MeshSmooth,
+    /// Scan mesh weld/non-manifold repair.
+    MeshRepair,
+    /// QEM mesh decimation (`keep_ratio`).
+    MeshDecimate,
+    /// Analytic/NURBS B-Rep conversion from mesh.
+    MeshConvertToBrep,
+    /// Assembly component insertion.
+    AssemblyInsert,
+    /// Assembly mate solver (`Coincident`, `Concentric`, `Parallel`).
+    AssemblyMate,
+    /// Sheet-metal base flange (`width`, `depth`, `thickness`).
+    SheetBaseFlange,
+    /// Sheet-metal edge flange (`edge`, `length`, `angle`, `radius`).
+    SheetEdgeFlange,
+    /// Sheet-metal flat-pattern unfold confirmation.
+    SheetUnfold,
+}
+
+impl ToolSetupKind {
+    /// Human-readable inspector header title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::LinearPattern => "Linear Pattern",
+            Self::Mirror => "Mirror Body",
+            Self::Boolean => "Boolean Operation",
+            Self::AddBox => "Box Primitive",
+            Self::SketchFillet => "2D Fillet",
+            Self::SketchOffset => "2D Offset",
+            Self::SketchTrim => "2D Trim",
+            Self::SketchExtend => "2D Extend",
+            Self::SurfaceLoft => "Loft Surface",
+            Self::SurfaceSweep => "Sweep Surface",
+            Self::SurfaceBoundaryFill => "Boundary Fill",
+            Self::SurfaceThicken => "Thicken Surface",
+            Self::SurfaceTrim => "Trim Surface",
+            Self::SurfaceExtend => "Extend Surface",
+            Self::MeshMove => "Move Mesh",
+            Self::MeshCopy => "Copy Mesh",
+            Self::MeshScale => "Scale Mesh",
+            Self::MeshPlaneCut => "Plane Cut Mesh",
+            Self::MeshSmooth => "Smooth Mesh",
+            Self::MeshRepair => "Repair Scan Mesh",
+            Self::MeshDecimate => "Decimate Mesh",
+            Self::MeshConvertToBrep => "Convert Mesh to B-Rep",
+            Self::AssemblyInsert => "Insert Assembly Component",
+            Self::AssemblyMate => "Add Assembly Mate",
+            Self::SheetBaseFlange => "Base Flange",
+            Self::SheetEdgeFlange => "Edge Flange",
+            Self::SheetUnfold => "Unfold Flat Pattern",
+        }
+    }
+}
+
+/// Interactive configuration payload for [`InspectorPanel::ToolSetup`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSetupState {
+    /// Active tool operation kind.
+    pub kind: ToolSetupKind,
+    /// Live target context readout.
+    pub target_summary: String,
+    /// Primary expression or scalar value.
+    pub primary_value: String,
+    /// Secondary expression or scalar value.
+    pub secondary_value: String,
+    /// Tertiary expression or scalar value.
+    pub tertiary_value: String,
+    /// Active discrete mode option (`"Union"`, `"right"`, `"Coincident"`, etc.).
+    pub mode: String,
+    /// Active axis/plane option (`"X"`, `"Y"`, `"Z"`, `"YZ"`, etc.).
+    pub axis: String,
+    /// Last validation or execution error shown inline.
+    pub error: Option<String>,
+}
+
+impl ToolSetupState {
+    /// Builds default parameters and target summary for `kind`.
+    #[must_use]
+    pub fn defaults_for(kind: ToolSetupKind, target_summary: String) -> Self {
+        match kind {
+            ToolSetupKind::LinearPattern => Self {
+                kind,
+                target_summary,
+                primary_value: "2".to_string(),
+                secondary_value: "40 mm".to_string(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: "X".to_string(),
+                error: None,
+            },
+            ToolSetupKind::Mirror => Self {
+                kind,
+                target_summary,
+                primary_value: String::new(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: "YZ".to_string(),
+                error: None,
+            },
+            ToolSetupKind::Boolean => Self {
+                kind,
+                target_summary,
+                primary_value: String::new(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: "Union".to_string(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::AddBox => Self {
+                kind,
+                target_summary,
+                primary_value: "40 mm".to_string(),
+                secondary_value: "30 mm".to_string(),
+                tertiary_value: "20 mm".to_string(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SketchFillet => Self {
+                kind,
+                target_summary,
+                primary_value: "3 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SketchOffset => Self {
+                kind,
+                target_summary,
+                primary_value: "4 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SurfaceThicken => Self {
+                kind,
+                target_summary,
+                primary_value: "2 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SurfaceExtend => Self {
+                kind,
+                target_summary,
+                primary_value: "10 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::MeshMove => Self {
+                kind,
+                target_summary,
+                primary_value: "10 mm".to_string(),
+                secondary_value: "0 mm".to_string(),
+                tertiary_value: "0 mm".to_string(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::MeshScale => Self {
+                kind,
+                target_summary,
+                primary_value: "1.1".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::MeshPlaneCut => Self {
+                kind,
+                target_summary,
+                primary_value: "0 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: "Z".to_string(),
+                error: None,
+            },
+            ToolSetupKind::MeshSmooth => Self {
+                kind,
+                target_summary,
+                primary_value: "3".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::MeshDecimate => Self {
+                kind,
+                target_summary,
+                primary_value: "0.5".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::AssemblyMate => Self {
+                kind,
+                target_summary,
+                primary_value: "0 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: "Coincident".to_string(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SheetBaseFlange => Self {
+                kind,
+                target_summary,
+                primary_value: "100 mm".to_string(),
+                secondary_value: "60 mm".to_string(),
+                tertiary_value: "2 mm".to_string(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SheetEdgeFlange => Self {
+                kind,
+                target_summary,
+                primary_value: "25 mm".to_string(),
+                secondary_value: "90 deg".to_string(),
+                tertiary_value: "2 mm".to_string(),
+                mode: "right".to_string(),
+                axis: String::new(),
+                error: None,
+            },
+            ToolSetupKind::SketchTrim
+            | ToolSetupKind::SketchExtend
+            | ToolSetupKind::SurfaceLoft
+            | ToolSetupKind::SurfaceSweep
+            | ToolSetupKind::SurfaceBoundaryFill
+            | ToolSetupKind::SurfaceTrim
+            | ToolSetupKind::MeshCopy
+            | ToolSetupKind::MeshRepair
+            | ToolSetupKind::MeshConvertToBrep
+            | ToolSetupKind::AssemblyInsert
+            | ToolSetupKind::SheetUnfold => Self {
+                kind,
+                target_summary,
+                primary_value: String::new(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: String::new(),
+                error: None,
+            },
+        }
+    }
+}
+
+impl StudioState {
+    /// Opens [`InspectorPanel::ToolSetup`] pre-populated for `kind` without mutating document geometry.
+    pub fn open_tool_setup(&mut self, kind: ToolSetupKind) {
+        self.text_input_focused = false;
+        if self.exploded_view || self.inspector == InspectorPanel::ExplodedView {
+            self.close_explode_panel();
+        }
+        let target_body = self.active_body_id();
+        let active_body_count = self.bodies.len();
+        let open_surface_count = self.bodies.iter().filter(|b| b.is_open_surface).count();
+        let mesh_count = self.mesh_bodies.len();
+        let sketch_segs = self
+            .active_sketch
+            .as_ref()
+            .map_or(0, |(sk, _)| sk.segments.len());
+
+        let target_summary = match kind {
+            ToolSetupKind::LinearPattern | ToolSetupKind::Mirror => {
+                format!(
+                    "Target Body {} ({active_body_count} body/bodies)",
+                    target_body.0
+                )
+            }
+            ToolSetupKind::Boolean => {
+                format!("Bodies available: {active_body_count}")
+            }
+            ToolSetupKind::AddBox => {
+                format!("New solid body ({active_body_count} existing)")
+            }
+            ToolSetupKind::SketchFillet
+            | ToolSetupKind::SketchOffset
+            | ToolSetupKind::SketchTrim
+            | ToolSetupKind::SketchExtend => {
+                format!("Active sketch: {sketch_segs} segments")
+            }
+            ToolSetupKind::SurfaceLoft
+            | ToolSetupKind::SurfaceSweep
+            | ToolSetupKind::SurfaceBoundaryFill => {
+                format!("Open NURBS surfaces: {open_surface_count}")
+            }
+            ToolSetupKind::SurfaceThicken
+            | ToolSetupKind::SurfaceTrim
+            | ToolSetupKind::SurfaceExtend => {
+                if open_surface_count > 0 {
+                    format!("{open_surface_count} open surface body(s)")
+                } else {
+                    format!("Target Body {} ({active_body_count} bodies)", target_body.0)
+                }
+            }
+            ToolSetupKind::MeshMove
+            | ToolSetupKind::MeshCopy
+            | ToolSetupKind::MeshScale
+            | ToolSetupKind::MeshPlaneCut
+            | ToolSetupKind::MeshSmooth
+            | ToolSetupKind::MeshRepair
+            | ToolSetupKind::MeshDecimate
+            | ToolSetupKind::MeshConvertToBrep => {
+                format!("Loaded scan meshes: {mesh_count}")
+            }
+            ToolSetupKind::AssemblyInsert | ToolSetupKind::AssemblyMate => {
+                format!("Assembly bodies: {active_body_count}")
+            }
+            ToolSetupKind::SheetBaseFlange => {
+                format!("New sheet-metal base ({active_body_count} bodies)")
+            }
+            ToolSetupKind::SheetEdgeFlange | ToolSetupKind::SheetUnfold => {
+                format!("Sheet body {} ({active_body_count} bodies)", target_body.0)
+            }
+        };
+
+        let mut setup = ToolSetupState::defaults_for(kind, target_summary);
+        if kind == ToolSetupKind::LinearPattern {
+            let (bmin, bmax) = self
+                .scene
+                .bounding_box()
+                .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+            let spacing = ((bmax[0] - bmin[0]) + 12.0).max(24.0);
+            setup.secondary_value = format!("{spacing:.1} mm");
+        }
+        self.inspector = InspectorPanel::ToolSetup(setup);
+        self.toast = Some((
+            false,
+            format!("{}: configure and click Apply", kind.title()),
+        ));
+    }
+
+    /// Executes the active [`InspectorPanel::ToolSetup`] configuration via CST patches or tool ops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no `ToolSetup` inspector is open, expressions are invalid, or the tool fails.
+    pub fn apply_tool_setup(&mut self) -> Result<(), AppError> {
+        let InspectorPanel::ToolSetup(setup) = self.inspector.clone() else {
+            return Err(AppError::Cli("no tool setup panel is active".to_owned()));
+        };
+
+        let result = self.execute_tool_setup(&setup);
+        match result {
+            Ok(()) => {
+                self.inspector = InspectorPanel::Hidden;
+                Ok(())
+            }
+            Err(err) => {
+                if let InspectorPanel::ToolSetup(ref mut active) = self.inspector {
+                    active.error = Some(err.to_string());
+                }
+                self.toast = Some((true, format!("{err}")));
+                Err(err)
+            }
+        }
+    }
+
+    /// Cancels [`InspectorPanel::ToolSetup`] without modifying document geometry.
+    pub fn cancel_tool_setup(&mut self) {
+        if matches!(self.inspector, InspectorPanel::ToolSetup(_)) {
+            self.inspector = InspectorPanel::Hidden;
+        }
+    }
+
+    fn execute_tool_setup(&mut self, setup: &ToolSetupState) -> Result<(), AppError> {
+        match setup.kind {
+            ToolSetupKind::LinearPattern => {
+                let count_val = self.eval_inline_expr(
+                    &setup.primary_value,
+                    Some(Dimension::DIMENSIONLESS),
+                    Unit::Dimensionless,
+                )?;
+                let count = count_val.round().clamp(2.0, 64.0) as usize;
+                let spacing_mm = self.eval_inline_length_mm(&setup.secondary_value)?.max(0.1);
+                let dir = match setup.axis.trim().to_ascii_uppercase().as_str() {
+                    "Y" => [0.0, 1.0, 0.0],
+                    "Z" => [0.0, 0.0, 1.0],
+                    _ => [1.0, 0.0, 0.0],
+                };
+                let _ = self.append_linear_pattern_feature_with(count, spacing_mm, dir)?;
+            }
+            ToolSetupKind::Mirror => {
+                let plane = match setup.axis.trim().to_ascii_lowercase().as_str() {
+                    "xy" => "xy",
+                    "xz" => "xz",
+                    _ => "yz",
+                };
+                let _ = self.append_mirror_feature_on(plane)?;
+            }
+            ToolSetupKind::Boolean => {
+                let _ = self.group_maker_selection()?;
+            }
+            ToolSetupKind::AddBox => {
+                let w = self.eval_inline_length_mm(&setup.primary_value)?.max(0.5);
+                let d = self.eval_inline_length_mm(&setup.secondary_value)?.max(0.5);
+                let h = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.5);
+                let _ = self.append_maker_box_with(w, d, h)?;
+            }
+            ToolSetupKind::SketchFillet => {
+                let r = self.eval_inline_length_mm(&setup.primary_value)?.max(0.1);
+                self.sketch_fillet_2d(r)?;
+            }
+            ToolSetupKind::SketchOffset => {
+                let dist = self.eval_inline_length_mm(&setup.primary_value)?;
+                self.sketch_offset(dist)?;
+            }
+            ToolSetupKind::SketchTrim => {
+                self.sketch_trim()?;
+            }
+            ToolSetupKind::SketchExtend => {
+                self.sketch_extend()?;
+            }
+            ToolSetupKind::SurfaceLoft => {
+                let _ = self.surface_loft()?;
+            }
+            ToolSetupKind::SurfaceSweep => {
+                let _ = self.surface_sweep()?;
+            }
+            ToolSetupKind::SurfaceBoundaryFill => {
+                let _ = self.surface_boundary_fill()?;
+            }
+            ToolSetupKind::SurfaceThicken => {
+                let thickness = self.eval_inline_length_mm(&setup.primary_value)?.max(0.05);
+                let _ = self.surface_thicken(thickness)?;
+            }
+            ToolSetupKind::SurfaceTrim => {
+                let _ = self.surface_trim()?;
+            }
+            ToolSetupKind::SurfaceExtend => {
+                let dist = self.eval_inline_length_mm(&setup.primary_value)?.max(0.1);
+                let _ = self.surface_extend(dist)?;
+            }
+            ToolSetupKind::MeshMove => {
+                let dx = self.eval_inline_length_mm(&setup.primary_value)?;
+                let dy = self.eval_inline_length_mm(&setup.secondary_value)?;
+                let dz = self.eval_inline_length_mm(&setup.tertiary_value)?;
+                self.mesh_move([dx, dy, dz])?;
+            }
+            ToolSetupKind::MeshCopy => {
+                let _ = self.mesh_copy()?;
+            }
+            ToolSetupKind::MeshScale => {
+                let factor = self
+                    .eval_inline_expr(
+                        &setup.primary_value,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    )?
+                    .clamp(0.01, 100.0);
+                self.mesh_scale([factor, factor, factor])?;
+            }
+            ToolSetupKind::MeshPlaneCut => {
+                let offset = self.eval_inline_length_mm(&setup.primary_value)?;
+                let (origin, normal) = match setup.axis.trim().to_ascii_uppercase().as_str() {
+                    "X" => ([offset, 0.0, 0.0], [1.0, 0.0, 0.0]),
+                    "Y" => ([0.0, offset, 0.0], [0.0, 1.0, 0.0]),
+                    _ => ([0.0, 0.0, offset], [0.0, 0.0, 1.0]),
+                };
+                self.mesh_plane_cut(origin, normal)?;
+            }
+            ToolSetupKind::MeshSmooth => {
+                let iters = self
+                    .eval_inline_expr(
+                        &setup.primary_value,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    )?
+                    .round()
+                    .clamp(1.0, 20.0) as usize;
+                self.mesh_smooth(iters)?;
+            }
+            ToolSetupKind::MeshRepair => {
+                let _ = self.mesh_repair()?;
+            }
+            ToolSetupKind::MeshDecimate => {
+                let ratio = self
+                    .eval_inline_expr(
+                        &setup.primary_value,
+                        Some(Dimension::DIMENSIONLESS),
+                        Unit::Dimensionless,
+                    )?
+                    .clamp(0.1, 0.95);
+                let _ = self.mesh_decimate(ratio)?;
+            }
+            ToolSetupKind::MeshConvertToBrep => {
+                let _ = self.mesh_convert_to_brep()?;
+            }
+            ToolSetupKind::AssemblyInsert => {
+                let _ = self.assembly_insert_part()?;
+            }
+            ToolSetupKind::AssemblyMate => {
+                let offset_mm = if setup.mode.eq_ignore_ascii_case("distance") {
+                    Some(self.eval_inline_length_mm(&setup.primary_value)?)
+                } else {
+                    None
+                };
+                let _ = self.assembly_add_mate_between(None, None, Some(&setup.mode), offset_mm)?;
+            }
+            ToolSetupKind::SheetBaseFlange => {
+                let w = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);
+                let d = self.eval_inline_length_mm(&setup.secondary_value)?.max(1.0);
+                let t = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.2);
+                let _ = self.sheet_base_flange_with(w, d, t, 0.44)?;
+            }
+            ToolSetupKind::SheetEdgeFlange => {
+                let len = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);
+                let angle_raw = setup.secondary_value.trim().replace('°', " deg");
+                let angle = self
+                    .eval_inline_expr(&angle_raw, Some(Dimension::ANGLE), Unit::Deg)?
+                    .clamp(1.0, 179.0);
+                let rad = self.eval_inline_length_mm(&setup.tertiary_value)?.max(0.1);
+                let edge = if setup.mode.trim().is_empty() {
+                    "right"
+                } else {
+                    setup.mode.trim()
+                };
+                let _ = self.sheet_edge_flange_with(edge, len, angle, rad)?;
+            }
+            ToolSetupKind::SheetUnfold => {
+                let _ = self.sheet_unfold_flat_pattern()?;
+            }
+        }
+        Ok(())
+    }
+}

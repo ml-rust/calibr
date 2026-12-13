@@ -30,6 +30,7 @@ mod start_hub;
 mod studio_state;
 #[cfg(test)]
 mod tests;
+mod tool_setup;
 mod viewport_live;
 mod workspace;
 
@@ -63,6 +64,7 @@ pub use sim_types::{
 };
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;
+pub use tool_setup::{ToolSetupKind, ToolSetupState};
 pub use viewport_live::{
     LiveBridgeDelta, LiveGizmoContext, LiveSketchDelta, PointerButtonKind, PointerDragState,
     ViewportLiveData, ViewportLiveSlice,

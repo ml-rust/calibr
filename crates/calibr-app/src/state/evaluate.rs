@@ -17,17 +17,32 @@ use crate::error::AppError;
 impl StudioState {
     pub(crate) fn active_sketches_map(&self) -> BTreeMap<String, Sketch2d> {
         let mut map = BTreeMap::new();
+        for feat in self.history.doc.features() {
+            if feat.kind.eq_ignore_ascii_case("sketch")
+                && let Some(raw) = feat.params.get("sketch_json")
+                && let Some(json) = unquote_cst_string(raw)
+                && let Ok(sk) = serde_json::from_str::<Sketch2d>(&json)
+            {
+                map.insert(feat.name.clone(), sk.clone());
+                if let Some(alias) = feat.params.get("name")
+                    && let Some(clean_alias) = unquote_cst_string(alias)
+                    && !clean_alias.is_empty()
+                {
+                    map.insert(clean_alias, sk);
+                }
+            }
+        }
         if let Some((ref sketch, _)) = self.active_sketch
             && !sketch.segments.is_empty()
         {
             map.insert("active_sketch".to_string(), sketch.clone());
             for feat in self.history.doc.features() {
-                if feat.kind.eq_ignore_ascii_case("sketch") {
+                if feat.kind.eq_ignore_ascii_case("sketch") && !map.contains_key(&feat.name) {
                     map.insert(feat.name.clone(), sketch.clone());
                 }
                 if let Some(sk_name) = feat.params.get("sketch") {
                     let clean = sk_name.trim().trim_matches('"');
-                    if !clean.is_empty() {
+                    if !clean.is_empty() && !map.contains_key(clean) {
                         map.insert(clean.to_string(), sketch.clone());
                     }
                 }
@@ -188,4 +203,52 @@ impl StudioState {
         self.sync_live_axp_engine();
         Ok(stats)
     }
+}
+
+pub(crate) fn quote_cst_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn unquote_cst_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('"') || !trimmed.ends_with('"') || trimmed.len() < 2 {
+        return Some(trimmed.to_owned());
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
 }

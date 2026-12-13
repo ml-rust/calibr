@@ -1,7 +1,9 @@
 //! Interactive 3D Print Pre-Flight state, scene analysis runner, color-coded 3D viewport
 //! highlight overlays, and 1-click Drop to Build Plate actions.
 
-use calibr::model::BodyId;
+use std::collections::BTreeMap;
+
+use calibr::model::{BodyId, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::sim::{
     PrintBodyInput, PrintPreflightConfig, PrintPreflightReport, analyze_print_preflight,
 };
@@ -138,15 +140,59 @@ impl StudioState {
     }
 
     /// Drops a single body onto `self.print_preflight.config.build_plate_z_mm` along world `Z`,
-    /// updates its scene render buffers and AABB, and recomputes the print pre-flight report.
+    /// recording an undoable `drop_to_workplane` CST feature for CST-backed bodies or updating
+    /// scene geometry directly for standalone imported meshes, then recomputes print pre-flight.
     pub fn drop_body_to_build_plate(&mut self, body_id: BodyId) -> bool {
         let bed_z = finite_or(self.print_preflight.config.build_plate_z_mm, 0.0);
-        let eye = self.scene.camera.eye;
-        let shifted = self.scene.bodies.get_mut(&body_id).and_then(|body| {
-            drop_scene_body_to_z(body, bed_z, eye).map(|dz| (body.name.clone(), dz))
-        });
+        let Some((name, min_z)) = self.scene.bodies.get(&body_id).and_then(|body| {
+            let min_z = scene_body_min_z(body)?;
+            Some((body.name.clone(), min_z))
+        }) else {
+            return false;
+        };
+        let dz = bed_z - min_z;
+        if !dz.is_finite() || dz.abs() <= 1e-9 {
+            return false;
+        }
 
-        if let Some((name, dz)) = shifted {
+        let doc_owns_body = self.history.doc.bodies().iter().any(|b| b.id == body_id);
+        if doc_owns_body {
+            let fid = self.next_feature_id();
+            let before = self.insert_before_feature();
+            let deps: Vec<FeatureId> = self
+                .latest_feature_id_for_body(body_id)
+                .into_iter()
+                .collect();
+            let mut params = BTreeMap::new();
+            params.insert("body".to_string(), body_id.0.to_string());
+            params.insert("plane_z".to_string(), format!("{bed_z:.4} mm"));
+            let decl = FeatureDecl::new(fid, "drop_to_workplane", format!("Drop to Bed {}", fid.0))
+                .with_body(Some(body_id))
+                .with_deps(deps)
+                .with_params(params);
+            let patch = CstPatch::single(PatchOp::InsertFeature {
+                before,
+                feature: Box::new(decl),
+            });
+            if let Err(err) = self.apply_cst_patch(patch, format!("Drop '{name}' to build plate")) {
+                self.toast = Some((true, format!("Drop to build plate failed: {err}")));
+                return false;
+            }
+            self.recompute_print_preflight();
+            self.toast = Some((
+                false,
+                format!("Dropped '{name}' to build plate (dZ = {dz:+.2} mm)"),
+            ));
+            return true;
+        }
+
+        let eye = self.scene.camera.eye;
+        let shifted = self
+            .scene
+            .bodies
+            .get_mut(&body_id)
+            .and_then(|body| drop_scene_body_to_z(body, bed_z, eye));
+        if shifted.is_some() {
             self.bump_geometry_revision();
             self.recompute_print_preflight();
             self.toast = Some((
@@ -176,18 +222,69 @@ impl StudioState {
 
         let bed_z = finite_or(self.print_preflight.config.build_plate_z_mm, 0.0);
         let eye = self.scene.camera.eye;
+        let mut cst_ops = Vec::new();
+        let mut next_fid = self.next_feature_id().0;
+        let before = self.insert_before_feature();
+        let mut scene_only_ids = Vec::new();
         let mut count = 0_usize;
 
         for body_id in floating_ids {
+            let Some(min_z) = self.scene.bodies.get(&body_id).and_then(scene_body_min_z) else {
+                continue;
+            };
+            let dz = bed_z - min_z;
+            if !dz.is_finite() || dz.abs() <= 1e-9 {
+                continue;
+            }
+            if self.history.doc.bodies().iter().any(|b| b.id == body_id) {
+                let fid = FeatureId(next_fid);
+                next_fid = next_fid.saturating_add(1);
+                let deps: Vec<FeatureId> = self
+                    .latest_feature_id_for_body(body_id)
+                    .into_iter()
+                    .collect();
+                let mut params = BTreeMap::new();
+                params.insert("body".to_string(), body_id.0.to_string());
+                params.insert("plane_z".to_string(), format!("{bed_z:.4} mm"));
+                let decl =
+                    FeatureDecl::new(fid, "drop_to_workplane", format!("Drop to Bed {}", fid.0))
+                        .with_body(Some(body_id))
+                        .with_deps(deps)
+                        .with_params(params);
+                cst_ops.push(PatchOp::InsertFeature {
+                    before,
+                    feature: Box::new(decl),
+                });
+                count += 1;
+            } else {
+                scene_only_ids.push(body_id);
+            }
+        }
+
+        if !cst_ops.is_empty()
+            && let Err(err) = self.apply_cst_patch(
+                CstPatch::new(cst_ops),
+                format!("Drop {count} floating body(s) to build plate"),
+            )
+        {
+            self.toast = Some((true, format!("Drop to build plate failed: {err}")));
+            return 0;
+        }
+
+        let mut scene_shifted = false;
+        for body_id in scene_only_ids {
             if let Some(body) = self.scene.bodies.get_mut(&body_id)
                 && drop_scene_body_to_z(body, bed_z, eye).is_some()
             {
                 count += 1;
+                scene_shifted = true;
             }
         }
 
         if count > 0 {
-            self.bump_geometry_revision();
+            if scene_shifted {
+                self.bump_geometry_revision();
+            }
             self.recompute_print_preflight();
             self.toast = Some((
                 false,
@@ -203,16 +300,18 @@ fn finite_or(value: f64, fallback: f64) -> f64 {
     if value.is_finite() { value } else { fallback }
 }
 
-fn drop_scene_body_to_z(body: &mut SceneBody, bed_z: f64, eye: [f64; 3]) -> Option<f64> {
+fn scene_body_min_z(body: &SceneBody) -> Option<f64> {
     let min_z = body
         .mesh
         .welded_positions
         .iter()
         .filter_map(|p| p[2].is_finite().then_some(p[2]))
         .fold(f64::INFINITY, f64::min);
-    if !min_z.is_finite() {
-        return None;
-    }
+    min_z.is_finite().then_some(min_z)
+}
+
+fn drop_scene_body_to_z(body: &mut SceneBody, bed_z: f64, eye: [f64; 3]) -> Option<f64> {
+    let min_z = scene_body_min_z(body)?;
     let dz = bed_z - min_z;
     if !dz.is_finite() || dz.abs() <= 1e-9 {
         return None;

@@ -173,9 +173,7 @@ fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus(
     surface_base.dispatch_action(&StudioAction::WorkspaceSet {
         workspace: "surface".to_owned(),
     })?;
-    surface_base.dispatch_action(&StudioAction::ToolInvoke {
-        label: "Loft Surface".to_owned(),
-    })?;
+    let _ = surface_base.surface_loft()?;
     assert!(surface_base.bodies.iter().any(|b| b.is_open_surface));
 
     let mut sketch_regions_base = StudioState::blank();
@@ -485,7 +483,7 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     {
         let st = live_state.lock().await;
         assert_eq!(st.bodies.len(), 1);
-        assert_eq!(st.features.len(), 1);
+        assert_eq!(st.features.len(), 2);
         assert_eq!(st.workspace, WorkspaceMode::Part);
         assert_eq!(st.inspector, InspectorPanel::Hidden);
     }
@@ -507,7 +505,7 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
     {
         let st = live_state.lock().await;
         assert_eq!(st.bodies.len(), 1);
-        assert_eq!(st.features.len(), 2);
+        assert_eq!(st.features.len(), 3);
         assert_eq!(st.inspector, InspectorPanel::Hidden);
     }
 
@@ -562,7 +560,7 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
             !st.history.doc.to_text().contains("flange_t"),
             "expected first calibr.doc.undo to revert flange_t in live StudioState"
         );
-        assert_eq!(st.features.len(), 2);
+        assert_eq!(st.features.len(), 3);
     }
 
     // Step 9 (AXP calibr.doc.undo #2): Reverts Fillet on live StudioState via LiveStudioController!
@@ -584,7 +582,7 @@ async fn live_axp_http_action_and_capability_reflect_in_live_studio_state()
         let st = live_state.lock().await;
         assert_eq!(
             st.features.len(),
-            1,
+            2,
             "expected second calibr.doc.undo to revert Fillet feature in live StudioState"
         );
         assert_eq!(st.bodies.len(), 1);
@@ -1032,18 +1030,14 @@ fn closing_unit2_specialized_inspector_panel_actions_execute_real_computations()
     surf_state.dispatch_action(&StudioAction::WorkspaceSet {
         workspace: "surface".to_owned(),
     })?;
-    surf_state.dispatch_action(&StudioAction::ToolInvoke {
-        label: "Loft Surface".to_owned(),
-    })?;
+    let _ = surf_state.surface_loft()?;
     let knit_res = surf_state.dispatch_action(&StudioAction::SurfaceKnitApply {
         tolerance_mm: Some(0.05),
     })?;
     assert!(knit_res.ok);
     assert!(knit_res.data["feature_id"].as_u64().is_some());
 
-    surf_state.dispatch_action(&StudioAction::ToolInvoke {
-        label: "Loft Surface".to_owned(),
-    })?;
+    let _ = surf_state.surface_loft()?;
     let thicken_res = surf_state.dispatch_action(&StudioAction::SurfaceThickenApply {
         thickness_mm: Some(2.0),
     })?;

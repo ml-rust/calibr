@@ -5,7 +5,7 @@ use std::sync::Arc;
 use calibr::model::{CstPatch, FeatureId, ModelStore, PatchOp};
 
 use super::{InspectorPanel, StudioState};
-use crate::document::{CommandHistory, open_session_model_store_guarded, upsert_param_patch};
+use crate::document::{CommandHistory, open_session_model_store_guarded};
 use crate::error::AppError;
 
 impl StudioState {
@@ -38,6 +38,20 @@ impl StudioState {
         self.cache_store.as_ref().map(Arc::clone)
     }
 
+    /// Returns the next feature identifier after the active rollback cursor, if any, so new
+    /// features insert at the rollback frontier instead of after rolled-back tail features.
+    #[must_use]
+    pub(crate) fn insert_before_feature(&self) -> Option<FeatureId> {
+        let features = self.history.doc.features();
+        if let Some(rollback_fid) = self.history.doc.header().rollback
+            && let Some(pos) = features.iter().position(|f| f.id == rollback_fid)
+        {
+            return features.get(pos + 1).map(|f| f.id);
+        }
+        self.rollback_index
+            .and_then(|idx| features.get(idx + 1).map(|f| f.id))
+    }
+
     /// Applies a real `CstPatch` to `self.history.doc`, syncs UI parameters, and triggers live regen
     /// through `evaluate_document_with_store` when features are present.
     ///
@@ -46,10 +60,25 @@ impl StudioState {
     /// Returns [`AppError`] if the patch or live parametric evaluation fails.
     pub fn apply_cst_patch(
         &mut self,
-        patch: CstPatch,
+        mut patch: CstPatch,
         label: impl Into<String>,
     ) -> Result<(), AppError> {
         self.ensure_history_seeded();
+        let has_rollback =
+            self.rollback_index.is_some() || self.history.doc.header().rollback.is_some();
+        let has_explicit_cursor = patch
+            .ops
+            .iter()
+            .any(|op| matches!(op, PatchOp::SetRollbackCursor(_)));
+        if has_rollback && !has_explicit_cursor {
+            let last_inserted = patch.ops.iter().rev().find_map(|op| match op {
+                PatchOp::InsertFeature { feature, .. } => Some(feature.id),
+                _ => None,
+            });
+            if let Some(fid) = last_inserted {
+                patch.ops.push(PatchOp::SetRollbackCursor(Some(fid)));
+            }
+        }
         self.history.apply_patch(patch, label)?;
         self.sync_params_from_history();
         if !self.history.doc.features().is_empty() {
@@ -75,17 +104,22 @@ impl StudioState {
                 "parameter name and expression must be non-empty".to_string(),
             ));
         }
-        let patch = upsert_param_patch(trimmed_name, trimmed_expr);
-        self.apply_cst_patch(patch, format!("Set {trimmed_name} = {trimmed_expr}"))?;
+        self.ensure_history_seeded();
+        let (resolved_expr, patch) = crate::document::upsert_param_patch_with_unit(
+            &self.history.doc,
+            trimmed_name,
+            trimmed_expr,
+        )?;
+        self.apply_cst_patch(patch, format!("Set {trimmed_name} = {resolved_expr}"))?;
 
         if let InspectorPanel::FeatureEdit { ref mut fields, .. } = self.inspector {
             for (k, v) in fields.iter_mut() {
                 if k == trimmed_name {
-                    *v = trimmed_expr.to_string();
+                    *v = resolved_expr.clone();
                 }
             }
         }
-        self.toast = Some((false, format!("Updated {trimmed_name} = {trimmed_expr}")));
+        self.toast = Some((false, format!("Updated {trimmed_name} = {resolved_expr}")));
         Ok(())
     }
 

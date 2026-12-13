@@ -55,7 +55,7 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);

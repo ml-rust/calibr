@@ -523,7 +523,7 @@ impl StudioState {
                 || self.in_sketch_session())
     }
 
-    pub(super) fn next_feature_id(&self) -> FeatureId {
+    pub(crate) fn next_feature_id(&self) -> FeatureId {
         let max_doc = self
             .history
             .doc
@@ -577,11 +577,19 @@ impl StudioState {
             .unwrap_or(BodyId(1))
     }
 
-    pub(super) fn latest_feature_id_for_body(&self, body: BodyId) -> Option<FeatureId> {
-        self.history
-            .doc
-            .features()
-            .into_iter()
+    pub(crate) fn latest_feature_id_for_body(&self, body: BodyId) -> Option<FeatureId> {
+        let features = self.history.doc.features();
+        let active_limit = if let Some(rollback_fid) = self.history.doc.header().rollback
+            && let Some(pos) = features.iter().position(|f| f.id == rollback_fid)
+        {
+            pos + 1
+        } else if let Some(idx) = self.rollback_index {
+            (idx + 1).min(features.len())
+        } else {
+            features.len()
+        };
+        features[..active_limit]
+            .iter()
             .rev()
             .find(|f| f.body.unwrap_or(BodyId(1)) == body)
             .map(|f| f.id)

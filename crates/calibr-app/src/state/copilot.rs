@@ -544,7 +544,7 @@ impl StudioState {
                         .with_params(params);
                 decl.body = Some(target_body);
                 let patch = CstPatch::single(PatchOp::InsertFeature {
-                    before: None,
+                    before: self.insert_before_feature(),
                     feature: Box::new(decl),
                 });
                 let _ = self.copilot_stage_dry_run_patch(

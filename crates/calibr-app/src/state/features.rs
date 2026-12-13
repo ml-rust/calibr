@@ -15,11 +15,37 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if the CST patch or live B-Rep evaluation fails.
     pub fn append_maker_shape(&mut self, shape: MakerShapeKind) -> Result<FeatureId, AppError> {
+        self.append_maker_shape_with_params(shape, shape.default_params())
+    }
+
+    /// Appends a parameterized Maker rectangular box primitive through [`CommandHistory`](crate::document::CommandHistory).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or live B-Rep evaluation fails.
+    pub fn append_maker_box_with(
+        &mut self,
+        width_mm: f64,
+        depth_mm: f64,
+        height_mm: f64,
+    ) -> Result<FeatureId, AppError> {
+        let mut params = BTreeMap::new();
+        params.insert("role".to_string(), "solid".to_string());
+        params.insert("width".to_string(), format!("{width_mm:.2} mm"));
+        params.insert("depth".to_string(), format!("{depth_mm:.2} mm"));
+        params.insert("height".to_string(), format!("{height_mm:.2} mm"));
+        self.append_maker_shape_with_params(MakerShapeKind::Box, params)
+    }
+
+    fn append_maker_shape_with_params(
+        &mut self,
+        shape: MakerShapeKind,
+        params: BTreeMap<String, String>,
+    ) -> Result<FeatureId, AppError> {
         let fid = self.next_feature_id();
         let bid = self.next_body_id();
         let label = format!("{} {}", shape.label(), fid.0);
-        let mut decl = FeatureDecl::new(fid, shape.cst_kind(), label.clone())
-            .with_params(shape.default_params());
+        let mut decl = FeatureDecl::new(fid, shape.cst_kind(), label.clone()).with_params(params);
         decl.body = Some(bid);
         let patch = CstPatch::new(vec![
             PatchOp::UpsertBody {
@@ -27,7 +53,7 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);
@@ -145,7 +171,7 @@ impl StudioState {
             .with_params(params);
         decl.body = body_ids.first().copied();
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Group {label}"))?;
@@ -188,7 +214,7 @@ impl StudioState {
             .with_deps(deps)
             .with_params(params);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Align {label}"))?;
@@ -216,7 +242,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Drop to workplane ({label})"))?;
@@ -315,7 +341,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -356,7 +382,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -385,7 +411,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -414,7 +440,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -441,7 +467,7 @@ impl StudioState {
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
         let mut params = BTreeMap::new();
         params.insert(
-            "origin".to_string(),
+            "plane_origin".to_string(),
             format!(
                 "[{:.2} mm, {:.2} mm, {:.2} mm]",
                 bmax[0] + 15.0,
@@ -449,6 +475,7 @@ impl StudioState {
                 bmin[2]
             ),
         );
+        params.insert("center".to_string(), "[0 mm, 0 mm]".to_string());
         params.insert("radius".to_string(), "12 mm".to_string());
         params.insert("height".to_string(), "24 mm".to_string());
         let mut decl = FeatureDecl::new(fid, "cylinder", label.clone()).with_params(params);
@@ -459,7 +486,7 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);
@@ -500,7 +527,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -514,28 +541,50 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn append_linear_pattern_feature(&mut self) -> Result<FeatureId, AppError> {
-        let fid = self.next_feature_id();
-        let target_body = self.active_body_id();
         let (bmin, bmax) = self
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
         let spacing = ((bmax[0] - bmin[0]) + 12.0).max(24.0);
+        self.append_linear_pattern_feature_with(2, spacing, [1.0, 0.0, 0.0])
+    }
+
+    /// Appends a parameterized `linear_pattern` feature along `direction` and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_linear_pattern_feature_with(
+        &mut self,
+        count: usize,
+        spacing_mm: f64,
+        direction: [f64; 3],
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = self.active_body_id();
+        let spacing = spacing_mm.max(0.1);
+        let inst_count = count.clamp(2, 64);
         let label = format!("Linear Pattern {}", fid.0);
         let deps: Vec<FeatureId> = self
             .latest_feature_id_for_body(target_body)
             .into_iter()
             .collect();
         let mut params = BTreeMap::new();
-        params.insert("direction".to_string(), "[1, 0, 0]".to_string());
-        params.insert("count".to_string(), "2".to_string());
+        params.insert(
+            "direction".to_string(),
+            format!(
+                "[{:.3}, {:.3}, {:.3}]",
+                direction[0], direction[1], direction[2]
+            ),
+        );
+        params.insert("count".to_string(), inst_count.to_string());
         params.insert("spacing".to_string(), format!("{spacing:.1} mm"));
         let mut decl = FeatureDecl::new(fid, "linear_pattern", label.clone())
             .with_deps(deps)
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -549,6 +598,15 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn append_mirror_feature(&mut self) -> Result<FeatureId, AppError> {
+        self.append_mirror_feature_on("yz")
+    }
+
+    /// Appends a `mirror` feature across `plane` (`"xy"`, `"xz"`, or `"yz"`) and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_mirror_feature_on(&mut self, plane: &str) -> Result<FeatureId, AppError> {
         let fid = self.next_feature_id();
         let target_body = self.active_body_id();
         let label = format!("Mirror {}", fid.0);
@@ -556,14 +614,19 @@ impl StudioState {
             .latest_feature_id_for_body(target_body)
             .into_iter()
             .collect();
+        let norm_plane = match plane.trim().to_ascii_lowercase().as_str() {
+            "xy" => "xy",
+            "xz" => "xz",
+            _ => "yz",
+        };
         let mut params = BTreeMap::new();
-        params.insert("plane".to_string(), "yz".to_string());
+        params.insert("plane".to_string(), norm_plane.to_string());
         let mut decl = FeatureDecl::new(fid, "mirror", label.clone())
             .with_deps(deps)
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -592,7 +655,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;

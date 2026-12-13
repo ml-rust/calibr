@@ -21,7 +21,7 @@ use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
     FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadKind,
-    SimStudyKind, StudioState, explode_axis_from_label, explode_axis_label,
+    SimStudyKind, StudioState, ToolSetupKind, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -89,6 +89,7 @@ pub fn Inspector() -> Element {
         InspectorPanel::RenderStudio => "Render Studio".to_string(),
         InspectorPanel::Ergonomics => "Ergonomic Analysis".to_string(),
         InspectorPanel::PrintPreflight => "3D Print Pre-Flight".to_string(),
+        InspectorPanel::ToolSetup(ts) => ts.kind.title().to_string(),
         InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => String::new(),
     };
 
@@ -194,18 +195,17 @@ pub fn Inspector() -> Element {
                                     button {
                                         key: "chip-{chip_idx}-{chip_label}",
                                         class: "checkbox-row",
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let InspectorPanel::FeatureEdit {
-                                                ref mut mode_chips,
-                                                ..
-                                            } = app.inspector
-                                                && let Some(slot) = mode_chips.get_mut(chip_idx)
-                                            {
-                                                slot.1 = !slot.1;
+                                        onclick: {
+                                            let label_for_click = chip_label.clone();
+                                            move |_| {
+                                                let mut app = state.write();
+                                                if let Err(err) =
+                                                    app.toggle_feature_edit_flag(&label_for_click)
+                                                {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
                                             }
-                                            app.bump_geometry_revision();
-                                            sync_bridge(&bridge.read(), &app);
                                         },
                                         span {
                                             class: if *active { "checkbox-box checked" } else { "checkbox-box" },
@@ -2010,6 +2010,215 @@ pub fn Inspector() -> Element {
                             }
                         }
                     },
+                    InspectorPanel::ToolSetup(ts) => {
+                        let primary_spec: Option<(&str, &str)> = match ts.kind {
+                            ToolSetupKind::LinearPattern => Some(("Count", "")),
+                            ToolSetupKind::AddBox | ToolSetupKind::SheetBaseFlange => {
+                                Some(("Width", "mm"))
+                            }
+                            ToolSetupKind::SketchFillet => Some(("Radius", "mm")),
+                            ToolSetupKind::SketchOffset => Some(("Offset", "mm")),
+                            ToolSetupKind::SurfaceThicken => Some(("Thickness", "mm")),
+                            ToolSetupKind::SurfaceExtend => Some(("Distance", "mm")),
+                            ToolSetupKind::MeshMove => Some(("Delta X", "mm")),
+                            ToolSetupKind::MeshScale => Some(("Scale", "")),
+                            ToolSetupKind::MeshPlaneCut => Some(("Plane Offset", "mm")),
+                            ToolSetupKind::MeshSmooth => Some(("Iterations", "")),
+                            ToolSetupKind::MeshDecimate => Some(("Keep Ratio", "")),
+                            ToolSetupKind::AssemblyMate
+                                if ts.mode.eq_ignore_ascii_case("distance") =>
+                            {
+                                Some(("Distance", "mm"))
+                            }
+                            ToolSetupKind::SheetEdgeFlange => Some(("Length", "mm")),
+                            _ => None,
+                        };
+                        let secondary_spec: Option<(&str, &str)> = match ts.kind {
+                            ToolSetupKind::LinearPattern => Some(("Spacing", "mm")),
+                            ToolSetupKind::AddBox | ToolSetupKind::SheetBaseFlange => {
+                                Some(("Depth", "mm"))
+                            }
+                            ToolSetupKind::MeshMove => Some(("Delta Y", "mm")),
+                            ToolSetupKind::SheetEdgeFlange => Some(("Angle", "deg")),
+                            _ => None,
+                        };
+                        let tertiary_spec: Option<(&str, &str)> = match ts.kind {
+                            ToolSetupKind::AddBox => Some(("Height", "mm")),
+                            ToolSetupKind::SheetBaseFlange => Some(("Thickness", "mm")),
+                            ToolSetupKind::MeshMove => Some(("Delta Z", "mm")),
+                            ToolSetupKind::SheetEdgeFlange => Some(("Bend Radius", "mm")),
+                            _ => None,
+                        };
+                        let axis_options: &[&str] = match ts.kind {
+                            ToolSetupKind::LinearPattern | ToolSetupKind::MeshPlaneCut => {
+                                &["X", "Y", "Z"]
+                            }
+                            ToolSetupKind::Mirror => &["YZ", "XZ", "XY"],
+                            _ => &[],
+                        };
+                        let mode_options: &[&str] = match ts.kind {
+                            ToolSetupKind::Boolean => &["Union", "Cut", "Intersect"],
+                            ToolSetupKind::AssemblyMate => {
+                                &["Coincident", "Concentric", "Parallel", "Distance"]
+                            }
+                            ToolSetupKind::SheetEdgeFlange => &["right", "left", "front", "back"],
+                            _ => &[],
+                        };
+                        let current_axis = ts.axis.clone();
+                        let current_mode = ts.mode.clone();
+
+                        rsx! {
+                            div { class: "inspector-card",
+                                div {
+                                    class: "inspector-target-summary",
+                                    "{ts.target_summary}"
+                                }
+                                if primary_spec.is_none()
+                                    && axis_options.is_empty()
+                                    && mode_options.is_empty()
+                                {
+                                    div { class: "readout-row",
+                                        span { class: "readout-label", "Action" }
+                                        span { class: "readout-value", "{ts.kind.title()}" }
+                                    }
+                                }
+                                if let Some((lbl, unit)) = primary_spec {
+                                    UnitExprInput {
+                                        id: Some("tool_setup.primary".to_owned()),
+                                        label: lbl.to_owned(),
+                                        value: strip_matching_unit_suffix(&ts.primary_value, unit),
+                                        unit: unit.to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                app.inspector
+                                            {
+                                                setup.primary_value = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if let Some((lbl, unit)) = secondary_spec {
+                                    UnitExprInput {
+                                        label: lbl.to_owned(),
+                                        value: strip_matching_unit_suffix(&ts.secondary_value, unit),
+                                        unit: unit.to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                app.inspector
+                                            {
+                                                setup.secondary_value = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if let Some((lbl, unit)) = tertiary_spec {
+                                    UnitExprInput {
+                                        label: lbl.to_owned(),
+                                        value: strip_matching_unit_suffix(&ts.tertiary_value, unit),
+                                        unit: unit.to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                app.inspector
+                                            {
+                                                setup.tertiary_value = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if !axis_options.is_empty() {
+                                    div { class: "segmented-control",
+                                        for opt in axis_options {
+                                            button {
+                                                key: "tool-axis-{opt}",
+                                                class: if current_axis.eq_ignore_ascii_case(opt) {
+                                                    "seg-btn active"
+                                                } else {
+                                                    "seg-btn"
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                        app.inspector
+                                                    {
+                                                        setup.axis = (*opt).to_owned();
+                                                    }
+                                                },
+                                                "{opt}"
+                                            }
+                                        }
+                                    }
+                                }
+                                if !mode_options.is_empty() {
+                                    div { class: "segmented-control",
+                                        for opt in mode_options {
+                                            button {
+                                                key: "tool-mode-{opt}",
+                                                class: if current_mode.eq_ignore_ascii_case(opt) {
+                                                    "seg-btn active"
+                                                } else {
+                                                    "seg-btn"
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                        app.inspector
+                                                    {
+                                                        setup.mode = (*opt).to_owned();
+                                                    }
+                                                },
+                                                "{opt}"
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(ref err_msg) = ts.error {
+                                    div { class: "inline-error-msg", "{err_msg}" }
+                                }
+                                div {
+                                    style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 8px;",
+                                    button {
+                                        id: "tool_setup.cancel",
+                                        class: "secondary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "tool_setup.cancel",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            app.cancel_tool_setup();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Cancel"
+                                    }
+                                    button {
+                                        id: "tool_setup.apply",
+                                        class: "primary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "tool_setup.apply",
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.apply_tool_setup();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Apply"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => rsx! {},
                 }
             }

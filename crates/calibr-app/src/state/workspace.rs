@@ -14,7 +14,7 @@ use calibr::step::StepImportReport;
 use calibr::view::{CadScene, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset};
 use serde::{Deserialize, Serialize};
 
-use super::{ExplodeStepEntry, SimCollectorTarget, SimSetupState, StudioState};
+use super::{ExplodeStepEntry, SimCollectorTarget, SimSetupState, StudioState, ToolSetupState};
 use crate::components::icons::CadIcon;
 use crate::document::CommandHistory;
 use crate::settings::PopupGeometry;
@@ -490,6 +490,8 @@ pub enum InspectorPanel {
     Ergonomics,
     /// Interactive 3D Print Pre-Flight inspector (floating parts, disconnected islands, overhangs, open edges, Drop to Build Plate).
     PrintPreflight,
+    /// Pre-execution parameter setup panel opened by multi-parameter toolbar or palette tools.
+    ToolSetup(ToolSetupState),
 }
 
 impl InspectorPanel {

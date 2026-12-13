@@ -289,7 +289,7 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);
@@ -324,7 +324,7 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);
@@ -355,7 +355,7 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);
@@ -390,7 +390,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -438,7 +438,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(out_bid);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -478,7 +478,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
@@ -585,7 +585,7 @@ impl StudioState {
                     name: tool_label,
                 },
                 PatchOp::InsertFeature {
-                    before: None,
+                    before: self.insert_before_feature(),
                     feature: Box::new(tool_decl),
                 },
             ]);
@@ -615,7 +615,7 @@ impl StudioState {
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;

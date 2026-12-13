@@ -19,14 +19,29 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn sheet_base_flange(&mut self) -> Result<FeatureId, AppError> {
+        self.sheet_base_flange_with(100.0, 60.0, 2.0, 0.44)
+    }
+
+    /// Appends a parameterized `sheet_base_flange` CST feature and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn sheet_base_flange_with(
+        &mut self,
+        width_mm: f64,
+        depth_mm: f64,
+        thickness_mm: f64,
+        k_factor: f64,
+    ) -> Result<FeatureId, AppError> {
         let fid = self.next_feature_id();
         let bid = self.next_body_id();
         let label = format!("Base Flange {}", fid.0);
         let mut params = BTreeMap::new();
-        params.insert("width".to_string(), "100 mm".to_string());
-        params.insert("depth".to_string(), "60 mm".to_string());
-        params.insert("thickness".to_string(), "2 mm".to_string());
-        params.insert("k_factor".to_string(), "0.44".to_string());
+        params.insert("width".to_string(), format!("{width_mm:.2} mm"));
+        params.insert("depth".to_string(), format!("{depth_mm:.2} mm"));
+        params.insert("thickness".to_string(), format!("{thickness_mm:.2} mm"));
+        params.insert("k_factor".to_string(), format!("{k_factor:.3}"));
         let mut decl =
             FeatureDecl::new(fid, "sheet_base_flange", label.clone()).with_params(params);
         decl.body = Some(bid);
@@ -36,12 +51,15 @@ impl StudioState {
                 name: label.clone(),
             },
             PatchOp::InsertFeature {
-                before: None,
+                before: self.insert_before_feature(),
                 feature: Box::new(decl),
             },
         ]);
         self.apply_cst_patch(patch, format!("Add {label}"))?;
-        self.toast = Some((false, format!("Added {label} (100×60×2 mm)")));
+        self.toast = Some((
+            false,
+            format!("Added {label} ({width_mm:.0}×{depth_mm:.0}×{thickness_mm:.1} mm)"),
+        ));
         Ok(fid)
     }
 
@@ -51,6 +69,21 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if the CST patch or evaluation fails.
     pub fn sheet_edge_flange(&mut self) -> Result<FeatureId, AppError> {
+        self.sheet_edge_flange_with("right", 25.0, 90.0, 2.0)
+    }
+
+    /// Appends a parameterized `sheet_edge_flange` CST feature and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn sheet_edge_flange_with(
+        &mut self,
+        edge: &str,
+        length_mm: f64,
+        angle_deg: f64,
+        radius_mm: f64,
+    ) -> Result<FeatureId, AppError> {
         let has_base = self
             .history
             .doc
@@ -77,21 +110,30 @@ impl StudioState {
             .latest_feature_id_for_body(target_body)
             .into_iter()
             .collect();
+        let norm_edge = match edge.trim().to_ascii_lowercase().as_str() {
+            "left" => "left",
+            "front" => "front",
+            "back" => "back",
+            _ => "right",
+        };
         let mut params = BTreeMap::new();
-        params.insert("edge".to_string(), "right".to_string());
-        params.insert("length".to_string(), "25 mm".to_string());
-        params.insert("angle".to_string(), "90 deg".to_string());
-        params.insert("radius".to_string(), "2 mm".to_string());
+        params.insert("edge".to_string(), norm_edge.to_string());
+        params.insert("length".to_string(), format!("{length_mm:.2} mm"));
+        params.insert("angle".to_string(), format!("{angle_deg:.2} deg"));
+        params.insert("radius".to_string(), format!("{radius_mm:.2} mm"));
         let mut decl = FeatureDecl::new(fid, "sheet_edge_flange", label.clone())
             .with_deps(deps)
             .with_params(params);
         decl.body = Some(target_body);
         let patch = CstPatch::single(PatchOp::InsertFeature {
-            before: None,
+            before: self.insert_before_feature(),
             feature: Box::new(decl),
         });
         self.apply_cst_patch(patch, format!("Add {label}"))?;
-        self.toast = Some((false, format!("Added {label} (25 mm @ 90°)")));
+        self.toast = Some((
+            false,
+            format!("Added {label} ({length_mm:.0} mm @ {angle_deg:.0}°)"),
+        ));
         Ok(fid)
     }
 

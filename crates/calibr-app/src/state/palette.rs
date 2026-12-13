@@ -2,7 +2,7 @@
 
 use cadr::brep::{Profile2d, ProfileSegment2d};
 
-use super::{CommandPaletteItem, MakerShapeKind, StudioState, WorkspaceProfile};
+use super::{CommandPaletteItem, FeatureBuilderKind, StudioState, ToolSetupKind, WorkspaceProfile};
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
 
@@ -39,19 +39,19 @@ impl StudioState {
         self.command_palette = None;
         match key.as_str() {
             "extrude boss" | "extrude" => {
-                let _ = self.append_extrude_feature(false)?;
+                self.open_feature_builder(FeatureBuilderKind::Extrude);
                 Ok("Extrude Boss".to_string())
             }
             "cut extrude" | "cut" => {
-                let _ = self.append_extrude_feature(true)?;
+                self.open_feature_builder(FeatureBuilderKind::Cut);
                 Ok("Cut Extrude".to_string())
             }
             "fillet edges" | "fillet" | "bevel / fillet" | "bevel" => {
-                let _ = self.append_fillet_feature(2.0)?;
+                self.open_feature_builder(FeatureBuilderKind::Fillet);
                 Ok("Fillet Edges".to_string())
             }
             "chamfer edges" | "chamfer" => {
-                let _ = self.append_chamfer_feature(1.5)?;
+                self.open_feature_builder(FeatureBuilderKind::Chamfer);
                 Ok("Chamfer Edges".to_string())
             }
             "offset face" | "offset_face" => {
@@ -59,7 +59,7 @@ impl StudioState {
                 Ok("Offset Face".to_string())
             }
             "boolean" => {
-                let _ = self.group_maker_selection()?;
+                self.open_tool_setup(ToolSetupKind::Boolean);
                 Ok("Boolean".to_string())
             }
             "knife imprint" | "knife" => {
@@ -75,7 +75,7 @@ impl StudioState {
                 Ok("Delete Face + Heal".to_string())
             }
             "move / draft face" | "draft" => {
-                let _ = self.append_draft_feature(2.0)?;
+                self.open_feature_builder(FeatureBuilderKind::Draft);
                 Ok("Move / Draft Face".to_string())
             }
             "measure distance" | "measure" => {
@@ -87,7 +87,7 @@ impl StudioState {
                 Ok("Section Plane".to_string())
             }
             "add box primitive" | "add_box" => {
-                let _ = self.append_maker_shape(MakerShapeKind::Box)?;
+                self.open_tool_setup(ToolSetupKind::AddBox);
                 Ok("Add Box Primitive".to_string())
             }
             "toggle solid / hole" | "toggle_hole" => {
@@ -95,7 +95,7 @@ impl StudioState {
                 Ok("Toggle Solid / Hole".to_string())
             }
             "group selection" | "group" => {
-                let _ = self.group_maker_selection()?;
+                self.open_tool_setup(ToolSetupKind::Boolean);
                 Ok("Group Selection".to_string())
             }
             "drop to workplane" | "drop" => {
@@ -107,19 +107,19 @@ impl StudioState {
                 Ok("Quick Dimensions HUD".to_string())
             }
             "2d line" | "line" => {
-                self.sketch_add_line(30.0)?;
+                self.enter_sketch_tool(CadIcon::Line);
                 Ok("2D Line".to_string())
             }
             "2d circle" | "circle" => {
-                self.sketch_add_circle(12.0)?;
+                self.enter_sketch_tool(CadIcon::Circle);
                 Ok("2D Circle".to_string())
             }
             "2d offset" | "offset" => {
-                self.sketch_offset(4.0)?;
+                self.open_tool_setup(ToolSetupKind::SketchOffset);
                 Ok("2D Offset".to_string())
             }
             "2d trim" | "trim" => {
-                self.sketch_trim()?;
+                self.open_tool_setup(ToolSetupKind::SketchTrim);
                 Ok("2D Trim".to_string())
             }
             "toggle osnap" | "osnap" => {

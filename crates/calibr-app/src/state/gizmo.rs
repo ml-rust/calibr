@@ -30,11 +30,13 @@ pub(crate) fn compute_gizmo_delta(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_gizmo_patch_with(
     drag: &ActiveGizmoDrag,
     doc: &CstDocument,
     fid: FeatureId,
     deps: Vec<FeatureId>,
+    before: Option<FeatureId>,
     resolved_face_anchor: Option<&str>,
     resolved_edge_midpoint: Option<[f64; 3]>,
     pull_direction: [f32; 3],
@@ -56,7 +58,7 @@ pub(crate) fn build_gizmo_patch_with(
                 decl.body = Some(drag.target_body);
                 return Some((
                     CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
+                        before,
                         feature: Box::new(decl),
                     }),
                     format!("OffsetFace {delta:+.2} mm"),
@@ -96,7 +98,7 @@ pub(crate) fn build_gizmo_patch_with(
             decl.body = Some(drag.target_body);
             Some((
                 CstPatch::single(PatchOp::InsertFeature {
-                    before: None,
+                    before,
                     feature: Box::new(decl),
                 }),
                 format!("Push/Pull {delta:+.2} mm"),
@@ -124,7 +126,7 @@ pub(crate) fn build_gizmo_patch_with(
             decl.body = Some(drag.target_body);
             Some((
                 CstPatch::single(PatchOp::InsertFeature {
-                    before: None,
+                    before,
                     feature: Box::new(decl),
                 }),
                 format!("Fillet R{rad:.2} mm"),
@@ -148,7 +150,7 @@ pub(crate) fn build_gizmo_patch_with(
                 decl.body = Some(drag.target_body);
                 return Some((
                     CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
+                        before,
                         feature: Box::new(decl),
                     }),
                     format!("DraftFace {ang:+.1}°"),
@@ -163,7 +165,7 @@ pub(crate) fn build_gizmo_patch_with(
             decl.body = Some(drag.target_body);
             Some((
                 CstPatch::single(PatchOp::InsertFeature {
-                    before: None,
+                    before,
                     feature: Box::new(decl),
                 }),
                 format!("Draft {ang:+.1}°"),
@@ -188,7 +190,7 @@ pub(crate) fn build_gizmo_patch_with(
                 decl.body = Some(drag.target_body);
                 return Some((
                     CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
+                        before,
                         feature: Box::new(decl),
                     }),
                     format!("MoveFace [{dx:+.2}, {dy:+.2}, {dz:+.2}] mm"),
@@ -561,6 +563,7 @@ impl StudioState {
             &self.history.doc,
             fid,
             deps,
+            self.insert_before_feature(),
             face_anchor.as_deref(),
             edge_mid,
             self.scene.pull_direction,
@@ -717,5 +720,179 @@ impl StudioState {
         self.refresh_gizmo_handles();
         self.toast = Some((false, format!("Committed {label}")));
         Ok(true)
+    }
+
+    /// Applies the active `InspectorPanel::DirectEdit` via a real `CstPatch` (`InsertFeature`)
+    /// or returns an explicit error if no active direct edit or valid target face exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active direct edit exists, no target face anchor can be resolved,
+    /// or CST patching/evaluation fails.
+    pub fn apply_pending_direct_edit(&mut self) -> Result<(String, bool), AppError> {
+        if self.commit_gizmo_drag()? {
+            let op_name = match &self.inspector {
+                InspectorPanel::DirectEdit { op_name, .. } => op_name.clone(),
+                _ => "DirectEdit".to_owned(),
+            };
+            self.world_triad_anchor = None;
+            self.inspector = InspectorPanel::Hidden;
+            return Ok((op_name, true));
+        }
+
+        let (op_name, delta_label) = match &self.inspector {
+            InspectorPanel::DirectEdit {
+                op_name,
+                delta_label,
+                ..
+            } => (op_name.clone(), delta_label.clone()),
+            _ => {
+                return Err(AppError::Cli(
+                    "no active direct edit to apply (open Direct Edit or drag a gizmo first)"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let (target_body, target_face) = self
+            .scene
+            .selection
+            .selected_faces
+            .iter()
+            .next()
+            .copied()
+            .or_else(|| {
+                let eval = self.last_eval.as_ref()?;
+                let bid = self.active_body_id();
+                let body = eval
+                    .bodies
+                    .get(&bid)
+                    .or_else(|| eval.bodies.values().next())?;
+                let actual_bid = if eval.bodies.contains_key(&bid) {
+                    bid
+                } else {
+                    *eval.bodies.keys().next()?
+                };
+                let fid = body
+                    .solid
+                    .face_ids()
+                    .into_iter()
+                    .find_map(|f| {
+                        let sig = body.solid.face_signature(f).ok()?;
+                        (sig.kind == cadr::brep::SurfaceKind::Plane && sig.normal[2] > 0.7)
+                            .then_some(f)
+                    })
+                    .or_else(|| body.solid.face_ids().into_iter().next())?;
+                Some((actual_bid, fid))
+            })
+            .ok_or_else(|| {
+                AppError::Cli(format!(
+                    "DirectEdit '{op_name}' requires an evaluated body face target"
+                ))
+            })?;
+
+        let anchor = self
+            .resolve_face_ptn_anchor(target_body, target_face)
+            .ok_or_else(|| {
+                AppError::Cli(format!(
+                    "DirectEdit '{op_name}' could not resolve persistent face anchor"
+                ))
+            })?;
+        let fid = self.next_feature_id();
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let delta_mm = delta_label
+            .split_whitespace()
+            .find_map(|tok| tok.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && v.abs() > 1e-6)
+            .unwrap_or(2.0);
+
+        let mut params = BTreeMap::new();
+        let (cst_kind, feat_label) = match op_name.as_str() {
+            "DeleteFace" => {
+                params.insert("target".to_string(), anchor);
+                ("delete_face", format!("DeleteFace {}", fid.0))
+            }
+            "MoveFace" => {
+                params.insert("target".to_string(), anchor);
+                params.insert(
+                    "delta".to_string(),
+                    format!("[0 mm, 0 mm, {delta_mm:.2} mm]"),
+                );
+                ("move_face", format!("MoveFace {}", fid.0))
+            }
+            "ReplaceFace" => {
+                let (origin, normal) = self
+                    .last_eval
+                    .as_ref()
+                    .and_then(|ev| ev.bodies.get(&target_body))
+                    .and_then(|b| b.solid.face_plane_info(target_face).ok())
+                    .unwrap_or(([0.0, 0.0, 16.0], [0.0, 0.0, 1.0]));
+                params.insert("target".to_string(), anchor);
+                params.insert(
+                    "plane_origin".to_string(),
+                    format!(
+                        "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                        origin[0] + normal[0] * delta_mm,
+                        origin[1] + normal[1] * delta_mm,
+                        origin[2] + normal[2] * delta_mm
+                    ),
+                );
+                params.insert(
+                    "plane_normal".to_string(),
+                    format!("[{:.4}, {:.4}, {:.4}]", normal[0], normal[1], normal[2]),
+                );
+                ("replace_face", format!("ReplaceFace {}", fid.0))
+            }
+            "KnifeImprint" => {
+                let (origin, _) = self
+                    .last_eval
+                    .as_ref()
+                    .and_then(|ev| ev.bodies.get(&target_body))
+                    .and_then(|b| b.solid.face_plane_info(target_face).ok())
+                    .unwrap_or(([0.0, 0.0, 16.0], [0.0, 0.0, 1.0]));
+                params.insert("target".to_string(), anchor);
+                params.insert(
+                    "start".to_string(),
+                    format!(
+                        "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                        origin[0] - 5.0,
+                        origin[1],
+                        origin[2]
+                    ),
+                );
+                params.insert(
+                    "end".to_string(),
+                    format!(
+                        "[{:.2} mm, {:.2} mm, {:.2} mm]",
+                        origin[0] + 5.0,
+                        origin[1],
+                        origin[2]
+                    ),
+                );
+                ("knife_imprint", format!("KnifeImprint {}", fid.0))
+            }
+            _ => {
+                params.insert("target".to_string(), anchor);
+                params.insert("distance".to_string(), format!("{delta_mm:.2} mm"));
+                ("offset_face", format!("OffsetFace {}", fid.0))
+            }
+        };
+
+        let mut decl = FeatureDecl::new(fid, cst_kind, feat_label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Direct Edit {feat_label}"))?;
+        self.world_triad_anchor = None;
+        self.inspector = InspectorPanel::Hidden;
+        self.toast = Some((false, format!("Applied Direct Edit: {feat_label}")));
+        Ok((op_name, false))
     }
 }

@@ -993,15 +993,11 @@ pub fn execute_toolbar_action(
             app.open_feature_builder(FeatureBuilderKind::Revolve);
         }
         "Hole" => {
-            if app.active_profile == WorkspaceProfile::Maker {
-                let _ = app.toggle_active_body_hole_role()?;
-            } else {
-                app.open_feature_builder(FeatureBuilderKind::Hole);
-            }
+            app.open_feature_builder(FeatureBuilderKind::Hole);
         }
         "Fillet" | "Round" | "Bevel" => {
             if is_2d {
-                app.sketch_fillet_2d(3.0)?;
+                app.open_tool_setup(crate::state::ToolSetupKind::SketchFillet);
             } else {
                 app.open_feature_builder(FeatureBuilderKind::Fillet);
             }
@@ -1013,13 +1009,13 @@ pub fn execute_toolbar_action(
             app.open_feature_builder(FeatureBuilderKind::Shell);
         }
         "Pattern" | "Array" => {
-            let _ = app.append_linear_pattern_feature()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::LinearPattern);
         }
         "Mirror" => {
-            let _ = app.append_mirror_feature()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::Mirror);
         }
         "Boolean" => {
-            let _ = app.group_maker_selection()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::Boolean);
         }
         "Draft" => {
             app.open_feature_builder(FeatureBuilderKind::Draft);
@@ -1046,19 +1042,19 @@ pub fn execute_toolbar_action(
 
         // --- Surface Workspace ---
         "Loft Surface" => {
-            let _ = app.surface_loft()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SurfaceLoft);
         }
         "Sweep Surface" => {
-            let _ = app.surface_sweep()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SurfaceSweep);
         }
         "Boundary Fill" => {
-            let _ = app.surface_boundary_fill()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SurfaceBoundaryFill);
         }
         "Knit to Solid" => {
             app.open_surface_knit_inspector(0.01);
         }
         "Thicken" => {
-            let _ = app.surface_thicken(2.0)?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SurfaceThicken);
         }
         "Curvature" => {
             app.toggle_curvature_shading();
@@ -1072,34 +1068,38 @@ pub fn execute_toolbar_action(
 
         // --- Mesh / Scan-to-CAD Toolbar ---
         "Move" => {
-            app.mesh_move([10.0, 0.0, 0.0])?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshMove);
         }
         "Copy" => {
-            let _ = app.mesh_copy()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshCopy);
         }
         "Scale" => {
-            app.mesh_scale([1.1, 1.1, 1.1])?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshScale);
         }
         "Plane Cut" => {
-            app.mesh_plane_cut([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshPlaneCut);
         }
         "Smooth" => {
-            app.mesh_smooth(3)?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshSmooth);
         }
         "Repair" => {
-            let _ = app.mesh_repair()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshRepair);
         }
         "Decimate" => {
-            let _ = app.mesh_decimate(0.5)?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshDecimate);
         }
         "Convert to B-Rep" => {
-            let _ = app.mesh_convert_to_brep()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::MeshConvertToBrep);
         }
 
         // --- Slicer / Maker Ergonomics ---
         "Send to Slicer" => {
-            let out_path = std::env::temp_dir().join("calibr_slicer_export.3mf");
-            let _ = app.send_to_slicer_3mf(&out_path)?;
+            app.open_export_modal();
+            if let crate::state::InspectorPanel::ExportModal { active_format, .. } =
+                &mut app.inspector
+            {
+                *active_format = "3MF".to_string();
+            }
         }
 
         // --- Sketch & Drafting 2D ---
@@ -1117,23 +1117,23 @@ pub fn execute_toolbar_action(
         }
         "Trim" => {
             if app.workspace == WorkspaceMode::Surface {
-                let _ = app.surface_trim()?;
+                app.open_tool_setup(crate::state::ToolSetupKind::SurfaceTrim);
             } else {
-                app.sketch_trim()?;
+                app.open_tool_setup(crate::state::ToolSetupKind::SketchTrim);
             }
         }
         "Extend" => {
             if app.workspace == WorkspaceMode::Surface {
-                let _ = app.surface_extend(10.0)?;
+                app.open_tool_setup(crate::state::ToolSetupKind::SurfaceExtend);
             } else {
-                app.sketch_extend()?;
+                app.open_tool_setup(crate::state::ToolSetupKind::SketchExtend);
             }
         }
         "Offset" => {
             if app.active_profile == WorkspaceProfile::Direct && !is_2d {
                 app.start_direct_edit_op("OffsetFace", "+2.00 mm (Normal)");
             } else {
-                app.sketch_offset(4.0)?;
+                app.open_tool_setup(crate::state::ToolSetupKind::SketchOffset);
             }
         }
         "Constraint" => {
@@ -1167,10 +1167,10 @@ pub fn execute_toolbar_action(
 
         // --- Assembly ---
         "Insert Part" | "Insert" => {
-            let _ = app.assembly_insert_part()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::AssemblyInsert);
         }
         "Mate" => {
-            app.assembly_add_mate()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::AssemblyMate);
         }
         "Interference" => {
             let _ = app.assembly_check_interference()?;
@@ -1197,13 +1197,13 @@ pub fn execute_toolbar_action(
 
         // --- SheetMetal ---
         "Base Flange" => {
-            let _ = app.sheet_base_flange()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SheetBaseFlange);
         }
         "Edge Flange" => {
-            let _ = app.sheet_edge_flange()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SheetEdgeFlange);
         }
         "Unfold" | "Flat Pattern" => {
-            let _ = app.sheet_unfold_flat_pattern()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SheetUnfold);
         }
 
         // --- Inspect & Viz ---

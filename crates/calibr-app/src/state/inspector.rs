@@ -8,8 +8,9 @@ use calibr::model::{
     BodyId, CstItem, CstPatch, Dimension, Expr, FeatureDecl, FeatureId, ModelError, ParameterTable,
     PatchOp, Quantity, Unit, to_unit,
 };
-use calibr::sketch::extract_profiles;
+use calibr::sketch::{Sketch2d, extract_profiles};
 
+use super::evaluate::quote_cst_string;
 use super::{
     DimHudState, FeatureBuilderKind, FeatureBuilderState, InspectorPanel, StudioState,
     WorkspaceMode, explode_axis_from_label,
@@ -34,6 +35,19 @@ impl StudioState {
     /// Opens `InspectorPanel::FeatureEdit` populated from the selected feature or document parameters.
     pub fn open_feature_inspector(&mut self) {
         self.ensure_history_seeded();
+        let target_decl = self
+            .features
+            .iter()
+            .find(|f| f.is_selected)
+            .map(|f| FeatureId(f.id))
+            .and_then(|fid| {
+                self.history
+                    .doc
+                    .features()
+                    .into_iter()
+                    .find(|d| d.id == fid)
+            })
+            .or_else(|| self.history.doc.features().into_iter().next_back());
         let title = self.features.iter().find(|f| f.is_selected).map_or_else(
             || "Edit Parameters".to_string(),
             |f| format!("Edit {}", f.label),
@@ -50,14 +64,93 @@ impl StudioState {
                 .map(|p| (p.name, p.expr))
                 .collect()
         };
+        let flag_on = |key: &str, default_val: bool| -> bool {
+            target_decl
+                .as_ref()
+                .and_then(|d| d.params.get(key))
+                .map_or(default_val, |v| v.trim().eq_ignore_ascii_case("true"))
+        };
+        let cut_default = target_decl
+            .as_ref()
+            .is_some_and(|d| d.kind.eq_ignore_ascii_case("cut"));
         self.inspector = InspectorPanel::FeatureEdit {
             title,
             fields,
             mode_chips: vec![
-                ("Symmetric".to_string(), false),
-                ("Merge".to_string(), true),
+                ("Symmetric".to_string(), flag_on("symmetric", false)),
+                ("Cut".to_string(), flag_on("cut", cut_default)),
+                ("Merge".to_string(), flag_on("merge", true)),
             ],
         };
+    }
+
+    /// Toggles a boolean feature flag (`Symmetric`, `Cut`, `Merge`) on the selected/active feature
+    /// via `PatchOp::UpdateFeatureParam` and re-evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no target feature exists or CST patching/evaluation fails.
+    pub fn toggle_feature_edit_flag(&mut self, flag_label: &str) -> Result<bool, AppError> {
+        self.ensure_history_seeded();
+        let key = match flag_label.trim().to_ascii_lowercase().as_str() {
+            "symmetric" => "symmetric",
+            "cut" => "cut",
+            "merge" => "merge",
+            other => {
+                return Err(AppError::Cli(format!(
+                    "unsupported feature flag '{other}' (expected Symmetric, Cut, or Merge)"
+                )));
+            }
+        };
+        let target_decl = self
+            .features
+            .iter()
+            .find(|f| f.is_selected)
+            .map(|f| FeatureId(f.id))
+            .and_then(|fid| {
+                self.history
+                    .doc
+                    .features()
+                    .into_iter()
+                    .find(|d| d.id == fid)
+                    .cloned()
+            })
+            .or_else(|| self.history.doc.features().into_iter().next_back().cloned())
+            .ok_or_else(|| AppError::Cli("no feature in document to update".to_owned()))?;
+        let default_val = match key {
+            "cut" => target_decl.kind.eq_ignore_ascii_case("cut"),
+            "merge" => true,
+            _ => false,
+        };
+        let current = target_decl
+            .params
+            .get(key)
+            .map_or(default_val, |v| v.trim().eq_ignore_ascii_case("true"));
+        let next = !current;
+        let patch = CstPatch::single(PatchOp::UpdateFeatureParam {
+            feature_id: target_decl.id,
+            key: key.to_owned(),
+            value: Some(if next { "true" } else { "false" }.to_owned()),
+        });
+        self.apply_cst_patch(patch, format!("Set {} {key}={next}", target_decl.name))?;
+        if let InspectorPanel::FeatureEdit {
+            ref mut mode_chips, ..
+        } = self.inspector
+            && let Some(slot) = mode_chips
+                .iter_mut()
+                .find(|(lbl, _)| lbl.eq_ignore_ascii_case(flag_label.trim()))
+        {
+            slot.1 = next;
+        }
+        self.toast = Some((
+            false,
+            format!(
+                "{} {key}: {}",
+                target_decl.name,
+                if next { "ON" } else { "OFF" }
+            ),
+        ));
+        Ok(next)
     }
 
     /// Opens `InspectorPanel::FeatureBuilder` pre-populated with sensible defaults and a live
@@ -268,19 +361,23 @@ impl StudioState {
                     return Err(AppError::Cli(msg));
                 }
 
-                let sketch_profile = self
-                    .active_sketch
-                    .as_ref()
-                    .and_then(|(sk, _)| extract_profiles(sk).ok())
-                    .and_then(|mut profiles| {
-                        profiles.sort_by(|a, b| b.area.total_cmp(&a.area));
-                        profiles.into_iter().next().map(|ep| ep.profile)
-                    });
+                let sketch_data = self.active_sketch.as_ref().and_then(|(sk, _)| {
+                    extract_profiles(sk).ok().and_then(|profiles| {
+                        profiles
+                            .into_iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| a.area.total_cmp(&b.area))
+                            .map(|(region_idx, ep)| (sk.clone(), region_idx, ep.profile))
+                    })
+                });
 
-                if let Some(profile) = sketch_profile {
-                    let fid = self.next_feature_id();
+                if let Some((sketch, region_idx, _profile)) = sketch_data {
+                    let sk_fid = self.next_feature_id();
+                    let fid = FeatureId(sk_fid.0 + 1);
+                    let (sk_decl, sk_name) = build_sketch_feature_decl(sk_fid, &sketch)?;
                     let mut params = BTreeMap::new();
-                    encode_profile_to_cst_params(&profile, &mut params)?;
+                    params.insert("sketch".to_string(), quote_cst_string(&sk_name));
+                    params.insert("region".to_string(), region_idx.to_string());
                     params.insert("distance".to_string(), format!("{depth_mm:.3} mm"));
                     if builder.symmetric {
                         params.insert("symmetric".to_string(), "true".to_string());
@@ -294,38 +391,53 @@ impl StudioState {
                     } else {
                         format!("Extrude Sketch {}", fid.0)
                     };
+                    let before = self.insert_before_feature();
 
                     let (patch_ops, bid) = if cut {
-                        let deps: Vec<FeatureId> = self
+                        let mut deps: Vec<FeatureId> = self
                             .latest_feature_id_for_body(target_body)
                             .into_iter()
                             .collect();
+                        deps.push(sk_fid);
                         let mut decl = FeatureDecl::new(fid, "extrude", label.clone())
                             .with_deps(deps)
                             .with_params(params);
                         decl.body = Some(target_body);
                         (
-                            vec![PatchOp::InsertFeature {
-                                before: None,
-                                feature: Box::new(decl),
-                            }],
+                            vec![
+                                PatchOp::InsertFeature {
+                                    before,
+                                    feature: Box::new(sk_decl),
+                                },
+                                PatchOp::InsertFeature {
+                                    before,
+                                    feature: Box::new(decl),
+                                },
+                            ],
                             target_body,
                         )
                     } else if builder.merge && has_body {
                         params.insert("merge".to_string(), "true".to_string());
-                        let deps: Vec<FeatureId> = self
+                        let mut deps: Vec<FeatureId> = self
                             .latest_feature_id_for_body(target_body)
                             .into_iter()
                             .collect();
+                        deps.push(sk_fid);
                         let mut decl = FeatureDecl::new(fid, "extrude", label.clone())
                             .with_deps(deps)
                             .with_params(params);
                         decl.body = Some(target_body);
                         (
-                            vec![PatchOp::InsertFeature {
-                                before: None,
-                                feature: Box::new(decl),
-                            }],
+                            vec![
+                                PatchOp::InsertFeature {
+                                    before,
+                                    feature: Box::new(sk_decl),
+                                },
+                                PatchOp::InsertFeature {
+                                    before,
+                                    feature: Box::new(decl),
+                                },
+                            ],
                             target_body,
                         )
                     } else {
@@ -334,8 +446,9 @@ impl StudioState {
                         } else {
                             BodyId(1)
                         };
-                        let mut decl =
-                            FeatureDecl::new(fid, "extrude", label.clone()).with_params(params);
+                        let mut decl = FeatureDecl::new(fid, "extrude", label.clone())
+                            .with_deps(vec![sk_fid])
+                            .with_params(params);
                         decl.body = Some(bid);
                         (
                             vec![
@@ -344,7 +457,11 @@ impl StudioState {
                                     name: format!("Body {}", bid.0),
                                 },
                                 PatchOp::InsertFeature {
-                                    before: None,
+                                    before,
+                                    feature: Box::new(sk_decl),
+                                },
+                                PatchOp::InsertFeature {
+                                    before,
                                     feature: Box::new(decl),
                                 },
                             ],
@@ -399,7 +516,7 @@ impl StudioState {
                             name: "Body 1".to_string(),
                         },
                         PatchOp::InsertFeature {
-                            before: None,
+                            before: self.insert_before_feature(),
                             feature: Box::new(decl),
                         },
                     ]);
@@ -455,13 +572,11 @@ impl StudioState {
                         .with_deps(deps)
                         .with_params(params);
                     decl.body = Some(target_body);
-                    self.apply_cst_patch(
-                        CstPatch::single(PatchOp::InsertFeature {
-                            before: None,
-                            feature: Box::new(decl),
-                        }),
-                        format!("Add {label}"),
-                    )?;
+                    let patch = CstPatch::single(PatchOp::InsertFeature {
+                        before: self.insert_before_feature(),
+                        feature: Box::new(decl),
+                    });
+                    self.apply_cst_patch(patch, format!("Add {label}"))?;
                     self.workspace = WorkspaceMode::Part;
                     if from_sketch {
                         self.restore_3d_camera();
@@ -472,17 +587,20 @@ impl StudioState {
             }
             FeatureBuilderKind::Revolve => {
                 let angle_deg = self.eval_inline_angle_deg(&builder.primary_value, 360.0)?;
-                let sketch_profile = self
-                    .active_sketch
-                    .as_ref()
-                    .and_then(|(sk, _)| extract_profiles(sk).ok())
-                    .and_then(|mut profiles| {
-                        profiles.sort_by(|a, b| b.area.total_cmp(&a.area));
-                        profiles.into_iter().next().map(|ep| ep.profile)
-                    });
+                let sketch_data = self.active_sketch.as_ref().and_then(|(sk, _)| {
+                    extract_profiles(sk).ok().and_then(|profiles| {
+                        profiles
+                            .into_iter()
+                            .enumerate()
+                            .max_by(|(_, a), (_, b)| a.area.total_cmp(&b.area))
+                            .map(|(region_idx, ep)| (sk.clone(), region_idx, ep.profile))
+                    })
+                });
 
-                if let Some(profile) = sketch_profile {
-                    let fid = self.next_feature_id();
+                if let Some((sketch, region_idx, profile)) = sketch_data {
+                    let sk_fid = self.next_feature_id();
+                    let fid = FeatureId(sk_fid.0 + 1);
+                    let (sk_decl, sk_name) = build_sketch_feature_decl(sk_fid, &sketch)?;
                     let bid = if has_body {
                         self.next_body_id()
                     } else {
@@ -490,7 +608,8 @@ impl StudioState {
                     };
                     let label = format!("Revolve {}", fid.0);
                     let mut params = BTreeMap::new();
-                    encode_profile_to_cst_params(&profile, &mut params)?;
+                    params.insert("sketch".to_string(), quote_cst_string(&sk_name));
+                    params.insert("region".to_string(), region_idx.to_string());
                     let min_u = profile_min_u(&profile);
                     let axis_u = if min_u > 0.5 { 0.0 } else { min_u - 1.0 };
                     let axis_origin = [
@@ -513,9 +632,11 @@ impl StudioState {
                             profile.v_axis[0], profile.v_axis[1], profile.v_axis[2]
                         ),
                     );
-                    let mut decl =
-                        FeatureDecl::new(fid, "revolve", label.clone()).with_params(params);
+                    let mut decl = FeatureDecl::new(fid, "revolve", label.clone())
+                        .with_deps(vec![sk_fid])
+                        .with_params(params);
                     decl.body = Some(bid);
+                    let before = self.insert_before_feature();
                     self.apply_cst_patch(
                         CstPatch::new(vec![
                             PatchOp::UpsertBody {
@@ -523,7 +644,11 @@ impl StudioState {
                                 name: label.clone(),
                             },
                             PatchOp::InsertFeature {
-                                before: None,
+                                before,
+                                feature: Box::new(sk_decl),
+                            },
+                            PatchOp::InsertFeature {
+                                before,
                                 feature: Box::new(decl),
                             },
                         ]),
@@ -569,17 +694,19 @@ impl StudioState {
                     };
                     let mut params = BTreeMap::new();
                     params.insert(
-                        "origin".to_string(),
+                        "plane_origin".to_string(),
                         format!(
                             "[{:.2} mm, {:.2} mm, {:.2} mm]",
                             origin[0], origin[1], origin[2]
                         ),
                     );
+                    params.insert("center".to_string(), "[0 mm, 0 mm]".to_string());
                     params.insert("radius".to_string(), format!("{radius_mm:.2} mm"));
                     params.insert("height".to_string(), format!("{height_mm:.2} mm"));
                     let mut decl =
                         FeatureDecl::new(fid, "cylinder", label.clone()).with_params(params);
                     decl.body = Some(bid);
+                    let before = self.insert_before_feature();
                     self.apply_cst_patch(
                         CstPatch::new(vec![
                             PatchOp::UpsertBody {
@@ -587,7 +714,7 @@ impl StudioState {
                                 name: label.clone(),
                             },
                             PatchOp::InsertFeature {
-                                before: None,
+                                before,
                                 feature: Box::new(decl),
                             },
                         ]),
@@ -655,13 +782,11 @@ impl StudioState {
                     .with_deps(deps)
                     .with_params(params);
                 decl.body = Some(target_body);
-                self.apply_cst_patch(
-                    CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
-                        feature: Box::new(decl),
-                    }),
-                    format!("Add {label}"),
-                )?;
+                let patch = CstPatch::single(PatchOp::InsertFeature {
+                    before: self.insert_before_feature(),
+                    feature: Box::new(decl),
+                });
+                self.apply_cst_patch(patch, format!("Add {label}"))?;
                 self.toast = Some((false, format!("Added {label}")));
                 fid
             }
@@ -693,13 +818,11 @@ impl StudioState {
                     .with_deps(deps)
                     .with_params(params);
                 decl.body = Some(target_body);
-                self.apply_cst_patch(
-                    CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
-                        feature: Box::new(decl),
-                    }),
-                    format!("Add {label}"),
-                )?;
+                let patch = CstPatch::single(PatchOp::InsertFeature {
+                    before: self.insert_before_feature(),
+                    feature: Box::new(decl),
+                });
+                self.apply_cst_patch(patch, format!("Add {label}"))?;
                 self.toast = Some((false, format!("Added {label}")));
                 fid
             }
@@ -737,13 +860,11 @@ impl StudioState {
                     .with_deps(deps)
                     .with_params(params);
                 decl.body = Some(target_body);
-                self.apply_cst_patch(
-                    CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
-                        feature: Box::new(decl),
-                    }),
-                    format!("Add {label}"),
-                )?;
+                let patch = CstPatch::single(PatchOp::InsertFeature {
+                    before: self.insert_before_feature(),
+                    feature: Box::new(decl),
+                });
+                self.apply_cst_patch(patch, format!("Add {label}"))?;
                 self.toast = Some((false, format!("Added {label}")));
                 fid
             }
@@ -1211,196 +1332,38 @@ pub(super) fn format_persistent_ref_anchor(pref: &cadr::brep::PersistentRef) -> 
         cadr::brep::EntityKind::Vertex => "vertex",
     };
     let role_str = match pref.role {
-        LocalRole::CapStart { .. } => "cap_start".to_string(),
-        LocalRole::CapEnd { .. } => "cap_end".to_string(),
-        LocalRole::Side { index } => format!("side_{index}"),
-        LocalRole::Body { index } => format!("body_{index}"),
-        LocalRole::Seam { index } => format!("seam_{index}"),
-        LocalRole::Apex { index } => format!("apex_{index}"),
-        LocalRole::Blend { index } => format!("blend_{index}"),
-        LocalRole::Corner { index } => format!("corner_{index}"),
+        LocalRole::CapStart { index } => format!("cap_start:{index}"),
+        LocalRole::CapEnd { index } => format!("cap_end:{index}"),
+        LocalRole::Side { index } => format!("side:{index}"),
+        LocalRole::Body { index } => format!("body:{index}"),
+        LocalRole::Seam { index } => format!("seam:{index}"),
+        LocalRole::Apex { index } => format!("apex:{index}"),
+        LocalRole::Blend { index } => format!("blend:{index}"),
+        LocalRole::Corner { index } => format!("corner:{index}"),
         LocalRole::Intersection {
             a_slot,
             b_slot,
             branch,
-        } => format!("ix_{a_slot}_{b_slot}_{branch}"),
-        LocalRole::Semantic { namespace, code } => format!("sem_{namespace}_{code}"),
+        } => format!("intersection:{a_slot}:{b_slot}:{branch}"),
+        LocalRole::Semantic { namespace, code } => format!("semantic:{namespace}:{code}"),
     };
     format!(
-        "{kind_str}:{}:{}:{role_str}:{}",
-        pref.origin.feature_id, pref.origin.step, pref.split_index
+        "{kind_str}:{}:{}:{role_str}",
+        pref.origin.feature_id, pref.origin.step
     )
 }
 
-fn encode_profile_to_cst_params(
-    profile: &Profile2d,
-    params: &mut BTreeMap<String, String>,
-) -> Result<(), AppError> {
-    let u = profile.u_axis;
-    let v = profile.v_axis;
-    let o = profile.plane_origin;
-    let near = |a: [f64; 3], b: [f64; 3]| {
-        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6 && (a[2] - b[2]).abs() < 1e-6
-    };
-    if near(u, [1.0, 0.0, 0.0])
-        && near(v, [0.0, 1.0, 0.0])
-        && o[0].abs() < 1e-6
-        && o[1].abs() < 1e-6
-    {
-        if o[2].abs() < 1e-6 {
-            params.insert("plane".to_string(), "xy".to_string());
-        } else {
-            params.insert("plane".to_string(), format!("xy@{:.4} mm", o[2]));
-        }
-    } else if near(u, [1.0, 0.0, 0.0])
-        && near(v, [0.0, 0.0, 1.0])
-        && o[0].abs() < 1e-6
-        && o[2].abs() < 1e-6
-    {
-        if o[1].abs() < 1e-6 {
-            params.insert("plane".to_string(), "xz".to_string());
-        } else {
-            params.insert("plane".to_string(), format!("xz@{:.4} mm", o[1]));
-        }
-    } else if near(u, [0.0, 1.0, 0.0])
-        && near(v, [0.0, 0.0, 1.0])
-        && o[1].abs() < 1e-6
-        && o[2].abs() < 1e-6
-    {
-        if o[0].abs() < 1e-6 {
-            params.insert("plane".to_string(), "yz".to_string());
-        } else {
-            params.insert("plane".to_string(), format!("yz@{:.4} mm", o[0]));
-        }
-    } else {
-        params.insert(
-            "plane_origin".to_string(),
-            format!("[{:.4} mm, {:.4} mm, {:.4} mm]", o[0], o[1], o[2]),
-        );
-        params.insert(
-            "u_axis".to_string(),
-            format!("[{:.6}, {:.6}, {:.6}]", u[0], u[1], u[2]),
-        );
-        params.insert(
-            "v_axis".to_string(),
-            format!("[{:.6}, {:.6}, {:.6}]", v[0], v[1], v[2]),
-        );
-    }
-
-    if let [ProfileSegment2d::Circle { center, radius, .. }] = profile.outer.segments.as_slice() {
-        params.insert(
-            "center".to_string(),
-            format!("[{:.4} mm, {:.4} mm]", center[0], center[1]),
-        );
-        params.insert("radius".to_string(), format!("{radius:.4} mm"));
-    } else {
-        let pts = sample_loop_to_points(&profile.outer.segments);
-        if pts.len() < 3 {
-            return Err(AppError::Cli(
-                "Sketch profile has fewer than 3 distinct boundary vertices".to_string(),
-            ));
-        }
-        let serialized = pts
-            .iter()
-            .map(|p| format!("[{:.4} mm, {:.4} mm]", p[0], p[1]))
-            .collect::<Vec<_>>()
-            .join(", ");
-        params.insert("points".to_string(), format!("[{serialized}]"));
-    }
-
-    let mut hole_circles: Vec<String> = Vec::new();
-    let mut hole_polygons: Vec<String> = Vec::new();
-    for hole in &profile.holes {
-        if let [ProfileSegment2d::Circle { center, radius, .. }] = hole.segments.as_slice() {
-            hole_circles.push(format!(
-                "[{:.4} mm, {:.4} mm, {:.4} mm]",
-                center[0], center[1], radius
-            ));
-        } else {
-            let pts = sample_loop_to_points(&hole.segments);
-            if pts.len() >= 3 {
-                let serialized = pts
-                    .iter()
-                    .map(|p| format!("[{:.4} mm, {:.4} mm]", p[0], p[1]))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                hole_polygons.push(format!("[{serialized}]"));
-            }
-        }
-    }
-    if !hole_circles.is_empty() {
-        params.insert(
-            "hole_circles".to_string(),
-            format!("[{}]", hole_circles.join("; ")),
-        );
-    }
-    if !hole_polygons.is_empty() {
-        params.insert(
-            "hole_polygons".to_string(),
-            format!("[{}]", hole_polygons.join("; ")),
-        );
-    }
-    Ok(())
-}
-
-fn sample_loop_to_points(segments: &[ProfileSegment2d]) -> Vec<[f64; 2]> {
-    let mut pts: Vec<[f64; 2]> = Vec::new();
-    for seg in segments {
-        match seg {
-            ProfileSegment2d::Line { start, .. } => push_unique_pt2(&mut pts, *start),
-            ProfileSegment2d::Arc {
-                center,
-                radius,
-                start_angle,
-                sweep,
-            } => {
-                let steps = 8_usize;
-                for i in 0..steps {
-                    let ang = start_angle + sweep * (i as f64) / (steps as f64);
-                    push_unique_pt2(
-                        &mut pts,
-                        [
-                            center[0] + radius * ang.cos(),
-                            center[1] + radius * ang.sin(),
-                        ],
-                    );
-                }
-            }
-            ProfileSegment2d::Circle { center, radius, .. } => {
-                let steps = 24_usize;
-                for i in 0..steps {
-                    let ang = std::f64::consts::TAU * (i as f64) / (steps as f64);
-                    push_unique_pt2(
-                        &mut pts,
-                        [
-                            center[0] + radius * ang.cos(),
-                            center[1] + radius * ang.sin(),
-                        ],
-                    );
-                }
-            }
-            ProfileSegment2d::Nurbs(nc) => {
-                let (t0, t1) = nc.domain();
-                let steps = 8_usize;
-                for i in 0..steps {
-                    let t = t0 + (t1 - t0) * (i as f64) / (steps as f64);
-                    if let Ok(p) = seg.eval(t) {
-                        push_unique_pt2(&mut pts, p);
-                    }
-                }
-            }
-        }
-    }
-    pts
-}
-
-fn push_unique_pt2(pts: &mut Vec<[f64; 2]>, pt: [f64; 2]) {
-    if pts
-        .last()
-        .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-6)
-    {
-        pts.push(pt);
-    }
+fn build_sketch_feature_decl(
+    sk_fid: FeatureId,
+    sketch: &Sketch2d,
+) -> Result<(FeatureDecl, String), AppError> {
+    let sk_name = format!("Sketch {}", sk_fid.0);
+    let json = serde_json::to_string(sketch)
+        .map_err(|err| AppError::Cli(format!("serialize sketch CST: {err}")))?;
+    let mut sk_params = BTreeMap::new();
+    sk_params.insert("sketch_json".to_string(), quote_cst_string(&json));
+    let decl = FeatureDecl::new(sk_fid, "sketch", sk_name.clone()).with_params(sk_params);
+    Ok((decl, sk_name))
 }
 
 fn profile_min_u(profile: &Profile2d) -> f64 {

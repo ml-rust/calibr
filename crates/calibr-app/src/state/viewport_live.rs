@@ -56,6 +56,8 @@ pub struct LiveGizmoContext {
     pub next_fid: FeatureId,
     /// Upstream dependency feature identifiers for the dragged body.
     pub deps: Vec<FeatureId>,
+    /// Target feature before which preview features insert when rollback is active.
+    pub before: Option<FeatureId>,
     /// Pre-resolved persistent reference anchor for the dragged face, if any.
     pub resolved_face_anchor: Option<String>,
     /// Pre-resolved midpoint for the dragged edge, if any.
@@ -401,6 +403,7 @@ impl ViewportLiveSlice {
         let ctx = LiveGizmoContext {
             next_fid: fid,
             deps,
+            before: state.insert_before_feature(),
             resolved_face_anchor,
             resolved_edge_midpoint,
             active_config_id: state.active_config_id,
@@ -674,6 +677,7 @@ impl ViewportLiveSlice {
             &drag_snap.base_cst,
             ctx.next_fid,
             ctx.deps,
+            ctx.before,
             ctx.resolved_face_anchor.as_deref(),
             ctx.resolved_edge_midpoint,
             ctx.pull_direction,

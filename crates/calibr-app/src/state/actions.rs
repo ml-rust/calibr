@@ -951,7 +951,7 @@ impl StudioState {
                     .with_body(default_body.map(BodyId))
                     .with_params(params.clone());
                 ops.push(PatchOp::InsertFeature {
-                    before: None,
+                    before: self.insert_before_feature(),
                     feature: Box::new(decl),
                 });
                 self.apply_cst_patch(CstPatch::new(ops), format!("Insert {norm_kind} `{name}`"))?;
@@ -1449,37 +1449,11 @@ impl StudioState {
                 )
             }
             StudioAction::DirectEditApply => {
-                let committed_drag = self.commit_gizmo_drag()?;
-                let (applied, op_name) = if committed_drag {
-                    let name = match &self.inspector {
-                        InspectorPanel::DirectEdit { op_name, .. } => op_name.clone(),
-                        _ => "DirectEdit".to_owned(),
-                    };
-                    (true, name)
-                } else if let InspectorPanel::DirectEdit {
-                    op_name,
-                    delta_label,
-                    ..
-                } = &self.inspector
-                {
-                    let op_name = op_name.clone();
-                    let toast_msg = format!("Applied Direct Edit: {op_name} ({delta_label})");
-                    self.world_triad_anchor = None;
-                    self.inspector = InspectorPanel::Hidden;
-                    self.toast = Some((false, toast_msg));
-                    self.bump_sketch_revision();
-                    (true, op_name)
-                } else {
-                    (false, String::new())
-                };
+                let (op_name, committed_drag) = self.apply_pending_direct_edit()?;
                 (
-                    if applied {
-                        format!("Applied direct edit '{op_name}'")
-                    } else {
-                        "No active direct edit to apply".to_owned()
-                    },
+                    format!("Applied direct edit '{op_name}'"),
                     json!({
-                        "applied": applied,
+                        "applied": true,
                         "committed_gizmo_drag": committed_drag,
                         "op_name": op_name,
                     }),

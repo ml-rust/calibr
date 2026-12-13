@@ -1,6 +1,7 @@
 //! `StudioState` sketch workspace actions.
 
 use cadr::brep::BooleanOp;
+use cadr::nurbs::NurbsCurve2d;
 use calibr::model::{EntityKindDto, LocalRoleDto, OriginFeatureDto, PersistentRefDto};
 use calibr::sketch::{
     IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef,
@@ -422,18 +423,18 @@ impl StudioState {
         Ok(())
     }
 
-    /// Appends a smooth 2D spline polyline approximation to the active sketch and updates DOF.
+    /// Appends a smooth cubic NURBS spline curve to the active sketch and updates DOF.
     ///
     /// # Errors
     ///
-    /// Returns [`AppError::Sketch`] if adding spline segments fails.
+    /// Returns [`AppError`] if interpolating or adding the NURBS segment fails.
     pub fn sketch_add_spline(&mut self) -> Result<(), AppError> {
+        let pts = [[0.0, 0.0], [10.0, 8.0], [22.0, 4.0], [32.0, 14.0]];
+        let curve = NurbsCurve2d::interpolate(&pts, 3)?;
         let sketch = self.ensure_active_sketch();
-        let _ = sketch.add_line([0.0, 0.0], [10.0, 8.0], false, false)?;
-        let _ = sketch.add_line([10.0, 8.0], [22.0, 4.0], false, false)?;
-        let _ = sketch.add_line([22.0, 4.0], [32.0, 14.0], false, false)?;
+        let _ = sketch.add_nurbs(curve, false, false)?;
         self.refresh_sketch_dof();
-        self.toast = Some((false, "Sketch: added 3-span spline curve".to_string()));
+        self.toast = Some((false, "Sketch: added cubic NURBS spline".to_string()));
         Ok(())
     }
 

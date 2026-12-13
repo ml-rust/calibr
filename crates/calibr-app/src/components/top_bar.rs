@@ -10,7 +10,7 @@ use crate::automation::ui_semantic_slug;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption};
-use crate::state::{StudioState, WorkspaceMode};
+use crate::state::{StudioState, ViewportLiveSlice, WorkspaceMode};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 #[cfg(target_os = "macos")]
@@ -24,6 +24,7 @@ pub fn TopBar() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
+    let viewport_live = try_consume_context::<ViewportLiveSlice>();
 
     let (
         doc_tabs,
@@ -153,10 +154,19 @@ pub fn TopBar() -> Element {
                                                 evt.data(),
                                             );
                                         },
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if app.switch_document_tab(idx) {
-                                                sync_bridge(&bridge.read(), &app);
+                                        onclick: {
+                                            let live = viewport_live.clone();
+                                            move |_| {
+                                                let mut app = state.write();
+                                                if let Some(ref slice) = live {
+                                                    slice.flush_to_state(&mut app);
+                                                }
+                                                if app.switch_document_tab(idx) {
+                                                    sync_bridge(&bridge.read(), &app);
+                                                    if let Some(ref slice) = live {
+                                                        slice.reset_from_state(&app);
+                                                    }
+                                                }
                                             }
                                         },
                                         span { class: "doc-tab-title", "{tab.title}" }
@@ -169,10 +179,19 @@ pub fn TopBar() -> Element {
                                             id: "{close_id}",
                                             class: "doc-tab-close",
                                             title: "Close Document Tab",
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                if app.close_document_tab(idx) {
-                                                    sync_bridge(&bridge.read(), &app);
+                                            onclick: {
+                                                let live = viewport_live.clone();
+                                                move |_| {
+                                                    let mut app = state.write();
+                                                    if let Some(ref slice) = live {
+                                                        slice.flush_to_state(&mut app);
+                                                    }
+                                                    if app.close_document_tab(idx) {
+                                                        sync_bridge(&bridge.read(), &app);
+                                                        if let Some(ref slice) = live {
+                                                            slice.reset_from_state(&app);
+                                                        }
+                                                    }
                                                 }
                                             },
                                             "×"
@@ -189,10 +208,19 @@ pub fn TopBar() -> Element {
                         onmounted: move |evt| {
                             register_mounted_node(mounted_nodes, state, "topbar.doc-new", evt.data());
                         },
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            let _ = app.new_document_tab();
-                            sync_bridge(&bridge.read(), &app);
+                        onclick: {
+                            let live = viewport_live.clone();
+                            move |_| {
+                                let mut app = state.write();
+                                if let Some(ref slice) = live {
+                                    slice.flush_to_state(&mut app);
+                                }
+                                let _ = app.new_document_tab();
+                                sync_bridge(&bridge.read(), &app);
+                                if let Some(ref slice) = live {
+                                    slice.reset_from_state(&app);
+                                }
+                            }
                         },
                         "+"
                     }
@@ -207,15 +235,21 @@ pub fn TopBar() -> Element {
                     },
                     class: if show_start_hub { "cmd-pill active" } else { "cmd-pill" },
                     title: "Toggle Start / Home Hub",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let action = if app.show_start_hub {
-                            StudioAction::HubDismiss
-                        } else {
-                            StudioAction::HubOpen
-                        };
-                        let _ = app.dispatch_human_action(&action);
-                        sync_bridge(&bridge.read(), &app);
+                    onclick: {
+                        let live = viewport_live.clone();
+                        move |_| {
+                            let mut app = state.write();
+                            let action = if app.show_start_hub {
+                                StudioAction::HubDismiss
+                            } else {
+                                StudioAction::HubOpen
+                            };
+                            let _ = app.dispatch_human_action(&action);
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = live {
+                                slice.reset_from_state(&app);
+                            }
+                        }
                     },
                     span { "Home" }
                 }
@@ -255,12 +289,18 @@ pub fn TopBar() -> Element {
                     },
                     class: "icon-btn",
                     title: "Undo (Ctrl+Z)",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        if let Err(err) = app.dispatch_human_action(&StudioAction::DocUndo) {
-                            app.toast = Some((true, format!("Undo failed: {err}")));
+                    onclick: {
+                        let live = viewport_live.clone();
+                        move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::DocUndo) {
+                                app.toast = Some((true, format!("Undo failed: {err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = live {
+                                slice.reset_from_state(&app);
+                            }
                         }
-                        sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Undo, size: 15 }
                 }
@@ -271,22 +311,34 @@ pub fn TopBar() -> Element {
                     },
                     class: "icon-btn",
                     title: "Redo (Ctrl+Y)",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        if let Err(err) = app.dispatch_human_action(&StudioAction::DocRedo) {
-                            app.toast = Some((true, format!("Redo failed: {err}")));
+                    onclick: {
+                        let live = viewport_live.clone();
+                        move |_| {
+                            let mut app = state.write();
+                            if let Err(err) = app.dispatch_human_action(&StudioAction::DocRedo) {
+                                app.toast = Some((true, format!("Redo failed: {err}")));
+                            }
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = live {
+                                slice.reset_from_state(&app);
+                            }
                         }
-                        sync_bridge(&bridge.read(), &app);
                     },
                     CadIconSvg { icon: CadIcon::Redo, size: 15 }
                 }
                 button {
                     class: if zen_mode { "icon-btn active" } else { "icon-btn" },
                     title: "Toggle Zen Mode (Z)",
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::ZenToggle);
-                        sync_bridge(&bridge.read(), &app);
+                    onclick: {
+                        let live = viewport_live;
+                        move |_| {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::ZenToggle);
+                            sync_bridge(&bridge.read(), &app);
+                            if let Some(ref slice) = live {
+                                slice.reset_from_state(&app);
+                            }
+                        }
                     },
                     CadIconSvg { icon: CadIcon::Zen, size: 15 }
                 }

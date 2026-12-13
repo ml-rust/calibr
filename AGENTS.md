@@ -13,6 +13,8 @@ Workspace rules for `calibr` — pure-Rust parametric 3D CAD, assembly, drawing,
 - **Strict determinism**: Avoid nondeterministic `HashMap`/`HashSet` iteration in geometry, PTN, IR serialization, and meshing. Reduce parallel `rayon` loops in canonical entity-ID order.
 - **Clean crate dependencies**: `calibr-view` must never depend on `calibr-ai`. Keep `calibr-app` at the leaf of the dependency graph.
 - **Analytical & fuzz gating**: Gate every geometry op, STEP round-trip, PTN threshold sweep, drawing projection, and FEA study on analytical benchmarks and property/fuzz tests.
+- **Student-gate tutorial loop**: Treat every tutorial trajectory as a product-truth test, never just media generation. Render and audit each tutorial frame-by-frame from a zero-prior learner's seat; fix every exposed GUI, UX, or kernel gap in product code (never fake steps or prompt workarounds) until zero broken steps remain, then escalate to a harder tutorial.
+- **Menu/tool vs execute separation**: Workspace tabs and modeling/simulation tools open their setup panel with explicit `Apply` or `Run` controls; only atomic ribbon controls (`Undo`, `Redo`, `Fit`, `Iso`, `Shading`, `Projection`, `Theme`) execute immediately.
 
 ## Public Repo Hygiene
 

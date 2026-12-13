@@ -54,6 +54,7 @@ fn resolve_axp_sim_target(
     tangent_u: Option<[f64; 3]>,
     point_mm: Option<[f64; 3]>,
     allow_all_bodies: bool,
+    allow_empty: bool,
 ) -> Result<SimTargetRegion, AppError> {
     if let Some(pos_mm) = point_mm {
         if !pos_mm.iter().all(|v| v.is_finite()) {
@@ -150,6 +151,9 @@ fn resolve_axp_sim_target(
             fid.index(),
             bid.0
         )]));
+    }
+    if allow_empty {
+        return Ok(SimTargetRegion::Faces(Vec::new()));
     }
     Err(AppError::Cli(
         "specify face_set, (body_id, face_index), or select a face".to_owned(),
@@ -2647,6 +2651,7 @@ impl StudioState {
                     *tangent_u,
                     None,
                     false,
+                    true,
                 )?;
                 self.sim_setup.reconcile_legacy_sync();
                 let id = self.sim_setup.next_support_id();
@@ -2800,6 +2805,7 @@ impl StudioState {
                     *tangent_u,
                     *point_mm,
                     is_body_load,
+                    true,
                 )?;
                 self.sim_setup.reconcile_legacy_sync();
                 let id = self.sim_setup.next_load_id();
@@ -2958,6 +2964,7 @@ impl StudioState {
                     *tangent_u,
                     *point_mm,
                     true,
+                    false,
                 )?;
                 if clear.unwrap_or(false) {
                     self.sim_setup.mesh_controls.clear();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use calibr::model::{Dimension, Unit};
-use calibr::sim::ElementOrder;
+use calibr::sim::{BearingProfile, ElementOrder, TorqueCoupling};
 use calibr::view::FeaPlotMode;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
@@ -20,8 +20,9 @@ use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadKind,
-    SimStudyKind, StudioState, ToolSetupKind, explode_axis_from_label, explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadItem,
+    SimLoadKind, SimStudyKind, SimSupportItem, SimSupportKind, SimTargetRegion, StudioState,
+    ToolSetupKind, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -657,6 +658,13 @@ pub fn Inspector() -> Element {
                             .iter()
                             .map(|study| SelectOption::new(study.label(), study.label()))
                             .collect();
+                        let support_kind_options: Vec<SelectOption> = SimSupportKind::ALL
+                            .iter()
+                            .map(|kind| {
+                                SelectOption::new(kind.label(), kind.label())
+                                    .with_semantic_id(format!("sim.support_kind.{}", kind.slug()))
+                            })
+                            .collect();
                         let load_kind_options: Vec<SelectOption> = SimLoadKind::ALL
                             .iter()
                             .map(|kind| {
@@ -664,6 +672,19 @@ pub fn Inspector() -> Element {
                                     .with_semantic_id(format!("sim.load_kind.{}", kind.slug()))
                             })
                             .collect();
+                        let load_target_options: Vec<SelectOption> = [
+                            ("Face(s)", "faces"),
+                            ("Circular Patch (ØD)", "circular"),
+                            ("Rect Patch (W×H)", "rect"),
+                            ("Point [x,y,z]", "point"),
+                            ("All Bodies", "all_bodies"),
+                        ]
+                        .into_iter()
+                        .map(|(label, slug)| {
+                            SelectOption::new(label, label)
+                                .with_semantic_id(format!("sim.load_target_kind.{slug}"))
+                        })
+                        .collect();
                         let load_dir_options: Vec<SelectOption> = SimLoadDirection::ALL
                             .iter()
                             .map(|dir| {
@@ -671,46 +692,97 @@ pub fn Inspector() -> Element {
                                     .with_semantic_id(format!("sim.load_direction.{}", dir.slug()))
                             })
                             .collect();
-                        let load_dir_enabled = matches!(
-                            sim_setup.load_kind,
-                            SimLoadKind::DistributedForce | SimLoadKind::PointForce
-                        );
-                        let load_mag_val = {
-                            let f = sim_setup.load_force_n;
-                            let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
-                            match sim_setup.load_kind {
-                                SimLoadKind::DistributedForce
-                                | SimLoadKind::PointForce
-                                | SimLoadKind::Bearing
-                                | SimLoadKind::RemoteForce => {
-                                    match sim_setup.load_direction {
-                                        SimLoadDirection::GlobalNegZ
-                                        | SimLoadDirection::GlobalPosZ => {
-                                            format!("{:.1}", f[2])
-                                        }
-                                        SimLoadDirection::GlobalNegX
-                                        | SimLoadDirection::GlobalPosX => {
-                                            format!("{:.1}", f[0])
-                                        }
-                                        SimLoadDirection::GlobalNegY
-                                        | SimLoadDirection::GlobalPosY => {
-                                            format!("{:.1}", f[1])
-                                        }
-                                        SimLoadDirection::NormalToFace
-                                        | SimLoadDirection::CustomVector => {
-                                            format!("{mag:.1}")
-                                        }
-                                    }
-                                }
-                                SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
-                                    format!("{:.2}", sim_setup.load_pressure_mpa)
-                                }
-                                SimLoadKind::Torque => format!("{:.1}", sim_setup.load_torque_nm),
-                                SimLoadKind::Gravity => "9.81".to_owned(),
-                                SimLoadKind::Centrifugal => "0.0".to_owned(),
-                            }
+                        let active_sup_idx = if sim_setup.supports.is_empty() {
+                            0
+                        } else {
+                            sim_setup
+                                .active_support_idx
+                                .min(sim_setup.supports.len() - 1)
                         };
-                        let load_mag_value = load_mag_val;
+                        let active_sup = sim_setup.supports.get(active_sup_idx).cloned();
+                        let active_sup_kind = active_sup
+                            .as_ref()
+                            .map_or(SimSupportKind::Fixed, |s| s.kind);
+                        let active_sup_face = active_sup
+                            .as_ref()
+                            .map_or_else(|| sim_setup.fixed_set.clone(), |s| s.target.primary_label());
+
+                        let active_ld_idx = if sim_setup.loads.is_empty() {
+                            0
+                        } else {
+                            sim_setup.active_load_idx.min(sim_setup.loads.len() - 1)
+                        };
+                        let active_ld = sim_setup.loads.get(active_ld_idx).cloned();
+                        let active_ld_kind =
+                            active_ld.as_ref().map_or(sim_setup.load_kind, |l| l.kind);
+                        let active_ld_dir = active_ld
+                            .as_ref()
+                            .map_or(sim_setup.load_direction, |l| l.direction);
+                        let active_ld_force = active_ld
+                            .as_ref()
+                            .map_or(sim_setup.load_force_n, |l| l.force_n);
+                        let active_ld_press = active_ld
+                            .as_ref()
+                            .map_or(sim_setup.load_pressure_mpa, |l| l.pressure_mpa);
+                        let active_ld_torque = active_ld
+                            .as_ref()
+                            .map_or(sim_setup.load_torque_nm, |l| l.torque_nm);
+                        let active_ld_target = active_ld.as_ref().map_or_else(
+                            || SimTargetRegion::Faces(if sim_setup.load_set.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![sim_setup.load_set.clone()]
+                            }),
+                            |l| l.target.clone(),
+                        );
+                        let active_ld_face = active_ld_target.primary_label();
+                        let active_ld_target_label = sim_target_kind_label(&active_ld_target);
+                        let show_load_collector = matches!(
+                            active_ld_target,
+                            SimTargetRegion::Faces(_)
+                                | SimTargetRegion::CircularPatch { .. }
+                                | SimTargetRegion::RectPatch { .. }
+                        );
+                        let load_dir_enabled = matches!(
+                            active_ld_kind,
+                            SimLoadKind::DistributedForce
+                                | SimLoadKind::PointForce
+                                | SimLoadKind::RemoteForce
+                        );
+                        let load_mag_value = format_active_load_magnitude(
+                            active_ld_kind,
+                            active_ld_dir,
+                            active_ld_force,
+                            active_ld_press,
+                            active_ld_torque,
+                            active_ld.as_ref(),
+                        );
+                        let auto_patch_count = sim_setup
+                            .supports
+                            .iter()
+                            .filter(|s| {
+                                s.enabled
+                                    && matches!(
+                                        s.target,
+                                        SimTargetRegion::CircularPatch { .. }
+                                            | SimTargetRegion::RectPatch { .. }
+                                    )
+                            })
+                            .count()
+                            + sim_setup
+                                .loads
+                                .iter()
+                                .filter(|l| {
+                                    l.enabled
+                                        && matches!(
+                                            l.target,
+                                            SimTargetRegion::CircularPatch { .. }
+                                                | SimTargetRegion::RectPatch { .. }
+                                        )
+                                })
+                                .count();
+                        let total_mesh_ctrl_count =
+                            auto_patch_count + sim_setup.mesh_controls.len();
                         let (iso_unit_label, iso_dim, iso_unit) = match sim_setup.plot_mode {
                             FeaPlotMode::VonMises | FeaPlotMode::PrincipalMax => {
                                 ("MPa", Some(Dimension::PRESSURE), Unit::MegaPascal)
@@ -935,6 +1007,144 @@ pub fn Inspector() -> Element {
                                     }
                                 },
                             }
+                            div { class: "sim-section-head",
+                                span { "Supports" }
+                                button {
+                                    id: "sim.support.add",
+                                    "data-semantic-id": "sim.support.add",
+                                    class: "sim-mini-btn",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.support.add",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(&StudioAction::SimAddSupport {
+                                            kind: Some("fixed".to_owned()),
+                                            face_set: None,
+                                            body_id: None,
+                                            face_index: None,
+                                            name: None,
+                                            patch_kind: None,
+                                            center_mm: None,
+                                            diameter_mm: None,
+                                            width_mm: None,
+                                            height_mm: None,
+                                            tangent_u: None,
+                                            normal: None,
+                                            radial_fixed: None,
+                                            axial_fixed: None,
+                                            tangential_fixed: None,
+                                            axis_origin_mm: None,
+                                            axis_dir: None,
+                                            fix_xyz: None,
+                                            disp_mm: None,
+                                            k_n_n_mm3: None,
+                                            k_t_n_mm3: None,
+                                        });
+                                        app.active_sim_collector = Some(SimCollectorTarget::Fixed);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "+ Add Support"
+                                }
+                            }
+                            if !sim_setup.supports.is_empty() {
+                                div { class: "sim-item-list",
+                                    for (idx, sup) in sim_setup.supports.iter().enumerate() {
+                                        {
+                                            let row_id = format!("sim.support.item.{idx}");
+                                            let row_id_mount = row_id.clone();
+                                            let row_id_attr = row_id.clone();
+                                            let rem_id = format!("sim.support.remove.{idx}");
+                                            let rem_id_mount = rem_id.clone();
+                                            let rem_id_attr = rem_id.clone();
+                                            let tgt_lbl = sup.target.primary_label();
+                                            let summary = if tgt_lbl.is_empty() {
+                                                format!("{}. {} (pick face)", idx + 1, sup.kind.label())
+                                            } else {
+                                                format!("{}. {} · {tgt_lbl}", idx + 1, sup.kind.label())
+                                            };
+                                            rsx! {
+                                                div {
+                                                    key: "sup-row-{sup.id}",
+                                                    id: "{row_id}",
+                                                    "data-semantic-id": "{row_id_attr}",
+                                                    class: if idx == active_sup_idx {
+                                                        "sim-list-row active"
+                                                    } else {
+                                                        "sim-list-row"
+                                                    },
+                                                    onmounted: move |evt| {
+                                                        register_mounted_node(
+                                                            mounted_nodes,
+                                                            state,
+                                                            row_id_mount.clone(),
+                                                            evt.data(),
+                                                        );
+                                                    },
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        let _ = app.dispatch_human_action(
+                                                            &StudioAction::SimSelectSupport { index: idx },
+                                                        );
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    span { class: "sim-list-row-label", "{summary}" }
+                                                    button {
+                                                        id: "{rem_id}",
+                                                        "data-semantic-id": "{rem_id_attr}",
+                                                        class: "collector-chip-remove",
+                                                        title: "Remove Support",
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                rem_id_mount.clone(),
+                                                                evt.data(),
+                                                            );
+                                                        },
+                                                        onclick: move |evt| {
+                                                            evt.stop_propagation();
+                                                            let mut app = state.write();
+                                                            let _ = app.dispatch_human_action(
+                                                                &StudioAction::SimRemoveSupport {
+                                                                    index: Some(idx),
+                                                                    id: None,
+                                                                },
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "×"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            PopoverSelect {
+                                id: "sim.support.kind".to_owned(),
+                                label: "Support Type".to_owned(),
+                                options: support_kind_options,
+                                selected: active_sup_kind.label().to_owned(),
+                                compact: true,
+                                preferred_width: Some(220.0),
+                                on_select: move |label: String| {
+                                    if let Some(kind) = SimSupportKind::ALL
+                                        .into_iter()
+                                        .find(|k| k.label() == label)
+                                    {
+                                        let mut app = state.write();
+                                        let item = ensure_active_support_mut(&mut app);
+                                        item.kind = kind;
+                                        commit_sim_item_edit(&mut app, &bridge);
+                                    }
+                                },
+                            }
                             div {
                                 id: "sim.fixed_set",
                                 "data-semantic-id": "sim.fixed_set",
@@ -959,28 +1169,40 @@ pub fn Inspector() -> Element {
                                         app.active_sim_collector = Some(SimCollectorTarget::Fixed);
                                         app.toast = Some((
                                             false,
-                                            "Click a 3D face in the viewport to assign Fixed Support"
+                                            "Click a 3D face in the viewport to assign Support"
                                                 .to_string(),
                                         ));
                                     }
                                 },
                                 span { class: "field-label", "Fixed Set" }
                                 div { class: "collector-chips",
-                                    if sim_setup.fixed_set.trim().is_empty() {
+                                    if active_sup_face.trim().is_empty() {
                                         span {
                                             class: "collector-placeholder",
                                             "Click face in viewport..."
                                         }
                                     } else {
                                         span { class: "collector-chip",
-                                            span { "{sim_setup.fixed_set}" }
+                                            span { "{active_sup_face}" }
                                             button {
                                                 class: "collector-chip-remove",
-                                                title: "Clear Fixed Support",
+                                                title: "Clear Support Target",
                                                 onclick: move |evt| {
                                                     evt.stop_propagation();
                                                     let mut app = state.write();
-                                                    app.sim_setup.fixed_set.clear();
+                                                    app.sim_setup.reconcile_legacy_sync();
+                                                    if app.sim_setup.supports.is_empty() {
+                                                        app.sim_setup.fixed_set.clear();
+                                                    } else {
+                                                        let idx = app
+                                                            .sim_setup
+                                                            .active_support_idx
+                                                            .min(app.sim_setup.supports.len() - 1);
+                                                        app.sim_setup.supports[idx]
+                                                            .target
+                                                            .set_primary_face(String::new());
+                                                        app.sim_setup.sync_items_to_legacy();
+                                                    }
                                                     app.update_sim_overlay_arrows();
                                                     app.bump_sketch_revision();
                                                     sync_bridge(&bridge.read(), &app);
@@ -991,57 +1213,249 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                             }
-                            div {
-                                id: "sim.load_set",
-                                "data-semantic-id": "sim.load_set",
-                                class: if active_sim_collector == Some(SimCollectorTarget::Load) {
-                                    "collector-row active"
-                                } else {
-                                    "collector-row"
-                                },
-                                onmounted: move |evt| {
-                                    register_mounted_node(
-                                        mounted_nodes,
-                                        state,
-                                        "sim.load_set",
-                                        evt.data(),
-                                    );
-                                },
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    if app.active_sim_collector == Some(SimCollectorTarget::Load) {
-                                        app.active_sim_collector = None;
-                                    } else {
-                                        app.active_sim_collector = Some(SimCollectorTarget::Load);
-                                        app.toast = Some((
-                                            false,
-                                            "Click a 3D face in the viewport to assign Structural Load"
-                                                .to_string(),
-                                        ));
-                                    }
-                                },
-                                span { class: "field-label", "Load Set" }
-                                div { class: "collector-chips",
-                                    if sim_setup.load_set.trim().is_empty() {
-                                        span {
-                                            class: "collector-placeholder",
-                                            "Click face in viewport..."
+                            if let Some(ref sup) = active_sup {
+                                match sup.kind {
+                                    SimSupportKind::Pin => rsx! {
+                                        div { class: "checkbox-group",
+                                            for (dof_idx, dof_lbl, checked) in [
+                                                (0_usize, "Radial", sup.radial_fixed),
+                                                (1_usize, "Axial", sup.axial_fixed),
+                                                (2_usize, "Tangential", sup.tangential_fixed),
+                                            ] {
+                                                button {
+                                                    key: "pin-dof-{active_sup_idx}-{dof_idx}",
+                                                    class: "checkbox-row",
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        let item = ensure_active_support_mut(&mut app);
+                                                        match dof_idx {
+                                                            0 => item.radial_fixed = !item.radial_fixed,
+                                                            1 => item.axial_fixed = !item.axial_fixed,
+                                                            _ => item.tangential_fixed = !item.tangential_fixed,
+                                                        }
+                                                        commit_sim_item_edit(&mut app, &bridge);
+                                                    },
+                                                    span {
+                                                        class: if checked { "checkbox-box checked" } else { "checkbox-box" },
+                                                        if checked { "✓" }
+                                                    }
+                                                    span { class: "checkbox-label", "{dof_lbl}" }
+                                                }
+                                            }
                                         }
-                                    } else {
-                                        span { class: "collector-chip",
-                                            span { "{sim_setup.load_set}" }
-                                            button {
-                                                class: "collector-chip-remove",
-                                                title: "Clear Load Set",
-                                                onclick: move |evt| {
-                                                    evt.stop_propagation();
+                                    },
+                                    SimSupportKind::PrescribedDisplacement => rsx! {
+                                        div { class: "checkbox-group",
+                                            for (axis_i, axis_lbl) in [(0_usize, "Fix X"), (1_usize, "Fix Y"), (2_usize, "Fix Z")] {
+                                                {
+                                                    let checked = sup.fix_xyz[axis_i];
+                                                    rsx! {
+                                                        button {
+                                                            key: "pdisp-fix-{active_sup_idx}-{axis_i}",
+                                                            class: "checkbox-row",
+                                                            onclick: move |_| {
+                                                                let mut app = state.write();
+                                                                let item = ensure_active_support_mut(&mut app);
+                                                                item.fix_xyz[axis_i] = !item.fix_xyz[axis_i];
+                                                                commit_sim_item_edit(&mut app, &bridge);
+                                                            },
+                                                            span {
+                                                                class: if checked { "checkbox-box checked" } else { "checkbox-box" },
+                                                                if checked { "✓" }
+                                                            }
+                                                            span { class: "checkbox-label", "{axis_lbl}" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for (axis_i, axis_lbl) in [(0_usize, "dx"), (1_usize, "dy"), (2_usize, "dz")] {
+                                            UnitExprInput {
+                                                key: "pdisp-val-{active_sup_idx}-{axis_i}",
+                                                label: axis_lbl.to_owned(),
+                                                value: format!("{:.3}", sup.disp_mm[axis_i]),
+                                                unit: "mm".to_owned(),
+                                                on_input: move |raw: String| {
                                                     let mut app = state.write();
-                                                    app.sim_setup.load_set.clear();
-                                                    app.update_sim_overlay_arrows();
-                                                    app.bump_sketch_revision();
-                                                    sync_bridge(&bridge.read(), &app);
+                                                    if let Ok(v) = app.eval_inline_expr(
+                                                        &raw,
+                                                        Some(Dimension::LENGTH),
+                                                        Unit::Mm,
+                                                    ) {
+                                                        let item = ensure_active_support_mut(&mut app);
+                                                        item.disp_mm[axis_i] = v;
+                                                        commit_sim_item_edit(&mut app, &bridge);
+                                                    }
                                                 },
-                                                "×"
+                                            }
+                                        }
+                                    },
+                                    SimSupportKind::ElasticWinkler => rsx! {
+                                        UnitExprInput {
+                                            key: "winkler-kn-{active_sup_idx}",
+                                            label: "k_n".to_owned(),
+                                            value: format!("{:.2}", sup.k_n_n_mm3),
+                                            unit: "N/mm³".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::DIMENSIONLESS),
+                                                    Unit::Dimensionless,
+                                                ) && v >= 0.0
+                                                {
+                                                    let item = ensure_active_support_mut(&mut app);
+                                                    item.k_n_n_mm3 = v;
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                        UnitExprInput {
+                                            label: "k_t".to_owned(),
+                                            value: format!("{:.2}", sup.k_t_n_mm3),
+                                            unit: "N/mm³".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::DIMENSIONLESS),
+                                                    Unit::Dimensionless,
+                                                ) && v >= 0.0
+                                                {
+                                                    let item = ensure_active_support_mut(&mut app);
+                                                    item.k_t_n_mm3 = v;
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                    },
+                                    _ => rsx! {},
+                                }
+                            }
+                            div { class: "sim-section-head",
+                                span { "Loads" }
+                                button {
+                                    id: "sim.load.add",
+                                    "data-semantic-id": "sim.load.add",
+                                    class: "sim-mini-btn",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.load.add",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(&StudioAction::SimAddLoad {
+                                            kind: Some("distributed_force".to_owned()),
+                                            face_set: None,
+                                            body_id: None,
+                                            face_index: None,
+                                            name: None,
+                                            patch_kind: None,
+                                            center_mm: None,
+                                            diameter_mm: None,
+                                            width_mm: None,
+                                            height_mm: None,
+                                            tangent_u: None,
+                                            point_mm: None,
+                                            force_n: Some([0.0, 0.0, -1000.0]),
+                                            pressure_mpa: None,
+                                            torque_nm: None,
+                                            ref_point_mm: None,
+                                            axis_dir: None,
+                                            moment_nm: None,
+                                            gravity_m_s2: None,
+                                            fluid_density_kg_m3: None,
+                                            compressive_only: None,
+                                            bearing_load_dir: None,
+                                            bearing_total_force_n: None,
+                                            omega_rad_s: None,
+                                            alpha_rad_s2: None,
+                                            coupling: None,
+                                        });
+                                        app.active_sim_collector = Some(SimCollectorTarget::Load);
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "+ Add Load"
+                                }
+                            }
+                            if !sim_setup.loads.is_empty() {
+                                div { class: "sim-item-list",
+                                    for (idx, load) in sim_setup.loads.iter().enumerate() {
+                                        {
+                                            let row_id = format!("sim.load.item.{idx}");
+                                            let row_id_mount = row_id.clone();
+                                            let row_id_attr = row_id.clone();
+                                            let rem_id = format!("sim.load.remove.{idx}");
+                                            let rem_id_mount = rem_id.clone();
+                                            let rem_id_attr = rem_id.clone();
+                                            let tgt_lbl = load.target.primary_label();
+                                            let mag_lbl = format_load_item_summary(load);
+                                            let summary = if tgt_lbl.is_empty() {
+                                                format!("{}. {} · {mag_lbl}", idx + 1, load.kind.callout_tag())
+                                            } else {
+                                                format!(
+                                                    "{}. {} · {mag_lbl} @ {tgt_lbl}",
+                                                    idx + 1,
+                                                    load.kind.callout_tag()
+                                                )
+                                            };
+                                            rsx! {
+                                                div {
+                                                    key: "load-row-{load.id}",
+                                                    id: "{row_id}",
+                                                    "data-semantic-id": "{row_id_attr}",
+                                                    class: if idx == active_ld_idx {
+                                                        "sim-list-row active"
+                                                    } else {
+                                                        "sim-list-row"
+                                                    },
+                                                    onmounted: move |evt| {
+                                                        register_mounted_node(
+                                                            mounted_nodes,
+                                                            state,
+                                                            row_id_mount.clone(),
+                                                            evt.data(),
+                                                        );
+                                                    },
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        let _ = app.dispatch_human_action(
+                                                            &StudioAction::SimSelectLoad { index: idx },
+                                                        );
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    span { class: "sim-list-row-label", "{summary}" }
+                                                    button {
+                                                        id: "{rem_id}",
+                                                        "data-semantic-id": "{rem_id_attr}",
+                                                        class: "collector-chip-remove",
+                                                        title: "Remove Load",
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                rem_id_mount.clone(),
+                                                                evt.data(),
+                                                            );
+                                                        },
+                                                        onclick: move |evt| {
+                                                            evt.stop_propagation();
+                                                            let mut app = state.write();
+                                                            let _ = app.dispatch_human_action(
+                                                                &StudioAction::SimRemoveLoad {
+                                                                    index: Some(idx),
+                                                                    id: None,
+                                                                },
+                                                            );
+                                                            sync_bridge(&bridge.read(), &app);
+                                                        },
+                                                        "×"
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1051,7 +1465,7 @@ pub fn Inspector() -> Element {
                                 id: "sim.load_kind".to_owned(),
                                 label: "Load Type".to_owned(),
                                 options: load_kind_options,
-                                selected: sim_setup.load_kind.label().to_owned(),
+                                selected: active_ld_kind.label().to_owned(),
                                 compact: true,
                                 preferred_width: Some(220.0),
                                 on_select: move |label: String| {
@@ -1060,19 +1474,306 @@ pub fn Inspector() -> Element {
                                         .find(|k| k.label() == label)
                                     {
                                         let mut app = state.write();
-                                        app.sim_setup.load_kind = kind;
-                                        app.update_sim_overlay_arrows();
-                                        app.bump_sketch_revision();
-                                        sync_bridge(&bridge.read(), &app);
+                                        let item = ensure_active_load_mut(&mut app);
+                                        item.kind = kind;
+                                        if matches!(kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
+                                            item.target = SimTargetRegion::AllBodies;
+                                        }
+                                        commit_sim_item_edit(&mut app, &bridge);
                                     }
                                 },
+                            }
+                            PopoverSelect {
+                                id: "sim.load_target_kind".to_owned(),
+                                label: "Target Region".to_owned(),
+                                options: load_target_options,
+                                selected: active_ld_target_label.to_owned(),
+                                compact: true,
+                                preferred_width: Some(220.0),
+                                on_select: move |label: String| {
+                                    let mut app = state.write();
+                                    let (fallback_face, default_center) =
+                                        default_load_face_and_center(&app);
+                                    let item = ensure_active_load_mut(&mut app);
+                                    let cur_face = item.target.primary_label();
+                                    let host_face = if cur_face.trim().is_empty()
+                                        || cur_face == "All Bodies"
+                                        || cur_face.starts_with("Point (")
+                                    {
+                                        fallback_face
+                                    } else {
+                                        cur_face
+                                    };
+                                    item.target = match label.as_str() {
+                                        "Circular Patch (ØD)" => SimTargetRegion::CircularPatch {
+                                            face: host_face,
+                                            center_mm: default_center,
+                                            diameter_mm: 10.0,
+                                        },
+                                        "Rect Patch (W×H)" => SimTargetRegion::RectPatch {
+                                            face: host_face,
+                                            center_mm: default_center,
+                                            width_mm: 12.0,
+                                            height_mm: 8.0,
+                                            tangent_u: [1.0, 0.0, 0.0],
+                                        },
+                                        "Point [x,y,z]" => SimTargetRegion::Point {
+                                            pos_mm: default_center,
+                                        },
+                                        "All Bodies" => SimTargetRegion::AllBodies,
+                                        _ => SimTargetRegion::Faces(if host_face.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            vec![host_face]
+                                        }),
+                                    };
+                                    commit_sim_item_edit(&mut app, &bridge);
+                                },
+                            }
+                            if show_load_collector {
+                                div {
+                                    id: "sim.load_set",
+                                    "data-semantic-id": "sim.load_set",
+                                    class: if active_sim_collector == Some(SimCollectorTarget::Load) {
+                                        "collector-row active"
+                                    } else {
+                                        "collector-row"
+                                    },
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.load_set",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if app.active_sim_collector == Some(SimCollectorTarget::Load) {
+                                            app.active_sim_collector = None;
+                                        } else {
+                                            app.active_sim_collector = Some(SimCollectorTarget::Load);
+                                            app.toast = Some((
+                                                false,
+                                                "Click a 3D face in the viewport to assign Structural Load"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                    },
+                                    span { class: "field-label", "Load Set" }
+                                    div { class: "collector-chips",
+                                        if active_ld_face.trim().is_empty() {
+                                            span {
+                                                class: "collector-placeholder",
+                                                "Click face in viewport..."
+                                            }
+                                        } else {
+                                            span { class: "collector-chip",
+                                                span { "{active_ld_face}" }
+                                                button {
+                                                    class: "collector-chip-remove",
+                                                    title: "Clear Load Target",
+                                                    onclick: move |evt| {
+                                                        evt.stop_propagation();
+                                                        let mut app = state.write();
+                                                        app.sim_setup.reconcile_legacy_sync();
+                                                        if app.sim_setup.loads.is_empty() {
+                                                            app.sim_setup.load_set.clear();
+                                                        } else {
+                                                            let idx = app
+                                                                .sim_setup
+                                                                .active_load_idx
+                                                                .min(app.sim_setup.loads.len() - 1);
+                                                            app.sim_setup.loads[idx]
+                                                                .target
+                                                                .set_primary_face(String::new());
+                                                            app.sim_setup.sync_items_to_legacy();
+                                                        }
+                                                        app.update_sim_overlay_arrows();
+                                                        app.bump_sketch_revision();
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "×"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            match &active_ld_target {
+                                SimTargetRegion::CircularPatch {
+                                    center_mm,
+                                    diameter_mm,
+                                    ..
+                                } => rsx! {
+                                    UnitExprInput {
+                                        key: "patch-diam-{active_ld_idx}",
+                                        label: "Patch ØD".to_owned(),
+                                        value: format!("{diameter_mm:.1}"),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |raw: String| {
+                                            let mut app = state.write();
+                                            if let Ok(v) = app.eval_inline_expr(
+                                                &raw,
+                                                Some(Dimension::LENGTH),
+                                                Unit::Mm,
+                                            ) && v > 0.0
+                                            {
+                                                let item = ensure_active_load_mut(&mut app);
+                                                if let SimTargetRegion::CircularPatch {
+                                                    ref mut diameter_mm,
+                                                    ..
+                                                } = item.target
+                                                {
+                                                    *diameter_mm = v;
+                                                }
+                                                commit_sim_item_edit(&mut app, &bridge);
+                                            }
+                                        },
+                                    }
+                                    for (c_idx, c_lbl) in [(0_usize, "Center X"), (1_usize, "Center Y"), (2_usize, "Center Z")] {
+                                        UnitExprInput {
+                                            key: "patch-c-{active_ld_idx}-{c_idx}",
+                                            label: c_lbl.to_owned(),
+                                            value: format!("{:.1}", center_mm[c_idx]),
+                                            unit: "mm".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::LENGTH),
+                                                    Unit::Mm,
+                                                ) {
+                                                    let item = ensure_active_load_mut(&mut app);
+                                                    if let SimTargetRegion::CircularPatch {
+                                                        ref mut center_mm,
+                                                        ..
+                                                    } = item.target
+                                                    {
+                                                        center_mm[c_idx] = v;
+                                                    }
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                    }
+                                },
+                                SimTargetRegion::RectPatch {
+                                    center_mm,
+                                    width_mm,
+                                    height_mm,
+                                    ..
+                                } => rsx! {
+                                    UnitExprInput {
+                                        key: "rpatch-w-{active_ld_idx}",
+                                        label: "Width W".to_owned(),
+                                        value: format!("{width_mm:.1}"),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |raw: String| {
+                                            let mut app = state.write();
+                                            if let Ok(v) = app.eval_inline_expr(
+                                                &raw,
+                                                Some(Dimension::LENGTH),
+                                                Unit::Mm,
+                                            ) && v > 0.0
+                                            {
+                                                let item = ensure_active_load_mut(&mut app);
+                                                if let SimTargetRegion::RectPatch {
+                                                    ref mut width_mm,
+                                                    ..
+                                                } = item.target
+                                                {
+                                                    *width_mm = v;
+                                                }
+                                                commit_sim_item_edit(&mut app, &bridge);
+                                            }
+                                        },
+                                    }
+                                    UnitExprInput {
+                                        label: "Height H".to_owned(),
+                                        value: format!("{height_mm:.1}"),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |raw: String| {
+                                            let mut app = state.write();
+                                            if let Ok(v) = app.eval_inline_expr(
+                                                &raw,
+                                                Some(Dimension::LENGTH),
+                                                Unit::Mm,
+                                            ) && v > 0.0
+                                            {
+                                                let item = ensure_active_load_mut(&mut app);
+                                                if let SimTargetRegion::RectPatch {
+                                                    ref mut height_mm,
+                                                    ..
+                                                } = item.target
+                                                {
+                                                    *height_mm = v;
+                                                }
+                                                commit_sim_item_edit(&mut app, &bridge);
+                                            }
+                                        },
+                                    }
+                                    for (c_idx, c_lbl) in [(0_usize, "Center X"), (1_usize, "Center Y"), (2_usize, "Center Z")] {
+                                        UnitExprInput {
+                                            key: "rpatch-c-{active_ld_idx}-{c_idx}",
+                                            label: c_lbl.to_owned(),
+                                            value: format!("{:.1}", center_mm[c_idx]),
+                                            unit: "mm".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::LENGTH),
+                                                    Unit::Mm,
+                                                ) {
+                                                    let item = ensure_active_load_mut(&mut app);
+                                                    if let SimTargetRegion::RectPatch {
+                                                        ref mut center_mm,
+                                                        ..
+                                                    } = item.target
+                                                    {
+                                                        center_mm[c_idx] = v;
+                                                    }
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                    }
+                                },
+                                SimTargetRegion::Point { pos_mm } => rsx! {
+                                    for (c_idx, c_lbl) in [(0_usize, "Point X"), (1_usize, "Point Y"), (2_usize, "Point Z")] {
+                                        UnitExprInput {
+                                            key: "pt-pos-{active_ld_idx}-{c_idx}",
+                                            label: c_lbl.to_owned(),
+                                            value: format!("{:.1}", pos_mm[c_idx]),
+                                            unit: "mm".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::LENGTH),
+                                                    Unit::Mm,
+                                                ) {
+                                                    let item = ensure_active_load_mut(&mut app);
+                                                    if let SimTargetRegion::Point { ref mut pos_mm } =
+                                                        item.target
+                                                    {
+                                                        pos_mm[c_idx] = v;
+                                                    }
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                    }
+                                },
+                                _ => rsx! {},
                             }
                             PopoverSelect {
                                 id: "sim.load_direction".to_owned(),
                                 label: "Direction".to_owned(),
                                 options: load_dir_options,
                                 selected: if load_dir_enabled {
-                                    sim_setup.load_direction.label().to_owned()
+                                    active_ld_dir.label().to_owned()
                                 } else {
                                     SimLoadDirection::NormalToFace.label().to_owned()
                                 },
@@ -1085,27 +1786,24 @@ pub fn Inspector() -> Element {
                                         .find(|d| d.label() == label)
                                     {
                                         let mut app = state.write();
-                                        let f = app.sim_setup.load_force_n;
+                                        let item = ensure_active_load_mut(&mut app);
+                                        let f = item.force_n;
                                         let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
                                             .sqrt()
                                             .max(1.0);
-                                        app.sim_setup.load_direction = dir;
+                                        item.direction = dir;
                                         if let Some(u) = dir.cardinal_unit() {
-                                            app.sim_setup.load_force_n =
-                                                [u[0] * mag, u[1] * mag, u[2] * mag];
+                                            item.force_n = [u[0] * mag, u[1] * mag, u[2] * mag];
                                         }
-                                        app.update_sim_overlay_arrows();
-                                        app.bump_sketch_revision();
-                                        sync_bridge(&bridge.read(), &app);
+                                        commit_sim_item_edit(&mut app, &bridge);
                                     }
                                 },
                             }
-                            if load_dir_enabled
-                                && sim_setup.load_direction == SimLoadDirection::CustomVector
-                            {
+                            if load_dir_enabled && active_ld_dir == SimLoadDirection::CustomVector {
                                 UnitExprInput {
+                                    key: "load-fx-{active_ld_idx}",
                                     label: "Fx".to_owned(),
-                                    value: format!("{:.1}", sim_setup.load_force_n[0]),
+                                    value: format!("{:.1}", active_ld_force[0]),
                                     unit: "N".to_owned(),
                                     on_input: move |raw: String| {
                                         let mut app = state.write();
@@ -1114,16 +1812,15 @@ pub fn Inspector() -> Element {
                                             Some(Dimension::FORCE),
                                             Unit::Newton,
                                         ) {
-                                            app.sim_setup.load_force_n[0] = v;
-                                            app.update_sim_overlay_arrows();
-                                            app.bump_sketch_revision();
-                                            sync_bridge(&bridge.read(), &app);
+                                            let item = ensure_active_load_mut(&mut app);
+                                            item.force_n[0] = v;
+                                            commit_sim_item_edit(&mut app, &bridge);
                                         }
                                     },
                                 }
                                 UnitExprInput {
                                     label: "Fy".to_owned(),
-                                    value: format!("{:.1}", sim_setup.load_force_n[1]),
+                                    value: format!("{:.1}", active_ld_force[1]),
                                     unit: "N".to_owned(),
                                     on_input: move |raw: String| {
                                         let mut app = state.write();
@@ -1132,16 +1829,16 @@ pub fn Inspector() -> Element {
                                             Some(Dimension::FORCE),
                                             Unit::Newton,
                                         ) {
-                                            app.sim_setup.load_force_n[1] = v;
-                                            app.update_sim_overlay_arrows();
-                                            app.bump_sketch_revision();
-                                            sync_bridge(&bridge.read(), &app);
+                                            let item = ensure_active_load_mut(&mut app);
+                                            item.force_n[1] = v;
+                                            commit_sim_item_edit(&mut app, &bridge);
                                         }
                                     },
                                 }
                                 UnitExprInput {
+                                    id: Some("sim.force_fz".to_owned()),
                                     label: "Fz".to_owned(),
-                                    value: format!("{:.1}", sim_setup.load_force_n[2]),
+                                    value: format!("{:.1}", active_ld_force[2]),
                                     unit: "N".to_owned(),
                                     on_input: move |raw: String| {
                                         let mut app = state.write();
@@ -1150,108 +1847,36 @@ pub fn Inspector() -> Element {
                                             Some(Dimension::FORCE),
                                             Unit::Newton,
                                         ) {
-                                            app.sim_setup.load_force_n[2] = v;
-                                            app.update_sim_overlay_arrows();
-                                            app.bump_sketch_revision();
-                                            sync_bridge(&bridge.read(), &app);
+                                            let item = ensure_active_load_mut(&mut app);
+                                            item.force_n[2] = v;
+                                            commit_sim_item_edit(&mut app, &bridge);
                                         }
                                     },
                                 }
                             } else {
                             UnitExprInput {
                                 id: Some("sim.force_fz".to_owned()),
-                                label: sim_setup.load_kind.field_label().to_owned(),
+                                key: "load-mag-{active_ld_idx}",
+                                label: active_ld_kind.field_label().to_owned(),
                                 value: load_mag_value,
-                                unit: sim_setup.load_kind.unit_label().to_owned(),
+                                unit: active_ld_kind.unit_label().to_owned(),
                                 on_input: move |raw: String| {
                                     let mut app = state.write();
-                                    let (dim, unit) = match app.sim_setup.load_kind {
-                                        SimLoadKind::DistributedForce
-                                        | SimLoadKind::PointForce
-                                        | SimLoadKind::Bearing
-                                        | SimLoadKind::RemoteForce => {
-                                            (Some(Dimension::FORCE), Unit::Newton)
-                                        }
-                                        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
-                                            (Some(Dimension::PRESSURE), Unit::MegaPascal)
-                                        }
-                                        SimLoadKind::Torque
-                                        | SimLoadKind::Gravity
-                                        | SimLoadKind::Centrifugal => {
-                                            (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
-                                        }
-                                    };
+                                    let (dim, unit) = sim_load_mag_dim_unit(active_ld_kind);
                                     if let Ok(v) = app.eval_inline_expr(&raw, dim, unit) {
-                                        match app.sim_setup.load_kind {
-                                            SimLoadKind::DistributedForce
-                                            | SimLoadKind::PointForce
-                                            | SimLoadKind::Bearing
-                                            | SimLoadKind::RemoteForce => {
-                                                let dir = app.sim_setup.load_direction;
-                                                apply_directed_load_magnitude(
-                                                    &mut app.sim_setup.load_force_n,
-                                                    dir,
-                                                    v,
-                                                );
-                                            }
-                                            SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
-                                                app.sim_setup.load_pressure_mpa = v;
-                                            }
-                                            SimLoadKind::Torque => {
-                                                app.sim_setup.load_torque_nm = v;
-                                            }
-                                            SimLoadKind::Gravity | SimLoadKind::Centrifugal => {}
-                                        }
-                                        app.sim_setup.sync_legacy_to_items();
-                                        app.update_sim_overlay_arrows();
-                                        app.bump_sketch_revision();
-                                        sync_bridge(&bridge.read(), &app);
+                                        let item = ensure_active_load_mut(&mut app);
+                                        apply_active_load_scalar(item, v);
+                                        commit_sim_item_edit(&mut app, &bridge);
                                     }
                                 },
                                 on_commit: move |raw: String| {
                                     let mut app = state.write();
-                                    let (dim, unit) = match app.sim_setup.load_kind {
-                                        SimLoadKind::DistributedForce
-                                        | SimLoadKind::PointForce
-                                        | SimLoadKind::Bearing
-                                        | SimLoadKind::RemoteForce => {
-                                            (Some(Dimension::FORCE), Unit::Newton)
-                                        }
-                                        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
-                                            (Some(Dimension::PRESSURE), Unit::MegaPascal)
-                                        }
-                                        SimLoadKind::Torque
-                                        | SimLoadKind::Gravity
-                                        | SimLoadKind::Centrifugal => {
-                                            (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
-                                        }
-                                    };
+                                    let (dim, unit) = sim_load_mag_dim_unit(active_ld_kind);
                                     match app.eval_inline_expr(&raw, dim, unit) {
                                         Ok(v) => {
-                                            match app.sim_setup.load_kind {
-                                                SimLoadKind::DistributedForce
-                                                | SimLoadKind::PointForce
-                                                | SimLoadKind::Bearing
-                                                | SimLoadKind::RemoteForce => {
-                                                    let dir = app.sim_setup.load_direction;
-                                                    apply_directed_load_magnitude(
-                                                        &mut app.sim_setup.load_force_n,
-                                                        dir,
-                                                        v,
-                                                    );
-                                                }
-                                                SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
-                                                    app.sim_setup.load_pressure_mpa = v;
-                                                }
-                                                SimLoadKind::Torque => {
-                                                    app.sim_setup.load_torque_nm = v;
-                                                }
-                                                SimLoadKind::Gravity | SimLoadKind::Centrifugal => {}
-                                            }
-                                            app.sim_setup.sync_legacy_to_items();
-                                            app.update_sim_overlay_arrows();
-                                            app.bump_sketch_revision();
-                                            sync_bridge(&bridge.read(), &app);
+                                            let item = ensure_active_load_mut(&mut app);
+                                            apply_active_load_scalar(item, v);
+                                            commit_sim_item_edit(&mut app, &bridge);
                                         }
                                         Err(err) => {
                                             app.toast = Some((true, format!("{err}")));
@@ -1259,6 +1884,184 @@ pub fn Inspector() -> Element {
                                     }
                                 },
                             }
+                            }
+                            if let Some(ref ld) = active_ld {
+                                match ld.kind {
+                                    SimLoadKind::Hydrostatic => rsx! {
+                                        UnitExprInput {
+                                            key: "hydro-rho-{active_ld_idx}",
+                                            label: "Density ρ".to_owned(),
+                                            value: format!("{:.0}", ld.fluid_density_kg_m3),
+                                            unit: "kg/m³".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::DIMENSIONLESS),
+                                                    Unit::Dimensionless,
+                                                ) && v >= 0.0
+                                                {
+                                                    let item = ensure_active_load_mut(&mut app);
+                                                    item.fluid_density_kg_m3 = v;
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                        div { class: "checkbox-group",
+                                            button {
+                                                class: "checkbox-row",
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    let item = ensure_active_load_mut(&mut app);
+                                                    item.compressive_only = !item.compressive_only;
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                },
+                                                span {
+                                                    class: if ld.compressive_only { "checkbox-box checked" } else { "checkbox-box" },
+                                                    if ld.compressive_only { "✓" }
+                                                }
+                                                span { class: "checkbox-label", "Compressive Only" }
+                                            }
+                                        }
+                                    },
+                                    SimLoadKind::Bearing => rsx! {
+                                        PopoverSelect {
+                                            id: "sim.bearing_profile".to_owned(),
+                                            label: "Profile".to_owned(),
+                                            options: vec![
+                                                SelectOption::new("Cosine", "Cosine"),
+                                                SelectOption::new("Parabolic", "Parabolic"),
+                                            ],
+                                            selected: match ld.bearing_profile {
+                                                BearingProfile::Parabolic => "Parabolic".to_owned(),
+                                                _ => "Cosine".to_owned(),
+                                            },
+                                            compact: true,
+                                            preferred_width: Some(220.0),
+                                            on_select: move |lbl: String| {
+                                                let mut app = state.write();
+                                                let item = ensure_active_load_mut(&mut app);
+                                                item.bearing_profile = if lbl == "Parabolic" {
+                                                    BearingProfile::Parabolic
+                                                } else {
+                                                    BearingProfile::Cosine
+                                                };
+                                                commit_sim_item_edit(&mut app, &bridge);
+                                            },
+                                        }
+                                    },
+                                    SimLoadKind::Torque => rsx! {
+                                        PopoverSelect {
+                                            id: "sim.torque_coupling".to_owned(),
+                                            label: "Coupling".to_owned(),
+                                            options: vec![
+                                                SelectOption::new("Consistent Couple", "Consistent Couple"),
+                                                SelectOption::new("Rigid RBE2", "Rigid RBE2"),
+                                                SelectOption::new("Distributing RBE3", "Distributing RBE3"),
+                                            ],
+                                            selected: match ld.torque_coupling {
+                                                TorqueCoupling::ConsistentCouple => "Consistent Couple".to_owned(),
+                                                TorqueCoupling::RigidRbe2 => "Rigid RBE2".to_owned(),
+                                                TorqueCoupling::DistributingRbe3 => "Distributing RBE3".to_owned(),
+                                            },
+                                            compact: true,
+                                            preferred_width: Some(220.0),
+                                            on_select: move |lbl: String| {
+                                                let mut app = state.write();
+                                                let item = ensure_active_load_mut(&mut app);
+                                                item.torque_coupling = match lbl.as_str() {
+                                                    "Rigid RBE2" => TorqueCoupling::RigidRbe2,
+                                                    "Distributing RBE3" => TorqueCoupling::DistributingRbe3,
+                                                    _ => TorqueCoupling::ConsistentCouple,
+                                                };
+                                                commit_sim_item_edit(&mut app, &bridge);
+                                            },
+                                        }
+                                    },
+                                    SimLoadKind::RemoteForce => rsx! {
+                                        for (idx_m, m_lbl) in [(0_usize, "Mx"), (1_usize, "My"), (2_usize, "Mz")] {
+                                            UnitExprInput {
+                                                key: "remote-m-{active_ld_idx}-{idx_m}",
+                                                label: m_lbl.to_owned(),
+                                                value: format!("{:.1}", ld.remote_moment_nm[idx_m]),
+                                                unit: "N·m".to_owned(),
+                                                on_input: move |raw: String| {
+                                                    let mut app = state.write();
+                                                    if let Ok(v) = app.eval_inline_expr(
+                                                        &raw,
+                                                        Some(Dimension::DIMENSIONLESS),
+                                                        Unit::Dimensionless,
+                                                    ) {
+                                                        let item = ensure_active_load_mut(&mut app);
+                                                        item.remote_moment_nm[idx_m] = v;
+                                                        commit_sim_item_edit(&mut app, &bridge);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                        for (idx_r, r_lbl) in [(0_usize, "Ref X"), (1_usize, "Ref Y"), (2_usize, "Ref Z")] {
+                                            UnitExprInput {
+                                                key: "remote-ref-{active_ld_idx}-{idx_r}",
+                                                label: r_lbl.to_owned(),
+                                                value: format!("{:.1}", ld.ref_point_mm[idx_r]),
+                                                unit: "mm".to_owned(),
+                                                on_input: move |raw: String| {
+                                                    let mut app = state.write();
+                                                    if let Ok(v) = app.eval_inline_expr(
+                                                        &raw,
+                                                        Some(Dimension::LENGTH),
+                                                        Unit::Mm,
+                                                    ) {
+                                                        let item = ensure_active_load_mut(&mut app);
+                                                        item.ref_point_mm[idx_r] = v;
+                                                        commit_sim_item_edit(&mut app, &bridge);
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    },
+                                    SimLoadKind::Centrifugal => rsx! {
+                                        UnitExprInput {
+                                            key: "cent-alpha-{active_ld_idx}",
+                                            label: "Alpha α".to_owned(),
+                                            value: format!("{:.1}", ld.alpha_rad_s2),
+                                            unit: "rad/s²".to_owned(),
+                                            on_input: move |raw: String| {
+                                                let mut app = state.write();
+                                                if let Ok(v) = app.eval_inline_expr(
+                                                    &raw,
+                                                    Some(Dimension::DIMENSIONLESS),
+                                                    Unit::Dimensionless,
+                                                ) {
+                                                    let item = ensure_active_load_mut(&mut app);
+                                                    item.alpha_rad_s2 = v;
+                                                    commit_sim_item_edit(&mut app, &bridge);
+                                                }
+                                            },
+                                        }
+                                    },
+                                    _ => rsx! {},
+                                }
+                            }
+                            if total_mesh_ctrl_count > 0 {
+                                div {
+                                    id: "sim.mesh_controls.count",
+                                    "data-semantic-id": "sim.mesh_controls.count",
+                                    class: "readout-row",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.mesh_controls.count",
+                                            evt.data(),
+                                        );
+                                    },
+                                    span { class: "field-label", "Mesh Refine" }
+                                    span {
+                                        class: "field-value mono",
+                                        "{total_mesh_ctrl_count} active"
+                                    }
+                                }
                             }
                             div { class: "sim-actions-row",
                                 button {
@@ -1552,6 +2355,24 @@ pub fn Inspector() -> Element {
                                         div { class: "readout-row",
                                             span { class: "field-label", "||ΣF+ΣR||" }
                                             span { class: "field-value mono", "{res_n:.2e} N" }
+                                        }
+                                    }
+                                    if let (Some(m_app), Some(m_react)) = (
+                                        sim_setup.net_applied_moment_nm,
+                                        sim_setup.net_reaction_moment_nm,
+                                    ) {
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "ΣM (N·m)" }
+                                            span {
+                                                class: "field-value mono",
+                                                "{m_app[0]:.1},{m_app[1]:.1},{m_app[2]:.1} / {m_react[0]:.1},{m_react[1]:.1},{m_react[2]:.1}"
+                                            }
+                                        }
+                                    }
+                                    if let Some(res_m) = sim_setup.moment_balance_residual_n_m {
+                                        div { class: "readout-row",
+                                            span { class: "field-label", "||ΣM_app+ΣM_react||" }
+                                            span { class: "field-value mono", "{res_m:.2e} N·m" }
                                         }
                                     }
                                 }
@@ -2419,6 +3240,171 @@ fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedVi
         app.toast = Some((true, format!("{err}")));
     }
     sync_bridge(&bridge.read(), &app);
+}
+
+fn sim_target_kind_label(target: &SimTargetRegion) -> &'static str {
+    match target {
+        SimTargetRegion::Faces(_) => "Face(s)",
+        SimTargetRegion::CircularPatch { .. } => "Circular Patch (ØD)",
+        SimTargetRegion::RectPatch { .. } => "Rect Patch (W×H)",
+        SimTargetRegion::Point { .. } => "Point [x,y,z]",
+        SimTargetRegion::AllBodies => "All Bodies",
+    }
+}
+
+fn ensure_active_support_mut(app: &mut StudioState) -> &mut SimSupportItem {
+    app.sim_setup.reconcile_legacy_sync();
+    if app.sim_setup.supports.is_empty() {
+        let id = app.sim_setup.next_support_id();
+        app.sim_setup.supports.push(SimSupportItem {
+            id,
+            name: format!("Support {id}"),
+            ..SimSupportItem::default()
+        });
+        app.sim_setup.active_support_idx = 0;
+    }
+    let idx = app
+        .sim_setup
+        .active_support_idx
+        .min(app.sim_setup.supports.len() - 1);
+    &mut app.sim_setup.supports[idx]
+}
+
+fn ensure_active_load_mut(app: &mut StudioState) -> &mut SimLoadItem {
+    app.sim_setup.reconcile_legacy_sync();
+    if app.sim_setup.loads.is_empty() {
+        let id = app.sim_setup.next_load_id();
+        app.sim_setup.loads.push(SimLoadItem {
+            id,
+            name: format!("Load {id}"),
+            ..SimLoadItem::default()
+        });
+        app.sim_setup.active_load_idx = 0;
+    }
+    let idx = app
+        .sim_setup
+        .active_load_idx
+        .min(app.sim_setup.loads.len() - 1);
+    &mut app.sim_setup.loads[idx]
+}
+
+fn default_load_face_and_center(app: &StudioState) -> (String, [f64; 3]) {
+    let (bmin, bmax) = app
+        .scene
+        .bounding_box()
+        .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+    let center = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        bmax[2],
+    ];
+    let face = if !app.sim_setup.load_set.trim().is_empty() {
+        app.sim_setup.load_set.clone()
+    } else {
+        "Z-max".to_owned()
+    };
+    (face, center)
+}
+
+fn commit_sim_item_edit(app: &mut StudioState, bridge: &CopyValue<SharedViewportBridge>) {
+    app.sim_setup.sync_items_to_legacy();
+    app.update_sim_overlay_arrows();
+    app.bump_sketch_revision();
+    sync_bridge(&bridge.read(), app);
+}
+
+fn sim_load_mag_dim_unit(kind: SimLoadKind) -> (Option<Dimension>, Unit) {
+    match kind {
+        SimLoadKind::DistributedForce
+        | SimLoadKind::PointForce
+        | SimLoadKind::Bearing
+        | SimLoadKind::RemoteForce => (Some(Dimension::FORCE), Unit::Newton),
+        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
+            (Some(Dimension::PRESSURE), Unit::MegaPascal)
+        }
+        SimLoadKind::Torque | SimLoadKind::Gravity | SimLoadKind::Centrifugal => {
+            (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
+        }
+    }
+}
+
+fn apply_active_load_scalar(item: &mut SimLoadItem, v: f64) {
+    match item.kind {
+        SimLoadKind::DistributedForce | SimLoadKind::PointForce | SimLoadKind::RemoteForce => {
+            let dir = item.direction;
+            apply_directed_load_magnitude(&mut item.force_n, dir, v);
+        }
+        SimLoadKind::Bearing => {
+            item.bearing_total_force_n = v;
+        }
+        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
+            item.pressure_mpa = v;
+        }
+        SimLoadKind::Torque => {
+            item.torque_nm = v;
+        }
+        SimLoadKind::Gravity => {
+            item.gravity_m_s2 = [0.0, 0.0, -v.abs()];
+        }
+        SimLoadKind::Centrifugal => {
+            item.omega_rad_s = v;
+        }
+    }
+}
+
+fn format_active_load_magnitude(
+    kind: SimLoadKind,
+    dir: SimLoadDirection,
+    f: [f64; 3],
+    pressure_mpa: f64,
+    torque_nm: f64,
+    item: Option<&SimLoadItem>,
+) -> String {
+    let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    match kind {
+        SimLoadKind::DistributedForce | SimLoadKind::PointForce | SimLoadKind::RemoteForce => {
+            match dir {
+                SimLoadDirection::GlobalNegZ | SimLoadDirection::GlobalPosZ => {
+                    format!("{:.1}", f[2])
+                }
+                SimLoadDirection::GlobalNegX | SimLoadDirection::GlobalPosX => {
+                    format!("{:.1}", f[0])
+                }
+                SimLoadDirection::GlobalNegY | SimLoadDirection::GlobalPosY => {
+                    format!("{:.1}", f[1])
+                }
+                SimLoadDirection::NormalToFace | SimLoadDirection::CustomVector => {
+                    format!("{mag:.1}")
+                }
+            }
+        }
+        SimLoadKind::Bearing => format!("{:.1}", item.map_or(mag, |l| l.bearing_total_force_n)),
+        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => format!("{pressure_mpa:.2}"),
+        SimLoadKind::Torque => format!("{torque_nm:.1}"),
+        SimLoadKind::Gravity => {
+            let g = item.map_or([0.0, 0.0, -9.806_65], |l| l.gravity_m_s2);
+            let gm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            format!("{gm:.2}")
+        }
+        SimLoadKind::Centrifugal => {
+            format!("{:.1}", item.map_or(0.0, |l| l.omega_rad_s))
+        }
+    }
+}
+
+fn format_load_item_summary(load: &SimLoadItem) -> String {
+    let f = load.force_n;
+    let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+    match load.kind {
+        SimLoadKind::DistributedForce | SimLoadKind::PointForce | SimLoadKind::RemoteForce => {
+            format!("{mag:.0} N")
+        }
+        SimLoadKind::Bearing => format!("{:.0} N", load.bearing_total_force_n),
+        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => format!("{:.2} MPa", load.pressure_mpa),
+        SimLoadKind::Torque => format!("{:.1} N·m", load.torque_nm),
+        SimLoadKind::Gravity => "1 g".to_owned(),
+        SimLoadKind::Centrifugal => format!("{:.0} rad/s", load.omega_rad_s),
+    }
 }
 
 fn apply_directed_load_magnitude(force_n: &mut [f64; 3], dir: SimLoadDirection, value: f64) {

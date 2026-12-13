@@ -686,27 +686,126 @@
 /* Compact SimSetup Inspector Layout */
 .sim-setup-card {
   flex-shrink: 0;
-  gap: 2px;
-  padding: 4px;
+  gap: 1px;
+  padding: 3px 4px;
 }
 
 .sim-setup-card .field-row {
-  padding: 1px 4px;
+  padding: 0 4px;
+  min-height: 1.7rem;
 }
 
 .sim-setup-card .readout-row {
   padding: 0 2px;
+  min-height: 1.3rem;
+}
+
+.sim-setup-card .readout-row .field-label,
+.sim-setup-card .readout-row .field-value {
+  font-size: 1.08rem;
 }
 
 .sim-setup-card .unit-expr-row,
 .sim-setup-card .popover-select-row {
-  padding: 1px 4px;
-  min-height: 2.0rem;
+  padding: 0 4px;
+  min-height: 1.7rem;
 }
 
 .sim-setup-card .unit-expr-input,
 .sim-setup-card .popover-select-trigger {
-  height: 2.0rem;
+  height: 1.7rem;
+  font-size: 1.08rem;
+}
+
+.sim-setup-card .collector-row {
+  min-height: 1.8rem;
+  padding: 1px 4px;
+}
+
+.sim-setup-card .segmented-control {
+  padding: 1px;
+}
+
+.sim-setup-card .seg-btn {
+  height: 1.6rem;
+  padding: 0 4px;
+  font-size: 1.05rem;
+}
+
+.sim-setup-card .checkbox-group {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sim-setup-card .checkbox-row {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 1.55rem;
+  padding: 0 4px;
+}
+
+.sim-mini-btn {
+  height: 1.45rem;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 1.0rem;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sim-mini-btn:hover {
+  border-color: var(--accent-border);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sim-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 5.4rem;
+  overflow-y: auto;
+}
+
+.sim-list-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: 1.5rem;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 1.02rem;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.sim-list-row:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.sim-list-row.active {
+  border-color: var(--accent);
+  background-color: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sim-list-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sim-section-head {
@@ -714,8 +813,8 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  padding: 0 2px 2px 2px;
-  font-size: 1.05rem;
+  padding: 0 2px;
+  font-size: 1.0rem;
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -835,14 +934,14 @@
   flex-direction: row;
   justify-content: flex-end;
   gap: 5px;
-  margin-top: 3px;
+  margin-top: 1px;
 }
 
 .sim-actions-row .primary-btn,
 .sim-actions-row .secondary-btn {
-  height: 2.4rem;
-  padding: 0 9px;
-  font-size: 1.2rem;
+  height: 1.95rem;
+  padding: 0 8px;
+  font-size: 1.12rem;
 }
 
 /* Exploded View Inspector Panel */

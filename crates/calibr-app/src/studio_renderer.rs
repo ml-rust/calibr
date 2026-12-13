@@ -764,7 +764,17 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &sim.load_direction);
     let _ = serde_json::to_writer(&mut w, &sim.min_fos);
     let _ = serde_json::to_writer(&mut w, &sim.last_probe);
+    let _ = serde_json::to_writer(&mut w, &sim.total_applied_load_n);
     let _ = serde_json::to_writer(&mut w, &sim.total_reaction_n);
+    let _ = serde_json::to_writer(&mut w, &sim.reaction_balance_residual_n);
+    let _ = serde_json::to_writer(&mut w, &sim.net_applied_moment_nm);
+    let _ = serde_json::to_writer(&mut w, &sim.net_reaction_moment_nm);
+    let _ = serde_json::to_writer(&mut w, &sim.moment_balance_residual_n_m);
+    let _ = serde_json::to_writer(&mut w, &sim.supports);
+    let _ = serde_json::to_writer(&mut w, &sim.loads);
+    let _ = serde_json::to_writer(&mut w, &sim.mesh_controls);
+    dom_h.update(&(sim.active_support_idx as u64).to_le_bytes());
+    dom_h.update(&(sim.active_load_idx as u64).to_le_bytes());
     hash_str(&mut dom_h, &sim.material_id);
     hash_str(&mut dom_h, &sim.material_name);
     hash_str(&mut dom_h, &sim.fixed_set);
@@ -2473,6 +2483,216 @@ mod tests {
             let (mc, _, _, _, _) = dom_has_classes(&renderer);
             assert!(!mc, "inspector panel must not render .mode-chip");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sim_setup_multi_item_ui_digest_patch_and_equilibrium_coverage() -> Result<(), String> {
+        use crate::state::{SimMeshControlItem, SimTargetRegion, WorkspaceMode};
+        use calibr_axp::StudioAction;
+
+        fn collect_sim_dom_text_and_mode_chip(
+            renderer: &PersistentStudioRenderer,
+        ) -> (bool, String) {
+            let inner = renderer.doc.inner.borrow();
+            let mut has_mode_chip = false;
+            let mut text = String::new();
+            inner.visit(|_id, node| {
+                if let Some(el) = node.element_data() {
+                    if let Some(cls) = el.attr(blitz_dom::local_name!("class"))
+                        && cls.split_whitespace().any(|t| t == "mode-chip")
+                    {
+                        has_mode_chip = true;
+                    }
+                } else if let Some(t) = node.text_data() {
+                    text.push_str(&t.content);
+                    text.push(' ');
+                }
+            });
+            (has_mode_chip, text)
+        }
+
+        let mut state = StudioState::default();
+        state.set_workspace(WorkspaceMode::Sim);
+        state.open_sim_setup_inspector();
+        let vp = compute_layout(&state, 1600, 1200).viewport_rect;
+        let mut prev_dom_h = state_render_digests(&state, vp).0;
+
+        let add_support_fixed: StudioAction = serde_json::from_value(serde_json::json!({
+            "action": "sim_add_support",
+            "kind": "fixed",
+            "face_set": "X-min"
+        }))
+        .map_err(|e| format!("parse SimAddSupport fixed: {e}"))?;
+        let res_sup_0 = state
+            .dispatch_human_action(&add_support_fixed)
+            .map_err(|e| format!("SimAddSupport fixed error: {e}"))?;
+        assert!(
+            res_sup_0.ok,
+            "SimAddSupport fixed failed: {}",
+            res_sup_0.summary
+        );
+        let add_support_empty: StudioAction = serde_json::from_value(serde_json::json!({
+            "action": "sim_add_support",
+            "kind": "roller"
+        }))
+        .map_err(|e| format!("parse SimAddSupport roller: {e}"))?;
+        let res_sup_1 = state
+            .dispatch_human_action(&add_support_empty)
+            .map_err(|e| format!("SimAddSupport roller error: {e}"))?;
+        assert!(
+            res_sup_1.ok,
+            "SimAddSupport roller failed: {}",
+            res_sup_1.summary
+        );
+        assert_eq!(state.sim_setup.supports.len(), 2);
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(prev_dom_h, dom_h, "adding support must invalidate dom_h");
+        prev_dom_h = dom_h;
+
+        let add_load_force: StudioAction = serde_json::from_value(serde_json::json!({
+            "action": "sim_add_load",
+            "kind": "distributed_force",
+            "face_set": "Z-max",
+            "force_n": [0.0, 0.0, -500.0]
+        }))
+        .map_err(|e| format!("parse SimAddLoad force: {e}"))?;
+        let res_load_0 = state
+            .dispatch_human_action(&add_load_force)
+            .map_err(|e| format!("SimAddLoad force error: {e}"))?;
+        assert!(
+            res_load_0.ok,
+            "SimAddLoad force failed: {}",
+            res_load_0.summary
+        );
+        let add_load_empty: StudioAction = serde_json::from_value(serde_json::json!({
+            "action": "sim_add_load",
+            "kind": "pressure",
+            "pressure_mpa": 2.5
+        }))
+        .map_err(|e| format!("parse SimAddLoad pressure: {e}"))?;
+        let res_load_1 = state
+            .dispatch_human_action(&add_load_empty)
+            .map_err(|e| format!("SimAddLoad pressure error: {e}"))?;
+        assert!(
+            res_load_1.ok,
+            "SimAddLoad pressure failed: {}",
+            res_load_1.summary
+        );
+        assert_eq!(state.sim_setup.loads.len(), 2);
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(prev_dom_h, dom_h, "adding load must invalidate dom_h");
+        prev_dom_h = dom_h;
+
+        state.sim_setup.active_support_idx = 0;
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "active_support_idx change must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        state.sim_setup.active_load_idx = 0;
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "active_load_idx change must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        state.sim_setup.mesh_controls.push(SimMeshControlItem {
+            id: 7,
+            name: "Control 1".to_owned(),
+            enabled: true,
+            target: SimTargetRegion::CircularPatch {
+                face: "Z-max".to_owned(),
+                center_mm: [10.0, 0.0, 5.0],
+                diameter_mm: 10.0,
+            },
+            target_edge_mm: 2.0,
+            growth_rate: 1.35,
+            radius_mm: None,
+        });
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "mesh_controls change must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        state.sim_setup.total_applied_load_n = Some([0.0, 0.0, -500.0]);
+        state.sim_setup.total_reaction_n = Some([0.0, 0.0, 500.0]);
+        state.sim_setup.reaction_balance_residual_n = Some(1.0e-5);
+        state.sim_setup.net_applied_moment_nm = Some([0.0, 12.5, 0.0]);
+        state.sim_setup.net_reaction_moment_nm = Some([0.0, -12.5, 0.0]);
+        state.sim_setup.moment_balance_residual_n_m = Some(2.0e-6);
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "equilibrium moment readout change must invalidate dom_h"
+        );
+
+        let mut renderer = PersistentStudioRenderer::new(&state, 1600, 1200, 1.0)?;
+        for sem_id in [
+            "sim.support.add",
+            "sim.support.item.0",
+            "sim.support.item.1",
+            "sim.support.kind",
+            "sim.fixed_set",
+            "sim.load.add",
+            "sim.load.item.0",
+            "sim.load.item.1",
+            "sim.load_kind",
+            "sim.load_target_kind",
+            "sim.load_set",
+            "sim.load_direction",
+            "sim.force_fz",
+            "sim.mesh_controls.count",
+            "sim.mesh",
+            "sim.run_study",
+            "sim.plot.von_mises",
+            "sim.plot.displacement",
+            "sim.plot.fos",
+            "sim.iso_clip",
+            "sim.probe",
+            "sim.reactions_f",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing SimSetup semantic id '{sem_id}'"
+            );
+        }
+
+        let (has_mc_initial, text_initial) = collect_sim_dom_text_and_mode_chip(&renderer);
+        assert!(
+            !has_mc_initial,
+            "SimSetup inspector must not render .mode-chip"
+        );
+        assert!(
+            text_initial.contains("ΣM (N·m)") && text_initial.contains("||ΣM_app+ΣM_react||"),
+            "SimSetup inspector must display moment equilibrium readouts; got: {text_initial}"
+        );
+
+        state.sim_setup.loads[0].target = SimTargetRegion::CircularPatch {
+            face: "Z-max".to_owned(),
+            center_mm: [12.0, 4.0, 10.0],
+            diameter_mm: 10.0,
+        };
+        state.sim_setup.reconcile_legacy_sync();
+        let _ = renderer.render_frame(&state, false, None)?;
+        let (has_mc_patch, text_patch) = collect_sim_dom_text_and_mode_chip(&renderer);
+        assert!(
+            !has_mc_patch,
+            "CircularPatch editor must not render .mode-chip"
+        );
+        assert!(
+            text_patch.contains("Patch ØD") && text_patch.contains("Center X"),
+            "CircularPatch mode must render Patch ØD and Center X inputs; got: {text_patch}"
+        );
+        assert!(
+            renderer.element_rect_physical("sim.load_set").is_some(),
+            "sim.load_set collector must remain visible for CircularPatch host face"
+        );
         Ok(())
     }
 }

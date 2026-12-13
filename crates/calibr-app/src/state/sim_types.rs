@@ -376,7 +376,7 @@ impl SimSupportKind {
             Self::Fixed => "Fixed",
             Self::Roller => "Roller",
             Self::Pin => "Pin",
-            Self::PrescribedDisplacement => "Prescribed Disp",
+            Self::PrescribedDisplacement => "Prescribed Disp.",
             Self::Symmetry => "Symmetry",
             Self::ElasticWinkler => "Elastic Winkler",
         }

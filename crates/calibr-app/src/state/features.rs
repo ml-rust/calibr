@@ -233,19 +233,57 @@ impl StudioState {
         let fid = self.next_feature_id();
         let target_body = self.active_body_id();
         let (bmin, bmax) = self
-            .scene
-            .bounding_box()
+            .last_eval
+            .as_ref()
+            .and_then(|eval| eval.bodies.get(&target_body))
+            .and_then(|body| body.solid.bounding_box().ok())
+            .or_else(|| self.scene.bounding_box())
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-        let cx = 0.5 * (bmin[0] + bmax[0]);
-        let cy = 0.5 * (bmin[1] + bmax[1]);
-        let sx = ((bmax[0] - bmin[0]) * 0.35).clamp(8.0, 30.0);
-        let sy = ((bmax[1] - bmin[1]) * 0.35).clamp(8.0, 24.0);
-        let sz = if cut {
-            ((bmax[2] - bmin[2]) * 0.6).clamp(4.0, 20.0)
+
+        let mut best_face: Option<([f64; 3], f64)> = None;
+        if let Some(eval) = &self.last_eval
+            && let Some(body) = eval.bodies.get(&target_body)
+        {
+            let mut best_area = 0.0_f64;
+            for face_id in body.solid.face_ids() {
+                if let Ok(sig) = body.solid.face_signature(face_id)
+                    && sig.kind == cadr::brep::SurfaceKind::Plane
+                    && sig.normal[2] > 0.7
+                    && sig.area > best_area
+                {
+                    best_area = sig.area;
+                    best_face = Some((sig.centroid, sig.area));
+                }
+            }
+        }
+
+        let (cx, cy, face_z, sx, sy) = if let Some((centroid, area)) = best_face {
+            let span = (area.sqrt() * 0.35).clamp(4.0, 20.0);
+            let max_sx = ((bmax[0] - bmin[0]) * 0.45).max(4.0);
+            let max_sy = ((bmax[1] - bmin[1]) * 0.45).max(4.0);
+            (
+                centroid[0],
+                centroid[1],
+                centroid[2],
+                span.min(max_sx),
+                span.min(max_sy),
+            )
         } else {
-            10.0
+            (
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                bmax[2],
+                ((bmax[0] - bmin[0]) * 0.35).clamp(8.0, 30.0),
+                ((bmax[1] - bmin[1]) * 0.35).clamp(8.0, 24.0),
+            )
         };
-        let z0 = if cut { bmax[2] - sz + 0.5 } else { bmax[2] };
+        let (z0, sz) = if cut {
+            let cut_depth = ((bmax[2] - bmin[2]) * 0.6).clamp(4.0, 20.0);
+            (face_z - cut_depth + 0.5, cut_depth)
+        } else {
+            let overlap = ((bmax[2] - bmin[2]) * 0.25).clamp(0.0, 0.1);
+            (face_z - overlap, 10.0 + overlap)
+        };
 
         let label = if cut {
             format!("Cut Extrude {}", fid.0)

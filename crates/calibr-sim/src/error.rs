@@ -693,6 +693,184 @@ where
     Ok(y)
 }
 
+/// Solves `A x_k = b_k` for multiple right-hand sides `rhs_list` sharing a single symmetric
+/// equilibration, dense factorization (when `n <= DIRECT_SOLVE_MAX_DOF`), or device-resident CSR
+/// handle (when `n > DIRECT_SOLVE_MAX_DOF`).
+pub(crate) fn solve_spd_csr_multi_rhs_numr<R>(
+    client: &R::Client,
+    a_csr: &CsrMatrix,
+    rhs_list: &[Vec<f64>],
+    dtype: DType,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Vec<f64>>, SimError>
+where
+    R: Runtime<DType = DType>,
+    R::Client: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + IterativeSolvers<R>,
+{
+    check_cancelled(cancel)?;
+    check_float_dtype::<R>(dtype)?;
+    if rhs_list.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = a_csr.n_rows;
+    if a_csr.n_cols != n {
+        return Err(SimError::InvalidParameter(format!(
+            "sparse linear system must be square, got {}x{}",
+            a_csr.n_rows, a_csr.n_cols
+        )));
+    }
+    for (k, rhs) in rhs_list.iter().enumerate() {
+        if rhs.len() != n {
+            return Err(SimError::InvalidParameter(format!(
+                "RHS {k} length ({}) does not match matrix dimension ({n})",
+                rhs.len()
+            )));
+        }
+    }
+    if n == 0 {
+        return Ok(vec![Vec::new(); rhs_list.len()]);
+    }
+
+    let (a_hat, inv_sqrt_d) = a_csr.equilibrate_symmetric()?;
+    let device = client.device();
+    let mut b_hats = Vec::with_capacity(rhs_list.len());
+    let mut b_norms = Vec::with_capacity(rhs_list.len());
+    for rhs in rhs_list {
+        let b_hat: Vec<f64> = rhs
+            .iter()
+            .zip(inv_sqrt_d.iter())
+            .map(|(&bi, &di)| bi * di)
+            .collect();
+        let b_norm = b_hat.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !b_norm.is_finite() {
+            return Err(SimError::Solver(
+                "equilibrated right-hand side contains non-finite entries".to_string(),
+            ));
+        }
+        b_norms.push(b_norm);
+        b_hats.push(b_hat);
+    }
+
+    let mut solutions = Vec::with_capacity(rhs_list.len());
+    if n <= DIRECT_SOLVE_MAX_DOF {
+        let a_dense = a_hat.to_dense();
+        let a_t = tensor_from_f64::<R>(&a_dense, &[n, n], dtype, device)?;
+        let a_contig = a_t.contiguous()?;
+
+        // Assemble [n, k] RHS matrix in row-major order for a single direct multi-RHS solve.
+        let k_rhs = rhs_list.len();
+        let mut b_mat = vec![0.0_f64; n * k_rhs];
+        for (col, b_hat) in b_hats.iter().enumerate() {
+            for row in 0..n {
+                b_mat[row * k_rhs + col] = b_hat[row];
+            }
+        }
+        let b_t = tensor_from_f64::<R>(&b_mat, &[n, k_rhs], dtype, device)?;
+        let x_t = client.solve(&a_contig, &b_t.contiguous()?)?;
+        let x_flat = tensor_to_f64(&x_t)?;
+
+        let chol_opt = if dtype != DType::F64 {
+            client
+                .cholesky_decompose(&a_contig)
+                .ok()
+                .map(|chol| -> Result<_, SimError> {
+                    let l = chol.l.contiguous()?;
+                    let u = l.t()?.contiguous()?;
+                    Ok((l, u))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        for (col, (b_hat, &b_norm)) in b_hats.iter().zip(b_norms.iter()).enumerate() {
+            if b_norm == 0.0 {
+                solutions.push(vec![0.0_f64; n]);
+                continue;
+            }
+            let mut y: Vec<f64> = (0..n).map(|row| x_flat[row * k_rhs + col]).collect();
+            if dtype != DType::F64 {
+                let mut ay = vec![0.0_f64; n];
+                let mut r_hat = vec![0.0_f64; n];
+                for _ in 0..10 {
+                    check_cancelled(cancel)?;
+                    let r_norm = residual_into(&a_hat, b_hat, &y, &mut ay, &mut r_hat)?;
+                    if !r_norm.is_finite() || r_norm <= 1e-6 * b_norm {
+                        break;
+                    }
+                    let r_t = tensor_from_f64::<R>(&r_hat, &[n, 1], dtype, device)?;
+                    let dy = if let Some((ref l, ref u)) = chol_opt {
+                        let z = client.solve_triangular_lower(l, &r_t.contiguous()?, false)?;
+                        let dy_t = client.solve_triangular_upper(u, &z.contiguous()?)?;
+                        tensor_to_f64(&dy_t)?
+                    } else {
+                        let dy_t = client.solve(&a_contig, &r_t.contiguous()?)?;
+                        tensor_to_f64(&dy_t)?
+                    };
+                    if dy.iter().any(|v| !v.is_finite()) {
+                        break;
+                    }
+                    for (yi, dyi) in y.iter_mut().zip(dy.iter()) {
+                        *yi += *dyi;
+                    }
+                }
+            }
+            check_finite_slice(&y, "equilibrated multi-RHS solution")?;
+            for (yi, &di) in y.iter_mut().zip(inv_sqrt_d.iter()) {
+                *yi *= di;
+            }
+            check_finite_slice(&y, "unscaled multi-RHS solution")?;
+            solutions.push(y);
+        }
+    } else {
+        let a_hat_csr = a_hat.to_numr_csr::<R>(dtype, device)?;
+        for (b_hat, &b_norm) in b_hats.iter().zip(b_norms.iter()) {
+            if b_norm == 0.0 {
+                solutions.push(vec![0.0_f64; n]);
+                continue;
+            }
+            let mut y = solve_pcg_csr_numr::<R>(client, &a_hat, &a_hat_csr, b_hat, dtype, cancel)?;
+            if dtype != DType::F64 {
+                let mut ay = vec![0.0_f64; n];
+                let mut r_hat = vec![0.0_f64; n];
+                let mut r_scaled = vec![0.0_f64; n];
+                let mut prev_r_norm = f64::INFINITY;
+                for _ in 0..16 {
+                    check_cancelled(cancel)?;
+                    let r_norm = residual_into(&a_hat, b_hat, &y, &mut ay, &mut r_hat)?;
+                    if !r_norm.is_finite() || r_norm <= 1e-6 * b_norm {
+                        break;
+                    }
+                    if r_norm >= prev_r_norm * 0.99 {
+                        break;
+                    }
+                    prev_r_norm = r_norm;
+                    let inv_r = r_norm.recip();
+                    for (dst, &src) in r_scaled.iter_mut().zip(r_hat.iter()) {
+                        *dst = src * inv_r;
+                    }
+                    let dy_scaled = solve_pcg_csr_numr::<R>(
+                        client, &a_hat, &a_hat_csr, &r_scaled, dtype, cancel,
+                    )?;
+                    if dy_scaled.iter().any(|v| !v.is_finite()) {
+                        break;
+                    }
+                    for (yi, &dyi) in y.iter_mut().zip(dy_scaled.iter()) {
+                        *yi += r_norm * dyi;
+                    }
+                }
+            }
+            check_finite_slice(&y, "equilibrated multi-RHS solution")?;
+            for (yi, &di) in y.iter_mut().zip(inv_sqrt_d.iter()) {
+                *yi *= di;
+            }
+            check_finite_slice(&y, "unscaled multi-RHS solution")?;
+            solutions.push(y);
+        }
+    }
+    Ok(solutions)
+}
+
 fn solve_pcg_csr_numr<R>(
     client: &R::Client,
     a_hat: &CsrMatrix,

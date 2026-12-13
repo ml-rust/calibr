@@ -2,9 +2,9 @@
 
 use femr::solver::{
     BoltPreloadSolution, ContactPairResult as FemrContactPairResult, ContactState, FcmSolution,
-    PairContactSolution, PlaneContactSolution, SparseCsrMatrix, StaticSolution,
-    TetElastoplasticSolution, TetModalSolution, TetOrthotropicSolution, TetPlasticStepSummary,
-    TetStaticSolution, TetThermalSolution, TetThermoelasticSolution,
+    PairContactSolution, PlaneContactSolution, SparseCsrMatrix, StaticSolidSolution,
+    StaticSolution, TetElastoplasticSolution, TetModalSolution, TetOrthotropicSolution,
+    TetPlasticStepSummary, TetStaticSolution, TetThermalSolution, TetThermoelasticSolution,
 };
 
 use super::frame::node_id;
@@ -13,7 +13,7 @@ use super::inputs::{
 };
 use crate::error::{CsrMatrix, SimError};
 use crate::fcm::FcmResult;
-use crate::fea::{ModalFeaResult, StaticFeaResult, ThermalFeaResult};
+use crate::fea::{ModalFeaResult, StaticFeaResult, StaticStudyResult, ThermalFeaResult};
 use crate::multiphysics::{
     BeamShellStaticResult, BoltPreloadResult, ContactPairResult, ContactStaticResult,
     ContactStatus, ElastoplasticFeaResult, LoadStepSummary,
@@ -50,6 +50,33 @@ pub(crate) fn static_result(sol: TetStaticSolution) -> StaticFeaResult {
         total_reaction_n: sol.total_reaction_n,
         total_applied_load_n: sol.total_applied_load_n,
         reaction_balance_residual_n: sol.reaction_balance_residual,
+    }
+}
+
+/// Converts an extended `femr` `StaticSolidSolution` (`m`, `Pa`, `N`, `N*m`) to [`StaticStudyResult`].
+pub(crate) fn static_study_result(sol: StaticSolidSolution) -> StaticStudyResult {
+    let pilot_displacements_mm_rad = sol
+        .pilot_displacements
+        .into_iter()
+        .map(|p| {
+            [
+                p[0] * M_TO_MM,
+                p[1] * M_TO_MM,
+                p[2] * M_TO_MM,
+                p[3],
+                p[4],
+                p[5],
+            ]
+        })
+        .collect();
+    StaticStudyResult {
+        static_result: static_result(sol.static_solution),
+        pilot_displacements_mm_rad,
+        pilot_reactions_n_nm: sol.pilot_reactions,
+        net_applied_moment_nm: sol.net_applied_moment_nm,
+        net_reaction_moment_nm: sol.net_reaction_moment_nm,
+        moment_balance_residual_nm: sol.moment_balance_residual,
+        mpc_max_residual: sol.mpc_max_residual,
     }
 }
 

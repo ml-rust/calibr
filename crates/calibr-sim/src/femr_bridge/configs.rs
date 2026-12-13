@@ -37,6 +37,20 @@ pub(crate) fn femr_static_config(config: &StaticSolverConfig, dtype: DType) -> T
     }
 }
 
+/// Converts the static solver settings for extended study solves (`StaticLinearSolver::Auto`).
+pub(crate) fn femr_static_study_config(
+    config: &StaticSolverConfig,
+    dtype: DType,
+) -> TetStaticConfig {
+    TetStaticConfig {
+        dtype,
+        preconditioner: femr_preconditioner(config.preconditioner),
+        tolerance: config.tolerance,
+        max_iterations: config.max_iterations,
+        linear_solver: StaticLinearSolver::Auto,
+    }
+}
+
 /// Converts the finite cell grid settings; `dtype` sets the precision of the linear solve.
 pub(crate) fn fcm_config(config: &FcmConfig, dtype: DType) -> FemrFcmConfig {
     FemrFcmConfig {

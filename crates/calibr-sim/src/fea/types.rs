@@ -1,13 +1,14 @@
 //! Public configuration and result types for the FEA solvers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use cadr::brep::{EdgeId, FaceId, VertexId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::SimError;
-use crate::mesher::TetMesh;
+use crate::mesher::{LocalizedRegionSpec, TetMesh};
 
 /// Linear elastic isotropic material properties in engineering CAD units (`MPa`, `kg/m^3`, `W/(m*K)`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -371,4 +372,378 @@ pub struct SimpResult {
     pub final_compliance: f64,
     /// Number of SIMP optimization iterations executed.
     pub iterations: usize,
+}
+
+/// Topological or localized geometric entity targeted by a support or load specification.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TargetGeometry {
+    /// One or more B-Rep faces identified by [`FaceId`].
+    Faces(Vec<FaceId>),
+    /// One or more B-Rep edges identified by [`EdgeId`].
+    Edges(Vec<EdgeId>),
+    /// One or more B-Rep vertices identified by [`VertexId`].
+    Vertices(Vec<VertexId>),
+    /// Circular patch imprinted or classified on a host B-Rep face.
+    CircularPatch {
+        /// Host B-Rep face handle.
+        face: FaceId,
+        /// Patch center `[x, y, z]` in millimeters.
+        center_mm: [f64; 3],
+        /// Patch diameter in millimeters (`> 0`).
+        diameter_mm: f64,
+    },
+    /// Oriented rectangular patch imprinted or classified on a host B-Rep face.
+    RectPatch {
+        /// Host B-Rep face handle.
+        face: FaceId,
+        /// Patch center `[x, y, z]` in millimeters.
+        center_mm: [f64; 3],
+        /// Full width along `tangent_u` in millimeters (`> 0`).
+        width_mm: f64,
+        /// Full height perpendicular to `tangent_u` in millimeters (`> 0`).
+        height_mm: f64,
+        /// Preferred in-plane U direction vector.
+        tangent_u: [f64; 3],
+    },
+    /// Concentrated 3D point coordinate `[x, y, z]` in millimeters.
+    Point {
+        /// 3D point coordinates in millimeters.
+        pos_mm: [f64; 3],
+    },
+    /// Entire solid body / all mesh elements.
+    AllBodies,
+}
+
+impl TargetGeometry {
+    /// Extracts a [`LocalizedRegionSpec`] when this target is a circular or rectangular patch.
+    #[must_use]
+    pub fn localized_region(&self) -> Option<LocalizedRegionSpec> {
+        match self {
+            Self::CircularPatch {
+                face,
+                center_mm,
+                diameter_mm,
+            } => Some(LocalizedRegionSpec::CircularPatch {
+                face: *face,
+                center_mm: *center_mm,
+                diameter_mm: *diameter_mm,
+            }),
+            Self::RectPatch {
+                face,
+                center_mm,
+                width_mm,
+                height_mm,
+                tangent_u,
+            } => Some(LocalizedRegionSpec::RectPatch {
+                face: *face,
+                center_mm: *center_mm,
+                width_mm: *width_mm,
+                height_mm: *height_mm,
+                tangent_u: *tangent_u,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Coordinate frame used to interpret vector loads and displacement supports.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum LoadCsys {
+    /// Global Cartesian `(X, Y, Z)` axes.
+    Global,
+    /// Explicit local Cartesian basis defined by `x_axis` and `z_axis` (`y_axis = z_axis x x_axis`).
+    LocalCartesian {
+        /// Origin `[x, y, z]` in millimeters.
+        origin_mm: [f64; 3],
+        /// Local X axis direction vector.
+        x_axis: [f64; 3],
+        /// Local Z axis direction vector.
+        z_axis: [f64; 3],
+    },
+    /// Cylindrical `(r, theta, z)` basis about `(origin_mm, axis_dir)`.
+    Cylindrical {
+        /// Point on cylinder axis `[x, y, z]` in millimeters.
+        origin_mm: [f64; 3],
+        /// Cylinder axis direction vector.
+        axis_dir: [f64; 3],
+    },
+}
+
+/// Rich structural support specification in engineering CAD units (`mm`, `N/mm^3`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SupportSpec {
+    /// Fully clamped (`ux = uy = uz = 0`) on `target`.
+    Fixed {
+        /// Target geometry to restrain.
+        target: TargetGeometry,
+    },
+    /// Frictionless roller (`u . n = 0`) on `target` allowing tangential sliding.
+    Roller {
+        /// Target geometry to restrain along normal.
+        target: TargetGeometry,
+        /// Optional explicit unit normal override (`None` derives normal from target surface).
+        normal: Option<[f64; 3]>,
+    },
+    /// Cylindrical pin support with independent `[radial, axial, tangential]` restraint toggles.
+    Pin {
+        /// Target cylindrical face(s) or edge(s).
+        target: TargetGeometry,
+        /// When `true`, restrains radial displacement `u_r = 0`.
+        radial_fixed: bool,
+        /// When `true`, restrains axial displacement `u_z = 0`.
+        axial_fixed: bool,
+        /// When `true`, restrains circumferential displacement `u_theta = 0`.
+        tangential_fixed: bool,
+        /// Point on pin axis `[x, y, z]` in millimeters.
+        axis_origin_mm: [f64; 3],
+        /// Pin axis direction vector.
+        axis_dir: [f64; 3],
+    },
+    /// Prescribed displacement along selected axes in `csys`.
+    PrescribedDisplacement {
+        /// Target geometry receiving prescribed displacements.
+        target: TargetGeometry,
+        /// Restrained axes `[axis1, axis2, axis3]`.
+        fix_xyz: [bool; 3],
+        /// Prescribed displacement components in millimeters for restrained axes.
+        disp_mm: [f64; 3],
+        /// Coordinate system interpreting `fix_xyz` and `disp_mm`.
+        csys: LoadCsys,
+    },
+    /// Planar symmetry boundary condition (`u . n = 0`); rejects non-planar faces unless
+    /// an explicit `normal` is given.
+    Symmetry {
+        /// Planar face(s) lying on the symmetry plane.
+        target: TargetGeometry,
+        /// Optional explicit plane normal (`None` derives from planar face).
+        normal: Option<[f64; 3]>,
+    },
+    /// Elastic Winkler surface foundation with normal and tangential stiffness (`N/mm^3`).
+    ElasticWinkler {
+        /// Target surface(s) resting on the elastic foundation.
+        target: TargetGeometry,
+        /// Normal foundation stiffness `k_n` in `N/mm^3` (`>= 0`).
+        k_n_n_mm3: f64,
+        /// Tangential foundation stiffness `k_t` in `N/mm^3` (`>= 0`).
+        k_t_n_mm3: f64,
+    },
+}
+
+/// Interpretation of vector magnitude in [`LoadSpec::Force`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ForceDistribution {
+    /// Total force vector `F` (N) integrated consistently over target surface area or edge length.
+    #[default]
+    Total,
+    /// Uniform traction intensity (`MPa` on surfaces, `N/mm` on edges).
+    TractionMpa,
+}
+
+/// Radial pressure profile for [`LoadSpec::Bearing`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum BearingProfile {
+    /// Standard cosine distribution `w(theta) = max(0, cos(theta))`.
+    Cosine,
+    /// Stiffer pin-clearance parabolic distribution `w(theta) = max(0, cos(theta))^2`.
+    Parabolic,
+    /// Hertzian contact distribution `w(theta) = sqrt(max(0, 1 - (theta / half_angle_rad)^2))`.
+    Hertzian {
+        /// Contact half-angle in radians (`0 < half_angle_rad <= pi/2`).
+        half_angle_rad: f64,
+    },
+}
+
+/// Formulation for [`LoadSpec::Torque`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum TorqueCoupling {
+    /// Consistent area-weighted surface couple (`sum(F) = 0`, `sum(r x F) = M`).
+    #[default]
+    ConsistentCouple,
+    /// Rigid RBE2 spider connected to a 6-DOF pilot node carrying `moment_nm`.
+    RigidRbe2,
+    /// Deformable distributing RBE3 spider connected to a 6-DOF pilot node carrying `moment_nm`.
+    DistributingRbe3,
+}
+
+/// Formulation for [`LoadSpec::RemoteForce`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum RemoteCoupling {
+    /// Rigid RBE2 constraint (`u_a = u_ref + theta_ref x (x_a - p_ref)`).
+    RigidRbe2,
+    /// Deformable RBE3 distributing constraint preserving free transverse Poisson compliance.
+    #[default]
+    DeformableRbe3,
+}
+
+/// Rich structural load specification in engineering CAD units (`mm`, `N`, `MPa`, `N*m`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoadSpec {
+    /// Distributed surface/edge force, vertex force, or exact shape-function point force.
+    Force {
+        /// Target geometry receiving the force.
+        target: TargetGeometry,
+        /// Force vector `[Fx, Fy, Fz]` in Newtons (or traction in MPa for [`ForceDistribution::TractionMpa`]).
+        force_n: [f64; 3],
+        /// Coordinate system interpreting `force_n`.
+        csys: LoadCsys,
+        /// Total resultant vs direct traction intensity.
+        distribution: ForceDistribution,
+    },
+    /// Uniform normal pressure `pressure_mpa` (`MPa`, positive acts inward along `-n_hat`).
+    Pressure {
+        /// Target surface(s) or localized patch.
+        target: TargetGeometry,
+        /// Pressure magnitude in MPa.
+        pressure_mpa: f64,
+    },
+    /// Hydrostatic normal pressure `p(x) = p0 + rho * g . (x - ref_point)`.
+    Hydrostatic {
+        /// Target surface(s) or localized patch.
+        target: TargetGeometry,
+        /// Reference pressure at `ref_point_mm` in MPa.
+        p0_mpa: f64,
+        /// Free-surface / reference point `[x, y, z]` in millimeters.
+        ref_point_mm: [f64; 3],
+        /// Fluid mass density in `kg/m^3` (`>= 0`).
+        fluid_density_kg_m3: f64,
+        /// Gravitational acceleration vector `[gx, gy, gz]` in `m/s^2`.
+        gravity_m_s2: [f64; 3],
+        /// Clamps negative suction pressure to zero when `true`.
+        compressive_only: bool,
+    },
+    /// Consistent compression-only bearing load on cylindrical bore/pin faces.
+    Bearing {
+        /// Target cylindrical face(s).
+        target: TargetGeometry,
+        /// Point on cylinder axis `[x, y, z]` in millimeters.
+        axis_origin_mm: [f64; 3],
+        /// Cylinder axis direction vector.
+        axis_dir: [f64; 3],
+        /// Radial load direction vector orthogonal to `axis_dir`.
+        load_dir: [f64; 3],
+        /// Net resultant force along `load_dir` in Newtons.
+        total_force_n: f64,
+        /// Bearing contact pressure profile.
+        profile: BearingProfile,
+    },
+    /// Applied moment/torque `moment_nm` (`N*m`) about `(axis_origin_mm, axis_dir)`.
+    Torque {
+        /// Target face(s) or patch receiving the torque.
+        target: TargetGeometry,
+        /// Point on torque axis `[x, y, z]` in millimeters.
+        axis_origin_mm: [f64; 3],
+        /// Torque axis direction vector.
+        axis_dir: [f64; 3],
+        /// Applied torque magnitude in `N*m`.
+        moment_nm: f64,
+        /// Coupling formulation (`ConsistentCouple`, `RigidRbe2`, or `DistributingRbe3`).
+        coupling: TorqueCoupling,
+    },
+    /// Remote force and moment applied at `ref_point_mm` and coupled to `target` via RBE2 or RBE3.
+    RemoteForce {
+        /// Target surface(s) or patch coupled to `ref_point_mm`.
+        target: TargetGeometry,
+        /// Reference pilot point `[x, y, z]` in millimeters.
+        ref_point_mm: [f64; 3],
+        /// Remote force vector `[Fx, Fy, Fz]` in Newtons.
+        force_n: [f64; 3],
+        /// Remote moment vector `[Mx, My, Mz]` in `N*m`.
+        moment_nm: [f64; 3],
+        /// Rigid RBE2 or deformable RBE3 coupling.
+        coupling: RemoteCoupling,
+    },
+    /// Volumetric gravitational body load `rho * g` integrated over elements.
+    Gravity {
+        /// Target bodies (typically [`TargetGeometry::AllBodies`]).
+        target: TargetGeometry,
+        /// Gravitational acceleration `[gx, gy, gz]` in `m/s^2`.
+        gravity_m_s2: [f64; 3],
+    },
+    /// Volumetric centrifugal and Euler angular-acceleration body load.
+    Centrifugal {
+        /// Target bodies (typically [`TargetGeometry::AllBodies`]).
+        target: TargetGeometry,
+        /// Point on rotation axis `[x, y, z]` in millimeters.
+        axis_origin_mm: [f64; 3],
+        /// Rotation axis direction vector.
+        axis_dir: [f64; 3],
+        /// Angular velocity in `rad/s`.
+        omega_rad_s: f64,
+        /// Angular acceleration in `rad/s^2`.
+        alpha_rad_s2: f64,
+    },
+}
+
+/// Named structural load case grouping [`LoadSpec`] items and optional support subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadCaseSpec {
+    /// Unique load case identifier.
+    pub id: u64,
+    /// Human-readable case name.
+    pub name: String,
+    /// Loads active in this load case.
+    pub loads: Vec<LoadSpec>,
+    /// Optional indices into the study's `supports` slice (`None` activates all supports).
+    pub support_indices: Option<Vec<usize>>,
+}
+
+/// Combination rule across solved linear load cases.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum LoadCombinationKind {
+    /// Factored linear superposition `sum_k alpha_k * q_k` (Cauchy tensors summed before Von Mises).
+    #[default]
+    LinearSum,
+    /// Componentwise/nodal envelope capturing peak absolute magnitude across scaled cases.
+    EnvelopeMaxAbs,
+    /// Square-root-of-sum-of-squares `sqrt(sum_k (alpha_k * q_k)^2)`.
+    Srss,
+}
+
+/// Factored combination over solved [`LoadCaseSpec`] identifiers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadCombinationSpec {
+    /// Unique load combination identifier.
+    pub id: u64,
+    /// Human-readable combination name.
+    pub name: String,
+    /// Combination algebra rule.
+    pub kind: LoadCombinationKind,
+    /// Pairs of `(load_case_id, scale_factor)`.
+    pub terms: Vec<(u64, f64)>,
+}
+
+/// Extended linear static study result including 6-DOF pilot outputs and moment equilibrium.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StaticStudyResult {
+    /// Core displacement, stress, reaction, and force-equilibrium results on the solid mesh.
+    pub static_result: StaticFeaResult,
+    /// Pilot node displacements `[ux_mm, uy_mm, uz_mm, rx_rad, ry_rad, rz_rad]`.
+    pub pilot_displacements_mm_rad: Vec<[f64; 6]>,
+    /// Pilot node reaction forces and moments `[Rx_N, Ry_N, Rz_N, Mx_Nm, My_Nm, Mz_Nm]`.
+    pub pilot_reactions_n_nm: Vec<[f64; 6]>,
+    /// Net applied moment about the origin `[Mx, My, Mz]` in `N*m`.
+    pub net_applied_moment_nm: [f64; 3],
+    /// Net reaction moment about the origin `[Mx, My, Mz]` in `N*m`.
+    pub net_reaction_moment_nm: [f64; 3],
+    /// Global moment balance residual `||net_applied_moment_nm + net_reaction_moment_nm||_2` in `N*m`.
+    pub moment_balance_residual_nm: f64,
+    /// Maximum absolute `LinearMpc` constraint residual.
+    pub mpc_max_residual: f64,
+}
+
+/// Multi-load-case and load-combination study output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchStudyResult {
+    /// Solved results keyed by [`LoadCaseSpec::id`].
+    pub case_results: BTreeMap<u64, StaticStudyResult>,
+    /// Combined results keyed by [`LoadCombinationSpec::id`].
+    pub combination_results: BTreeMap<u64, StaticFeaResult>,
 }

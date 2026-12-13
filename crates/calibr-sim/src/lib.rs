@@ -29,21 +29,25 @@ pub use dfm::{
 pub use error::{CsrMatrix, SimError};
 pub use fcm::{FcmBoundaryCondition, FcmConfig, FcmResult, solve_immersed_fcm};
 pub use fea::{
-    BucklingFeaResult, DirichletBc, FixedTemperatureBc, HAdaptiveConfig, HAdaptiveResult,
-    HAdaptiveStep, IsotropicMaterial, ModalFeaResult, NodalLoad, ReactionEquilibriumReport,
-    SimpConfig, SimpResult, SparsePreconditioner, StaticFeaResult, StaticSolverConfig,
-    StressProbeResult, SurfaceHeatFlux, SurfaceTraction, ThermalFeaResult,
-    assemble_tet_stiffness_csr, assemble_tet_stiffness_csr_multimaterial, bridge_hex8_static_femr,
-    build_bearing_nodal_loads, build_centrifugal_nodal_loads, build_torque_nodal_loads,
-    check_boundary_conditions, compute_nodal_fos, compute_reaction_equilibrium, probe_point_stress,
-    solve_h_adaptive_static, solve_simp_topology, solve_tet_buckling,
+    BatchStudyResult, BearingProfile, BucklingFeaResult, DirichletBc, FixedTemperatureBc,
+    ForceDistribution, HAdaptiveConfig, HAdaptiveResult, HAdaptiveStep, IsotropicMaterial,
+    LoadCaseSpec, LoadCombinationKind, LoadCombinationSpec, LoadCsys, LoadSpec, ModalFeaResult,
+    NodalLoad, ReactionEquilibriumReport, RemoteCoupling, SimpConfig, SimpResult,
+    SparsePreconditioner, StaticFeaResult, StaticSolverConfig, StaticStudyResult,
+    StressProbeResult, SupportSpec, SurfaceHeatFlux, SurfaceTraction, TargetGeometry,
+    ThermalFeaResult, TorqueCoupling, assemble_tet_stiffness_csr,
+    assemble_tet_stiffness_csr_multimaterial, bridge_hex8_static_femr, build_bearing_nodal_loads,
+    build_centrifugal_nodal_loads, build_torque_nodal_loads, check_boundary_conditions,
+    compute_nodal_fos, compute_reaction_equilibrium, probe_point_stress, solve_h_adaptive_static,
+    solve_load_cases_and_combinations, solve_simp_topology, solve_static_study, solve_tet_buckling,
     solve_tet_buckling_with_cancel, solve_tet_modal, solve_tet_modal_with_cancel, solve_tet_static,
     solve_tet_static_with_config, solve_tet_thermal,
 };
 pub use handoff::{export_gmsh_msh41, export_inp};
 pub use mesher::{
-    ElementOrder, MeshQualityReport, StudyKind, TetMesh, defeature_for_fea,
-    generate_tet_mesh_from_box, generate_tet_mesh_from_solid,
+    AnalysisImprintMap, ElementOrder, LocalizedRegionSpec, MeshControlRegion, MeshControlSpec,
+    MeshQualityReport, MeshSizingField, SizingSource, StudyKind, TetMesh, defeature_for_fea,
+    generate_tet_mesh_from_box, generate_tet_mesh_from_solid, generate_tet_mesh_with_controls,
 };
 pub use multiphysics::{
     Beam3dElement, BeamShellStaticResult, BoltPreloadResult, BoltPreloadSpec, ContactPairResult,

@@ -1,8 +1,14 @@
 //! Boundary-condition validation and structural DOF partitioning.
 
-use super::types::DirichletBc;
-use crate::error::{SimError, norm3, scale3, sub3};
-use crate::mesher::{ElementOrder, TetMesh};
+use std::collections::{BTreeMap, BTreeSet};
+
+use cadr::brep::{BrepModel, Surface};
+
+use super::types::{DirichletBc, LoadCsys, TargetGeometry};
+use crate::error::{SimError, add3, cross3, dot3, norm_sq3, norm3, scale3, sub3};
+use crate::mesher::{
+    AnalysisImprintMap, ElementOrder, LocalizedRegionSpec, TetMesh, sorted_edge_key,
+};
 
 /// Validates Dirichlet boundary conditions before stiffness assembly, rejecting out-of-range
 /// nodes, non-finite values, or under-constrained rigid-body modes.
@@ -249,4 +255,384 @@ pub(super) fn build_global_to_free_map(n_dof: usize, free: &[usize]) -> Vec<Opti
         map[g_dof] = Some(f_idx);
     }
     map
+}
+
+/// Resolved mesh nodes, boundary triangles, edge segments, and planarity diagnostics for a
+/// [`TargetGeometry`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ResolvedTarget {
+    pub(crate) nodes: BTreeSet<usize>,
+    pub(crate) triangles: Vec<[usize; 3]>,
+    pub(crate) edge_segments: Vec<[usize; 2]>,
+    pub(crate) is_planar: bool,
+    pub(crate) average_normal: Option<[f64; 3]>,
+}
+
+fn check_point_in_patch_on_mesh(
+    region: &LocalizedRegionSpec,
+    surface: Option<&Surface>,
+    p: [f64; 3],
+    fallback_normal: [f64; 3],
+) -> bool {
+    match region {
+        LocalizedRegionSpec::CircularPatch {
+            center_mm,
+            diameter_mm,
+            ..
+        } => {
+            let c = surface
+                .and_then(|s| {
+                    s.uv_project(*center_mm)
+                        .ok()
+                        .and_then(|(u, v)| s.try_eval(u, v).ok())
+                })
+                .unwrap_or(*center_mm);
+            norm3(sub3(p, c)) <= 0.5 * diameter_mm + 1e-6
+        }
+        LocalizedRegionSpec::RectPatch {
+            center_mm,
+            width_mm,
+            height_mm,
+            tangent_u,
+            ..
+        } => {
+            let (c, e_n) = if let Some(s) = surface
+                && let Ok((u, v)) = s.uv_project(*center_mm)
+                && let Ok(q) = s.try_eval(u, v)
+                && let Ok(n) = s.try_normal(u, v)
+            {
+                let n_len = norm3(n);
+                let n_unit = if n_len > 1e-12 {
+                    scale3(n, n_len.recip())
+                } else {
+                    fallback_normal
+                };
+                (q, n_unit)
+            } else {
+                (*center_mm, fallback_normal)
+            };
+            let mut u_cand = sub3(*tangent_u, scale3(e_n, dot3(*tangent_u, e_n)));
+            if norm3(u_cand) <= 1e-12 {
+                u_cand = if e_n[0].abs() < 0.9 {
+                    sub3([1.0, 0.0, 0.0], scale3(e_n, e_n[0]))
+                } else {
+                    sub3([0.0, 1.0, 0.0], scale3(e_n, e_n[1]))
+                };
+            }
+            let e_u = scale3(u_cand, norm3(u_cand).recip());
+            let e_v = cross3(e_n, e_u);
+            let rel = sub3(p, c);
+            dot3(rel, e_u).abs() <= 0.5 * width_mm + 1e-6
+                && dot3(rel, e_v).abs() <= 0.5 * height_mm + 1e-6
+        }
+    }
+}
+
+fn summarize_triangles_planarity(
+    mesh: &TetMesh,
+    triangles: &[[usize; 3]],
+    all_surfaces_planar: Option<bool>,
+) -> (bool, Option<[f64; 3]>) {
+    if triangles.is_empty() {
+        return (all_surfaces_planar.unwrap_or(false), None);
+    }
+    let mut n_sum = [0.0_f64; 3];
+    let mut unit_normals = Vec::with_capacity(triangles.len());
+    for &[i0, i1, i2] in triangles {
+        let e1 = sub3(mesh.nodes[i1], mesh.nodes[i0]);
+        let e2 = sub3(mesh.nodes[i2], mesh.nodes[i0]);
+        let c = cross3(e1, e2);
+        let len = norm3(c);
+        if len > 1e-18 && len.is_finite() {
+            n_sum = add3(n_sum, c);
+            unit_normals.push(scale3(c, len.recip()));
+        }
+    }
+    let sum_len = norm3(n_sum);
+    if !sum_len.is_finite() || sum_len <= 1e-18 {
+        return (false, None);
+    }
+    let avg = scale3(n_sum, sum_len.recip());
+    let normals_agree = unit_normals.iter().all(|&n| dot3(n, avg) >= 0.999);
+    let is_planar = all_surfaces_planar.unwrap_or(true) && normals_agree;
+    (is_planar, Some(avg))
+}
+
+/// Resolves a [`TargetGeometry`] against `mesh` (with optional `imprint` and `model`).
+pub(crate) fn resolve_target_geometry(
+    mesh: &TetMesh,
+    imprint: Option<&AnalysisImprintMap>,
+    model: Option<&BrepModel>,
+    target: &TargetGeometry,
+) -> Result<ResolvedTarget, SimError> {
+    match target {
+        TargetGeometry::Faces(fids) => {
+            if fids.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::Faces cannot be empty".to_string(),
+                ));
+            }
+            let mut nodes = BTreeSet::new();
+            let mut triangles = Vec::new();
+            let mut subface_ids = Vec::new();
+            for &fid in fids {
+                if let Some(imp) = imprint {
+                    subface_ids.extend(imp.subfaces_for_face(fid));
+                } else {
+                    subface_ids.push(fid);
+                }
+            }
+            let mut all_planar_opt: Option<bool> = Some(true);
+            for &sfid in &subface_ids {
+                if let Some(f_nodes) = mesh.boundary_face_nodes.get(&sfid) {
+                    nodes.extend(f_nodes.iter().copied());
+                }
+                triangles.extend(mesh.boundary_triangles_for_face(sfid));
+                let surf_planar = imprint
+                    .and_then(|imp| imp.face_surfaces.get(&sfid).map(|(s, _)| s))
+                    .or_else(|| model.and_then(|m| m.faces.get(sfid).map(|f| &f.surface)))
+                    .map(|s| matches!(s, Surface::Plane { .. }));
+                match (all_planar_opt, surf_planar) {
+                    (Some(prev), Some(curr)) => all_planar_opt = Some(prev && curr),
+                    (_, None) => all_planar_opt = None,
+                    _ => {}
+                }
+            }
+            if nodes.is_empty() || triangles.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::Faces resolved to zero mesh triangles or nodes".to_string(),
+                ));
+            }
+            let (is_planar, average_normal) =
+                summarize_triangles_planarity(mesh, &triangles, all_planar_opt);
+            Ok(ResolvedTarget {
+                nodes,
+                triangles,
+                is_planar,
+                average_normal,
+                ..ResolvedTarget::default()
+            })
+        }
+        TargetGeometry::Edges(eids) => {
+            if eids.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::Edges cannot be empty".to_string(),
+                ));
+            }
+            let mut nodes = BTreeSet::new();
+            let mut edge_segments = Vec::new();
+            for &eid in eids {
+                if let Some(e_nodes) = mesh.boundary_edge_nodes.get(&eid) {
+                    nodes.extend(e_nodes.iter().copied());
+                }
+                if let Some(segs) = mesh.boundary_edge_segs.get(&eid) {
+                    edge_segments.extend_from_slice(segs);
+                }
+            }
+            if nodes.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::Edges resolved to zero mesh nodes".to_string(),
+                ));
+            }
+            Ok(ResolvedTarget {
+                nodes,
+                edge_segments,
+                ..ResolvedTarget::default()
+            })
+        }
+        TargetGeometry::Vertices(vids) => {
+            if vids.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::Vertices cannot be empty".to_string(),
+                ));
+            }
+            let mut nodes = BTreeSet::new();
+            for &vid in vids {
+                let &ni = mesh.vertex_nodes.get(&vid).ok_or_else(|| {
+                    SimError::InvalidParameter(format!(
+                        "TargetGeometry::Vertices missing vertex {vid:?} in mesh provenance"
+                    ))
+                })?;
+                nodes.insert(ni);
+            }
+            Ok(ResolvedTarget {
+                nodes,
+                ..ResolvedTarget::default()
+            })
+        }
+        TargetGeometry::CircularPatch { .. } | TargetGeometry::RectPatch { .. } => {
+            let region = target.localized_region().ok_or_else(|| {
+                SimError::InvalidParameter("expected localized patch region".to_string())
+            })?;
+            region.validate()?;
+            let host = region.host_face();
+            let mut nodes = BTreeSet::new();
+            let mut triangles = Vec::new();
+
+            if let Some(imp) = imprint
+                && let Some(r_idx) = imp.find_region_index(&region)
+            {
+                if let Some(r_tris) = imp.region_tris.get(&r_idx) {
+                    triangles.extend_from_slice(r_tris);
+                }
+                if let Some(r_nodes) = imp.region_nodes.get(&r_idx) {
+                    nodes.extend(r_nodes.iter().copied());
+                }
+            }
+
+            if triangles.is_empty() {
+                let subfaces =
+                    imprint.map_or_else(|| vec![host], |imp| imp.subfaces_for_face(host));
+                let mids = mesh.edge_midside_lookup();
+                for sfid in subfaces {
+                    let surf = imprint
+                        .and_then(|imp| imp.face_surfaces.get(&sfid).map(|(s, _)| s))
+                        .or_else(|| model.and_then(|m| m.faces.get(sfid).map(|f| &f.surface)));
+                    let sf_tris = mesh.boundary_triangles_for_face(sfid);
+                    let (_, avg_n) = summarize_triangles_planarity(mesh, &sf_tris, None);
+                    let fallback_n = avg_n.unwrap_or([0.0, 0.0, 1.0]);
+                    for tri in sf_tris {
+                        let p0 = mesh.nodes[tri[0]];
+                        let p1 = mesh.nodes[tri[1]];
+                        let p2 = mesh.nodes[tri[2]];
+                        let centroid = [
+                            (p0[0] + p1[0] + p2[0]) / 3.0,
+                            (p0[1] + p1[1] + p2[1]) / 3.0,
+                            (p0[2] + p1[2] + p2[2]) / 3.0,
+                        ];
+                        if check_point_in_patch_on_mesh(&region, surf, centroid, fallback_n) {
+                            triangles.push(tri);
+                            nodes.extend(tri);
+                            if matches!(
+                                mesh.order,
+                                ElementOrder::Tet10Straight | ElementOrder::Tet10Curved
+                            ) {
+                                for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                                    if let Some(&mid) = mids.get(&sorted_edge_key(e.0, e.1)) {
+                                        nodes.insert(mid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if nodes.is_empty() || triangles.is_empty() {
+                return Err(SimError::InvalidParameter(
+                    "localized patch target resolved to zero mesh triangles or nodes".to_string(),
+                ));
+            }
+            let (is_planar, average_normal) = summarize_triangles_planarity(mesh, &triangles, None);
+            Ok(ResolvedTarget {
+                nodes,
+                triangles,
+                is_planar,
+                average_normal,
+                ..ResolvedTarget::default()
+            })
+        }
+        TargetGeometry::Point { pos_mm } => {
+            if !pos_mm.iter().all(|v| v.is_finite()) {
+                return Err(SimError::InvalidParameter(
+                    "TargetGeometry::Point coordinates must be finite".to_string(),
+                ));
+            }
+            if mesh.nodes.is_empty() {
+                return Err(SimError::MeshQuality(
+                    "mesh contains zero nodes".to_string(),
+                ));
+            }
+            let mut best_idx = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for (ni, &p) in mesh.nodes.iter().enumerate() {
+                let d2 = norm_sq3(sub3(p, *pos_mm));
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = ni;
+                }
+            }
+            Ok(ResolvedTarget {
+                nodes: BTreeSet::from([best_idx]),
+                ..ResolvedTarget::default()
+            })
+        }
+        TargetGeometry::AllBodies => Ok(ResolvedTarget {
+            nodes: (0..mesh.nodes.len()).collect(),
+            ..ResolvedTarget::default()
+        }),
+    }
+}
+
+/// Computes area-weighted unit surface normals per node across `triangles`.
+pub(crate) fn compute_nodal_normals_from_triangles(
+    mesh: &TetMesh,
+    triangles: &[[usize; 3]],
+) -> BTreeMap<usize, [f64; 3]> {
+    let mids = mesh.edge_midside_lookup();
+    let mut accum: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+    let is_tet10 = matches!(
+        mesh.order,
+        ElementOrder::Tet10Straight | ElementOrder::Tet10Curved
+    );
+    for &tri in triangles {
+        let n = cross3(
+            sub3(mesh.nodes[tri[1]], mesh.nodes[tri[0]]),
+            sub3(mesh.nodes[tri[2]], mesh.nodes[tri[0]]),
+        );
+        for &vi in &tri {
+            let entry = accum.entry(vi).or_insert([0.0; 3]);
+            *entry = add3(*entry, n);
+        }
+        if is_tet10 {
+            for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                if let Some(&mid) = mids.get(&sorted_edge_key(a, b)) {
+                    let entry = accum.entry(mid).or_insert([0.0; 3]);
+                    *entry = add3(*entry, n);
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (ni, n_vec) in accum {
+        let len = norm3(n_vec);
+        if len > 1e-18 && len.is_finite() {
+            out.insert(ni, scale3(n_vec, len.recip()));
+        }
+    }
+    out
+}
+
+/// Builds an orthonormal `[e1, e2, e3]` rotation basis from `LoadCsys::LocalCartesian` axes.
+pub(crate) fn cartesian_basis_from_csys(csys: LoadCsys) -> Result<[[f64; 3]; 3], SimError> {
+    match csys {
+        LoadCsys::Global => Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        LoadCsys::LocalCartesian { x_axis, z_axis, .. } => {
+            if !x_axis.iter().all(|v| v.is_finite()) || !z_axis.iter().all(|v| v.is_finite()) {
+                return Err(SimError::InvalidParameter(
+                    "LocalCartesian axes must be finite".to_string(),
+                ));
+            }
+            let x_len = norm3(x_axis);
+            if x_len <= 1e-15 {
+                return Err(SimError::InvalidParameter(
+                    "LocalCartesian x_axis cannot be zero".to_string(),
+                ));
+            }
+            let e1 = scale3(x_axis, x_len.recip());
+            let z_orth = sub3(z_axis, scale3(e1, dot3(z_axis, e1)));
+            let z_len = norm3(z_orth);
+            if z_len <= 1e-12 {
+                return Err(SimError::InvalidParameter(
+                    "LocalCartesian z_axis is collinear with x_axis".to_string(),
+                ));
+            }
+            let e3 = scale3(z_orth, z_len.recip());
+            let e2 = cross3(e3, e1);
+            Ok([e1, e2, e3])
+        }
+        LoadCsys::Cylindrical { .. } => Err(SimError::InvalidParameter(
+            "expected Cartesian coordinate system".to_string(),
+        )),
+    }
 }

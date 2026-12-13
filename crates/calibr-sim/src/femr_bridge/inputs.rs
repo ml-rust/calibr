@@ -1,32 +1,42 @@
 //! Calibr-to-`femr` input conversions: unit factors, error mapping, meshes, materials, supports,
 //! loads, contact pairs, bolts, and the converted study inputs.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
+use cadr::brep::BrepModel;
 use femr::FemrError;
 use femr::core::{
-    FixedTemperature, SolidMaterial, SolidNodalLoad, SolidSupport, SurfaceConvection,
-    SurfaceHeatFlux as FemrSurfaceHeatFlux, SurfaceTraction as FemrSurfaceTraction, TetElements,
-    TetMesh as FemrTetMesh,
+    FixedTemperature, LinearMpc, LocalFrame, LocalSupport, PilotNode, SolidMaterial,
+    SolidNodalLoad, SolidSupport, SurfaceConvection, SurfaceHeatFlux as FemrSurfaceHeatFlux,
+    SurfaceTraction as FemrSurfaceTraction, SurfaceTractionField, TetElements,
+    TetMesh as FemrTetMesh, TractionFieldKind, WinklerSupport,
 };
 use femr::material::{
     FatigueSpec as FemrFatigueSpec, J2Plasticity, MaterialError, MaterialOrientation, Matrix6,
     OrthotropicMaterial as FemrOrthotropicMaterial, TsaiWuStrengths,
 };
 use femr::solver::{
-    BoltSpec, ContactPair, FcmBoundaryCondition as FemrFcmBoundaryCondition, RigidContactPlane,
-    TetMaterials, TetStructuralProblem,
+    BearingProfile as FemrBearingProfile, BoltSpec, ContactPair,
+    FcmBoundaryCondition as FemrFcmBoundaryCondition, RbeCoupling as FemrRbeCoupling,
+    RigidContactPlane, StaticSolidProblem, TetMaterials, TetStructuralProblem,
+    build_bearing_nodal_loads_consistent, build_gravity_nodal_loads, build_remote_force_rbe,
+    build_rotational_body_loads, build_torque_nodal_loads_consistent,
 };
 use numr::dtype::DType;
 use numr::runtime::Runtime;
 
-use crate::error::{SimError, check_cancelled, check_float_dtype};
+use crate::error::{SimError, add3, check_cancelled, check_float_dtype, norm3, scale3};
 use crate::fcm::FcmBoundaryCondition;
 use crate::fea::{
-    DirichletBc, FixedTemperatureBc, IsotropicMaterial, NodalLoad, SurfaceHeatFlux,
-    SurfaceTraction, check_geometric_rigid_body_modes,
+    BearingProfile, DirichletBc, FixedTemperatureBc, ForceDistribution, IsotropicMaterial,
+    LoadCsys, LoadSpec, NodalLoad, RemoteCoupling, SupportSpec, SurfaceHeatFlux, SurfaceTraction,
+    TargetGeometry, TorqueCoupling, build_edge_force_nodal_loads, build_point_force_nodal_loads,
+    cartesian_basis_from_csys, check_geometric_rigid_body_modes,
+    compute_nodal_normals_from_triangles, resolve_target_geometry, surface_area_mm2,
+    transform_vector_csys,
 };
-use crate::mesher::{ElementOrder, TetMesh};
+use crate::mesher::{AnalysisImprintMap, ElementOrder, TetMesh};
 use crate::multiphysics::{
     BoltPreloadSpec, ContactPairSpec, PlasticMaterial as BilinearPlasticMaterial,
 };
@@ -48,6 +58,8 @@ pub(super) const N_PER_M_TO_N_PER_MM: f64 = 1e-3;
 const N_PER_MM_TO_N_PER_M: f64 = 1e3;
 /// Square millimeters to square meters.
 pub(super) const MM2_TO_M2: f64 = 1e-6;
+/// Winkler volumetric foundation stiffness `N/mm^3` to SI `N/m^3`.
+pub(crate) const N_PER_MM3_TO_N_PER_M3: f64 = 1e9;
 /// Millimeters to the fourth power to meters to the fourth power (second moments of area).
 pub(super) const MM4_TO_M4: f64 = 1e-12;
 /// Offset from degrees Celsius to kelvin.
@@ -538,5 +550,577 @@ impl FemrStructural {
     /// Single-material `femr` problem over the converted inputs.
     pub(crate) fn problem(&self) -> TetStructuralProblem<'_> {
         self.boundary.problem(&self.material)
+    }
+}
+
+const fn femr_bearing_profile(profile: BearingProfile) -> FemrBearingProfile {
+    match profile {
+        BearingProfile::Cosine => FemrBearingProfile::Cosine,
+        BearingProfile::Parabolic => FemrBearingProfile::Parabolic,
+        BearingProfile::Hertzian { half_angle_rad } => {
+            FemrBearingProfile::Hertzian { half_angle_rad }
+        }
+    }
+}
+
+const fn femr_remote_coupling(coupling: RemoteCoupling) -> FemrRbeCoupling {
+    match coupling {
+        RemoteCoupling::RigidRbe2 => FemrRbeCoupling::RigidRbe2,
+        RemoteCoupling::DeformableRbe3 => FemrRbeCoupling::DeformableRbe3,
+    }
+}
+
+fn unit_vector(v: [f64; 3], label: &str) -> Result<[f64; 3], SimError> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return Err(SimError::InvalidParameter(format!(
+            "{label} must contain finite components"
+        )));
+    }
+    let len = norm3(v);
+    if len <= 1e-15 {
+        return Err(SimError::InvalidParameter(format!(
+            "{label} cannot have zero magnitude"
+        )));
+    }
+    Ok(scale3(v, len.recip()))
+}
+
+/// Converted extended structural study inputs (`femr` SI units) supporting local-frame supports,
+/// Winkler foundations, RBE2/RBE3 MPCs, and all consistent surface/body loads.
+pub(crate) struct FemrStudyInputs {
+    pub(crate) mesh: FemrTetMesh,
+    pub(crate) material: SolidMaterial,
+    pub(crate) supports: Vec<SolidSupport>,
+    pub(crate) local_supports: Vec<LocalSupport>,
+    pub(crate) winkler_supports: Vec<WinklerSupport>,
+    pub(crate) mpcs: Vec<LinearMpc>,
+    pub(crate) pilots: Vec<PilotNode>,
+    pub(crate) nodal_loads: Vec<SolidNodalLoad>,
+    pub(crate) tractions: Vec<FemrSurfaceTraction>,
+    pub(crate) traction_fields: Vec<SurfaceTractionField>,
+}
+
+impl FemrStudyInputs {
+    /// Converts supports and loads into validated SI `femr` inputs without solving yet.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare<R: Runtime<DType = DType>>(
+        mesh: &TetMesh,
+        imprint: Option<&AnalysisImprintMap>,
+        model: Option<&BrepModel>,
+        material: &IsotropicMaterial,
+        supports: &[SupportSpec],
+        loads: &[LoadSpec],
+        cancel: Option<&AtomicBool>,
+        dtype: DType,
+    ) -> Result<Self, SimError> {
+        check_cancelled(cancel)?;
+        check_float_dtype::<R>(dtype)?;
+        let femr_mesh = femr_mesh(mesh)?;
+        let femr_mat = femr_material(material);
+        femr_mat.validate().map_err(sim_error)?;
+
+        let mut solid_supports = Vec::new();
+        let mut local_supports = Vec::new();
+        let mut winkler_supports = Vec::new();
+
+        for sup in supports {
+            match sup {
+                SupportSpec::Fixed { target } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    solid_supports.push(SolidSupport::clamped(resolved.nodes));
+                }
+                SupportSpec::Roller { target, normal } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    if let Some(n_override) = normal {
+                        let n_unit = unit_vector(*n_override, "roller normal")?;
+                        local_supports.push(LocalSupport::roller(resolved.nodes, n_unit));
+                    } else if resolved.is_planar
+                        && let Some(avg_n) = resolved.average_normal
+                    {
+                        local_supports.push(LocalSupport::roller(resolved.nodes, avg_n));
+                    } else if !resolved.triangles.is_empty() {
+                        let nodal_normals =
+                            compute_nodal_normals_from_triangles(mesh, &resolved.triangles);
+                        for ni in resolved.nodes {
+                            let n_i = nodal_normals
+                                .get(&ni)
+                                .copied()
+                                .or(resolved.average_normal)
+                                .ok_or_else(|| {
+                                    SimError::InvalidParameter(
+                                        "roller support failed to determine surface normal"
+                                            .to_string(),
+                                    )
+                                })?;
+                            local_supports.push(LocalSupport::roller(BTreeSet::from([ni]), n_i));
+                        }
+                    } else {
+                        return Err(SimError::InvalidParameter(
+                            "roller support without explicit normal requires surface triangles"
+                                .to_string(),
+                        ));
+                    }
+                }
+                SupportSpec::Pin {
+                    target,
+                    radial_fixed,
+                    axial_fixed,
+                    tangential_fixed,
+                    axis_origin_mm,
+                    axis_dir,
+                } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    let axis_u = unit_vector(*axis_dir, "pin axis_dir")?;
+                    if !axis_origin_mm.iter().all(|v| v.is_finite()) {
+                        return Err(SimError::InvalidParameter(
+                            "pin axis_origin_mm must be finite".to_string(),
+                        ));
+                    }
+                    local_supports.push(LocalSupport::cylindrical(
+                        resolved.nodes,
+                        point_m(*axis_origin_mm),
+                        axis_u,
+                        [*radial_fixed, *tangential_fixed, *axial_fixed],
+                    ));
+                }
+                SupportSpec::PrescribedDisplacement {
+                    target,
+                    fix_xyz,
+                    disp_mm,
+                    csys,
+                } => {
+                    if !disp_mm.iter().all(|v| v.is_finite()) {
+                        return Err(SimError::InvalidParameter(
+                            "PrescribedDisplacement disp_mm must be finite".to_string(),
+                        ));
+                    }
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    let prescribed_m = point_m(*disp_mm);
+                    match csys {
+                        LoadCsys::Global => {
+                            solid_supports.push(SolidSupport {
+                                nodes: resolved.nodes,
+                                fixed: *fix_xyz,
+                                prescribed_m,
+                            });
+                        }
+                        LoadCsys::LocalCartesian { .. } => {
+                            let axes = cartesian_basis_from_csys(*csys)?;
+                            local_supports.push(LocalSupport {
+                                nodes: resolved.nodes,
+                                frame: LocalFrame::Cartesian { axes },
+                                fixed_local: *fix_xyz,
+                                prescribed_local_m: prescribed_m,
+                            });
+                        }
+                        LoadCsys::Cylindrical {
+                            origin_mm,
+                            axis_dir,
+                        } => {
+                            let axis_u = unit_vector(*axis_dir, "cylindrical support axis_dir")?;
+                            if !origin_mm.iter().all(|v| v.is_finite()) {
+                                return Err(SimError::InvalidParameter(
+                                    "cylindrical support origin_mm must be finite".to_string(),
+                                ));
+                            }
+                            local_supports.push(LocalSupport {
+                                nodes: resolved.nodes,
+                                frame: LocalFrame::Cylindrical {
+                                    origin_m: point_m(*origin_mm),
+                                    axis_dir: axis_u,
+                                },
+                                fixed_local: *fix_xyz,
+                                prescribed_local_m: prescribed_m,
+                            });
+                        }
+                    }
+                }
+                SupportSpec::Symmetry { target, normal } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    let sym_normal = if let Some(n_override) = normal {
+                        unit_vector(*n_override, "symmetry normal")?
+                    } else {
+                        if !resolved.is_planar {
+                            return Err(SimError::InvalidParameter(
+                                "Symmetry support requires planar target faces".to_string(),
+                            ));
+                        }
+                        resolved.average_normal.ok_or_else(|| {
+                            SimError::InvalidParameter(
+                                "Symmetry support requires a valid planar surface normal"
+                                    .to_string(),
+                            )
+                        })?
+                    };
+                    local_supports.push(LocalSupport::symmetry(resolved.nodes, sym_normal));
+                }
+                SupportSpec::ElasticWinkler {
+                    target,
+                    k_n_n_mm3,
+                    k_t_n_mm3,
+                } => {
+                    if !k_n_n_mm3.is_finite()
+                        || *k_n_n_mm3 < 0.0
+                        || !k_t_n_mm3.is_finite()
+                        || *k_t_n_mm3 < 0.0
+                    {
+                        return Err(SimError::InvalidParameter(
+                            "ElasticWinkler stiffnesses must be finite and >= 0".to_string(),
+                        ));
+                    }
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    if resolved.triangles.is_empty() {
+                        return Err(SimError::InvalidParameter(
+                            "ElasticWinkler target requires boundary surface triangles".to_string(),
+                        ));
+                    }
+                    winkler_supports.push(WinklerSupport {
+                        triangles: resolved.triangles,
+                        k_n_n_m3: k_n_n_mm3 * N_PER_MM3_TO_N_PER_M3,
+                        k_t_n_m3: k_t_n_mm3 * N_PER_MM3_TO_N_PER_M3,
+                    });
+                }
+            }
+        }
+
+        let mut nodal_loads = Vec::new();
+        let mut tractions = Vec::new();
+        let mut traction_fields = Vec::new();
+        let mut mpcs = Vec::new();
+        let mut pilots = Vec::new();
+
+        for load in loads {
+            match load {
+                LoadSpec::Force {
+                    target,
+                    force_n,
+                    csys,
+                    distribution,
+                } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    match target {
+                        TargetGeometry::Point { pos_mm } => {
+                            let f_global = transform_vector_csys(*csys, *pos_mm, *force_n)?;
+                            let pt_loads = build_point_force_nodal_loads(mesh, *pos_mm, f_global)?;
+                            nodal_loads.extend(femr_nodal_loads(&pt_loads));
+                        }
+                        TargetGeometry::Vertices(_) => {
+                            let n_verts = resolved.nodes.len();
+                            let scale_each = if *distribution == ForceDistribution::Total {
+                                (n_verts as f64).recip()
+                            } else {
+                                1.0
+                            };
+                            for ni in resolved.nodes {
+                                let f_global =
+                                    transform_vector_csys(*csys, mesh.nodes[ni], *force_n)?;
+                                nodal_loads.push(SolidNodalLoad {
+                                    node: ni,
+                                    force_n: scale3(f_global, scale_each),
+                                });
+                            }
+                        }
+                        TargetGeometry::Edges(_) => {
+                            let avg_pos = if let Some(&ni) = resolved.nodes.first() {
+                                mesh.nodes[ni]
+                            } else {
+                                [0.0; 3]
+                            };
+                            let f_global = transform_vector_csys(*csys, avg_pos, *force_n)?;
+                            let edge_loads = build_edge_force_nodal_loads(
+                                mesh,
+                                &resolved.edge_segments,
+                                f_global,
+                                *distribution == ForceDistribution::TractionMpa,
+                            )?;
+                            nodal_loads.extend(femr_nodal_loads(&edge_loads));
+                        }
+                        TargetGeometry::Faces(_)
+                        | TargetGeometry::CircularPatch { .. }
+                        | TargetGeometry::RectPatch { .. } => {
+                            if resolved.triangles.is_empty() {
+                                return Err(SimError::InvalidParameter(
+                                    "surface force target resolved to zero boundary triangles"
+                                        .to_string(),
+                                ));
+                            }
+                            let area = surface_area_mm2(mesh, &resolved.triangles)?;
+                            if area <= 1e-15 {
+                                return Err(SimError::MeshQuality(
+                                    "surface force target has zero area".to_string(),
+                                ));
+                            }
+                            match csys {
+                                LoadCsys::Global | LoadCsys::LocalCartesian { .. } => {
+                                    let f_global =
+                                        transform_vector_csys(*csys, [0.0; 3], *force_n)?;
+                                    let t_mpa = if *distribution == ForceDistribution::Total {
+                                        scale3(f_global, area.recip())
+                                    } else {
+                                        f_global
+                                    };
+                                    tractions.push(FemrSurfaceTraction {
+                                        triangles: resolved.triangles,
+                                        traction_pa: t_mpa.map(|v| v * MPA_TO_PA),
+                                    });
+                                }
+                                LoadCsys::Cylindrical { .. } => {
+                                    let scale_area = if *distribution == ForceDistribution::Total {
+                                        area.recip()
+                                    } else {
+                                        1.0
+                                    };
+                                    let mut nodal_traction_pa = BTreeMap::new();
+                                    for ni in resolved.nodes {
+                                        let f_g =
+                                            transform_vector_csys(*csys, mesh.nodes[ni], *force_n)?;
+                                        nodal_traction_pa
+                                            .insert(ni, scale3(f_g, scale_area * MPA_TO_PA));
+                                    }
+                                    traction_fields.push(SurfaceTractionField {
+                                        triangles: resolved.triangles,
+                                        field: TractionFieldKind::Spatial { nodal_traction_pa },
+                                    });
+                                }
+                            }
+                        }
+                        TargetGeometry::AllBodies => {
+                            return Err(SimError::InvalidParameter(
+                                "LoadSpec::Force does not support TargetGeometry::AllBodies"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                LoadSpec::Pressure {
+                    target,
+                    pressure_mpa,
+                } => {
+                    if !pressure_mpa.is_finite() {
+                        return Err(SimError::InvalidParameter(
+                            "LoadSpec::Pressure pressure_mpa must be finite".to_string(),
+                        ));
+                    }
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    if resolved.triangles.is_empty() {
+                        return Err(SimError::InvalidParameter(
+                            "LoadSpec::Pressure target resolved to zero boundary triangles"
+                                .to_string(),
+                        ));
+                    }
+                    traction_fields.push(SurfaceTractionField {
+                        triangles: resolved.triangles,
+                        field: TractionFieldKind::UniformNormal {
+                            pressure_pa: pressure_mpa * MPA_TO_PA,
+                        },
+                    });
+                }
+                LoadSpec::Hydrostatic {
+                    target,
+                    p0_mpa,
+                    ref_point_mm,
+                    fluid_density_kg_m3,
+                    gravity_m_s2,
+                    compressive_only,
+                } => {
+                    if !p0_mpa.is_finite()
+                        || !ref_point_mm.iter().all(|v| v.is_finite())
+                        || !fluid_density_kg_m3.is_finite()
+                        || *fluid_density_kg_m3 < 0.0
+                        || !gravity_m_s2.iter().all(|v| v.is_finite())
+                    {
+                        return Err(SimError::InvalidParameter(
+                            "LoadSpec::Hydrostatic parameters must be finite and density >= 0"
+                                .to_string(),
+                        ));
+                    }
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    if resolved.triangles.is_empty() {
+                        return Err(SimError::InvalidParameter(
+                            "LoadSpec::Hydrostatic target resolved to zero boundary triangles"
+                                .to_string(),
+                        ));
+                    }
+                    traction_fields.push(SurfaceTractionField {
+                        triangles: resolved.triangles,
+                        field: TractionFieldKind::Hydrostatic {
+                            p0_pa: p0_mpa * MPA_TO_PA,
+                            ref_point_m: point_m(*ref_point_mm),
+                            fluid_density_kg_m3: *fluid_density_kg_m3,
+                            gravity_m_s2: *gravity_m_s2,
+                            compressive_only: *compressive_only,
+                        },
+                    });
+                }
+                LoadSpec::Bearing {
+                    target,
+                    axis_origin_mm,
+                    axis_dir,
+                    load_dir,
+                    total_force_n,
+                    profile,
+                } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    let bearing_loads = build_bearing_nodal_loads_consistent(
+                        &femr_mesh,
+                        &resolved.triangles,
+                        point_m(*axis_origin_mm),
+                        *axis_dir,
+                        *load_dir,
+                        *total_force_n,
+                        femr_bearing_profile(*profile),
+                    )
+                    .map_err(sim_error)?;
+                    nodal_loads.extend(bearing_loads);
+                }
+                LoadSpec::Torque {
+                    target,
+                    axis_origin_mm,
+                    axis_dir,
+                    moment_nm,
+                    coupling,
+                } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    match coupling {
+                        TorqueCoupling::ConsistentCouple => {
+                            let torque_loads = build_torque_nodal_loads_consistent(
+                                &femr_mesh,
+                                &resolved.triangles,
+                                point_m(*axis_origin_mm),
+                                *axis_dir,
+                                *moment_nm,
+                            )
+                            .map_err(sim_error)?;
+                            nodal_loads.extend(torque_loads);
+                        }
+                        TorqueCoupling::RigidRbe2 | TorqueCoupling::DistributingRbe3 => {
+                            let axis_u = unit_vector(*axis_dir, "torque axis_dir")?;
+                            if !moment_nm.is_finite() {
+                                return Err(SimError::InvalidParameter(
+                                    "torque moment_nm must be finite".to_string(),
+                                ));
+                            }
+                            let pilot_idx = pilots.len();
+                            let rbe_mode = match coupling {
+                                TorqueCoupling::RigidRbe2 => FemrRbeCoupling::RigidRbe2,
+                                _ => FemrRbeCoupling::DeformableRbe3,
+                            };
+                            let rbe = build_remote_force_rbe(
+                                &femr_mesh,
+                                &resolved.triangles,
+                                pilot_idx,
+                                point_m(*axis_origin_mm),
+                                [0.0; 3],
+                                scale3(axis_u, *moment_nm),
+                                rbe_mode,
+                            )
+                            .map_err(sim_error)?;
+                            pilots.push(rbe.pilot);
+                            mpcs.extend(rbe.mpcs);
+                        }
+                    }
+                }
+                LoadSpec::RemoteForce {
+                    target,
+                    ref_point_mm,
+                    force_n,
+                    moment_nm,
+                    coupling,
+                } => {
+                    let resolved = resolve_target_geometry(mesh, imprint, model, target)?;
+                    let pilot_idx = pilots.len();
+                    let rbe = build_remote_force_rbe(
+                        &femr_mesh,
+                        &resolved.triangles,
+                        pilot_idx,
+                        point_m(*ref_point_mm),
+                        *force_n,
+                        *moment_nm,
+                        femr_remote_coupling(*coupling),
+                    )
+                    .map_err(sim_error)?;
+                    pilots.push(rbe.pilot);
+                    mpcs.extend(rbe.mpcs);
+                }
+                LoadSpec::Gravity {
+                    target,
+                    gravity_m_s2,
+                } => {
+                    if !matches!(target, TargetGeometry::AllBodies) {
+                        return Err(SimError::InvalidParameter(
+                            "LoadSpec::Gravity requires TargetGeometry::AllBodies".to_string(),
+                        ));
+                    }
+                    let grav = build_gravity_nodal_loads(
+                        &femr_mesh,
+                        TetMaterials::Uniform(&femr_mat),
+                        *gravity_m_s2,
+                    )
+                    .map_err(sim_error)?;
+                    nodal_loads.extend(grav);
+                }
+                LoadSpec::Centrifugal {
+                    target,
+                    axis_origin_mm,
+                    axis_dir,
+                    omega_rad_s,
+                    alpha_rad_s2,
+                } => {
+                    if !matches!(target, TargetGeometry::AllBodies) {
+                        return Err(SimError::InvalidParameter(
+                            "LoadSpec::Centrifugal requires TargetGeometry::AllBodies".to_string(),
+                        ));
+                    }
+                    let rot = build_rotational_body_loads(
+                        &femr_mesh,
+                        TetMaterials::Uniform(&femr_mat),
+                        point_m(*axis_origin_mm),
+                        *axis_dir,
+                        *omega_rad_s,
+                        *alpha_rad_s2,
+                    )
+                    .map_err(sim_error)?;
+                    nodal_loads.extend(rot);
+                }
+            }
+        }
+
+        // Merge duplicate nodal loads onto unique node indices in canonical ascending order.
+        let mut merged_nodal: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
+        for nl in nodal_loads {
+            let slot = merged_nodal.entry(nl.node).or_insert([0.0; 3]);
+            *slot = add3(*slot, nl.force_n);
+        }
+        let nodal_loads: Vec<SolidNodalLoad> = merged_nodal
+            .into_iter()
+            .filter_map(|(node, force_n)| {
+                (force_n[0] != 0.0 || force_n[1] != 0.0 || force_n[2] != 0.0)
+                    .then_some(SolidNodalLoad { node, force_n })
+            })
+            .collect();
+
+        Ok(Self {
+            mesh: femr_mesh,
+            material: femr_mat,
+            supports: solid_supports,
+            local_supports,
+            winkler_supports,
+            mpcs,
+            pilots,
+            nodal_loads,
+            tractions,
+            traction_fields,
+        })
+    }
+
+    /// Borrows a [`StaticSolidProblem`] over the converted SI inputs.
+    pub(crate) fn problem(&self) -> StaticSolidProblem<'_> {
+        StaticSolidProblem::new(&self.mesh, &self.material)
+            .with_supports(&self.supports)
+            .with_local_supports(&self.local_supports)
+            .with_winkler_supports(&self.winkler_supports)
+            .with_mpcs(&self.mpcs, &self.pilots)
+            .with_loads(&self.nodal_loads, &self.tractions)
+            .with_traction_fields(&self.traction_fields)
     }
 }

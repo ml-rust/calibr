@@ -639,7 +639,10 @@ impl OrbitCamera {
                 let d = (radius / half_fov.sin()) * 1.25;
                 self.ortho_half_height = radius * 1.15;
                 self.near = (d - radius * 3.0).max(radius * 1e-3);
-                self.far = (d + radius * 4.0).max(self.near + 100.0);
+                self.far = (d * 20.0)
+                    .max(radius * 40.0)
+                    .max(5_000.0)
+                    .max(self.near + 100.0);
                 d
             }
             None => norm3(sub3(self.eye, self.target)).max(1.0),
@@ -670,7 +673,10 @@ impl OrbitCamera {
         self.eye = sub3(center, scale3(f, dist));
         self.ortho_half_height = radius * 1.30 / aspect.min(1.0);
         self.near = (dist - radius * 3.0).max(radius * 1e-3);
-        self.far = (dist + radius * 4.0).max(self.near + 100.0);
+        self.far = (dist * 20.0)
+            .max(radius * 40.0)
+            .max(5_000.0)
+            .max(self.near + 100.0);
     }
 
     /// Computes the column-major 64-bit view matrix mapping world space to camera space.
@@ -1150,6 +1156,36 @@ mod tests {
         assert!((f64::from(ndc_rte[0]) - ndc_exact[0]).abs() < 1e-4);
         assert!((f64::from(ndc_rte[1]) - ndc_exact[1]).abs() < 1e-4);
         assert!((f64::from(ndc_rte[2]) - ndc_exact[2]).abs() < 1e-4);
+        Ok(())
+    }
+
+    #[test]
+    fn camera_far_exceeds_grid_fade_radius_after_fit_and_snap() -> Result<(), ViewError> {
+        for (bmin, bmax) in [
+            ([0.0, 0.0, 0.0], [80.0, 40.0, 60.0]),
+            ([-1000.0, -500.0, 0.0], [1000.0, 500.0, 400.0]),
+        ] {
+            let mut cam = OrbitCamera::default();
+            cam.fit_bounds(bmin, bmax, 16.0 / 9.0);
+            cam.validate()?;
+            let dist = norm3(sub3(cam.eye, cam.target));
+            let fade_radius = (dist * 4.5).clamp(40.0, 50_000.0);
+            assert!(
+                cam.far > fade_radius,
+                "fit_bounds far ({}) must exceed fade_radius ({fade_radius})",
+                cam.far
+            );
+
+            cam.snap_view(StandardView::Isometric, Some((bmin, bmax)));
+            cam.validate()?;
+            let snap_dist = norm3(sub3(cam.eye, cam.target));
+            let snap_fade = (snap_dist * 4.5).clamp(40.0, 50_000.0);
+            assert!(
+                cam.far > snap_fade,
+                "snap_view far ({}) must exceed fade_radius ({snap_fade})",
+                cam.far
+            );
+        }
         Ok(())
     }
 

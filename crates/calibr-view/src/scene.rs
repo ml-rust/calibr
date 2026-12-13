@@ -1272,6 +1272,44 @@ fn tri_corner_normal(mesh: &TessellatedMesh, tri_idx: usize, vert_idx: usize) ->
     None
 }
 
+/// Computes the docked screen-space `[x0, y0, x1, y1]` card rectangle for a [`ScalarColorbar`].
+///
+/// Offsets `y0` downward (`138.0 * scale` with ViewCube, `84.0 * scale` without) so top-right
+/// load callouts stay clear, clamping safely above the viewport bottom edge.
+#[must_use]
+pub fn scalar_colorbar_rect(
+    has_safety_factor: bool,
+    has_viewcube: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+    scale: f32,
+) -> Option<[f32; 4]> {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    if viewport_w < 200.0 * s || viewport_h < 240.0 * s {
+        return None;
+    }
+    let card_w = 184.0_f32 * s;
+    let card_h = (if has_safety_factor {
+        286.0_f32
+    } else {
+        254.0_f32
+    }) * s;
+    let x0 = (viewport_w - card_w - 14.0 * s).max(10.0 * s);
+    let base_y0 = if has_viewcube { 138.0 } else { 84.0 } * s;
+    let max_y0 = (viewport_h - card_h - 14.0 * s).max(48.0 * s);
+    let y0 = base_y0.min(max_y0);
+    let x1 = x0 + card_w;
+    let y1 = (y0 + card_h).min(viewport_h - 14.0 * s);
+    if y1 - y0 < 150.0 * s {
+        return None;
+    }
+    Some([x0, y0, x1, y1])
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -1595,5 +1633,24 @@ mod tests {
         body.local_aabb = Some(([0.0, f64::NAN, 0.0], [1.0, 1.0, 1.0]));
         scene.bodies.insert(BodyId(1), body);
         assert_eq!(scene.bounding_box(), None);
+    }
+
+    #[test]
+    fn scalar_colorbar_rect_offsets_downward_and_clamps_above_bottom_edge() {
+        let with_vc = scalar_colorbar_rect(true, true, 1280.0, 720.0, 1.0);
+        let without_vc = scalar_colorbar_rect(true, false, 1280.0, 720.0, 1.0);
+        assert_eq!(with_vc.map(|r| r[1]), Some(138.0));
+        assert_eq!(without_vc.map(|r| r[1]), Some(84.0));
+
+        // 2x DPI scaling preserves logical offset and clamps above bottom margin on short heights.
+        let hidpi = scalar_colorbar_rect(false, true, 2560.0, 1440.0, 2.0);
+        assert_eq!(hidpi.map(|r| r[1]), Some(276.0));
+
+        let short = scalar_colorbar_rect(true, true, 800.0, 360.0, 1.0);
+        assert!(short.is_some());
+        if let Some([_, y0, _, y1]) = short {
+            assert!(y0 < 138.0);
+            assert!(y1 <= 360.0 - 14.0 + 1e-4);
+        }
     }
 }

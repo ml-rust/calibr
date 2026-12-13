@@ -796,23 +796,15 @@ fn append_scalar_colorbar_2d(
 ) {
     let logical_w = vp.0 as f32;
     let logical_h = vp.1 as f32;
-    if logical_w < 200.0 * dpi_scale || logical_h < 240.0 * dpi_scale {
+    let Some([x0, y0, x1, y1]) = crate::scene::scalar_colorbar_rect(
+        legend.safety_factor.is_some(),
+        has_viewcube,
+        logical_w,
+        logical_h,
+        dpi_scale,
+    ) else {
         return;
-    }
-
-    let card_w = 184.0_f32 * dpi_scale;
-    let card_h = (if legend.safety_factor.is_some() {
-        286.0_f32
-    } else {
-        254.0_f32
-    }) * dpi_scale;
-    let x0 = (logical_w - card_w - 14.0 * dpi_scale).max(10.0 * dpi_scale);
-    let y0 = (if has_viewcube { 102.0 } else { 48.0 }) * dpi_scale;
-    let x1 = x0 + card_w;
-    let y1 = (y0 + card_h).min(logical_h - 14.0 * dpi_scale);
-    if y1 - y0 < 150.0 * dpi_scale {
-        return;
-    }
+    };
     let (bg_col, border_col, fg_col, muted_col) = match theme {
         ThemeMode::Dark => (
             [0.09_f32, 0.11, 0.14, 0.90],

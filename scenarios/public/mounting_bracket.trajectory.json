@@ -3,7 +3,7 @@
   "id": "mounting_bracket_walkthrough",
   "title": "Mounting Bracket Design Walkthrough",
   "description": "Build a parametric 6061-T6 L-shaped mounting bracket with a blind slot cut, assign material, run linear static FEA, and generate an engineering drawing.",
-  "resolution": [640, 480],
+  "resolution": [1280, 720],
   "steps": [
     {
       "chapter": "01 Workspace Setup",
@@ -61,6 +61,22 @@
     },
     {
       "chapter": "03 Material & FEA",
+      "title": "Enter Simulation Workbench",
+      "narration": "Switch to the Simulation workbench for structural setup, meshing, and finite-element analysis.",
+      "action": {
+        "action": "workspace_set",
+        "workspace": "simulation"
+      },
+      "target_semantic_id": "workspace.sim",
+      "duration_ms": 800,
+      "motion": false,
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
       "title": "Assign 6061-T6 Aluminum",
       "narration": "Assign the 6061-T6 aluminum alloy preset to Body 1 so mass properties and structural stiffness match flight hardware.",
       "action": {
@@ -68,7 +84,6 @@
         "preset": "al_6061_t6",
         "body_id": 1
       },
-      "target_semantic_id": "left.tree",
       "duration_ms": 900,
       "motion": false,
       "assert": {
@@ -82,7 +97,7 @@
       "action": {
         "action": "sim_generate_mesh"
       },
-      "target_semantic_id": "workspace.sim",
+      "target_semantic_id": "tool.mesh",
       "duration_ms": 900,
       "motion": false,
       "assert": {
@@ -96,7 +111,7 @@
       "action": {
         "action": "sim_run_fea"
       },
-      "target_semantic_id": "workspace.sim",
+      "target_semantic_id": "tool.run-fea",
       "duration_ms": 1000,
       "motion": false,
       "assert": {

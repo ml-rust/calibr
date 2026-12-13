@@ -2,10 +2,13 @@
 
 use calibr::model::BodyId;
 use calibr::view::{FeaPlotMode, ShadingMode};
+use calibr_axp::StudioAction;
 
 use crate::error::AppError;
 use crate::state::fea_solve::select_boundary_nodes_with_box;
-use crate::state::{SimSetupState, StudioState, extract_face_boundary_box};
+use crate::state::{
+    InspectorPanel, SimSetupState, StudioState, WorkspaceMode, extract_face_boundary_box,
+};
 
 #[test]
 fn live_fea_populates_vertex_scalars_and_positive_von_mises_legend() -> Result<(), AppError> {
@@ -241,5 +244,49 @@ fn fea_fp64_reactions_instant_fos_plot_switch_and_stress_probe() -> Result<(), A
             .is_some_and(|f| f.is_finite() && f > 0.0)
     );
     assert_eq!(state.sim_setup.last_probe, Some(probe));
+    Ok(())
+}
+
+#[test]
+fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_drawing_generate()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // 1. WorkspaceSet from Sim -> Drawing closes SimSetup and clears sim arrow overlays.
+    let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "simulation".to_owned(),
+    })?;
+    let _ = state.run_live_fea()?;
+    assert_eq!(state.workspace, WorkspaceMode::Sim);
+    assert_eq!(state.inspector, InspectorPanel::SimSetup);
+    assert!(!state.overlay_3d_lines.is_empty());
+
+    let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "drawing".to_owned(),
+    })?;
+    assert_eq!(state.workspace, WorkspaceMode::Drawing);
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    assert!(state.overlay_3d_lines.is_empty());
+
+    // 2. Direct DrawingGenerate from Sim (with SimSetup open) also closes SimSetup and clears arrows.
+    let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "simulation".to_owned(),
+    })?;
+    let _ = state.run_live_fea()?;
+    assert_eq!(state.workspace, WorkspaceMode::Sim);
+    assert_eq!(state.inspector, InspectorPanel::SimSetup);
+    assert!(!state.overlay_3d_lines.is_empty());
+
+    let _ = state.dispatch_action(&StudioAction::DrawingGenerate {
+        include_section: false,
+        include_dims: Some(true),
+        show_title_block: Some(true),
+        export_format: None,
+        export_path: None,
+    })?;
+    assert_eq!(state.workspace, WorkspaceMode::Drawing);
+    assert_eq!(state.inspector, InspectorPanel::Hidden);
+    assert!(state.overlay_3d_lines.is_empty());
     Ok(())
 }

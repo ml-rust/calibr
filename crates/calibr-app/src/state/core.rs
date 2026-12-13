@@ -201,6 +201,25 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
+    /// Clears `InspectorPanel::SimSetup` and simulation overlay arrows when leaving `Sim`.
+    pub(super) fn clear_sim_ui_on_workspace_switch(
+        &mut self,
+        prev_workspace: WorkspaceMode,
+        next_workspace: WorkspaceMode,
+    ) {
+        if next_workspace == WorkspaceMode::Sim {
+            return;
+        }
+        let had_sim_setup = self.inspector == InspectorPanel::SimSetup;
+        if had_sim_setup {
+            self.inspector = InspectorPanel::Hidden;
+        }
+        if prev_workspace == WorkspaceMode::Sim || had_sim_setup {
+            self.overlay_3d_lines.clear();
+            self.bump_sketch_revision();
+        }
+    }
+
     /// Switches active workspace mode (`Part`, `Surface`, `Sketch`, `Assembly`, `Drawing`, `SheetMetal`, `Sim`, `Inspect`, `Render`).
     pub fn set_workspace(&mut self, mode: WorkspaceMode) {
         let prev_workspace = self.workspace;
@@ -209,6 +228,7 @@ impl StudioState {
         {
             self.close_explode_panel();
         }
+        self.clear_sim_ui_on_workspace_switch(prev_workspace, mode);
         self.workspace = mode;
         self.active_tool = None;
         if mode == WorkspaceMode::Sketch {

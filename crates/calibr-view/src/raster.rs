@@ -1494,7 +1494,12 @@ fn rasterize_ground_grid(
                 continue;
             }
 
-            let dist_fade = (1.0 - (r_dist / fade_radius).powi(2)).max(0.0) as f32;
+            let norm_d = ((r_dist / fade_radius).clamp(0.0, 1.0)) as f32;
+            let exp_fade =
+                (-2.8_f32 * norm_d * norm_d).exp() * (1.0 - smoothstep_f32(0.72, 1.0, norm_d));
+            let ray_len = norm3(ray_d).max(1e-12);
+            let horizon_fade = smoothstep_f32(0.02, 0.22, (ray_d[2].abs() / ray_len) as f32);
+            let dist_fade = exp_fade * horizon_fade;
             let line_tol = (t * 0.0022).max(minor_step * 0.012);
 
             let dx_major = (hit[0] / major_step).fract().abs();
@@ -3699,6 +3704,63 @@ mod tests {
             }
         }
         assert_eq!(sliver_ink, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn ground_grid_fades_smoothly_to_horizon_without_cutoff() -> Result<(), ViewError> {
+        let mut scene = CadScene::new();
+        scene.theme = ThemeMode::Light;
+        scene.show_grid = true;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+        scene
+            .camera
+            .fit_bounds([0.0, 0.0, 0.0], [80.0, 40.0, 60.0], 16.0 / 9.0);
+        // Pitch down slightly so the horizon sits near the upper half of the frame.
+        scene.camera.eye = [180.0, -140.0, 45.0];
+        scene.camera.target = [40.0, 20.0, 10.0];
+        scene.camera.far = 10_000.0;
+
+        let mut no_grid = scene.clone();
+        no_grid.show_grid = false;
+
+        let cfg = RenderConfig {
+            width: 320,
+            height: 180,
+            supersample: 1,
+        };
+        let with_grid = render_scene(&scene, None, &cfg)?;
+        let sky_only = render_scene(&no_grid, None, &cfg)?;
+
+        // Measure average pixel delta vs sky across horizontal bands approaching the horizon.
+        let band_delta = |y_range: std::ops::Range<usize>| -> f64 {
+            let mut sum = 0.0_f64;
+            let mut count = 0usize;
+            for y in y_range {
+                for x in 0..320 {
+                    let idx = (y * 320 + x) * 4;
+                    let dr = f64::from(with_grid.rgba[idx].abs_diff(sky_only.rgba[idx]));
+                    let dg = f64::from(with_grid.rgba[idx + 1].abs_diff(sky_only.rgba[idx + 1]));
+                    let db = f64::from(with_grid.rgba[idx + 2].abs_diff(sky_only.rgba[idx + 2]));
+                    sum += (dr + dg + db) / 3.0;
+                    count += 1;
+                }
+            }
+            sum / (count.max(1) as f64)
+        };
+
+        let near_band = band_delta(140..175);
+        let mid_band = band_delta(95..115);
+        let horizon_band = band_delta(55..75);
+        assert!(
+            near_band > 0.2,
+            "expected visible grid near foreground, got delta={near_band}"
+        );
+        assert!(
+            horizon_band < near_band * 0.35 && horizon_band < 1.5,
+            "expected smooth horizon fade near horizon (near={near_band}, mid={mid_band}, horizon={horizon_band})"
+        );
         Ok(())
     }
 

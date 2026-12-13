@@ -489,6 +489,8 @@ pub struct WgpuViewportPipeline {
     pub edge_pipeline: wgpu::RenderPipeline,
     /// Dashed occluded back-edge line pipeline (`vs_hidden_edge` / `fs_hidden_edge`, `CompareFunction::Greater`).
     pub hidden_edge_pipeline: wgpu::RenderPipeline,
+    /// Fullscreen vertical studio sky gradient pipeline (`vs_sky` / `fs_sky`).
+    pub sky_pipeline: wgpu::RenderPipeline,
     /// Workplane-aligned infinite grid pipeline (`vs_grid` / `fs_grid`).
     pub grid_pipeline: wgpu::RenderPipeline,
     /// Soft ground-plane contact shadow pipeline (`vs_shadow` / `fs_shadow`).
@@ -778,6 +780,19 @@ impl WgpuViewportPipeline {
             samples,
             &alpha_target,
         );
+        let sky_pipeline = build_pipeline(
+            device,
+            "calibr_cad_sky_pipeline",
+            &pipeline_layout,
+            &shader,
+            "vs_sky",
+            "fs_sky",
+            &[],
+            wgpu::PrimitiveTopology::TriangleList,
+            Some((depth_format, false, wgpu::CompareFunction::Always)),
+            samples,
+            &alpha_target,
+        );
         let grid_pipeline = build_pipeline(
             device,
             "calibr_cad_grid_pipeline",
@@ -991,6 +1006,7 @@ impl WgpuViewportPipeline {
             translucent_surface_pipeline,
             edge_pipeline,
             hidden_edge_pipeline,
+            sky_pipeline,
             grid_pipeline,
             shadow_pipeline,
             section_cap_pipeline,
@@ -1585,6 +1601,10 @@ impl WgpuViewportPipeline {
             });
 
             pass.set_bind_group(0, &self.bind_group, &[]);
+
+            // 1.0 Vertical studio sky gradient background (depth write OFF).
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
 
             // 1a. Pass 1 opaque shaded / PBR / FEA / wireframe / analysis surfaces (depth write ON).
             pass.set_pipeline(&self.surface_pipeline);

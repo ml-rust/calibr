@@ -537,6 +537,37 @@ fn fs_edge(in: EdgeVertexOut) -> @location(0) vec4<f32> {
 }
 
 @vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> GridVertexOut {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let p = pos[vid];
+    var out: GridVertexOut;
+    out.clip_pos = vec4<f32>(p, 1.0, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment
+fn fs_sky(in: GridVertexOut) -> @location(0) vec4<f32> {
+    let is_light = (frame.render_params.z & 1u) != 0u;
+    let bg_top = select(
+        vec3<f32>(0.10588235, 0.11764706, 0.14117648),
+        vec3<f32>(0.9647059, 0.9725490, 0.98039216),
+        is_light
+    );
+    let bg_bot = select(
+        vec3<f32>(0.07450981, 0.08235294, 0.09803922),
+        vec3<f32>(0.9254902, 0.9372549, 0.95686275),
+        is_light
+    );
+    let t = clamp(0.5 * (1.0 - in.ndc.y), 0.0, 1.0);
+    return vec4<f32>(mix(bg_top, bg_bot, t), 1.0);
+}
+
+@vertex
 fn vs_grid(@builtin(vertex_index) vid: u32) -> GridVertexOut {
     var pos = array<vec2<f32>, 3>(
         vec2<f32>(-1.0, -1.0),
@@ -590,8 +621,11 @@ fn fs_grid(in: GridVertexOut) -> GridFragOut {
 
     let fade_r = max(grid.rte_origin_fade.w, 10.0);
     let cam_dist = length(hit_rte - grid.eye_offset_step.xyz);
-    let fade = clamp(1.0 - cam_dist / fade_r, 0.0, 1.0);
-    let fade_sq = fade * fade;
+    let norm_d = clamp(cam_dist / fade_r, 0.0, 1.0);
+    let exp_fade = exp(-2.8 * norm_d * norm_d) * (1.0 - smoothstep(0.72, 1.0, norm_d));
+    let ray_dir = normalize(dir);
+    let horizon_fade = smoothstep(0.02, 0.22, abs(ray_dir.z));
+    let total_fade = exp_fade * horizon_fade;
 
     var col = grid.grid_minor_color;
     var alpha = minor_line * grid.grid_minor_color.a * 0.7;
@@ -612,7 +646,7 @@ fn fs_grid(in: GridVertexOut) -> GridFragOut {
         alpha = max(alpha, y_axis * 0.72);
     }
 
-    alpha = alpha * fade_sq;
+    alpha = alpha * total_fade;
     if (alpha < 0.01) {
         discard;
     }

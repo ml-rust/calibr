@@ -1,8 +1,8 @@
 //! `StudioState` 2D drafting and drawing-sheet actions.
 
-use super::StudioState;
+use super::{DrawingSheetConfig, InspectorPanel, StudioState};
 use crate::components::icons::CadIcon;
-use crate::document::build_drawing_sheet_render_from_eval;
+use crate::document::{build_drawing_sheet_render_configured, build_hlr_drawing_sheet_configured};
 use crate::error::AppError;
 
 impl StudioState {
@@ -141,21 +141,34 @@ impl StudioState {
         Ok(entry)
     }
 
-    /// Appends a new paper-space layout sheet (`Sheet N`) and selects it, returning its index.
+    /// Appends a new paper-space layout sheet (`Sheet N`) with its own `DrawingSheetConfig`
+    /// and selects it, returning its index.
     pub fn add_paper_sheet(&mut self) -> usize {
         let next_num = self.paper_sheets.len() + 1;
         let name = format!("Sheet {next_num}");
-        self.paper_sheets.push(name.clone());
+        let cfg = DrawingSheetConfig::with_name(name.clone());
+        self.paper_sheets.push(cfg);
         let idx = self.paper_sheets.len().saturating_sub(1);
         self.active_sheet_index = idx;
+        if self.last_eval.is_some() || !self.assembly_components.is_empty() {
+            let _ = self.rebuild_active_drawing_sheet();
+        }
         self.toast = Some((false, format!("Added drawing layout: {name}")));
+        self.bump_layout_revision();
         idx
     }
 
-    /// Selects paper-space layout sheet at `index` if in bounds.
+    /// Selects paper-space layout sheet at `index` if in bounds, restoring or projecting its sheet.
     pub fn select_paper_sheet(&mut self, index: usize) {
         if index < self.paper_sheets.len() {
             self.active_sheet_index = index;
+            if let Some(cached) = self.paper_sheets[index].cached_render.clone() {
+                self.scene.drawing_sheet = Some(cached);
+                self.bump_scene_revision();
+            } else if self.last_eval.is_some() || !self.assembly_components.is_empty() {
+                let _ = self.rebuild_active_drawing_sheet();
+            }
+            self.bump_layout_revision();
         }
     }
 
@@ -164,7 +177,20 @@ impl StudioState {
     pub fn active_sheet_name(&self) -> &str {
         self.paper_sheets
             .get(self.active_sheet_index)
-            .map_or("Sheet 1", String::as_str)
+            .map_or("Sheet 1", |s| s.name.as_str())
+    }
+
+    /// Opens the interactive `DrawingSetup` inspector on `tab` (`"Views"`, `"Section"`, `"Dimensions"`, `"Title Block"`).
+    pub fn open_drawing_setup(&mut self, tab: &str) {
+        self.drawing_setup_tab = tab.to_string();
+        if tab.eq_ignore_ascii_case("Section")
+            && let Some(sheet) = self.paper_sheets.get_mut(self.active_sheet_index)
+        {
+            sheet.include_section = true;
+            sheet.invalidate_cache();
+        }
+        self.inspector = InspectorPanel::DrawingSetup;
+        self.bump_layout_revision();
     }
 
     /// Adds or activates a 2D drafting layer.
@@ -218,8 +244,72 @@ impl StudioState {
     // Drawing Workspace Actions
     // -------------------------------------------------------------------------
 
-    /// Rebuilds the live [`calibr::view::DrawingSheetRender`] projected from the active evaluated
-    /// `BrepModel` via `calibr::draw::project_view`.
+    /// Rebuilds the live [`calibr::view::DrawingSheetRender`] and [`calibr::draw::DrawingSheet`]
+    /// from the active sheet's [`DrawingSheetConfig`] across all active parts/assembly bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if evaluation or HLR view projection fails.
+    pub fn rebuild_active_drawing_sheet(&mut self) -> Result<usize, AppError> {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        if self.paper_sheets.is_empty() {
+            self.paper_sheets
+                .push(DrawingSheetConfig::with_name("Sheet 1"));
+            self.active_sheet_index = 0;
+        }
+        let idx = self
+            .active_sheet_index
+            .min(self.paper_sheets.len().saturating_sub(1));
+        self.active_sheet_index = idx;
+        let total = self.paper_sheets.len();
+        let cfg = self.paper_sheets[idx].clone();
+        let eval_ref = self.last_eval.as_deref();
+        if eval_ref.is_none() && self.assembly_components.is_empty() {
+            return Err(AppError::Render(
+                "no evaluated solid for drawing sheet".to_string(),
+            ));
+        }
+
+        let render = build_drawing_sheet_render_configured(
+            eval_ref,
+            &self.assembly_components,
+            &self.assembly_instance_transforms,
+            &cfg,
+            idx,
+            total,
+            &self.doc_title,
+            &self.active_config,
+            &self.unit_label,
+        )?;
+        let hlr_sheet = build_hlr_drawing_sheet_configured(
+            eval_ref,
+            &self.assembly_components,
+            &self.assembly_instance_transforms,
+            &cfg,
+            &self.doc_title,
+        )?;
+        let n_views = render.views.len();
+        if let Some(slot) = self.paper_sheets.get_mut(idx) {
+            slot.resolved_sheet = Some(hlr_sheet);
+            slot.cached_render = Some(render.clone());
+        }
+        self.scene.drawing_sheet = Some(render);
+        self.sketch_dof_label = format!(
+            "Drawing ({}): {n_views} HLR views projected",
+            cfg.size_label()
+        );
+        self.toast = Some((
+            false,
+            format!("Projected {n_views} live HLR drawing views ({})", cfg.name),
+        ));
+        self.bump_scene_revision();
+        Ok(n_views)
+    }
+
+    /// Updates the active sheet's `include_section`, `include_dims`, and `show_title_block` flags
+    /// and rebuilds the live [`calibr::view::DrawingSheetRender`] via `calibr::draw::project_view`.
     ///
     /// # Errors
     ///
@@ -230,27 +320,19 @@ impl StudioState {
         include_dims: bool,
         show_title_block: bool,
     ) -> Result<usize, AppError> {
-        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
-            let _ = self.evaluate_and_sync_scene()?;
+        if self.paper_sheets.is_empty() {
+            self.paper_sheets
+                .push(DrawingSheetConfig::with_name("Sheet 1"));
+            self.active_sheet_index = 0;
         }
-        let eval = self
-            .last_eval
-            .as_ref()
-            .ok_or_else(|| AppError::Render("no evaluated solid for drawing sheet".to_string()))?;
-        let sheet = build_drawing_sheet_render_from_eval(
-            eval,
-            &self.doc_title,
-            &self.active_config,
-            &self.unit_label,
-            include_section,
-            include_dims,
-            show_title_block,
-        )?;
-        let n_views = sheet.views.len();
-        self.scene.drawing_sheet = Some(sheet);
-        self.sketch_dof_label = format!("Drawing: {n_views} HLR views projected");
-        self.toast = Some((false, format!("Projected {n_views} live HLR drawing views")));
-        self.bump_scene_revision();
-        Ok(n_views)
+        let idx = self
+            .active_sheet_index
+            .min(self.paper_sheets.len().saturating_sub(1));
+        if let Some(sheet) = self.paper_sheets.get_mut(idx) {
+            sheet.include_section = include_section;
+            sheet.include_dims = include_dims;
+            sheet.show_title_block = show_title_block;
+        }
+        self.rebuild_active_drawing_sheet()
     }
 }

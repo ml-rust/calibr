@@ -175,6 +175,36 @@ pub struct ToolSetupState {
     pub hole_size: String,
     /// Hole fit class (`"Close"`, `"Normal"`, `"Loose"`).
     pub hole_fit: String,
+    /// Assembly insert hardware family (`"ISO 4762 SHCS"`, `"ASME B18.3 SHCS"`, etc.).
+    pub assembly_insert_kind: String,
+    /// Assembly fastener nominal size (`"M3"`..`"M16"` or `"#6-32"`..`"1/2-13"`).
+    pub assembly_fastener_size: String,
+    /// Assembly fastener length expression (`"20 mm"` or `"0.75 in"`).
+    pub assembly_fastener_length: String,
+    /// Optional `.calibr` / `.step` component path for `AssemblyInsert` (`"Part File"` mode).
+    pub assembly_file_path: String,
+    /// First mated body ID for `AssemblyMate`.
+    pub mate_body_a: Option<u64>,
+    /// Persistent PTN anchor string for `AssemblyMate` Entity A.
+    pub mate_anchor_a: Option<String>,
+    /// Display chip label for `AssemblyMate` Entity A.
+    pub mate_label_a: String,
+    /// Resolved local `(origin, axis)` frame for `AssemblyMate` Entity A.
+    pub mate_frame_a: Option<([f64; 3], [f64; 3])>,
+    /// Second mated body ID for `AssemblyMate`.
+    pub mate_body_b: Option<u64>,
+    /// Persistent PTN anchor string for `AssemblyMate` Entity B.
+    pub mate_anchor_b: Option<String>,
+    /// Display chip label for `AssemblyMate` Entity B.
+    pub mate_label_b: String,
+    /// Resolved local `(origin, axis)` frame for `AssemblyMate` Entity B.
+    pub mate_frame_b: Option<([f64; 3], [f64; 3])>,
+    /// Mate orientation flip toggle (`Coincident`, `Concentric`, `Distance`).
+    pub mate_flipped: bool,
+    /// Secondary scalar expression for transmission/cam/screw mates (`ratio`, `pitch`, etc.).
+    pub mate_secondary_value: String,
+    /// Live assembly DOF readout string displayed in `AssemblyMate`.
+    pub mate_dof_summary: String,
 }
 
 impl ToolSetupState {
@@ -201,6 +231,21 @@ impl ToolSetupState {
         self.hole_kind = "Clearance".to_string();
         self.hole_size = "M6".to_string();
         self.hole_fit = "Normal".to_string();
+        self.assembly_insert_kind = "ISO 4762 SHCS".to_string();
+        self.assembly_fastener_size = "M8".to_string();
+        self.assembly_fastener_length = "20 mm".to_string();
+        self.assembly_file_path = String::new();
+        self.mate_body_a = None;
+        self.mate_anchor_a = None;
+        self.mate_label_a = String::new();
+        self.mate_frame_a = None;
+        self.mate_body_b = None;
+        self.mate_anchor_b = None;
+        self.mate_label_b = String::new();
+        self.mate_frame_b = None;
+        self.mate_flipped = false;
+        self.mate_secondary_value = "1.0".to_string();
+        self.mate_dof_summary = "Ready (solve for live DOF)".to_string();
         self
     }
 
@@ -239,6 +284,21 @@ impl ToolSetupState {
                 hole_kind: "Clearance".to_string(),
                 hole_size: "M6".to_string(),
                 hole_fit: "Normal".to_string(),
+                assembly_insert_kind: "ISO 4762 SHCS".to_string(),
+                assembly_fastener_size: "M8".to_string(),
+                assembly_fastener_length: "20 mm".to_string(),
+                assembly_file_path: String::new(),
+                mate_body_a: None,
+                mate_anchor_a: None,
+                mate_label_a: String::new(),
+                mate_frame_a: None,
+                mate_body_b: None,
+                mate_anchor_b: None,
+                mate_label_b: String::new(),
+                mate_frame_b: None,
+                mate_flipped: false,
+                mate_secondary_value: "1.0".to_string(),
+                mate_dof_summary: "Ready (solve for live DOF)".to_string(),
             },
             ToolSetupKind::CircularPattern => Self {
                 kind,
@@ -394,11 +454,22 @@ impl ToolSetupState {
                 error: None,
                 ..Self::empty_shell(kind, String::new())
             },
+            ToolSetupKind::AssemblyInsert => Self {
+                kind,
+                target_summary,
+                primary_value: "20 mm".to_string(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: "ISO/ANSI Fastener".to_string(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
             ToolSetupKind::AssemblyMate => Self {
                 kind,
                 target_summary,
                 primary_value: "0 mm".to_string(),
-                secondary_value: String::new(),
+                secondary_value: "1.0".to_string(),
                 tertiary_value: String::new(),
                 mode: "Coincident".to_string(),
                 axis: String::new(),
@@ -447,7 +518,6 @@ impl ToolSetupState {
             | ToolSetupKind::MeshCopy
             | ToolSetupKind::MeshRepair
             | ToolSetupKind::MeshConvertToBrep
-            | ToolSetupKind::AssemblyInsert
             | ToolSetupKind::SheetUnfold => Self::empty_shell(kind, target_summary),
         };
         Self {
@@ -488,6 +558,21 @@ impl ToolSetupState {
             hole_kind: "Clearance".to_string(),
             hole_size: "M6".to_string(),
             hole_fit: "Normal".to_string(),
+            assembly_insert_kind: "ISO 4762 SHCS".to_string(),
+            assembly_fastener_size: "M8".to_string(),
+            assembly_fastener_length: "20 mm".to_string(),
+            assembly_file_path: String::new(),
+            mate_body_a: None,
+            mate_anchor_a: None,
+            mate_label_a: String::new(),
+            mate_frame_a: None,
+            mate_body_b: None,
+            mate_anchor_b: None,
+            mate_label_b: String::new(),
+            mate_frame_b: None,
+            mate_flipped: false,
+            mate_secondary_value: "1.0".to_string(),
+            mate_dof_summary: "Ready (solve for live DOF)".to_string(),
         }
     }
 }
@@ -591,8 +676,19 @@ impl StudioState {
             let spacing = ((bmax[0] - bmin[0]) + 12.0).max(24.0);
             setup.secondary_value = format!("{spacing:.1} mm");
         }
+        if kind == ToolSetupKind::AssemblyMate {
+            setup.mate_dof_summary = if self.assembly_mates.is_empty() {
+                format!(
+                    "{} bodies · {} mates active",
+                    active_body_count,
+                    self.assembly_mates.len()
+                )
+            } else {
+                self.sketch_dof_label.clone()
+            };
+        }
         self.active_part_collector = None;
-        self.inspector = InspectorPanel::ToolSetup(setup);
+        self.inspector = InspectorPanel::ToolSetup(Box::new(setup));
         self.toast = Some((
             false,
             format!("{}: configure and click Apply", kind.title()),
@@ -902,15 +998,30 @@ impl StudioState {
                 let _ = self.mesh_convert_to_brep()?;
             }
             ToolSetupKind::AssemblyInsert => {
-                let _ = self.assembly_insert_part()?;
+                if setup.mode.eq_ignore_ascii_case("Part File") {
+                    let raw = setup.assembly_file_path.trim();
+                    if raw.is_empty() {
+                        return Err(AppError::Cli(
+                            "select a .calibr or .step part file path to insert".to_string(),
+                        ));
+                    }
+                    let _ = self.assembly_insert_file(std::path::Path::new(raw))?;
+                } else {
+                    let len_raw = setup.assembly_fastener_length.trim();
+                    let length_mm = if len_raw.is_empty() {
+                        20.0
+                    } else {
+                        self.eval_inline_length_mm(len_raw)?.max(2.0)
+                    };
+                    let _ = self.insert_hardware_fastener(
+                        &setup.assembly_insert_kind,
+                        &setup.assembly_fastener_size,
+                        length_mm,
+                    )?;
+                }
             }
             ToolSetupKind::AssemblyMate => {
-                let offset_mm = if setup.mode.eq_ignore_ascii_case("distance") {
-                    Some(self.eval_inline_length_mm(&setup.primary_value)?)
-                } else {
-                    None
-                };
-                let _ = self.assembly_add_mate_between(None, None, Some(&setup.mode), offset_mm)?;
+                let _ = self.assembly_add_mate_from_setup(setup)?;
             }
             ToolSetupKind::SheetBaseFlange => {
                 let w = self.eval_inline_length_mm(&setup.primary_value)?.max(1.0);

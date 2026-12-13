@@ -309,7 +309,7 @@ impl StudioState {
             .first()
             .cloned()
             .map_or((None, String::new()), |(a, l)| (Some(a), l));
-        self.inspector = InspectorPanel::FeatureBuilder(FeatureBuilderState {
+        self.inspector = InspectorPanel::FeatureBuilder(Box::new(FeatureBuilderState {
             kind,
             primary_value,
             secondary_value,
@@ -342,7 +342,7 @@ impl StudioState {
             hole_kind: "Clearance".to_string(),
             hole_size: "M6".to_string(),
             hole_fit: "Normal".to_string(),
-        });
+        }));
         self.toast = Some((
             false,
             format!(
@@ -372,7 +372,7 @@ impl StudioState {
     /// required target body is missing, or parametric B-Rep evaluation fails.
     pub fn apply_feature_builder(&mut self) -> Result<FeatureId, AppError> {
         let builder = match &self.inspector {
-            InspectorPanel::FeatureBuilder(fb) => fb.clone(),
+            InspectorPanel::FeatureBuilder(fb) => fb.as_ref().clone(),
             _ => {
                 return Err(AppError::Cli(
                     "No active Feature Builder inspector is open".to_string(),

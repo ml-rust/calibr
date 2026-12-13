@@ -173,6 +173,12 @@ impl StudioState {
         self.close_explode_panel();
         self.explode_steps.clear();
         self.kinematic_base_meshes.clear();
+        self.assembly_components.clear();
+        self.assembly_instance_transforms.clear();
+        self.assembly_mates.clear();
+        self.assembly_joints.clear();
+        self.assembly_last_bom = None;
+        self.assembly_last_interference = None;
         self.isolated_body = None;
         self.isolated_instance = None;
         self.pre_isolation_visibility.clear();

@@ -6,6 +6,8 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 
+use calibr::assembly::{BomKind, MateId};
+use calibr::draw::{ProjectionStandard, SheetSize};
 use calibr::features::{HoleStandardSystem, standard_sizes};
 use calibr::model::{Dimension, Unit};
 use calibr::sim::{BearingProfile, ElementOrder, TorqueCoupling};
@@ -19,11 +21,16 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
-use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
+use crate::components::widgets::{
+    GridColumnSpec, GridRowData, NumericSlider, PopoverSelect, SelectOption, UnitExprInput,
+    VirtualDataGrid,
+};
+use crate::document::has_native_file_dialog;
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, PartCollectorTarget, SimCollectorTarget, SimLoadDirection,
-    SimLoadItem, SimLoadKind, SimStudyKind, SimSupportItem, SimSupportKind, SimTargetRegion,
-    StudioState, ToolSetupKind, explode_axis_from_label, explode_axis_label,
+    DrawingSheetConfig, FeatureBuilderKind, InspectorPanel, PartCollectorTarget,
+    SimCollectorTarget, SimLoadDirection, SimLoadItem, SimLoadKind, SimStudyKind, SimSupportItem,
+    SimSupportKind, SimTargetRegion, StudioState, ToolSetupKind, explode_axis_from_label,
+    explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -47,6 +54,13 @@ pub fn Inspector() -> Element {
         explode_draft_axis,
         explode_draft_distance_text,
         scene_bodies,
+        assembly_bom_kind,
+        assembly_last_bom,
+        assembly_last_interference,
+        assembly_mates,
+        paper_sheets,
+        active_sheet_index,
+        drawing_setup_tab,
     ) = {
         let app = state.read();
         let body_list: Vec<(u64, String)> = app
@@ -69,6 +83,13 @@ pub fn Inspector() -> Element {
             app.explode_draft_axis.clone(),
             app.explode_draft_distance_text.clone(),
             body_list,
+            app.assembly_bom_kind,
+            app.assembly_last_bom.clone(),
+            app.assembly_last_interference.clone(),
+            app.assembly_mates.clone(),
+            app.paper_sheets.clone(),
+            app.active_sheet_index,
+            app.drawing_setup_tab.clone(),
         )
     };
 
@@ -90,6 +111,9 @@ pub fn Inspector() -> Element {
         InspectorPanel::SurfaceKnit { .. } => "Surface Knit & Thicken".to_string(),
         InspectorPanel::MoldTooling(_) => "Mold Tooling & Draft".to_string(),
         InspectorPanel::ExplodedView => "Exploded View".to_string(),
+        InspectorPanel::AssemblyBom => "Bill of Materials".to_string(),
+        InspectorPanel::AssemblyInterference => "Interference & Clearance".to_string(),
+        InspectorPanel::DrawingSetup => "Drawing Sheet Setup".to_string(),
         InspectorPanel::RenderStudio => "Render Studio".to_string(),
         InspectorPanel::Ergonomics => "Ergonomic Analysis".to_string(),
         InspectorPanel::PrintPreflight => "3D Print Pre-Flight".to_string(),
@@ -3350,10 +3374,18 @@ pub fn Inspector() -> Element {
                             ToolSetupKind::MeshPlaneCut => Some(("Plane Offset", "mm")),
                             ToolSetupKind::MeshSmooth => Some(("Iterations", "")),
                             ToolSetupKind::MeshDecimate => Some(("Keep Ratio", "")),
-                            ToolSetupKind::AssemblyMate
-                                if ts.mode.eq_ignore_ascii_case("distance") =>
-                            {
-                                Some(("Distance", "mm"))
+                            ToolSetupKind::AssemblyMate => {
+                                match ts.mode.trim().to_ascii_lowercase().replace([' ', '_'], "").as_str() {
+                                    "distance" => Some(("Distance", "mm")),
+                                    "angle" => Some(("Angle", "deg")),
+                                    "gear" => Some(("Ratio", "")),
+                                    "rackandpinion" => Some(("Pitch Radius", "mm")),
+                                    "slot" => Some(("Slot Length", "mm")),
+                                    "cam" => Some(("Cam Radius", "mm")),
+                                    "screw" => Some(("Pitch", "mm")),
+                                    "width" => Some(("Width Span", "mm")),
+                                    _ => None,
+                                }
                             }
                             ToolSetupKind::SheetEdgeFlange => Some(("Length", "mm")),
                             _ => None,
@@ -3391,9 +3423,6 @@ pub fn Inspector() -> Element {
                         };
                         let mode_options: &[&str] = match ts.kind {
                             ToolSetupKind::Boolean => &["Union", "Cut", "Intersect"],
-                            ToolSetupKind::AssemblyMate => {
-                                &["Coincident", "Concentric", "Parallel", "Distance"]
-                            }
                             ToolSetupKind::SheetEdgeFlange => &["right", "left", "front", "back"],
                             ToolSetupKind::SketchConstraint => &[
                                 "Horizontal",
@@ -3455,10 +3484,325 @@ pub fn Inspector() -> Element {
                                     && axis_options.is_empty()
                                     && mode_options.is_empty()
                                     && !is_part_tool
+                                    && !matches!(
+                                        ts.kind,
+                                        ToolSetupKind::AssemblyInsert | ToolSetupKind::AssemblyMate
+                                    )
                                 {
                                     div { class: "readout-row",
                                         span { class: "readout-label", "Action" }
                                         span { class: "readout-value", "{ts.kind.title()}" }
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::AssemblyInsert {
+                                    {
+                                        let insert_source_opts = vec![
+                                            plain_opt("ISO/ANSI Fastener"),
+                                            plain_opt("Part File"),
+                                        ];
+                                        let hardware_kind_opts = vec![
+                                            plain_opt("ISO 4762 SHCS"),
+                                            plain_opt("ASME B18.3 SHCS"),
+                                            plain_opt("ASME B18.2.1 Hex Bolt"),
+                                            plain_opt("ASME B18.2.2 Hex Nut"),
+                                            plain_opt("ASME B18.21.1 Washer"),
+                                            plain_opt("DIN 7991 Countersunk"),
+                                        ];
+                                        let is_asme = ts.assembly_insert_kind.starts_with("ASME");
+                                        let size_opts: Vec<SelectOption> = if is_asme {
+                                            ["#6-32", "#8-32", "#10-24", "1/4-20", "5/16-18", "3/8-16", "1/2-13"]
+                                                .into_iter()
+                                                .map(plain_opt)
+                                                .collect()
+                                        } else {
+                                            ["M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"]
+                                                .into_iter()
+                                                .map(plain_opt)
+                                                .collect()
+                                        };
+                                        let needs_length = !ts.assembly_insert_kind.contains("Nut")
+                                            && !ts.assembly_insert_kind.contains("Washer");
+                                        let len_unit = if is_asme { "in" } else { "mm" };
+                                        rsx! {
+                                            PopoverSelect {
+                                                id: "tool_setup.assembly_source".to_owned(),
+                                                label: "Source".to_owned(),
+                                                options: insert_source_opts,
+                                                selected: if ts.mode.is_empty() {
+                                                    "ISO/ANSI Fastener".to_string()
+                                                } else {
+                                                    ts.mode.clone()
+                                                },
+                                                compact: true,
+                                                preferred_width: Some(220.0),
+                                                on_select: move |next_mode: String| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                        setup.mode = next_mode;
+                                                    }
+                                                },
+                                            }
+                                            if ts.mode.eq_ignore_ascii_case("Part File") {
+                                                div { class: "field-row",
+                                                    span { class: "field-label", "File" }
+                                                    div { style: "display: flex; flex-direction: row; gap: 4px; flex: 1; min-width: 0;",
+                                                        input {
+                                                            id: "tool_setup.assembly_file_path",
+                                                            class: "field-input",
+                                                            r#type: "text",
+                                                            value: "{ts.assembly_file_path}",
+                                                            placeholder: "path/to/part.calibr or .step",
+                                                            onfocus: move |_| {
+                                                                state.write().text_input_focused = true;
+                                                            },
+                                                            onblur: move |_| {
+                                                                state.write().text_input_focused = false;
+                                                            },
+                                                            oninput: move |evt: FormEvent| {
+                                                                let mut app = state.write();
+                                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                                    setup.assembly_file_path = evt.value();
+                                                                }
+                                                            },
+                                                        }
+                                                        if has_native_file_dialog() {
+                                                            button {
+                                                                class: "secondary-btn",
+                                                                onclick: move |_| {
+                                                                    if let Some(p) = crate::document::open_file_dialog(None) {
+                                                                        let mut app = state.write();
+                                                                        if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                                            setup.assembly_file_path = p.display().to_string();
+                                                                        }
+                                                                    }
+                                                                },
+                                                                "Browse"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                PopoverSelect {
+                                                    id: "tool_setup.assembly_hw_kind".to_owned(),
+                                                    label: "Catalog".to_owned(),
+                                                    options: hardware_kind_opts,
+                                                    selected: ts.assembly_insert_kind.clone(),
+                                                    compact: true,
+                                                    preferred_width: Some(220.0),
+                                                    on_select: move |next_kind: String| {
+                                                        let mut app = state.write();
+                                                        if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                            let next_asme = next_kind.starts_with("ASME");
+                                                            let was_asme = setup.assembly_insert_kind.starts_with("ASME");
+                                                            setup.assembly_insert_kind = next_kind;
+                                                            if next_asme && !was_asme {
+                                                                setup.assembly_fastener_size = "1/4-20".to_string();
+                                                                setup.assembly_fastener_length = "0.75 in".to_string();
+                                                            } else if !next_asme && was_asme {
+                                                                setup.assembly_fastener_size = "M8".to_string();
+                                                                setup.assembly_fastener_length = "20 mm".to_string();
+                                                            }
+                                                        }
+                                                    },
+                                                }
+                                                PopoverSelect {
+                                                    id: "tool_setup.assembly_hw_size".to_owned(),
+                                                    label: "Size".to_owned(),
+                                                    options: size_opts,
+                                                    selected: ts.assembly_fastener_size.clone(),
+                                                    compact: true,
+                                                    preferred_width: Some(220.0),
+                                                    on_select: move |next_sz: String| {
+                                                        let mut app = state.write();
+                                                        if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                            setup.assembly_fastener_size = next_sz;
+                                                        }
+                                                    },
+                                                }
+                                                if needs_length {
+                                                    UnitExprInput {
+                                                        id: Some("tool_setup.assembly_hw_len".to_owned()),
+                                                        label: "Length".to_owned(),
+                                                        value: strip_matching_unit_suffix(&ts.assembly_fastener_length, len_unit),
+                                                        unit: len_unit.to_owned(),
+                                                        on_input: move |next_val: String| {
+                                                            let mut app = state.write();
+                                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                                setup.assembly_fastener_length = next_val;
+                                                            }
+                                                        },
+                                                    }
+                                                }
+                                                div { class: "readout-row",
+                                                    span { class: "readout-label", "Fastener" }
+                                                    span { class: "readout-value mono", "{ts.assembly_insert_kind} · {ts.assembly_fastener_size}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::AssemblyMate {
+                                    {
+                                        let mate_opts: Vec<SelectOption> = [
+                                            "Coincident",
+                                            "Concentric",
+                                            "Parallel",
+                                            "Perpendicular",
+                                            "Distance",
+                                            "Angle",
+                                            "Revolute",
+                                            "Slider",
+                                            "Cylindrical",
+                                            "Ball",
+                                            "Gear",
+                                            "RackAndPinion",
+                                            "Slot",
+                                            "Cam",
+                                            "Screw",
+                                            "Width",
+                                            "Symmetric",
+                                        ]
+                                        .into_iter()
+                                        .map(plain_opt)
+                                        .collect();
+                                        let mate_a_chip = ts.mate_label_a.clone();
+                                        let mate_b_chip = ts.mate_label_b.clone();
+                                        let show_flip = matches!(
+                                            ts.mode.trim().to_ascii_lowercase().as_str(),
+                                            "coincident" | "concentric" | "distance"
+                                        );
+                                        rsx! {
+                                            PopoverSelect {
+                                                id: "tool_setup.mate_kind".to_owned(),
+                                                label: "Mate Type".to_owned(),
+                                                options: mate_opts,
+                                                selected: ts.mode.clone(),
+                                                compact: true,
+                                                searchable: true,
+                                                preferred_width: Some(220.0),
+                                                on_select: move |next_kind: String| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                        if !setup.mode.eq_ignore_ascii_case(&next_kind) {
+                                                            match next_kind
+                                                                .trim()
+                                                                .to_ascii_lowercase()
+                                                                .replace([' ', '_'], "")
+                                                                .as_str()
+                                                            {
+                                                                "angle" => {
+                                                                    setup.primary_value =
+                                                                        "45 deg".to_string();
+                                                                }
+                                                                "gear" => {
+                                                                    setup.primary_value =
+                                                                        "2.0".to_string();
+                                                                }
+                                                                "distance" | "slot" | "cam"
+                                                                | "width" | "rackandpinion"
+                                                                | "screw" => {
+                                                                    setup.primary_value =
+                                                                        "10 mm".to_string();
+                                                                }
+                                                                _ => {
+                                                                    setup.primary_value =
+                                                                        "0 mm".to_string();
+                                                                }
+                                                            }
+                                                        }
+                                                        setup.mode = next_kind;
+                                                    }
+                                                },
+                                            }
+                                            {render_single_part_collector(
+                                                state,
+                                                mounted_nodes,
+                                                "tool_setup.collector.mate_a",
+                                                "Entity A",
+                                                PartCollectorTarget::MateFrameA,
+                                                active_part_collector,
+                                                &mate_a_chip,
+                                                "Click face/edge on Part A...",
+                                                Callback::new(move |_| {
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                        setup.mate_body_a = None;
+                                                        setup.mate_anchor_a = None;
+                                                        setup.mate_label_a.clear();
+                                                        setup.mate_frame_a = None;
+                                                    }
+                                                }),
+                                            )}
+                                            {render_single_part_collector(
+                                                state,
+                                                mounted_nodes,
+                                                "tool_setup.collector.mate_b",
+                                                "Entity B",
+                                                PartCollectorTarget::MateFrameB,
+                                                active_part_collector,
+                                                &mate_b_chip,
+                                                "Click face/edge on Part B...",
+                                                Callback::new(move |_| {
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                        setup.mate_body_b = None;
+                                                        setup.mate_anchor_b = None;
+                                                        setup.mate_label_b.clear();
+                                                        setup.mate_frame_b = None;
+                                                    }
+                                                }),
+                                            )}
+                                            if show_flip {
+                                                div { class: "checkbox-group",
+                                                    button {
+                                                        id: "tool_setup.mate_flipped",
+                                                        class: "checkbox-row",
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                                setup.mate_flipped = !setup.mate_flipped;
+                                                            }
+                                                        },
+                                                        span {
+                                                            class: if ts.mate_flipped { "checkbox-box checked" } else { "checkbox-box" },
+                                                            if ts.mate_flipped { "✓" }
+                                                        }
+                                                        span { class: "checkbox-label", "Flip Alignment" }
+                                                    }
+                                                }
+                                            }
+                                            div { class: "readout-row",
+                                                span { class: "readout-label", "DOF" }
+                                                span { class: "readout-value mono", "{ts.mate_dof_summary}" }
+                                            }
+                                            if !assembly_mates.is_empty() {
+                                                div { class: "readout-row",
+                                                    span { class: "readout-label", "Active Mates" }
+                                                    span { class: "readout-value mono", "{assembly_mates.len()}" }
+                                                }
+                                                for mate in assembly_mates.iter().take(6) {
+                                                    {
+                                                        let mid = mate.id;
+                                                        let mname = mate.name.clone();
+                                                        rsx! {
+                                                            div {
+                                                                key: "active-mate-{mid:?}",
+                                                                class: "readout-row",
+                                                                span { class: "readout-label", "{mname}" }
+                                                                button {
+                                                                    class: "icon-btn",
+                                                                    title: "Delete Mate",
+                                                                    onclick: move |_| {
+                                                                        let mut app = state.write();
+                                                                        let _ = app.assembly_remove_mate(MateId(mid.0));
+                                                                        sync_bridge(&bridge.read(), &app);
+                                                                    },
+                                                                    "×"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 if is_part_tool && !scene_bodies.is_empty() {
@@ -3916,6 +4260,467 @@ pub fn Inspector() -> Element {
                             }
                         }
                     }
+                    InspectorPanel::AssemblyBom => {
+                        let bom_kind_opts = vec![
+                            plain_opt("Engineering (eBOM)"),
+                            plain_opt("Manufacturing (mBOM)"),
+                        ];
+                        let cur_bom_label = match assembly_bom_kind {
+                            BomKind::Engineering => "Engineering (eBOM)".to_string(),
+                            BomKind::Manufacturing => "Manufacturing (mBOM)".to_string(),
+                        };
+                        let bom_cols = vec![
+                            GridColumnSpec {
+                                key: "item".to_owned(),
+                                title: "#".to_owned(),
+                                width_px: 26.0,
+                                editable: false,
+                                numeric: true,
+                            },
+                            GridColumnSpec {
+                                key: "pn".to_owned(),
+                                title: "Part No".to_owned(),
+                                width_px: 88.0,
+                                editable: false,
+                                numeric: false,
+                            },
+                            GridColumnSpec {
+                                key: "qty".to_owned(),
+                                title: "Qty".to_owned(),
+                                width_px: 34.0,
+                                editable: false,
+                                numeric: true,
+                            },
+                            GridColumnSpec {
+                                key: "mass".to_owned(),
+                                title: "Mass (kg)".to_owned(),
+                                width_px: 64.0,
+                                editable: false,
+                                numeric: true,
+                            },
+                        ];
+                        let bom_rows: Vec<GridRowData> = assembly_last_bom
+                            .as_ref()
+                            .map(|b| {
+                                b.lines
+                                    .iter()
+                                    .map(|l| GridRowData {
+                                        id: l.part_number.clone(),
+                                        cells: vec![
+                                            l.item_no.to_string(),
+                                            l.part_number.clone(),
+                                            l.qty.to_string(),
+                                            format!("{:.3}", l.total_mass_kg),
+                                        ],
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let line_count = bom_rows.len();
+                        let total_mass = assembly_last_bom
+                            .as_ref()
+                            .map_or(0.0, |b| b.total_mass_kg);
+                        let grid_h = ((line_count.min(10) as f32) * 24.0).max(56.0);
+                        rsx! {
+                            div { class: "inspector-card",
+                                PopoverSelect {
+                                    id: "assembly.bom.kind".to_owned(),
+                                    label: "BOM View".to_owned(),
+                                    options: bom_kind_opts,
+                                    selected: cur_bom_label,
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |val: String| {
+                                        let mut app = state.write();
+                                        app.assembly_bom_kind = if val.contains("mBOM") {
+                                            BomKind::Manufacturing
+                                        } else {
+                                            BomKind::Engineering
+                                        };
+                                        let _ = app.refresh_assembly_bom();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                                div { class: "readout-row",
+                                    span { class: "readout-label", "Line Items" }
+                                    span { class: "readout-value mono", "{line_count}" }
+                                }
+                                div { class: "readout-row",
+                                    span { class: "readout-label", "Total Mass" }
+                                    span { class: "readout-value mono", "{total_mass:.3} kg" }
+                                }
+                                if !bom_rows.is_empty() {
+                                    VirtualDataGrid {
+                                        id: "assembly.bom.grid".to_owned(),
+                                        columns: bom_cols,
+                                        rows: bom_rows,
+                                        row_height_px: 24.0,
+                                        viewport_height_px: grid_h,
+                                        on_cell_edit: move |_| {},
+                                    }
+                                }
+                                div { style: "display: flex; justify-content: flex-end; margin-top: 8px;",
+                                    button {
+                                        class: "primary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.refresh_assembly_bom();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Refresh BOM"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    InspectorPanel::AssemblyInterference => {
+                        let cols = vec![
+                            GridColumnSpec {
+                                key: "kind".to_owned(),
+                                title: "Type".to_owned(),
+                                width_px: 64.0,
+                                editable: false,
+                                numeric: false,
+                            },
+                            GridColumnSpec {
+                                key: "pair".to_owned(),
+                                title: "Pair".to_owned(),
+                                width_px: 88.0,
+                                editable: false,
+                                numeric: false,
+                            },
+                            GridColumnSpec {
+                                key: "metric".to_owned(),
+                                title: "Metric".to_owned(),
+                                width_px: 68.0,
+                                editable: false,
+                                numeric: true,
+                            },
+                        ];
+                        let mut rows: Vec<GridRowData> = Vec::new();
+                        let (hits, clearances, pairs) = assembly_last_interference
+                            .as_ref()
+                            .map_or((0, 0, 0), |r| {
+                                (
+                                    r.interferences.len(),
+                                    r.clearance_violations.len(),
+                                    r.broad_phase_pairs,
+                                )
+                            });
+                        if let Some(ref rep) = assembly_last_interference {
+                            for hit in &rep.interferences {
+                                rows.push(GridRowData {
+                                    id: format!("int-{}-{}", hit.instance_a.0, hit.instance_b.0),
+                                    cells: vec![
+                                        "Clash".to_string(),
+                                        format!("#{}↔#{}", hit.instance_a.0, hit.instance_b.0),
+                                        format!("{:.2} mm³", hit.overlap_volume_mm3),
+                                    ],
+                                });
+                            }
+                            for cv in &rep.clearance_violations {
+                                rows.push(GridRowData {
+                                    id: format!("clr-{}-{}", cv.instance_a.0, cv.instance_b.0),
+                                    cells: vec![
+                                        "Clearance".to_string(),
+                                        format!("#{}↔#{}", cv.instance_a.0, cv.instance_b.0),
+                                        format!("{:.2} mm", cv.min_distance_mm),
+                                    ],
+                                });
+                            }
+                        }
+                        let grid_h = ((rows.len().min(10) as f32) * 24.0).max(56.0);
+                        rsx! {
+                            div { class: "inspector-card",
+                                div { class: "readout-row",
+                                    span { class: "readout-label", "Broad-Phase Pairs" }
+                                    span { class: "readout-value mono", "{pairs}" }
+                                }
+                                div { class: "readout-row",
+                                    span { class: "readout-label", "Interference Hits" }
+                                    span { class: "readout-value mono", "{hits}" }
+                                }
+                                div { class: "readout-row",
+                                    span { class: "readout-label", "Clearance Violations" }
+                                    span { class: "readout-value mono", "{clearances}" }
+                                }
+                                if !rows.is_empty() {
+                                    VirtualDataGrid {
+                                        id: "assembly.interference.grid".to_owned(),
+                                        columns: cols,
+                                        rows: rows,
+                                        row_height_px: 24.0,
+                                        viewport_height_px: grid_h,
+                                        on_cell_edit: move |_| {},
+                                    }
+                                }
+                                div { style: "display: flex; justify-content: flex-end; margin-top: 8px;",
+                                    button {
+                                        class: "primary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.assembly_check_interference();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Re-check"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    InspectorPanel::DrawingSetup => {
+                        let active_cfg = paper_sheets
+                            .get(active_sheet_index)
+                            .cloned()
+                            .unwrap_or_else(|| DrawingSheetConfig::with_name("Sheet 1"));
+                        let size_opts = vec![
+                            plain_opt("A4"),
+                            plain_opt("A3"),
+                            plain_opt("A2"),
+                            plain_opt("A1"),
+                        ];
+                        let std_opts = vec![
+                            plain_opt("ASME Third-Angle"),
+                            plain_opt("ISO First-Angle"),
+                        ];
+                        let cur_std = match active_cfg.projection_standard {
+                            ProjectionStandard::AsmeThirdAngle => "ASME Third-Angle".to_string(),
+                            ProjectionStandard::IsoFirstAngle => "ISO First-Angle".to_string(),
+                        };
+                        let scale_str = format!("{:.2}", active_cfg.scale);
+                        rsx! {
+                            div { class: "inspector-card",
+                                div { class: "readout-row",
+                                    span { class: "readout-label", "Active Sheet" }
+                                    span { class: "readout-value", "{active_cfg.name} · {drawing_setup_tab}" }
+                                }
+                                PopoverSelect {
+                                    id: "drawing.sheet_size".to_owned(),
+                                    label: "Paper Size".to_owned(),
+                                    options: size_opts,
+                                    selected: active_cfg.size_label().to_string(),
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |sz: String| {
+                                        let mut app = state.write();
+                                        let idx = app.active_sheet_index;
+                                        if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                            sheet.size = match sz.as_str() {
+                                                "A4" => SheetSize::A4,
+                                                "A2" => SheetSize::A2,
+                                                "A1" => SheetSize::A1,
+                                                _ => SheetSize::A3,
+                                            };
+                                            sheet.invalidate_cache();
+                                        }
+                                        let _ = app.rebuild_active_drawing_sheet();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                                PopoverSelect {
+                                    id: "drawing.projection_standard".to_owned(),
+                                    label: "Standard".to_owned(),
+                                    options: std_opts,
+                                    selected: cur_std,
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |std_lbl: String| {
+                                        let mut app = state.write();
+                                        let idx = app.active_sheet_index;
+                                        if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                            sheet.projection_standard = if std_lbl.contains("First-Angle") {
+                                                ProjectionStandard::IsoFirstAngle
+                                            } else {
+                                                ProjectionStandard::AsmeThirdAngle
+                                            };
+                                            sheet.invalidate_cache();
+                                        }
+                                        let _ = app.rebuild_active_drawing_sheet();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                                UnitExprInput {
+                                    id: Some("drawing.scale".to_owned()),
+                                    label: "Scale".to_owned(),
+                                    value: scale_str,
+                                    unit: String::new(),
+                                    on_input: move |raw: String| {
+                                        let parsed = {
+                                            let app = state.read();
+                                            parse_drawing_scale_expr(&app, &raw)
+                                        };
+                                        if let Some(scale) = parsed {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.scale = scale;
+                                                sheet.invalidate_cache();
+                                            }
+                                        }
+                                    },
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Some(scale) = parse_drawing_scale_expr(&app, &raw) {
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.scale = scale;
+                                                sheet.invalidate_cache();
+                                            }
+                                            let _ = app.rebuild_active_drawing_sheet();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                }
+                                div { class: "checkbox-group",
+                                    button {
+                                        id: "drawing.include_section",
+                                        class: "checkbox-row",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.include_section = !sheet.include_section;
+                                                sheet.invalidate_cache();
+                                            }
+                                            let _ = app.rebuild_active_drawing_sheet();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        span {
+                                            class: if active_cfg.include_section { "checkbox-box checked" } else { "checkbox-box" },
+                                            if active_cfg.include_section { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "Section View (A-A)" }
+                                    }
+                                    button {
+                                        id: "drawing.include_dims",
+                                        class: "checkbox-row",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.include_dims = !sheet.include_dims;
+                                                sheet.invalidate_cache();
+                                            }
+                                            let _ = app.rebuild_active_drawing_sheet();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        span {
+                                            class: if active_cfg.include_dims { "checkbox-box checked" } else { "checkbox-box" },
+                                            if active_cfg.include_dims { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "Auto Dimensions" }
+                                    }
+                                    button {
+                                        id: "drawing.show_title_block",
+                                        class: "checkbox-row",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.show_title_block = !sheet.show_title_block;
+                                                sheet.invalidate_cache();
+                                            }
+                                            let _ = app.rebuild_active_drawing_sheet();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        span {
+                                            class: if active_cfg.show_title_block { "checkbox-box checked" } else { "checkbox-box" },
+                                            if active_cfg.show_title_block { "✓" }
+                                        }
+                                        span { class: "checkbox-label", "Title Block" }
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Title" }
+                                    input {
+                                        id: "drawing.title_block.title",
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{active_cfg.title_block.title}",
+                                        onfocus: move |_| { state.write().text_input_focused = true; },
+                                        onblur: move |_| { state.write().text_input_focused = false; },
+                                        oninput: move |evt: FormEvent| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.title_block.title = evt.value();
+                                                sheet.invalidate_cache();
+                                            }
+                                        },
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Part No" }
+                                    input {
+                                        id: "drawing.title_block.part_number",
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{active_cfg.title_block.part_number}",
+                                        onfocus: move |_| { state.write().text_input_focused = true; },
+                                        onblur: move |_| { state.write().text_input_focused = false; },
+                                        oninput: move |evt: FormEvent| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.title_block.part_number = evt.value();
+                                                sheet.invalidate_cache();
+                                            }
+                                        },
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Material" }
+                                    input {
+                                        id: "drawing.title_block.material",
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{active_cfg.title_block.material}",
+                                        onfocus: move |_| { state.write().text_input_focused = true; },
+                                        onblur: move |_| { state.write().text_input_focused = false; },
+                                        oninput: move |evt: FormEvent| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.title_block.material = evt.value();
+                                                sheet.invalidate_cache();
+                                            }
+                                        },
+                                    }
+                                }
+                                div { class: "field-row",
+                                    span { class: "field-label", "Rev" }
+                                    input {
+                                        id: "drawing.title_block.rev",
+                                        class: "field-input",
+                                        r#type: "text",
+                                        value: "{active_cfg.revision}",
+                                        onfocus: move |_| { state.write().text_input_focused = true; },
+                                        onblur: move |_| { state.write().text_input_focused = false; },
+                                        oninput: move |evt: FormEvent| {
+                                            let mut app = state.write();
+                                            let idx = app.active_sheet_index;
+                                            if let Some(sheet) = app.paper_sheets.get_mut(idx) {
+                                                sheet.revision = evt.value();
+                                                sheet.invalidate_cache();
+                                            }
+                                        },
+                                    }
+                                }
+                                div { style: "display: flex; justify-content: flex-end; margin-top: 8px;",
+                                    button {
+                                        id: "drawing.update_sheet",
+                                        class: "primary-btn",
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            let _ = app.rebuild_active_drawing_sheet();
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        "Update Sheet"
+                                    }
+                                }
+                            }
+                        }
+                    }
                     InspectorPanel::Hidden | InspectorPanel::ExportModal { .. } => rsx! {},
                 }
             }
@@ -4293,6 +5098,36 @@ fn strip_matching_unit_suffix(raw: &str, unit: &str) -> String {
     trimmed.to_owned()
 }
 
+fn parse_drawing_scale_expr(app: &StudioState, raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = if let Some((num_raw, den_raw)) = trimmed.split_once(':') {
+        if den_raw.contains(':') {
+            return None;
+        }
+        let num = app
+            .eval_inline_expr(num_raw, Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
+            .ok()?;
+        let den = app
+            .eval_inline_expr(den_raw, Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
+            .ok()?;
+        if !den.is_finite() || den <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        app.eval_inline_expr(trimmed, Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
+            .ok()?
+    };
+    if val.is_finite() && val > 0.0 {
+        Some(val.clamp(0.05, 20.0))
+    } else {
+        None
+    }
+}
+
 fn plain_opt(label: &str) -> SelectOption {
     SelectOption::new(label, label)
 }
@@ -4432,7 +5267,8 @@ fn render_multi_part_collector(
 
 #[cfg(test)]
 mod tests {
-    use super::strip_matching_unit_suffix;
+    use super::{parse_drawing_scale_expr, strip_matching_unit_suffix};
+    use crate::state::StudioState;
 
     #[test]
     fn strip_matching_unit_suffix_removes_trailing_badge_unit_only() {
@@ -4445,5 +5281,19 @@ mod tests {
         );
         assert_eq!(strip_matching_unit_suffix("20 in", "mm"), "20 in");
         assert_eq!(strip_matching_unit_suffix("through", "mm"), "through");
+    }
+
+    #[test]
+    fn parse_drawing_scale_expr_supports_ratios_expressions_and_rejects_invalid() {
+        let app = StudioState::blank();
+        assert_eq!(parse_drawing_scale_expr(&app, "1:2"), Some(0.5));
+        assert_eq!(parse_drawing_scale_expr(&app, "2:1"), Some(2.0));
+        assert_eq!(parse_drawing_scale_expr(&app, "1/2"), Some(0.5));
+        assert_eq!(parse_drawing_scale_expr(&app, "0.25"), Some(0.25));
+        assert_eq!(parse_drawing_scale_expr(&app, "0"), None);
+        assert_eq!(parse_drawing_scale_expr(&app, "-1"), None);
+        assert_eq!(parse_drawing_scale_expr(&app, "1:0"), None);
+        assert_eq!(parse_drawing_scale_expr(&app, "10 mm"), None);
+        assert_eq!(parse_drawing_scale_expr(&app, "1:2:3"), None);
     }
 }

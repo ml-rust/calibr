@@ -159,6 +159,7 @@ fn export_ext_for_format(fmt: &str) -> &'static str {
         "GLB" => "glb",
         "DXF" => "dxf",
         "SVG" => "svg",
+        "PDF/A-2b" | "PDF" => "pdf",
         _ => "step",
     }
 }
@@ -264,7 +265,6 @@ pub fn Viewport() -> Element {
         paper_sheets,
         active_sheet_index,
         doc_title,
-        unit_label,
     ) = {
         let app = state.read();
         let out = (
@@ -297,7 +297,6 @@ pub fn Viewport() -> Element {
             app.paper_sheets.clone(),
             app.active_sheet_index,
             app.doc_title.clone(),
-            app.unit_label.clone(),
         );
         viewport_live.sync_from_state_if_needed(&app);
         out
@@ -1806,6 +1805,7 @@ pub fn Viewport() -> Element {
                                     "GLB",
                                     "DXF",
                                     "SVG",
+                                    "PDF/A-2b",
                                 ]
                                 .into_iter()
                                 .map(|fmt| SelectOption::new(fmt, fmt))
@@ -2262,12 +2262,34 @@ pub fn Viewport() -> Element {
                                     "No 3D model yet — create a part in Part mode to view its engineering drawing."
                                 }
                             }
-                            div { class: "paper-title-block",
-                                span { class: "paper-title-main",
-                                    "{paper_sheets.get(active_sheet_index).map_or(\"Sheet 1\", String::as_str)}"
-                                }
-                                span { class: "paper-title-meta mono",
-                                    "{doc_title} · 1:1 · {unit_label} · Third-Angle"
+                            {
+                                let active_sheet = paper_sheets.get(active_sheet_index);
+                                let active_sheet_name =
+                                    active_sheet.map_or("Sheet 1", |s| s.name.as_str());
+                                let active_scale = active_sheet.map_or_else(
+                                    || "1:1".to_string(),
+                                    |s| crate::state::DrawingSheetConfig::format_scale_label(s.scale),
+                                );
+                                let active_size = active_sheet.map_or("A3", |s| s.size_label());
+                                let active_proj = active_sheet.map_or("Third-Angle", |s| {
+                                    if matches!(
+                                        s.projection_standard,
+                                        calibr::draw::ProjectionStandard::IsoFirstAngle
+                                    ) {
+                                        "First-Angle"
+                                    } else {
+                                        "Third-Angle"
+                                    }
+                                });
+                                rsx! {
+                                    div { class: "paper-title-block",
+                                        span { class: "paper-title-main",
+                                            "{active_sheet_name}"
+                                        }
+                                        span { class: "paper-title-meta mono",
+                                            "{doc_title} · {active_size} · {active_scale} · {active_proj}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2279,9 +2301,9 @@ pub fn Viewport() -> Element {
                     } else {
                         "paper-sheet-tabs"
                     },
-                    for (idx, sheet_name) in paper_sheets.iter().enumerate() {
+                    for (idx, sheet_cfg) in paper_sheets.iter().enumerate() {
                         button {
-                            key: "sheet-{idx}-{sheet_name}",
+                            key: "sheet-{idx}-{sheet_cfg.name}",
                             class: if idx == active_sheet_index {
                                 "sheet-tab active"
                             } else {
@@ -2294,7 +2316,7 @@ pub fn Viewport() -> Element {
                                 );
                                 sync_bridge(&bridge.read(), &app);
                             },
-                            "{sheet_name}"
+                            "{sheet_cfg.name}"
                         }
                     }
                     button {

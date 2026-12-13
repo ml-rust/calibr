@@ -86,7 +86,13 @@ impl StudioState {
         self.fps_label = format!("{elapsed_ms:.1} ms");
 
         // Skip mesh replacement and BVH invalidation when the evaluated content digest is unchanged.
-        if self.last_eval_digest == Some(eval.digest) && !self.scene.bodies.is_empty() {
+        if self.last_eval_digest == Some(eval.digest)
+            && !self.scene.bodies.is_empty()
+            && self
+                .assembly_components
+                .keys()
+                .all(|bid| self.scene.bodies.contains_key(bid))
+        {
             self.last_eval = Some(Arc::new(eval));
             return Ok(stats);
         }
@@ -151,6 +157,57 @@ impl StudioState {
                     (mat.base_rgb[2] * 255.0) as u8,
                 ],
             });
+        }
+
+        let comp_snapshot: Vec<(BodyId, super::AssemblyComponentRecord)> = self
+            .assembly_components
+            .iter()
+            .map(|(&bid, rec)| (bid, rec.clone()))
+            .collect();
+        for (body_idx, (bid, rec)) in (eval.bodies.len()..).zip(comp_snapshot) {
+            let (mat, visible) = prev_materials
+                .get(&bid)
+                .copied()
+                .unwrap_or_else(|| (default_material_for_index(body_idx), true));
+            self.scene.add_solid(
+                bid,
+                rec.name.clone(),
+                &rec.solid.model,
+                rec.solid.solid,
+                TessellationLod::Fine,
+                mat,
+            )?;
+            if let Some(sb) = self.scene.bodies.get_mut(&bid) {
+                sb.visible = visible;
+                sb.is_fastener = rec.is_fastener;
+            }
+            self.bodies.push(BodyTreeRow {
+                id: bid.0,
+                label: rec.name,
+                is_open_surface: false,
+                visible,
+                color_hex: [
+                    (mat.base_rgb[0] * 255.0) as u8,
+                    (mat.base_rgb[1] * 255.0) as u8,
+                    (mat.base_rgb[2] * 255.0) as u8,
+                ],
+            });
+        }
+
+        // Re-apply persisted SE(3) transforms so mated assembly poses survive document re-evaluation.
+        let persisted_poses: Vec<(BodyId, calibr::assembly::Se3)> = self
+            .assembly_instance_transforms
+            .iter()
+            .map(|(&bid, &pose)| (bid, pose))
+            .collect();
+        for (bid, pose) in persisted_poses {
+            let is_identity = pose.trans.iter().all(|v| v.abs() <= 1e-9)
+                && (pose.rot[0][0] - 1.0).abs() <= 1e-9
+                && (pose.rot[1][1] - 1.0).abs() <= 1e-9
+                && (pose.rot[2][2] - 1.0).abs() <= 1e-9;
+            if !is_identity {
+                let _ = self.transform_scene_body_se3(bid, pose);
+            }
         }
 
         let doc_features = self.history.doc.features();

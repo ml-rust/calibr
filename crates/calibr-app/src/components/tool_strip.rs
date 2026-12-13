@@ -738,6 +738,11 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
             ],
             &[
                 ToolSpec {
+                    icon: CadIcon::Layers,
+                    label: "BOM",
+                    flyout: false,
+                },
+                ToolSpec {
                     icon: CadIcon::Measure,
                     label: "Interference",
                     flyout: false,
@@ -1186,7 +1191,7 @@ pub fn execute_toolbar_action(
         }
         "Dimension" | "Dim" => {
             if app.workspace == WorkspaceMode::Drawing {
-                let _ = app.rebuild_drawing_sheet(false, true, true)?;
+                app.open_drawing_setup("Dimensions");
             } else if !app.selected_sketch_segments.is_empty() {
                 let _ = app.add_dimension_to_selected_segment()?;
             } else {
@@ -1210,8 +1215,11 @@ pub fn execute_toolbar_action(
         "Mate" => {
             app.open_tool_setup(crate::state::ToolSetupKind::AssemblyMate);
         }
+        "BOM" => {
+            let _ = app.open_assembly_bom()?;
+        }
         "Interference" => {
-            let _ = app.assembly_check_interference()?;
+            let _ = app.open_assembly_interference()?;
         }
         "Explode" => {
             app.open_explode_panel();
@@ -1219,18 +1227,13 @@ pub fn execute_toolbar_action(
 
         // --- Drawing ---
         "Base View" | "Ortho View" => {
-            let _ = app.rebuild_drawing_sheet(false, true, true)?;
+            app.open_drawing_setup("Views");
         }
         "Section View" => {
-            let _ = app.rebuild_drawing_sheet(true, true, true)?;
+            app.open_drawing_setup("Section");
         }
         "Title Block" => {
-            let show = app
-                .scene
-                .drawing_sheet
-                .as_ref()
-                .is_none_or(|s| s.title_block.title.is_empty());
-            let _ = app.rebuild_drawing_sheet(false, true, show)?;
+            app.open_drawing_setup("Title Block");
         }
 
         // --- SheetMetal ---

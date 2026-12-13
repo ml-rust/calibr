@@ -762,6 +762,13 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &state.ergo.report);
     let _ = serde_json::to_writer(&mut w, &state.print_preflight);
     let _ = serde_json::to_writer(&mut w, &state.render_studio);
+    let _ = serde_json::to_writer(&mut w, &state.paper_sheets);
+    let _ = serde_json::to_writer(&mut w, &state.drawing_setup_tab);
+    let _ = serde_json::to_writer(&mut w, &state.assembly_instance_transforms);
+    let _ = serde_json::to_writer(&mut w, &state.assembly_mates);
+    let _ = serde_json::to_writer(&mut w, &state.assembly_bom_kind);
+    let _ = serde_json::to_writer(&mut w, &state.assembly_last_bom);
+    let _ = serde_json::to_writer(&mut w, &state.assembly_last_interference);
     let sim = &state.sim_setup;
     let _ = serde_json::to_writer(&mut w, &sim.study_kind);
     let _ = serde_json::to_writer(&mut w, &sim.element_order);
@@ -861,6 +868,31 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     }
     dom_h.update(&[u8::from(state.copilot.is_running)]);
     dom_h.update(&(state.active_sheet_index as u64).to_le_bytes());
+    dom_h.update(&(state.assembly_components.len() as u64).to_le_bytes());
+    for comp in state.assembly_components.values() {
+        dom_h.update(&comp.body_id.0.to_le_bytes());
+        hash_str(&mut dom_h, &comp.name);
+        hash_str(&mut dom_h, &comp.part_number);
+        hash_str(&mut dom_h, &comp.material);
+        hash_f64_slice(&mut dom_h, &[comp.density_kg_m3]);
+        dom_h.update(&[u8::from(comp.is_fastener), u8::from(comp.is_buy_cots)]);
+        if let Some(sku) = &comp.vendor_sku {
+            dom_h.update(&[1]);
+            hash_str(&mut dom_h, sku);
+        } else {
+            dom_h.update(&[0]);
+        }
+    }
+    for sheet in &state.paper_sheets {
+        if let Some(render) = &sheet.cached_render {
+            dom_h.update(&[1, u8::from(render.title_block.third_angle)]);
+            dom_h.update(&(render.views.len() as u64).to_le_bytes());
+            hash_str(&mut dom_h, &render.sheet_size_label);
+            hash_str(&mut dom_h, &render.title_block.title);
+        } else {
+            dom_h.update(&[0]);
+        }
+    }
     dom_h.update(
         &state
             .isolated_body

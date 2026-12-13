@@ -1194,12 +1194,19 @@ fn step_kinematic_joint_rotates_and_resets_child_scene_body() -> Result<(), AppE
     let parent_id = InstanceId(body_ids[0].0);
     let child_id = InstanceId(body_ids[1].0);
 
+    let child_pose = state
+        .assembly_instance_transforms
+        .get(&body_ids[1])
+        .copied()
+        .unwrap_or_else(calibr::assembly::Se3::identity);
+    let pivot_in_child = child_pose.inverse().apply_point([0.0, 0.0, 0.0]);
+
     state.assembly_joints.push(KinematicJoint {
         id: JointId(1),
         name: "PivotZ".to_string(),
         parent: parent_id,
         child: child_id,
-        origin_local_mm: [0.0, 0.0, 0.0],
+        origin_local_mm: pivot_in_child,
         axis_local: [0.0, 0.0, 1.0],
         kind: KinematicJointKind::Revolute {
             lower: -PI,
@@ -3281,5 +3288,286 @@ fn g1d2_part_collectors_hole_wizard_extrude_end_conditions_and_patterns() -> Res
     state.apply_tool_setup()?;
     assert!(!state.bodies.is_empty());
     let _ = FeatureId(1);
+    Ok(())
+}
+
+#[test]
+fn g2_1_assembly_insert_fastener_catalog_and_calibr_file_import() -> Result<(), AppError> {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // 1) ToolSetupKind::AssemblyInsert generates real ISO 4762 SHCS geometry & component metadata.
+    execute_toolbar_action(&mut state, "Insert Part", CadIcon::Assembly)?;
+    assert!(matches!(
+        &state.inspector,
+        InspectorPanel::ToolSetup(ts) if ts.kind == ToolSetupKind::AssemblyInsert
+    ));
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.assembly_insert_kind = "ISO 4762 SHCS".to_string();
+        ts.assembly_fastener_size = "M6".to_string();
+        ts.assembly_fastener_length = "25 mm".to_string();
+    }
+    state.apply_tool_setup()?;
+    let shcs_id = BodyId(2);
+    let shcs_comp = state
+        .assembly_components
+        .get(&shcs_id)
+        .ok_or_else(|| AppError::Render("missing ISO 4762 SHCS component".to_string()))?;
+    assert!(shcs_comp.is_fastener);
+    assert!(shcs_comp.is_buy_cots);
+    assert_eq!(shcs_comp.part_number, "ISO4762-M6-25");
+    assert!(!shcs_comp.history.is_empty());
+    assert!(state.scene.bodies.contains_key(&shcs_id));
+
+    // 2) ASME Hex Bolt & DIN Countersunk Screw via hardware catalog API.
+    let bolt_id = state.insert_hardware_fastener("ASME B18.2.1 Hex Bolt", "1/4-20", 19.05)?;
+    let bolt_comp = state
+        .assembly_components
+        .get(&bolt_id)
+        .ok_or_else(|| AppError::Render("missing ASME bolt component".to_string()))?;
+    assert!(bolt_comp.is_fastener);
+    assert!(bolt_comp.part_number.contains("ASMEB18.2.1"));
+
+    let csk_id = state.insert_hardware_fastener("DIN 7991 CSK Screw", "M5", 16.0)?;
+    assert!(state.scene.bodies.contains_key(&csk_id));
+
+    // 3) External .calibr part file import into assembly_components & scene.
+    let dir = TempDirGuard(
+        std::env::temp_dir().join(format!("calibr_g2_1_insert_test_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0)
+        .map_err(|e| AppError::Cli(format!("failed to create test dir: {e}")))?;
+    let part_path = dir.0.join("imported_spacer.calibr");
+    let spacer_cst = "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Spacer\"\nfeature 1 box \"Spacer\" body=1 {\n    width = 20 mm\n    depth = 20 mm\n    height = 10 mm\n}\n";
+    std::fs::write(&part_path, spacer_cst)
+        .map_err(|e| AppError::Cli(format!("failed to write spacer calibr: {e}")))?;
+
+    let imported_ids = state.assembly_insert_file(&part_path)?;
+    assert_eq!(imported_ids.len(), 1);
+    let imported = state
+        .assembly_components
+        .get(&imported_ids[0])
+        .ok_or_else(|| AppError::Render("missing imported .calibr component".to_string()))?;
+    assert!(!imported.is_fastener);
+    assert!(!imported.is_buy_cots);
+    assert!(state.scene.bodies.contains_key(&imported_ids[0]));
+    Ok(())
+}
+
+#[test]
+fn g2_1_assembly_mate_dual_collector_and_persistent_se3() -> Result<(), AppError> {
+    use crate::state::PartCollectorTarget;
+    use calibr::view::{PickEntity, PickHit};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let body2 = state.assembly_insert_part()?;
+    assert_eq!(body2, FeatureId(2));
+
+    let eval = state
+        .last_eval
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing last_eval".to_string()))?;
+    let body1_face = eval
+        .bodies
+        .get(&BodyId(1))
+        .and_then(|eb| eb.solid.face_ids().first().copied())
+        .ok_or_else(|| AppError::Render("missing face on Body 1".to_string()))?;
+    let body2_face = state
+        .assembly_components
+        .get(&BodyId(2))
+        .and_then(|c| c.solid.face_ids().first().copied())
+        .ok_or_else(|| AppError::Render("missing face on Body 2".to_string()))?;
+
+    execute_toolbar_action(&mut state, "Mate", CadIcon::Constraint)?;
+    let hit_a = PickHit {
+        body_id: BodyId(1),
+        entity: PickEntity::Face(body1_face),
+        point: [0.0, 0.0, 0.0],
+        normal: [1.0, 0.0, 0.0],
+        shading_normal: [1.0, 0.0, 0.0],
+        distance: 1.0,
+    };
+    let hit_b = PickHit {
+        body_id: BodyId(2),
+        entity: PickEntity::Face(body2_face),
+        point: [0.0, 0.0, 0.0],
+        normal: [-1.0, 0.0, 0.0],
+        shading_normal: [-1.0, 0.0, 0.0],
+        distance: 1.0,
+    };
+    assert!(state.apply_part_collector_hits(PartCollectorTarget::MateFrameA, &[hit_a]));
+    assert!(state.apply_part_collector_hits(PartCollectorTarget::MateFrameB, &[hit_b]));
+
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        assert_eq!(ts.mate_body_a, Some(1));
+        assert_eq!(ts.mate_body_b, Some(2));
+        assert!(ts.mate_anchor_a.is_some());
+        assert!(ts.mate_anchor_b.is_some());
+        assert!(ts.mate_frame_a.is_some());
+        assert!(ts.mate_frame_b.is_some());
+        ts.mode = "Distance".to_string();
+        ts.primary_value = "12 mm".to_string();
+        ts.mate_flipped = true;
+    } else {
+        return Err(AppError::Render(
+            "expected ToolSetup AssemblyMate".to_string(),
+        ));
+    }
+    state.apply_tool_setup()?;
+    assert!(!state.assembly_mates.is_empty());
+    let persisted_se3 = state
+        .assembly_instance_transforms
+        .get(&BodyId(2))
+        .copied()
+        .ok_or_else(|| AppError::Render("missing persisted Se3 for Body 2".to_string()))?;
+    assert!(state.sketch_dof_label.contains("DOF"));
+
+    // Persisted Se3 transform & component must survive full CST re-evaluation.
+    let _ = state.evaluate_and_sync_scene()?;
+    assert!(state.scene.bodies.contains_key(&BodyId(2)));
+    assert_eq!(
+        state.assembly_instance_transforms.get(&BodyId(2)).copied(),
+        Some(persisted_se3)
+    );
+
+    // Removing the mate updates assembly_mates & keeps solved assembly consistent.
+    let mate_id = state.assembly_mates[0].id;
+    state.assembly_remove_mate(mate_id)?;
+    assert!(state.assembly_mates.is_empty());
+    Ok(())
+}
+
+#[test]
+fn g2_1_explode_trails_bom_and_interference_panels() -> Result<(), AppError> {
+    use calibr::assembly::BomKind;
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let _ = state.assembly_insert_part()?;
+
+    // 1) BOM panel (Engineering + Manufacturing).
+    execute_toolbar_action(&mut state, "BOM", CadIcon::Layers)?;
+    assert_eq!(state.inspector, InspectorPanel::AssemblyBom);
+    let ebom = state
+        .assembly_last_bom
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing eBOM table".to_string()))?;
+    assert_eq!(ebom.kind, BomKind::Engineering);
+    assert!(ebom.lines.len() >= 2);
+    assert!(ebom.lines.iter().any(|l| l.is_buy_cots));
+
+    state.assembly_bom_kind = BomKind::Manufacturing;
+    let mbom = state.refresh_assembly_bom()?;
+    assert_eq!(mbom.kind, BomKind::Manufacturing);
+
+    // 2) Interference inspector panel.
+    execute_toolbar_action(&mut state, "Interference", CadIcon::Measure)?;
+    assert_eq!(state.inspector, InspectorPanel::AssemblyInterference);
+    assert!(state.assembly_last_interference.is_some());
+
+    // 3) Auto-explode computes solver steps and populates witness trail lines.
+    state.open_explode_panel();
+    state.auto_explode_assembly();
+    assert!(state.exploded_view);
+    assert!(!state.explode_steps.is_empty());
+    assert!(!state.witness_lines.is_empty());
+    state.close_explode_panel();
+    assert!(!state.exploded_view);
+    assert!(state.witness_lines.is_empty());
+    Ok(())
+}
+
+#[test]
+fn g2_1_multi_sheet_drawing_iso_first_angle_title_block_and_pdfa2b() -> Result<(), AppError> {
+    use calibr::draw::{ProjectionStandard, SheetSize};
+    use calibr_axp::StudioAction;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let _ = state.assembly_insert_part()?;
+
+    state.set_workspace(WorkspaceMode::Drawing);
+    let sheet1 = state
+        .scene
+        .drawing_sheet
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing Sheet 1 render".to_string()))?;
+    assert!(sheet1.title_block.third_angle);
+    assert_eq!(sheet1.sheet_size_label, "A3");
+    assert_eq!(sheet1.views.len(), 4);
+
+    // Add a new independent sheet configured with A4 + ISO First-Angle + Section hatch + Title Block.
+    let initial_sheets = state.paper_sheets.len();
+    let _ = state.dispatch_human_action(&StudioAction::PaperSheetAdd)?;
+    assert_eq!(state.paper_sheets.len(), initial_sheets + 1);
+    let new_idx = state.paper_sheets.len() - 1;
+    assert_eq!(state.active_sheet_index, new_idx);
+
+    execute_toolbar_action(&mut state, "Title Block", CadIcon::Drawing)?;
+    assert_eq!(state.inspector, InspectorPanel::DrawingSetup);
+    assert_eq!(state.drawing_setup_tab, "Title Block");
+
+    if let Some(cfg2) = state.paper_sheets.get_mut(new_idx) {
+        cfg2.size = SheetSize::A4;
+        cfg2.projection_standard = ProjectionStandard::IsoFirstAngle;
+        cfg2.scale = 0.5;
+        cfg2.include_section = true;
+        cfg2.title_block.title = "G2.1 Housing Assy".to_string();
+        cfg2.title_block.part_number = "DWG-G21-002".to_string();
+        cfg2.revision = "B".to_string();
+    }
+    let _ = state.rebuild_active_drawing_sheet()?;
+    let sheet2 = state
+        .scene
+        .drawing_sheet
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing Sheet 2 render".to_string()))?;
+    assert!(!sheet2.title_block.third_angle);
+    assert_eq!(sheet2.sheet_size_label, "A4");
+    assert_eq!(sheet2.title_block.title, "G2.1 Housing Assy");
+    assert_eq!(sheet2.title_block.scale, "1:2");
+    assert!(sheet2.views.iter().any(|v| !v.hatch_segments.is_empty()));
+
+    // Switching back to Sheet 1 preserves Sheet 1's independent A3 Third-Angle configuration.
+    let _ = state.dispatch_human_action(&StudioAction::PaperSheetSelect { index: 0 })?;
+    let back_to_1 = state
+        .scene
+        .drawing_sheet
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing restored Sheet 1".to_string()))?;
+    assert!(back_to_1.title_block.third_angle);
+    assert_eq!(back_to_1.sheet_size_label, "A3");
+
+    // Multi-sheet PDF/A-2b export writes a valid PDF file.
+    let dir = TempDirGuard(
+        std::env::temp_dir().join(format!("calibr_g2_1_pdf_test_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0)
+        .map_err(|e| AppError::Cli(format!("failed to create pdf test dir: {e}")))?;
+    let pdf_path = dir.0.join("drawing_pack.pdf");
+    let _ = state.dispatch_human_action(&StudioAction::ExportExecute {
+        format: "PDF/A-2b".to_string(),
+        path: pdf_path.display().to_string(),
+    })?;
+    let pdf_bytes = std::fs::read(&pdf_path)
+        .map_err(|e| AppError::Cli(format!("failed to read exported pdf: {e}")))?;
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
     Ok(())
 }

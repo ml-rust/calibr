@@ -12,12 +12,16 @@ use cadr::brep::{
 };
 use cadr::hlr::{HlrConfig, SectionPlane as HlrSectionPlane};
 use cadr::mesh::{FitConfig, HalfEdgeMesh, mesh_to_brep_analytic};
+use calibr::assembly::Se3;
 use calibr::draw::{
-    DrawingLayer, DrawingSheet, HlrFilter, OrthoDirection, PartMetadata as DrawPartMetadata,
-    ProjectedView, ProjectionStandard, SheetSize, ViewCurve2d, ViewSpec, export_sheet_dxf,
-    export_sheet_svg, project_view, recommended_ortho_origin_mm,
+    BomTable as DrawBomTable, BomTableRow as DrawBomTableRow, DrawingLayer, DrawingSheet,
+    HlrFilter, OrthoDirection, ProjectedView, ProjectionStandard, ViewCurve2d, ViewSpec,
+    export_sheet_dxf, export_sheet_pdfa2b, export_sheet_svg, export_sheets_pdfa2b, project_view,
+    recommended_ortho_origin_mm,
 };
-use calibr::features::{EvaluatorConfig, PartEvaluation, evaluate_document};
+use calibr::features::{
+    EvaluatorConfig, KernelSolid, PartEvaluation, evaluate_document, transform_solid,
+};
 use calibr::io::{
     DxfExportConfig, IgesConfig, IoColorRgba, IoMesh, IoUnit, SvgExportConfig, ThreeMfConfig,
     export_3mf, export_dxf_profiles, export_glb, export_iges, export_obj, export_stl_binary,
@@ -35,12 +39,12 @@ use calibr::step::{
     StepRgb, export_step, import_step,
 };
 use calibr::view::{
-    CadScene, DisplayMaterial, DrawingDim2d, DrawingSheetRender, DrawingTitleBlock,
-    DrawingViewRender,
+    CadScene, DisplayMaterial, DrawingBalloon, DrawingBomTable, DrawingDim2d, DrawingSectionMarker,
+    DrawingSheetRender, DrawingTitleBlock, DrawingViewRender,
 };
 
 use crate::error::AppError;
-use crate::state::ParamRow;
+use crate::state::{AssemblyComponentRecord, DrawingSheetConfig, ParamRow, is_identity_se3};
 
 /// Default maximum number of undo entries retained in [`CommandHistory`].
 pub const DEFAULT_UNDO_CAPACITY: usize = 128;
@@ -664,6 +668,13 @@ pub fn export_scene_with_eval_and_meshes(
                 let profiles = scene_bounding_profiles(scene)?;
                 export_svg_profiles(&profiles, &SvgExportConfig::default())?.into_bytes()
             }
+        }
+        "PDF/A-2B" | "PDF" | "PDFA" | "PDFA2B" => {
+            let ev = eval.ok_or_else(|| {
+                AppError::Render("no evaluated solid for PDF/A-2b drawing export".to_string())
+            })?;
+            let sheet = build_hlr_drawing_sheet_from_eval(ev, "Calibr Part")?;
+            export_sheet_pdfa2b(&sheet).map_err(|e| AppError::Render(e.to_string()))?
         }
         "IGES" | "IGES 5.3" | "IGS" => {
             let (merged_model, _) =
@@ -1699,6 +1710,7 @@ pub fn export_file_dialog(
         "GLB" => ("glTF Binary", &["glb"]),
         "DXF" => ("AutoCAD DXF", &["dxf"]),
         "SVG" => ("Scalable Vector Graphics", &["svg"]),
+        "PDF/A-2b" | "PDF" => ("PDF/A-2b Vector Drawing", &["pdf"]),
         _ => ("STEP AP242", &["step", "stp"]),
     };
     let mut dialog = rfd::FileDialog::new()
@@ -1715,38 +1727,167 @@ pub fn export_file_dialog(
     dialog.save_file()
 }
 
-/// Builds a multi-view HLR [`DrawingSheet`] (`Front`, `Top`, `Right`) from the active evaluated
-/// B-Rep solid in `eval` for true-arc DXF and SVG export.
+struct CombinedDrawingModel {
+    model: BrepModel,
+    solids: Vec<SolidId>,
+    filter: HlrFilter,
+    bbox: ([f64; 3], [f64; 3]),
+    bom_items: Vec<(String, String, String, u32, [f64; 3])>,
+}
+
+fn collect_combined_drawing_model(
+    eval: Option<&PartEvaluation>,
+    assembly_components: &BTreeMap<BodyId, AssemblyComponentRecord>,
+    assembly_transforms: &BTreeMap<BodyId, Se3>,
+) -> Result<CombinedDrawingModel, AppError> {
+    let mut merged = BrepModel::new();
+    let mut solid_ids = Vec::new();
+    let mut filter = HlrFilter::default();
+    let mut seen_bids = BTreeSet::new();
+    let mut tmp_step = Vec::new();
+    let mut min_pt = [f64::INFINITY; 3];
+    let mut max_pt = [f64::NEG_INFINITY; 3];
+    let mut bom_accum: BTreeMap<String, (String, String, u32, [f64; 3])> = BTreeMap::new();
+
+    let mut add_solid_entry = |bid: BodyId,
+                               name: &str,
+                               part_number: &str,
+                               material: &str,
+                               solid: &KernelSolid,
+                               is_fastener: bool|
+     -> Result<(), AppError> {
+        let transformed = if let Some(&pose) = assembly_transforms.get(&bid)
+            && !is_identity_se3(pose)
+        {
+            let kt = pose
+                .to_kernel_transform()
+                .map_err(|e| AppError::Render(format!("drawing SE(3) transform failed: {e}")))?;
+            transform_solid(solid, &kt, OriginFeature::new(bid.0, 0))?.0
+        } else {
+            solid.clone()
+        };
+        if let Ok((bmin, bmax)) = transformed.bounding_box() {
+            for i in 0..3 {
+                min_pt[i] = min_pt[i].min(bmin[i]);
+                max_pt[i] = max_pt[i].max(bmax[i]);
+            }
+            let center = [
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ];
+            let entry = bom_accum
+                .entry(part_number.to_string())
+                .or_insert_with(|| (name.to_string(), material.to_string(), 0, center));
+            entry.2 += 1;
+        }
+        let prev_len = tmp_step.len();
+        append_brep_into_model(
+            &mut merged,
+            &transformed.model,
+            Some(transformed.solid),
+            false,
+            name,
+            None,
+            &mut tmp_step,
+        )?;
+        if let Some(sb) = tmp_step.get(prev_len)
+            && let StepBodyKind::ClosedSolid(new_sid) = sb.kind
+        {
+            solid_ids.push(new_sid);
+            if is_fastener {
+                filter.unsectioned_solids.insert(new_sid);
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(ev) = eval {
+        for (&bid, body_state) in &ev.bodies {
+            seen_bids.insert(bid);
+            let pn = format!("PN-{:03}", bid.0);
+            add_solid_entry(
+                bid,
+                &body_state.name,
+                &pn,
+                "AL 6061-T6",
+                &body_state.solid,
+                false,
+            )?;
+        }
+    }
+    for (&bid, rec) in assembly_components {
+        if !seen_bids.insert(bid) {
+            continue;
+        }
+        add_solid_entry(
+            bid,
+            &rec.name,
+            &rec.part_number,
+            &rec.material,
+            &rec.solid,
+            rec.is_fastener,
+        )?;
+    }
+
+    if solid_ids.is_empty() {
+        return Err(AppError::Render(
+            "no evaluated solid bodies for HLR drawing".to_string(),
+        ));
+    }
+    let bbox = if min_pt[0].is_finite() && max_pt[0].is_finite() {
+        (min_pt, max_pt)
+    } else {
+        ([0.0, 0.0, 0.0], [80.0, 40.0, 16.0])
+    };
+    let bom_items = bom_accum
+        .into_iter()
+        .map(|(pn, (desc, mat, qty, center))| (pn, desc, mat, qty, center))
+        .collect();
+    Ok(CombinedDrawingModel {
+        model: merged,
+        solids: solid_ids,
+        filter,
+        bbox,
+        bom_items,
+    })
+}
+
+/// Builds a multi-view, multi-body HLR [`DrawingSheet`] honoring `sheet_cfg` (`SheetSize`,
+/// `ProjectionStandard`, scale, section view, BOM table, and editable `TitleBlock`).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Render`] if `eval` contains no solids or HLR projection fails.
-pub fn build_hlr_drawing_sheet_from_eval(
-    eval: &PartEvaluation,
+/// Returns [`AppError::Render`] if no solids exist or HLR projection fails.
+pub fn build_hlr_drawing_sheet_configured(
+    eval: Option<&PartEvaluation>,
+    assembly_components: &BTreeMap<BodyId, AssemblyComponentRecord>,
+    assembly_transforms: &BTreeMap<BodyId, Se3>,
+    sheet_cfg: &DrawingSheetConfig,
     doc_title: &str,
 ) -> Result<DrawingSheet, AppError> {
-    let body =
-        eval.bodies.values().next().ok_or_else(|| {
-            AppError::Render("no evaluated solid body for HLR drawing".to_string())
-        })?;
-    let solids = [body.solid.solid];
+    let combined = collect_combined_drawing_model(eval, assembly_components, assembly_transforms)?;
     let hlr_cfg = HlrConfig::default();
-    let filter = HlrFilter::default();
-    let standard = ProjectionStandard::AsmeThirdAngle;
-
-    let front_origin = [120.0, 110.0];
+    let standard = sheet_cfg.projection_standard;
+    let scale = if sheet_cfg.scale.is_finite() && sheet_cfg.scale > 0.0 {
+        sheet_cfg.scale
+    } else {
+        1.0
+    };
+    let [sheet_w, sheet_h] = sheet_cfg.size.dimensions_mm();
+    let front_origin = [sheet_w * 0.28, sheet_h * 0.38];
     let pv_front = project_view(
         1,
         "FRONT",
-        &body.solid.model,
-        &solids,
+        &combined.model,
+        &combined.solids,
         ViewSpec::Orthographic {
             dir: OrthoDirection::Front,
             standard,
         },
-        &filter,
+        &combined.filter,
         front_origin,
-        1.0,
+        scale,
         &hlr_cfg,
     )
     .map_err(|e| AppError::Render(format!("front HLR projection failed: {e}")))?;
@@ -1761,15 +1902,15 @@ pub fn build_hlr_drawing_sheet_from_eval(
     let pv_top = project_view(
         2,
         "TOP",
-        &body.solid.model,
-        &solids,
+        &combined.model,
+        &combined.solids,
         ViewSpec::Orthographic {
             dir: OrthoDirection::Top,
             standard,
         },
-        &filter,
+        &combined.filter,
         top_origin,
-        1.0,
+        scale,
         &hlr_cfg,
     )
     .map_err(|e| AppError::Render(format!("top HLR projection failed: {e}")))?;
@@ -1781,31 +1922,158 @@ pub fn build_hlr_drawing_sheet_from_eval(
         standard,
         30.0,
     );
-    let pv_right = project_view(
-        3,
-        "RIGHT",
-        &body.solid.model,
-        &solids,
-        ViewSpec::Orthographic {
-            dir: OrthoDirection::Right,
-            standard,
-        },
-        &filter,
-        right_origin,
-        1.0,
-        &hlr_cfg,
-    )
-    .map_err(|e| AppError::Render(format!("right HLR projection failed: {e}")))?;
-
-    let meta = DrawPartMetadata {
-        title: doc_title.to_string(),
-        ..DrawPartMetadata::default()
+    let pv_right = if sheet_cfg.include_section {
+        let mid = [
+            0.5 * (combined.bbox.0[0] + combined.bbox.1[0]),
+            0.5 * (combined.bbox.0[1] + combined.bbox.1[1]),
+            0.5 * (combined.bbox.0[2] + combined.bbox.1[2]),
+        ];
+        if let Ok(plane) = HlrSectionPlane::vertical(mid, [0.0, 1.0, 0.0])
+            && let Ok(sec_view) = project_view(
+                3,
+                "SECTION A-A",
+                &combined.model,
+                &combined.solids,
+                ViewSpec::FullSection { plane },
+                &combined.filter,
+                right_origin,
+                scale,
+                &hlr_cfg,
+            )
+        {
+            sec_view
+        } else {
+            project_view(
+                3,
+                "RIGHT",
+                &combined.model,
+                &combined.solids,
+                ViewSpec::Orthographic {
+                    dir: OrthoDirection::Right,
+                    standard,
+                },
+                &combined.filter,
+                right_origin,
+                scale,
+                &hlr_cfg,
+            )
+            .map_err(|e| AppError::Render(format!("right HLR projection failed: {e}")))?
+        }
+    } else {
+        project_view(
+            3,
+            "RIGHT",
+            &combined.model,
+            &combined.solids,
+            ViewSpec::Orthographic {
+                dir: OrthoDirection::Right,
+                standard,
+            },
+            &combined.filter,
+            right_origin,
+            scale,
+            &hlr_cfg,
+        )
+        .map_err(|e| AppError::Render(format!("right HLR projection failed: {e}")))?
     };
-    let mut sheet = DrawingSheet::new(SheetSize::A3, standard, meta);
+
+    let mut meta = sheet_cfg.title_block.clone();
+    if meta.title.trim().is_empty() {
+        meta.title = doc_title.to_string();
+    }
+    meta.scale_label = DrawingSheetConfig::format_scale_label(scale);
+    let mut sheet = DrawingSheet::new(sheet_cfg.size, standard, meta);
     sheet.add_view(pv_front);
     sheet.add_view(pv_top);
     sheet.add_view(pv_right);
+    if combined.bom_items.len() > 1 {
+        let rows: Vec<DrawBomTableRow> = combined
+            .bom_items
+            .iter()
+            .enumerate()
+            .map(|(i, (pn, desc, mat, qty, _))| DrawBomTableRow {
+                item_no: (i + 1) as u32,
+                part_number: pn.clone(),
+                description: desc.clone(),
+                material: mat.clone(),
+                qty: *qty,
+            })
+            .collect();
+        sheet.bom_tables.push(DrawBomTable {
+            origin_mm: [sheet_w - 175.0, sheet_h - 20.0],
+            rows,
+        });
+    }
     Ok(sheet)
+}
+
+/// Builds a multi-view HLR [`DrawingSheet`] (`Front`, `Top`, `Right`) from all active evaluated
+/// B-Rep solids in `eval` for true-arc DXF, SVG, and PDF/A-2b export.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if `eval` contains no solids or HLR projection fails.
+pub fn build_hlr_drawing_sheet_from_eval(
+    eval: &PartEvaluation,
+    doc_title: &str,
+) -> Result<DrawingSheet, AppError> {
+    let mut cfg = DrawingSheetConfig::with_name("Sheet 1");
+    cfg.title_block.title = doc_title.to_string();
+    build_hlr_drawing_sheet_configured(
+        Some(eval),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &cfg,
+        doc_title,
+    )
+}
+
+/// Exports one or more configured drawing sheets as a multi-page ISO 19005-2 (`PDF/A-2b`) file.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if sheet projection, PDF generation, or disk write fails.
+pub fn export_drawing_sheets_pdfa2b_to_path(
+    eval: Option<&PartEvaluation>,
+    assembly_components: &BTreeMap<BodyId, AssemblyComponentRecord>,
+    assembly_transforms: &BTreeMap<BodyId, Se3>,
+    sheets: &[DrawingSheetConfig],
+    doc_title: &str,
+    path: &Path,
+) -> Result<usize, AppError> {
+    let mut built_sheets = Vec::with_capacity(sheets.len().max(1));
+    if sheets.is_empty() {
+        let default_cfg = DrawingSheetConfig::with_name("Sheet 1");
+        built_sheets.push(build_hlr_drawing_sheet_configured(
+            eval,
+            assembly_components,
+            assembly_transforms,
+            &default_cfg,
+            doc_title,
+        )?);
+    } else {
+        for cfg in sheets {
+            if let Some(ref resolved) = cfg.resolved_sheet {
+                built_sheets.push(resolved.clone());
+            } else {
+                built_sheets.push(build_hlr_drawing_sheet_configured(
+                    eval,
+                    assembly_components,
+                    assembly_transforms,
+                    cfg,
+                    doc_title,
+                )?);
+            }
+        }
+    }
+    let bytes = export_sheets_pdfa2b(&built_sheets).map_err(|e| AppError::Render(e.to_string()))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
 }
 
 fn tessellate_projected_view(
@@ -1818,11 +2086,13 @@ fn tessellate_projected_view(
     let mut visible_segments = Vec::new();
     let mut hidden_segments = Vec::new();
     let mut center_segments = Vec::new();
+    let mut hatch_segments = Vec::new();
 
     let mut push_seg = |layer: DrawingLayer, a: [f64; 2], b: [f64; 2]| match layer {
         DrawingLayer::Hidden => hidden_segments.push((a, b)),
         DrawingLayer::Center => center_segments.push((a, b)),
-        DrawingLayer::Visible | DrawingLayer::Hatch | DrawingLayer::Border => {
+        DrawingLayer::Hatch => hatch_segments.push((a, b)),
+        DrawingLayer::Visible | DrawingLayer::Border => {
             visible_segments.push((a, b));
         }
         _ => {}
@@ -1877,46 +2147,56 @@ fn tessellate_projected_view(
         visible_segments,
         hidden_segments,
         center_segments,
+        hatch_segments,
         dimensions,
+        section_markers: Vec::new(),
+        detail_markers: Vec::new(),
+        gdt_frames: Vec::new(),
+        datum_tags: Vec::new(),
+        balloons: Vec::new(),
         use_shared_scale,
     }
 }
 
-/// Builds a live interactive [`DrawingSheetRender`] projected from `eval` via `calibr::draw::project_view`.
+/// Builds a live multi-body [`DrawingSheetRender`] honoring `sheet_cfg` (`SheetSize`,
+/// `ProjectionStandard`, scale, section cut, BOM table, balloons, and editable `TitleBlock`).
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Render`] if `eval` contains no evaluated solids or HLR projection fails.
-pub fn build_drawing_sheet_render_from_eval(
-    eval: &PartEvaluation,
+/// Returns [`AppError::Render`] if no solids exist or HLR projection fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_drawing_sheet_render_configured(
+    eval: Option<&PartEvaluation>,
+    assembly_components: &BTreeMap<BodyId, AssemblyComponentRecord>,
+    assembly_transforms: &BTreeMap<BodyId, Se3>,
+    sheet_cfg: &DrawingSheetConfig,
+    sheet_index: usize,
+    total_sheets: usize,
     doc_title: &str,
     active_config: &str,
     unit_label: &str,
-    include_section: bool,
-    include_dims: bool,
-    show_title_block: bool,
 ) -> Result<DrawingSheetRender, AppError> {
-    let body =
-        eval.bodies.values().next().ok_or_else(|| {
-            AppError::Render("no evaluated solid body for drawing view".to_string())
-        })?;
-    let solids = [body.solid.solid];
+    let combined = collect_combined_drawing_model(eval, assembly_components, assembly_transforms)?;
     let hlr_cfg = HlrConfig::default();
-    let filter = HlrFilter::default();
-    let standard = ProjectionStandard::AsmeThirdAngle;
+    let standard = sheet_cfg.projection_standard;
+    let scale = if sheet_cfg.scale.is_finite() && sheet_cfg.scale > 0.0 {
+        sheet_cfg.scale
+    } else {
+        1.0
+    };
 
     let pv_front = project_view(
         1,
         "FRONT",
-        &body.solid.model,
-        &solids,
+        &combined.model,
+        &combined.solids,
         ViewSpec::Orthographic {
             dir: OrthoDirection::Front,
             standard,
         },
-        &filter,
+        &combined.filter,
         [0.0, 0.0],
-        1.0,
+        scale,
         &hlr_cfg,
     )
     .map_err(|e| AppError::Render(format!("front view projection failed: {e}")))?;
@@ -1924,39 +2204,35 @@ pub fn build_drawing_sheet_render_from_eval(
     let pv_top = project_view(
         2,
         "TOP",
-        &body.solid.model,
-        &solids,
+        &combined.model,
+        &combined.solids,
         ViewSpec::Orthographic {
             dir: OrthoDirection::Top,
             standard,
         },
-        &filter,
+        &combined.filter,
         [0.0, 0.0],
-        1.0,
+        scale,
         &hlr_cfg,
     )
     .map_err(|e| AppError::Render(format!("top view projection failed: {e}")))?;
 
-    let pv_right = if include_section {
-        let (bmin, bmax) = body
-            .solid
-            .bounding_box()
-            .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+    let pv_right = if sheet_cfg.include_section {
         let mid = [
-            0.5 * (bmin[0] + bmax[0]),
-            0.5 * (bmin[1] + bmax[1]),
-            0.5 * (bmin[2] + bmax[2]),
+            0.5 * (combined.bbox.0[0] + combined.bbox.1[0]),
+            0.5 * (combined.bbox.0[1] + combined.bbox.1[1]),
+            0.5 * (combined.bbox.0[2] + combined.bbox.1[2]),
         ];
         if let Ok(plane) = HlrSectionPlane::vertical(mid, [0.0, 1.0, 0.0])
             && let Ok(sec_view) = project_view(
                 3,
                 "SECTION A-A",
-                &body.solid.model,
-                &solids,
+                &combined.model,
+                &combined.solids,
                 ViewSpec::FullSection { plane },
-                &filter,
+                &combined.filter,
                 [0.0, 0.0],
-                1.0,
+                scale,
                 &hlr_cfg,
             )
         {
@@ -1965,15 +2241,15 @@ pub fn build_drawing_sheet_render_from_eval(
             project_view(
                 3,
                 "RIGHT",
-                &body.solid.model,
-                &solids,
+                &combined.model,
+                &combined.solids,
                 ViewSpec::Orthographic {
                     dir: OrthoDirection::Right,
                     standard,
                 },
-                &filter,
+                &combined.filter,
                 [0.0, 0.0],
-                1.0,
+                scale,
                 &hlr_cfg,
             )
             .map_err(|e| AppError::Render(format!("right view projection failed: {e}")))?
@@ -1982,15 +2258,15 @@ pub fn build_drawing_sheet_render_from_eval(
         project_view(
             3,
             "RIGHT",
-            &body.solid.model,
-            &solids,
+            &combined.model,
+            &combined.solids,
             ViewSpec::Orthographic {
                 dir: OrthoDirection::Right,
                 standard,
             },
-            &filter,
+            &combined.filter,
             [0.0, 0.0],
-            1.0,
+            scale,
             &hlr_cfg,
         )
         .map_err(|e| AppError::Render(format!("right view projection failed: {e}")))?
@@ -1999,21 +2275,21 @@ pub fn build_drawing_sheet_render_from_eval(
     let pv_iso = project_view(
         4,
         "ISOMETRIC",
-        &body.solid.model,
-        &solids,
+        &combined.model,
+        &combined.solids,
         ViewSpec::Isometric,
-        &filter,
+        &combined.filter,
         [0.0, 0.0],
-        1.0,
+        scale,
         &hlr_cfg,
     )
     .map_err(|e| AppError::Render(format!("isometric view projection failed: {e}")))?;
 
     let (f_min, f_max) = pv_front.bounds_2d;
     let (t_min, t_max) = pv_top.bounds_2d;
-    let front_dims = if include_dims {
-        let w = (f_max[0] - f_min[0]).abs();
-        let h = (f_max[1] - f_min[1]).abs();
+    let front_dims = if sheet_cfg.include_dims {
+        let w = (f_max[0] - f_min[0]).abs() / scale;
+        let h = (f_max[1] - f_min[1]).abs() / scale;
         vec![
             DrawingDim2d {
                 a_mm: [f_min[0], f_min[1]],
@@ -2033,8 +2309,8 @@ pub fn build_drawing_sheet_render_from_eval(
     } else {
         Vec::new()
     };
-    let top_dims = if include_dims {
-        let d = (t_max[1] - t_min[1]).abs();
+    let top_dims = if sheet_cfg.include_dims {
+        let d = (t_max[1] - t_min[1]).abs() / scale;
         vec![DrawingDim2d {
             a_mm: [t_min[0], t_min[1]],
             b_mm: [t_min[0], t_max[1]],
@@ -2046,62 +2322,150 @@ pub fn build_drawing_sheet_render_from_eval(
         Vec::new()
     };
 
-    let right_label = if include_section {
+    let right_label = if sheet_cfg.include_section {
         "SECTION A-A"
     } else {
         "RIGHT"
     };
 
-    let title_block = if show_title_block {
+    let title_block = if sheet_cfg.show_title_block {
+        let title = if sheet_cfg.title_block.title.trim().is_empty()
+            || sheet_cfg.title_block.title == "UNTITLED PART"
+        {
+            format!("{doc_title} ({active_config})")
+        } else {
+            sheet_cfg.title_block.title.clone()
+        };
         DrawingTitleBlock {
-            title: format!("{doc_title} ({active_config})"),
-            material: "AL 6061-T6".to_string(),
-            scale: "1:1".to_string(),
+            title,
+            material: sheet_cfg.title_block.material.clone(),
+            scale: DrawingSheetConfig::format_scale_label(scale),
             units: unit_label.to_ascii_uppercase(),
-            rev: "A".to_string(),
-            sheet: "1/1".to_string(),
-            third_angle: true,
+            rev: sheet_cfg.revision.clone(),
+            sheet: format!("{}/{}", sheet_index + 1, total_sheets.max(1)),
+            third_angle: standard == ProjectionStandard::AsmeThirdAngle,
         }
     } else {
         DrawingTitleBlock {
             title: String::new(),
             material: String::new(),
-            scale: "1:1".to_string(),
+            scale: DrawingSheetConfig::format_scale_label(scale),
             units: unit_label.to_ascii_uppercase(),
             rev: String::new(),
             sheet: String::new(),
-            third_angle: true,
+            third_angle: standard == ProjectionStandard::AsmeThirdAngle,
         }
     };
 
+    let (top_rect, front_rect, right_rect, iso_rect) = match standard {
+        ProjectionStandard::AsmeThirdAngle => (
+            [0.04, 0.05, 0.48, 0.47],
+            [0.04, 0.51, 0.48, 0.93],
+            [0.48, 0.51, 0.72, 0.93],
+            [0.52, 0.05, 0.80, 0.47],
+        ),
+        ProjectionStandard::IsoFirstAngle => (
+            [0.30, 0.51, 0.70, 0.93],
+            [0.30, 0.05, 0.70, 0.47],
+            [0.04, 0.05, 0.28, 0.47],
+            [0.04, 0.51, 0.28, 0.93],
+        ),
+    };
+
+    let mut top_view = tessellate_projected_view(&pv_top, "TOP", top_rect, top_dims, true);
+    let mut front_view =
+        tessellate_projected_view(&pv_front, "FRONT", front_rect, front_dims, true);
+    let right_view =
+        tessellate_projected_view(&pv_right, right_label, right_rect, Vec::new(), true);
+    let iso_view = tessellate_projected_view(&pv_iso, "ISOMETRIC", iso_rect, Vec::new(), false);
+
+    if sheet_cfg.include_section {
+        let mid_y = 0.5 * (t_min[1] + t_max[1]);
+        top_view.section_markers.push(DrawingSectionMarker {
+            a_mm: [t_min[0] - 6.0, mid_y],
+            b_mm: [t_max[0] + 6.0, mid_y],
+            view_dir_2d: [0.0, 1.0],
+            label: "A".to_string(),
+        });
+    }
+
+    let bom_table = if combined.bom_items.len() > 1 {
+        let rows: Vec<Vec<String>> = combined
+            .bom_items
+            .iter()
+            .enumerate()
+            .map(|(i, (pn, desc, _, qty, _))| {
+                vec![
+                    (i + 1).to_string(),
+                    pn.clone(),
+                    desc.chars().take(16).collect(),
+                    qty.to_string(),
+                ]
+            })
+            .collect();
+        for (i, (_, _, _, _, center_3d)) in combined.bom_items.iter().enumerate() {
+            if let Ok((p2d, _)) = pv_front.projection.project_point(*center_3d) {
+                let target_mm = [p2d[0] * scale, p2d[1] * scale];
+                let dy = 14.0 + (i as f64) * 8.0;
+                front_view.balloons.push(DrawingBalloon {
+                    target_mm,
+                    center_mm: [f_max[0] + 10.0, f_max[1] + dy - 14.0],
+                    item_no: (i + 1) as u32,
+                });
+            }
+        }
+        Some(DrawingBomTable {
+            title: "BILL OF MATERIALS".to_string(),
+            headers: vec![
+                "ITEM".to_string(),
+                "PART NO".to_string(),
+                "DESC".to_string(),
+                "QTY".to_string(),
+            ],
+            rows,
+        })
+    } else {
+        None
+    };
+
     Ok(DrawingSheetRender {
-        views: vec![
-            tessellate_projected_view(&pv_top, "TOP", [0.04, 0.05, 0.48, 0.47], top_dims, true),
-            tessellate_projected_view(
-                &pv_front,
-                "FRONT",
-                [0.04, 0.51, 0.48, 0.93],
-                front_dims,
-                true,
-            ),
-            tessellate_projected_view(
-                &pv_right,
-                right_label,
-                [0.48, 0.51, 0.72, 0.93],
-                Vec::new(),
-                true,
-            ),
-            tessellate_projected_view(
-                &pv_iso,
-                "ISOMETRIC",
-                [0.52, 0.05, 0.96, 0.47],
-                Vec::new(),
-                false,
-            ),
-        ],
+        views: vec![top_view, front_view, right_view, iso_view],
         title_block,
         bottom_inset_px: 34.0,
+        bom_table,
+        sheet_size_label: sheet_cfg.size_label().to_string(),
     })
+}
+
+/// Builds a live interactive [`DrawingSheetRender`] projected from `eval` via `calibr::draw::project_view`.
+///
+/// # Errors
+///
+/// Returns [`AppError::Render`] if `eval` contains no evaluated solids or HLR projection fails.
+pub fn build_drawing_sheet_render_from_eval(
+    eval: &PartEvaluation,
+    doc_title: &str,
+    active_config: &str,
+    unit_label: &str,
+    include_section: bool,
+    include_dims: bool,
+    show_title_block: bool,
+) -> Result<DrawingSheetRender, AppError> {
+    let mut cfg = DrawingSheetConfig::with_name("Sheet 1");
+    cfg.include_section = include_section;
+    cfg.include_dims = include_dims;
+    cfg.show_title_block = show_title_block;
+    build_drawing_sheet_render_configured(
+        Some(eval),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &cfg,
+        0,
+        1,
+        doc_title,
+        active_config,
+        unit_label,
+    )
 }
 
 #[cfg(test)]

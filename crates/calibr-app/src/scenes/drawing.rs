@@ -93,8 +93,14 @@ fn tessellate_drawing_view(
         visible_segments,
         hidden_segments,
         center_segments,
+        hatch_segments: Vec::new(),
         bounds_mm: pv.bounds_2d,
         dimensions,
+        section_markers: Vec::new(),
+        detail_markers: Vec::new(),
+        gdt_frames: Vec::new(),
+        datum_tags: Vec::new(),
+        balloons: Vec::new(),
         use_shared_scale,
     }
 }
@@ -547,6 +553,8 @@ pub(super) fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
             third_angle: true,
         },
         bottom_inset_px: 54.0,
+        bom_table: None,
+        sheet_size_label: "A3".to_string(),
     };
 
     let mut mats = BTreeMap::new();
@@ -571,9 +579,9 @@ pub(super) fn shot_a11_light_drawing() -> Result<ShotSpec, AppError> {
         osnap_enabled: true,
         ortho_enabled: true,
         paper_sheets: vec![
-            "Sheet 1 · ISO A3".to_string(),
-            "Sheet 2 · Section A-A".to_string(),
-            "Sheet 3 · BOM".to_string(),
+            crate::state::DrawingSheetConfig::with_name("Sheet 1 · ISO A3"),
+            crate::state::DrawingSheetConfig::with_name("Sheet 2 · Section A-A"),
+            crate::state::DrawingSheetConfig::with_name("Sheet 3 · BOM"),
         ],
         active_sheet_index: 0,
         drafting_command_input: "DIM 80.0 mm".to_string(),

@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use cadr::brep::{EdgeId, FaceId, Surface};
-use calibr::model::BodyId;
+use calibr::assembly::MateFrame;
+use calibr::features::{KernelSolid, parse_entity_anchor};
+use calibr::model::{BodyId, EntityKindDto, FeatureId};
 use calibr::view::{HoverState, OrbitCamera, PickEntity, PickHit, ProjectionMode, SceneBvh};
 
 use super::inspector::format_persistent_ref_anchor;
@@ -81,6 +83,8 @@ pub(crate) fn hover_pick_with_bvh(
         HoverState::default()
     }
 }
+type MatePickAnchor = (u64, Option<String>, String, ([f64; 3], [f64; 3]));
+
 impl StudioState {
     /// Returns the cached [`SceneBvh`] for the current `geometry_revision`, building it once on miss.
     pub fn cached_bvh(&mut self) -> Arc<SceneBvh> {
@@ -433,10 +437,104 @@ impl StudioState {
         {
             return format_persistent_ref_anchor(&pref);
         }
+        if let Some(comp) = self.assembly_components.get(&bid)
+            && let Some(pref) = comp
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.edge_result_ref(eid))
+        {
+            return format_persistent_ref_anchor(&pref);
+        }
         format!(
             "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
             fallback_pt[0], fallback_pt[1], fallback_pt[2]
         )
+    }
+
+    pub(crate) fn body_solid_and_history(
+        &self,
+        bid: BodyId,
+    ) -> Option<(&KernelSolid, &[cadr::brep::EvolutionHistory])> {
+        if let Some(eval) = self.last_eval.as_ref()
+            && let Some(body) = eval.bodies.get(&bid)
+        {
+            return Some((&body.solid, &body.history));
+        }
+        if let Some(comp) = self.assembly_components.get(&bid) {
+            return Some((&comp.solid, &comp.history));
+        }
+        None
+    }
+
+    fn resolve_mate_frame_from_hits(&self, hits: &[PickHit]) -> Option<MatePickAnchor> {
+        if let Some(fh) = hits
+            .iter()
+            .find(|h| matches!(h.entity, PickEntity::Face(_)))
+            .copied()
+            && let PickEntity::Face(fid) = fh.entity
+        {
+            let bid = fh.body_id;
+            let anchor_str = self.resolve_face_ptn_anchor(bid, fid);
+            if let Some((solid, history)) = self.body_solid_and_history(bid) {
+                if let Some(ref raw_anchor) = anchor_str
+                    && let Ok(entity_anchor) = parse_entity_anchor(raw_anchor, EntityKindDto::Face)
+                    && let Ok(frame) = MateFrame::from_face_anchor(
+                        solid,
+                        history,
+                        &entity_anchor,
+                        FeatureId(bid.0),
+                    )
+                {
+                    let label = format!("Body {} Face #{}", bid.0, fid.index());
+                    return Some((bid.0, anchor_str, label, (frame.origin, frame.axis)));
+                }
+                if let Some(face) = solid.model.faces.get(fid)
+                    && let Ok(sig) = cadr::brep::FaceSignature::from_model(&solid.model, fid)
+                {
+                    let (origin, axis) = match face.surface {
+                        Surface::Cylinder { origin, axis, .. }
+                        | Surface::Cone {
+                            apex: origin, axis, ..
+                        } => (origin, axis),
+                        Surface::Sphere { center, axis, .. }
+                        | Surface::Torus { center, axis, .. } => (center, axis),
+                        _ => (sig.centroid, face.face_normal_at(0.0, 0.0)),
+                    };
+                    if let Ok(frame) = MateFrame::new(origin, axis) {
+                        let label = format!("Body {} Face #{}", bid.0, fid.index());
+                        return Some((bid.0, anchor_str, label, (frame.origin, frame.axis)));
+                    }
+                }
+            }
+        }
+        if let Some(eh) = hits
+            .iter()
+            .find(|h| matches!(h.entity, PickEntity::Edge(_)))
+            .copied()
+            && let PickEntity::Edge(eid) = eh.entity
+        {
+            let bid = eh.body_id;
+            if let Some((solid, _)) = self.body_solid_and_history(bid)
+                && let Some(edge) = solid.model.edges.get(eid)
+                && let (Some(vs), Some(ve)) = (
+                    solid.model.vertices.get(edge.start),
+                    solid.model.vertices.get(edge.end),
+                )
+            {
+                let d = [
+                    ve.point[0] - vs.point[0],
+                    ve.point[1] - vs.point[1],
+                    ve.point[2] - vs.point[2],
+                ];
+                if let Ok(frame) = MateFrame::new(vs.point, d) {
+                    let anchor_str = self.resolve_edge_ptn_anchor(bid, eid, eh.point);
+                    let label = format!("Body {} Edge #{}", bid.0, eid.index());
+                    return Some((bid.0, Some(anchor_str), label, (frame.origin, frame.axis)));
+                }
+            }
+        }
+        None
     }
 
     fn resolve_face_collector_pair(
@@ -670,6 +768,34 @@ impl StudioState {
                     setup.face_anchor = Some(anchor);
                     setup.face_label = label;
                     setup.point_mm = Some(fh.point);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::MateFrameA => {
+                let Some((bid, anchor, label, frame)) = self.resolve_mate_frame_from_hits(hits)
+                else {
+                    return false;
+                };
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.mate_body_a = Some(bid);
+                    setup.mate_anchor_a = anchor;
+                    setup.mate_label_a = label;
+                    setup.mate_frame_a = Some(frame);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::MateFrameB => {
+                let Some((bid, anchor, label, frame)) = self.resolve_mate_frame_from_hits(hits)
+                else {
+                    return false;
+                };
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.mate_body_b = Some(bid);
+                    setup.mate_anchor_b = anchor;
+                    setup.mate_label_b = label;
+                    setup.mate_frame_b = Some(frame);
                     return true;
                 }
                 false

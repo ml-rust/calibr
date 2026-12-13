@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use cadr::brep::{BrepModel, SolidId};
 use cadr::mesh::HalfEdgeMesh;
-use calibr::assembly::{InstanceId, KinematicJoint, MateSpec};
+use calibr::assembly::{
+    BomKind, BomTable, InstanceId, InterferenceReport, KinematicJoint, MateSpec, Se3,
+};
 use calibr::features::{PartEvaluation, RegenCacheStats};
 use calibr::model::{BodyId, ConfigId, ContentHash, CstDocument, LifecycleState, ModelStore};
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchConstraintId, SketchSegmentId};
@@ -18,12 +20,12 @@ use calibr::view::{
 use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 
 use super::{
-    ActiveGizmoDrag, ActiveSketchDrag, BodyTreeRow, CommandPaletteState, ContextMenuState,
-    CopilotState, DimHudState, DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState,
-    InspectorPanel, MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow,
-    PartCollectorTarget, PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget,
-    SimSetupState, SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile,
-    WorldCallout,
+    ActiveGizmoDrag, ActiveSketchDrag, AssemblyComponentRecord, BodyTreeRow, CommandPaletteState,
+    ContextMenuState, CopilotState, DimHudState, DocumentTabEntry, DrawingSheetConfig,
+    ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel, MassPropsCache,
+    MaterialLibraryModalState, OnboardingTutorial, ParamRow, PartCollectorTarget,
+    PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget, SimSetupState,
+    SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult, SessionCacheFileGuard};
@@ -68,10 +70,12 @@ pub struct StudioState {
     pub drafting_command_input: String,
     /// Ordered history of dispatched 2D drafting commands.
     pub drafting_command_log: Vec<String>,
-    /// Paper-space drawing sheet tab names (`Sheet 1`, `Sheet 2`, ...).
-    pub paper_sheets: Vec<String>,
+    /// Paper-space drawing sheet configurations (`Sheet 1`, `Sheet 2`, ...).
+    pub paper_sheets: Vec<DrawingSheetConfig>,
     /// Active zero-based index into `paper_sheets`.
     pub active_sheet_index: usize,
+    /// Active tab section inside `InspectorPanel::DrawingSetup` (`"Views"`, `"Section"`, `"Dimensions"`, `"Title Block"`).
+    pub drawing_setup_tab: String,
     /// Body IDs currently marked with the subtractive Hole role in Maker mode.
     pub hole_bodies: BTreeSet<u64>,
     /// Active tool button highlighted in Row 2.
@@ -312,12 +316,22 @@ pub struct StudioState {
     pub active_tutorial: Option<OnboardingTutorial>,
     /// Whether the Assembly exploded view offset transform is active.
     pub exploded_view: bool,
+    /// Non-CST assembly components inserted from `.calibr`/`.step` or `calibr_assembly::hardware`.
+    pub assembly_components: BTreeMap<BodyId, AssemblyComponentRecord>,
+    /// Persistent solved `SE(3)` transforms per assembly body/instance applied across re-eval.
+    pub assembly_instance_transforms: BTreeMap<BodyId, Se3>,
+    /// Active BOM classification view (`Engineering` vs `Manufacturing`).
+    pub assembly_bom_kind: BomKind,
+    /// Most recent generated BOM table displayed in `InspectorPanel::AssemblyBom`.
+    pub assembly_last_bom: Option<BomTable>,
+    /// Most recent interference/clearance report displayed in `InspectorPanel::AssemblyInterference`.
+    pub assembly_last_interference: Option<InterferenceReport>,
     /// Active assembly mate specifications tracked for live residual and conflict diagnostics.
     pub assembly_mates: Vec<MateSpec>,
     /// Explicit parent-child kinematic joints tracked for assembly motion driving and URDF export.
     pub assembly_joints: Vec<KinematicJoint>,
-    /// Captured initial scene body meshes before kinematic joint stepping to prevent cumulative drift.
-    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, cadr::brep::TessellatedMesh>,
+    /// Captured initial scene body meshes and baseline transforms before kinematic joint stepping.
+    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, (cadr::brep::TessellatedMesh, Se3)>,
     /// Applied per-body world translation offsets `[dx, dy, dz]` when `exploded_view` is active.
     pub exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
     /// Captured assembled vertex positions per body before applying exploded-view offsets (zero float drift).
@@ -378,8 +392,12 @@ impl Default for StudioState {
             ortho_enabled: false,
             drafting_command_input: String::new(),
             drafting_command_log: Vec::new(),
-            paper_sheets: vec!["Sheet 1".to_string(), "Sheet 2".to_string()],
+            paper_sheets: vec![
+                DrawingSheetConfig::with_name("Sheet 1"),
+                DrawingSheetConfig::with_name("Sheet 2"),
+            ],
             active_sheet_index: 0,
+            drawing_setup_tab: "Views".to_string(),
             hole_bodies: BTreeSet::new(),
             active_tool: None,
             theme: ThemeMode::Dark,
@@ -503,6 +521,11 @@ impl Default for StudioState {
             wal_recovery_available: false,
             active_tutorial: None,
             exploded_view: false,
+            assembly_components: BTreeMap::new(),
+            assembly_instance_transforms: BTreeMap::new(),
+            assembly_bom_kind: BomKind::Engineering,
+            assembly_last_bom: None,
+            assembly_last_interference: None,
             assembly_mates: Vec::new(),
             assembly_joints: Vec::new(),
             kinematic_base_meshes: BTreeMap::new(),

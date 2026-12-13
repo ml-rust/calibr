@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use calibr::assembly::{
+    ExplodedStep, ExplodedStepId, ExplodedView, InstanceId, compute_exploded_view,
+};
 use calibr::model::BodyId;
 use calibr::view::ThemeMode;
 
@@ -133,11 +136,11 @@ impl StudioState {
         self.bump_sketch_revision();
     }
 
-    /// Computes zero-overlap, bounding-box-aware extraction steps from the assembled scene
+    /// Computes non-overlapping extraction steps via `calibr_assembly::exploded::compute_exploded_view`
     /// and applies them at `explode_factor = 1.0`.
     pub fn auto_explode_assembly(&mut self) {
-        const DAYLIGHT_GAP_MM: f64 = 24.0;
-        const MIN_FASTENER_LIFT_MM: f64 = 56.0;
+        const CLEARANCE_GAP_MM: f64 = 24.0;
+        const FASTENER_LIFT_FLOOR_MM: f64 = 56.0;
 
         let bids: Vec<BodyId> = self.scene.bodies.keys().copied().collect();
         let count = bids.len();
@@ -159,18 +162,6 @@ impl StudioState {
         let anchor_bid = bids[0];
         let anchor_aabb = self.assembled_body_aabb(anchor_bid);
         let anchor_center = self.assembled_body_centroid(anchor_bid);
-        let anchor_pts: Vec<[f64; 3]> = self
-            .exploded_base_positions
-            .get(&anchor_bid)
-            .cloned()
-            .or_else(|| {
-                self.scene
-                    .bodies
-                    .get(&anchor_bid)
-                    .map(|b| b.mesh.welded_positions.clone())
-            })
-            .unwrap_or_default();
-
         let mut frontiers: BTreeMap<[i8; 3], f64> = BTreeMap::new();
         frontiers.insert([1, 0, 0], anchor_aabb.1[0]);
         frontiers.insert([-1, 0, 0], anchor_aabb.0[0]);
@@ -192,69 +183,29 @@ impl StudioState {
             );
             let (bmin, bmax) = self.assembled_body_aabb(bid);
             let origin = self.assembled_body_centroid(bid);
+            let dx = origin[0] - anchor_center[0];
+            let dy = origin[1] - anchor_center[1];
+            let dz = origin[2] - anchor_center[2];
+
+            // Respect mate separation when a part or fastener sits entirely beside the anchor along +/-X.
+            let mated_lateral_x = is_fastener
+                && !self.assembly_mates.is_empty()
+                && (bmin[0] >= anchor_aabb.1[0] - 1.0 || bmax[0] <= anchor_aabb.0[0] + 1.0);
 
             let (axis, distance_mm) = if count <= 1 {
-                ([0.0, 0.0, 1.0], DAYLIGHT_GAP_MM)
-            } else if is_fastener {
-                let dist = (max_assembly_z - bmin[2] + DAYLIGHT_GAP_MM).max(MIN_FASTENER_LIFT_MM);
+                ([0.0, 0.0, 1.0], CLEARANCE_GAP_MM)
+            } else if is_fastener && !mated_lateral_x {
+                let dist =
+                    (max_assembly_z - bmin[2] + CLEARANCE_GAP_MM).max(FASTENER_LIFT_FLOOR_MM);
                 ([0.0, 0.0, 1.0], dist)
             } else {
-                // Determine true unobstructed extraction direction via swept transverse-corridor
-                // clearance against the anchor mesh: an axis where one half-space is seated against
-                // the anchor (blocked > 0) and the opposite half-space is open air (blocked == 0)
-                // is the physical disassembly direction (e.g. +X out of a vertical bore wall).
-                let count_blocked = |axis_i: usize, sign_pos: bool| -> usize {
-                    let o1 = (axis_i + 1) % 3;
-                    let o2 = (axis_i + 2) % 3;
-                    let eps = 0.5_f64;
-                    anchor_pts
-                        .iter()
-                        .filter(|p| {
-                            p[o1] >= bmin[o1] - eps
-                                && p[o1] <= bmax[o1] + eps
-                                && p[o2] >= bmin[o2] - eps
-                                && p[o2] <= bmax[o2] + eps
-                                && if sign_pos {
-                                    p[axis_i] > bmax[axis_i] - eps
-                                } else {
-                                    p[axis_i] < bmin[axis_i] + eps
-                                }
-                        })
-                        .count()
-                };
-
-                let mut best_seated: Option<([i8; 3], usize)> = None;
-                for axis_i in [0usize, 1, 2] {
-                    let pos_blk = count_blocked(axis_i, true);
-                    let neg_blk = count_blocked(axis_i, false);
-                    let candidate = if pos_blk == 0 && neg_blk > 0 {
-                        let mut k = [0_i8; 3];
-                        k[axis_i] = 1;
-                        Some((k, neg_blk))
-                    } else if neg_blk == 0 && pos_blk > 0 {
-                        let mut k = [0_i8; 3];
-                        k[axis_i] = -1;
-                        Some((k, pos_blk))
-                    } else {
-                        None
-                    };
-                    if let Some((k, support)) = candidate
-                        && best_seated.is_none_or(|(_, best_sup)| support > best_sup)
-                    {
-                        best_seated = Some((k, support));
-                    }
-                }
-
-                let dir_key: [i8; 3] = if let Some((k, _)) = best_seated {
-                    k
+                let dir_key: [i8; 3] = if mated_lateral_x {
+                    if dx >= 0.0 { [1, 0, 0] } else { [-1, 0, 0] }
                 } else {
-                    let dx = origin[0] - anchor_center[0];
-                    let dy = origin[1] - anchor_center[1];
-                    let dz = origin[2] - anchor_center[2];
                     let (ax, ay, az) = (dx.abs(), dy.abs(), dz.abs());
-                    if ax >= ay && ax > 1.0 {
+                    if ax >= ay && ax >= az && ax > 1.0 {
                         if dx >= 0.0 { [1, 0, 0] } else { [-1, 0, 0] }
-                    } else if ay > 1.0 {
+                    } else if ay >= az && ay > 1.0 {
                         if dy >= 0.0 { [0, 1, 0] } else { [0, -1, 0] }
                     } else if az > 1.0 {
                         if dz >= 0.0 { [0, 0, 1] } else { [0, 0, -1] }
@@ -276,11 +227,11 @@ impl StudioState {
                     anchor_aabb.0[axis_idx]
                 });
                 let dist = if sign > 0.0 {
-                    let d = (frontier + DAYLIGHT_GAP_MM - bmin[axis_idx]).max(DAYLIGHT_GAP_MM);
+                    let d = (frontier + CLEARANCE_GAP_MM - bmin[axis_idx]).max(CLEARANCE_GAP_MM);
                     frontiers.insert(dir_key, bmax[axis_idx] + d);
                     d
                 } else {
-                    let d = (bmax[axis_idx] - (frontier - DAYLIGHT_GAP_MM)).max(DAYLIGHT_GAP_MM);
+                    let d = (bmax[axis_idx] - (frontier - CLEARANCE_GAP_MM)).max(CLEARANCE_GAP_MM);
                     frontiers.insert(dir_key, bmin[axis_idx] - d);
                     d
                 };
@@ -459,16 +410,57 @@ impl StudioState {
     pub(super) fn apply_explode_state(&mut self) {
         let factor = self.explode_factor.clamp(0.0, 1.0);
         let mut target_offsets: BTreeMap<BodyId, [f64; 3]> = BTreeMap::new();
-        if factor > 1e-6 {
-            for step in &self.explode_steps {
-                let bid = BodyId(step.body_id);
-                if !self.scene.bodies.contains_key(&bid) {
-                    continue;
+        let mut solver_trails: Vec<([f64; 3], [f64; 3])> = Vec::new();
+
+        if factor > 1e-6 && !self.explode_steps.is_empty() {
+            if let Ok(asm) = self.build_assembly_scene_from_eval()
+                && let Ok(base_worlds) = asm.world_transforms()
+            {
+                let mut steps = Vec::new();
+                for (idx, step) in self.explode_steps.iter().enumerate() {
+                    let iid = InstanceId(step.body_id);
+                    if !asm.instances.contains_key(&iid) {
+                        continue;
+                    }
+                    steps.push(ExplodedStep {
+                        id: ExplodedStepId((idx as u64) + 1),
+                        instances: vec![iid],
+                        direction: step.axis,
+                        distance_mm: step.distance_mm * factor,
+                    });
                 }
-                let entry = target_offsets.entry(bid).or_insert([0.0, 0.0, 0.0]);
-                entry[0] += step.axis[0] * step.distance_mm * factor;
-                entry[1] += step.axis[1] * step.distance_mm * factor;
-                entry[2] += step.axis[2] * step.distance_mm * factor;
+                let view_spec = ExplodedView {
+                    name: "Active Exploded View".to_string(),
+                    steps,
+                };
+                if let Ok(exploded) = compute_exploded_view(&asm, &view_spec) {
+                    for (iid, world_se3) in exploded.transforms {
+                        let base_t = base_worlds.get(&iid).map_or([0.0, 0.0, 0.0], |w| w.trans);
+                        let delta = [
+                            world_se3.trans[0] - base_t[0],
+                            world_se3.trans[1] - base_t[1],
+                            world_se3.trans[2] - base_t[2],
+                        ];
+                        if delta[0].abs() > 1e-6 || delta[1].abs() > 1e-6 || delta[2].abs() > 1e-6 {
+                            target_offsets.insert(BodyId(iid.0), delta);
+                        }
+                    }
+                    for (_, start_pt, end_pt) in exploded.trail_lines {
+                        solver_trails.push((start_pt, end_pt));
+                    }
+                }
+            }
+            if target_offsets.is_empty() {
+                for step in &self.explode_steps {
+                    let bid = BodyId(step.body_id);
+                    if !self.scene.bodies.contains_key(&bid) {
+                        continue;
+                    }
+                    let entry = target_offsets.entry(bid).or_insert([0.0, 0.0, 0.0]);
+                    entry[0] += step.axis[0] * step.distance_mm * factor;
+                    entry[1] += step.axis[1] * step.distance_mm * factor;
+                    entry[2] += step.axis[2] * step.distance_mm * factor;
+                }
             }
         }
 
@@ -506,19 +498,25 @@ impl StudioState {
             self.world_callouts.clear();
             self.colored_callouts.clear();
             let trail_color = self.explode_trail_color();
-            let offsets_snapshot: Vec<(BodyId, [f64; 3])> = self
-                .exploded_offsets
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect();
-            for (bid, offset) in offsets_snapshot {
-                let target = self.scene_body_centroid(bid);
-                let origin = [
-                    target[0] - offset[0],
-                    target[1] - offset[1],
-                    target[2] - offset[2],
-                ];
-                self.witness_lines.push((origin, target, trail_color));
+            if !solver_trails.is_empty() {
+                for (origin, target) in solver_trails {
+                    self.witness_lines.push((origin, target, trail_color));
+                }
+            } else {
+                let offsets_snapshot: Vec<(BodyId, [f64; 3])> = self
+                    .exploded_offsets
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                for (bid, offset) in offsets_snapshot {
+                    let target = self.scene_body_centroid(bid);
+                    let origin = [
+                        target[0] - offset[0],
+                        target[1] - offset[1],
+                        target[2] - offset[2],
+                    ];
+                    self.witness_lines.push((origin, target, trail_color));
+                }
             }
         }
 

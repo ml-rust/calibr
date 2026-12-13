@@ -58,6 +58,9 @@ impl StudioState {
         self.geometry_revision = self.geometry_revision.saturating_add(1);
         self.bvh_cache = None;
         self.mass_props_cache = None;
+        for sheet in &mut self.paper_sheets {
+            sheet.invalidate_cache();
+        }
         if !self.sim_mesh_wireframe_lines.is_empty() {
             self.sim_mesh_wireframe_lines.clear();
             self.sketch_revision = self.sketch_revision.saturating_add(1);
@@ -427,11 +430,15 @@ impl StudioState {
             self.scene.shading = ShadingMode::RealisticPbr;
             self.bump_scene_revision();
         }
-        if mode == WorkspaceMode::Drawing
-            && !self.scene.bodies.is_empty()
-            && self.scene.drawing_sheet.is_none()
-        {
-            let _ = self.rebuild_drawing_sheet(false, true, true);
+        if mode == WorkspaceMode::Drawing && !self.scene.bodies.is_empty() {
+            let needs_rebuild = self.scene.drawing_sheet.is_none()
+                || self
+                    .paper_sheets
+                    .get(self.active_sheet_index)
+                    .is_none_or(|s| s.cached_render.is_none());
+            if needs_rebuild {
+                let _ = self.rebuild_active_drawing_sheet();
+            }
         }
         if prev_workspace != mode {
             self.toast = None;
@@ -554,7 +561,19 @@ impl StudioState {
             .unwrap_or(0);
         let max_scene = self.scene.bodies.keys().map(|b| b.0).max().unwrap_or(0);
         let max_ui = self.bodies.iter().map(|b| b.id).max().unwrap_or(0);
-        BodyId(max_doc.max(max_scene).max(max_ui).saturating_add(1))
+        let max_asm = self
+            .assembly_components
+            .keys()
+            .map(|b| b.0)
+            .max()
+            .unwrap_or(0);
+        BodyId(
+            max_doc
+                .max(max_scene)
+                .max(max_ui)
+                .max(max_asm)
+                .saturating_add(1),
+        )
     }
 
     pub(super) fn active_body_id(&self) -> BodyId {
@@ -821,8 +840,14 @@ impl StudioState {
             active_sheet_index: self.active_sheet_index,
             mesh_bodies: self.mesh_bodies.clone(),
             converted_brep_bodies: self.converted_brep_bodies.clone(),
+            assembly_components: self.assembly_components.clone(),
+            assembly_instance_transforms: self.assembly_instance_transforms.clone(),
+            assembly_bom_kind: self.assembly_bom_kind,
+            assembly_last_bom: self.assembly_last_bom.clone(),
+            assembly_last_interference: self.assembly_last_interference.clone(),
             assembly_mates: self.assembly_mates.clone(),
             assembly_joints: self.assembly_joints.clone(),
+            drawing_setup_tab: self.drawing_setup_tab.clone(),
             kinematic_base_meshes: self.kinematic_base_meshes.clone(),
             exploded_view: self.exploded_view,
             exploded_offsets: self.exploded_offsets.clone(),
@@ -890,8 +915,14 @@ impl StudioState {
         self.active_sheet_index = snap.active_sheet_index;
         self.mesh_bodies = snap.mesh_bodies;
         self.converted_brep_bodies = snap.converted_brep_bodies;
+        self.assembly_components = snap.assembly_components;
+        self.assembly_instance_transforms = snap.assembly_instance_transforms;
+        self.assembly_bom_kind = snap.assembly_bom_kind;
+        self.assembly_last_bom = snap.assembly_last_bom;
+        self.assembly_last_interference = snap.assembly_last_interference;
         self.assembly_mates = snap.assembly_mates;
         self.assembly_joints = snap.assembly_joints;
+        self.drawing_setup_tab = snap.drawing_setup_tab;
         self.kinematic_base_meshes = snap.kinematic_base_meshes;
         self.exploded_view = snap.exploded_view;
         self.exploded_offsets = snap.exploded_offsets;
@@ -1040,12 +1071,18 @@ impl StudioState {
             sketch_dof_label: "Manifold Ready".to_string(),
             selection_label: "0 selected".to_string(),
             unit_label: "mm".to_string(),
-            paper_sheets: vec!["Sheet 1".to_string()],
+            paper_sheets: vec![super::DrawingSheetConfig::with_name("Sheet 1")],
             active_sheet_index: 0,
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),
+            assembly_components: BTreeMap::new(),
+            assembly_instance_transforms: BTreeMap::new(),
+            assembly_bom_kind: calibr::assembly::BomKind::Engineering,
+            assembly_last_bom: None,
+            assembly_last_interference: None,
             assembly_mates: Vec::new(),
             assembly_joints: Vec::new(),
+            drawing_setup_tab: "Views".to_string(),
             kinematic_base_meshes: BTreeMap::new(),
             exploded_view: false,
             exploded_offsets: BTreeMap::new(),

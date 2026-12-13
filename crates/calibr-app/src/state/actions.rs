@@ -309,8 +309,9 @@ fn canonical_export_format(raw: &str) -> Result<&'static str, AppError> {
         "glb" | "gltf" => Ok("GLB"),
         "dxf" => Ok("DXF"),
         "svg" => Ok("SVG"),
+        "pdf" | "pdf/a-2b" | "pdfa" | "pdfa2b" | "pdf-a-2b" => Ok("PDF/A-2b"),
         other => Err(AppError::Cli(format!(
-            "unknown export format '{other}'; expected STEP, IGES, STL, 3MF, OBJ, GLB, DXF, or SVG"
+            "unknown export format '{other}'; expected STEP, IGES, STL, 3MF, OBJ, GLB, DXF, SVG, or PDF/A-2b"
         ))),
     }
 }
@@ -1512,15 +1513,29 @@ impl StudioState {
                 let out_path = self.confine_external_output_path(path, actor)?;
                 let out_display = out_path.display().to_string();
                 self.export_path = out_display.clone();
-                let bytes = export_scene_with_eval_and_meshes(
-                    &self.scene,
-                    self.last_eval.as_deref(),
-                    &self.mesh_bodies,
-                    &self.converted_brep_bodies,
-                    fmt,
-                    &self.unit_label,
-                    &out_path,
-                )?;
+                let bytes = if fmt == "PDF/A-2b" {
+                    if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+                        let _ = self.evaluate_and_sync_scene()?;
+                    }
+                    crate::document::export_drawing_sheets_pdfa2b_to_path(
+                        self.last_eval.as_deref(),
+                        &self.assembly_components,
+                        &self.assembly_instance_transforms,
+                        &self.paper_sheets,
+                        &self.doc_title,
+                        &out_path,
+                    )?
+                } else {
+                    export_scene_with_eval_and_meshes(
+                        &self.scene,
+                        self.last_eval.as_deref(),
+                        &self.mesh_bodies,
+                        &self.converted_brep_bodies,
+                        fmt,
+                        &self.unit_label,
+                        &out_path,
+                    )?
+                };
                 self.inspector = InspectorPanel::Hidden;
                 self.toast = Some((false, format!("Exported {fmt} ({bytes} B) → {out_display}")));
                 (
@@ -2479,10 +2494,25 @@ impl StudioState {
                         })
                         .trim()
                         .to_ascii_lowercase();
-                    let eval = self.last_eval.as_ref().ok_or_else(|| {
-                        AppError::Render("no evaluated solid for drawing export".to_owned())
-                    })?;
-                    let sheet = build_hlr_drawing_sheet_from_eval(eval, &self.doc_title)?;
+                    let sheet =
+                        if let Some(active_cfg) = self.paper_sheets.get(self.active_sheet_index) {
+                            if let Some(ref resolved) = active_cfg.resolved_sheet {
+                                resolved.clone()
+                            } else {
+                                crate::document::build_hlr_drawing_sheet_configured(
+                                    self.last_eval.as_deref(),
+                                    &self.assembly_components,
+                                    &self.assembly_instance_transforms,
+                                    active_cfg,
+                                    &self.doc_title,
+                                )?
+                            }
+                        } else {
+                            let eval = self.last_eval.as_ref().ok_or_else(|| {
+                                AppError::Render("no evaluated solid for drawing export".to_owned())
+                            })?;
+                            build_hlr_drawing_sheet_from_eval(eval, &self.doc_title)?
+                        };
                     let bytes = match fmt.as_str() {
                         "svg" => export_sheet_svg(&sheet)
                             .map(String::into_bytes)
@@ -2490,11 +2520,13 @@ impl StudioState {
                         "dxf" => export_sheet_dxf(&sheet)
                             .map(String::into_bytes)
                             .map_err(|err| AppError::Render(err.to_string()))?,
-                        "pdf" => export_sheet_pdfa2b(&sheet)
-                            .map_err(|err| AppError::Render(err.to_string()))?,
+                        "pdf" | "pdf/a-2b" | "pdfa" | "pdfa2b" | "pdf-a-2b" => {
+                            export_sheet_pdfa2b(&sheet)
+                                .map_err(|err| AppError::Render(err.to_string()))?
+                        }
                         other => {
                             return Err(AppError::Cli(format!(
-                                "unsupported drawing export_format `{other}` (expected svg, dxf, or pdf)"
+                                "unsupported drawing export_format `{other}` (expected svg, dxf, pdf, or pdf/a-2b)"
                             )));
                         }
                     };

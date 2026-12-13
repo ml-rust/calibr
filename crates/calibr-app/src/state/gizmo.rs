@@ -526,14 +526,26 @@ impl StudioState {
     }
 
     pub(super) fn resolve_face_ptn_anchor(&self, bid: BodyId, fid: FaceId) -> Option<String> {
-        let eval = self.last_eval.as_ref()?;
-        let body_state = eval.bodies.get(&bid)?;
-        let pref = body_state
-            .history
-            .iter()
-            .rev()
-            .find_map(|h| h.face_result_ref(fid))?;
-        Some(format_persistent_ref_anchor(&pref))
+        if let Some(eval) = self.last_eval.as_ref()
+            && let Some(body_state) = eval.bodies.get(&bid)
+            && let Some(pref) = body_state
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.face_result_ref(fid))
+        {
+            return Some(format_persistent_ref_anchor(&pref));
+        }
+        if let Some(comp) = self.assembly_components.get(&bid)
+            && let Some(pref) = comp
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.face_result_ref(fid))
+        {
+            return Some(format_persistent_ref_anchor(&pref));
+        }
+        None
     }
 
     pub(super) fn resolve_edge_midpoint(&self, bid: BodyId, eid: EdgeId) -> Option<[f64; 3]> {

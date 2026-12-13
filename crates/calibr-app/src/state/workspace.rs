@@ -3,15 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use cadr::brep::{BrepModel, SolidId, TessellatedMesh};
+use cadr::brep::{BrepModel, EvolutionHistory, SolidId, TessellatedMesh};
 use cadr::mesh::HalfEdgeMesh;
-use calibr::assembly::{KinematicJoint, MateSpec};
-use calibr::features::PartEvaluation;
+use calibr::assembly::{BomKind, BomTable, InterferenceReport, KinematicJoint, MateSpec, Se3};
+use calibr::draw::{DrawingSheet, PartMetadata as DrawPartMetadata, ProjectionStandard, SheetSize};
+use calibr::features::{KernelSolid, PartEvaluation};
 use calibr::model::{BodyId, ConfigId, ContentHash, CstDocument, LifecycleState};
 use calibr::sim::MoldToolingReport;
 use calibr::sketch::{IconCullConfig, Sketch2d};
 use calibr::step::StepImportReport;
-use calibr::view::{CadScene, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset};
+use calibr::view::{
+    CadScene, DrawingSheetRender, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{ExplodeStepEntry, SimCollectorTarget, SimSetupState, StudioState, ToolSetupState};
@@ -381,6 +384,130 @@ pub enum PartCollectorTarget {
     ToolPlane,
     /// Entry face collector in `ToolSetupKind::Hole`.
     ToolFace,
+    /// First face/edge/axis collector in `ToolSetupKind::AssemblyMate`.
+    MateFrameA,
+    /// Second face/edge/axis collector in `ToolSetupKind::AssemblyMate`.
+    MateFrameB,
+}
+
+/// Non-CST assembly component imported from `.calibr`/`.step` or generated via `calibr_assembly::hardware`.
+#[derive(Debug, Clone)]
+pub struct AssemblyComponentRecord {
+    /// Owning scene/assembly body identifier.
+    pub body_id: BodyId,
+    /// Component display name.
+    pub name: String,
+    /// Local-space manifold B-Rep solid.
+    pub solid: KernelSolid,
+    /// PTN evolution history for face/edge anchor resolution.
+    pub history: Vec<EvolutionHistory>,
+    /// Engineering part number key used in eBOM / mBOM tables.
+    pub part_number: String,
+    /// Engineering material designation.
+    pub material: String,
+    /// Material density in `kg/m^3`.
+    pub density_kg_m3: f64,
+    /// `true` when this component is standard fastening hardware.
+    pub is_fastener: bool,
+    /// `true` for purchased COTS hardware; `false` for manufactured parts.
+    pub is_buy_cots: bool,
+    /// Optional vendor catalog SKU.
+    pub vendor_sku: Option<String>,
+}
+
+/// Per-sheet 2D engineering drawing configuration backing each tab in `paper_sheets`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingSheetConfig {
+    /// Sheet tab name (for example `"Sheet 1"`).
+    pub name: String,
+    /// Physical paper sheet size (`A4`, `A3`, `A2`, `A1`).
+    pub size: SheetSize,
+    /// Projection convention (`AsmeThirdAngle` or `IsoFirstAngle`).
+    pub projection_standard: ProjectionStandard,
+    /// Primary drawing scale (`1.0` = `1:1`, `0.5` = `1:2`, `2.0` = `2:1`).
+    pub scale: f64,
+    /// Includes section view (`SECTION A-A`) with cross-hatching when `true`.
+    pub include_section: bool,
+    /// Includes associative engineering dimensions when `true`.
+    pub include_dims: bool,
+    /// Displays the ISO title block when `true`.
+    pub show_title_block: bool,
+    /// Editable title-block engineering metadata.
+    pub title_block: DrawPartMetadata,
+    /// Revision code displayed in the title block.
+    pub revision: String,
+    /// Cached `calibr_draw::DrawingSheet` for vector export (`SVG`, `DXF`, `PDF/A-2b`).
+    #[serde(skip)]
+    pub resolved_sheet: Option<DrawingSheet>,
+    /// Cached viewport render sheet for independent multi-sheet tab switching.
+    #[serde(skip)]
+    pub cached_render: Option<DrawingSheetRender>,
+}
+
+impl DrawingSheetConfig {
+    /// Creates a default `DrawingSheetConfig` named `name`.
+    #[must_use]
+    pub fn with_name(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            size: SheetSize::A3,
+            projection_standard: ProjectionStandard::AsmeThirdAngle,
+            scale: 1.0,
+            include_section: false,
+            include_dims: true,
+            show_title_block: true,
+            title_block: DrawPartMetadata::default(),
+            revision: "A".to_string(),
+            resolved_sheet: None,
+            cached_render: None,
+        }
+    }
+
+    /// Clears cached resolved vector and viewport sheets after geometry or title-block edits.
+    pub fn invalidate_cache(&mut self) {
+        self.resolved_sheet = None;
+        self.cached_render = None;
+    }
+
+    /// Formats the canonical scale ratio label (`1:1`, `1:2`, `2:1`, etc.).
+    #[must_use]
+    pub fn format_scale_label(scale: f64) -> String {
+        if !scale.is_finite() || scale <= 0.0 {
+            return "1:1".to_string();
+        }
+        if (scale - 1.0).abs() < 1e-4 {
+            "1:1".to_string()
+        } else if scale >= 1.0 {
+            if (scale - scale.round()).abs() < 1e-3 {
+                format!("{}:1", scale.round() as u32)
+            } else {
+                format!("{scale:.2}:1")
+            }
+        } else {
+            let inv = 1.0 / scale;
+            if (inv - inv.round()).abs() < 1e-3 {
+                format!("1:{}", inv.round() as u32)
+            } else {
+                format!("1:{inv:.2}")
+            }
+        }
+    }
+
+    /// Returns the sheet size label (`"A4"`, `"A3"`, `"A2"`, `"A1"`, `"A0"`, etc.).
+    #[must_use]
+    pub const fn size_label(&self) -> &'static str {
+        match self.size {
+            SheetSize::A4 => "A4",
+            SheetSize::A3 => "A3",
+            SheetSize::A2 => "A2",
+            SheetSize::A1 => "A1",
+            SheetSize::A0 => "A0",
+            SheetSize::AnsiA => "ANSI A",
+            SheetSize::AnsiB => "ANSI B",
+            SheetSize::AnsiC => "ANSI C",
+            SheetSize::AnsiD => "ANSI D",
+        }
+    }
 }
 
 /// Interactive right-inspector state for configuring and applying a new 3D parametric feature.
@@ -468,7 +595,7 @@ pub enum InspectorPanel {
         mode_chips: Vec<(String, bool)>,
     },
     /// Interactive 3D feature creation builder (`Extrude`, `Cut`, `Revolve`, `Hole`, `Fillet`, `Chamfer`, `Shell`, `Draft`).
-    FeatureBuilder(FeatureBuilderState),
+    FeatureBuilder(Box<FeatureBuilderState>),
     /// Active direct-edit operation panel showing PTN preservation status.
     DirectEdit {
         /// Direct edit panel title.
@@ -557,6 +684,12 @@ pub enum InspectorPanel {
     MoldTooling(MoldToolingReport),
     /// Interactive Assembly exploded-view controller (auto-explode, 0–100% slider, ordered steps, manual/gizmo editing).
     ExplodedView,
+    /// Interactive Assembly Bill of Materials (`eBOM` / `mBOM`) inspector with `VirtualDataGrid`.
+    AssemblyBom,
+    /// Interactive Assembly B-Rep interference and clearance violation inspector.
+    AssemblyInterference,
+    /// Interactive 2D Engineering Drawing sheet, view, and title-block inspector.
+    DrawingSetup,
     /// Physically based Render Studio inspector (HDRI environment, camera lens DOF, `matlr` materials, path tracing).
     RenderStudio,
     /// Interactive Ergonomic Analysis inspector (ANSUR II manikin, 7-DOF arm IK, reach, sightline, RULA/REBA/NIOSH).
@@ -564,7 +697,7 @@ pub enum InspectorPanel {
     /// Interactive 3D Print Pre-Flight inspector (floating parts, disconnected islands, overhangs, open edges, Drop to Build Plate).
     PrintPreflight,
     /// Pre-execution parameter setup panel opened by multi-parameter toolbar or palette tools.
-    ToolSetup(ToolSetupState),
+    ToolSetup(Box<ToolSetupState>),
 }
 
 impl InspectorPanel {
@@ -801,13 +934,19 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) sketch_dof_label: String,
     pub(crate) selection_label: String,
     pub(crate) unit_label: String,
-    pub(crate) paper_sheets: Vec<String>,
+    pub(crate) paper_sheets: Vec<DrawingSheetConfig>,
     pub(crate) active_sheet_index: usize,
     pub(crate) mesh_bodies: BTreeMap<BodyId, HalfEdgeMesh>,
     pub(crate) converted_brep_bodies: BTreeMap<BodyId, (BrepModel, Option<SolidId>)>,
+    pub(crate) assembly_components: BTreeMap<BodyId, AssemblyComponentRecord>,
+    pub(crate) assembly_instance_transforms: BTreeMap<BodyId, Se3>,
+    pub(crate) assembly_bom_kind: BomKind,
+    pub(crate) assembly_last_bom: Option<BomTable>,
+    pub(crate) assembly_last_interference: Option<InterferenceReport>,
     pub(crate) assembly_mates: Vec<MateSpec>,
     pub(crate) assembly_joints: Vec<KinematicJoint>,
-    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, TessellatedMesh>,
+    pub(crate) drawing_setup_tab: String,
+    pub(crate) kinematic_base_meshes: BTreeMap<BodyId, (TessellatedMesh, Se3)>,
     pub(crate) exploded_view: bool,
     pub(crate) exploded_offsets: BTreeMap<BodyId, [f64; 3]>,
     pub(crate) exploded_base_positions: BTreeMap<BodyId, Vec<[f64; 3]>>,

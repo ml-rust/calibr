@@ -818,6 +818,9 @@ impl StudioState {
             InspectorPanel::RenderStudio => Some("RenderStudio".to_owned()),
             InspectorPanel::Ergonomics => Some("Ergonomics".to_owned()),
             InspectorPanel::PrintPreflight => Some("PrintPreflight".to_owned()),
+            InspectorPanel::AssemblyBom => Some("AssemblyBom".to_owned()),
+            InspectorPanel::AssemblyInterference => Some("AssemblyInterference".to_owned()),
+            InspectorPanel::DrawingSetup => Some("DrawingSetup".to_owned()),
             InspectorPanel::ToolSetup(ts) => Some(format!("ToolSetup:{}", ts.kind.title())),
         };
 
@@ -853,7 +856,7 @@ impl StudioState {
             if self.scene.drawing_sheet.is_some() || self.workspace == WorkspaceMode::Drawing {
                 self.paper_sheets
                     .get(self.active_sheet_index)
-                    .cloned()
+                    .map(|s| s.name.clone())
                     .or_else(|| Some("Sheet 1".to_owned()))
             } else {
                 None

@@ -317,6 +317,7 @@ pub fn ShellOverlayPortal() -> Element {
     let mut portal = use_context::<Signal<OverlayPortalState>>();
     let state = use_context::<Signal<StudioState>>();
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
+    let has_window = window_ctx.is_some();
 
     let snap = portal.read().clone();
     let Some(kind) = snap.kind else {
@@ -363,6 +364,9 @@ pub fn ShellOverlayPortal() -> Element {
                             evt.stop_propagation();
                         },
                         onkeydown: move |evt: KeyboardEvent| {
+                            if has_window {
+                                return;
+                            }
                             match evt.key() {
                                 KbKey::Named(KbNamedKey::ArrowDown) => {
                                     evt.prevent_default();

@@ -1,11 +1,13 @@
 //! Custom Blitz [`PopoverSelect`] dropdown primitive anchored into [`super::ShellOverlayPortal`].
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
     Key as KbKey, NamedKey as KbNamedKey,
 };
 use dioxus_native::prelude::*;
+use dioxus_native::winit::window::Window;
 
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::portal::{OverlayPortalState, SelectOption};
@@ -50,6 +52,7 @@ pub fn PopoverSelect(props: PopoverSelectProps) -> Element {
 
     let id = props.id.clone();
     let is_open = portal.read().is_open_for(&id);
+    let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
     let selected_label = props
         .options
@@ -162,7 +165,7 @@ pub fn PopoverSelect(props: PopoverSelectProps) -> Element {
                 open_on_click();
             },
             onkeydown: move |evt: KeyboardEvent| {
-                if props.disabled {
+                if props.disabled || has_window {
                     return;
                 }
                 let currently_open = portal.read().is_open_for(&id_for_key);

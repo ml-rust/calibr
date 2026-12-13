@@ -513,7 +513,8 @@ fn compute_png_rgba_ssim(
             ref_png_path.display()
         )
     })?;
-    let decoder = png::Decoder::new(Cursor::new(&ref_bytes));
+    let mut decoder = png::Decoder::new(Cursor::new(&ref_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|err| format!("failed to decode reference PNG header: {err}"))?;
@@ -524,6 +525,13 @@ fn compute_png_rgba_ssim(
     let info = reader
         .next_frame(&mut ref_buf)
         .map_err(|err| format!("failed to decode reference PNG frame: {err}"))?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(format!(
+            "reference PNG `{}` normalized to unsupported bit depth {:?}",
+            ref_png_path.display(),
+            info.bit_depth
+        ));
+    }
     if info.width != width || info.height != height {
         return Err(format!(
             "reference PNG `{}` size {}x{} differs from rendered {width}x{height}",
@@ -537,7 +545,13 @@ fn compute_png_rgba_ssim(
         png::ColorType::Rgba => 4usize,
         png::ColorType::Rgb => 3usize,
         png::ColorType::GrayscaleAlpha => 2usize,
-        png::ColorType::Grayscale | png::ColorType::Indexed => 1usize,
+        png::ColorType::Grayscale => 1usize,
+        other => {
+            return Err(format!(
+                "reference PNG `{}` has unsupported color type {other:?}",
+                ref_png_path.display()
+            ));
+        }
     };
     let actual_luma = rgba_to_luma(actual_rgba);
     let ref_luma = pixels_to_luma(&ref_buf[..info.buffer_size()], ref_stride);

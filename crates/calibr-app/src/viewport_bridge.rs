@@ -67,6 +67,8 @@ pub struct ViewportSnapshot {
     pub overlay: OverlayScene,
     /// Active UI and viewport color theme.
     pub theme: ThemeMode,
+    /// `true` when the active workbench is [`WorkspaceMode::Drawing`].
+    pub in_drawing_workspace: bool,
     /// Document lifecycle state (controls ViewCube visibility in read-only released mode).
     pub lifecycle: LifecycleState,
     /// Optional live `Sketch2d` projected onto the viewport.
@@ -107,38 +109,94 @@ impl ViewportSnapshot {
     /// Captures a [`ViewportSnapshot`] from `state`.
     #[must_use]
     pub fn from_state(state: &StudioState) -> Self {
+        let in_drawing_workspace = state.workspace == WorkspaceMode::Drawing;
         let mut scene = state.scene.clone();
         scene.theme = state.theme;
-        let showing_drawing_sheet =
-            state.workspace == WorkspaceMode::Drawing && scene.drawing_sheet.is_some();
-        if showing_drawing_sheet {
+        let (
+            active_sketch,
+            active_measures,
+            world_triad_anchor,
+            world_callouts,
+            colored_callouts,
+            witness_lines,
+            overlay_3d_lines,
+            sim_mesh_wireframe_lines,
+            gizmo_handles,
+        ) = if in_drawing_workspace {
             scene.show_viewcube = false;
             scene.show_triad = false;
             scene.show_grid = false;
+            if scene.drawing_sheet.is_none() {
+                scene.bodies.clear();
+                scene.scalar_legend = None;
+            }
+            (
+                None,
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
             scene.drawing_sheet = None;
             if state.lifecycle == LifecycleState::Released && scene.show_viewcube {
                 scene.show_viewcube = false;
             }
-        }
+            (
+                state.active_sketch.clone(),
+                state.active_measures.clone(),
+                state.world_triad_anchor,
+                state.world_callouts.clone(),
+                state.colored_callouts.clone(),
+                state.witness_lines.clone(),
+                state.overlay_3d_lines.clone(),
+                state.sim_mesh_wireframe_lines.clone(),
+                state.active_gizmo_handles.clone(),
+            )
+        };
         Self {
             scene: Arc::new(scene),
-            overlay: state.overlay.clone(),
+            overlay: if in_drawing_workspace {
+                OverlayScene::new()
+            } else {
+                state.overlay.clone()
+            },
             theme: state.theme,
+            in_drawing_workspace,
             lifecycle: state.lifecycle,
-            active_sketch: state.active_sketch.clone(),
-            active_tool: state.active_tool,
-            sketch_draw_anchor: state.sketch_draw_anchor,
-            sketch_hover_point: state.sketch_hover_point,
-            sketch_scribble_points: state.sketch_scribble_points.clone(),
-            active_measures: state.active_measures.clone(),
-            world_triad_anchor: state.world_triad_anchor,
-            world_callouts: state.world_callouts.clone(),
-            colored_callouts: state.colored_callouts.clone(),
-            witness_lines: state.witness_lines.clone(),
-            overlay_3d_lines: state.overlay_3d_lines.clone(),
-            sim_mesh_wireframe_lines: state.sim_mesh_wireframe_lines.clone(),
-            gizmo_handles: state.active_gizmo_handles.clone(),
+            active_sketch,
+            active_tool: if in_drawing_workspace {
+                None
+            } else {
+                state.active_tool
+            },
+            sketch_draw_anchor: if in_drawing_workspace {
+                None
+            } else {
+                state.sketch_draw_anchor
+            },
+            sketch_hover_point: if in_drawing_workspace {
+                None
+            } else {
+                state.sketch_hover_point
+            },
+            sketch_scribble_points: if in_drawing_workspace {
+                Vec::new()
+            } else {
+                state.sketch_scribble_points.clone()
+            },
+            active_measures,
+            world_triad_anchor,
+            world_callouts,
+            colored_callouts,
+            witness_lines,
+            overlay_3d_lines,
+            sim_mesh_wireframe_lines,
+            gizmo_handles,
             scene_revision: state.scene_revision,
             sketch_revision: state.sketch_revision,
             live_revision: 0,
@@ -261,7 +319,8 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
         && (guard.latest.scene_revision != state.scene_revision
             || guard.latest.sketch_revision != state.sketch_revision
             || guard.latest.theme != state.theme
-            || guard.latest.lifecycle != state.lifecycle)
+            || guard.latest.lifecycle != state.lifecycle
+            || guard.latest.in_drawing_workspace != (state.workspace == WorkspaceMode::Drawing))
     {
         guard.latest = Arc::new(ViewportSnapshot::from_state(state));
         guard.dirty = true;
@@ -359,7 +418,7 @@ pub(crate) fn build_overlay_scene(
     dpi_scale: f32,
     include_sketch_preview: bool,
 ) -> OverlayScene {
-    if snap.scene.drawing_sheet.is_some() {
+    if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
         return OverlayScene::new();
     }
     let scale = sanitize_scale(f64::from(dpi_scale)) as f32;
@@ -689,6 +748,9 @@ const fn sim_mesh_wire_color(theme: ThemeMode) -> [f32; 4] {
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
 /// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overlay`.
 pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
+    if snap.in_drawing_workspace || snap.scene.drawing_sheet.is_some() {
+        return Vec::new();
+    }
     let mut lines = snap.overlay_3d_lines.clone();
 
     let mesh_wire_col = sim_mesh_wire_color(snap.theme);
@@ -805,6 +867,9 @@ pub(crate) fn render_snapshot_rgba8_with_overlay(
 ) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
+    }
+    if snap.in_drawing_workspace && snap.scene.drawing_sheet.is_none() {
+        return Some(vec![255_u8; (width as usize) * (height as usize) * 4]);
     }
     let frame = render_scene(
         snap.scene.as_ref(),
@@ -945,6 +1010,7 @@ pub struct CalibrViewportWidget {
     last_frame_scale_bits: u32,
     last_frame_theme: ThemeMode,
     last_frame_is_drawing: bool,
+    last_frame_in_drawing_workspace: bool,
     last_cpu_supersample: u8,
     cached_blob: Option<Blob<u8>>,
     cached_overlay: Option<CachedOverlay>,
@@ -965,6 +1031,7 @@ impl CalibrViewportWidget {
             last_frame_scale_bits: 1.0_f32.to_bits(),
             last_frame_theme: ThemeMode::Dark,
             last_frame_is_drawing: false,
+            last_frame_in_drawing_workspace: false,
             last_cpu_supersample: 2,
             cached_blob: None,
             cached_overlay: None,
@@ -987,6 +1054,7 @@ impl CalibrViewportWidget {
             && self.last_frame_scale_bits == scale_bits
             && self.last_frame_theme == snap.theme
             && self.last_frame_is_drawing == snap.scene.drawing_sheet.is_some()
+            && self.last_frame_in_drawing_workspace == snap.in_drawing_workspace
             && self.last_cpu_supersample == cpu_supersample
     }
 
@@ -1099,6 +1167,7 @@ impl CalibrViewportWidget {
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = false;
+        self.last_frame_in_drawing_workspace = snap.in_drawing_workspace;
         Some((target.resource_id, measured_ms))
     }
 
@@ -1140,6 +1209,7 @@ impl CalibrViewportWidget {
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
         self.last_frame_is_drawing = snap.scene.drawing_sheet.is_some();
+        self.last_frame_in_drawing_workspace = snap.in_drawing_workspace;
         self.last_cpu_supersample = cpu_supersample;
         Some((blob, Some(elapsed_ms)))
     }
@@ -1162,6 +1232,7 @@ impl Widget for CalibrViewportWidget {
                 || guard.latest.live_revision != self.last_live_revision
                 || guard.latest.theme != self.last_frame_theme
                 || guard.latest.scene.drawing_sheet.is_some() != self.last_frame_is_drawing
+                || guard.latest.in_drawing_workspace != self.last_frame_in_drawing_workspace
                 || (guard.cpu_supersample.clamp(1, 4) as u8) != self.last_cpu_supersample
         })
     }
@@ -1206,6 +1277,26 @@ impl Widget for CalibrViewportWidget {
                 Fill::NonZero,
                 Affine::IDENTITY,
                 Paint::Solid(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3])),
+                None,
+                &bounds,
+                AntiAliasing::Disabled,
+            );
+            return out;
+        }
+
+        if snap.in_drawing_workspace && snap.scene.drawing_sheet.is_none() {
+            self.last_frame_revision = snap.scene_revision;
+            self.last_sketch_revision = snap.sketch_revision;
+            self.last_live_revision = snap.live_revision;
+            self.last_frame_size = (width, height);
+            self.last_frame_scale_bits = dpi_scale.to_bits();
+            self.last_frame_theme = snap.theme;
+            self.last_frame_is_drawing = false;
+            self.last_frame_in_drawing_workspace = true;
+            out.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Paint::Solid(Color::from_rgba8(255, 255, 255, 255)),
                 None,
                 &bounds,
                 AntiAliasing::Disabled,

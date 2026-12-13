@@ -376,6 +376,7 @@ impl StudioState {
             self.bump_scene_revision();
         }
         if prev_workspace != mode {
+            self.toast = None;
             self.bump_layout_revision();
         }
         self.sync_active_tab_metadata();

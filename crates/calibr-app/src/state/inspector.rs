@@ -470,7 +470,7 @@ impl StudioState {
                 }
             }
             FeatureBuilderKind::Revolve => {
-                let angle_deg = parse_angle_deg(&builder.primary_value, 360.0)?;
+                let angle_deg = self.eval_inline_angle_deg(&builder.primary_value, 360.0)?;
                 let sketch_profile = self
                     .active_sketch
                     .as_ref()
@@ -765,7 +765,7 @@ impl StudioState {
                     self.toast = Some((true, msg.clone()));
                     return Err(AppError::Cli(msg));
                 }
-                let angle_deg = parse_angle_deg(&builder.primary_value, 2.0)?;
+                let angle_deg = self.eval_inline_angle_deg(&builder.primary_value, 2.0)?;
                 self.append_draft_feature(angle_deg)?
             }
         };
@@ -961,27 +961,43 @@ impl StudioState {
         fallback
     }
 
-    /// Evaluates an inline math and unit expression (for example `"1in + 4.6mm"` or `"width * 0.5"`)
-    /// against the active [`ParameterTable`] environment in millimeters, falling back to plain `f64`.
+    /// Evaluates an inline math and unit expression (for example `"1000 N"`, `"70 GPa"`,
+    /// or `"width * 0.5"`) against the active [`ParameterTable`] environment and converts the
+    /// result into `target_unit`.
+    ///
+    /// Dimensionless scalars (such as `"20.0"` or `"70000"`) are interpreted in `target_unit`,
+    /// while dimensioned expressions are checked against `expected_dim` (or
+    /// `target_unit.dimension()` when `expected_dim` is `None`).
     ///
     /// # Errors
     ///
-    /// Returns [`AppError`] if `raw` is empty, has incompatible dimensions, or fails parsing.
-    pub fn eval_inline_length_mm(&self, raw: &str) -> Result<f64, AppError> {
+    /// Returns [`AppError`] if `raw` is empty, fails parsing, has an incompatible physical
+    /// dimension, or evaluates to a non-finite value.
+    pub fn eval_inline_expr(
+        &self,
+        raw: &str,
+        expected_dim: Option<Dimension>,
+        target_unit: Unit,
+    ) -> Result<f64, AppError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(AppError::Cli("empty numeric expression".to_string()));
         }
         let env = self.active_param_env();
+        let req_dim = expected_dim.unwrap_or_else(|| target_unit.dimension());
         match Expr::parse(trimmed).and_then(|expr| expr.eval(&env)) {
             Ok(qty) => {
-                let val = if qty.dim == Dimension::LENGTH {
-                    to_unit(qty, Unit::Mm)?
+                let val = if qty.dim == req_dim {
+                    if req_dim == Dimension::DIMENSIONLESS && target_unit == Unit::Dimensionless {
+                        qty.value
+                    } else {
+                        to_unit(qty, target_unit)?
+                    }
                 } else if qty.dim == Dimension::DIMENSIONLESS {
                     qty.value
                 } else {
                     return Err(AppError::Model(ModelError::DimensionMismatch {
-                        expected: Dimension::LENGTH.to_string(),
+                        expected: req_dim.to_string(),
                         actual: qty.dim.to_string(),
                     }));
                 };
@@ -1000,6 +1016,31 @@ impl StudioState {
                 Err(expr_err.into())
             }
         }
+    }
+
+    /// Evaluates an inline math and unit expression (for example `"1in + 4.6mm"` or `"width * 0.5"`)
+    /// against the active [`ParameterTable`] environment in millimeters, falling back to plain `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `raw` is empty, has incompatible dimensions, or fails parsing.
+    pub fn eval_inline_length_mm(&self, raw: &str) -> Result<f64, AppError> {
+        self.eval_inline_expr(raw, Some(Dimension::LENGTH), Unit::Mm)
+    }
+
+    fn eval_inline_angle_deg(&self, raw: &str, default_deg: f64) -> Result<f64, AppError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(default_deg);
+        }
+        let normalized = trimmed.replace('°', " deg");
+        let val = self.eval_inline_expr(&normalized, Some(Dimension::ANGLE), Unit::Deg)?;
+        if !val.is_finite() || val <= 0.0 {
+            return Err(AppError::Cli(format!(
+                "angle must be finite and positive, got {val}"
+            )));
+        }
+        Ok(val)
     }
 
     fn resolve_dim_hud_param_expr(
@@ -1188,26 +1229,6 @@ pub(super) fn format_persistent_ref_anchor(pref: &cadr::brep::PersistentRef) -> 
         "{kind_str}:{}:{}:{role_str}:{}",
         pref.origin.feature_id, pref.origin.step, pref.split_index
     )
-}
-
-fn parse_angle_deg(raw: &str, default_deg: f64) -> Result<f64, AppError> {
-    let trimmed = raw
-        .trim()
-        .trim_end_matches("deg")
-        .trim_end_matches('°')
-        .trim();
-    if trimmed.is_empty() {
-        return Ok(default_deg);
-    }
-    let val = trimmed
-        .parse::<f64>()
-        .map_err(|_| AppError::Cli(format!("invalid angle expression `{raw}`")))?;
-    if !val.is_finite() || val <= 0.0 {
-        return Err(AppError::Cli(format!(
-            "angle must be finite and positive, got {val}"
-        )));
-    }
-    Ok(val)
 }
 
 fn encode_profile_to_cst_params(

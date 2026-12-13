@@ -1880,3 +1880,139 @@ fn document_tab_switching_isolates_per_document_fields_and_clears_stale_live_sli
     assert_eq!(state.scene.camera.eye, tab_a_eye);
     Ok(())
 }
+
+#[test]
+fn eval_inline_expr_supports_force_pressure_length_angle_and_param_expressions()
+-> Result<(), AppError> {
+    use calibr::model::{Dimension, Unit};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+
+    assert!(
+        (state.eval_inline_expr("1000 N", Some(Dimension::FORCE), Unit::Newton)? - 1000.0).abs()
+            < 1e-9
+    );
+    assert!(
+        (state.eval_inline_expr("-1250", Some(Dimension::FORCE), Unit::Newton)? + 1250.0).abs()
+            < 1e-9
+    );
+    assert!(
+        (state.eval_inline_expr("70 GPa", Some(Dimension::PRESSURE), Unit::MegaPascal)? - 70_000.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (state.eval_inline_expr("205000", Some(Dimension::PRESSURE), Unit::MegaPascal)?
+            - 205_000.0)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (state.eval_inline_expr("width * 0.5", Some(Dimension::LENGTH), Unit::Mm)? - 40.0).abs()
+            < 1e-9
+    );
+    assert!(
+        (state.eval_inline_expr("1in + 4.6mm", Some(Dimension::LENGTH), Unit::Mm)? - 30.0).abs()
+            < 1e-9
+    );
+    assert!(
+        (state.eval_inline_expr("pi * 1 rad", Some(Dimension::ANGLE), Unit::Deg)? - 180.0).abs()
+            < 1e-9
+    );
+    assert!(
+        (state.eval_inline_expr("90 deg", Some(Dimension::ANGLE), Unit::Deg)? - 90.0).abs() < 1e-9
+    );
+    assert!(
+        (state.eval_inline_expr("0.33", Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)?
+            - 0.33)
+            .abs()
+            < 1e-9
+    );
+
+    assert!(
+        state
+            .eval_inline_expr("10 mm", Some(Dimension::FORCE), Unit::Newton)
+            .is_err()
+    );
+    assert!(
+        state
+            .eval_inline_expr("   ", Some(Dimension::LENGTH), Unit::Mm)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn drawing_workspace_isolates_paper_space_and_clears_toast_on_switch() -> Result<(), AppError> {
+    use crate::viewport_bridge::{
+        ViewportSnapshot, build_overlay_3d_lines, build_overlay_scene, render_snapshot_rgba8,
+    };
+    use calibr::view::{GpuOverlayLine3d, ScalarColorbar};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.scene.show_viewcube = true;
+    state.scene.show_triad = true;
+    state.scene.show_grid = true;
+    state.scene.scalar_legend = Some(ScalarColorbar {
+        title: "VON MISES".to_string(),
+        unit: "MPa".to_string(),
+        min_val: 0.0,
+        max_val: 100.0,
+        safety_factor: Some(2.5),
+    });
+    state
+        .world_callouts
+        .push(([0.0; 3], [1.0; 3], [0.5; 3], "10 mm".to_string()));
+    state.colored_callouts.push((
+        ([0.0; 3], [1.0; 3], [0.5; 3], "-1000 N".to_string()),
+        [1.0, 0.2, 0.2, 1.0],
+    ));
+    state.overlay_3d_lines.push(GpuOverlayLine3d {
+        start: [0.0; 3],
+        end: [1.0, 0.0, 0.0],
+        color: [1.0; 4],
+    });
+    state.sim_mesh_wireframe_lines.push(([0.0; 3], [1.0; 3]));
+    state.toast = Some((false, "Extrude applied".to_string()));
+
+    // Same-workspace call keeps toast intact.
+    state.set_workspace(WorkspaceMode::Part);
+    assert!(state.toast.is_some());
+
+    // Switching workspace clears stale toast and isolates Drawing paper-space.
+    state.set_workspace(WorkspaceMode::Drawing);
+    assert_eq!(state.toast, None);
+    assert!(state.scene.drawing_sheet.is_none());
+
+    let snap = ViewportSnapshot::from_state(&state);
+    assert!(snap.in_drawing_workspace);
+    assert!(snap.scene.drawing_sheet.is_none());
+    assert!(!snap.scene.show_viewcube);
+    assert!(!snap.scene.show_triad);
+    assert!(!snap.scene.show_grid);
+    assert!(snap.scene.bodies.is_empty());
+    assert!(snap.scene.scalar_legend.is_none());
+    assert!(snap.world_callouts.is_empty());
+    assert!(snap.colored_callouts.is_empty());
+    assert!(snap.overlay_3d_lines.is_empty());
+    assert!(snap.sim_mesh_wireframe_lines.is_empty());
+    assert!(
+        build_overlay_scene(&snap, 800, 600, 1.0, true)
+            .primitives
+            .is_empty()
+    );
+    assert!(build_overlay_3d_lines(&snap).is_empty());
+
+    let white_frame = render_snapshot_rgba8(&snap, 16, 16, 1)
+        .ok_or_else(|| AppError::Render("missing blank drawing paper frame".to_string()))?;
+    assert!(
+        white_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [255, 255, 255, 255])
+    );
+    Ok(())
+}

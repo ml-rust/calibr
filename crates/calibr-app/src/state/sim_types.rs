@@ -313,13 +313,13 @@ impl SimSetupState {
         let reg = MaterialRegistry::with_builtin_presets();
         if let Some(mat) = reg.solid_by_str("al_6061_t6") {
             let mut s = Self::from_matlr_solid(mat);
-            s.material_name = "Al 6061-T6".to_string();
+            s.material_name = "Aluminum 6061-T6".to_string();
             return s;
         }
         Self::with_material(
             SimStudyKind::Static,
             "al_6061_t6".to_string(),
-            "Al 6061-T6".to_string(),
+            "Aluminum 6061-T6".to_string(),
             68_900.0,
             0.33,
             276.0,

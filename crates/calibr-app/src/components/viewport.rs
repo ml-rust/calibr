@@ -171,7 +171,7 @@ fn mode_pill_label(
     } else if workspace == WorkspaceMode::Sim {
         "Sim FEA · Von Mises".to_string()
     } else {
-        format!("{tool:?}")
+        tool.label().to_string()
     }
 }
 
@@ -292,7 +292,7 @@ pub fn Viewport() -> Element {
         ProjectionMode::Perspective => "Persp",
         ProjectionMode::Orthographic => "Ortho",
     };
-    let in_drawing_sheet = workspace == WorkspaceMode::Drawing && has_drawing_sheet;
+    let in_drawing_workspace = workspace == WorkspaceMode::Drawing;
     let toast_raised = drafting_bar_visible || (!zen_mode && workspace == WorkspaceMode::Drawing);
     let live_down = viewport_live.clone();
     let live_move = viewport_live.clone();
@@ -676,7 +676,7 @@ pub fn Viewport() -> Element {
             }
 
             // Top-left HUD pills
-            if !zen_mode && !in_drawing_sheet {
+            if !zen_mode && !in_drawing_workspace {
                 div { class: "vp-hud-top-left",
                     if let Some(tool) = active_tool {
                         div { class: "hud-pill accent",
@@ -970,7 +970,7 @@ pub fn Viewport() -> Element {
             }
 
             // Top-right HUD pills (Shading dropdown, Persp/Ortho, Fit, Iso)
-            if !in_drawing_sheet {
+            if !in_drawing_workspace {
             div {
                 class: "vp-hud-top-right",
                 onmousedown: move |evt| evt.stop_propagation(),
@@ -1621,6 +1621,42 @@ pub fn Viewport() -> Element {
                 if !has_drawing_sheet {
                     div { class: "paper-space-frame",
                         div { class: "paper-space-border",
+                            div { class: "paper-empty-prompt",
+                                span { class: "paper-empty-title",
+                                    "Empty Drawing Sheet"
+                                }
+                                span { class: "paper-empty-sub",
+                                    "Project orthographic and isometric views from the active 3D model onto this sheet."
+                                }
+                                button {
+                                    id: "drawing.insert_base_view",
+                                    class: "primary-btn",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "drawing.insert_base_view",
+                                            evt.data(),
+                                        );
+                                    },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::DrawingGenerate {
+                                                include_section: false,
+                                                include_dims: Some(true),
+                                                show_title_block: Some(true),
+                                                export_format: None,
+                                                export_path: None,
+                                            },
+                                        ) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Insert Base View"
+                                }
+                            }
                             div { class: "paper-title-block",
                                 span { class: "paper-title-main",
                                     "{paper_sheets.get(active_sheet_index).map_or(\"Sheet 1\", String::as_str)}"
@@ -1782,5 +1818,24 @@ pub fn Viewport() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mode_pill_label;
+    use crate::components::icons::CadIcon;
+    use crate::state::{WorkspaceMode, WorkspaceProfile};
+    use calibr::view::ShadingMode;
+
+    #[test]
+    fn mode_pill_label_uses_human_readable_cut_extrude_label() {
+        let label = mode_pill_label(
+            WorkspaceMode::Part,
+            WorkspaceProfile::Mcad,
+            ShadingMode::ShadedWithEdges,
+            CadIcon::CutExtrude,
+        );
+        assert_eq!(label, "Cut Extrude");
     }
 }

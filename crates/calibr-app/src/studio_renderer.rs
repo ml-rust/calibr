@@ -1618,4 +1618,45 @@ mod tests {
         assert_eq!(renderer.raster_count(), rasters0 + 1);
         Ok(())
     }
+
+    #[test]
+    fn sim_setup_mesh_and_run_buttons_do_not_clip_at_1440p_2x_and_drawing_hides_3d_hud()
+    -> Result<(), String> {
+        let mut sim_state = StudioState::default();
+        sim_state.set_workspace(WorkspaceMode::Sim);
+        sim_state.open_sim_setup_inspector();
+        let sim_renderer = PersistentStudioRenderer::new(&sim_state, 2560, 1440, 2.0)?;
+        assert!(
+            sim_renderer
+                .element_rect_physical("sim.study_kind")
+                .is_some(),
+            "missing PopoverSelect sim.study_kind"
+        );
+        for id in ["sim.mesh", "sim.run_study"] {
+            let rect = sim_renderer
+                .element_rect_physical(id)
+                .ok_or_else(|| format!("missing '{id}' at 2560x1440@2.0x"))?;
+            assert!(
+                rect[1] >= 0.0 && rect[1] + rect[3] <= 1440.0,
+                "'{id}' clipped vertically at 2560x1440@2.0x: {rect:?}"
+            );
+        }
+
+        let mut draw_state = StudioState::default();
+        draw_state.set_workspace(WorkspaceMode::Drawing);
+        let draw_renderer = PersistentStudioRenderer::new(&draw_state, 1280, 720, 1.0)?;
+        for hud_id in ["hud.shading", "hud.projection", "hud.fit", "hud.iso"] {
+            assert!(
+                draw_renderer.element_rect_physical(hud_id).is_none(),
+                "3D HUD '{hud_id}' leaked into empty Drawing workspace"
+            );
+        }
+        assert!(
+            draw_renderer
+                .element_rect_physical("drawing.insert_base_view")
+                .is_some(),
+            "missing 'drawing.insert_base_view' CTA in empty Drawing workspace"
+        );
+        Ok(())
+    }
 }

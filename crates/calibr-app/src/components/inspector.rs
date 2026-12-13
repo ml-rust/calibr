@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 
+use calibr::model::{Dimension, Unit};
 use calibr::sim::ElementOrder;
 use calibr::view::FeaPlotMode;
 use calibr_axp::StudioAction;
@@ -17,11 +18,108 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::widgets::{PopoverSelect, SelectOption};
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, SimSetupState, SimStudyKind, StudioState,
-    explode_axis_from_label, explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, SimStudyKind, StudioState, explode_axis_from_label,
+    explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
+
+/// Props for Class A [`UnitExprInput`] editable numeric/unit expression fields.
+#[derive(Props, Clone, PartialEq)]
+struct UnitExprInputProps {
+    #[props(default)]
+    id: Option<String>,
+    label: String,
+    value: String,
+    #[props(default)]
+    unit: String,
+    #[props(default)]
+    focused: bool,
+    #[props(default)]
+    on_input: Option<EventHandler<String>>,
+    #[props(default)]
+    on_commit: Option<EventHandler<String>>,
+}
+
+/// Class A inset editable box (`.unit-expr-wrap` + `.field-input` + trailing `.unit-badge`).
+#[component]
+fn UnitExprInput(props: UnitExprInputProps) -> Element {
+    let mut state = use_context::<Signal<StudioState>>();
+    let mounted_nodes = use_context::<LiveMountedNodes>();
+    let mut is_focused = use_signal(|| false);
+    let mut draft = use_signal(|| None::<String>);
+
+    let display_val = draft
+        .read()
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| props.value.clone());
+    let wrap_cls = if *is_focused.read() || props.focused {
+        "unit-expr-wrap focused"
+    } else {
+        "unit-expr-wrap"
+    };
+    let id_mount = props.id.clone();
+    let on_input = props.on_input;
+    let on_commit = props.on_commit;
+
+    rsx! {
+        div { class: "field-row",
+            span { class: "field-label", "{props.label}" }
+            div { class: "{wrap_cls}",
+                input {
+                    id: props.id.clone(),
+                    class: "field-input",
+                    r#type: "text",
+                    value: "{display_val}",
+                    onmounted: move |evt| {
+                        if let Some(ref node_id) = id_mount {
+                            register_mounted_node(
+                                mounted_nodes,
+                                state,
+                                node_id.clone(),
+                                evt.data(),
+                            );
+                        }
+                    },
+                    onfocus: move |_| {
+                        is_focused.set(true);
+                        state.write().text_input_focused = true;
+                    },
+                    onblur: move |_| {
+                        is_focused.set(false);
+                        state.write().text_input_focused = false;
+                        if let Some(val) = draft.write().take()
+                            && let Some(cb) = &on_commit
+                        {
+                            cb.call(val);
+                        }
+                    },
+                    oninput: move |evt: FormEvent| {
+                        let next_val = evt.value();
+                        if on_commit.is_some() {
+                            draft.set(Some(next_val.clone()));
+                        }
+                        if let Some(cb) = &on_input {
+                            cb.call(next_val);
+                        }
+                    },
+                    onchange: move |evt: FormEvent| {
+                        let next_val = evt.value();
+                        draft.set(None);
+                        if let Some(cb) = &on_commit {
+                            cb.call(next_val);
+                        }
+                    },
+                }
+                if !props.unit.is_empty() {
+                    span { class: "unit-badge", "{props.unit}" }
+                }
+            }
+        }
+    }
+}
 
 /// Right contextual inspector panel (`264 px`).
 #[component]
@@ -236,104 +334,67 @@ pub fn Inspector() -> Element {
                         let show_through_all = fb.kind == FeatureBuilderKind::Hole;
                         let edge_mode = fb.edge_mode.clone();
 
+                        let primary_unit = match fb.kind {
+                            FeatureBuilderKind::Revolve | FeatureBuilderKind::Draft => "deg",
+                            _ => "mm",
+                        };
+                        let secondary_label = if show_blank_dims {
+                            "Width"
+                        } else if show_revolve_dims {
+                            "Radius"
+                        } else if show_hole_depth {
+                            "Depth"
+                        } else {
+                            "Setback D2"
+                        };
+                        let tertiary_label = if show_blank_dims { "Length" } else { "Height" };
+
                         rsx! {
                             div { class: "inspector-card",
                                 div {
                                     class: "inspector-target-summary",
                                     "{fb.target_summary}"
                                 }
-                                div { class: "field-row",
-                                    span { class: "field-label", "{primary_label}" }
-                                    input {
-                                        id: "feature.primary",
-                                        class: "field-input",
-                                        r#type: "text",
-                                        value: "{fb.primary_value}",
-                                        onmounted: move |evt| {
-                                            register_mounted_node(
-                                                mounted_nodes,
-                                                state,
-                                                "feature.primary",
-                                                evt.data(),
-                                            );
-                                        },
-                                        onfocus: move |_| {
-                                            state.write().text_input_focused = true;
-                                        },
-                                        onblur: move |_| {
-                                            state.write().text_input_focused = false;
-                                        },
-                                        oninput: move |evt: FormEvent| {
-                                            let next_val = evt.value();
+                                UnitExprInput {
+                                    id: Some("feature.primary".to_owned()),
+                                    label: primary_label.to_owned(),
+                                    value: fb.primary_value.clone(),
+                                    unit: primary_unit.to_owned(),
+                                    on_input: move |next_val: String| {
+                                        let mut app = state.write();
+                                        if let InspectorPanel::FeatureBuilder(b) = &mut app.inspector {
+                                            b.primary_value = next_val;
+                                        }
+                                    },
+                                }
+                                if show_blank_dims || show_revolve_dims || show_hole_depth || show_chamfer_d2 {
+                                    UnitExprInput {
+                                        label: secondary_label.to_owned(),
+                                        value: fb.secondary_value.clone(),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |next_val: String| {
                                             let mut app = state.write();
                                             if let InspectorPanel::FeatureBuilder(b) =
                                                 &mut app.inspector
                                             {
-                                                b.primary_value = next_val;
+                                                b.secondary_value = next_val;
                                             }
                                         },
                                     }
                                 }
-                                if show_blank_dims || show_revolve_dims || show_hole_depth || show_chamfer_d2 {
-                                    div { class: "field-row",
-                                        span { class: "field-label",
-                                            if show_blank_dims {
-                                                "Width"
-                                            } else if show_revolve_dims {
-                                                "Radius"
-                                            } else if show_hole_depth {
-                                                "Depth"
-                                            } else {
-                                                "Setback D2"
-                                            }
-                                        }
-                                        input {
-                                            class: "field-input",
-                                            r#type: "text",
-                                            value: "{fb.secondary_value}",
-                                            onfocus: move |_| {
-                                                state.write().text_input_focused = true;
-                                            },
-                                            onblur: move |_| {
-                                                state.write().text_input_focused = false;
-                                            },
-                                            oninput: move |evt: FormEvent| {
-                                                let next_val = evt.value();
-                                                let mut app = state.write();
-                                                if let InspectorPanel::FeatureBuilder(b) =
-                                                    &mut app.inspector
-                                                {
-                                                    b.secondary_value = next_val;
-                                                }
-                                            },
-                                        }
-                                    }
-                                }
                                 if show_blank_dims || show_revolve_dims {
-                                    div { class: "field-row",
-                                        span { class: "field-label",
-                                            if show_blank_dims { "Length" } else { "Height" }
-                                        }
-                                        input {
-                                            class: "field-input",
-                                            r#type: "text",
-                                            value: "{fb.tertiary_value}",
-                                            onfocus: move |_| {
-                                                state.write().text_input_focused = true;
-                                            },
-                                            onblur: move |_| {
-                                                state.write().text_input_focused = false;
-                                            },
-                                            oninput: move |evt: FormEvent| {
-                                                let next_val = evt.value();
-                                                let mut app = state.write();
-                                                if let InspectorPanel::FeatureBuilder(b) =
-                                                    &mut app.inspector
-                                                {
-                                                    b.tertiary_value = next_val;
-                                                }
-                                            },
-                                        }
+                                    UnitExprInput {
+                                        label: tertiary_label.to_owned(),
+                                        value: fb.tertiary_value.clone(),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(b) =
+                                                &mut app.inspector
+                                            {
+                                                b.tertiary_value = next_val;
+                                            }
+                                        },
                                     }
                                 }
                                 if show_symmetric || show_merge {
@@ -668,36 +729,49 @@ pub fn Inspector() -> Element {
                         }
                     },
                     InspectorPanel::SimSetup => {
-                        let matlr_count = SimSetupState::available_presets().len();
                         let quick_presets: [(&str, &str); 6] = [
-                            ("al_6061_t6", "Al 6061"),
+                            ("al_6061_t6", "Aluminum 6061-T6"),
                             ("steel_1045", "Steel 1045"),
                             ("ti_6al_4v", "Ti-6Al-4V"),
                             ("pla_fdm", "PLA FDM"),
                             ("petg_fdm", "PETG FDM"),
                             ("silicone_60a", "Silicone 60A"),
                         ];
+                        let study_options: Vec<SelectOption> = SimStudyKind::ALL
+                            .iter()
+                            .map(|study| SelectOption::new(study.label(), study.label()))
+                            .collect();
+                        let (iso_unit_label, iso_dim, iso_unit) = match sim_setup.plot_mode {
+                            FeaPlotMode::VonMises | FeaPlotMode::PrincipalMax => {
+                                ("MPa", Some(Dimension::PRESSURE), Unit::MegaPascal)
+                            }
+                            FeaPlotMode::Displacement => ("mm", Some(Dimension::LENGTH), Unit::Mm),
+                            FeaPlotMode::FactorOfSafety => (
+                                "ratio",
+                                Some(Dimension::DIMENSIONLESS),
+                                Unit::Dimensionless,
+                            ),
+                        };
                         rsx! {
                             div { class: "inspector-card sim-setup-card",
                                 div { class: "sim-section-head",
                                     span { "Study & Material" }
-                                    span { class: "section-count", "{matlr_count} DB" }
                                 }
-                                div { class: "chip-row",
-                                    for study in SimStudyKind::ALL {
-                                        button {
-                                            key: "study-{study.label()}",
-                                            class: if sim_setup.study_kind == study {
-                                                "mode-chip active"
-                                            } else {
-                                                "mode-chip"
-                                            },
-                                            onclick: move |_| {
-                                                state.write().sim_setup.study_kind = study;
-                                            },
-                                            "{study.label()}"
+                                PopoverSelect {
+                                    id: "sim.study_kind".to_owned(),
+                                    label: "Study".to_owned(),
+                                    options: study_options,
+                                    selected: sim_setup.study_kind.label().to_owned(),
+                                    compact: true,
+                                    preferred_width: Some(220.0),
+                                    on_select: move |label: String| {
+                                        if let Some(study) = SimStudyKind::ALL
+                                            .into_iter()
+                                            .find(|k| k.label() == label)
+                                        {
+                                            state.write().sim_setup.study_kind = study;
                                         }
-                                    }
+                                    },
                                 }
                                 div { class: "sim-preset-grid",
                                     for (slug, label) in quick_presets {
@@ -798,68 +872,116 @@ pub fn Inspector() -> Element {
                                         },
                                     }
                                 }
-                            div { class: "field-row",
-                                span { class: "field-label", "E (MPa)" }
-                                input {
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.youngs_modulus_mpa:.0}",
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                                            && v > 0.0
-                                        {
-                                            state.write().sim_setup.youngs_modulus_mpa = v;
+                            UnitExprInput {
+                                label: "E".to_owned(),
+                                value: format!("{:.0}", sim_setup.youngs_modulus_mpa),
+                                unit: "MPa".to_owned(),
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Ok(v) = app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::PRESSURE),
+                                        Unit::MegaPascal,
+                                    ) && v > 0.0
+                                    {
+                                        app.sim_setup.youngs_modulus_mpa = v;
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    match app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::PRESSURE),
+                                        Unit::MegaPascal,
+                                    ) {
+                                        Ok(v) if v > 0.0 => {
+                                            app.sim_setup.youngs_modulus_mpa = v;
                                         }
-                                    },
-                                }
+                                        Ok(v) => {
+                                            app.toast = Some((
+                                                true,
+                                                format!("Young's modulus must be positive, got {v}"),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                },
                             }
-                            div { class: "field-row",
-                                span { class: "field-label", "Poisson ν" }
-                                input {
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.poissons_ratio:.3}",
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                                            && (0.01..0.49).contains(&v)
-                                        {
-                                            state.write().sim_setup.poissons_ratio = v;
+                            UnitExprInput {
+                                label: "Poisson ν".to_owned(),
+                                value: format!("{:.3}", sim_setup.poissons_ratio),
+                                unit: "ratio".to_owned(),
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Ok(v) = app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::DIMENSIONLESS),
+                                        Unit::Dimensionless,
+                                    ) && (0.01..0.49).contains(&v)
+                                    {
+                                        app.sim_setup.poissons_ratio = v;
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    match app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::DIMENSIONLESS),
+                                        Unit::Dimensionless,
+                                    ) {
+                                        Ok(v) if (0.01..0.49).contains(&v) => {
+                                            app.sim_setup.poissons_ratio = v;
                                         }
-                                    },
-                                }
+                                        Ok(v) => {
+                                            app.toast = Some((
+                                                true,
+                                                format!("Poisson ratio must be in (0.01, 0.49), got {v}"),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                },
                             }
-                            div { class: "field-row",
-                                span { class: "field-label", "Yield (MPa)" }
-                                input {
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.yield_mpa:.1}",
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                                            && v > 0.0
-                                        {
-                                            state.write().sim_setup.yield_mpa = v;
+                            UnitExprInput {
+                                label: "Yield".to_owned(),
+                                value: format!("{:.1}", sim_setup.yield_mpa),
+                                unit: "MPa".to_owned(),
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Ok(v) = app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::PRESSURE),
+                                        Unit::MegaPascal,
+                                    ) && v > 0.0
+                                    {
+                                        app.sim_setup.yield_mpa = v;
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    match app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::PRESSURE),
+                                        Unit::MegaPascal,
+                                    ) {
+                                        Ok(v) if v > 0.0 => {
+                                            app.sim_setup.yield_mpa = v;
                                         }
-                                    },
-                                }
+                                        Ok(v) => {
+                                            app.toast = Some((
+                                                true,
+                                                format!("Yield strength must be positive, got {v}"),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                },
                             }
                             div { class: "field-row",
                                 span { class: "field-label", "Fixed Set" }
@@ -921,37 +1043,42 @@ pub fn Inspector() -> Element {
                                     },
                                 }
                             }
-                            div { class: "field-row",
-                                span { class: "field-label", "Force Fz (N)" }
-                                input {
-                                    id: "sim.force_fz",
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{sim_setup.load_force_n[2]:.1}",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "sim.force_fz",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        if let Ok(v) = evt.value().trim().parse::<f64>() {
-                                            let mut app = state.write();
+                            UnitExprInput {
+                                id: Some("sim.force_fz".to_owned()),
+                                label: "Force Fz".to_owned(),
+                                value: format!("{:.1}", sim_setup.load_force_n[2]),
+                                unit: "N".to_owned(),
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Ok(v) = app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::FORCE),
+                                        Unit::Newton,
+                                    ) {
+                                        app.sim_setup.load_force_n[2] = v;
+                                        app.update_sim_overlay_arrows();
+                                        app.bump_sketch_revision();
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    match app.eval_inline_expr(
+                                        &raw,
+                                        Some(Dimension::FORCE),
+                                        Unit::Newton,
+                                    ) {
+                                        Ok(v) => {
                                             app.sim_setup.load_force_n[2] = v;
                                             app.update_sim_overlay_arrows();
                                             app.bump_sketch_revision();
                                             sync_bridge(&bridge.read(), &app);
                                         }
-                                    },
-                                }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                },
                             }
                             div { class: "sim-actions-row",
                                 button {
@@ -1053,33 +1180,49 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 }
-                                div { class: "field-row",
-                                    span { class: "field-label", "FOS Limit" }
-                                    input {
-                                        class: "field-input",
-                                        r#type: "text",
-                                        value: "{sim_setup.fos_threshold:.1}",
-                                        onfocus: move |_| {
-                                            state.write().text_input_focused = true;
-                                        },
-                                        onblur: move |_| {
-                                            state.write().text_input_focused = false;
-                                        },
-                                        oninput: move |evt: FormEvent| {
-                                            if let Ok(v) = evt.value().trim().parse::<f64>()
-                                                && v.is_finite()
-                                                && v > 0.0
-                                            {
-                                                let mut app = state.write();
+                                UnitExprInput {
+                                    label: "FOS Limit".to_owned(),
+                                    value: format!("{:.1}", sim_setup.fos_threshold),
+                                    unit: "ratio".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::DIMENSIONLESS),
+                                            Unit::Dimensionless,
+                                        ) && v > 0.0
+                                        {
+                                            app.sim_setup.fos_threshold = v;
+                                            app.apply_fea_post_settings();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        match app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::DIMENSIONLESS),
+                                            Unit::Dimensionless,
+                                        ) {
+                                            Ok(v) if v > 0.0 => {
                                                 app.sim_setup.fos_threshold = v;
                                                 app.apply_fea_post_settings();
                                                 sync_bridge(&bridge.read(), &app);
                                             }
-                                        },
-                                    }
+                                            Ok(v) => {
+                                                app.toast = Some((
+                                                    true,
+                                                    format!("FOS Limit must be positive, got {v}"),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                        }
+                                    },
                                 }
                                 if let Some(min_fos) = sim_setup.min_fos {
-                                    div { class: "field-row",
+                                    div { class: "readout-row",
                                         span { class: "field-label", "Min FOS" }
                                         span { class: "field-value mono", "{min_fos:.2}" }
                                     }
@@ -1120,42 +1263,46 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                                 if sim_setup.iso_clip_enabled {
-                                    div { class: "field-row",
-                                        span { class: "field-label", "ISO Min" }
-                                        input {
-                                            class: "field-input",
-                                            r#type: "text",
-                                            value: "{sim_setup.iso_clip_min:.2}",
-                                            onfocus: move |_| {
-                                                state.write().text_input_focused = true;
-                                            },
-                                            onblur: move |_| {
-                                                state.write().text_input_focused = false;
-                                            },
-                                            oninput: move |evt: FormEvent| {
-                                                if let Ok(v) = evt.value().trim().parse::<f64>()
-                                                    && v.is_finite()
-                                                {
-                                                    let mut app = state.write();
+                                    UnitExprInput {
+                                        label: "ISO Min".to_owned(),
+                                        value: format!("{:.2}", sim_setup.iso_clip_min),
+                                        unit: iso_unit_label.to_owned(),
+                                        on_input: move |raw: String| {
+                                            let mut app = state.write();
+                                            if let Ok(v) =
+                                                app.eval_inline_expr(&raw, iso_dim, iso_unit)
+                                            {
+                                                app.sim_setup.iso_clip_min = v;
+                                                app.apply_fea_post_settings();
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
+                                        on_commit: move |raw: String| {
+                                            let mut app = state.write();
+                                            match app.eval_inline_expr(&raw, iso_dim, iso_unit) {
+                                                Ok(v) => {
                                                     app.sim_setup.iso_clip_min = v;
                                                     app.apply_fea_post_settings();
                                                     sync_bridge(&bridge.read(), &app);
                                                 }
-                                            },
-                                        }
+                                                Err(err) => {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                            }
+                                        },
                                     }
                                 }
                                 if let Some(probe) = sim_setup.last_probe {
-                                    div { class: "field-row",
+                                    div { class: "readout-row",
                                         span { class: "field-label", "Probe VM" }
                                         span { class: "field-value mono", "{probe.von_mises_mpa:.1} MPa" }
                                     }
-                                    div { class: "field-row",
+                                    div { class: "readout-row",
                                         span { class: "field-label", "Probe Disp" }
                                         span { class: "field-value mono", "{probe.displacement_mag_mm:.3} mm" }
                                     }
                                     if let Some(fos) = probe.factor_of_safety {
-                                        div { class: "field-row",
+                                        div { class: "readout-row",
                                             span { class: "field-label", "Probe FOS" }
                                             span { class: "field-value mono", "{fos:.2}" }
                                         }
@@ -1165,7 +1312,7 @@ pub fn Inspector() -> Element {
                             if let Some(react) = sim_setup.total_reaction_n {
                                 div { class: "inspector-card",
                                     if let Some(applied) = sim_setup.total_applied_load_n {
-                                        div { class: "field-row field-stacked",
+                                        div { class: "readout-row field-stacked",
                                             span { class: "field-label", "ΣF (N)" }
                                             span {
                                                 class: "field-value mono",
@@ -1173,7 +1320,7 @@ pub fn Inspector() -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "field-row field-stacked",
+                                    div { class: "readout-row field-stacked",
                                         span { class: "field-label", "ΣR (N)" }
                                         span {
                                             class: "field-value mono",
@@ -1181,7 +1328,7 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                     if let Some(res_n) = sim_setup.reaction_balance_residual_n {
-                                        div { class: "field-row",
+                                        div { class: "readout-row",
                                             span { class: "field-label", "||ΣF+ΣR||" }
                                             span { class: "field-value mono", "{res_n:.2e} N" }
                                         }
@@ -1190,7 +1337,7 @@ pub fn Inspector() -> Element {
                             }
                             if let Some(blf) = sim_setup.buckling_load_factor {
                                 div { class: "inspector-card",
-                                    div { class: "field-row",
+                                    div { class: "readout-row",
                                         span { class: "field-label", "Buckling BLF" }
                                         span { class: "field-value mono", "{blf:.3}" }
                                     }
@@ -1201,7 +1348,7 @@ pub fn Inspector() -> Element {
                                     for (idx, freq) in sim_setup.modal_frequencies_hz.iter().enumerate() {
                                         div {
                                             key: "mode-freq-{idx}",
-                                            class: "field-row",
+                                            class: "readout-row",
                                             span { class: "field-label", "Mode {idx + 1}" }
                                             span { class: "field-value mono", "{freq:.1} Hz" }
                                         }

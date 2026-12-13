@@ -404,9 +404,10 @@ fn compute_intersection_volume_mm3(
 ) -> Result<f64, AssemblyError> {
     match solid_intersection_volume_mm3(solid_a, solid_b) {
         Ok(vol) => Ok(vol),
-        Err(orig_err @ BrepError::BooleanError(_)) => {
-            // Flush/coplanar or tangent-bore contacts can cause deterministic ray-cast parity
-            // grazing in `boolean_solids`. Probe all 8 octants with a sub-micron (~0.3 um)
+        Err(orig_err @ (BrepError::BooleanError(_) | BrepError::DegenerateTopology(_))) => {
+            // Flush/coplanar or near-parallel grazing contacts (including ~1e-12 Se3 solver
+            // alignment residuals in plane-plane intersection) can trigger Boolean parity or
+            // degenerate intersection-line errors. Probe all 8 octants with a sub-micron (~0.3 um)
             // translation so coplanar/coaxial coincidences break cleanly; any separating octant
             // proves zero volumetric overlap, while genuine interference remains > volume_tol_mm3.
             const PERTURB_OFFSETS: [[f64; 3]; 8] = [

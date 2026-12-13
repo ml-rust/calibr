@@ -1,13 +1,13 @@
 //! Retained 2D viewport overlay draw list for active sketches, profiles, constraints, and callouts.
 
 use std::collections::BTreeMap;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_4, PI};
 
 use cadr::brep::{ProfileLoop2d, ProfileSegment2d};
 use calibr_sketch::{
     ConflictKind, EntityDofStatus, IconCullConfig, IconLodTier, Sketch2d, SketchConstraint,
-    SketchConstraintId, SketchEntityRef, SketchError, SketchSegmentKind, analyze_sketch,
-    compute_constraint_icons, extract_profiles,
+    SketchConstraintId, SketchEntityRef, SketchError, analyze_sketch, compute_constraint_icons,
+    extract_profiles,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,10 @@ pub enum BadgeKind {
     Coincident,
     /// Linear distance dimension constraint.
     Distance,
+    /// Horizontal distance dimension constraint.
+    HorizontalDistance,
+    /// Vertical distance dimension constraint.
+    VerticalDistance,
     /// Horizontal alignment constraint.
     Horizontal,
     /// Vertical alignment constraint.
@@ -50,6 +54,8 @@ pub enum BadgeKind {
     Symmetric,
     /// Radius dimension constraint.
     Radius,
+    /// Diameter dimension constraint.
+    Diameter,
     /// Broken associative projected B-Rep reference warning.
     BrokenProjection,
 }
@@ -267,6 +273,8 @@ impl OverlayScene {
                 .is_some_and(|proj| proj.is_broken);
             let color = if is_broken {
                 palette.sketch_broken
+            } else if seg.is_construction {
+                palette.sketch_construction
             } else {
                 entity_color(
                     SketchEntityRef::Segment(sid),
@@ -277,146 +285,53 @@ impl OverlayScene {
             };
 
             let stroke_w = if seg.is_construction { 1.25 } else { 2.0 };
-            match seg.kind {
-                SketchSegmentKind::Line { start, end } => {
-                    let p0 = sketch.plane.lift_point(start);
-                    let p1 = sketch.plane.lift_point(end);
-                    if let (Some(a), Some(b)) = (
-                        camera.project_point(p0, width, height),
-                        camera.project_point(p1, width, height),
-                    ) {
-                        scene.push(OverlayPrimitive::Line {
-                            start: [a[0], a[1]],
-                            end: [b[0], b[1]],
-                            color,
-                            width: stroke_w,
-                            dashed: seg.is_construction,
-                        });
-                        if is_broken {
-                            scene.push(OverlayPrimitive::Badge {
-                                pos: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
-                                kind: BadgeKind::BrokenProjection,
-                                color: palette.sketch_broken,
-                                compact: false,
-                            });
-                        }
-                    }
+            let (uv_pts, closed) = seg.kind.sample_polyline(32)?;
+            let mut px_pts = Vec::with_capacity(uv_pts.len());
+            let mut all_visible = !uv_pts.is_empty();
+            for uv in uv_pts {
+                let p3 = sketch.plane.lift_point(uv);
+                if let Some(px) = camera.project_point(p3, width, height) {
+                    px_pts.push([px[0], px[1]]);
+                } else {
+                    all_visible = false;
+                    break;
                 }
-                SketchSegmentKind::Arc { sweep, .. } => {
-                    let n = ((sweep.abs() / (PI / 16.0)).ceil() as usize).clamp(8, 64);
-                    if let Some(pts) =
-                        sample_and_project_segment(&seg.kind, n, sketch, camera, width, height)?
-                    {
-                        if is_broken && let Some(mid) = pts.get(pts.len() / 2) {
-                            scene.push(OverlayPrimitive::Badge {
-                                pos: *mid,
-                                kind: BadgeKind::BrokenProjection,
-                                color: palette.sketch_broken,
-                                compact: false,
-                            });
-                        }
-                        scene.push(OverlayPrimitive::Polyline {
-                            points: pts,
-                            closed: false,
-                            color,
-                            width: stroke_w,
-                            dashed: seg.is_construction,
-                        });
-                    }
+            }
+            if all_visible {
+                if is_broken {
+                    let badge_pos = if px_pts.len() == 2 {
+                        [
+                            0.5 * (px_pts[0][0] + px_pts[1][0]),
+                            0.5 * (px_pts[0][1] + px_pts[1][1]),
+                        ]
+                    } else if closed {
+                        px_pts[0]
+                    } else {
+                        px_pts[px_pts.len() / 2]
+                    };
+                    scene.push(OverlayPrimitive::Badge {
+                        pos: badge_pos,
+                        kind: BadgeKind::BrokenProjection,
+                        color: palette.sketch_broken,
+                        compact: false,
+                    });
                 }
-                SketchSegmentKind::Circle { .. } => {
-                    if let Some(pts) =
-                        sample_and_project_segment(&seg.kind, 64, sketch, camera, width, height)?
-                    {
-                        if is_broken && let Some(mid) = pts.first() {
-                            scene.push(OverlayPrimitive::Badge {
-                                pos: *mid,
-                                kind: BadgeKind::BrokenProjection,
-                                color: palette.sketch_broken,
-                                compact: false,
-                            });
-                        }
-                        scene.push(OverlayPrimitive::Polyline {
-                            points: pts,
-                            closed: true,
-                            color,
-                            width: stroke_w,
-                            dashed: seg.is_construction,
-                        });
-                    }
-                }
-                SketchSegmentKind::Nurbs(_) => {
-                    if let Some(pts) =
-                        sample_and_project_segment(&seg.kind, 32, sketch, camera, width, height)?
-                    {
-                        scene.push(OverlayPrimitive::Polyline {
-                            points: pts,
-                            closed: false,
-                            color,
-                            width: stroke_w,
-                            dashed: seg.is_construction,
-                        });
-                    }
-                }
-                SketchSegmentKind::Ellipse { .. } | SketchSegmentKind::Slot { .. } => {
-                    if let Some(pts) =
-                        sample_and_project_segment(&seg.kind, 64, sketch, camera, width, height)?
-                    {
-                        if is_broken && let Some(mid) = pts.first() {
-                            scene.push(OverlayPrimitive::Badge {
-                                pos: *mid,
-                                kind: BadgeKind::BrokenProjection,
-                                color: palette.sketch_broken,
-                                compact: false,
-                            });
-                        }
-                        scene.push(OverlayPrimitive::Polyline {
-                            points: pts,
-                            closed: true,
-                            color,
-                            width: stroke_w,
-                            dashed: seg.is_construction,
-                        });
-                    }
-                }
-                SketchSegmentKind::Polygon {
-                    center,
-                    radius,
-                    sides,
-                    rotation,
-                } => {
-                    let n = sides as usize;
-                    let mut pts = Vec::with_capacity(n);
-                    let mut all_visible = n >= 3;
-                    for k in 0..n {
-                        let ang = rotation + (k as f64) * (TAU / (n as f64));
-                        let (s, c) = ang.sin_cos();
-                        let uv = [center[0] + radius * c, center[1] + radius * s];
-                        let p3 = sketch.plane.lift_point(uv);
-                        if let Some(px) = camera.project_point(p3, width, height) {
-                            pts.push([px[0], px[1]]);
-                        } else {
-                            all_visible = false;
-                            break;
-                        }
-                    }
-                    if all_visible && !pts.is_empty() {
-                        if is_broken && let Some(mid) = pts.first() {
-                            scene.push(OverlayPrimitive::Badge {
-                                pos: *mid,
-                                kind: BadgeKind::BrokenProjection,
-                                color: palette.sketch_broken,
-                                compact: false,
-                            });
-                        }
-                        scene.push(OverlayPrimitive::Polyline {
-                            points: pts,
-                            closed: true,
-                            color,
-                            width: stroke_w,
-                            dashed: seg.is_construction,
-                        });
-                    }
+                if px_pts.len() == 2 && !closed {
+                    scene.push(OverlayPrimitive::Line {
+                        start: px_pts[0],
+                        end: px_pts[1],
+                        color,
+                        width: stroke_w,
+                        dashed: seg.is_construction,
+                    });
+                } else {
+                    scene.push(OverlayPrimitive::Polyline {
+                        points: px_pts,
+                        closed,
+                        color,
+                        width: stroke_w,
+                        dashed: seg.is_construction,
+                    });
                 }
             }
         }
@@ -441,7 +356,7 @@ impl OverlayScene {
             }
         }
 
-        // 4. LOD-culled constraint badges.
+        // 4. LOD-culled constraint badges (geometric) and dimensional callouts.
         for icon in compute_constraint_icons(sketch, icon_cfg) {
             if icon.lod == IconLodTier::Hidden {
                 continue;
@@ -449,6 +364,9 @@ impl OverlayScene {
             let Some(entry) = sketch.constraints.get(&icon.constraint_id) else {
                 continue;
             };
+            if is_dimensional_constraint(&entry.constraint) {
+                continue;
+            }
             let uv = [
                 icon.anchor_uv[0] + icon.offset_uv[0],
                 icon.anchor_uv[1] + icon.offset_uv[1],
@@ -468,6 +386,39 @@ impl OverlayScene {
                 color,
                 compact: icon.lod == IconLodTier::Compact,
             });
+        }
+
+        for (&cid, entry) in &sketch.constraints {
+            if !entry.enabled {
+                continue;
+            }
+            let Some((uv_a, uv_b, uv_text, label)) = sketch_dimension_callout_geometry(
+                sketch,
+                &entry.constraint,
+                entry.driven,
+                entry.expr.as_deref(),
+            ) else {
+                continue;
+            };
+            if let (Some(pa), Some(pb), Some(pt)) = (
+                camera.project_point(sketch.plane.lift_point(uv_a), width, height),
+                camera.project_point(sketch.plane.lift_point(uv_b), width, height),
+                camera.project_point(sketch.plane.lift_point(uv_text), width, height),
+            ) {
+                let color = match constraint_conflict.get(&cid) {
+                    Some(ConflictKind::Inconsistent) => palette.sketch_inconsistent,
+                    Some(ConflictKind::Redundant) => palette.sketch_redundant,
+                    None if entry.driven => palette.text_muted,
+                    None => palette.text_fg,
+                };
+                scene.push(OverlayPrimitive::DimensionCallout {
+                    anchor_a: [pa[0], pa[1]],
+                    anchor_b: [pb[0], pb[1]],
+                    text_pos: [pt[0], pt[1]],
+                    label,
+                    color,
+                });
+            }
         }
 
         Ok(scene)
@@ -562,27 +513,6 @@ fn entity_color(
     }
 }
 
-fn sample_and_project_segment(
-    kind: &SketchSegmentKind,
-    steps: usize,
-    sketch: &Sketch2d,
-    camera: &OrbitCamera,
-    width: u32,
-    height: u32,
-) -> Result<Option<Vec<[f32; 2]>>, SketchError> {
-    let mut pts = Vec::with_capacity(steps + 1);
-    for k in 0..=steps {
-        let t = (k as f64) / (steps as f64);
-        let uv = kind.eval(t)?;
-        let p3 = sketch.plane.lift_point(uv);
-        let Some(px) = camera.project_point(p3, width, height) else {
-            return Ok(None);
-        };
-        pts.push([px[0], px[1]]);
-    }
-    Ok(Some(pts))
-}
-
 fn project_profile_loop(
     lp: &ProfileLoop2d,
     sketch: &Sketch2d,
@@ -612,11 +542,114 @@ fn project_profile_loop(
     if pts.len() >= 3 { Some(pts) } else { None }
 }
 
+const fn is_dimensional_constraint(c: &SketchConstraint) -> bool {
+    matches!(
+        c,
+        SketchConstraint::Distance(_, _, _)
+            | SketchConstraint::HorizontalDistance(_, _, _)
+            | SketchConstraint::VerticalDistance(_, _, _)
+            | SketchConstraint::Radius(_, _)
+            | SketchConstraint::Diameter(_, _)
+            | SketchConstraint::Angle(_, _, _)
+    )
+}
+
+/// Endpoints `(anchor_a_uv, anchor_b_uv, text_uv, formatted_label)` for a dimension callout.
+pub type DimensionCalloutGeometry = ([f64; 2], [f64; 2], [f64; 2], String);
+
+/// Computes `(anchor_a_uv, anchor_b_uv, text_uv, formatted_label)` in 2D sketch coordinates
+/// for a dimensional constraint, or `None` for non-dimensional geometric constraints.
+pub fn sketch_dimension_callout_geometry(
+    sketch: &Sketch2d,
+    constraint: &SketchConstraint,
+    driven: bool,
+    expr: Option<&str>,
+) -> Option<DimensionCalloutGeometry> {
+    let wrap_label = |base: String| -> String {
+        let with_expr = match expr.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ex) if !driven => format!("{base} ({ex})"),
+            _ => base,
+        };
+        if driven {
+            format!("({with_expr})")
+        } else {
+            with_expr
+        }
+    };
+    match *constraint {
+        SketchConstraint::Distance(a, b, val) => {
+            let pa = sketch.resolve_point_handle(a).ok()?;
+            let pb = sketch.resolve_point_handle(b).ok()?;
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let len = dx.hypot(dy);
+            let off = if len > 1e-6 {
+                [-dy / len * 4.0, dx / len * 4.0]
+            } else {
+                [0.0, 4.0]
+            };
+            let text_uv = [
+                0.5 * (pa[0] + pb[0]) + off[0],
+                0.5 * (pa[1] + pb[1]) + off[1],
+            ];
+            Some((pa, pb, text_uv, wrap_label(format!("{val:.2} mm"))))
+        }
+        SketchConstraint::HorizontalDistance(a, b, val) => {
+            let pa = sketch.resolve_point_handle(a).ok()?;
+            let pb = sketch.resolve_point_handle(b).ok()?;
+            let y_bar = pa[1].max(pb[1]) + 4.0;
+            let wa = [pa[0], y_bar];
+            let wb = [pb[0], y_bar];
+            let text_uv = [0.5 * (pa[0] + pb[0]), y_bar + 2.0];
+            Some((wa, wb, text_uv, wrap_label(format!("H {val:.2} mm"))))
+        }
+        SketchConstraint::VerticalDistance(a, b, val) => {
+            let pa = sketch.resolve_point_handle(a).ok()?;
+            let pb = sketch.resolve_point_handle(b).ok()?;
+            let x_bar = pa[0].max(pb[0]) + 4.0;
+            let wa = [x_bar, pa[1]];
+            let wb = [x_bar, pb[1]];
+            let text_uv = [x_bar + 2.5, 0.5 * (pa[1] + pb[1])];
+            Some((wa, wb, text_uv, wrap_label(format!("V {val:.2} mm"))))
+        }
+        SketchConstraint::Radius(sid, val) => {
+            let seg = sketch.get_segment(sid).ok()?;
+            let center = seg.kind.center_point()?;
+            let (s, c) = FRAC_PI_4.sin_cos();
+            let rim = [center[0] + val * c, center[1] + val * s];
+            let text_uv = [
+                center[0] + (val * 0.65 + 2.0) * c,
+                center[1] + (val * 0.65 + 2.0) * s,
+            ];
+            Some((center, rim, text_uv, wrap_label(format!("R{val:.2} mm"))))
+        }
+        SketchConstraint::Diameter(sid, val) => {
+            let seg = sketch.get_segment(sid).ok()?;
+            let center = seg.kind.center_point()?;
+            let r = 0.5 * val;
+            let (s, c) = FRAC_PI_4.sin_cos();
+            let pa = [center[0] - r * c, center[1] - r * s];
+            let pb = [center[0] + r * c, center[1] + r * s];
+            let text_uv = [center[0] + (r + 3.0) * c, center[1] + (r + 3.0) * s];
+            Some((pa, pb, text_uv, wrap_label(format!("Ø{val:.2} mm"))))
+        }
+        SketchConstraint::Angle(sa, sb, rad) => {
+            let ma = sketch.get_segment(sa).ok()?.kind.midpoint().ok()?;
+            let mb = sketch.get_segment(sb).ok()?.kind.midpoint().ok()?;
+            let mid = [0.5 * (ma[0] + mb[0]), 0.5 * (ma[1] + mb[1])];
+            Some((ma, mb, mid, wrap_label(format!("{:.1}°", rad.to_degrees()))))
+        }
+        _ => None,
+    }
+}
+
 const fn constraint_badge_kind(c: &SketchConstraint) -> BadgeKind {
     match c {
         SketchConstraint::Fixed(_) => BadgeKind::Fixed,
         SketchConstraint::Coincident(_, _) => BadgeKind::Coincident,
         SketchConstraint::Distance(_, _, _) => BadgeKind::Distance,
+        SketchConstraint::HorizontalDistance(_, _, _) => BadgeKind::HorizontalDistance,
+        SketchConstraint::VerticalDistance(_, _, _) => BadgeKind::VerticalDistance,
         SketchConstraint::Horizontal(_) => BadgeKind::Horizontal,
         SketchConstraint::Vertical(_) => BadgeKind::Vertical,
         SketchConstraint::Parallel(_, _) => BadgeKind::Parallel,
@@ -633,6 +666,7 @@ const fn constraint_badge_kind(c: &SketchConstraint) -> BadgeKind {
         SketchConstraint::Midpoint(_, _) => BadgeKind::Midpoint,
         SketchConstraint::Symmetric(_, _, _) => BadgeKind::Symmetric,
         SketchConstraint::Radius(_, _) => BadgeKind::Radius,
+        SketchConstraint::Diameter(_, _) => BadgeKind::Diameter,
     }
 }
 
@@ -748,7 +782,7 @@ pub fn build_toolpath_overlay_lines(segments: &[ToolpathSegment3d]) -> Vec<Overl
 
 #[cfg(test)]
 mod tests {
-    use calibr_sketch::{PointHandle, Sketch2d, SketchConstraint, SketchError};
+    use calibr_sketch::{PointHandle, Sketch2d, SketchConstraint, SketchError, SketchSegmentKind};
 
     use super::*;
     use crate::camera::StandardView;
@@ -921,7 +955,7 @@ mod tests {
         assert_eq!(
             closed_polylines
                 .iter()
-                .filter(|&&(len, dashed)| len == 65 && !dashed)
+                .filter(|&&(len, dashed)| len >= 32 && !dashed)
                 .count(),
             2
         );

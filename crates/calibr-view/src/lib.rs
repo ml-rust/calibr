@@ -43,7 +43,7 @@ pub use measure::{
 };
 pub use overlay::{
     BadgeKind, OverlayPrimitive, OverlayScene, ToolpathMoveKind, ToolpathSegment3d,
-    build_curvature_comb_lines, build_toolpath_overlay_lines,
+    build_curvature_comb_lines, build_toolpath_overlay_lines, sketch_dimension_callout_geometry,
 };
 pub use pathtrace::{PathTraceConfig, PathTraceEnv, ProgressivePathTracer, dielectric_f0};
 pub use pbr::{

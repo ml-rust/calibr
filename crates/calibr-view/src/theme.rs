@@ -45,6 +45,8 @@ pub struct ThemePalette {
     pub sketch_redundant: [f32; 4],
     /// Broken projected reference entity color.
     pub sketch_broken: [f32; 4],
+    /// Construction/reference sketch geometry color (slate).
+    pub sketch_construction: [f32; 4],
     /// Closed sketch profile interior tint color.
     pub sketch_profile_fill: [f32; 4],
     /// Diff overlay color for added geometry.
@@ -168,6 +170,7 @@ impl ThemePalette {
             sketch_inconsistent: rgba_hex(0xEF4444, 255),
             sketch_redundant: rgba_hex(0xF59E0B, 255),
             sketch_broken: rgba_hex(0xFB7185, 255),
+            sketch_construction: rgba_hex(0x94A3B8, 225),
             sketch_profile_fill: rgba_hex(0x06B6D4, 48),
             diff_added: rgba_hex(0x10B981, 255),
             diff_removed: rgba_hex(0xEF4444, 150),
@@ -200,6 +203,7 @@ impl ThemePalette {
             sketch_inconsistent: rgba_hex(0xDC2626, 255),
             sketch_redundant: rgba_hex(0xD97706, 255),
             sketch_broken: rgba_hex(0xE11D48, 255),
+            sketch_construction: rgba_hex(0x64748B, 225),
             sketch_profile_fill: rgba_hex(0x06B6D4, 42),
             diff_added: rgba_hex(0x059669, 255),
             diff_removed: rgba_hex(0xDC2626, 140),

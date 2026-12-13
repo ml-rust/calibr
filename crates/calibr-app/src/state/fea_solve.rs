@@ -53,6 +53,7 @@ pub(crate) struct FaceLoadGeometry {
     pub(crate) normal: [f64; 3],
     pub(crate) area_mm2: f64,
     pub(crate) bounds: ([f64; 3], [f64; 3]),
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) perimeter_edges: Vec<([f64; 3], [f64; 3])>,
     pub(crate) triangles: Vec<[[f64; 3]; 3]>,
 }

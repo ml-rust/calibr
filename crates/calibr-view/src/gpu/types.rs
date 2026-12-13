@@ -80,6 +80,20 @@ pub struct GpuOverlayVertex3d {
 
 const _: () = assert!(std::mem::size_of::<GpuOverlayVertex3d>() == 28);
 
+/// GPU vertex record for shaded 3D RTE overlay triangle meshes (`40` bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuOverlayMeshVertex3d {
+    /// RTE-shifted 3D world position.
+    pub position: [f32; 3],
+    /// Unit surface normal.
+    pub normal: [f32; 3],
+    /// Normalized sRGB RGBA color.
+    pub color: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<GpuOverlayMeshVertex3d>() == 40);
+
 /// GPU vertex record for 2D logical-pixel HUD quads and overlay lines (`28` bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -179,6 +193,24 @@ pub(crate) const OVERLAY_3D_VERTEX_ATTRS: [wgpu::VertexAttribute; 2] = [
         format: wgpu::VertexFormat::Float32x4,
         offset: offset_of!(GpuOverlayVertex3d, color) as u64,
         shader_location: 1,
+    },
+];
+
+pub(crate) const OVERLAY_MESH_3D_VERTEX_ATTRS: [wgpu::VertexAttribute; 3] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: offset_of!(GpuOverlayMeshVertex3d, position) as u64,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: offset_of!(GpuOverlayMeshVertex3d, normal) as u64,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: offset_of!(GpuOverlayMeshVertex3d, color) as u64,
+        shader_location: 2,
     },
 ];
 

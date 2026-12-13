@@ -131,6 +131,8 @@ impl ViewportSnapshot {
             scene.show_triad = false;
             scene.show_grid = false;
             scene.scalar_legend = None;
+            scene.overlays.clear();
+            scene.overlay_meshes.clear();
             if scene.drawing_sheet.is_none() {
                 scene.bodies.clear();
             }

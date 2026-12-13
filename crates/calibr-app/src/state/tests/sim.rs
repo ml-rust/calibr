@@ -55,7 +55,7 @@ fn configurable_sim_setup_scales_fea_stress_and_populates_gpu_overlay_arrows()
     state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
     let peak_1x = state.run_live_fea()?;
     assert!(peak_1x > 0.0);
-    assert!(!state.overlay_3d_lines.is_empty());
+    assert!(!state.scene.overlay_meshes.is_empty());
 
     // Double the load and switch to Steel 1045 -> linear elastic peak VM stress doubles (~2x)
     state.sim_setup = SimSetupState::steel_1045();
@@ -275,7 +275,7 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     let _ = state.run_live_fea()?;
     assert_eq!(state.workspace, WorkspaceMode::Sim);
     assert_eq!(state.inspector, InspectorPanel::SimSetup);
-    assert!(!state.overlay_3d_lines.is_empty());
+    assert!(!state.scene.overlay_meshes.is_empty());
 
     let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
         workspace: "drawing".to_owned(),
@@ -283,6 +283,7 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     assert_eq!(state.workspace, WorkspaceMode::Drawing);
     assert_eq!(state.inspector, InspectorPanel::Hidden);
     assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.scene.overlay_meshes.is_empty());
     assert!(state.sim_mesh_wireframe_lines.is_empty());
     assert!(state.colored_callouts.is_empty());
 
@@ -293,7 +294,7 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     let _ = state.run_live_fea()?;
     assert_eq!(state.workspace, WorkspaceMode::Sim);
     assert_eq!(state.inspector, InspectorPanel::SimSetup);
-    assert!(!state.overlay_3d_lines.is_empty());
+    assert!(!state.scene.overlay_meshes.is_empty());
 
     let _ = state.dispatch_action(&StudioAction::DrawingGenerate {
         include_section: false,
@@ -305,6 +306,7 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     assert_eq!(state.workspace, WorkspaceMode::Drawing);
     assert_eq!(state.inspector, InspectorPanel::Hidden);
     assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.scene.overlay_meshes.is_empty());
     assert!(state.sim_mesh_wireframe_lines.is_empty());
     assert!(state.colored_callouts.is_empty());
     Ok(())
@@ -336,21 +338,26 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
     state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)?;
     state.update_sim_overlay_arrows();
 
-    let red_lines: Vec<_> = state
-        .overlay_3d_lines
+    let red_mesh = state
+        .scene
+        .overlay_meshes
         .iter()
-        .filter(|l| l.color[0] > 0.7 && l.color[1] < 0.35)
-        .collect();
+        .find(|m| m.color[0] > 0.7 && m.color[1] < 0.35 && m.color[3] >= 0.99)
+        .ok_or_else(|| AppError::Render("missing opaque red load arrow mesh".to_owned()))?;
     assert!(
-        red_lines.len() >= 5,
-        "expected shaft + 4 arrowhead wings (>= 5 segments), got {}",
-        red_lines.len()
+        !red_mesh.indices.is_empty(),
+        "expected non-empty solid load arrow triangles"
     );
     // Arrow tip sits at x ~= 80+pad, z <= 10.0 on the horizontal flange (never mid-air z = 30.0).
-    let tip = red_lines[0].end;
+    let min_z = red_mesh
+        .positions
+        .iter()
+        .filter(|p| p[0] >= 79.0)
+        .map(|p| p[2])
+        .fold(f64::INFINITY, f64::min);
     assert!(
-        tip[0] >= 79.0 && tip[2] <= 10.0,
-        "expected X-max arrow tip on horizontal flange (x>=79, z<=10), got {tip:?}"
+        min_z <= 10.5,
+        "expected X-max arrow tip on horizontal flange (x>=79, z<=10.5), got min_z={min_z}"
     );
     assert!(
         state
@@ -375,7 +382,7 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
         state.sim_mesh_wireframe_lines.is_empty(),
         "expected sim_mesh_wireframe_lines to clear when FEA contours apply"
     );
-    assert!(!state.overlay_3d_lines.is_empty());
+    assert!(!state.scene.overlay_meshes.is_empty());
 
     // Re-meshing then leaving Sim clears wireframe, arrows, and callouts.
     let _ = state.sim_generate_mesh()?;
@@ -383,6 +390,7 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
     state.set_workspace(WorkspaceMode::Drawing);
     assert!(state.sim_mesh_wireframe_lines.is_empty());
     assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.scene.overlay_meshes.is_empty());
     assert!(state.colored_callouts.is_empty());
     Ok(())
 }
@@ -494,7 +502,13 @@ fn sim_load_kind_assemblies_and_3d_fbd_glyphs_verify_physics() -> Result<(), App
 
     state.sim_setup.load_kind = SimLoadKind::DistributedForce;
     state.update_sim_overlay_arrows();
-    let dist_lines = state.overlay_3d_lines.len();
+    let dist_tris: usize = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .filter(|m| m.color[0] > 0.7 && m.color[3] >= 0.99)
+        .map(|m| m.indices.len())
+        .sum();
     assert!(
         state
             .colored_callouts
@@ -545,10 +559,16 @@ fn sim_load_kind_assemblies_and_3d_fbd_glyphs_verify_physics() -> Result<(), App
 
     state.sim_setup.load_kind = SimLoadKind::PointForce;
     state.update_sim_overlay_arrows();
-    let pt_lines = state.overlay_3d_lines.len();
+    let pt_tris: usize = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .filter(|m| m.color[0] > 0.7 && m.color[3] >= 0.99)
+        .map(|m| m.indices.len())
+        .sum();
     assert!(
-        dist_lines > pt_lines + 30,
-        "expected multi-arrow distributed FBD ({dist_lines}) to emit substantially more lines than single-arrow PointForce ({pt_lines})"
+        dist_tris > pt_tris,
+        "expected multi-arrow distributed FBD ({dist_tris} tris) to emit more load triangles than single-arrow PointForce ({pt_tris} tris)"
     );
     assert!(
         state
@@ -638,5 +658,114 @@ fn material_catalog_populates_matlr_properties_and_filters_by_category_and_searc
         SimSetupState::filter_material_catalog(&catalog, "polymers", "6061").is_empty(),
         "category filter + search query must compose"
     );
+    Ok(())
+}
+
+#[test]
+fn sample_face_grid_adaptive_picks_aspect_counts_and_insets_18_percent() {
+    use crate::state::fea::{fea_orthonormal_tangent_basis, sample_face_grid_adaptive};
+    use crate::state::fea_solve::FaceLoadGeometry;
+
+    let make_rect_face = |w: f64, h: f64| FaceLoadGeometry {
+        centroid: [w * 0.5, h * 0.5, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        area_mm2: w * h,
+        bounds: ([0.0, 0.0, 0.0], [w, h, 0.0]),
+        perimeter_edges: Vec::new(),
+        triangles: vec![
+            [[0.0, 0.0, 0.0], [w, 0.0, 0.0], [w, h, 0.0]],
+            [[0.0, 0.0, 0.0], [w, h, 0.0], [0.0, h, 0.0]],
+        ],
+    };
+
+    let normal = [0.0, 0.0, 1.0];
+    let (tu, tv) = fea_orthonormal_tangent_basis(normal);
+
+    // 40 x 10 narrow face -> (4, 1) = 4 points strictly inset >= 18% from all edges.
+    let narrow = make_rect_face(40.0, 10.0);
+    let narrow_pts = sample_face_grid_adaptive(&narrow, tu, tv, normal, 0.0);
+    assert_eq!(narrow_pts.len(), 4);
+    for p in &narrow_pts {
+        assert!(
+            p[0] >= 40.0 * 0.18 - 1e-6 && p[0] <= 40.0 * 0.82 + 1e-6,
+            "narrow face sample x={} outside 18% inset",
+            p[0]
+        );
+        assert!(
+            p[1] >= 10.0 * 0.18 - 1e-6 && p[1] <= 10.0 * 0.82 + 1e-6,
+            "narrow face sample y={} outside 18% inset",
+            p[1]
+        );
+    }
+
+    // 40 x 60 face -> (2, 3) = 6 points strictly inset >= 18% from all edges.
+    let tall = make_rect_face(40.0, 60.0);
+    let tall_pts = sample_face_grid_adaptive(&tall, tu, tv, normal, 0.0);
+    assert_eq!(tall_pts.len(), 6);
+    for p in &tall_pts {
+        assert!(
+            p[0] >= 40.0 * 0.18 - 1e-6 && p[0] <= 40.0 * 0.82 + 1e-6,
+            "tall face sample x={} outside 18% inset",
+            p[0]
+        );
+        assert!(
+            p[1] >= 60.0 * 0.18 - 1e-6 && p[1] <= 60.0 * 0.82 + 1e-6,
+            "tall face sample y={} outside 18% inset",
+            p[1]
+        );
+    }
+}
+
+#[test]
+fn rebuild_fea_overlay_glyphs_emits_solid_meshes_and_tints_and_clears_in_drawing()
+-> Result<(), AppError> {
+    use crate::viewport_bridge::ViewportSnapshot;
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+    state.sim_set_fixed_support(Some("X-min"), None)?;
+    state.sim_set_load(Some([0.0, 0.0, -1000.0]), Some("Z-max"), None)?;
+    state.rebuild_fea_overlay_glyphs();
+
+    assert!(
+        state.overlay_3d_lines.is_empty(),
+        "expected FEA glyphs to use solid overlay_meshes instead of 1px wireframe lines"
+    );
+    let has_opaque_glyph = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .any(|m| m.color[3] >= 0.99);
+    let has_translucent_tint = state
+        .scene
+        .overlay_meshes
+        .iter()
+        .any(|m| m.color[3] < 0.99 && m.color[3] > 0.0);
+    assert!(has_opaque_glyph, "expected opaque solid glyph mesh");
+    assert!(has_translucent_tint, "expected translucent face tint mesh");
+
+    for mesh in &state.scene.overlay_meshes {
+        assert_eq!(mesh.positions.len(), mesh.normals.len());
+        assert!(!mesh.indices.is_empty());
+        for &[a, b, c] in &mesh.indices {
+            assert!((a as usize) < mesh.positions.len());
+            assert!((b as usize) < mesh.positions.len());
+            assert!((c as usize) < mesh.positions.len());
+        }
+        for n in &mesh.normals {
+            assert!(n.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    // ViewportSnapshot clears overlay_meshes when workspace is Drawing.
+    state.workspace = WorkspaceMode::Drawing;
+    let draw_snap = ViewportSnapshot::from_state(&state);
+    assert!(draw_snap.scene.overlay_meshes.is_empty());
+
+    // Switching workspace out of Sim also clears scene.overlay_meshes.
+    state.workspace = WorkspaceMode::Sim;
+    state.set_workspace(WorkspaceMode::Drawing);
+    assert!(state.scene.overlay_meshes.is_empty());
     Ok(())
 }

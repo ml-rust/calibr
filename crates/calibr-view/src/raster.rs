@@ -509,6 +509,17 @@ pub fn render_scene(
             apply_screen_space_ao(&mut fb.color, &fb.depth, fb.sw, fb.sh, ssao_radius, 0.35);
         }
     }
+    if !scene.overlay_meshes.is_empty() {
+        rasterize_overlay_meshes(
+            scene,
+            &vp,
+            scene.camera.eye,
+            key_dir,
+            fill_dir,
+            rim_dir,
+            &mut fb,
+        );
+    }
 
     // 2. Solid hatched section caps + cut boundary outlines.
     let mut all_cap_segments: Vec<(usize, [f64; 3], [f64; 3])> = Vec::new();
@@ -1066,6 +1077,163 @@ fn rasterize_screen_tri(
                 fb.blend_pixel(px, py, lit, alpha);
             } else {
                 fb.write_opaque_pixel(px, py, z_ndc, lit);
+            }
+        }
+    }
+}
+
+fn rasterize_overlay_meshes(
+    scene: &CadScene,
+    vp: &[[f64; 4]; 4],
+    eye: [f64; 3],
+    key_dir: [f64; 3],
+    fill_dir: [f64; 3],
+    rim_dir: [f64; 3],
+    fb: &mut FrameBuffer,
+) {
+    let mut near_tris = Vec::with_capacity(4);
+    let mut clip_poly = Vec::with_capacity(8);
+    let mut clip_out = Vec::with_capacity(8);
+    let sw_f = fb.sw as f64;
+    let sh_f = fb.sh as f64;
+
+    for pass_translucent in [false, true] {
+        for mesh in &scene.overlay_meshes {
+            let alpha = mesh.color[3].clamp(0.0, 1.0);
+            let is_translucent = alpha < 0.99;
+            if is_translucent != pass_translucent {
+                continue;
+            }
+            let n_len = mesh.positions.len().min(mesh.normals.len());
+            if n_len == 0 || mesh.indices.is_empty() {
+                continue;
+            }
+            let albedo = srgb_to_linear([mesh.color[0], mesh.color[1], mesh.color[2]]);
+            for &[ia, ib, ic] in &mesh.indices {
+                let (Some(&pa), Some(&pb), Some(&pc), Some(&na), Some(&nb), Some(&nc)) = (
+                    mesh.positions.get(ia as usize),
+                    mesh.positions.get(ib as usize),
+                    mesh.positions.get(ic as usize),
+                    mesh.normals.get(ia as usize),
+                    mesh.normals.get(ib as usize),
+                    mesh.normals.get(ic as usize),
+                ) else {
+                    continue;
+                };
+                let nrm = [
+                    [f64::from(na[0]), f64::from(na[1]), f64::from(na[2])],
+                    [f64::from(nb[0]), f64::from(nb[1]), f64::from(nb[2])],
+                    [f64::from(nc[0]), f64::from(nc[1]), f64::from(nc[2])],
+                ];
+                clip_tri_near_plane_into(
+                    [pa, pb, pc],
+                    nrm,
+                    [0.0; 3],
+                    vp,
+                    &mut clip_poly,
+                    &mut clip_out,
+                    &mut near_tris,
+                );
+                for clipped in &near_tris {
+                    let clip3 = clipped.clip;
+                    let inv_w = [1.0 / clip3[0][3], 1.0 / clip3[1][3], 1.0 / clip3[2][3]];
+                    let scr = [
+                        [
+                            (clip3[0][0] * inv_w[0] + 1.0) * 0.5 * sw_f,
+                            (1.0 - clip3[0][1] * inv_w[0]) * 0.5 * sh_f,
+                            clip3[0][2] * inv_w[0],
+                        ],
+                        [
+                            (clip3[1][0] * inv_w[1] + 1.0) * 0.5 * sw_f,
+                            (1.0 - clip3[1][1] * inv_w[1]) * 0.5 * sh_f,
+                            clip3[1][2] * inv_w[1],
+                        ],
+                        [
+                            (clip3[2][0] * inv_w[2] + 1.0) * 0.5 * sw_f,
+                            (1.0 - clip3[2][1] * inv_w[2]) * 0.5 * sh_f,
+                            clip3[2][2] * inv_w[2],
+                        ],
+                    ];
+                    let area = edge_fn_2d(scr[0], scr[1], scr[2]);
+                    if area.abs() <= 1e-8 {
+                        continue;
+                    }
+                    let Some((min_x, max_x)) = clamp_inclusive_pixel_bounds(
+                        scr[0][0].min(scr[1][0]).min(scr[2][0]).floor() as f32,
+                        scr[0][0].max(scr[1][0]).max(scr[2][0]).ceil() as f32,
+                        fb.sw,
+                    ) else {
+                        continue;
+                    };
+                    let Some((min_y, max_y)) = clamp_inclusive_pixel_bounds(
+                        scr[0][1].min(scr[1][1]).min(scr[2][1]).floor() as f32,
+                        scr[0][1].max(scr[1][1]).max(scr[2][1]).ceil() as f32,
+                        fb.sh,
+                    ) else {
+                        continue;
+                    };
+                    let inv_area = 1.0 / area;
+                    for py in min_y..=max_y {
+                        let fy = (py as f64) + 0.5;
+                        for px in min_x..=max_x {
+                            let fx = (px as f64) + 0.5;
+                            let pt = [fx, fy, 0.0];
+                            let w0 = edge_fn_2d(scr[1], scr[2], pt) * inv_area;
+                            let w1 = edge_fn_2d(scr[2], scr[0], pt) * inv_area;
+                            let w2 = edge_fn_2d(scr[0], scr[1], pt) * inv_area;
+                            if w0 < -1e-6 || w1 < -1e-6 || w2 < -1e-6 {
+                                continue;
+                            }
+                            let z_ndc = (w0 * scr[0][2] + w1 * scr[1][2] + w2 * scr[2][2]) as f32;
+                            if !(0.0..=1.0).contains(&z_ndc) {
+                                continue;
+                            }
+                            let idx = py * fb.sw + px;
+                            if z_ndc >= fb.depth[idx] {
+                                continue;
+                            }
+                            let denom = (w0 * inv_w[0] + w1 * inv_w[1] + w2 * inv_w[2]).max(1e-18);
+                            let b0 = (w0 * inv_w[0]) / denom;
+                            let b1 = (w1 * inv_w[1]) / denom;
+                            let b2 = (w2 * inv_w[2]) / denom;
+                            let world_p = add3(
+                                add3(scale3(clipped.p[0], b0), scale3(clipped.p[1], b1)),
+                                scale3(clipped.p[2], b2),
+                            );
+                            let mut n = normalize_or(
+                                add3(
+                                    add3(scale3(clipped.n[0], b0), scale3(clipped.n[1], b1)),
+                                    scale3(clipped.n[2], b2),
+                                ),
+                                [0.0, 0.0, 1.0],
+                            );
+                            let view_dir = normalize_or(sub3(eye, world_p), [0.0, -1.0, 1.0]);
+                            if dot3(n, view_dir) < 0.0 {
+                                n = scale3(n, -1.0);
+                            }
+                            let hemi = (0.5 + 0.5 * n[2]) as f32;
+                            let amb = 0.26 * (0.60 + 0.40 * hemi);
+                            let ndotl_key = dot3(n, key_dir).max(0.0) as f32;
+                            let ndotl_fill = dot3(n, fill_dir).max(0.0) as f32;
+                            let ndotl_rim = dot3(n, rim_dir).max(0.0) as f32;
+                            let h_key = normalize_or(add3(key_dir, view_dir), n);
+                            let spec =
+                                (dot3(n, h_key).max(0.0) as f32).powf(32.0) * 0.22 * ndotl_key;
+                            let shade =
+                                amb + 0.72 * ndotl_key + 0.26 * ndotl_fill + 0.18 * ndotl_rim;
+                            let lit = [
+                                albedo[0] * shade + spec,
+                                albedo[1] * shade + spec,
+                                albedo[2] * shade + spec,
+                            ];
+                            if is_translucent {
+                                fb.blend_pixel(px, py, lit, alpha);
+                            } else {
+                                fb.write_opaque_pixel(px, py, z_ndc, lit);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4283,6 +4451,103 @@ mod tests {
         };
         let frame = render_scene(&scene, None, &cfg)?;
         assert_eq!(frame.rgba.len(), 240 * 378 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn rasterize_overlay_meshes_renders_opaque_glyphs_and_translucent_tints_with_depth()
+    -> Result<(), ViewError> {
+        use crate::scene::{DisplayMaterial, OverlayMesh3d};
+
+        let mut scene = CadScene::default();
+        let mut body_model = BrepModel::new();
+        let solid_id = body_model.make_box([0.0, 0.0, 0.0], [40.0, 40.0, 20.0])?;
+        scene.add_solid(
+            BodyId(1),
+            "Block",
+            &body_model,
+            solid_id,
+            TessellationLod::Fine,
+            DisplayMaterial::aluminum(),
+        )?;
+        scene.show_grid = false;
+        scene.show_viewcube = false;
+        scene.show_triad = false;
+        scene
+            .camera
+            .snap_view(StandardView::Top, scene.bounding_box());
+
+        let cfg = RenderConfig {
+            width: 160,
+            height: 120,
+            supersample: 1,
+        };
+        let px_at = |frame: &RenderedFrame, world: [f64; 3]| -> Option<[u8; 3]> {
+            let p = scene.camera.project_point(world, cfg.width, cfg.height)?;
+            let x = (p[0].round() as usize).min(cfg.width as usize - 1);
+            let y = (p[1].round() as usize).min(cfg.height as usize - 1);
+            let idx = (y * (cfg.width as usize) + x) * 4;
+            Some([frame.rgba[idx], frame.rgba[idx + 1], frame.rgba[idx + 2]])
+        };
+
+        let base_frame = render_scene(&scene, None, &cfg)?;
+        let base_tint_px = px_at(&base_frame, [10.0, 10.0, 20.0]).ok_or(ViewError::EmptyScene)?;
+
+        // Add translucent red tint above top face (z=20.2), opaque green quad above (z=25),
+        // and an occluded opaque blue quad behind the body (z=-5).
+        scene.overlay_meshes.push(OverlayMesh3d {
+            positions: vec![
+                [2.0, 2.0, 20.2],
+                [18.0, 2.0, 20.2],
+                [18.0, 18.0, 20.2],
+                [2.0, 18.0, 20.2],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            color: [0.88, 0.18, 0.18, 0.35],
+        });
+        scene.overlay_meshes.push(OverlayMesh3d {
+            positions: vec![
+                [22.0, 22.0, 25.0],
+                [36.0, 22.0, 25.0],
+                [36.0, 36.0, 25.0],
+                [22.0, 36.0, 25.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            color: [0.10, 0.72, 0.36, 1.0],
+        });
+        scene.overlay_meshes.push(OverlayMesh3d {
+            positions: vec![
+                [22.0, 2.0, -5.0],
+                [36.0, 2.0, -5.0],
+                [36.0, 18.0, -5.0],
+                [22.0, 18.0, -5.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            color: [0.10, 0.25, 0.92, 1.0],
+        });
+
+        let ov_frame = render_scene(&scene, None, &cfg)?;
+        let tint_px = px_at(&ov_frame, [10.0, 10.0, 20.2]).ok_or(ViewError::EmptyScene)?;
+        let opaque_px = px_at(&ov_frame, [29.0, 29.0, 25.0]).ok_or(ViewError::EmptyScene)?;
+        let occluded_px = px_at(&ov_frame, [29.0, 10.0, 20.0]).ok_or(ViewError::EmptyScene)?;
+        let base_occluded = px_at(&base_frame, [29.0, 10.0, 20.0]).ok_or(ViewError::EmptyScene)?;
+
+        assert!(
+            tint_px[0] > base_tint_px[0].saturating_add(15) && tint_px[0] > tint_px[2],
+            "expected translucent red tint over top face (base={base_tint_px:?}, got={tint_px:?})"
+        );
+        assert!(
+            opaque_px[1] > opaque_px[0].saturating_add(30)
+                && opaque_px[1] > opaque_px[2].saturating_add(20),
+            "expected opaque green overlay mesh in front of body, got {opaque_px:?}"
+        );
+        assert_eq!(
+            occluded_px, base_occluded,
+            "expected occluded overlay mesh behind solid body to fail depth test"
+        );
         Ok(())
     }
 }

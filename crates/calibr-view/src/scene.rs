@@ -332,6 +332,19 @@ pub struct OverlayLine3d {
     pub color: [f32; 4],
 }
 
+/// Shaded 3D world-space overlay triangle mesh for FEA glyphs and translucent face tints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayMesh3d {
+    /// World-space vertex positions in mm.
+    pub positions: Vec<[f64; 3]>,
+    /// Per-vertex surface normals.
+    pub normals: Vec<[f32; 3]>,
+    /// Triangle index triples into `positions` and `normals`.
+    pub indices: Vec<[u32; 3]>,
+    /// Normalized sRGB RGBA color (`alpha >= 0.99` opaque, `< 0.99` translucent).
+    pub color: [f32; 4],
+}
+
 /// Scalar field legend metadata for FEA stress or displacement contour plots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScalarColorbar {
@@ -722,6 +735,8 @@ pub struct CadScene {
     pub drawing_sheet: Option<DrawingSheetRender>,
     /// Optional 3D world-space overlay line segments (sketch, measure, load arrows, supports).
     pub overlays: Vec<OverlayLine3d>,
+    /// Optional 3D shaded overlay triangle meshes (solid FEA glyphs and translucent face tints).
+    pub overlay_meshes: Vec<OverlayMesh3d>,
 }
 
 impl Default for CadScene {
@@ -757,6 +772,7 @@ impl CadScene {
             fea_post: FeaPostConfig::default(),
             drawing_sheet: None,
             overlays: Vec::new(),
+            overlay_meshes: Vec::new(),
         }
     }
 

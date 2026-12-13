@@ -29,14 +29,14 @@ pub use gizmo::{GizmoHandle, GizmoKind, gizmo_handles_to_overlay_lines, pick_giz
 #[cfg(feature = "wgpu")]
 pub use gpu::{
     CAD_WGSL_SHADER, ComputeTilePlan, DynamicVertexBuffer, GpuBvhNode, GpuBvhTri, GpuEdgeVertex,
-    GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d, GpuPtCameraUniform, GpuPtMaterial,
-    GpuSectionCapVertex, GpuVertex, GpuViewport, HIDDEN_EDGE_WGSL_SHADER, MAX_UNIFORM_BODIES,
-    MAX_UNIFORM_SELECTED_FACES, OVERLAY_WGSL_SHADER, PATHTRACE_COMPUTE_WGSL_SHADER,
-    SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER, WgpuPathTracer,
-    WgpuViewportPipeline, adapter_supports_compute_pathtrace, adapter_supports_storage_in_fragment,
-    build_gpu_bvh, build_scene_overlays_gpu, build_scene_overlays_gpu_with_rte,
-    cad_wgsl_shader_for_limits, next_dynamic_capacity, normalize_sample_count,
-    partition_visible_bodies, plan_tdr_safe_tiles,
+    GpuOverlayLine3d, GpuOverlayMeshVertex3d, GpuOverlayVertex2d, GpuOverlayVertex3d,
+    GpuPtCameraUniform, GpuPtMaterial, GpuSectionCapVertex, GpuVertex, GpuViewport,
+    HIDDEN_EDGE_WGSL_SHADER, MAX_UNIFORM_BODIES, MAX_UNIFORM_SELECTED_FACES, OVERLAY_WGSL_SHADER,
+    PATHTRACE_COMPUTE_WGSL_SHADER, SECTION_CAP_WGSL_SHADER, SHADOW_WGSL_SHADER, SSAO_WGSL_SHADER,
+    WgpuPathTracer, WgpuViewportPipeline, adapter_supports_compute_pathtrace,
+    adapter_supports_storage_in_fragment, build_gpu_bvh, build_scene_overlays_gpu,
+    build_scene_overlays_gpu_with_rte, cad_wgsl_shader_for_limits, next_dynamic_capacity,
+    normalize_sample_count, partition_visible_bodies, plan_tdr_safe_tiles,
 };
 pub use measure::{
     MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
@@ -56,8 +56,8 @@ pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
     CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
     DrawingTitleBlock, DrawingViewRender, FeaPlotMode, FeaPostConfig, HoverState, OverlayLine3d,
-    ScalarColorbar, SceneBody, SelectionState, ShadingMode, colormap_fos, next_geometry_revision,
-    scalar_colorbar_rect,
+    OverlayMesh3d, ScalarColorbar, SceneBody, SelectionState, ShadingMode, colormap_fos,
+    next_geometry_revision, scalar_colorbar_rect,
 };
 pub use section::{
     ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,

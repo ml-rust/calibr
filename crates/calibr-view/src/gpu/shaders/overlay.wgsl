@@ -100,3 +100,46 @@ fn fs_overlay(in: OverlayOut) -> @location(0) vec4<f32> {
     }
     return in.color;
 }
+
+struct OverlayMesh3dIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+struct OverlayMesh3dOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_overlay_mesh_3d(in: OverlayMesh3dIn) -> OverlayMesh3dOut {
+    var out: OverlayMesh3dOut;
+    out.clip_pos = frame.view_proj * vec4<f32>(in.position, 1.0);
+    out.normal = in.normal;
+    out.color = in.color;
+    return out;
+}
+
+@fragment
+fn fs_overlay_mesh_3d(in: OverlayMesh3dOut) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    let key_dir = normalize(frame.light_dir_ambient.xyz);
+    let fill_dir = normalize(vec3<f32>(-0.60, 0.50, 0.35));
+    let rim_dir = normalize(vec3<f32>(-0.20, 0.80, 0.40));
+    let v_dir = normalize(vec3<f32>(0.35, -0.35, 0.87));
+    if (dot(n, v_dir) < 0.0) {
+        n = -n;
+    }
+    let hemi = 0.5 + 0.5 * n.z;
+    let amb = 0.28 * (0.60 + 0.40 * hemi);
+    let ndotl_key = max(dot(n, key_dir), 0.0);
+    let ndotl_fill = max(dot(n, fill_dir), 0.0);
+    let ndotl_rim = max(dot(n, rim_dir), 0.0);
+    let h_vec = normalize(key_dir + v_dir);
+    let spec = pow(max(dot(n, h_vec), 0.0), 32.0) * 0.22 * ndotl_key;
+    let shade = amb + 0.72 * ndotl_key + 0.26 * ndotl_fill + 0.18 * ndotl_rim;
+    let lit = clamp(in.color.rgb * shade + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(lit, in.color.a);
+}

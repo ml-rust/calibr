@@ -602,6 +602,7 @@ impl StudioState {
         self.focused_semantic_id = None;
         self.scene.scalar_legend = None;
         self.scene.drawing_sheet = None;
+        self.scene.overlay_meshes.clear();
         self.overlay_3d_lines.clear();
 
         let title = match mode {
@@ -674,6 +675,7 @@ impl StudioState {
         self.active_sketch = None;
         self.scene.scalar_legend = None;
         self.scene.drawing_sheet = None;
+        self.scene.overlay_meshes.clear();
         self.overlay_3d_lines.clear();
         self.active_config_id = None;
         self.configs = vec!["Default".to_string()];

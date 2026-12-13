@@ -325,8 +325,10 @@ impl StudioState {
         }
         if prev_workspace == WorkspaceMode::Sim || had_sim_setup {
             self.overlay_3d_lines.clear();
+            self.scene.overlay_meshes.clear();
             self.sim_mesh_wireframe_lines.clear();
             self.colored_callouts.clear();
+            self.bump_scene_revision();
             self.bump_sketch_revision();
         }
     }

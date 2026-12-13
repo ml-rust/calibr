@@ -23,10 +23,11 @@ use crate::uniforms::{
 #[cfg(test)]
 use super::types::build_overlay_2d_geometry;
 use super::types::{
-    EDGE_VERTEX_ATTRS, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayVertex2d, GpuOverlayVertex3d,
-    GpuSectionCapVertex, GpuVertex, OVERLAY_2D_VERTEX_ATTRS, OVERLAY_3D_VERTEX_ATTRS,
-    SECTION_CAP_VERTEX_ATTRS, SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry_scaled,
-    build_section_cap_geometry, sanitize_dpi_scale,
+    EDGE_VERTEX_ATTRS, GpuEdgeVertex, GpuOverlayLine3d, GpuOverlayMeshVertex3d, GpuOverlayVertex2d,
+    GpuOverlayVertex3d, GpuSectionCapVertex, GpuVertex, OVERLAY_2D_VERTEX_ATTRS,
+    OVERLAY_3D_VERTEX_ATTRS, OVERLAY_MESH_3D_VERTEX_ATTRS, SECTION_CAP_VERTEX_ATTRS,
+    SURFACE_VERTEX_ATTRS, build_overlay_2d_geometry_scaled, build_section_cap_geometry,
+    sanitize_dpi_scale,
 };
 
 /// Main CAD surface, sharp B-Rep crease edge, and infinite metric grid WGSL shader source.
@@ -231,15 +232,14 @@ impl DynamicVertexBuffer {
         self.buffer.as_ref()
     }
 
-    /// Uploads `data` into the persistent vertex buffer, reallocating only when
-    /// `self.capacity_bytes < data.len()` (rounded up to 4-byte copy alignment).
-    ///
-    /// Returns `None` when `data` is empty.
-    pub fn upload(
+    /// Uploads `data` into a persistent buffer with explicit `usage`, reallocating only when
+    /// `self.capacity_bytes < data.len()`.
+    pub fn upload_with_usage(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         label: &str,
+        usage: wgpu::BufferUsages,
         data: &[u8],
     ) -> Option<&wgpu::Buffer> {
         if data.is_empty() {
@@ -251,7 +251,7 @@ impl DynamicVertexBuffer {
             self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: next_cap,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
             self.capacity_bytes = next_cap;
@@ -267,6 +267,20 @@ impl DynamicVertexBuffer {
             }
         }
         self.buffer.as_ref()
+    }
+
+    /// Uploads `data` into the persistent vertex buffer, reallocating only when
+    /// `self.capacity_bytes < data.len()` (rounded up to 4-byte copy alignment).
+    ///
+    /// Returns `None` when `data` is empty.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        data: &[u8],
+    ) -> Option<&wgpu::Buffer> {
+        self.upload_with_usage(device, queue, label, wgpu::BufferUsages::VERTEX, data)
     }
 }
 
@@ -503,6 +517,10 @@ pub struct WgpuViewportPipeline {
     pub ssao_pipeline: wgpu::RenderPipeline,
     /// 3D RTE overlay line pipeline (`vs_overlay_3d` / `fs_overlay`).
     pub overlay_3d_pipeline: wgpu::RenderPipeline,
+    /// Opaque 3D RTE shaded overlay mesh pipeline (`vs_overlay_mesh_3d` / `fs_overlay_mesh_3d`).
+    pub overlay_mesh_opaque_pipeline: wgpu::RenderPipeline,
+    /// Translucent 3D RTE shaded overlay mesh pipeline (`depth_write_enabled: false`, alpha blending).
+    pub overlay_mesh_translucent_pipeline: wgpu::RenderPipeline,
     /// 2D pixel-space HUD quad and colorbar pipeline (`vs_overlay_2d` / `fs_overlay`).
     pub overlay_2d_quad_pipeline: wgpu::RenderPipeline,
     /// 2D pixel-space HUD line pipeline (`vs_overlay_2d` / `fs_overlay`).
@@ -545,6 +563,10 @@ pub struct WgpuViewportPipeline {
     cap_tri_vbo: DynamicVertexBuffer,
     cap_outline_vbo: DynamicVertexBuffer,
     overlay_3d_vbo: DynamicVertexBuffer,
+    overlay_mesh_opaque_vbo: DynamicVertexBuffer,
+    overlay_mesh_opaque_ibo: DynamicVertexBuffer,
+    overlay_mesh_translucent_vbo: DynamicVertexBuffer,
+    overlay_mesh_translucent_ibo: DynamicVertexBuffer,
     hud_quad_vbo: DynamicVertexBuffer,
     hud_line_vbo: DynamicVertexBuffer,
     dpi_scale: f32,
@@ -871,6 +893,32 @@ impl WgpuViewportPipeline {
             samples,
             &alpha_target,
         );
+        let overlay_mesh_opaque_pipeline = build_pipeline(
+            device,
+            "calibr_cad_overlay_mesh_opaque_pipeline",
+            &overlay_pipeline_layout,
+            &overlay_shader,
+            "vs_overlay_mesh_3d",
+            "fs_overlay_mesh_3d",
+            &[Some(Self::overlay_mesh_3d_vertex_layout())],
+            wgpu::PrimitiveTopology::TriangleList,
+            Some((depth_format, true, wgpu::CompareFunction::LessEqual)),
+            samples,
+            &alpha_target,
+        );
+        let overlay_mesh_translucent_pipeline = build_pipeline(
+            device,
+            "calibr_cad_overlay_mesh_translucent_pipeline",
+            &overlay_pipeline_layout,
+            &overlay_shader,
+            "vs_overlay_mesh_3d",
+            "fs_overlay_mesh_3d",
+            &[Some(Self::overlay_mesh_3d_vertex_layout())],
+            wgpu::PrimitiveTopology::TriangleList,
+            Some((depth_format, false, wgpu::CompareFunction::LessEqual)),
+            samples,
+            &alpha_target,
+        );
         let overlay_2d_quad_pipeline = build_pipeline(
             device,
             "calibr_cad_overlay_2d_quad_pipeline",
@@ -1013,6 +1061,8 @@ impl WgpuViewportPipeline {
             section_outline_pipeline,
             ssao_pipeline,
             overlay_3d_pipeline,
+            overlay_mesh_opaque_pipeline,
+            overlay_mesh_translucent_pipeline,
             overlay_2d_quad_pipeline,
             overlay_2d_line_pipeline,
             uniform_buffer,
@@ -1045,6 +1095,10 @@ impl WgpuViewportPipeline {
             cap_tri_vbo: DynamicVertexBuffer::new(),
             cap_outline_vbo: DynamicVertexBuffer::new(),
             overlay_3d_vbo: DynamicVertexBuffer::new(),
+            overlay_mesh_opaque_vbo: DynamicVertexBuffer::new(),
+            overlay_mesh_opaque_ibo: DynamicVertexBuffer::new(),
+            overlay_mesh_translucent_vbo: DynamicVertexBuffer::new(),
+            overlay_mesh_translucent_ibo: DynamicVertexBuffer::new(),
             hud_quad_vbo: DynamicVertexBuffer::new(),
             hud_line_vbo: DynamicVertexBuffer::new(),
             dpi_scale: 1.0,
@@ -1125,6 +1179,16 @@ impl WgpuViewportPipeline {
             array_stride: std::mem::size_of::<GpuOverlayVertex3d>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &OVERLAY_3D_VERTEX_ATTRS,
+        }
+    }
+
+    /// Returns the vertex buffer layout matching [`GpuOverlayMeshVertex3d`] (`40`-byte stride).
+    #[inline]
+    pub const fn overlay_mesh_3d_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuOverlayMeshVertex3d>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &OVERLAY_MESH_3D_VERTEX_ATTRS,
         }
     }
 
@@ -1518,6 +1582,90 @@ impl WgpuViewportPipeline {
             u32::try_from(verts.len()).unwrap_or(0)
         };
 
+        // Upload shaded 3D overlay triangle meshes partitioned into opaque and translucent batches.
+        let (opaque_mesh_idx_count, translucent_mesh_idx_count) = if scene.overlay_meshes.is_empty()
+        {
+            (0, 0)
+        } else {
+            let mut opq_v: Vec<GpuOverlayMeshVertex3d> = Vec::new();
+            let mut opq_i: Vec<u32> = Vec::new();
+            let mut trn_v: Vec<GpuOverlayMeshVertex3d> = Vec::new();
+            let mut trn_i: Vec<u32> = Vec::new();
+            for mesh in &scene.overlay_meshes {
+                let n_len = mesh.positions.len().min(mesh.normals.len());
+                if n_len == 0 || mesh.indices.is_empty() {
+                    continue;
+                }
+                let is_translucent = mesh.color[3] < 0.99;
+                let (verts, idxs) = if is_translucent {
+                    (&mut trn_v, &mut trn_i)
+                } else {
+                    (&mut opq_v, &mut opq_i)
+                };
+                let Ok(base) = u32::try_from(verts.len()) else {
+                    continue;
+                };
+                for (p, n) in mesh.positions[..n_len]
+                    .iter()
+                    .zip(mesh.normals[..n_len].iter())
+                {
+                    verts.push(GpuOverlayMeshVertex3d {
+                        position: [
+                            (p[0] - self.rte_origin[0]) as f32,
+                            (p[1] - self.rte_origin[1]) as f32,
+                            (p[2] - self.rte_origin[2]) as f32,
+                        ],
+                        normal: *n,
+                        color: mesh.color,
+                    });
+                }
+                for &[a, b, c] in &mesh.indices {
+                    if (a as usize) < n_len && (b as usize) < n_len && (c as usize) < n_len {
+                        idxs.push(base + a);
+                        idxs.push(base + b);
+                        idxs.push(base + c);
+                    }
+                }
+            }
+            let opq_count = if opq_i.is_empty() {
+                0
+            } else {
+                self.overlay_mesh_opaque_vbo.upload(
+                    device,
+                    queue,
+                    "calibr_overlay_mesh_opaque_vbo",
+                    bytemuck::cast_slice(&opq_v),
+                );
+                self.overlay_mesh_opaque_ibo.upload_with_usage(
+                    device,
+                    queue,
+                    "calibr_overlay_mesh_opaque_ibo",
+                    wgpu::BufferUsages::INDEX,
+                    bytemuck::cast_slice(&opq_i),
+                );
+                u32::try_from(opq_i.len()).unwrap_or(0)
+            };
+            let trn_count = if trn_i.is_empty() {
+                0
+            } else {
+                self.overlay_mesh_translucent_vbo.upload(
+                    device,
+                    queue,
+                    "calibr_overlay_mesh_translucent_vbo",
+                    bytemuck::cast_slice(&trn_v),
+                );
+                self.overlay_mesh_translucent_ibo.upload_with_usage(
+                    device,
+                    queue,
+                    "calibr_overlay_mesh_translucent_ibo",
+                    wgpu::BufferUsages::INDEX,
+                    bytemuck::cast_slice(&trn_i),
+                );
+                u32::try_from(trn_i.len()).unwrap_or(0)
+            };
+            (opq_count, trn_count)
+        };
+
         // Upload 2D HUD scalar colorbar legend and overlay primitive buffers.
         let (hud_quads, hud_lines) =
             build_overlay_2d_geometry_scaled(scene, overlay, width, height, theme, self.dpi_scale);
@@ -1734,6 +1882,32 @@ impl WgpuViewportPipeline {
             if scene.show_grid {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.draw(0..3, 0..1);
+            }
+
+            // 1f-bis. Shaded 3D overlay meshes (opaque glyphs first, then translucent face tints).
+            if opaque_mesh_idx_count > 0
+                && let (Some(vbo), Some(ibo)) = (
+                    self.overlay_mesh_opaque_vbo.buffer(),
+                    self.overlay_mesh_opaque_ibo.buffer(),
+                )
+            {
+                pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                pass.set_pipeline(&self.overlay_mesh_opaque_pipeline);
+                pass.set_vertex_buffer(0, vbo.slice(..));
+                pass.set_index_buffer(ibo.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..opaque_mesh_idx_count, 0, 0..1);
+            }
+            if translucent_mesh_idx_count > 0
+                && let (Some(vbo), Some(ibo)) = (
+                    self.overlay_mesh_translucent_vbo.buffer(),
+                    self.overlay_mesh_translucent_ibo.buffer(),
+                )
+            {
+                pass.set_bind_group(0, &self.overlay_bind_group, &[]);
+                pass.set_pipeline(&self.overlay_mesh_translucent_pipeline);
+                pass.set_vertex_buffer(0, vbo.slice(..));
+                pass.set_index_buffer(ibo.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..translucent_mesh_idx_count, 0, 0..1);
             }
 
             // 1g. 3D overlay lines (sketch/measure/load arrows).

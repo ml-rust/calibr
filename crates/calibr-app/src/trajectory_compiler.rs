@@ -675,10 +675,15 @@ pub fn compile_trajectory(
 
         #[cfg(feature = "video-export")]
         if let Some((ref mut recorder, _)) = video_state {
-            let hold_ticks = sched.total_ticks.saturating_sub(spent_ticks);
-            let hold_i64 = i64::try_from(hold_ticks)
-                .map_err(|_| format!("hold frame ticks {hold_ticks} overflows i64"))?;
-            recorder.write_rgba_frame_ticks(rgba, hold_i64, false)?;
+            let mut rem_hold = sched.total_ticks.saturating_sub(spent_ticks);
+            const MAX_HOLD_CHUNK_TICKS: u64 = 30_000;
+            while rem_hold > 0 {
+                let chunk = rem_hold.min(MAX_HOLD_CHUNK_TICKS);
+                let hold_i64 = i64::try_from(chunk)
+                    .map_err(|_| format!("hold frame ticks {chunk} overflows i64"))?;
+                recorder.write_rgba_frame_ticks(rgba, hold_i64, false)?;
+                rem_hold -= chunk;
+            }
         }
 
         let mut measured_ssim = None;
@@ -1275,11 +1280,16 @@ where
         metrics = compute_layout(state, logical_w, logical_h);
         state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
         let _ = renderer.render_frame(state, false, None)?;
+        let triad_hold_ms = if offset_mm.is_some_and(|o| o.abs() > 1e-6) {
+            450
+        } else {
+            750
+        };
         emit_hold_frames(
             renderer,
             state,
             cur_ptr,
-            350,
+            triad_hold_ms,
             sched.frame_ticks,
             &mut remaining,
             &mut spent_ticks,
@@ -1309,7 +1319,7 @@ where
                 &mut spent_ticks,
                 off_pos,
                 300,
-                150,
+                180,
                 |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
             )?;
         }
@@ -1321,7 +1331,7 @@ where
             renderer,
             state,
             cur_ptr,
-            350,
+            400,
             sched.frame_ticks,
             &mut remaining,
             &mut spent_ticks,
@@ -1344,10 +1354,30 @@ where
             &mut remaining,
             &mut spent_ticks,
             plane_pos,
-            300,
-            200,
+            400,
+            0,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
+        emit_hold_frames(
+            renderer,
+            state,
+            Some(plane_pos),
+            240,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        let click_ticks = 600_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            plane_pos,
+            click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
     }
 
     Ok(DragChoreographyOutcome {
@@ -1398,7 +1428,7 @@ where
             &mut spent_ticks,
             collector_pos,
             350,
-            180,
+            220,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
     }
@@ -1409,7 +1439,7 @@ where
         renderer,
         state,
         cur_ptr,
-        250,
+        400,
         sched.frame_ticks,
         &mut remaining,
         &mut spent_ticks,
@@ -1417,7 +1447,16 @@ where
     )?;
 
     if let Some((world_pt, _)) = face_anchor_and_normal(&state.scene, face_set)
-        && let Some(face_pos) = project_world_to_physical(state, &metrics, scale, world_pt)
+        && let Some(face_pos) = renderer
+            .element_rect_physical("viewport.surface")
+            .and_then(|[vx, vy, vw, vh]| {
+                let lw = (vw / scale.max(0.5)).round().max(1.0) as u32;
+                let lh = (vh / scale.max(0.5)).round().max(1.0) as u32;
+                let proj = state.scene.camera.project_point(world_pt, lw, lh)?;
+                (proj[0].is_finite() && proj[1].is_finite())
+                    .then_some([vx + proj[0] * scale, vy + proj[1] * scale])
+            })
+            .or_else(|| project_world_to_physical(state, &metrics, scale, world_pt))
     {
         glide_and_click_pos(
             renderer,
@@ -1429,24 +1468,35 @@ where
             &mut remaining,
             &mut spent_ticks,
             face_pos,
-            350,
+            400,
             0,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
-        let vx = (face_pos[0] / scale.max(0.5)) - metrics.viewport_rect[0] as f32;
-        let vy = (face_pos[1] / scale.max(0.5)) - metrics.viewport_rect[1] as f32;
+        let [vp_x, vp_y] = renderer
+            .element_rect_physical("viewport.surface")
+            .map_or_else(
+                || {
+                    [
+                        metrics.viewport_rect[0] as f32,
+                        metrics.viewport_rect[1] as f32,
+                    ]
+                },
+                |[vx, vy, _, _]| [vx / scale.max(0.5), vy / scale.max(0.5)],
+            );
+        let vx = (face_pos[0] / scale.max(0.5)) - vp_x;
+        let vy = (face_pos[1] / scale.max(0.5)) - vp_y;
         state.hover_at(f64::from(vx), f64::from(vy));
         emit_hold_frames(
             renderer,
             state,
             Some(face_pos),
-            250,
+            350,
             sched.frame_ticks,
             &mut remaining,
             &mut spent_ticks,
             |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
         )?;
-        let click_ticks = 200_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let click_ticks = 650_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
         let c = emit_click_frames(
             renderer,
             state,
@@ -3511,6 +3561,65 @@ mod tests {
             face_anchor_and_normal(&sim_state.scene, "X-min").ok_or("missing X-min anchor")?;
         let sim_vp = compute_layout(&sim_state, 1280, 720);
         assert!(project_world_to_physical(&sim_state, &sim_vp, 1.0, x_min_world).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn sim_face_pick_projects_onto_visible_face_in_mounting_bracket_tutorial()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let traj_path =
+            repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
+        let raw = fs::read_to_string(&traj_path)?;
+        let traj = Trajectory::from_json_str(&raw)?;
+        let mut state = StudioState::blank();
+        let logical_w = 1280u32;
+        let logical_h = 720u32;
+        let scale = 2.0f32;
+        for step in traj.steps.iter().take(24) {
+            state
+                .dispatch_action(&step.action)
+                .map_err(|e| format!("step `{}` failed: {e}", step.title))?;
+            if let Some(cam) = &step.camera {
+                apply_trajectory_camera(&mut state, cam)?;
+            }
+        }
+        let metrics = compute_layout(&state, logical_w, logical_h);
+        state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+        let renderer = PersistentStudioRenderer::new(&state, logical_w, logical_h, scale)?;
+        let dom_vp = renderer
+            .element_rect_physical("viewport.surface")
+            .ok_or("missing viewport.surface DOM rect")?;
+        let (xmin_pt, _) =
+            face_anchor_and_normal(&state.scene, "X-min").ok_or("missing X-min anchor")?;
+        let (xmax_pt, _) =
+            face_anchor_and_normal(&state.scene, "X-max").ok_or("missing X-max anchor")?;
+        let xmin_px = project_world_to_physical(&state, &metrics, scale, xmin_pt)
+            .ok_or("X-min did not project")?;
+        let xmax_px = project_world_to_physical(&state, &metrics, scale, xmax_pt)
+            .ok_or("X-max did not project")?;
+        for (name, px) in [("X-min", xmin_px), ("X-max", xmax_px)] {
+            assert!(
+                px[0] > dom_vp[0]
+                    && px[0] < dom_vp[0] + dom_vp[2]
+                    && px[1] > dom_vp[1]
+                    && px[1] < dom_vp[1] + dom_vp[3],
+                "{name} projected {px:?} outside viewport.surface {dom_vp:?}"
+            );
+        }
+        let vx = f64::from((xmin_px[0] - dom_vp[0]) / scale);
+        let vy = f64::from((xmin_px[1] - dom_vp[1]) / scale);
+        state.hover_at(vx, vy);
+        assert!(
+            state.scene.hover.face_id.is_some(),
+            "projected X-min pixel {xmin_px:?} must hit actual rendered face via hover_at"
+        );
+        let x_vx = f64::from((xmax_px[0] - dom_vp[0]) / scale);
+        let x_vy = f64::from((xmax_px[1] - dom_vp[1]) / scale);
+        state.hover_at(x_vx, x_vy);
+        assert!(
+            state.scene.hover.body_id.is_some(),
+            "projected X-max pixel {xmax_px:?} must land on rendered body"
+        );
         Ok(())
     }
 }

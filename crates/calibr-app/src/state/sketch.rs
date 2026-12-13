@@ -9,7 +9,7 @@ use calibr::sketch::{
     fillet_corner, fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d,
     solve_sketch, trim_segment,
 };
-use calibr::view::{CadScene, OrbitCamera, PickEntity, StandardView};
+use calibr::view::{CadScene, OrbitCamera, PickEntity, ProjectionMode, StandardView};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::SketchPointRef;
 use calibr_axp::StudioAction;
@@ -1091,6 +1091,8 @@ impl StudioState {
             self.frame_blank_sketch_camera();
         } else {
             self.snap_view(view);
+            self.scene.camera.projection = ProjectionMode::Orthographic;
+            self.bump_scene_revision();
         }
         self.refresh_sketch_dof();
         let msg = if offset.abs() > 1e-9 {

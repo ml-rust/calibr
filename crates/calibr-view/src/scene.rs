@@ -1274,12 +1274,12 @@ fn tri_corner_normal(mesh: &TessellatedMesh, tri_idx: usize, vert_idx: usize) ->
 
 /// Computes the docked screen-space `[x0, y0, x1, y1]` card rectangle for a [`ScalarColorbar`].
 ///
-/// Offsets `y0` downward (`138.0 * scale` with ViewCube, `84.0 * scale` without) so top-right
-/// load callouts stay clear, clamping safely above the viewport bottom edge.
+/// Docks on the left viewport edge (`x0 = 16.0 * scale, y0 = 16.0 * scale`) clear of top-right
+/// ViewCube, right-side FEA load callouts, and the bottom-left coordinate axes triad.
 #[must_use]
 pub fn scalar_colorbar_rect(
     has_safety_factor: bool,
-    has_viewcube: bool,
+    _has_viewcube: bool,
     viewport_w: f32,
     viewport_h: f32,
     scale: f32,
@@ -1298,13 +1298,14 @@ pub fn scalar_colorbar_rect(
     } else {
         254.0_f32
     }) * s;
-    let x0 = (viewport_w - card_w - 14.0 * s).max(10.0 * s);
-    let base_y0 = if has_viewcube { 138.0 } else { 84.0 } * s;
-    let max_y0 = (viewport_h - card_h - 14.0 * s).max(48.0 * s);
-    let y0 = base_y0.min(max_y0);
-    let x1 = x0 + card_w;
+    let x0 = 16.0_f32 * s;
+    let base_y0 = 16.0_f32 * s;
+    let triad_clearance = (viewport_h - card_h - 104.0 * s).max(16.0 * s);
+    let max_y0 = (viewport_h - card_h - 14.0 * s).max(14.0 * s);
+    let y0 = base_y0.min(triad_clearance).min(max_y0);
+    let x1 = (x0 + card_w).min(viewport_w - 14.0 * s);
     let y1 = (y0 + card_h).min(viewport_h - 14.0 * s);
-    if y1 - y0 < 150.0 * s {
+    if x1 - x0 < 120.0 * s || y1 - y0 < 150.0 * s {
         return None;
     }
     Some([x0, y0, x1, y1])
@@ -1636,20 +1637,22 @@ mod tests {
     }
 
     #[test]
-    fn scalar_colorbar_rect_offsets_downward_and_clamps_above_bottom_edge() {
+    fn scalar_colorbar_rect_docks_left_and_clears_triad_and_bottom_edge() {
         let with_vc = scalar_colorbar_rect(true, true, 1280.0, 720.0, 1.0);
         let without_vc = scalar_colorbar_rect(true, false, 1280.0, 720.0, 1.0);
-        assert_eq!(with_vc.map(|r| r[1]), Some(138.0));
-        assert_eq!(without_vc.map(|r| r[1]), Some(84.0));
+        assert_eq!(with_vc, Some([16.0, 16.0, 200.0, 302.0]));
+        assert_eq!(without_vc, Some([16.0, 16.0, 200.0, 302.0]));
 
-        // 2x DPI scaling preserves logical offset and clamps above bottom margin on short heights.
+        // 2x DPI scaling preserves logical top-left dock clear of right-side load callouts and ViewCube.
         let hidpi = scalar_colorbar_rect(false, true, 2560.0, 1440.0, 2.0);
-        assert_eq!(hidpi.map(|r| r[1]), Some(276.0));
+        assert_eq!(hidpi, Some([32.0, 32.0, 400.0, 540.0]));
 
         let short = scalar_colorbar_rect(true, true, 800.0, 360.0, 1.0);
         assert!(short.is_some());
-        if let Some([_, y0, _, y1]) = short {
-            assert!(y0 < 138.0);
+        if let Some([x0, y0, x1, y1]) = short {
+            assert_eq!(x0, 16.0);
+            assert!(x1 <= 200.0 + 1e-4);
+            assert!(y0 <= 16.0 + 1e-4);
             assert!(y1 <= 360.0 - 14.0 + 1e-4);
         }
     }

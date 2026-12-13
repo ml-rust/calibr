@@ -405,14 +405,45 @@ impl CommandHistory {
 
 static SESSION_STORE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Removes the backing session cache `.redb` file when all [`StudioState`] clones drop.
+#[derive(Debug)]
+pub struct SessionCacheFileGuard {
+    path: PathBuf,
+}
+
+impl SessionCacheFileGuard {
+    /// Returns the filesystem path of the managed temporary cache file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SessionCacheFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Opens a fresh session-scoped `redb`-backed [`ModelStore`] in the OS temp directory
 /// for incremental DAG wave checkpoint caching during parametric evaluation and undo/redo.
 #[must_use]
 pub fn open_session_model_store() -> Option<Arc<ModelStore>> {
+    open_session_model_store_guarded().map(|(store, _guard)| {
+        std::mem::forget(_guard);
+        store
+    })
+}
+
+/// Opens a fresh session-scoped [`ModelStore`] paired with a [`SessionCacheFileGuard`] that
+/// removes the temporary `.redb` file on drop.
+#[must_use]
+pub fn open_session_model_store_guarded() -> Option<(Arc<ModelStore>, Arc<SessionCacheFileGuard>)> {
     let seq = SESSION_STORE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let path = std::env::temp_dir().join(format!("calibr-studio-cache-{pid}-{seq}.redb"));
-    ModelStore::open(&path).ok().map(Arc::new)
+    let store = ModelStore::open(&path).ok().map(Arc::new)?;
+    Some((store, Arc::new(SessionCacheFileGuard { path })))
 }
 
 /// Constructs a valid empty `.calibr` [`CstDocument`] in millimetres with no features, bodies,
@@ -2058,6 +2089,28 @@ mod tests {
         assert_eq!(tiny.undo()?.as_deref(), Some("Oversize #2"));
         assert_eq!(tiny.doc.content_hash(), doc2.content_hash());
         assert!(!tiny.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn session_cache_file_guard_deletes_temp_redb_on_drop() -> Result<(), AppError> {
+        let mut state = crate::state::StudioState::blank();
+        state.open_sample("mounting-bracket")?;
+        let _ = state.evaluate_and_sync_scene()?;
+        let guard = state
+            .cache_store_guard
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing session cache guard".to_owned()))?;
+        let cache_path = guard.path().to_path_buf();
+        assert!(
+            cache_path.exists(),
+            "expected active cache file at {cache_path:?}"
+        );
+        drop(state);
+        assert!(
+            !cache_path.exists(),
+            "temporary cache file {cache_path:?} leaked after StudioState drop"
+        );
         Ok(())
     }
 }

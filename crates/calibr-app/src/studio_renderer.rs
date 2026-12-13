@@ -1738,6 +1738,18 @@ mod tests {
         let mut sim_state = StudioState::default();
         sim_state.set_workspace(WorkspaceMode::Sim);
         sim_state.open_sim_setup_inspector();
+        sim_state
+            .sim_set_fixed_support(Some("X-min"), None)
+            .map_err(|e| format!("sim_set_fixed_support failed: {e}"))?;
+        sim_state
+            .sim_set_load(Some([0.0, 0.0, -1000.0]), Some("X-max"), None)
+            .map_err(|e| format!("sim_set_load failed: {e}"))?;
+        sim_state
+            .sim_generate_mesh()
+            .map_err(|e| format!("sim_generate_mesh failed: {e}"))?;
+        sim_state
+            .run_live_fea()
+            .map_err(|e| format!("run_live_fea failed: {e}"))?;
         let sim_renderer = PersistentStudioRenderer::new(&sim_state, 2560, 1440, 2.0)?;
         assert!(
             sim_renderer
@@ -1745,12 +1757,17 @@ mod tests {
                 .is_some(),
             "missing PopoverSelect sim.study_kind"
         );
-        for id in ["sim.mesh", "sim.run_study"] {
+        for id in [
+            "sim.mesh",
+            "sim.run_study",
+            "sim.plot.displacement",
+            "sim.reactions_f",
+        ] {
             let rect = sim_renderer
                 .element_rect_physical(id)
                 .ok_or_else(|| format!("missing '{id}' at 2560x1440@2.0x"))?;
             assert!(
-                rect[1] >= 0.0 && rect[1] + rect[3] <= 1440.0,
+                rect[1] >= 0.0 && rect[1] + rect[3] <= 1440.0 - 56.0,
                 "'{id}' clipped vertically at 2560x1440@2.0x: {rect:?}"
             );
         }

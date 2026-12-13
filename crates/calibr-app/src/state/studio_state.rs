@@ -25,7 +25,7 @@ use super::{
     WorldCallout,
 };
 use crate::components::icons::CadIcon;
-use crate::document::{CommandHistory, ImportedFileResult};
+use crate::document::{CommandHistory, ImportedFileResult, SessionCacheFileGuard};
 use crate::error::AppError;
 
 /// Cached `(sketch_revision, remaining_dof)` for `build_axp_active_view_snapshot`.
@@ -161,6 +161,8 @@ pub struct StudioState {
     pub history: CommandHistory,
     /// Session-scoped `redb`-backed [`ModelStore`] used by `evaluate_document_with_store` for cached regen & undo/redo.
     pub cache_store: Option<Arc<ModelStore>>,
+    /// Drop guard that deletes the temporary session `.redb` file once the database closes.
+    pub(crate) cache_store_guard: Option<Arc<SessionCacheFileGuard>>,
     /// Most recent live parametric B-Rep [`PartEvaluation`] synchronized into `scene`.
     pub last_eval: Option<Arc<PartEvaluation>>,
     /// BLAKE3 digest of the last applied [`PartEvaluation`] (gates scene mesh & BVH rebuilds).
@@ -390,6 +392,7 @@ impl Default for StudioState {
             last_render_ms: None,
             history: CommandHistory::default(),
             cache_store: None,
+            cache_store_guard: None,
             last_eval: None,
             last_eval_digest: None,
             last_regen_ms: None,

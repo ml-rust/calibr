@@ -5,7 +5,7 @@ use std::sync::Arc;
 use calibr::model::{CstPatch, FeatureId, ModelStore, PatchOp};
 
 use super::{InspectorPanel, StudioState};
-use crate::document::{CommandHistory, open_session_model_store, upsert_param_patch};
+use crate::document::{CommandHistory, open_session_model_store_guarded, upsert_param_patch};
 use crate::error::AppError;
 
 impl StudioState {
@@ -29,8 +29,11 @@ impl StudioState {
     }
 
     pub(super) fn ensure_cache_store(&mut self) -> Option<Arc<ModelStore>> {
-        if self.cache_store.is_none() {
-            self.cache_store = open_session_model_store();
+        if self.cache_store.is_none()
+            && let Some((store, guard)) = open_session_model_store_guarded()
+        {
+            self.cache_store = Some(store);
+            self.cache_store_guard = Some(guard);
         }
         self.cache_store.as_ref().map(Arc::clone)
     }

@@ -1300,10 +1300,10 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                                 div { class: "segmented-control",
-                                    for (mode, mode_slug, mode_label) in [
-                                        (FeaPlotMode::VonMises, "von_mises", "Von Mises"),
-                                        (FeaPlotMode::Displacement, "displacement", "Displacement"),
-                                        (FeaPlotMode::FactorOfSafety, "fos", "FOS"),
+                                    for (mode, mode_slug, mode_label, mode_title) in [
+                                        (FeaPlotMode::VonMises, "von_mises", "Von Mises", "Von Mises Stress"),
+                                        (FeaPlotMode::Displacement, "displacement", "Disp.", "Displacement"),
+                                        (FeaPlotMode::FactorOfSafety, "fos", "FOS", "Factor of Safety"),
                                     ] {
                                         {
                                             let plot_id = format!("sim.plot.{mode_slug}");
@@ -1311,9 +1311,10 @@ pub fn Inspector() -> Element {
                                             let plot_id_attr = plot_id.clone();
                                             rsx! {
                                                 button {
-                                                    key: "plot-{mode_label}",
+                                                    key: "plot-{mode_slug}",
                                                     id: "{plot_id}",
                                                     "data-semantic-id": "{plot_id_attr}",
+                                                    title: "{mode_title}",
                                                     class: if sim_setup.plot_mode == mode {
                                                         "seg-btn active"
                                                     } else {
@@ -1497,9 +1498,19 @@ pub fn Inspector() -> Element {
                                 }
                             }
                             if let Some(react) = sim_setup.total_reaction_n {
-                                div { class: "inspector-card",
+                                div { class: "inspector-card sim-setup-card",
                                     if let Some(applied) = sim_setup.total_applied_load_n {
-                                        div { class: "readout-row field-stacked",
+                                        div {
+                                            id: "sim.reactions_f",
+                                            class: "readout-row",
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    "sim.reactions_f",
+                                                    evt.data(),
+                                                );
+                                            },
                                             span { class: "field-label", "ΣF (N)" }
                                             span {
                                                 class: "field-value mono",
@@ -1507,7 +1518,7 @@ pub fn Inspector() -> Element {
                                             }
                                         }
                                     }
-                                    div { class: "readout-row field-stacked",
+                                    div { class: "readout-row",
                                         span { class: "field-label", "ΣR (N)" }
                                         span {
                                             class: "field-value mono",

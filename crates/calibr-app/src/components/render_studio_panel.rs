@@ -5,7 +5,7 @@ use calibr::view::HdriEnvironment;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
-use crate::components::widgets::NumericSlider;
+use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::render_studio::RenderQualityPreset;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -109,30 +109,41 @@ fn environment_card(
     let rot_deg = view.hdri_rotation_deg.clamp(0.0, 360.0);
     let exposure = view.exposure.clamp(0.2, 3.0);
 
+    let hdri_options: Vec<SelectOption> = HDRI_PRESETS
+        .iter()
+        .map(|(label, _)| SelectOption::new(*label, *label))
+        .collect();
+    let selected_hdri = HDRI_PRESETS
+        .iter()
+        .find(|(_, env)| *env == view.hdri_env)
+        .map_or("Softbox", |(label, _)| *label)
+        .to_owned();
+
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Environment (HDRI)" }
-            div { class: "chip-row",
-                for (label, env) in HDRI_PRESETS {
-                    button {
-                        key: "rs-hdri-{label}",
-                        class: if view.hdri_env == env {
-                            "mode-chip active"
-                        } else {
-                            "mode-chip"
-                        },
-                        disabled: view.running,
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if app.render_studio.running {
-                                return;
-                            }
-                            app.scene.hdri_env = env;
-                            app.bump_scene_revision();
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "{label}"
-                    }
+            div { class: "field-row",
+                span { class: "field-label", "Preset" }
+                PopoverSelect {
+                    id: "render.hdri".to_owned(),
+                    label: String::new(),
+                    options: hdri_options,
+                    selected: selected_hdri,
+                    disabled: view.running,
+                    compact: true,
+                    preferred_width: Some(160.0),
+                    on_select: move |label: String| {
+                        let Some((_, env)) = HDRI_PRESETS.iter().find(|(l, _)| *l == label) else {
+                            return;
+                        };
+                        let mut app = state.write();
+                        if app.render_studio.running {
+                            return;
+                        }
+                        app.scene.hdri_env = *env;
+                        app.bump_scene_revision();
+                        sync_bridge(&bridge.read(), &app);
+                    },
                 }
             }
             NumericSlider {
@@ -195,13 +206,9 @@ fn environment_card(
                     }
                 },
             }
-            div { class: "chip-row",
+            div { class: "checkbox-group",
                 button {
-                    class: if view.enable_ground_plane {
-                        "mode-chip active"
-                    } else {
-                        "mode-chip"
-                    },
+                    class: "checkbox-row",
                     disabled: view.running,
                     onclick: move |_| {
                         let mut app = state.write();
@@ -214,11 +221,15 @@ fn environment_card(
                         app.bump_scene_revision();
                         sync_bridge(&bridge.read(), &app);
                     },
-                    if view.enable_ground_plane {
-                        "Ground Plane: On"
-                    } else {
-                        "Ground Plane: Off"
+                    span {
+                        class: if view.enable_ground_plane {
+                            "checkbox-box checked"
+                        } else {
+                            "checkbox-box"
+                        },
+                        if view.enable_ground_plane { "✓" }
                     }
+                    span { class: "checkbox-label", "Ground Plane" }
                 }
             }
         }
@@ -254,92 +265,134 @@ fn camera_lens_card(
         String::new()
     };
 
+    let focal_options: Vec<SelectOption> = FOCAL_PRESETS_MM
+        .iter()
+        .map(|mm| SelectOption::new(format!("{mm:.0}"), format!("{mm:.0} mm")))
+        .collect();
+    let selected_focal = FOCAL_PRESETS_MM
+        .iter()
+        .find(|&&mm| (view.focal_mm - mm).abs() < 0.5)
+        .map(|mm| format!("{mm:.0}"))
+        .unwrap_or_else(|| format!("{:.0} mm", view.focal_mm));
+    let aperture_options: Vec<SelectOption> = APERTURE_PRESETS
+        .iter()
+        .map(|(label, _)| SelectOption::new(*label, *label))
+        .collect();
+    let selected_aperture = APERTURE_PRESETS
+        .iter()
+        .find(|(_, stop)| (view.f_stop - *stop).abs() < 0.05)
+        .map_or("Pinhole", |(label, _)| *label)
+        .to_owned();
+
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Camera & Lens (35mm)" }
-            div { class: "chip-row",
-                for mm in FOCAL_PRESETS_MM {
-                    button {
-                        key: "rs-focal-{mm:.0}",
-                        class: if (view.focal_mm - mm).abs() < 0.5 {
-                            "mode-chip active"
-                        } else {
-                            "mode-chip"
-                        },
-                        disabled: view.running,
-                        onclick: move |_| {
-                            apply_lens_if_idle(state, bridge, Some(mm), None, None);
-                        },
-                        "{mm:.0}mm"
-                    }
-                }
-            }
             div { class: "field-row",
-                span { class: "field-label", "Focal (mm)" }
-                input {
-                    class: "field-input",
-                    r#type: "text",
-                    value: "{view.focal_mm:.1}",
-                    onfocus: move |_| {
-                        state.write().text_input_focused = true;
-                    },
-                    onblur: move |_| {
-                        state.write().text_input_focused = false;
-                    },
-                    oninput: move |evt: FormEvent| {
-                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                            && v.is_finite()
-                            && v > 0.0
+                span { class: "field-label", "Lens Preset" }
+                PopoverSelect {
+                    id: "render.focal_preset".to_owned(),
+                    label: String::new(),
+                    options: focal_options,
+                    selected: selected_focal,
+                    disabled: view.running,
+                    compact: true,
+                    preferred_width: Some(140.0),
+                    on_select: move |val: String| {
+                        if let Some(mm) = FOCAL_PRESETS_MM
+                            .iter()
+                            .copied()
+                            .find(|mm| format!("{mm:.0}") == val)
                         {
-                            apply_lens_if_idle(state, bridge, Some(v), None, None);
+                            apply_lens_if_idle(state, bridge, Some(mm), None, None);
                         }
                     },
                 }
             }
-            div { class: "field-label", "Aperture (DOF)" }
-            div { class: "chip-row",
-                for (label, stop) in APERTURE_PRESETS {
-                    button {
-                        key: "rs-ap-{label}",
-                        class: if (view.f_stop - stop).abs() < 0.05 {
-                            "mode-chip active"
-                        } else {
-                            "mode-chip"
-                        },
-                        disabled: view.running,
-                        onclick: move |_| {
-                            apply_lens_if_idle(state, bridge, None, Some(stop), None);
-                        },
-                        "{label}"
+            UnitExprInput {
+                id: Some("render.focal_mm".to_owned()),
+                label: "Focal".to_owned(),
+                value: format!("{:.1}", view.focal_mm),
+                unit: "mm".to_owned(),
+                disabled: view.running,
+                on_input: move |raw: String| {
+                    let v = state.read().eval_inline_length_mm(&raw);
+                    if let Ok(mm) = v
+                        && mm > 0.0
+                    {
+                        apply_lens_if_idle(state, bridge, Some(mm), None, None);
                     }
-                }
+                },
+                on_commit: move |raw: String| {
+                    let res = state.read().eval_inline_length_mm(&raw);
+                    match res {
+                        Ok(mm) if mm > 0.0 => {
+                            apply_lens_if_idle(state, bridge, Some(mm), None, None);
+                        }
+                        Ok(_) => {
+                            state.write().toast = Some((true, "Focal length must be positive".to_owned()));
+                        }
+                        Err(err) => {
+                            state.write().toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
             }
             div { class: "field-row",
-                span { class: "field-label", "Focus (mm)" }
-                input {
-                    class: "field-input",
-                    r#type: "text",
-                    placeholder: "Auto",
-                    value: "{focus_text}",
-                    onfocus: move |_| {
-                        state.write().text_input_focused = true;
+                span { class: "field-label", "Aperture" }
+                PopoverSelect {
+                    id: "render.aperture".to_owned(),
+                    label: String::new(),
+                    options: aperture_options,
+                    selected: selected_aperture,
+                    disabled: view.running,
+                    compact: true,
+                    preferred_width: Some(140.0),
+                    on_select: move |label: String| {
+                        if let Some((_, stop)) = APERTURE_PRESETS.iter().find(|(l, _)| *l == label) {
+                            apply_lens_if_idle(state, bridge, None, Some(*stop), None);
+                        }
                     },
-                    onblur: move |_| {
-                        state.write().text_input_focused = false;
-                    },
-                    oninput: move |evt: FormEvent| {
-                        let raw = evt.value();
-                        let trimmed = raw.trim();
-                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-                            apply_lens_if_idle(state, bridge, None, None, Some(0.0));
-                        } else if let Ok(v) = trimmed.parse::<f64>()
-                            && v.is_finite()
+                }
+            }
+            UnitExprInput {
+                id: Some("render.focus_mm".to_owned()),
+                label: "Focus".to_owned(),
+                value: focus_text,
+                unit: "mm".to_owned(),
+                disabled: view.running,
+                placeholder: Some("Auto".to_owned()),
+                on_input: move |raw: String| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                        apply_lens_if_idle(state, bridge, None, None, Some(0.0));
+                    } else {
+                        let res = state.read().eval_inline_length_mm(trimmed);
+                        if let Ok(v) = res
                             && v > 0.0
                         {
                             apply_lens_if_idle(state, bridge, None, None, Some(v));
                         }
-                    },
-                }
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                        apply_lens_if_idle(state, bridge, None, None, Some(0.0));
+                    } else {
+                        let res = state.read().eval_inline_length_mm(trimmed);
+                        match res {
+                            Ok(v) if v > 0.0 => {
+                                apply_lens_if_idle(state, bridge, None, None, Some(v));
+                            }
+                            Ok(_) => {
+                                state.write().toast = Some((true, "Focus distance must be positive".to_owned()));
+                            }
+                            Err(err) => {
+                                state.write().toast = Some((true, format!("{err}")));
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -350,32 +403,35 @@ fn material_card(
     bridge: CopyValue<SharedViewportBridge>,
     view: &RenderPanelView,
 ) -> Element {
+    let mat_options: Vec<SelectOption> = MATERIAL_PRESETS
+        .iter()
+        .map(|(slug, label)| SelectOption::new(*slug, *label))
+        .collect();
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Appearance & Material" }
-            div { class: "chip-row",
-                for (slug, label) in MATERIAL_PRESETS {
-                    button {
-                        key: "rs-mat-{slug}",
-                        class: if view.active_material_slug == slug {
-                            "mode-chip active"
-                        } else {
-                            "mode-chip"
-                        },
-                        disabled: view.running,
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if app.render_studio.running {
-                                return;
-                            }
-                            if let Err(err) = app.apply_render_material_preset(slug) {
-                                app.render_studio.error = Some(err.clone());
-                                app.toast = Some((true, err));
-                            }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        "{label}"
-                    }
+            div { class: "field-row",
+                span { class: "field-label", "Material" }
+                PopoverSelect {
+                    id: "render.material".to_owned(),
+                    label: String::new(),
+                    options: mat_options,
+                    selected: view.active_material_slug.clone(),
+                    disabled: view.running,
+                    compact: true,
+                    searchable: true,
+                    preferred_width: Some(180.0),
+                    on_select: move |slug: String| {
+                        let mut app = state.write();
+                        if app.render_studio.running {
+                            return;
+                        }
+                        if let Err(err) = app.apply_render_material_preset(&slug) {
+                            app.render_studio.error = Some(err.clone());
+                            app.toast = Some((true, err));
+                        }
+                        sync_bridge(&bridge.read(), &app);
+                    },
                 }
             }
         }
@@ -394,14 +450,14 @@ fn path_trace_card(
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Progressive Path Trace" }
-            div { class: "chip-row",
+            div { class: "segmented-control",
                 for preset in RenderQualityPreset::ALL {
                     button {
                         key: "rs-q-{preset.label()}",
                         class: if view.preset == preset {
-                            "mode-chip active"
+                            "seg-btn active"
                         } else {
-                            "mode-chip"
+                            "seg-btn"
                         },
                         disabled: view.running,
                         onclick: move |_| {
@@ -417,11 +473,11 @@ fn path_trace_card(
                     }
                 }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Resolution" }
                 span { class: "field-value mono", "{w}×{h}" }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Samples" }
                 span { class: "field-value mono", "{spp_done} / {spp_target} spp" }
             }

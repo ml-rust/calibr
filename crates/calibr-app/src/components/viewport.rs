@@ -21,7 +21,7 @@ use dioxus_native::{CustomWidgetAttr, NodeHandle};
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
 use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mounted_node};
-use crate::components::widgets::UnitExprInput;
+use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
@@ -135,6 +135,21 @@ pub(crate) fn dispatch_open_file(
     sync_bridge(&bridge.read(), &app);
 }
 
+fn infer_dim_hud_unit(label: &str) -> &'static str {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.contains("angle")
+        || lower.contains("deg")
+        || lower.contains("draft")
+        || lower.contains("rot")
+    {
+        "deg"
+    } else if lower.contains("count") || lower.contains("ratio") || lower.contains("factor") {
+        ""
+    } else {
+        "mm"
+    }
+}
+
 fn export_ext_for_format(fmt: &str) -> &'static str {
     match fmt {
         "IGES" | "IGES 5.3" | "IGS" => "igs",
@@ -222,7 +237,6 @@ pub fn Viewport() -> Element {
     let (
         shading,
         projection,
-        mode_open,
         active_tool,
         mass_summary,
         startup_modal,
@@ -256,7 +270,6 @@ pub fn Viewport() -> Element {
         let out = (
             app.scene.shading,
             app.scene.camera.projection,
-            app.active_mode_pill_open,
             app.active_tool,
             app.mass_summary.clone(),
             app.startup_modal,
@@ -881,91 +894,92 @@ pub fn Viewport() -> Element {
                         span { class: "kbd-chip", "Tab · Enter" }
                     }
                     for (idx, (name, val)) in hud.fields.iter().enumerate() {
-                        div {
-                            key: "hud-{idx}-{name}",
-                            class: if idx == hud.active_idx {
+                        {
+                            let row_cls = if idx == hud.active_idx {
                                 "dim-hud-row active"
                             } else {
                                 "dim-hud-row"
-                            },
-                            span { class: "field-label", "{name}" }
-                            input {
-                                class: "field-input",
-                                r#type: "text",
-                                value: "{val}",
-                                onfocus: move |_| {
-                                    let mut app = state.write();
-                                    app.text_input_focused = true;
-                                    if let Some(ref mut h) = app.dim_hud
-                                        && idx < h.fields.len()
-                                    {
-                                        h.active_idx = idx;
-                                    }
-                                    if let Some(mut focus) = vp_focus {
-                                        focus.set(Some(ViewportInputFocus::DimHud));
-                                    }
-                                },
-                                onblur: move |_| {
-                                    state.write().text_input_focused = false;
-                                    if let Some(mut focus) = vp_focus
-                                        && *focus.read() == Some(ViewportInputFocus::DimHud)
-                                    {
-                                        focus.set(None);
-                                    }
-                                },
-                                oninput: move |evt: FormEvent| {
-                                    let v = evt.value();
-                                    let mut app = state.write();
-                                    if let Some(ref mut h) = app.dim_hud
-                                        && let Some(slot) = h.fields.get_mut(idx)
-                                    {
-                                        slot.1 = v;
-                                        h.active_idx = idx;
-                                    }
-                                },
-                                onkeydown: move |evt: KeyboardEvent| {
-                                    if has_window {
-                                        return;
-                                    }
-                                    match evt.key() {
-                                        KbKey::Named(KbNamedKey::Enter) => {
-                                            evt.prevent_default();
-                                            let mut app = state.write();
-                                            app.commit_dim_hud();
-                                            app.text_input_focused = false;
-                                            if let Some(mut focus) = vp_focus {
-                                                focus.set(None);
-                                            }
-                                            sync_bridge(&bridge.read(), &app);
+                            };
+                            let unit_badge = infer_dim_hud_unit(name);
+                            rsx! {
+                                UnitExprInput {
+                                    key: "hud-{idx}-{name}",
+                                    label: name.clone(),
+                                    value: val.clone(),
+                                    unit: unit_badge.to_owned(),
+                                    focused: idx == hud.active_idx,
+                                    wrapper_class: Some(row_cls.to_owned()),
+                                    on_focus: move |_| {
+                                        let mut app = state.write();
+                                        if let Some(ref mut h) = app.dim_hud
+                                            && idx < h.fields.len()
+                                        {
+                                            h.active_idx = idx;
                                         }
-                                        KbKey::Named(KbNamedKey::Tab) => {
-                                            evt.prevent_default();
-                                            let shift = evt.modifiers().shift();
-                                            let mut app = state.write();
-                                            if let Some(ref mut h) = app.dim_hud
-                                                && !h.fields.is_empty()
-                                            {
-                                                let len = h.fields.len();
-                                                h.active_idx = if shift {
-                                                    (h.active_idx + len - 1) % len
-                                                } else {
-                                                    (h.active_idx + 1) % len
-                                                };
-                                            }
+                                        if let Some(mut focus) = vp_focus {
+                                            focus.set(Some(ViewportInputFocus::DimHud));
                                         }
-                                        KbKey::Named(KbNamedKey::Escape) => {
-                                            evt.prevent_default();
-                                            let mut app = state.write();
-                                            app.dim_hud = None;
-                                            app.text_input_focused = false;
-                                            if let Some(mut focus) = vp_focus {
-                                                focus.set(None);
-                                            }
-                                            sync_bridge(&bridge.read(), &app);
+                                    },
+                                    on_blur: move |_| {
+                                        if let Some(mut focus) = vp_focus
+                                            && *focus.read() == Some(ViewportInputFocus::DimHud)
+                                        {
+                                            focus.set(None);
                                         }
-                                        _ => {}
-                                    }
-                                },
+                                    },
+                                    on_input: move |v: String| {
+                                        let mut app = state.write();
+                                        if let Some(ref mut h) = app.dim_hud
+                                            && let Some(slot) = h.fields.get_mut(idx)
+                                        {
+                                            slot.1 = v;
+                                            h.active_idx = idx;
+                                        }
+                                    },
+                                    on_key_down: move |evt: KeyboardEvent| {
+                                        if has_window {
+                                            return;
+                                        }
+                                        match evt.key() {
+                                            KbKey::Named(KbNamedKey::Enter) => {
+                                                evt.prevent_default();
+                                                let mut app = state.write();
+                                                app.commit_dim_hud();
+                                                app.text_input_focused = false;
+                                                if let Some(mut focus) = vp_focus {
+                                                    focus.set(None);
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                            KbKey::Named(KbNamedKey::Tab) => {
+                                                evt.prevent_default();
+                                                let shift = evt.modifiers().shift();
+                                                let mut app = state.write();
+                                                if let Some(ref mut h) = app.dim_hud
+                                                    && !h.fields.is_empty()
+                                                {
+                                                    let len = h.fields.len();
+                                                    h.active_idx = if shift {
+                                                        (h.active_idx + len - 1) % len
+                                                    } else {
+                                                        (h.active_idx + 1) % len
+                                                    };
+                                                }
+                                            }
+                                            KbKey::Named(KbNamedKey::Escape) => {
+                                                evt.prevent_default();
+                                                let mut app = state.write();
+                                                app.dim_hud = None;
+                                                app.text_input_focused = false;
+                                                if let Some(mut focus) = vp_focus {
+                                                    focus.set(None);
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                            _ => {}
+                                        }
+                                    },
+                                }
                             }
                         }
                     }
@@ -1142,27 +1156,34 @@ pub fn Viewport() -> Element {
 
             // Top-right HUD pills (Shading dropdown, Persp/Ortho, Fit, Iso)
             if !in_drawing_workspace {
-            div {
-                class: "vp-hud-top-right",
-                onmousedown: move |evt| evt.stop_propagation(),
-                div { style: "display: flex; flex-direction: row; gap: 6px; align-items: center;",
-                    button {
-                        id: "hud.shading",
-                        class: "hud-pill",
-                        onmounted: move |evt| {
-                            register_mounted_node(mounted_nodes, state, "hud.shading", evt.data());
-                        },
+            {
+                let shading_options: Vec<SelectOption> = ALL_SHADING_MODES
+                    .iter()
+                    .map(|&mode| {
+                        SelectOption::new(format!("{mode:?}"), shading_label(mode))
+                    })
+                    .collect();
+                let selected_shading = format!("{shading:?}");
+                rsx! {
+                    div {
+                        class: "vp-hud-top-right",
                         onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            app.active_mode_pill_open = !app.active_mode_pill_open;
-                        },
-                        CadIconSvg { icon: CadIcon::Cube, size: 13 }
-                        span { "{shading_label(shading)}" }
-                        span { class: "tool-caret", "▾" }
-                    }
-                    button {
-                        id: "hud.projection",
+                        div { style: "display: flex; flex-direction: row; gap: 6px; align-items: center;",
+                            PopoverSelect {
+                                id: "hud.shading".to_owned(),
+                                label: String::new(),
+                                options: shading_options,
+                                selected: selected_shading,
+                                compact: true,
+                                preferred_width: Some(176.0),
+                                on_select: move |mode: String| {
+                                    let mut app = state.write();
+                                    let _ = app.dispatch_human_action(&StudioAction::ViewShading { mode });
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                            }
+                            button {
+                                id: "hud.projection",
                         class: "hud-pill mono",
                         onmounted: move |evt| {
                             register_mounted_node(
@@ -1203,52 +1224,25 @@ pub fn Viewport() -> Element {
                         },
                         "Fit"
                     }
-                    button {
-                        id: "hud.iso",
-                        class: "hud-pill",
-                        onmounted: move |evt| {
-                            register_mounted_node(mounted_nodes, state, "hud.iso", evt.data());
-                        },
-                        onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: {
-                            let live = live_iso;
-                            move |_| {
-                                let mut app = state.write();
-                                let _ = app.dispatch_human_action(&StudioAction::ViewStandard {
-                                    view: "iso".to_owned(),
-                                });
-                                sync_bridge(&bridge.read(), &app);
-                                live.reset_from_state(&app);
-                            }
-                        },
-                        "Iso"
-                    }
-                }
-
-                if mode_open {
-                    div {
-                        class: "hud-dropdown",
-                        onmousedown: move |evt| evt.stop_propagation(),
-                        for mode in ALL_SHADING_MODES {
                             button {
-                                key: "{shading_label(mode)}",
-                                class: if shading == mode {
-                                    "hud-dropdown-item active"
-                                } else {
-                                    "hud-dropdown-item"
+                                id: "hud.iso",
+                                class: "hud-pill",
+                                onmounted: move |evt| {
+                                    register_mounted_node(mounted_nodes, state, "hud.iso", evt.data());
                                 },
                                 onmousedown: move |evt| evt.stop_propagation(),
-                                onclick: move |_| {
-                                    let mut app = state.write();
-                                    let _ = app.dispatch_human_action(&StudioAction::ViewShading {
-                                        mode: format!("{mode:?}"),
-                                    });
-                                    sync_bridge(&bridge.read(), &app);
+                                onclick: {
+                                    let live = live_iso;
+                                    move |_| {
+                                        let mut app = state.write();
+                                        let _ = app.dispatch_human_action(&StudioAction::ViewStandard {
+                                            view: "iso".to_owned(),
+                                        });
+                                        sync_bridge(&bridge.read(), &app);
+                                        live.reset_from_state(&app);
+                                    }
                                 },
-                                span { "{shading_label(mode)}" }
-                                if shading == mode {
-                                    CadIconSvg { icon: CadIcon::Check, size: 12 }
-                                }
+                                "Iso"
                             }
                         }
                     }
@@ -1636,28 +1630,43 @@ pub fn Viewport() -> Element {
                             }
                         }
                         div { class: "modal-body",
-                            div { class: "chip-row",
-                                for fmt in ["STEP AP242", "IGES 5.3", "STL", "3MF", "OBJ", "GLB", "DXF", "SVG"] {
-                                    button {
-                                        key: "exp-{fmt}",
-                                        class: if active_format == fmt {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
-                                        },
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let InspectorPanel::ExportModal {
-                                                ref mut active_format,
-                                                ..
-                                            } = app.inspector
-                                            {
-                                                *active_format = fmt.to_string();
-                                            }
-                                            let ext = export_ext_for_format(fmt);
-                                            app.export_path = format!("calibr_export.{ext}");
-                                        },
-                                        "{fmt}"
+                            {
+                                let export_options: Vec<SelectOption> = [
+                                    "STEP AP242",
+                                    "IGES 5.3",
+                                    "STL",
+                                    "3MF",
+                                    "OBJ",
+                                    "GLB",
+                                    "DXF",
+                                    "SVG",
+                                ]
+                                .into_iter()
+                                .map(|fmt| SelectOption::new(fmt, fmt))
+                                .collect();
+                                rsx! {
+                                    div { class: "field-row",
+                                        span { class: "field-label", "Format" }
+                                        PopoverSelect {
+                                            id: "export.format".to_owned(),
+                                            label: String::new(),
+                                            options: export_options,
+                                            selected: active_format.clone(),
+                                            compact: true,
+                                            preferred_width: Some(180.0),
+                                            on_select: move |fmt: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ExportModal {
+                                                    ref mut active_format,
+                                                    ..
+                                                } = app.inspector
+                                                {
+                                                    *active_format = fmt.clone();
+                                                }
+                                                let ext = export_ext_for_format(&fmt);
+                                                app.export_path = format!("calibr_export.{ext}");
+                                            },
+                                        }
                                     }
                                 }
                             }
@@ -1702,23 +1711,23 @@ pub fn Viewport() -> Element {
                                         }
                                     }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Format" }
                                     span { class: "field-value", "{active_format}" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Units" }
                                     span { class: "field-value", "{unit}" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Tessellation LOD" }
                                     span { class: "field-value", if lod_fine { "Fine" } else { "Draft" } }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "B-Rep Faces / Triangles" }
                                     span { class: "field-value", "{face_count} / {tri_count}" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Estimated Size" }
                                     span { class: "field-value", "{est_bytes} B" }
                                 }

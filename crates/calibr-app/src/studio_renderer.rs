@@ -2130,9 +2130,122 @@ mod tests {
         let _ = renderer.render_frame(&state, false, None)?;
         let (_chip2, _readout2, has_timeline_closed, _text2) = collect_dom_summary(&renderer);
         assert!(
-            has_timeline_closed,
-            "timeline chips should still render when left Feature Tree is collapsed"
+            !has_timeline_closed,
+            "status bar must not render .timeline-chip even when left Feature Tree is collapsed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn g0d4_global_control_sweep_removes_mode_chips_and_wires_virtual_primitives()
+    -> Result<(), String> {
+        use crate::state::{BodyTreeRow, InspectorPanel, ParamRow, StudioState};
+
+        let component_sources = [
+            ("inspector.rs", include_str!("components/inspector.rs")),
+            ("viewport.rs", include_str!("components/viewport.rs")),
+            (
+                "design_study_panel.rs",
+                include_str!("components/design_study_panel.rs"),
+            ),
+            ("ergo_panel.rs", include_str!("components/ergo_panel.rs")),
+            (
+                "render_studio_panel.rs",
+                include_str!("components/render_studio_panel.rs"),
+            ),
+            ("assistant.rs", include_str!("components/assistant.rs")),
+            ("sidebar.rs", include_str!("components/sidebar.rs")),
+        ];
+        for (name, src) in component_sources {
+            assert!(
+                !src.contains("mode-chip"),
+                "{name} must not contain legacy .mode-chip controls"
+            );
+        }
+
+        fn dom_has_classes(renderer: &PersistentStudioRenderer) -> (bool, bool, bool, bool, bool) {
+            let inner = renderer.doc.inner.borrow();
+            let mut has_mode_chip = false;
+            let mut has_vtree = false;
+            let mut has_vgrid = false;
+            let mut has_slider = false;
+            let mut has_popover = false;
+            inner.visit(|_id, node| {
+                if let Some(el) = node.element_data()
+                    && let Some(cls) = el.attr(blitz_dom::local_name!("class"))
+                {
+                    for tok in cls.split_whitespace() {
+                        match tok {
+                            "mode-chip" => has_mode_chip = true,
+                            "virtual-tree" => has_vtree = true,
+                            "virtual-grid" => has_vgrid = true,
+                            "numeric-slider" => has_slider = true,
+                            "popover-select-trigger" => has_popover = true,
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            (has_mode_chip, has_vtree, has_vgrid, has_slider, has_popover)
+        }
+
+        let mut state = StudioState {
+            left_dock_open: true,
+            inspector: InspectorPanel::ExplodedView,
+            ..StudioState::default()
+        };
+        state.bodies.push(BodyTreeRow {
+            id: 1,
+            label: "Bracket".to_owned(),
+            visible: true,
+            is_open_surface: false,
+            color_hex: [180, 190, 200],
+        });
+        state.params.push(ParamRow {
+            name: "width".to_owned(),
+            expr: "40.0 mm".to_owned(),
+            value: "40.0 mm".to_owned(),
+            error: None,
+        });
+
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        let (has_mode_chip, has_vtree, has_vgrid, has_slider, has_popover) =
+            dom_has_classes(&renderer);
+        assert!(!has_mode_chip, "rendered DOM must not contain .mode-chip");
+        assert!(has_vtree, "sidebar Bodies must render VirtualTree");
+        assert!(has_vgrid, "sidebar Parameters must render VirtualDataGrid");
+        assert!(has_slider, "ExplodedView must render NumericSlider");
+        assert!(
+            has_popover,
+            "HUD/StatusBar/ExplodedView must render PopoverSelect"
+        );
+        for sem_id in [
+            "hud.shading",
+            "status.nav-preset",
+            "status.ui-zoom",
+            "sidebar.bodies.tree",
+            "sidebar.params.grid",
+            "explode.factor",
+            "explode.part",
+            "explode.distance",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing semantic id '{sem_id}'"
+            );
+        }
+
+        for panel in [
+            InspectorPanel::DesignStudy,
+            InspectorPanel::Ergonomics,
+            InspectorPanel::PrintPreflight,
+            InspectorPanel::RenderStudio,
+        ] {
+            state.inspector = panel;
+            let _ = renderer.render_frame(&state, false, None)?;
+            let (mc, _, _, _, _) = dom_has_classes(&renderer);
+            assert!(!mc, "inspector panel must not render .mode-chip");
+        }
         Ok(())
     }
 }

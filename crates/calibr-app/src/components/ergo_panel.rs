@@ -1,10 +1,12 @@
 //! Inspector panel component for Ergonomic Analysis: ANSUR II manikin controls,
 //! 7-DOF arm IK reach target, task loading, and live RULA/REBA/NIOSH/sightline/balance/clearance readouts.
 
+use calibr::model::{Dimension, Unit};
 use calibr_axp::StudioAction;
 use calibr_ergo::{ArmSide, CouplingQuality, ManikinProfile, PostureMode, Sex};
 use dioxus_native::prelude::*;
 
+use crate::components::widgets::UnitExprInput;
 use crate::ergo::{ErgoAnalysisReport, ErgoPanelState};
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -47,15 +49,6 @@ pub fn ErgoPanel() -> Element {
     }
 }
 
-#[inline]
-fn chip_class(active: bool) -> &'static str {
-    if active {
-        "mode-chip active"
-    } else {
-        "mode-chip"
-    }
-}
-
 fn update_ergo(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
@@ -67,45 +60,64 @@ fn update_ergo(
     sync_bridge(&bridge.read(), &app);
 }
 
+struct ErgoFieldSpec<'a> {
+    row_key: &'a str,
+    label: &'a str,
+    unit: &'static str,
+    dim: Dimension,
+    target_unit: Unit,
+    value: f64,
+    nonneg_only: bool,
+}
+
 fn numeric_field_row(
     mut state: Signal<StudioState>,
     bridge: CopyValue<SharedViewportBridge>,
-    row_key: &str,
-    label: &str,
-    value: f64,
-    nonneg_only: bool,
-    mut apply: impl FnMut(&mut StudioState, f64) + 'static,
+    spec: ErgoFieldSpec<'_>,
+    mut apply: impl FnMut(&mut StudioState, f64) + Copy + 'static,
 ) -> Element {
-    let display_val = if value.is_finite() && (!nonneg_only || value >= 0.0) {
-        value
+    let display_val = if spec.value.is_finite() && (!spec.nonneg_only || spec.value >= 0.0) {
+        spec.value
     } else {
         0.0
     };
+    let dim = spec.dim;
+    let target_unit = spec.target_unit;
+    let nonneg_only = spec.nonneg_only;
 
     rsx! {
-        div {
-            key: "{row_key}",
-            class: if label.len() > 12 { "field-row field-stacked" } else { "field-row" },
-            span { class: "field-label", "{label}" }
-            input {
-                class: "field-input",
-                r#type: "text",
-                value: "{display_val:.1}",
-                onfocus: move |_| {
-                    state.write().text_input_focused = true;
-                },
-                onblur: move |_| {
-                    state.write().text_input_focused = false;
-                },
-                oninput: move |evt: FormEvent| {
-                    if let Ok(v) = evt.value().trim().parse::<f64>()
-                        && v.is_finite()
-                        && (!nonneg_only || v >= 0.0)
-                    {
-                        update_ergo(state, bridge, |app| apply(app, v));
+        UnitExprInput {
+            key: "{spec.row_key}",
+            id: Some(spec.row_key.to_owned()),
+            label: spec.label.to_owned(),
+            value: format!("{display_val:.1}"),
+            unit: spec.unit.to_owned(),
+            on_input: move |raw: String| {
+                let mut app = state.write();
+                if let Ok(v) = app.eval_inline_expr(&raw, Some(dim), target_unit)
+                    && (!nonneg_only || v >= 0.0)
+                {
+                    apply(&mut app, v);
+                    app.recompute_ergonomics();
+                    sync_bridge(&bridge.read(), &app);
+                }
+            },
+            on_commit: move |raw: String| {
+                let mut app = state.write();
+                match app.eval_inline_expr(&raw, Some(dim), target_unit) {
+                    Ok(v) if !nonneg_only || v >= 0.0 => {
+                        apply(&mut app, v);
+                        app.recompute_ergonomics();
+                        sync_bridge(&bridge.read(), &app);
                     }
-                },
-            }
+                    Ok(_) => {
+                        app.toast = Some((true, "Value must be non-negative".to_owned()));
+                    }
+                    Err(err) => {
+                        app.toast = Some((true, format!("{err}")));
+                    }
+                }
+            },
         }
     }
 }
@@ -118,31 +130,31 @@ fn manikin_card(
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Manikin (ANSUR II)" }
-            div { class: "chip-row",
+            div { class: "segmented-control",
                 for (label, sex) in SEX_OPTIONS {
                     button {
                         key: "ergo-sex-{label}",
-                        class: chip_class(ergo.sex == sex),
+                        class: if ergo.sex == sex { "seg-btn active" } else { "seg-btn" },
                         onclick: move |_| update_ergo(state, bridge, |app| app.ergo.sex = sex),
                         "{label}"
                     }
                 }
             }
-            div { class: "chip-row",
+            div { class: "segmented-control",
                 for (label, profile) in PERCENTILE_OPTIONS {
                     button {
                         key: "ergo-pct-{label}",
-                        class: chip_class(ergo.profile == profile),
+                        class: if ergo.profile == profile { "seg-btn active" } else { "seg-btn" },
                         onclick: move |_| update_ergo(state, bridge, |app| app.ergo.profile = profile),
                         "{label}"
                     }
                 }
             }
-            div { class: "chip-row",
+            div { class: "segmented-control",
                 for (label, posture) in POSTURE_OPTIONS {
                     button {
                         key: "ergo-posture-{label}",
-                        class: chip_class(ergo.posture == posture),
+                        class: if ergo.posture == posture { "seg-btn active" } else { "seg-btn" },
                         onclick: move |_| {
                             let mut app = state.write();
                             if let Err(err) = app.dispatch_human_action(&StudioAction::ErgoSetPosture {
@@ -156,9 +168,9 @@ fn manikin_card(
                     }
                 }
             }
-            div { class: "chip-row",
+            div { class: "checkbox-group",
                 button {
-                    class: chip_class(ergo.enabled),
+                    class: "checkbox-row",
                     onclick: move |_| {
                         let mut app = state.write();
                         if app.ergo.enabled {
@@ -169,21 +181,27 @@ fn manikin_card(
                         }
                         sync_bridge(&bridge.read(), &app);
                     },
-                    if ergo.enabled { "Manikin: On" } else { "Manikin: Off" }
+                    span {
+                        class: if ergo.enabled { "checkbox-box checked" } else { "checkbox-box" },
+                        if ergo.enabled { "✓" }
+                    }
+                    span { class: "checkbox-label", "Show Manikin" }
                 }
                 button {
-                    class: chip_class(ergo.show_reach_envelope),
+                    class: "checkbox-row",
                     onclick: move |_| {
                         update_ergo(state, bridge, |app| {
                             app.ergo.show_reach_envelope = !app.ergo.show_reach_envelope;
                         });
                     },
-                    if ergo.show_reach_envelope {
-                        "Reach Envelope: On"
-                    } else {
-                        "Reach Envelope: Off"
+                    span {
+                        class: if ergo.show_reach_envelope { "checkbox-box checked" } else { "checkbox-box" },
+                        if ergo.show_reach_envelope { "✓" }
                     }
+                    span { class: "checkbox-label", "Reach Envelope" }
                 }
+            }
+            div { style: "display: flex; flex-direction: row; justify-content: flex-end;",
                 button {
                     class: "secondary-btn",
                     onclick: move |_| {
@@ -207,78 +225,109 @@ fn reach_and_task_card(
 ) -> Element {
     let target = ergo.reach_target_mm;
     let axis_rows: [(&str, &str, usize, f64); 3] = [
-        ("ergo-target-0", "Target X (mm)", 0, target[0]),
-        ("ergo-target-1", "Target Y (mm)", 1, target[1]),
-        ("ergo-target-2", "Target Z (mm)", 2, target[2]),
+        ("ergo-target-0", "Target X", 0, target[0]),
+        ("ergo-target-1", "Target Y", 1, target[1]),
+        ("ergo-target-2", "Target Z", 2, target[2]),
     ];
 
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Reach & Task Inputs" }
-            div { class: "chip-row",
+            div { class: "segmented-control",
                 for (label, side) in ARM_OPTIONS {
                     button {
                         key: "ergo-arm-{label}",
-                        class: chip_class(ergo.active_arm == side),
+                        class: if ergo.active_arm == side { "seg-btn active" } else { "seg-btn" },
                         onclick: move |_| update_ergo(state, bridge, |app| app.ergo.active_arm = side),
                         "{label} Arm"
                     }
                 }
+            }
+            div { class: "checkbox-group",
                 button {
-                    class: chip_class(ergo.use_ik),
+                    class: "checkbox-row",
                     onclick: move |_| {
                         update_ergo(state, bridge, |app| app.ergo.use_ik = !app.ergo.use_ik);
                     },
-                    if ergo.use_ik { "IK Reach: On" } else { "IK Reach: Off" }
+                    span {
+                        class: if ergo.use_ik { "checkbox-box checked" } else { "checkbox-box" },
+                        if ergo.use_ik { "✓" }
+                    }
+                    span { class: "checkbox-label", "IK Reach" }
                 }
             }
             for (row_key, label, axis_idx, val) in axis_rows {
-                {numeric_field_row(state, bridge, row_key, label, val, false, move |app, v| {
-                    app.ergo.reach_target_mm[axis_idx] = v;
-                })}
+                {numeric_field_row(
+                    state,
+                    bridge,
+                    ErgoFieldSpec {
+                        row_key,
+                        label,
+                        unit: "mm",
+                        dim: Dimension::LENGTH,
+                        target_unit: Unit::Mm,
+                        value: val,
+                        nonneg_only: false,
+                    },
+                    move |app, v| {
+                        app.ergo.reach_target_mm[axis_idx] = v;
+                    },
+                )}
             }
             {numeric_field_row(
                 state,
                 bridge,
-                "ergo-held-load",
-                "Held Load (kg)",
-                ergo.held_load_kg,
-                true,
+                ErgoFieldSpec {
+                    row_key: "ergo-held-load",
+                    label: "Held Load",
+                    unit: "kg",
+                    dim: Dimension::MASS,
+                    target_unit: Unit::Kg,
+                    value: ergo.held_load_kg,
+                    nonneg_only: true,
+                },
                 |app, v| app.ergo.held_load_kg = v,
             )}
-            div { class: "chip-row",
+            div { class: "checkbox-group",
                 button {
-                    class: chip_class(ergo.repeated_or_static),
+                    class: "checkbox-row",
                     onclick: move |_| {
                         update_ergo(state, bridge, |app| {
                             app.ergo.repeated_or_static = !app.ergo.repeated_or_static;
                         });
                     },
-                    if ergo.repeated_or_static {
-                        "Static / Repeated: On"
-                    } else {
-                        "Static / Repeated: Off"
+                    span {
+                        class: if ergo.repeated_or_static { "checkbox-box checked" } else { "checkbox-box" },
+                        if ergo.repeated_or_static { "✓" }
                     }
+                    span { class: "checkbox-label", "Static / Repeated" }
                 }
             }
-            div { class: "field-label", "Grip Coupling" }
-            div { class: "chip-row",
-                for (label, coupling) in COUPLING_OPTIONS {
-                    button {
-                        key: "ergo-coupling-{label}",
-                        class: chip_class(ergo.coupling == coupling),
-                        onclick: move |_| update_ergo(state, bridge, |app| app.ergo.coupling = coupling),
-                        "{label}"
+            div { class: "field-row",
+                span { class: "field-label", "Coupling" }
+                div { class: "segmented-control",
+                    for (label, coupling) in COUPLING_OPTIONS {
+                        button {
+                            key: "ergo-coupling-{label}",
+                            class: if ergo.coupling == coupling { "seg-btn active" } else { "seg-btn" },
+                            onclick: move |_| update_ergo(state, bridge, |app| app.ergo.coupling = coupling),
+                            "{label}"
+                        }
                     }
                 }
             }
             {numeric_field_row(
                 state,
                 bridge,
-                "ergo-hand-radius",
-                "Hand Radius (mm)",
-                ergo.hand_radius_mm,
-                true,
+                ErgoFieldSpec {
+                    row_key: "ergo-hand-radius",
+                    label: "Hand Rad",
+                    unit: "mm",
+                    dim: Dimension::LENGTH,
+                    target_unit: Unit::Mm,
+                    value: ergo.hand_radius_mm,
+                    nonneg_only: true,
+                },
                 |app, v| app.ergo.hand_radius_mm = v,
             )}
         }
@@ -319,7 +368,7 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
     rsx! {
         div { class: "inspector-card",
             div { class: "field-label", "Live Ergonomic Readouts" }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "RULA" }
                 span {
                     class: "field-value mono",
@@ -328,14 +377,14 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                 }
             }
             div { class: "field-label", "{report.rula.summary}" }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "REBA" }
                 span {
                     class: "field-value mono",
                     "{report.reba.grand_score} / 15 ({report.reba.risk_level})"
                 }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "NIOSH" }
                 span {
                     class: "field-value mono",
@@ -346,7 +395,7 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                     }
                 }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "Reach" }
                 span {
                     class: "field-value mono",
@@ -361,11 +410,11 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                     }
                 }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "Sightline" }
                 span { class: "field-value mono", "{sightline_status} · {cone_label}" }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "Balance" }
                 span {
                     class: "field-value mono",
@@ -376,7 +425,7 @@ fn readouts_card(report: &ErgoAnalysisReport) -> Element {
                     }
                 }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "Hand Clearance" }
                 span {
                     class: "field-value mono",

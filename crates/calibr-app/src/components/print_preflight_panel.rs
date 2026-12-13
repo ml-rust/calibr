@@ -3,10 +3,12 @@
 
 use std::borrow::Cow;
 
+use calibr::model::{Dimension, Unit};
 use calibr::sim::{BodyPreflightFinding, PrintPreflightReport};
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::components::widgets::UnitExprInput;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -49,54 +51,66 @@ pub fn PrintPreflightPanel() -> Element {
 
         div { class: "inspector-card",
             div { class: "field-label", "Pre-Flight Settings" }
-            div { class: "field-row",
-                span { class: "field-label", "Overhang (°)" }
-                input {
-                    class: "field-input",
-                    r#type: "text",
-                    value: "{overhang_deg:.1}",
-                    onfocus: move |_| {
-                        state.write().text_input_focused = true;
-                    },
-                    onblur: move |_| {
-                        state.write().text_input_focused = false;
-                    },
-                    oninput: move |evt: FormEvent| {
-                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                            && v.is_finite()
-                            && (0.0..=90.0).contains(&v)
-                        {
-                            let mut app = state.write();
+            UnitExprInput {
+                id: Some("preflight.overhang".to_owned()),
+                label: "Overhang".to_owned(),
+                value: format!("{overhang_deg:.1}"),
+                unit: "deg".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    let normalized = raw.trim().replace('°', " deg");
+                    if let Ok(v) = app.eval_inline_expr(&normalized, Some(Dimension::ANGLE), Unit::Deg)
+                        && (0.0..=90.0).contains(&v)
+                    {
+                        app.print_preflight.config.max_overhang_deg = v;
+                        app.recompute_print_preflight();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    let normalized = raw.trim().replace('°', " deg");
+                    match app.eval_inline_expr(&normalized, Some(Dimension::ANGLE), Unit::Deg) {
+                        Ok(v) if (0.0..=90.0).contains(&v) => {
                             app.print_preflight.config.max_overhang_deg = v;
                             app.recompute_print_preflight();
                             sync_bridge(&bridge.read(), &app);
                         }
-                    },
-                }
+                        Ok(_) => {
+                            app.toast = Some((true, "Overhang angle must be between 0 and 90 deg".to_owned()));
+                        }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
             }
-            div { class: "field-row",
-                span { class: "field-label", "Bed Z (mm)" }
-                input {
-                    class: "field-input",
-                    r#type: "text",
-                    value: "{bed_z_mm:.2}",
-                    onfocus: move |_| {
-                        state.write().text_input_focused = true;
-                    },
-                    onblur: move |_| {
-                        state.write().text_input_focused = false;
-                    },
-                    oninput: move |evt: FormEvent| {
-                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                            && v.is_finite()
-                        {
-                            let mut app = state.write();
+            UnitExprInput {
+                id: Some("preflight.bed_z".to_owned()),
+                label: "Bed Z".to_owned(),
+                value: format!("{bed_z_mm:.2}"),
+                unit: "mm".to_owned(),
+                on_input: move |raw: String| {
+                    let mut app = state.write();
+                    if let Ok(v) = app.eval_inline_length_mm(&raw) {
+                        app.print_preflight.config.build_plate_z_mm = v;
+                        app.recompute_print_preflight();
+                        sync_bridge(&bridge.read(), &app);
+                    }
+                },
+                on_commit: move |raw: String| {
+                    let mut app = state.write();
+                    match app.eval_inline_length_mm(&raw) {
+                        Ok(v) => {
                             app.print_preflight.config.build_plate_z_mm = v;
                             app.recompute_print_preflight();
                             sync_bridge(&bridge.read(), &app);
                         }
-                    },
-                }
+                        Err(err) => {
+                            app.toast = Some((true, format!("{err}")));
+                        }
+                    }
+                },
             }
             div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
                 button {
@@ -143,7 +157,7 @@ fn summary_card(
 
     rsx! {
         div { class: "inspector-card",
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Status" }
                 span {
                     class: "field-value mono",
@@ -151,22 +165,22 @@ fn summary_card(
                     "{badge_text}"
                 }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Floating Parts" }
                 span { class: "field-value mono", "{report.floating_body_count}" }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Islands" }
                 span { class: "field-value mono", "{report.disconnected_island_count}" }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "Overhangs" }
                 span {
                     class: "field-value mono",
                     "{report.total_overhang_triangles} ({report.total_overhang_area_mm2:.1} mm²)"
                 }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Open Surfaces" }
                 span { class: "field-value mono", "{report.open_surface_count}" }
             }
@@ -210,22 +224,22 @@ fn body_finding_card(
             key: "preflight-body-{body_id.0}",
             class: "inspector-card",
             div { class: "field-label", "{finding.name}" }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Bed Contact" }
                 span { class: "field-value mono", "{floating_label}" }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Island" }
                 span { class: "field-value mono", "{island_label}" }
             }
-            div { class: "field-row field-stacked",
+            div { class: "readout-row field-stacked",
                 span { class: "field-label", "Overhangs" }
                 span {
                     class: "field-value mono",
                     "{finding.overhang_triangle_count} ({finding.overhang_area_mm2:.1} mm²)"
                 }
             }
-            div { class: "field-row",
+            div { class: "readout-row",
                 span { class: "field-label", "Open Edges" }
                 span { class: "field-value mono", "{finding.open_boundary_edge_count}" }
             }

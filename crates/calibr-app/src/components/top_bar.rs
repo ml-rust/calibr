@@ -30,7 +30,7 @@ pub fn TopBar() -> Element {
         doc_tabs,
         lifecycle,
         active_config,
-        configs_len,
+        configs,
         switcher_workspace,
         in_sketch,
         theme,
@@ -43,7 +43,7 @@ pub fn TopBar() -> Element {
             app.doc_tab_summaries(),
             app.lifecycle,
             app.active_config.clone(),
-            app.configs.len(),
+            app.configs.clone(),
             app.active_switcher_workspace(),
             app.in_sketch_session(),
             app.theme,
@@ -108,19 +108,31 @@ pub fn TopBar() -> Element {
                     }
                     "{lifecycle_label}"
                 }
-                if configs_len > 1 {
-                    button {
-                        class: "config-pill",
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            if let Err(err) = app.dispatch_human_action(&StudioAction::ConfigCycle) {
-                                app.toast = Some((true, format!("Config switch failed: {err}")));
+                if configs.len() > 1 {
+                    {
+                        let cfg_options: Vec<SelectOption> = configs
+                            .iter()
+                            .map(|cfg| SelectOption::new(cfg.clone(), cfg.clone()))
+                            .collect();
+                        rsx! {
+                            PopoverSelect {
+                                id: "topbar.config".to_owned(),
+                                label: String::new(),
+                                options: cfg_options,
+                                selected: active_config.clone(),
+                                compact: true,
+                                preferred_width: Some(156.0),
+                                on_select: move |name: String| {
+                                    let mut app = state.write();
+                                    if let Err(err) = app.dispatch_human_action(
+                                        &StudioAction::SidebarApplyConfig { name },
+                                    ) {
+                                        app.toast = Some((true, format!("Config switch failed: {err}")));
+                                    }
+                                    sync_bridge(&bridge.read(), &app);
+                                },
                             }
-                            sync_bridge(&bridge.read(), &app);
-                        },
-                        CadIconSvg { icon: CadIcon::Layers, size: 12 }
-                        span { "{active_config}" }
-                        span { class: "tool-caret", "▾" }
+                        }
                     }
                 }
             }

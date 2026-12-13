@@ -1,41 +1,16 @@
-//! Bottom Status Bar (`28 px`): timeline chips, units, manifold/DOF status,
-//! real measured render time (`ms`), navigation preset, and selection counter.
+//! Bottom Status Bar (`28 px`): units, manifold/DOF status,
+//! real measured render time (`ms`), navigation preset, UI zoom, and selection counter.
 
 use calibr::view::NavPreset;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
-use crate::components::icons::CadIconSvg;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::widgets::{PopoverSelect, SelectOption};
 use crate::document::compute_scene_mass_props;
+use crate::settings::{UI_ZOOM_PRESETS, nav_preset_slug, parse_nav_preset};
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
-
-fn nav_preset_label(preset: NavPreset) -> String {
-    format!("Nav: {}", preset.label())
-}
-fn compact_timeline_label(label: &str, max_chars: usize) -> String {
-    let trimmed = label.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    // Drop parenthetical detail first (e.g. "Clamp Mount A (M6)" -> "Clamp Mount A").
-    if let Some((base, _)) = trimmed.split_once(" (") {
-        let base_t = base.trim();
-        if base_t.chars().count() <= max_chars {
-            return base_t.to_string();
-        }
-    }
-    let budget = max_chars.saturating_sub(1);
-    let prefix: String = trimmed.chars().take(budget).collect();
-    // Prefer breaking on a word boundary when near the end.
-    let cut = prefix
-        .rfind(' ')
-        .filter(|&i| i >= budget / 2)
-        .map_or(prefix.as_str(), |i| &prefix[..i])
-        .trim_end_matches([' ', '(', '-']);
-    format!("{cut}…")
-}
 
 /// Bottom studio status strip (`28 px`).
 #[component]
@@ -45,7 +20,6 @@ pub fn StatusBar() -> Element {
     let mounted_nodes = use_context::<LiveMountedNodes>();
 
     let (
-        features,
         unit_label,
         dof_label,
         workspace,
@@ -57,7 +31,6 @@ pub fn StatusBar() -> Element {
         osnap_enabled,
         ortho_enabled,
         ui_zoom_percent,
-        left_tree_open,
     ) = {
         let app = state.read();
         let mm_label = if let Some((res, _)) = app.active_measures.last() {
@@ -71,7 +44,6 @@ pub fn StatusBar() -> Element {
             }
         };
         (
-            app.features.clone(),
             app.unit_label.clone(),
             app.sketch_dof_label.clone(),
             app.workspace,
@@ -83,7 +55,6 @@ pub fn StatusBar() -> Element {
             app.osnap_enabled,
             app.ortho_enabled,
             app.ui_zoom_percent,
-            !app.zen_mode && app.left_dock_open,
         )
     };
     let show_dof_chip = !dof_label.is_empty()
@@ -91,13 +62,15 @@ pub fn StatusBar() -> Element {
             || in_sketch
             || (active_profile == WorkspaceProfile::Drafting2d
                 && workspace != WorkspaceMode::Drawing));
-    let (max_timeline_chips, label_budget) = if show_dof_chip && dof_label.chars().count() > 10 {
-        (3, 12)
-    } else {
-        (4, 14)
-    };
 
-    let nav_label = nav_preset_label(nav_preset);
+    let nav_options: Vec<SelectOption> = NavPreset::all()
+        .iter()
+        .map(|&preset| SelectOption::new(nav_preset_slug(preset), preset.label()))
+        .collect();
+    let zoom_options: Vec<SelectOption> = UI_ZOOM_PRESETS
+        .iter()
+        .map(|pct| SelectOption::new(pct.to_string(), format!("{pct}%")))
+        .collect();
 
     rsx! {
         footer { class: "status-bar",
@@ -146,106 +119,44 @@ pub fn StatusBar() -> Element {
                 }
             }
 
-            div { class: "status-center",
-                if !left_tree_open {
-                    for feat in features.iter().take(max_timeline_chips) {
-                        span {
-                            key: "tl-{feat.id}",
-                            class: {
-                                let mut cls = String::from("timeline-chip");
-                                if feat.is_selected {
-                                    cls.push_str(" selected");
-                                }
-                                if feat.has_error {
-                                    cls.push_str(" has-error");
-                                }
-                                cls
-                            },
-                            title: "{feat.label}",
-                            CadIconSvg { icon: feat.icon, size: 11 }
-                            span { class: "timeline-chip-label", "{compact_timeline_label(&feat.label, label_budget)}" }
-                        }
-                    }
-                    if features.len() > max_timeline_chips {
-                        span {
-                            class: "timeline-chip timeline-overflow-chip mono",
-                            title: "{features.len()} total features",
-                            "+{features.len() - max_timeline_chips}"
-                        }
-                    }
-                }
-            }
+            div { class: "status-center" }
 
             div { class: "status-right",
                 span { class: "status-readout mono", "{mass_measure_label}" }
                 div { class: "status-sep" }
-                button {
-                    id: "status.nav-preset",
-                    class: "status-picker",
-                    onmounted: move |evt| {
-                        register_mounted_node(
-                            mounted_nodes,
-                            state,
-                            "status.nav-preset",
-                            evt.data(),
-                        );
-                    },
-                    onclick: move |_| {
+                PopoverSelect {
+                    id: "status.nav-preset".to_owned(),
+                    label: "Nav".to_owned(),
+                    options: nav_options,
+                    selected: nav_preset_slug(nav_preset).to_owned(),
+                    compact: true,
+                    preferred_width: Some(210.0),
+                    on_select: move |slug: String| {
+                        let preset = parse_nav_preset(&slug);
                         let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::StatusCycleNavPreset);
+                        app.set_nav_preset(preset);
                         sync_bridge(&bridge.read(), &app);
                     },
-                    span { "{nav_label}" }
-                    span { class: "status-caret", "▾" }
                 }
                 div { class: "status-sep" }
-                button {
-                    id: "status.ui-zoom",
-                    class: "status-picker mono",
-                    title: "Cycle Interface Size (90% / 100% / 110% / 125%)",
-                    onmounted: move |evt| {
-                        register_mounted_node(
-                            mounted_nodes,
-                            state,
-                            "status.ui-zoom",
-                            evt.data(),
-                        );
+                PopoverSelect {
+                    id: "status.ui-zoom".to_owned(),
+                    label: "UI".to_owned(),
+                    options: zoom_options,
+                    selected: ui_zoom_percent.to_string(),
+                    compact: true,
+                    preferred_width: Some(112.0),
+                    on_select: move |raw: String| {
+                        if let Ok(percent) = raw.parse::<u16>() {
+                            let mut app = state.write();
+                            let _ = app.dispatch_human_action(&StudioAction::UiZoomSet { percent });
+                            sync_bridge(&bridge.read(), &app);
+                        }
                     },
-                    onclick: move |_| {
-                        let mut app = state.write();
-                        let _ = app.dispatch_human_action(&StudioAction::StatusCycleUiZoom);
-                        sync_bridge(&bridge.read(), &app);
-                    },
-                    span { "UI {ui_zoom_percent}%" }
-                    span { class: "status-caret", "▾" }
                 }
                 div { class: "status-sep" }
                 span { class: "status-readout mono", "{selection_label}" }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::compact_timeline_label;
-
-    #[test]
-    fn compact_timeline_label_uses_ellipsis_and_trims_trailing_punct() {
-        assert_eq!(compact_timeline_label("Shaft B", 12), "Shaft B");
-        assert_eq!(
-            compact_timeline_label("Clamp Mount A (M6)", 14),
-            "Clamp Mount A"
-        );
-        assert_eq!(
-            compact_timeline_label("Shaft B Bearing Housing", 12),
-            "Shaft B…"
-        );
-        assert_eq!(compact_timeline_label("Extrude(Boss)", 9), "Extrude…");
-        assert_eq!(compact_timeline_label("Fillet - Outer Edge", 9), "Fillet…");
-        assert_eq!(
-            compact_timeline_label("Counterbore12345", 12),
-            "Counterbore…"
-        );
     }
 }

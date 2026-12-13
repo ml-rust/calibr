@@ -68,6 +68,12 @@ pub struct VirtualDataGridProps {
     /// Optional callback invoked with `col.key` when a column header is clicked.
     #[props(default)]
     pub on_header_click: Option<EventHandler<String>>,
+    /// Optional highlighted row identifier.
+    #[props(default)]
+    pub selected_row_id: Option<String>,
+    /// Optional callback invoked with `row.id` when a row is clicked.
+    #[props(default)]
+    pub on_row_click: Option<EventHandler<String>>,
 }
 
 /// Computes the next or previous editable `(row_idx, col_idx)` cell coordinate.
@@ -170,11 +176,25 @@ pub fn VirtualDataGrid(props: VirtualDataGridProps) -> Element {
                 }
                 for row_idx in win.start..win.end {
                     if let Some(row) = props.rows.get(row_idx) {
-                        div {
-                            key: "vgrid-row-{row.id}",
-                            class: "virtual-grid-row",
-                            style: "height: {safe_rh:.1}px;",
-                            for (col_idx, col) in props.columns.iter().enumerate() {
+                        {
+                            let row_id_click = row.id.clone();
+                            let is_selected = props.selected_row_id.as_deref() == Some(row.id.as_str());
+                            let row_cls = if is_selected {
+                                "virtual-grid-row selected"
+                            } else {
+                                "virtual-grid-row"
+                            };
+                            rsx! {
+                                div {
+                                    key: "vgrid-row-{row.id}",
+                                    class: "{row_cls}",
+                                    style: "height: {safe_rh:.1}px;",
+                                    onclick: move |_| {
+                                        if let Some(cb) = props.on_row_click {
+                                            cb.call(row_id_click.clone());
+                                        }
+                                    },
+                                    for (col_idx, col) in props.columns.iter().enumerate() {
                                 {
                                     let width_px = col.width_px.max(36.0);
                                     let cell_val = row.cells.get(col_idx).cloned().unwrap_or_default();
@@ -347,6 +367,8 @@ pub fn VirtualDataGrid(props: VirtualDataGridProps) -> Element {
                                             }
                                         }
                                     }
+                                }
+                            }
                                 }
                             }
                         }

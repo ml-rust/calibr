@@ -6,6 +6,10 @@ use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
 use crate::components::icons::{CadIcon, CadIconSvg};
+use crate::components::widgets::{
+    GridCellEdit, GridColumnSpec, GridRowData, PopoverSelect, SelectOption, VirtualDataGrid,
+    VirtualTree, VirtualTreeNode,
+};
 use crate::state::{MakerShapeKind, SidebarDragItem, StudioState, WorkspaceProfile};
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -294,236 +298,98 @@ pub fn Sidebar() -> Element {
                             span { class: "tree-row-label", "No bodies" }
                         }
                     } else {
-                        for body in &bodies {
-                            {
+                        {
+                            let mut body_nodes = Vec::new();
+                            for body in &bodies {
                                 let body_id = body.id;
                                 let is_expanded = !collapsed_bodies.contains(&body_id);
-                                let child_features: Vec<(usize, &_)> = features
+                                let child_features: Vec<_> = features
                                     .iter()
-                                    .enumerate()
-                                    .filter(|(_, feat)| feat.body_id == Some(body_id))
+                                    .filter(|feat| feat.body_id == Some(body_id))
                                     .collect();
-                                let child_count = child_features.len();
-                                rsx! {
-                                    div {
-                                        key: "body-{body_id}",
-                                        class: "tree-row",
-                                        onclick: {
-                                            let body_label = body.label.clone();
-                                            move |evt| {
-                                                let mut app = state.write();
-                                                if evt.modifiers().shift() {
-                                                    app.assistant_attach_dragged_item(
-                                                        SidebarDragItem::Body {
-                                                            name: body_label.clone(),
-                                                            id: body_id,
-                                                        },
-                                                    );
-                                                    return;
-                                                }
-                                                let _ = app.dispatch_human_action(
-                                                    &StudioAction::SidebarToggleBodyVisibility {
-                                                        body_id,
-                                                    },
-                                                );
-                                                sync_bridge(&bridge.read(), &app);
-                                            }
-                                        },
-                                        button {
-                                            class: "tree-chevron",
-                                            title: if is_expanded {
-                                                "Collapse body features"
-                                            } else {
-                                                "Expand body features"
-                                            },
-                                            onmousedown: move |evt| evt.stop_propagation(),
-                                            onclick: move |evt| {
-                                                evt.stop_propagation();
-                                                let mut app = state.write();
-                                                let _ = app.dispatch_human_action(
-                                                    &StudioAction::SidebarToggleBodyExpanded {
-                                                        body_id,
-                                                    },
-                                                );
-                                                sync_bridge(&bridge.read(), &app);
-                                            },
-                                            if is_expanded { "▾" } else { "▸" }
-                                        }
-                                        span {
-                                            class: "sidebar-drag-handle",
-                                            title: "Drag to Assistant chat",
-                                            onmousedown: {
-                                                let drag_name = body.label.clone();
-                                                move |evt| {
-                                                    evt.stop_propagation();
-                                                    state.write().sidebar_drag_item =
-                                                        Some(SidebarDragItem::Body {
-                                                            name: drag_name.clone(),
-                                                            id: body_id,
-                                                        });
-                                                }
-                                            },
-                                            "⋮⋮"
-                                        }
-                                        span {
-                                            class: "body-swatch",
-                                            style: format!(
-                                                "background-color: rgb({}, {}, {});",
-                                                body.color_hex[0], body.color_hex[1], body.color_hex[2]
-                                            ),
-                                        }
-                                        span {
-                                            class: "tree-row-label",
-                                            title: "{body.label}",
-                                            "{body.label}"
-                                        }
-                                        if body.is_open_surface {
-                                            span { class: "body-kind-chip", "Surface" }
-                                        }
-                                        if hole_bodies.contains(&body_id) {
-                                            span { class: "body-hole-chip", "Hole" }
-                                        }
-                                        if child_count > 0 {
-                                            span { class: "tree-count-badge", "{child_count}" }
-                                        }
-                                        button {
-                                            class: "sidebar-mention-btn",
-                                            title: "Reference body in Assistant",
-                                            onmousedown: move |evt| evt.stop_propagation(),
-                                            onclick: {
-                                                let ref_name = body.label.clone();
-                                                move |evt| {
-                                                    evt.stop_propagation();
-                                                    state.write().assistant_attach_dragged_item(
-                                                        SidebarDragItem::Body {
-                                                            name: ref_name.clone(),
-                                                            id: body_id,
-                                                        },
-                                                    );
-                                                }
-                                            },
-                                            CadIconSvg { icon: CadIcon::Mention, size: 11 }
-                                        }
-                                        span {
-                                            class: "sidebar-action-btn",
-                                            if body.visible {
-                                                CadIconSvg { icon: CadIcon::Eye, size: 13 }
-                                            } else {
-                                                CadIconSvg { icon: CadIcon::EyeOff, size: 13 }
-                                            }
-                                        }
+                                let mut body_label = body.label.clone();
+                                if body.is_open_surface {
+                                    body_label.push_str(" [Surface]");
+                                }
+                                if hole_bodies.contains(&body_id) {
+                                    body_label.push_str(" [Hole]");
+                                }
+                                let (badge, badge_tone) = if !body.visible {
+                                    (Some("OFF".to_owned()), Some("warn".to_owned()))
+                                } else if !child_features.is_empty() {
+                                    (Some(child_features.len().to_string()), None)
+                                } else {
+                                    (None, None)
+                                };
+                                body_nodes.push(VirtualTreeNode {
+                                    id: format!("body.{body_id}"),
+                                    label: body_label,
+                                    depth: 0,
+                                    has_children: !child_features.is_empty(),
+                                    expanded: is_expanded,
+                                    selected: false,
+                                    badge,
+                                    badge_tone,
+                                });
+                                if is_expanded {
+                                    for feat in child_features {
+                                        body_nodes.push(VirtualTreeNode {
+                                            id: format!("feat.{}", feat.id),
+                                            label: feat.label.clone(),
+                                            depth: 1,
+                                            has_children: false,
+                                            expanded: false,
+                                            selected: feat.is_selected,
+                                            badge: feat.has_error.then(|| "ERR".to_owned()),
+                                            badge_tone: feat.has_error.then(|| "err".to_owned()),
+                                        });
                                     }
-                                    if is_expanded {
-                                        for (feat_idx, feat) in child_features {
-                                            div {
-                                                key: "body-{body_id}-feat-{feat.id}",
-                                                class: {
-                                                    let mut cls = String::from("tree-row tree-child");
-                                                    if feat.is_selected {
-                                                        cls.push_str(" selected");
-                                                    }
-                                                    if feat.suppressed {
-                                                        cls.push_str(" suppressed");
-                                                    }
-                                                    if feat.rolled_back {
-                                                        cls.push_str(" rolled-back");
-                                                    }
-                                                    cls
+                                }
+                            }
+                            let tree_height =
+                                ((body_nodes.len().min(8) as f32) * 24.0).max(48.0);
+                            rsx! {
+                                VirtualTree {
+                                    id: "sidebar.bodies.tree".to_owned(),
+                                    nodes: body_nodes,
+                                    row_height_px: 24.0,
+                                    viewport_height_px: tree_height,
+                                    on_toggle: move |node_id: String| {
+                                        if let Some(raw_id) = node_id.strip_prefix("body.")
+                                            && let Ok(body_id) = raw_id.parse::<u64>()
+                                        {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::SidebarToggleBodyExpanded {
+                                                    body_id,
                                                 },
-                                                onclick: {
-                                                    let target_id = feat.id;
-                                                    let target_label = feat.label.clone();
-                                                    move |evt| {
-                                                        let mut app = state.write();
-                                                        if evt.modifiers().shift() {
-                                                            app.assistant_attach_dragged_item(
-                                                                SidebarDragItem::Feature {
-                                                                    name: target_label.clone(),
-                                                                    id: target_id,
-                                                                },
-                                                            );
-                                                            return;
-                                                        }
-                                                        let _ = app.dispatch_human_action(
-                                                            &StudioAction::SidebarSelectFeature {
-                                                                feature_id: target_id,
-                                                            },
-                                                        );
-                                                        sync_bridge(&bridge.read(), &app);
-                                                    }
-                                                },
-                                                span {
-                                                    class: "sidebar-drag-handle",
-                                                    title: "Drag to Assistant chat",
-                                                    onmousedown: {
-                                                        let drag_name = feat.label.clone();
-                                                        let drag_id = feat.id;
-                                                        move |evt| {
-                                                            evt.stop_propagation();
-                                                            state.write().sidebar_drag_item =
-                                                                Some(SidebarDragItem::Feature {
-                                                                    name: drag_name.clone(),
-                                                                    id: drag_id,
-                                                                });
-                                                        }
-                                                    },
-                                                    "⋮⋮"
-                                                }
-                                                CadIconSvg { icon: feat.icon, size: 13 }
-                                                span {
-                                                    class: "tree-row-label",
-                                                    title: "{feat.label}",
-                                                    "{feat.label}"
-                                                }
-                                                if feat.has_error {
-                                                    span { class: "tree-badge-err", "ERR" }
-                                                }
-                                                button {
-                                                    class: "sidebar-mention-btn",
-                                                    title: "Reference feature in Assistant",
-                                                    onmousedown: move |evt| evt.stop_propagation(),
-                                                    onclick: {
-                                                        let ref_name = feat.label.clone();
-                                                        let ref_id = feat.id;
-                                                        move |evt| {
-                                                            evt.stop_propagation();
-                                                            state.write().assistant_attach_dragged_item(
-                                                                SidebarDragItem::Feature {
-                                                                    name: ref_name.clone(),
-                                                                    id: ref_id,
-                                                                },
-                                                            );
-                                                        }
-                                                    },
-                                                    CadIconSvg { icon: CadIcon::Mention, size: 11 }
-                                                }
-                                                button {
-                                                    class: "sidebar-action-btn sidebar-rollback-btn",
-                                                    title: "Set Rollback Here",
-                                                    onclick: {
-                                                        let fid = feat.id;
-                                                        let is_here = rollback_index == Some(feat_idx);
-                                                        move |evt| {
-                                                            evt.stop_propagation();
-                                                            let mut app = state.write();
-                                                            let target =
-                                                                if is_here { None } else { Some(fid) };
-                                                            if let Err(err) = app.dispatch_human_action(
-                                                                &StudioAction::SidebarSetRollback {
-                                                                    feature_id: target,
-                                                                },
-                                                            ) {
-                                                                app.toast =
-                                                                    Some((true, format!("{err}")));
-                                                            }
-                                                            sync_bridge(&bridge.read(), &app);
-                                                        }
-                                                    },
-                                                    CadIconSvg { icon: CadIcon::Rollback, size: 13 }
-                                                }
-                                            }
+                                            );
+                                            sync_bridge(&bridge.read(), &app);
                                         }
-                                    }
+                                    },
+                                    on_select: move |node_id: String| {
+                                        if let Some(raw_id) = node_id.strip_prefix("body.")
+                                            && let Ok(body_id) = raw_id.parse::<u64>()
+                                        {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::SidebarToggleBodyVisibility {
+                                                    body_id,
+                                                },
+                                            );
+                                            sync_bridge(&bridge.read(), &app);
+                                        } else if let Some(raw_id) = node_id.strip_prefix("feat.")
+                                            && let Ok(feature_id) = raw_id.parse::<u64>()
+                                        {
+                                            let mut app = state.write();
+                                            let _ = app.dispatch_human_action(
+                                                &StudioAction::SidebarSelectFeature {
+                                                    feature_id,
+                                                },
+                                            );
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
                                 }
                             }
                         }
@@ -537,97 +403,90 @@ pub fn Sidebar() -> Element {
                         span { class: "section-count", "{params.len()}" }
                     }
                     if configs.len() > 1 {
-                        div { class: "chip-row",
-                            for cfg in &configs {
-                                button {
-                                    key: "cfg-{cfg}",
-                                    class: if cfg == &active_config {
-                                        "mode-chip active"
-                                    } else {
-                                        "mode-chip"
-                                    },
-                                    onclick: {
-                                        let cfg_name = cfg.clone();
-                                        move |_| {
+                        {
+                            let cfg_options: Vec<SelectOption> = configs
+                                .iter()
+                                .map(|cfg| SelectOption::new(cfg.clone(), cfg.clone()))
+                                .collect();
+                            rsx! {
+                                div { class: "field-row",
+                                    span { class: "field-label", "Config" }
+                                    PopoverSelect {
+                                        id: "sidebar.config".to_owned(),
+                                        label: String::new(),
+                                        options: cfg_options,
+                                        selected: active_config.clone(),
+                                        compact: true,
+                                        preferred_width: Some(176.0),
+                                        on_select: move |cfg_name: String| {
                                             let mut app = state.write();
                                             if let Err(err) = app.dispatch_human_action(
                                                 &StudioAction::SidebarApplyConfig {
-                                                    name: cfg_name.clone(),
+                                                    name: cfg_name,
                                                 },
                                             ) {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
                                             sync_bridge(&bridge.read(), &app);
-                                        }
-                                    },
-                                    "{cfg}"
+                                        },
+                                    }
                                 }
                             }
                         }
                     }
-                    div { class: "param-table",
-                        for param in &params {
-                            div {
-                                key: "param-{param.name}",
-                                class: if param.error.is_some() {
-                                    "param-row has-error"
-                                } else {
-                                    "param-row"
+                    if params.is_empty() {
+                        div { class: "tree-row",
+                            span { class: "tree-row-label", "No parameters" }
+                        }
+                    } else {
+                        {
+                            let columns = vec![
+                                GridColumnSpec {
+                                    key: "name".to_owned(),
+                                    title: "Name".to_owned(),
+                                    width_px: 100.0,
+                                    editable: false,
+                                    numeric: false,
                                 },
-                                onclick: {
-                                    let p_name = param.name.clone();
-                                    let p_val = param.value.clone();
-                                    move |evt| {
-                                        if evt.modifiers().shift() {
-                                            state.write().assistant_attach_dragged_item(
-                                                SidebarDragItem::Parameter {
-                                                    name: p_name.clone(),
-                                                    value: p_val.clone(),
-                                                },
-                                            );
+                                GridColumnSpec {
+                                    key: "value".to_owned(),
+                                    title: "Value".to_owned(),
+                                    width_px: 118.0,
+                                    editable: true,
+                                    numeric: true,
+                                },
+                            ];
+                            let rows: Vec<GridRowData> = params
+                                .iter()
+                                .map(|param| GridRowData {
+                                    id: param.name.clone(),
+                                    cells: vec![param.name.clone(), param.value.clone()],
+                                })
+                                .collect();
+                            let grid_height = ((rows.len().min(8) as f32) * 24.0).max(48.0);
+                            rsx! {
+                                VirtualDataGrid {
+                                    id: "sidebar.params.grid".to_owned(),
+                                    columns,
+                                    rows,
+                                    row_height_px: 24.0,
+                                    viewport_height_px: grid_height,
+                                    on_cell_edit: move |edit: GridCellEdit| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.apply_param_edit(&edit.row_id, &edit.value) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                }
+                                for param in params.iter().filter(|p| p.error.is_some()) {
+                                    if let Some(ref err) = param.error {
+                                        div {
+                                            key: "param-err-{param.name}",
+                                            class: "param-err-text",
+                                            "{param.name}: {err}"
                                         }
                                     }
-                                },
-                                span {
-                                    class: "sidebar-drag-handle",
-                                    title: "Drag to Assistant chat",
-                                    onmousedown: {
-                                        let p_name = param.name.clone();
-                                        let p_val = param.value.clone();
-                                        move |evt| {
-                                            evt.stop_propagation();
-                                            state.write().sidebar_drag_item =
-                                                Some(SidebarDragItem::Parameter {
-                                                    name: p_name.clone(),
-                                                    value: p_val.clone(),
-                                                });
-                                        }
-                                    },
-                                    "⋮⋮"
-                                }
-                                span { class: "param-name", "{param.name}" }
-                                span { class: "param-val", "{param.value}" }
-                                button {
-                                    class: "sidebar-mention-btn",
-                                    title: "Reference parameter in Assistant",
-                                    onmousedown: move |evt| evt.stop_propagation(),
-                                    onclick: {
-                                        let p_name = param.name.clone();
-                                        let p_val = param.value.clone();
-                                        move |evt| {
-                                            evt.stop_propagation();
-                                            state.write().assistant_attach_dragged_item(
-                                                SidebarDragItem::Parameter {
-                                                    name: p_name.clone(),
-                                                    value: p_val.clone(),
-                                                },
-                                            );
-                                        }
-                                    },
-                                    CadIconSvg { icon: CadIcon::Mention, size: 11 }
-                                }
-                                if let Some(err) = &param.error {
-                                    span { class: "param-err-text", "{err}" }
                                 }
                             }
                         }

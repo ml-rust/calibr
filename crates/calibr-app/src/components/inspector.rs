@@ -18,7 +18,7 @@ use crate::components::icons::{CadIcon, CadIconSvg};
 use crate::components::print_preflight_panel::PrintPreflightPanel;
 use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
-use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
+use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
     FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadKind,
     SimStudyKind, StudioState, explode_axis_from_label, explode_axis_label,
@@ -31,7 +31,6 @@ pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
     let mounted_nodes = use_context::<LiveMountedNodes>();
-    let mut slider_dragging = use_signal(|| false);
     let (
         panel,
         sim_setup,
@@ -118,28 +117,25 @@ pub fn Inspector() -> Element {
                     InspectorPanel::FeatureEdit { fields, mode_chips, .. } => rsx! {
                         div { class: "inspector-card",
                             for (idx, (label, val)) in fields.iter().enumerate() {
-                                div {
-                                    key: "field-{idx}-{label}",
-                                    class: if label.len() + val.len() > 21 || val.len() > 13 {
-                                        "field-row field-stacked"
+                                {
+                                    let unit = infer_feature_field_unit(label, val);
+                                    let display_val = strip_matching_unit_suffix(val, unit);
+                                    let row_cls = if label.len() + val.len() > 21 || val.len() > 13 {
+                                        Some("field-row field-stacked".to_owned())
                                     } else {
-                                        "field-row"
-                                    },
-                                    span { class: "field-label", "{label}" }
-                                    input {
-                                        class: "field-input",
-                                        r#type: "text",
-                                        value: "{val}",
-                                        onfocus: move |_| {
-                                            state.write().text_input_focused = true;
-                                        },
-                                        onblur: move |_| {
-                                            state.write().text_input_focused = false;
-                                        },
-                                        oninput: {
-                                            let field_idx = idx;
-                                            move |evt: FormEvent| {
-                                                let next_val = evt.value();
+                                        None
+                                    };
+                                    let field_idx = idx;
+                                    let param_name = label.clone();
+                                    let param_name_commit = label.clone();
+                                    rsx! {
+                                        UnitExprInput {
+                                            key: "field-{idx}-{label}",
+                                            label: label.clone(),
+                                            value: display_val,
+                                            unit: unit.to_owned(),
+                                            wrapper_class: row_cls,
+                                            on_input: move |next_val: String| {
                                                 let mut app = state.write();
                                                 if let InspectorPanel::FeatureEdit {
                                                     ref mut fields, ..
@@ -148,21 +144,25 @@ pub fn Inspector() -> Element {
                                                 {
                                                     slot.1 = next_val;
                                                 }
-                                            }
-                                        },
-                                        onchange: {
-                                            let param_name = label.clone();
-                                            move |evt: FormEvent| {
-                                                let next_val = evt.value();
+                                            },
+                                            on_commit: move |next_val: String| {
                                                 let mut app = state.write();
+                                                if let InspectorPanel::FeatureEdit {
+                                                    ref mut fields, ..
+                                                } = app.inspector
+                                                    && let Some(slot) = fields.get_mut(field_idx)
+                                                {
+                                                    slot.1 = next_val.clone();
+                                                }
+                                                let _ = param_name;
                                                 if let Err(err) =
-                                                    app.apply_param_edit(&param_name, &next_val)
+                                                    app.apply_param_edit(&param_name_commit, &next_val)
                                                 {
                                                     app.toast = Some((true, format!("{err}")));
                                                 }
                                                 sync_bridge(&bridge.read(), &app);
-                                            }
-                                        },
+                                            },
+                                        }
                                     }
                                 }
                             }
@@ -469,15 +469,15 @@ pub fn Inspector() -> Element {
                         ..
                     } => rsx! {
                         div { class: "inspector-card",
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Operation" }
                                 span { class: "field-value", "{op_name}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Delta" }
                                 span { class: "field-value", "{delta_label}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "PTN Health" }
                                 span { class: "field-value", "{ptn_status}" }
                             }
@@ -498,31 +498,31 @@ pub fn Inspector() -> Element {
                     },
                     InspectorPanel::HealReport(report) => rsx! {
                         div { class: "inspector-card",
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Entities" }
                                 span { class: "field-value", "{report.entity_count}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Closed Solids" }
                                 span { class: "field-value", "{report.closed_solids}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Open Surfaces" }
                                 span { class: "field-value", "{report.open_surfaces}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Merged Vertices" }
                                 span { class: "field-value", "{report.merged_vertices}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Merged Edges" }
                                 span { class: "field-value", "{report.merged_edges}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Flipped Faces" }
                                 span { class: "field-value", "{report.flipped_faces}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Repaired PCurves" }
                                 span { class: "field-value", "{report.repaired_pcurves}" }
                             }
@@ -537,23 +537,23 @@ pub fn Inspector() -> Element {
                     },
                     InspectorPanel::Measure(m) => rsx! {
                         div { class: "inspector-card",
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Min Distance" }
                                 span { class: "field-value", "{m.min_distance_mm:.3} mm" }
                             }
                             if let Some(center) = m.center_distance_mm {
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Center Dist" }
                                     span { class: "field-value", "{center:.3} mm" }
                                 }
                             }
                             if let Some(max_d) = m.max_distance_mm {
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Max Distance" }
                                     span { class: "field-value", "{max_d:.3} mm" }
                                 }
                             }
-                            div { class: "field-row field-stacked",
+                            div { class: "readout-row field-stacked",
                                 span { class: "field-label", "dX / dY / dZ" }
                                 span {
                                     class: "field-value",
@@ -561,7 +561,7 @@ pub fn Inspector() -> Element {
                                 }
                             }
                             if let Some(ang) = m.angle_deg {
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Angle" }
                                     span { class: "field-value", "{ang:.2}°" }
                                 }
@@ -575,11 +575,11 @@ pub fn Inspector() -> Element {
                         mass_delta_g,
                     } => rsx! {
                         div { class: "inspector-card",
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Volume Δ" }
                                 span { class: "field-value", "{volume_delta_mm3:+.1} mm³" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Mass Δ" }
                                 span { class: "field-value", "{mass_delta_g:+.2} g" }
                             }
@@ -619,27 +619,27 @@ pub fn Inspector() -> Element {
                         undo_entries,
                     } => rsx! {
                         div { class: "inspector-card",
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Manifold Check" }
                                 span { class: "field-value", if check_ok { "PASS" } else { "FAIL" } }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Solids" }
                                 span { class: "field-value", "{solid_count}" }
                             }
-                            div { class: "field-row field-stacked",
+                            div { class: "readout-row field-stacked",
                                 span { class: "field-label", "V / E / F" }
                                 span { class: "field-value", "{vef.0} / {vef.1} / {vef.2}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Euler χ (R={euler_r})" }
                                 span { class: "field-value", "{euler_chi}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "BLAKE3" }
                                 span { class: "field-value", "{digest_short}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Undo Ring" }
                                 span { class: "field-value", "{undo_entries.len()} / {undo_capacity}" }
                             }
@@ -1600,77 +1600,83 @@ pub fn Inspector() -> Element {
                             ("+X", [1.0, 0.0, 0.0]),
                             ("+Y", [0.0, 1.0, 0.0]),
                         ];
-                        let draft_opts: [f32; 3] = [1.0, 2.0, 3.0];
                         rsx! {
-                            div { class: "chip-row",
-                                for (label, dir) in pull_opts {
-                                    button {
-                                        key: "pull-{label}",
-                                        class: if (pull_direction[0] - dir[0]).abs() < 0.05
-                                            && (pull_direction[1] - dir[1]).abs() < 0.05
-                                            && (pull_direction[2] - dir[2]).abs() < 0.05
-                                        {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
-                                        },
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.dispatch_human_action(&StudioAction::MoldSetPullDir {
-                                                dir: [f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])],
-                                            }) {
-                                                app.toast = Some((true, format!("{err}")));
+                            div { class: "inspector-card",
+                                div { class: "field-row",
+                                    span { class: "field-label", "Pull Dir" }
+                                    div { class: "segmented-control",
+                                        for (label, dir) in pull_opts {
+                                            button {
+                                                key: "pull-{label}",
+                                                class: if (pull_direction[0] - dir[0]).abs() < 0.05
+                                                    && (pull_direction[1] - dir[1]).abs() < 0.05
+                                                    && (pull_direction[2] - dir[2]).abs() < 0.05
+                                                {
+                                                    "seg-btn active"
+                                                } else {
+                                                    "seg-btn"
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let Err(err) = app.dispatch_human_action(&StudioAction::MoldSetPullDir {
+                                                        dir: [f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])],
+                                                    }) {
+                                                        app.toast = Some((true, format!("{err}")));
+                                                    }
+                                                    sync_bridge(&bridge.read(), &app);
+                                                },
+                                                "{label}"
                                             }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "Pull {label}"
+                                        }
                                     }
                                 }
-                            }
-                            div { class: "chip-row",
-                                for deg in draft_opts {
-                                    button {
-                                        key: "draft-{deg:.0}",
-                                        class: if (min_draft_deg - deg).abs() < 0.05 {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
-                                        },
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.dispatch_human_action(&StudioAction::MoldSetMinDraftDeg {
-                                                deg: f64::from(deg),
-                                            }) {
+                                UnitExprInput {
+                                    id: Some("mold.min_draft".to_owned()),
+                                    label: "Min Draft".to_owned(),
+                                    value: format!("{min_draft_deg:.1}"),
+                                    unit: "deg".to_owned(),
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        let normalized = raw.trim().replace('°', " deg");
+                                        match app.eval_inline_expr(&normalized, Some(Dimension::ANGLE), Unit::Deg) {
+                                            Ok(deg) if deg >= 0.0 => {
+                                                if let Err(err) = app.dispatch_human_action(&StudioAction::MoldSetMinDraftDeg { deg }) {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                            Ok(_) => {
+                                                app.toast = Some((true, "Min draft angle must be non-negative".to_owned()));
+                                            }
+                                            Err(err) => {
                                                 app.toast = Some((true, format!("{err}")));
                                             }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "{deg:.1}°"
-                                    }
+                                        }
+                                    },
                                 }
                             }
                             div { class: "inspector-card",
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Tooling" }
                                     span { class: "field-value mono", if report.tooling_ready { "READY" } else { "CHECK" } }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Core Area" }
                                     span { class: "field-value mono", "{report.core_area_mm2:.1} mm²" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Cavity Area" }
                                     span { class: "field-value mono", "{report.cavity_area_mm2:.1} mm²" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Marginal" }
                                     span { class: "field-value mono", "{report.marginal_draft_area_mm2:.1} mm²" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Undercut" }
                                     span { class: "field-value mono", "{report.undercut_area_mm2:.1} mm²" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Parting Loops" }
                                     span { class: "field-value mono", "{report.parting_lines.len()}" }
                                 }
@@ -1683,38 +1689,51 @@ pub fn Inspector() -> Element {
                         open_body_count,
                     } => rsx! {
                         div { class: "inspector-card",
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Open Shells" }
                                 span { class: "field-value mono", "{open_body_count}" }
                             }
-                            div { class: "field-row",
+                            div { class: "readout-row",
                                 span { class: "field-label", "Free Edges" }
                                 span { class: "field-value mono", "{free_edges}" }
                             }
-                            div { class: "field-row",
-                                span { class: "field-label", "Heal Tol (mm)" }
-                                input {
-                                    class: "field-input",
-                                    r#type: "text",
-                                    value: "{tolerance_mm:.4}",
-                                    onfocus: move |_| {
-                                        state.write().text_input_focused = true;
-                                    },
-                                    onblur: move |_| {
-                                        state.write().text_input_focused = false;
-                                    },
-                                    oninput: move |evt: FormEvent| {
-                                        if let Ok(v) = evt.value().trim().parse::<f64>()
-                                            && v > 0.0
-                                            && let InspectorPanel::SurfaceKnit {
+                            UnitExprInput {
+                                id: Some("surface_knit.tolerance".to_owned()),
+                                label: "Heal Tol".to_owned(),
+                                value: format!("{tolerance_mm:.4}"),
+                                unit: "mm".to_owned(),
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Ok(v) = app.eval_inline_length_mm(&raw)
+                                        && v > 0.0
+                                        && let InspectorPanel::SurfaceKnit {
+                                            ref mut tolerance_mm,
+                                            ..
+                                        } = app.inspector
+                                    {
+                                        *tolerance_mm = v;
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    match app.eval_inline_length_mm(&raw) {
+                                        Ok(v) if v > 0.0 => {
+                                            if let InspectorPanel::SurfaceKnit {
                                                 ref mut tolerance_mm,
                                                 ..
-                                            } = state.write().inspector
-                                        {
-                                            *tolerance_mm = v;
+                                            } = app.inspector
+                                            {
+                                                *tolerance_mm = v;
+                                            }
                                         }
-                                    },
-                                }
+                                        Ok(_) => {
+                                            app.toast = Some((true, "Heal tolerance must be positive".to_owned()));
+                                        }
+                                        Err(err) => {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                    }
+                                },
                             }
                             div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
                                 button {
@@ -1747,26 +1766,15 @@ pub fn Inspector() -> Element {
                         }
                     },
                     InspectorPanel::ExplodedView => {
-                        let explode_pct = (explode_factor * 100.0).round() as i32;
                         let active_body_idx = explode_draft_body_id
                             .and_then(|id| scene_bodies.iter().position(|(bid, _)| *bid == id))
                             .unwrap_or(0);
-                        let active_body_label = scene_bodies
-                            .get(active_body_idx)
-                            .map(|(_, name)| name.clone())
-                            .unwrap_or_else(|| "None".to_string());
                         let active_body_id = scene_bodies.get(active_body_idx).map(|(id, _)| *id);
-                        let body_count = scene_bodies.len();
-                        let prev_body_id = if body_count > 0 {
-                            Some(scene_bodies[(active_body_idx + body_count - 1) % body_count].0)
-                        } else {
-                            None
-                        };
-                        let next_body_id = if body_count > 0 {
-                            Some(scene_bodies[(active_body_idx + 1) % body_count].0)
-                        } else {
-                            None
-                        };
+                        let part_options: Vec<SelectOption> = scene_bodies
+                            .iter()
+                            .map(|(bid, name)| SelectOption::new(bid.to_string(), name.clone()))
+                            .collect();
+                        let selected_part = active_body_id.map_or_else(String::new, |id| id.to_string());
                         let axis_pills = [
                             ("+X", "+X"),
                             ("−X", "-X"),
@@ -1802,62 +1810,25 @@ pub fn Inspector() -> Element {
                             }
 
                             div { class: "inspector-card",
-                                div { class: "explode-slider-header",
-                                    span { class: "field-label", "Explode" }
-                                    span { class: "field-value mono", "{explode_pct}%" }
-                                }
-                                div {
-                                    class: "explode-slider-hit",
-                                    onmousedown: move |evt| {
-                                        slider_dragging.set(true);
-                                        let frac = (evt.element_coordinates().x / 174.0).clamp(0.0, 1.0);
+                                NumericSlider {
+                                    id: "explode.factor".to_owned(),
+                                    label: "Explode".to_owned(),
+                                    value: explode_factor * 100.0,
+                                    min: 0.0,
+                                    max: 100.0,
+                                    step: 1.0,
+                                    unit: "%",
+                                    precision: Some(0),
+                                    on_preview: move |v: f64| {
                                         let mut app = state.write();
-                                        app.set_explode_factor(frac);
+                                        app.set_explode_factor((v / 100.0).clamp(0.0, 1.0));
                                         sync_bridge(&bridge.read(), &app);
                                     },
-                                    onmousemove: move |evt| {
-                                        if *slider_dragging.read() {
-                                            let frac =
-                                                (evt.element_coordinates().x / 174.0).clamp(0.0, 1.0);
-                                            let mut app = state.write();
-                                            app.set_explode_factor(frac);
-                                            sync_bridge(&bridge.read(), &app);
-                                        }
+                                    on_commit: move |v: f64| {
+                                        let mut app = state.write();
+                                        app.set_explode_factor((v / 100.0).clamp(0.0, 1.0));
+                                        sync_bridge(&bridge.read(), &app);
                                     },
-                                    onmouseup: move |_| {
-                                        slider_dragging.set(false);
-                                    },
-                                    onmouseleave: move |_| {
-                                        slider_dragging.set(false);
-                                    },
-                                    div { class: "explode-slider-track",
-                                        div {
-                                            class: "explode-slider-fill",
-                                            style: format!("width: {explode_pct}%;"),
-                                        }
-                                        div {
-                                            class: "explode-slider-thumb",
-                                            style: format!("left: {explode_pct}%;"),
-                                        }
-                                    }
-                                }
-                                div { class: "explode-slider-ticks",
-                                    for tick_pct in [0_i32, 25, 50, 75, 100] {
-                                        button {
-                                            key: "explode-tick-{tick_pct}",
-                                            class: if (explode_pct - tick_pct).abs() <= 2 {
-                                                "explode-slider-tick active mono"
-                                            } else {
-                                                "explode-slider-tick mono"
-                                            },
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                app.set_explode_factor(f64::from(tick_pct) / 100.0);
-                                                sync_bridge(&bridge.read(), &app);
-                                            },
-                                            "{tick_pct}%"
-                                        }
-                                    }
                                 }
                             }
 
@@ -1928,94 +1899,83 @@ pub fn Inspector() -> Element {
                                 div { class: "explode-slider-header",
                                     span { class: "field-label", "Manual Step" }
                                 }
-                                div { class: "field-row field-stacked",
+                                div { class: "field-row",
                                     span { class: "field-label", "Part" }
-                                    div { class: "explode-body-picker",
-                                        button {
-                                            class: "explode-cycle-btn",
-                                            title: "Previous Part",
-                                            onclick: move |_| {
-                                                if let Some(pid) = prev_body_id {
-                                                    let mut app = state.write();
-                                                    app.select_explode_body(pid);
-                                                    sync_bridge(&bridge.read(), &app);
-                                                }
-                                            },
-                                            "‹"
-                                        }
-                                        span {
-                                            class: "field-value",
-                                            "{active_body_label}"
-                                        }
-                                        button {
-                                            class: "explode-cycle-btn",
-                                            title: "Next Part",
-                                            onclick: move |_| {
-                                                if let Some(nid) = next_body_id {
-                                                    let mut app = state.write();
-                                                    app.select_explode_body(nid);
-                                                    sync_bridge(&bridge.read(), &app);
-                                                }
-                                            },
-                                            "›"
-                                        }
-                                    }
-                                }
-                                div { class: "explode-axis-row",
-                                    for (axis_label, axis_opt) in axis_pills {
-                                        button {
-                                            key: "explode-axis-{axis_opt}",
-                                            class: if explode_draft_axis == axis_opt {
-                                                "mode-chip active explode-axis-pill"
-                                            } else {
-                                                "mode-chip explode-axis-pill"
-                                            },
-                                            onclick: move |_| {
-                                                state.write().explode_draft_axis = axis_opt.to_string();
-                                            },
-                                            "{axis_label}"
-                                        }
+                                    PopoverSelect {
+                                        id: "explode.part".to_owned(),
+                                        label: String::new(),
+                                        options: part_options,
+                                        selected: selected_part,
+                                        placeholder: "None".to_owned(),
+                                        disabled: scene_bodies.is_empty(),
+                                        compact: true,
+                                        preferred_width: Some(180.0),
+                                        on_select: move |val: String| {
+                                            if let Ok(bid) = val.parse::<u64>() {
+                                                let mut app = state.write();
+                                                app.select_explode_body(bid);
+                                                sync_bridge(&bridge.read(), &app);
+                                            }
+                                        },
                                     }
                                 }
                                 div { class: "field-row",
-                                    span { class: "field-label", "Dist (mm)" }
-                                    input {
-                                        class: "field-input",
-                                        r#type: "text",
-                                        value: "{explode_draft_distance_text}",
-                                        onfocus: move |_| {
-                                            state.write().text_input_focused = true;
-                                        },
-                                        onblur: move |_| {
-                                            state.write().text_input_focused = false;
-                                        },
-                                        oninput: move |evt: FormEvent| {
-                                            let raw = evt.value();
-                                            let mut app = state.write();
-                                            if let Ok(v) = raw.trim().parse::<f64>()
-                                                && v.is_finite()
-                                                && v >= 0.0
-                                            {
-                                                app.explode_draft_distance_mm = v;
+                                    span { class: "field-label", "Axis" }
+                                    div { class: "segmented-control",
+                                        for (axis_label, axis_opt) in axis_pills {
+                                            button {
+                                                key: "explode-axis-{axis_opt}",
+                                                class: if explode_draft_axis == axis_opt {
+                                                    "seg-btn active"
+                                                } else {
+                                                    "seg-btn"
+                                                },
+                                                onclick: move |_| {
+                                                    state.write().explode_draft_axis = axis_opt.to_string();
+                                                },
+                                                "{axis_label}"
                                             }
-                                            app.explode_draft_distance_text = raw;
-                                        },
-                                        onchange: move |evt: FormEvent| {
-                                            let raw = evt.value();
-                                            if let Some(bid) = active_body_id {
-                                                let mut app = state.write();
-                                                if let Ok(v) = raw.trim().parse::<f64>()
-                                                    && v.is_finite()
-                                                    && v >= 0.0
-                                                {
+                                        }
+                                    }
+                                }
+                                UnitExprInput {
+                                    id: Some("explode.distance".to_owned()),
+                                    label: "Dist".to_owned(),
+                                    value: strip_matching_unit_suffix(&explode_draft_distance_text, "mm"),
+                                    unit: "mm".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_length_mm(&raw)
+                                            && v >= 0.0
+                                        {
+                                            app.explode_draft_distance_mm = v;
+                                        }
+                                        app.explode_draft_distance_text = raw;
+                                    },
+                                    on_commit: move |raw: String| {
+                                        let mut app = state.write();
+                                        app.explode_draft_distance_text = raw.clone();
+                                        match app.eval_inline_length_mm(&raw) {
+                                            Ok(v) if v >= 0.0 => {
+                                                app.explode_draft_distance_mm = v;
+                                                if let Some(bid) = active_body_id {
                                                     let axis =
                                                         explode_axis_from_label(&app.explode_draft_axis);
                                                     app.add_or_update_explode_step(bid, axis, v);
                                                     sync_bridge(&bridge.read(), &app);
                                                 }
                                             }
-                                        },
-                                    }
+                                            Ok(_) => {
+                                                app.toast = Some((
+                                                    true,
+                                                    "Enter a non-negative distance in mm".to_string(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                        }
+                                    },
                                 }
                                 div { class: "explode-actions",
                                     button {
@@ -2023,23 +1983,21 @@ pub fn Inspector() -> Element {
                                         onclick: move |_| {
                                             if let Some(bid) = active_body_id {
                                                 let mut app = state.write();
-                                                let parsed = app
-                                                    .explode_draft_distance_text
-                                                    .trim()
-                                                    .parse::<f64>()
-                                                    .ok()
-                                                    .filter(|v| v.is_finite() && *v >= 0.0);
-                                                if let Some(dist) = parsed {
-                                                    let axis =
-                                                        explode_axis_from_label(&app.explode_draft_axis);
-                                                    app.add_or_update_explode_step(bid, axis, dist);
-                                                    sync_bridge(&bridge.read(), &app);
-                                                } else {
-                                                    app.toast = Some((
-                                                        true,
-                                                        "Enter a non-negative distance in mm"
-                                                            .to_string(),
-                                                    ));
+                                                let raw = app.explode_draft_distance_text.clone();
+                                                match app.eval_inline_length_mm(&raw) {
+                                                    Ok(dist) if dist >= 0.0 => {
+                                                        let axis =
+                                                            explode_axis_from_label(&app.explode_draft_axis);
+                                                        app.add_or_update_explode_step(bid, axis, dist);
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    }
+                                                    Ok(_) | Err(_) => {
+                                                        app.toast = Some((
+                                                            true,
+                                                            "Enter a non-negative distance in mm"
+                                                                .to_string(),
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         },
@@ -2215,6 +2173,34 @@ fn apply_directed_load_magnitude(force_n: &mut [f64; 3], dir: SimLoadDirection, 
                 *force_n = [0.0, 0.0, value];
             }
         }
+    }
+}
+
+fn infer_feature_field_unit(label: &str, val: &str) -> &'static str {
+    let val_lower = val.trim().to_ascii_lowercase();
+    let label_lower = label.trim().to_ascii_lowercase();
+    if val_lower.ends_with("deg")
+        || val_lower.ends_with('°')
+        || label_lower.contains("angle")
+        || label_lower.contains("draft")
+    {
+        "deg"
+    } else if val_lower.ends_with("mm")
+        || label_lower.contains("depth")
+        || label_lower.contains("radius")
+        || label_lower.contains("dist")
+        || label_lower.contains("width")
+        || label_lower.contains("length")
+        || label_lower.contains("height")
+        || label_lower.contains("thick")
+        || label_lower.contains("diam")
+        || label_lower.contains("offset")
+        || label_lower.contains("pitch")
+        || label_lower.contains("size")
+    {
+        "mm"
+    } else {
+        ""
     }
 }
 

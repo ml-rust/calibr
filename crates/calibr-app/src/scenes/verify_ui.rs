@@ -101,7 +101,8 @@ pub(super) fn shot_b03_palette_tooltip(
 pub(super) fn shot_b04_shading_nav() -> Result<ShotSpec, AppError> {
     let mut state = bracket_state(ThemeMode::Dark, false)?;
     state.scene.shading = ShadingMode::HiddenLine;
-    state.active_mode_pill_open = true;
+    state.active_mode_pill_open = false;
+    state.open_popover_id = Some("hud.shading".to_owned());
     state.nav_menu_open = true;
     state.viewcube_hovered = true;
     state.nav_preset = NavPreset::ClassicCad;

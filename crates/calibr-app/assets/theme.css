@@ -1193,6 +1193,14 @@
   color: var(--accent);
 }
 
+.vp-hud-top-right .popover-select-trigger {
+  height: 2.6rem;
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-hud);
+  box-shadow: var(--shadow-hud);
+  flex-shrink: 0;
+}
+
 .hud-dropdown {
   display: flex;
   flex-direction: column;
@@ -1536,6 +1544,10 @@
 .status-picker:hover {
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+.status-right .popover-select-trigger {
+  flex-shrink: 0;
 }
 
 .status-caret {
@@ -3978,6 +3990,10 @@
 
 .virtual-grid-row:hover {
   background-color: var(--bg-hover);
+}
+
+.virtual-grid-row.selected {
+  background-color: var(--accent-soft);
 }
 
 .virtual-grid-cell {

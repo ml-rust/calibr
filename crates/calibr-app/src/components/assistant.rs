@@ -13,6 +13,7 @@ use dioxus_native::winit::window::{Theme as WinitTheme, Window};
 
 use crate::components::markdown::render_markdown_blocks;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::widgets::{PopoverSelect, SelectOption};
 use crate::settings::ThemePreference;
 use crate::state::{
     ConnectionStatus, CopilotMessage, CopilotPlaybookKind, CopilotTab, PopupDragMode,
@@ -472,9 +473,21 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                     }
                 }
             } else if copilot.active_tab == CopilotTab::Settings {
+                {
+                    let profile_options: Vec<SelectOption> = PROFILE_ORDER
+                        .iter()
+                        .filter_map(|&pid| {
+                            copilot
+                                .settings
+                                .profiles
+                                .get(pid)
+                                .map(|prof| SelectOption::new(pid, prof.label.clone()))
+                        })
+                        .collect();
+                    rsx! {
                 div { class: "copilot-scroll assistant-settings-form",
                     div { class: "assistant-section-label", "Theme" }
-                    div { class: "assistant-profile-pills",
+                    div { class: "segmented-control",
                         for pref in [
                             ThemePreference::System,
                             ThemePreference::Light,
@@ -486,9 +499,9 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                     button {
                                         key: "theme-{pref.label()}",
                                         class: if copilot.settings.studio.theme == pref {
-                                            "mode-chip active"
+                                            "seg-btn active"
                                         } else {
-                                            "mode-chip"
+                                            "seg-btn"
                                         },
                                         onclick: move |_| {
                                             let sys_mode = win_for_theme
@@ -509,14 +522,14 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         }
                     }
                     div { class: "assistant-section-label", "Interface Size" }
-                    div { class: "assistant-profile-pills",
+                    div { class: "segmented-control",
                         for pct in crate::settings::UI_ZOOM_PRESETS {
                             button {
                                 key: "ui-zoom-{pct}",
                                 class: if state.read().ui_zoom_percent == pct {
-                                    "mode-chip active"
+                                    "seg-btn active"
                                 } else {
-                                    "mode-chip"
+                                    "seg-btn"
                                 },
                                 onclick: move |_| {
                                     let mut app = state.write();
@@ -530,13 +543,13 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         }
                     }
                     div { class: "assistant-section-label", "Scroll Zoom" }
-                    div { class: "assistant-profile-pills",
+                    div { class: "segmented-control",
                         button {
                             key: "scroll-zoom-standard",
                             class: if !state.read().invert_scroll_zoom {
-                                "mode-chip active"
+                                "seg-btn active"
                             } else {
-                                "mode-chip"
+                                "seg-btn"
                             },
                             onclick: move |_| {
                                 let mut app = state.write();
@@ -548,9 +561,9 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         button {
                             key: "scroll-zoom-inverted",
                             class: if state.read().invert_scroll_zoom {
-                                "mode-chip active"
+                                "seg-btn active"
                             } else {
-                                "mode-chip"
+                                "seg-btn"
                             },
                             onclick: move |_| {
                                 let mut app = state.write();
@@ -561,23 +574,16 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         }
                     }
                     div { class: "assistant-section-label", "Provider Profile" }
-                    div { class: "assistant-profile-pills",
-                        for pid in PROFILE_ORDER {
-                            if let Some(prof) = copilot.settings.profiles.get(pid) {
-                                button {
-                                    key: "prof-{pid}",
-                                    class: if active_profile_id == pid {
-                                        "mode-chip active"
-                                    } else {
-                                        "mode-chip"
-                                    },
-                                    onclick: move |_| {
-                                        state.write().assistant_select_profile(pid);
-                                    },
-                                    "{prof.label}"
-                                }
-                            }
-                        }
+                    PopoverSelect {
+                        id: "assistant.profile".to_owned(),
+                        label: String::new(),
+                        options: profile_options,
+                        selected: active_profile_id.clone(),
+                        compact: true,
+                        preferred_width: Some(210.0),
+                        on_select: move |pid: String| {
+                            state.write().assistant_select_profile(&pid);
+                        },
                     }
 
                     if let Some(prof) = active_profile {
@@ -811,6 +817,8 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                         }
                     }
                 }
+                    }
+                }
             } else {
                 // Chat tab: airy auto-scrolled thread + modern multi-line composer
                 if let Some(ref note) = copilot.context_note {
@@ -943,19 +951,19 @@ fn AssistantSurface(props: AssistantSurfaceProps) -> Element {
                                         "Document changed since preview. Re-preview or Discard."
                                     }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Volume Δ" }
                                     span { class: "field-value mono", "{pending.volume_delta_mm3:+.1} mm³" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Mass Δ" }
                                     span { class: "field-value mono", "{pending.mass_delta_g:+.2} g" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "DFM" }
                                     span { class: "field-value", "{pending.dfm_delta}" }
                                 }
-                                div { class: "field-row",
+                                div { class: "readout-row",
                                     span { class: "field-label", "Safety SF" }
                                     span { class: "field-value", "{pending.sf_delta}" }
                                 }

@@ -21,6 +21,24 @@ pub struct UnitExprInputProps {
     /// Optional external focus ring override.
     #[props(default)]
     pub focused: bool,
+    /// Disables editing when `true`.
+    #[props(default)]
+    pub disabled: bool,
+    /// Optional wrapper row CSS class (defaults to `"field-row"`).
+    #[props(default)]
+    pub wrapper_class: Option<String>,
+    /// Optional input placeholder string.
+    #[props(default)]
+    pub placeholder: Option<String>,
+    /// Optional focus callback.
+    #[props(default)]
+    pub on_focus: Option<EventHandler<()>>,
+    /// Optional blur callback.
+    #[props(default)]
+    pub on_blur: Option<EventHandler<()>>,
+    /// Optional keydown callback.
+    #[props(default)]
+    pub on_key_down: Option<EventHandler<KeyboardEvent>>,
     /// Optional live-typing handler invoked on `oninput`.
     #[props(default)]
     pub on_input: Option<EventHandler<String>>,
@@ -53,18 +71,24 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
     } else {
         "unit-expr-wrap"
     };
+    let row_cls = props.wrapper_class.as_deref().unwrap_or("field-row");
     let id_mount = props.id.clone();
+    let on_focus = props.on_focus;
+    let on_blur = props.on_blur;
+    let on_key_down = props.on_key_down;
     let on_input = props.on_input;
     let on_commit = props.on_commit;
 
     rsx! {
-        div { class: "field-row",
+        div { class: "{row_cls}",
             span { class: "field-label", "{props.label}" }
             div { class: "{wrap_cls}",
                 input {
                     id: props.id.clone(),
                     class: "field-input",
                     r#type: "text",
+                    disabled: props.disabled,
+                    placeholder: props.placeholder.clone(),
                     value: "{display_val}",
                     onmounted: move |evt| {
                         if let Some(ref node_id) = id_mount {
@@ -79,6 +103,9 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                     onfocus: move |_| {
                         is_focused.set(true);
                         state.write().text_input_focused = true;
+                        if let Some(cb) = &on_focus {
+                            cb.call(());
+                        }
                     },
                     onblur: move |_| {
                         is_focused.set(false);
@@ -87,6 +114,9 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                             && let Some(cb) = &on_commit
                         {
                             cb.call(val);
+                        }
+                        if let Some(cb) = &on_blur {
+                            cb.call(());
                         }
                     },
                     oninput: move |evt: FormEvent| {
@@ -103,6 +133,11 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                         draft.set(None);
                         if let Some(cb) = &on_commit {
                             cb.call(next_val);
+                        }
+                    },
+                    onkeydown: move |evt: KeyboardEvent| {
+                        if let Some(cb) = &on_key_down {
+                            cb.call(evt);
                         }
                     },
                 }

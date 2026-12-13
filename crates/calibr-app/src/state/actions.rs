@@ -8,7 +8,7 @@ use std::sync::Arc;
 use calibr::assembly::JointId;
 use calibr::draw::{export_sheet_dxf, export_sheet_pdfa2b, export_sheet_svg};
 use calibr::model::{BodyId, CstPatch, FeatureDecl, FeatureId, PatchOp};
-use calibr::sim::ElementOrder;
+use calibr::sim::{ElementOrder, RemoteCoupling, TorqueCoupling};
 use calibr::sketch::SketchConstraint;
 use calibr::view::{FeaPlotMode, NavPreset, ShadingMode, StandardView};
 use calibr_axp::{ActivityPhase, ActorKind, StudioAction, StudioActionResult};
@@ -18,7 +18,8 @@ use serde_json::json;
 
 use super::{
     CopilotPlaybookKind, CopilotTab, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
-    SimStudyKind, StudioState, WorkspaceMode, WorkspaceProfile,
+    SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshControlItem, SimStudyKind, SimSupportItem,
+    SimSupportKind, SimTargetRegion, StudioState, WorkspaceMode, WorkspaceProfile,
 };
 use crate::automation::build_studio_automation_state;
 use crate::components::icons::CadIcon;
@@ -37,6 +38,122 @@ fn parse_ergo_posture(raw: &str) -> Result<PostureMode, AppError> {
             "unknown ergonomic posture '{other}' (expected standing|seated)"
         ))),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_axp_sim_target(
+    state: &mut StudioState,
+    face_set: Option<&str>,
+    body_id: Option<u64>,
+    face_index: Option<u32>,
+    patch_kind: Option<&str>,
+    center_mm: Option<[f64; 3]>,
+    diameter_mm: Option<f64>,
+    width_mm: Option<f64>,
+    height_mm: Option<f64>,
+    tangent_u: Option<[f64; 3]>,
+    point_mm: Option<[f64; 3]>,
+    allow_all_bodies: bool,
+) -> Result<SimTargetRegion, AppError> {
+    if let Some(pos_mm) = point_mm {
+        if !pos_mm.iter().all(|v| v.is_finite()) {
+            return Err(AppError::Cli(
+                "point_mm components must be finite".to_owned(),
+            ));
+        }
+        return Ok(SimTargetRegion::Point { pos_mm });
+    }
+    let face_label = match (face_set, body_id, face_index) {
+        (Some(raw), _, _) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::Cli("face_set must not be empty".to_owned()));
+            }
+            Some(trimmed.to_owned())
+        }
+        (None, Some(bid), Some(fid)) => {
+            state.select_face(bid, fid, false)?;
+            Some(format!("Face {fid} (Body {bid})"))
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(AppError::Cli(
+                "specify both body_id and face_index when targeting a face by ID".to_owned(),
+            ));
+        }
+    };
+    if let Some(pk) = patch_kind {
+        let face = face_label.ok_or_else(|| {
+            AppError::Cli("localized patch requires face_set or (body_id, face_index)".to_owned())
+        })?;
+        let center = center_mm
+            .ok_or_else(|| AppError::Cli("localized patch requires center_mm".to_owned()))?;
+        if !center.iter().all(|v| v.is_finite()) {
+            return Err(AppError::Cli(
+                "center_mm components must be finite".to_owned(),
+            ));
+        }
+        return match pk.trim().to_ascii_lowercase().as_str() {
+            "circular" => {
+                let d = diameter_mm.ok_or_else(|| {
+                    AppError::Cli("circular patch requires diameter_mm".to_owned())
+                })?;
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(AppError::Cli(format!(
+                        "circular patch diameter_mm must be finite and > 0, got {d}"
+                    )));
+                }
+                Ok(SimTargetRegion::CircularPatch {
+                    face,
+                    center_mm: center,
+                    diameter_mm: d,
+                })
+            }
+            "rect" => {
+                let w = width_mm
+                    .ok_or_else(|| AppError::Cli("rect patch requires width_mm".to_owned()))?;
+                let h = height_mm
+                    .ok_or_else(|| AppError::Cli("rect patch requires height_mm".to_owned()))?;
+                if !w.is_finite() || w <= 0.0 || !h.is_finite() || h <= 0.0 {
+                    return Err(AppError::Cli(
+                        "rect patch width_mm and height_mm must be finite and > 0".to_owned(),
+                    ));
+                }
+                let tu = tangent_u.unwrap_or([1.0, 0.0, 0.0]);
+                if !tu.iter().all(|v| v.is_finite()) {
+                    return Err(AppError::Cli(
+                        "tangent_u components must be finite".to_owned(),
+                    ));
+                }
+                Ok(SimTargetRegion::RectPatch {
+                    face,
+                    center_mm: center,
+                    width_mm: w,
+                    height_mm: h,
+                    tangent_u: tu,
+                })
+            }
+            other => Err(AppError::Cli(format!(
+                "unknown patch_kind '{other}'; expected circular or rect"
+            ))),
+        };
+    }
+    if let Some(face) = face_label {
+        return Ok(SimTargetRegion::Faces(vec![face]));
+    }
+    if allow_all_bodies {
+        return Ok(SimTargetRegion::AllBodies);
+    }
+    if let Some(&(bid, fid)) = state.scene.selection.selected_faces.iter().next() {
+        return Ok(SimTargetRegion::Faces(vec![format!(
+            "Face {} (Body {})",
+            fid.index(),
+            bid.0
+        )]));
+    }
+    Err(AppError::Cli(
+        "specify face_set, (body_id, face_index), or select a face".to_owned(),
+    ))
 }
 
 fn parse_render_quality_preset(raw: &str) -> Result<RenderQualityPreset, AppError> {
@@ -2473,6 +2590,398 @@ impl StudioState {
                 (
                     format!("Set FEA plot mode to {norm}"),
                     json!({ "plot_mode": norm }),
+                )
+            }
+            StudioAction::SimAddSupport {
+                kind,
+                face_set,
+                body_id,
+                face_index,
+                name,
+                patch_kind,
+                center_mm,
+                diameter_mm,
+                width_mm,
+                height_mm,
+                tangent_u,
+                normal,
+                radial_fixed,
+                axial_fixed,
+                tangential_fixed,
+                axis_origin_mm,
+                axis_dir,
+                fix_xyz,
+                disp_mm,
+                k_n_n_mm3,
+                k_t_n_mm3,
+            } => {
+                let sup_kind = match kind
+                    .as_deref()
+                    .unwrap_or("fixed")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "fixed" => SimSupportKind::Fixed,
+                    "roller" => SimSupportKind::Roller,
+                    "pin" => SimSupportKind::Pin,
+                    "prescribed_displacement" => SimSupportKind::PrescribedDisplacement,
+                    "symmetry" => SimSupportKind::Symmetry,
+                    "elastic_winkler" => SimSupportKind::ElasticWinkler,
+                    other => {
+                        return Err(AppError::Cli(format!(
+                            "unknown support kind '{other}'; expected fixed, roller, pin, prescribed_displacement, symmetry, or elastic_winkler"
+                        )));
+                    }
+                };
+                let target = resolve_axp_sim_target(
+                    self,
+                    face_set.as_deref(),
+                    *body_id,
+                    *face_index,
+                    patch_kind.as_deref(),
+                    *center_mm,
+                    *diameter_mm,
+                    *width_mm,
+                    *height_mm,
+                    *tangent_u,
+                    None,
+                    false,
+                )?;
+                self.sim_setup.reconcile_legacy_sync();
+                let id = self.sim_setup.next_support_id();
+                let item_name = name
+                    .clone()
+                    .unwrap_or_else(|| format!("{} {id}", sup_kind.label()));
+                let defaults = SimSupportItem::default();
+                self.sim_setup.supports.push(SimSupportItem {
+                    id,
+                    name: item_name.clone(),
+                    enabled: true,
+                    kind: sup_kind,
+                    target,
+                    normal: *normal,
+                    radial_fixed: radial_fixed.unwrap_or(defaults.radial_fixed),
+                    axial_fixed: axial_fixed.unwrap_or(defaults.axial_fixed),
+                    tangential_fixed: tangential_fixed.unwrap_or(defaults.tangential_fixed),
+                    axis_origin_mm: axis_origin_mm.unwrap_or(defaults.axis_origin_mm),
+                    axis_dir: axis_dir.unwrap_or(defaults.axis_dir),
+                    fix_xyz: fix_xyz.unwrap_or(defaults.fix_xyz),
+                    disp_mm: disp_mm.unwrap_or(defaults.disp_mm),
+                    csys: defaults.csys,
+                    k_n_n_mm3: k_n_n_mm3.unwrap_or(defaults.k_n_n_mm3),
+                    k_t_n_mm3: k_t_n_mm3.unwrap_or(defaults.k_t_n_mm3),
+                });
+                let idx = self.sim_setup.supports.len() - 1;
+                self.sim_setup.active_support_idx = idx;
+                self.sim_setup.sync_items_to_legacy();
+                self.inspector = InspectorPanel::SimSetup;
+                self.update_sim_overlay_arrows();
+                self.bump_sketch_revision();
+                (
+                    format!("Added {} support '{item_name}'", sup_kind.label()),
+                    json!({
+                        "id": id,
+                        "index": idx,
+                        "count": self.sim_setup.supports.len(),
+                        "kind": sup_kind.slug(),
+                    }),
+                )
+            }
+            StudioAction::SimRemoveSupport { index, id } => {
+                self.sim_setup.reconcile_legacy_sync();
+                if self.sim_setup.supports.is_empty() {
+                    return Err(AppError::Cli("no supports to remove".to_owned()));
+                }
+                let pos = if let Some(target_id) = id {
+                    self.sim_setup
+                        .supports
+                        .iter()
+                        .position(|s| s.id == *target_id)
+                        .ok_or_else(|| AppError::Cli(format!("support id {target_id} not found")))?
+                } else {
+                    let idx = index.unwrap_or(self.sim_setup.active_support_idx);
+                    if idx >= self.sim_setup.supports.len() {
+                        return Err(AppError::Cli(format!(
+                            "support index {idx} out of range (len={})",
+                            self.sim_setup.supports.len()
+                        )));
+                    }
+                    idx
+                };
+                let removed = self.sim_setup.supports.remove(pos);
+                self.sim_setup.sync_items_to_legacy();
+                self.update_sim_overlay_arrows();
+                self.bump_sketch_revision();
+                (
+                    format!("Removed support '{}'", removed.name),
+                    json!({
+                        "removed_id": removed.id,
+                        "count": self.sim_setup.supports.len(),
+                    }),
+                )
+            }
+            StudioAction::SimSelectSupport { index } => {
+                self.sim_setup.reconcile_legacy_sync();
+                if *index >= self.sim_setup.supports.len() {
+                    return Err(AppError::Cli(format!(
+                        "support index {index} out of range (len={})",
+                        self.sim_setup.supports.len()
+                    )));
+                }
+                self.sim_setup.active_support_idx = *index;
+                self.inspector = InspectorPanel::SimSetup;
+                self.bump_sketch_revision();
+                (
+                    format!("Selected support index {index}"),
+                    json!({ "active_support_idx": index }),
+                )
+            }
+            StudioAction::SimAddLoad {
+                kind,
+                face_set,
+                body_id,
+                face_index,
+                name,
+                patch_kind,
+                center_mm,
+                diameter_mm,
+                width_mm,
+                height_mm,
+                tangent_u,
+                point_mm,
+                force_n,
+                pressure_mpa,
+                torque_nm,
+                ref_point_mm,
+                axis_dir,
+                moment_nm,
+                gravity_m_s2,
+                fluid_density_kg_m3,
+                compressive_only,
+                bearing_load_dir,
+                bearing_total_force_n,
+                omega_rad_s,
+                alpha_rad_s2,
+                coupling,
+            } => {
+                let load_kind = match kind
+                    .as_deref()
+                    .unwrap_or("distributed_force")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "distributed_force" | "distributed" => SimLoadKind::DistributedForce,
+                    "pressure" => SimLoadKind::Pressure,
+                    "point_force" | "point" => SimLoadKind::PointForce,
+                    "torque" => SimLoadKind::Torque,
+                    "hydrostatic" => SimLoadKind::Hydrostatic,
+                    "bearing" => SimLoadKind::Bearing,
+                    "remote_force" | "remote" => SimLoadKind::RemoteForce,
+                    "gravity" => SimLoadKind::Gravity,
+                    "centrifugal" => SimLoadKind::Centrifugal,
+                    other => {
+                        return Err(AppError::Cli(format!("unknown load kind '{other}'")));
+                    }
+                };
+                let is_body_load =
+                    matches!(load_kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal);
+                let target = resolve_axp_sim_target(
+                    self,
+                    face_set.as_deref(),
+                    *body_id,
+                    *face_index,
+                    patch_kind.as_deref(),
+                    *center_mm,
+                    *diameter_mm,
+                    *width_mm,
+                    *height_mm,
+                    *tangent_u,
+                    *point_mm,
+                    is_body_load,
+                )?;
+                self.sim_setup.reconcile_legacy_sync();
+                let id = self.sim_setup.next_load_id();
+                let item_name = name
+                    .clone()
+                    .unwrap_or_else(|| format!("{} {id}", load_kind.label()));
+                let defaults = SimLoadItem::default();
+                let f = force_n.unwrap_or(defaults.force_n);
+                let dir = SimLoadDirection::from_force_vector(f);
+                let torque_coupling = match coupling
+                    .as_deref()
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("rigid_rbe2") => TorqueCoupling::RigidRbe2,
+                    Some("distributing_rbe3" | "deformable_rbe3") => {
+                        TorqueCoupling::DistributingRbe3
+                    }
+                    _ => defaults.torque_coupling,
+                };
+                let remote_coupling = match coupling
+                    .as_deref()
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("rigid_rbe2") => RemoteCoupling::RigidRbe2,
+                    _ => RemoteCoupling::DeformableRbe3,
+                };
+                self.sim_setup.loads.push(SimLoadItem {
+                    id,
+                    name: item_name.clone(),
+                    enabled: true,
+                    kind: load_kind,
+                    target,
+                    direction: dir,
+                    force_n: f,
+                    csys: defaults.csys,
+                    distribution: defaults.distribution,
+                    pressure_mpa: pressure_mpa.unwrap_or(defaults.pressure_mpa),
+                    torque_nm: torque_nm.unwrap_or(defaults.torque_nm),
+                    torque_coupling,
+                    ref_point_mm: ref_point_mm.unwrap_or(defaults.ref_point_mm),
+                    axis_dir: axis_dir.unwrap_or(defaults.axis_dir),
+                    axis_origin_mm: None,
+                    torque_axis_dir: *axis_dir,
+                    fluid_density_kg_m3: fluid_density_kg_m3
+                        .unwrap_or(defaults.fluid_density_kg_m3),
+                    gravity_m_s2: gravity_m_s2.unwrap_or(defaults.gravity_m_s2),
+                    compressive_only: compressive_only.unwrap_or(defaults.compressive_only),
+                    bearing_load_dir: bearing_load_dir.unwrap_or(defaults.bearing_load_dir),
+                    bearing_profile: defaults.bearing_profile,
+                    bearing_total_force_n: bearing_total_force_n
+                        .unwrap_or(defaults.bearing_total_force_n),
+                    remote_moment_nm: moment_nm.unwrap_or(defaults.remote_moment_nm),
+                    remote_coupling,
+                    omega_rad_s: omega_rad_s.unwrap_or(defaults.omega_rad_s),
+                    alpha_rad_s2: alpha_rad_s2.unwrap_or(defaults.alpha_rad_s2),
+                });
+                let idx = self.sim_setup.loads.len() - 1;
+                self.sim_setup.active_load_idx = idx;
+                self.sim_setup.sync_items_to_legacy();
+                self.inspector = InspectorPanel::SimSetup;
+                self.update_sim_overlay_arrows();
+                self.bump_sketch_revision();
+                (
+                    format!("Added {} load '{item_name}'", load_kind.label()),
+                    json!({
+                        "id": id,
+                        "index": idx,
+                        "count": self.sim_setup.loads.len(),
+                        "kind": load_kind.slug(),
+                    }),
+                )
+            }
+            StudioAction::SimRemoveLoad { index, id } => {
+                self.sim_setup.reconcile_legacy_sync();
+                if self.sim_setup.loads.is_empty() {
+                    return Err(AppError::Cli("no loads to remove".to_owned()));
+                }
+                let pos = if let Some(target_id) = id {
+                    self.sim_setup
+                        .loads
+                        .iter()
+                        .position(|l| l.id == *target_id)
+                        .ok_or_else(|| AppError::Cli(format!("load id {target_id} not found")))?
+                } else {
+                    let idx = index.unwrap_or(self.sim_setup.active_load_idx);
+                    if idx >= self.sim_setup.loads.len() {
+                        return Err(AppError::Cli(format!(
+                            "load index {idx} out of range (len={})",
+                            self.sim_setup.loads.len()
+                        )));
+                    }
+                    idx
+                };
+                let removed = self.sim_setup.loads.remove(pos);
+                self.sim_setup.sync_items_to_legacy();
+                self.update_sim_overlay_arrows();
+                self.bump_sketch_revision();
+                (
+                    format!("Removed load '{}'", removed.name),
+                    json!({
+                        "removed_id": removed.id,
+                        "count": self.sim_setup.loads.len(),
+                    }),
+                )
+            }
+            StudioAction::SimSelectLoad { index } => {
+                self.sim_setup.reconcile_legacy_sync();
+                if *index >= self.sim_setup.loads.len() {
+                    return Err(AppError::Cli(format!(
+                        "load index {index} out of range (len={})",
+                        self.sim_setup.loads.len()
+                    )));
+                }
+                self.sim_setup.active_load_idx = *index;
+                self.inspector = InspectorPanel::SimSetup;
+                self.bump_sketch_revision();
+                (
+                    format!("Selected load index {index}"),
+                    json!({ "active_load_idx": index }),
+                )
+            }
+            StudioAction::SimSetMeshControl {
+                face_set,
+                body_id,
+                face_index,
+                patch_kind,
+                center_mm,
+                diameter_mm,
+                width_mm,
+                height_mm,
+                tangent_u,
+                point_mm,
+                target_edge_mm,
+                growth_rate,
+                radius_mm,
+                name,
+                clear,
+            } => {
+                if !target_edge_mm.is_finite() || *target_edge_mm <= 0.0 {
+                    return Err(AppError::Cli(format!(
+                        "target_edge_mm must be finite and > 0, got {target_edge_mm}"
+                    )));
+                }
+                let target = resolve_axp_sim_target(
+                    self,
+                    face_set.as_deref(),
+                    *body_id,
+                    *face_index,
+                    patch_kind.as_deref(),
+                    *center_mm,
+                    *diameter_mm,
+                    *width_mm,
+                    *height_mm,
+                    *tangent_u,
+                    *point_mm,
+                    true,
+                )?;
+                if clear.unwrap_or(false) {
+                    self.sim_setup.mesh_controls.clear();
+                }
+                let id = self.sim_setup.next_mesh_control_id();
+                let item_name = name.clone().unwrap_or_else(|| format!("Mesh Control {id}"));
+                self.sim_setup.mesh_controls.push(SimMeshControlItem {
+                    id,
+                    name: item_name.clone(),
+                    enabled: true,
+                    target,
+                    target_edge_mm: *target_edge_mm,
+                    growth_rate: growth_rate.unwrap_or(1.35),
+                    radius_mm: *radius_mm,
+                });
+                self.inspector = InspectorPanel::SimSetup;
+                self.bump_sketch_revision();
+                (
+                    format!("Added mesh control '{item_name}' ({target_edge_mm:.2} mm)"),
+                    json!({
+                        "id": id,
+                        "count": self.sim_setup.mesh_controls.len(),
+                        "target_edge_mm": target_edge_mm,
+                    }),
                 )
             }
         };

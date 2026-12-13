@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use calibr::sim::{ElementOrder, HAdaptiveStep, StaticFeaResult, StressProbeResult, TetMesh};
+use calibr::sim::{
+    BearingProfile, ElementOrder, ForceDistribution, HAdaptiveStep, LoadCsys, RemoteCoupling,
+    StaticFeaResult, StressProbeResult, TetMesh, TorqueCoupling,
+};
 use calibr::view::FeaPlotMode;
 use matlr::{ElasticLaw, FailureCriterion, MaterialCategory, MaterialRegistry, SolidMaterial};
 use serde::{Deserialize, Serialize};
@@ -64,29 +67,44 @@ const fn default_fos_threshold() -> f64 {
     2.0
 }
 
-/// Structural load formulation applied on `sim_setup.load_set`.
+/// Structural load formulation applied on a load target in [`SimSetupState`].
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 pub enum SimLoadKind {
-    /// Total force `[Fx, Fy, Fz]` distributed evenly across all nodes on `load_set`.
+    /// Total force `[Fx, Fy, Fz]` distributed evenly across all nodes/triangles on the target.
     #[default]
     DistributedForce,
     /// Uniform normal surface pressure in `MPa` acting inward along `-face_normal`.
     Pressure,
-    /// Concentrated `[Fx, Fy, Fz]` force applied to the single node nearest the face centroid.
+    /// Concentrated `[Fx, Fy, Fz]` force applied to a 3D point or target face centroid.
     PointForce,
-    /// Rotational torque/moment in `N·m` about `face_normal` assembled as tangential force couples.
+    /// Rotational torque/moment in `N·m` about `(axis_origin_mm, axis_dir)`.
     Torque,
+    /// Hydrostatic normal pressure `p(x) = p0 + rho * g . (x - ref_point)`.
+    Hydrostatic,
+    /// Consistent compression-only bearing load on cylindrical bore/pin faces.
+    Bearing,
+    /// Remote force and moment applied at `ref_point_mm` and coupled via RBE2/RBE3.
+    RemoteForce,
+    /// Volumetric gravitational body load `rho * g`.
+    Gravity,
+    /// Volumetric centrifugal and Euler angular-acceleration body load.
+    Centrifugal,
 }
 
 impl SimLoadKind {
-    /// All 4 structural load types in canonical selector order.
-    pub const ALL: [Self; 4] = [
+    /// All 9 structural load types in canonical selector order.
+    pub const ALL: [Self; 9] = [
         Self::DistributedForce,
         Self::Pressure,
         Self::PointForce,
         Self::Torque,
+        Self::Hydrostatic,
+        Self::Bearing,
+        Self::RemoteForce,
+        Self::Gravity,
+        Self::Centrifugal,
     ];
 
     /// Human-readable dropdown label.
@@ -97,6 +115,11 @@ impl SimLoadKind {
             Self::Pressure => "Normal Pressure",
             Self::PointForce => "Point Load",
             Self::Torque => "Torque / Moment",
+            Self::Hydrostatic => "Hydrostatic Pressure",
+            Self::Bearing => "Bearing Load",
+            Self::RemoteForce => "Remote Force",
+            Self::Gravity => "Gravity",
+            Self::Centrifugal => "Centrifugal",
         }
     }
 
@@ -108,6 +131,11 @@ impl SimLoadKind {
             Self::Pressure => "pressure",
             Self::PointForce => "point",
             Self::Torque => "torque",
+            Self::Hydrostatic => "hydrostatic",
+            Self::Bearing => "bearing",
+            Self::RemoteForce => "remote",
+            Self::Gravity => "gravity",
+            Self::Centrifugal => "centrifugal",
         }
     }
 
@@ -119,6 +147,11 @@ impl SimLoadKind {
             Self::Pressure => "Pressure",
             Self::PointForce => "Point Fz",
             Self::Torque => "Torque",
+            Self::Hydrostatic => "Ref Pressure p0",
+            Self::Bearing => "Bearing Force",
+            Self::RemoteForce => "Remote Force",
+            Self::Gravity => "Gravity g",
+            Self::Centrifugal => "Angular Vel ω",
         }
     }
 
@@ -126,9 +159,11 @@ impl SimLoadKind {
     #[must_use]
     pub const fn unit_label(self) -> &'static str {
         match self {
-            Self::DistributedForce | Self::PointForce => "N",
-            Self::Pressure => "MPa",
+            Self::DistributedForce | Self::PointForce | Self::Bearing | Self::RemoteForce => "N",
+            Self::Pressure | Self::Hydrostatic => "MPa",
             Self::Torque => "N·m",
+            Self::Gravity => "m/s²",
+            Self::Centrifugal => "rad/s",
         }
     }
 
@@ -140,6 +175,11 @@ impl SimLoadKind {
             Self::Pressure => "Pressure",
             Self::PointForce => "Point",
             Self::Torque => "Torque",
+            Self::Hydrostatic => "Hydrostatic",
+            Self::Bearing => "Bearing",
+            Self::RemoteForce => "Remote",
+            Self::Gravity => "Gravity",
+            Self::Centrifugal => "Centrifugal",
         }
     }
 }
@@ -150,6 +190,432 @@ const fn default_pressure_mpa() -> f64 {
 
 const fn default_torque_nm() -> f64 {
     10.0
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_fix_all() -> [bool; 3] {
+    [true, true, true]
+}
+
+const fn default_axis_z() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
+const fn default_neg_z() -> [f64; 3] {
+    [0.0, 0.0, -1.0]
+}
+
+const fn default_force_n() -> [f64; 3] {
+    [0.0, 0.0, -1000.0]
+}
+
+const fn default_load_csys() -> LoadCsys {
+    LoadCsys::Global
+}
+
+const fn default_winkler_kn() -> f64 {
+    10.0
+}
+
+const fn default_fluid_density() -> f64 {
+    1000.0
+}
+
+const fn default_gravity() -> [f64; 3] {
+    [0.0, 0.0, -9.806_65]
+}
+
+const fn default_bearing_profile() -> BearingProfile {
+    BearingProfile::Cosine
+}
+
+const fn default_bearing_force() -> f64 {
+    1000.0
+}
+
+const fn default_growth_rate() -> f64 {
+    1.35
+}
+
+/// Geometric target region for a structural support, load, or mesh control item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SimTargetRegion {
+    /// One or more boundary face labels (`"Face N (Body M)"`, `"X-min"`, `"X-max"`, etc.).
+    Faces(Vec<String>),
+    /// Circular patch of diameter `diameter_mm` centered at `center_mm` on `face`.
+    CircularPatch {
+        /// Host face label (`"Face N (Body M)"` or extremal face set).
+        face: String,
+        /// Patch center `[x, y, z]` in millimeters.
+        center_mm: [f64; 3],
+        /// Patch diameter in millimeters (`> 0`).
+        diameter_mm: f64,
+    },
+    /// Oriented rectangular patch of dimensions `width_mm x height_mm` on `face`.
+    RectPatch {
+        /// Host face label (`"Face N (Body M)"` or extremal face set).
+        face: String,
+        /// Patch center `[x, y, z]` in millimeters.
+        center_mm: [f64; 3],
+        /// Full width along `tangent_u` in millimeters (`> 0`).
+        width_mm: f64,
+        /// Full height perpendicular to `tangent_u` in millimeters (`> 0`).
+        height_mm: f64,
+        /// Preferred in-plane U tangent direction vector.
+        tangent_u: [f64; 3],
+    },
+    /// Concentrated 3D point coordinate `[x, y, z]` in millimeters.
+    Point {
+        /// 3D point coordinates in millimeters.
+        pos_mm: [f64; 3],
+    },
+    /// Entire solid body domain (used by volumetric body loads such as `Gravity` and `Centrifugal`).
+    AllBodies,
+}
+
+impl Default for SimTargetRegion {
+    fn default() -> Self {
+        Self::Faces(Vec::new())
+    }
+}
+
+impl SimTargetRegion {
+    /// Returns `true` when this target holds no selected faces or invalid empty host face.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Faces(faces) => faces.iter().all(|f| f.trim().is_empty()),
+            Self::CircularPatch { face, .. } | Self::RectPatch { face, .. } => {
+                face.trim().is_empty()
+            }
+            Self::Point { .. } | Self::AllBodies => false,
+        }
+    }
+
+    /// Returns a compact legacy face-set label representing this target.
+    #[must_use]
+    pub fn primary_label(&self) -> String {
+        match self {
+            Self::Faces(faces) => faces
+                .iter()
+                .find(|f| !f.trim().is_empty())
+                .cloned()
+                .unwrap_or_default(),
+            Self::CircularPatch { face, .. } | Self::RectPatch { face, .. } => face.clone(),
+            Self::Point { pos_mm } => {
+                format!(
+                    "Point ({:.1}, {:.1}, {:.1})",
+                    pos_mm[0], pos_mm[1], pos_mm[2]
+                )
+            }
+            Self::AllBodies => "All Bodies".to_owned(),
+        }
+    }
+
+    /// Assigns a face label onto this target, preserving patch geometry when already a patch.
+    pub fn set_primary_face(&mut self, face_label: String) {
+        match self {
+            Self::Faces(faces) => {
+                faces.clear();
+                if !face_label.trim().is_empty() {
+                    faces.push(face_label);
+                }
+            }
+            Self::CircularPatch { face, .. } | Self::RectPatch { face, .. } => {
+                *face = face_label;
+            }
+            Self::Point { .. } | Self::AllBodies => {
+                *self = Self::Faces(if face_label.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![face_label]
+                });
+            }
+        }
+    }
+}
+
+/// Structural restraint formulation for a [`SimSupportItem`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SimSupportKind {
+    /// Fully clamped (`ux = uy = uz = 0`).
+    #[default]
+    Fixed,
+    /// Frictionless roller (`u . n = 0`) allowing tangential sliding.
+    Roller,
+    /// Cylindrical pin support with independent `[radial, axial, tangential]` restraint toggles.
+    Pin,
+    /// Prescribed displacement along selected axes in `csys`.
+    PrescribedDisplacement,
+    /// Planar symmetry restraint (`u . n = 0`).
+    Symmetry,
+    /// Elastic Winkler surface foundation with normal/tangential stiffness (`N/mm^3`).
+    ElasticWinkler,
+}
+
+impl SimSupportKind {
+    /// All 6 structural support formulations in canonical order.
+    pub const ALL: [Self; 6] = [
+        Self::Fixed,
+        Self::Roller,
+        Self::Pin,
+        Self::PrescribedDisplacement,
+        Self::Symmetry,
+        Self::ElasticWinkler,
+    ];
+
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fixed => "Fixed",
+            Self::Roller => "Roller",
+            Self::Pin => "Pin",
+            Self::PrescribedDisplacement => "Prescribed Disp",
+            Self::Symmetry => "Symmetry",
+            Self::ElasticWinkler => "Elastic Winkler",
+        }
+    }
+
+    /// Canonical snake_case slug.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Roller => "roller",
+            Self::Pin => "pin",
+            Self::PrescribedDisplacement => "prescribed_displacement",
+            Self::Symmetry => "symmetry",
+            Self::ElasticWinkler => "elastic_winkler",
+        }
+    }
+}
+
+/// Single configurable structural support boundary condition in [`SimSetupState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimSupportItem {
+    /// Unique support item identifier within the study.
+    pub id: u64,
+    /// Display name (for example `"Support 1"`).
+    pub name: String,
+    /// Whether this support participates in meshing, solving, and 3D glyph rendering.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Support formulation (`Fixed`, `Roller`, `Pin`, `PrescribedDisplacement`, `Symmetry`, `ElasticWinkler`).
+    #[serde(default)]
+    pub kind: SimSupportKind,
+    /// Target geometric region for this support.
+    #[serde(default)]
+    pub target: SimTargetRegion,
+    /// Optional explicit unit normal override for `Roller` and `Symmetry`.
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
+    /// Cylindrical `Pin` radial restraint (`u_r = 0`).
+    #[serde(default = "default_true")]
+    pub radial_fixed: bool,
+    /// Cylindrical `Pin` axial restraint (`u_z = 0`).
+    #[serde(default)]
+    pub axial_fixed: bool,
+    /// Cylindrical `Pin` circumferential restraint (`u_theta = 0`).
+    #[serde(default)]
+    pub tangential_fixed: bool,
+    /// Axis origin `[x, y, z]` in millimeters for `Pin`.
+    #[serde(default)]
+    pub axis_origin_mm: [f64; 3],
+    /// Axis direction vector for `Pin`.
+    #[serde(default = "default_axis_z")]
+    pub axis_dir: [f64; 3],
+    /// Restrained axes `[X, Y, Z]` for `PrescribedDisplacement`.
+    #[serde(default = "default_fix_all")]
+    pub fix_xyz: [bool; 3],
+    /// Prescribed displacement components `[ux, uy, uz]` in millimeters for `PrescribedDisplacement`.
+    #[serde(default)]
+    pub disp_mm: [f64; 3],
+    /// Coordinate frame interpreting `fix_xyz` and `disp_mm` for `PrescribedDisplacement`.
+    #[serde(default = "default_load_csys")]
+    pub csys: LoadCsys,
+    /// Normal elastic foundation stiffness `k_n` in `N/mm^3` for `ElasticWinkler`.
+    #[serde(default = "default_winkler_kn")]
+    pub k_n_n_mm3: f64,
+    /// Tangential elastic foundation stiffness `k_t` in `N/mm^3` for `ElasticWinkler`.
+    #[serde(default)]
+    pub k_t_n_mm3: f64,
+}
+
+impl Default for SimSupportItem {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "Support 1".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Fixed,
+            target: SimTargetRegion::default(),
+            normal: None,
+            radial_fixed: true,
+            axial_fixed: false,
+            tangential_fixed: false,
+            axis_origin_mm: [0.0, 0.0, 0.0],
+            axis_dir: default_axis_z(),
+            fix_xyz: default_fix_all(),
+            disp_mm: [0.0, 0.0, 0.0],
+            csys: default_load_csys(),
+            k_n_n_mm3: default_winkler_kn(),
+            k_t_n_mm3: 0.0,
+        }
+    }
+}
+
+/// Single configurable structural load item in [`SimSetupState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimLoadItem {
+    /// Unique load item identifier within the study.
+    pub id: u64,
+    /// Display name (for example `"Load 1"`).
+    pub name: String,
+    /// Whether this load participates in meshing, solving, and 3D glyph rendering.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Structural load formulation.
+    #[serde(default)]
+    pub kind: SimLoadKind,
+    /// Target geometric region for this load.
+    #[serde(default)]
+    pub target: SimTargetRegion,
+    /// Directional preset for vector force loads.
+    #[serde(default)]
+    pub direction: SimLoadDirection,
+    /// Force vector `[Fx, Fy, Fz]` in Newtons (or traction in MPa when `distribution == TractionMpa`).
+    #[serde(default = "default_force_n")]
+    pub force_n: [f64; 3],
+    /// Coordinate frame interpreting `force_n`.
+    #[serde(default = "default_load_csys")]
+    pub csys: LoadCsys,
+    /// Total resultant vs direct traction intensity for `DistributedForce`.
+    #[serde(default)]
+    pub distribution: ForceDistribution,
+    /// Uniform normal surface pressure in `MPa` (`Pressure`), or reference pressure `p0` (`Hydrostatic`).
+    #[serde(default = "default_pressure_mpa")]
+    pub pressure_mpa: f64,
+    /// Rotational torque/moment in `N·m` about `(axis_origin_mm, axis_dir)` for `Torque`.
+    #[serde(default = "default_torque_nm")]
+    pub torque_nm: f64,
+    /// Coupling formulation for `Torque` (`ConsistentCouple`, `RigidRbe2`, `DistributingRbe3`).
+    #[serde(default)]
+    pub torque_coupling: TorqueCoupling,
+    /// Reference/axis origin `[x, y, z]` in millimeters (`Hydrostatic`, `Bearing`, `RemoteForce`, `Centrifugal`).
+    #[serde(default)]
+    pub ref_point_mm: [f64; 3],
+    /// Axis direction vector (`Bearing`, `Centrifugal`).
+    #[serde(default = "default_axis_z")]
+    pub axis_dir: [f64; 3],
+    /// Optional explicit torque/bearing/centrifugal axis origin (`None` derives from target face centroid).
+    #[serde(default)]
+    pub axis_origin_mm: Option<[f64; 3]>,
+    /// Optional explicit torque axis direction (`None` derives from target face outward normal).
+    #[serde(default)]
+    pub torque_axis_dir: Option<[f64; 3]>,
+    /// Fluid mass density in `kg/m^3` for `Hydrostatic`.
+    #[serde(default = "default_fluid_density")]
+    pub fluid_density_kg_m3: f64,
+    /// Gravitational acceleration `[gx, gy, gz]` in `m/s^2` (`Hydrostatic`, `Gravity`).
+    #[serde(default = "default_gravity")]
+    pub gravity_m_s2: [f64; 3],
+    /// Clamps negative suction pressure to zero when `true` (`Hydrostatic`).
+    #[serde(default = "default_true")]
+    pub compressive_only: bool,
+    /// Bearing radial load direction vector (`Bearing`).
+    #[serde(default = "default_neg_z")]
+    pub bearing_load_dir: [f64; 3],
+    /// Bearing contact pressure profile (`Bearing`).
+    #[serde(default = "default_bearing_profile")]
+    pub bearing_profile: BearingProfile,
+    /// Total bearing resultant force in Newtons (`Bearing`).
+    #[serde(default = "default_bearing_force")]
+    pub bearing_total_force_n: f64,
+    /// Remote moment vector `[Mx, My, Mz]` in `N·m` (`RemoteForce`).
+    #[serde(default)]
+    pub remote_moment_nm: [f64; 3],
+    /// Remote coupling formulation (`RemoteForce`).
+    #[serde(default)]
+    pub remote_coupling: RemoteCoupling,
+    /// Angular velocity `omega` in `rad/s` (`Centrifugal`).
+    #[serde(default)]
+    pub omega_rad_s: f64,
+    /// Angular acceleration `alpha` in `rad/s^2` (`Centrifugal`).
+    #[serde(default)]
+    pub alpha_rad_s2: f64,
+}
+
+impl Default for SimLoadItem {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "Load 1".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::DistributedForce,
+            target: SimTargetRegion::default(),
+            direction: SimLoadDirection::GlobalNegZ,
+            force_n: default_force_n(),
+            csys: default_load_csys(),
+            distribution: ForceDistribution::Total,
+            pressure_mpa: default_pressure_mpa(),
+            torque_nm: default_torque_nm(),
+            torque_coupling: TorqueCoupling::ConsistentCouple,
+            ref_point_mm: [0.0, 0.0, 0.0],
+            axis_dir: default_axis_z(),
+            axis_origin_mm: None,
+            torque_axis_dir: None,
+            fluid_density_kg_m3: default_fluid_density(),
+            gravity_m_s2: default_gravity(),
+            compressive_only: true,
+            bearing_load_dir: default_neg_z(),
+            bearing_profile: default_bearing_profile(),
+            bearing_total_force_n: default_bearing_force(),
+            remote_moment_nm: [0.0, 0.0, 0.0],
+            remote_coupling: RemoteCoupling::DeformableRbe3,
+            omega_rad_s: 0.0,
+            alpha_rad_s2: 0.0,
+        }
+    }
+}
+
+/// Local mesh refinement control attached to a target face, patch, or 3D point in [`SimSetupState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimMeshControlItem {
+    /// Unique mesh control identifier within the study.
+    pub id: u64,
+    /// Display name (for example `"Control 1"`).
+    pub name: String,
+    /// Whether this mesh control is active during meshing and solving.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Target geometric region (`Faces`, `CircularPatch`, `RectPatch`, or `Point`).
+    #[serde(default)]
+    pub target: SimTargetRegion,
+    /// Target local element edge length in millimeters (`> 0`).
+    pub target_edge_mm: f64,
+    /// Geometric Lipschitz gradation rate (`> 1.0`, default `1.35`).
+    #[serde(default = "default_growth_rate")]
+    pub growth_rate: f64,
+    /// Optional explicit spherical refinement radius around a `Point` target in millimeters.
+    #[serde(default)]
+    pub radius_mm: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LegacySimSnapshot {
+    fixed_set: String,
+    load_set: String,
+    load_kind: SimLoadKind,
+    load_direction: SimLoadDirection,
+    load_force_n: [f64; 3],
+    load_pressure_mpa: f64,
+    load_torque_nm: f64,
 }
 
 /// Explicit directional basis for structural force loads in `SimSetup`.
@@ -409,6 +875,24 @@ pub struct SimSetupState {
     /// Rotational torque/moment in `N·m` about the load face normal for `Torque`.
     #[serde(default = "default_torque_nm")]
     pub load_torque_nm: f64,
+    /// Multi-item structural support boundary conditions.
+    #[serde(default)]
+    pub supports: Vec<SimSupportItem>,
+    /// Multi-item structural load specifications.
+    #[serde(default)]
+    pub loads: Vec<SimLoadItem>,
+    /// Local mesh refinement controls applied during tetrahedral meshing.
+    #[serde(default)]
+    pub mesh_controls: Vec<SimMeshControlItem>,
+    /// Currently selected index into [`Self::supports`].
+    #[serde(default)]
+    pub active_support_idx: usize,
+    /// Currently selected index into [`Self::loads`].
+    #[serde(default)]
+    pub active_load_idx: usize,
+    /// Last reconciled snapshot of legacy fields to detect direct legacy mutations.
+    #[serde(skip)]
+    pub(crate) last_synced_legacy: Option<LegacySimSnapshot>,
     /// `true` while an asynchronous background FEA solve is currently executing.
     #[serde(skip)]
     pub is_solving: bool,
@@ -442,6 +926,15 @@ pub struct SimSetupState {
     /// Global force-balance residual `||ΣF + ΣR||_2` in Newtons from the last solve.
     #[serde(default)]
     pub reaction_balance_residual_n: Option<f64>,
+    /// Net applied moment `[Mx, My, Mz]` about the origin in `N·m` from the last static study solve.
+    #[serde(default)]
+    pub net_applied_moment_nm: Option<[f64; 3]>,
+    /// Net reaction moment `[MRx, MRy, MRz]` about the origin in `N·m` from the last static study solve.
+    #[serde(default)]
+    pub net_reaction_moment_nm: Option<[f64; 3]>,
+    /// Global moment-balance residual `||ΣM_app + ΣM_react||_2` in `N·m` from the last static study solve.
+    #[serde(default)]
+    pub moment_balance_residual_n_m: Option<f64>,
     /// Lowest positive critical buckling load factor (`BLF`) from a `Buckling` study.
     #[serde(default)]
     pub buckling_load_factor: Option<f64>,
@@ -488,6 +981,11 @@ impl PartialEq for SimSetupState {
             && self.load_force_n == other.load_force_n
             && self.load_pressure_mpa == other.load_pressure_mpa
             && self.load_torque_nm == other.load_torque_nm
+            && self.supports == other.supports
+            && self.loads == other.loads
+            && self.mesh_controls == other.mesh_controls
+            && self.active_support_idx == other.active_support_idx
+            && self.active_load_idx == other.active_load_idx
             && self.is_solving == other.is_solving
             && self.plot_mode == other.plot_mode
             && self.fos_threshold == other.fos_threshold
@@ -497,6 +995,9 @@ impl PartialEq for SimSetupState {
             && self.total_applied_load_n == other.total_applied_load_n
             && self.total_reaction_n == other.total_reaction_n
             && self.reaction_balance_residual_n == other.reaction_balance_residual_n
+            && self.net_applied_moment_nm == other.net_applied_moment_nm
+            && self.net_reaction_moment_nm == other.net_reaction_moment_nm
+            && self.moment_balance_residual_n_m == other.moment_balance_residual_n_m
             && self.buckling_load_factor == other.buckling_load_factor
             && self.modal_frequencies_hz == other.modal_frequencies_hz
             && self.h_adaptive_steps == other.h_adaptive_steps
@@ -513,6 +1014,179 @@ impl Default for SimSetupState {
 }
 
 impl SimSetupState {
+    fn capture_legacy_snapshot(&self) -> LegacySimSnapshot {
+        LegacySimSnapshot {
+            fixed_set: self.fixed_set.clone(),
+            load_set: self.load_set.clone(),
+            load_kind: self.load_kind,
+            load_direction: self.load_direction,
+            load_force_n: self.load_force_n,
+            load_pressure_mpa: self.load_pressure_mpa,
+            load_torque_nm: self.load_torque_nm,
+        }
+    }
+
+    /// Returns the next unused support item identifier (`>= 1`).
+    #[must_use]
+    pub fn next_support_id(&self) -> u64 {
+        self.supports
+            .iter()
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Returns the next unused load item identifier (`>= 1`).
+    #[must_use]
+    pub fn next_load_id(&self) -> u64 {
+        self.loads
+            .iter()
+            .map(|l| l.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Returns the next unused mesh control item identifier (`>= 1`).
+    #[must_use]
+    pub fn next_mesh_control_id(&self) -> u64 {
+        self.mesh_controls
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Synchronizes legacy single-item fields (`fixed_set`, `load_set`, `load_kind`,
+    /// `load_direction`, `load_force_n`, `load_pressure_mpa`, `load_torque_nm`) into
+    /// `supports[0]` and `loads[0]`.
+    pub fn sync_legacy_to_items(&mut self) {
+        if self.fixed_set.trim().is_empty() {
+            if self.supports.len() == 1
+                && self.supports[0].kind == SimSupportKind::Fixed
+                && matches!(self.supports[0].target, SimTargetRegion::Faces(_))
+            {
+                self.supports.clear();
+                self.active_support_idx = 0;
+            }
+        } else if self.supports.is_empty() {
+            let id = self.next_support_id();
+            self.supports.push(SimSupportItem {
+                id,
+                name: format!("Support {id}"),
+                enabled: true,
+                kind: SimSupportKind::Fixed,
+                target: SimTargetRegion::Faces(vec![self.fixed_set.clone()]),
+                ..SimSupportItem::default()
+            });
+            self.active_support_idx = 0;
+        } else {
+            self.supports[0]
+                .target
+                .set_primary_face(self.fixed_set.clone());
+        }
+
+        let needs_face = !matches!(
+            self.load_kind,
+            SimLoadKind::Gravity | SimLoadKind::Centrifugal
+        );
+        if self.load_set.trim().is_empty() && needs_face {
+            if self.loads.len() == 1 && matches!(self.loads[0].target, SimTargetRegion::Faces(_)) {
+                self.loads.clear();
+                self.active_load_idx = 0;
+            }
+        } else if self.loads.is_empty() {
+            let id = self.next_load_id();
+            let target = if needs_face {
+                SimTargetRegion::Faces(vec![self.load_set.clone()])
+            } else {
+                SimTargetRegion::AllBodies
+            };
+            self.loads.push(SimLoadItem {
+                id,
+                name: format!("Load {id}"),
+                enabled: true,
+                kind: self.load_kind,
+                target,
+                direction: self.load_direction,
+                force_n: self.load_force_n,
+                pressure_mpa: self.load_pressure_mpa,
+                torque_nm: self.load_torque_nm,
+                ..SimLoadItem::default()
+            });
+            self.active_load_idx = 0;
+        } else {
+            self.loads[0].kind = self.load_kind;
+            self.loads[0].direction = self.load_direction;
+            self.loads[0].force_n = self.load_force_n;
+            self.loads[0].pressure_mpa = self.load_pressure_mpa;
+            self.loads[0].torque_nm = self.load_torque_nm;
+            if needs_face {
+                self.loads[0].target.set_primary_face(self.load_set.clone());
+            } else {
+                self.loads[0].target = SimTargetRegion::AllBodies;
+            }
+        }
+        self.last_synced_legacy = Some(self.capture_legacy_snapshot());
+    }
+
+    /// Synchronizes `supports[0]` and `loads[0]` back to the legacy single-item fields
+    /// (`fixed_set`, `load_set`, `load_kind`, `load_direction`, `load_force_n`,
+    /// `load_pressure_mpa`, `load_torque_nm`).
+    pub fn sync_items_to_legacy(&mut self) {
+        if let Some(sup) = self.supports.first() {
+            self.fixed_set = sup.target.primary_label();
+        } else {
+            self.fixed_set.clear();
+        }
+        if let Some(load) = self.loads.first() {
+            self.load_set = load.target.primary_label();
+            self.load_kind = load.kind;
+            self.load_direction = load.direction;
+            self.load_force_n = load.force_n;
+            self.load_pressure_mpa = load.pressure_mpa;
+            self.load_torque_nm = load.torque_nm;
+        } else {
+            self.load_set.clear();
+        }
+        if self.supports.is_empty() {
+            self.active_support_idx = 0;
+        } else if self.active_support_idx >= self.supports.len() {
+            self.active_support_idx = self.supports.len() - 1;
+        }
+        if self.loads.is_empty() {
+            self.active_load_idx = 0;
+        } else if self.active_load_idx >= self.loads.len() {
+            self.active_load_idx = self.loads.len() - 1;
+        }
+        self.last_synced_legacy = Some(self.capture_legacy_snapshot());
+    }
+
+    /// Reconciles any direct mutations to legacy fields vs multi-item vectors without
+    /// clobbering either side.
+    pub fn reconcile_legacy_sync(&mut self) {
+        let current = self.capture_legacy_snapshot();
+        match &self.last_synced_legacy {
+            Some(prev) if prev != &current => {
+                self.sync_legacy_to_items();
+            }
+            Some(_) => {
+                self.sync_items_to_legacy();
+            }
+            None => {
+                if (self.supports.is_empty() && !self.fixed_set.trim().is_empty())
+                    || (self.loads.is_empty() && !self.load_set.trim().is_empty())
+                {
+                    self.sync_legacy_to_items();
+                } else {
+                    self.sync_items_to_legacy();
+                }
+            }
+        }
+    }
+
     /// Returns all built-in solid material `(slug, display_name)` presets from `matlr::MaterialRegistry`.
     #[must_use]
     pub fn available_presets() -> Vec<(String, String)> {
@@ -607,6 +1281,12 @@ impl SimSetupState {
             load_force_n: [0.0, 0.0, -1000.0],
             load_pressure_mpa: default_pressure_mpa(),
             load_torque_nm: default_torque_nm(),
+            supports: Vec::new(),
+            loads: Vec::new(),
+            mesh_controls: Vec::new(),
+            active_support_idx: 0,
+            active_load_idx: 0,
+            last_synced_legacy: None,
             is_solving: false,
             active_cancel: None,
             active_job_id: 0,
@@ -618,6 +1298,9 @@ impl SimSetupState {
             total_applied_load_n: None,
             total_reaction_n: None,
             reaction_balance_residual_n: None,
+            net_applied_moment_nm: None,
+            net_reaction_moment_nm: None,
+            moment_balance_residual_n_m: None,
             buckling_load_factor: None,
             modal_frequencies_hz: Vec::new(),
             h_adaptive_steps: Vec::new(),

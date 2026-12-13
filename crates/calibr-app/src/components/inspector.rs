@@ -679,7 +679,10 @@ pub fn Inspector() -> Element {
                             let f = sim_setup.load_force_n;
                             let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
                             match sim_setup.load_kind {
-                                SimLoadKind::DistributedForce | SimLoadKind::PointForce => {
+                                SimLoadKind::DistributedForce
+                                | SimLoadKind::PointForce
+                                | SimLoadKind::Bearing
+                                | SimLoadKind::RemoteForce => {
                                     match sim_setup.load_direction {
                                         SimLoadDirection::GlobalNegZ
                                         | SimLoadDirection::GlobalPosZ => {
@@ -699,10 +702,12 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 }
-                                SimLoadKind::Pressure => {
+                                SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
                                     format!("{:.2}", sim_setup.load_pressure_mpa)
                                 }
                                 SimLoadKind::Torque => format!("{:.1}", sim_setup.load_torque_nm),
+                                SimLoadKind::Gravity => "9.81".to_owned(),
+                                SimLoadKind::Centrifugal => "0.0".to_owned(),
                             }
                         };
                         let load_mag_value = load_mag_val;
@@ -1161,20 +1166,27 @@ pub fn Inspector() -> Element {
                                 on_input: move |raw: String| {
                                     let mut app = state.write();
                                     let (dim, unit) = match app.sim_setup.load_kind {
-                                        SimLoadKind::DistributedForce | SimLoadKind::PointForce => {
+                                        SimLoadKind::DistributedForce
+                                        | SimLoadKind::PointForce
+                                        | SimLoadKind::Bearing
+                                        | SimLoadKind::RemoteForce => {
                                             (Some(Dimension::FORCE), Unit::Newton)
                                         }
-                                        SimLoadKind::Pressure => {
+                                        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
                                             (Some(Dimension::PRESSURE), Unit::MegaPascal)
                                         }
-                                        SimLoadKind::Torque => {
+                                        SimLoadKind::Torque
+                                        | SimLoadKind::Gravity
+                                        | SimLoadKind::Centrifugal => {
                                             (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
                                         }
                                     };
                                     if let Ok(v) = app.eval_inline_expr(&raw, dim, unit) {
                                         match app.sim_setup.load_kind {
                                             SimLoadKind::DistributedForce
-                                            | SimLoadKind::PointForce => {
+                                            | SimLoadKind::PointForce
+                                            | SimLoadKind::Bearing
+                                            | SimLoadKind::RemoteForce => {
                                                 let dir = app.sim_setup.load_direction;
                                                 apply_directed_load_magnitude(
                                                     &mut app.sim_setup.load_force_n,
@@ -1182,13 +1194,15 @@ pub fn Inspector() -> Element {
                                                     v,
                                                 );
                                             }
-                                            SimLoadKind::Pressure => {
+                                            SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
                                                 app.sim_setup.load_pressure_mpa = v;
                                             }
                                             SimLoadKind::Torque => {
                                                 app.sim_setup.load_torque_nm = v;
                                             }
+                                            SimLoadKind::Gravity | SimLoadKind::Centrifugal => {}
                                         }
+                                        app.sim_setup.sync_legacy_to_items();
                                         app.update_sim_overlay_arrows();
                                         app.bump_sketch_revision();
                                         sync_bridge(&bridge.read(), &app);
@@ -1197,13 +1211,18 @@ pub fn Inspector() -> Element {
                                 on_commit: move |raw: String| {
                                     let mut app = state.write();
                                     let (dim, unit) = match app.sim_setup.load_kind {
-                                        SimLoadKind::DistributedForce | SimLoadKind::PointForce => {
+                                        SimLoadKind::DistributedForce
+                                        | SimLoadKind::PointForce
+                                        | SimLoadKind::Bearing
+                                        | SimLoadKind::RemoteForce => {
                                             (Some(Dimension::FORCE), Unit::Newton)
                                         }
-                                        SimLoadKind::Pressure => {
+                                        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
                                             (Some(Dimension::PRESSURE), Unit::MegaPascal)
                                         }
-                                        SimLoadKind::Torque => {
+                                        SimLoadKind::Torque
+                                        | SimLoadKind::Gravity
+                                        | SimLoadKind::Centrifugal => {
                                             (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
                                         }
                                     };
@@ -1211,7 +1230,9 @@ pub fn Inspector() -> Element {
                                         Ok(v) => {
                                             match app.sim_setup.load_kind {
                                                 SimLoadKind::DistributedForce
-                                                | SimLoadKind::PointForce => {
+                                                | SimLoadKind::PointForce
+                                                | SimLoadKind::Bearing
+                                                | SimLoadKind::RemoteForce => {
                                                     let dir = app.sim_setup.load_direction;
                                                     apply_directed_load_magnitude(
                                                         &mut app.sim_setup.load_force_n,
@@ -1219,13 +1240,15 @@ pub fn Inspector() -> Element {
                                                         v,
                                                     );
                                                 }
-                                                SimLoadKind::Pressure => {
+                                                SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
                                                     app.sim_setup.load_pressure_mpa = v;
                                                 }
                                                 SimLoadKind::Torque => {
                                                     app.sim_setup.load_torque_nm = v;
                                                 }
+                                                SimLoadKind::Gravity | SimLoadKind::Centrifugal => {}
                                             }
+                                            app.sim_setup.sync_legacy_to_items();
                                             app.update_sim_overlay_arrows();
                                             app.bump_sketch_revision();
                                             sync_bridge(&bridge.read(), &app);

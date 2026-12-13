@@ -769,3 +769,436 @@ fn rebuild_fea_overlay_glyphs_emits_solid_meshes_and_tints_and_clears_in_drawing
     assert!(state.scene.overlay_meshes.is_empty());
     Ok(())
 }
+
+#[test]
+fn multi_load_cantilever_superposition_through_sim_setup_state() -> Result<(), AppError> {
+    use crate::state::{
+        SimLoadDirection, SimLoadItem, SimLoadKind, SimSupportItem, SimSupportKind, SimTargetRegion,
+    };
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+
+    // 1. Multi-item setup: Fixed on X-min + Pin on X-min (radial+tangential+axial) +
+    //    DistributedForce [0, 0, -500] + upward slanted PointForce [0, 200, 300] + Torque 15 N*m on X-max.
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bounding box".to_owned()))?;
+    let x_max_center = [
+        bmax[0],
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+
+    state.sim_setup.supports = vec![
+        SimSupportItem {
+            id: 1,
+            name: "Clamp X-min".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Fixed,
+            target: SimTargetRegion::Faces(vec!["X-min".to_owned()]),
+            ..SimSupportItem::default()
+        },
+        SimSupportItem {
+            id: 2,
+            name: "Pin X-min".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Pin,
+            target: SimTargetRegion::Faces(vec!["X-min".to_owned()]),
+            radial_fixed: true,
+            axial_fixed: true,
+            tangential_fixed: false,
+            axis_origin_mm: [
+                bmin[0],
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ],
+            axis_dir: [1.0, 0.0, 0.0],
+            ..SimSupportItem::default()
+        },
+    ];
+    state.sim_setup.loads = vec![
+        SimLoadItem {
+            id: 1,
+            name: "Downward Tip Shear".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::DistributedForce,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            direction: SimLoadDirection::GlobalNegZ,
+            force_n: [0.0, 0.0, -500.0],
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 2,
+            name: "Upward Slanted Point Load".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::PointForce,
+            target: SimTargetRegion::Point {
+                pos_mm: x_max_center,
+            },
+            direction: SimLoadDirection::CustomVector,
+            force_n: [0.0, 200.0, 300.0],
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 3,
+            name: "End Torque".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Torque,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            torque_nm: 15.0,
+            ..SimLoadItem::default()
+        },
+    ];
+    state.sim_setup.sync_items_to_legacy();
+    assert_eq!(state.sim_setup.fixed_set, "X-min");
+    assert_eq!(state.sim_setup.load_set, "X-max");
+
+    let peak_vm = state.run_live_fea()?;
+    assert!(peak_vm.is_finite() && peak_vm > 0.0);
+
+    let applied = state
+        .sim_setup
+        .total_applied_load_n
+        .ok_or_else(|| AppError::Render("missing total_applied_load_n".to_owned()))?;
+    assert!(
+        (applied[0] - 0.0).abs() < 1e-2
+            && (applied[1] - 200.0).abs() < 1e-2
+            && (applied[2] + 200.0).abs() < 1e-2,
+        "expected superposed net force [0, 200, -200] N, got {applied:?}"
+    );
+    let balance_f = state
+        .sim_setup
+        .reaction_balance_residual_n
+        .ok_or_else(|| AppError::Render("missing reaction_balance_residual_n".to_owned()))?;
+    assert!(
+        balance_f < 1e-2,
+        "expected force balance residual < 1e-2 N, got {balance_f}"
+    );
+    assert!(
+        state.sim_setup.net_applied_moment_nm.is_some()
+            && state.sim_setup.net_reaction_moment_nm.is_some(),
+        "expected static study moment equilibrium outputs"
+    );
+    let balance_m = state
+        .sim_setup
+        .moment_balance_residual_n_m
+        .ok_or_else(|| AppError::Render("missing moment_balance_residual_n_m".to_owned()))?;
+    assert!(
+        balance_m < 1e-2,
+        "expected moment balance residual < 1e-2 N*m, got {balance_m}"
+    );
+    Ok(())
+}
+
+#[test]
+fn localized_circular_patch_10mm_solves_with_graded_mesh() -> Result<(), AppError> {
+    use crate::state::{SimLoadItem, SimLoadKind, SimSupportItem, SimSupportKind, SimTargetRegion};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bounding box".to_owned()))?;
+    let body = state
+        .scene
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing Body 1".to_owned()))?;
+    let top_face_idx = body
+        .mesh
+        .welded_triangles
+        .iter()
+        .zip(body.mesh.triangle_faces.iter())
+        .find_map(|(tri, fid)| {
+            let z_avg = (body.mesh.welded_positions[tri[0]][2]
+                + body.mesh.welded_positions[tri[1]][2]
+                + body.mesh.welded_positions[tri[2]][2])
+                / 3.0;
+            ((z_avg - bmax[2]).abs() < 0.1).then_some(fid.index())
+        })
+        .ok_or_else(|| AppError::Render("missing Z-max top face".to_owned()))?;
+    let top_face = format!("Face {top_face_idx} (Body 1)");
+    let patch_center = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        bmax[2],
+    ];
+
+    state.sim_setup.supports = vec![SimSupportItem {
+        id: 1,
+        name: "Fixed X-min".to_owned(),
+        enabled: true,
+        kind: SimSupportKind::Fixed,
+        target: SimTargetRegion::Faces(vec!["X-min".to_owned()]),
+        ..SimSupportItem::default()
+    }];
+    state.sim_setup.loads = vec![SimLoadItem {
+        id: 1,
+        name: "Patch Pressure Ø10".to_owned(),
+        enabled: true,
+        kind: SimLoadKind::Pressure,
+        target: SimTargetRegion::CircularPatch {
+            face: top_face,
+            center_mm: patch_center,
+            diameter_mm: 10.0,
+        },
+        pressure_mpa: 2.0,
+        ..SimLoadItem::default()
+    }];
+    state.sim_setup.sync_items_to_legacy();
+
+    let (nodes, elems) = state.sim_generate_mesh()?;
+    assert!(nodes >= 20 && elems >= 20);
+
+    let peak_vm = state.run_live_fea()?;
+    assert!(peak_vm.is_finite() && peak_vm > 0.0);
+
+    let mesh = state
+        .sim_setup
+        .last_fea_mesh
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing cached graded FEA mesh".to_owned()))?;
+    let patch_nodes = mesh
+        .nodes
+        .iter()
+        .filter(|p| {
+            let dx = p[0] - patch_center[0];
+            let dy = p[1] - patch_center[1];
+            (p[2] - patch_center[2]).abs() < 0.25 && (dx * dx + dy * dy).sqrt() <= 5.2
+        })
+        .count();
+    assert!(
+        patch_nodes >= 5,
+        "expected graded mesh to refine inside Ø10 mm CircularPatch, got {patch_nodes} nodes"
+    );
+
+    let applied = state
+        .sim_setup
+        .total_applied_load_n
+        .ok_or_else(|| AppError::Render("missing total_applied_load_n".to_owned()))?;
+    let expected_fz = -2.0 * std::f64::consts::PI * 25.0; // 2 MPa * pi * (5 mm)^2 = -157.08 N
+    assert!(
+        (applied[2] - expected_fz).abs() < 25.0,
+        "expected Ø10 mm patch pressure resultant near {expected_fz:.1} N, got {:?}",
+        applied
+    );
+
+    state.rebuild_fea_overlay_glyphs();
+    assert!(state.overlay_3d_lines.is_empty());
+    assert!(
+        state.scene.overlay_meshes.len() >= 4,
+        "expected tints, patch ring, cones, and pressure arrows"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_glyph_rebuild_fea_overlay_glyphs_renders_all_support_and_load_kinds()
+-> Result<(), AppError> {
+    use calibr::sim::LoadCsys;
+
+    use crate::state::{
+        SimLoadDirection, SimLoadItem, SimLoadKind, SimSupportItem, SimSupportKind, SimTargetRegion,
+    };
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+    let (bmin, bmax) = state
+        .scene
+        .bounding_box()
+        .ok_or_else(|| AppError::Render("missing bounding box".to_owned()))?;
+    let mid = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+
+    state.sim_setup.supports = vec![
+        SimSupportItem {
+            id: 1,
+            name: "Fixed".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Fixed,
+            target: SimTargetRegion::Faces(vec!["X-min".to_owned()]),
+            ..SimSupportItem::default()
+        },
+        SimSupportItem {
+            id: 2,
+            name: "Roller".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Roller,
+            target: SimTargetRegion::Faces(vec!["Y-min".to_owned()]),
+            ..SimSupportItem::default()
+        },
+        SimSupportItem {
+            id: 3,
+            name: "Pin".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Pin,
+            target: SimTargetRegion::Faces(vec!["Z-min".to_owned()]),
+            ..SimSupportItem::default()
+        },
+        SimSupportItem {
+            id: 4,
+            name: "Disp".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::PrescribedDisplacement,
+            target: SimTargetRegion::CircularPatch {
+                face: "Z-max".to_owned(),
+                center_mm: [mid[0], mid[1], bmax[2]],
+                diameter_mm: 10.0,
+            },
+            fix_xyz: [true, false, true],
+            disp_mm: [0.5, 0.0, -0.2],
+            csys: LoadCsys::Global,
+            ..SimSupportItem::default()
+        },
+        SimSupportItem {
+            id: 5,
+            name: "Symmetry".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::Symmetry,
+            target: SimTargetRegion::Faces(vec!["Y-max".to_owned()]),
+            ..SimSupportItem::default()
+        },
+        SimSupportItem {
+            id: 6,
+            name: "Winkler".to_owned(),
+            enabled: true,
+            kind: SimSupportKind::ElasticWinkler,
+            target: SimTargetRegion::RectPatch {
+                face: "Z-max".to_owned(),
+                center_mm: [bmin[0] + 15.0, mid[1], bmax[2]],
+                width_mm: 12.0,
+                height_mm: 8.0,
+                tangent_u: [1.0, 0.0, 0.0],
+            },
+            ..SimSupportItem::default()
+        },
+    ];
+
+    state.sim_setup.loads = vec![
+        SimLoadItem {
+            id: 1,
+            name: "Dist".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::DistributedForce,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            direction: SimLoadDirection::GlobalNegZ,
+            force_n: [0.0, 0.0, -1000.0],
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 2,
+            name: "Press".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Pressure,
+            target: SimTargetRegion::CircularPatch {
+                face: "Z-max".to_owned(),
+                center_mm: [mid[0], mid[1], bmax[2]],
+                diameter_mm: 8.0,
+            },
+            pressure_mpa: 1.5,
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 3,
+            name: "Hydro".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Hydrostatic,
+            target: SimTargetRegion::Faces(vec!["Y-max".to_owned()]),
+            pressure_mpa: 0.2,
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 4,
+            name: "Point".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::PointForce,
+            target: SimTargetRegion::Point {
+                pos_mm: [bmax[0], mid[1], bmax[2]],
+            },
+            force_n: [0.0, 0.0, -250.0],
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 5,
+            name: "Bearing".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Bearing,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            bearing_total_force_n: 800.0,
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 6,
+            name: "Torque".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Torque,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            torque_nm: 12.0,
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 7,
+            name: "Remote".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::RemoteForce,
+            target: SimTargetRegion::Faces(vec!["X-max".to_owned()]),
+            ref_point_mm: [bmax[0] + 20.0, mid[1], mid[2]],
+            force_n: [0.0, -100.0, -300.0],
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 8,
+            name: "Gravity".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Gravity,
+            target: SimTargetRegion::AllBodies,
+            ..SimLoadItem::default()
+        },
+        SimLoadItem {
+            id: 9,
+            name: "Centrifugal".to_owned(),
+            enabled: true,
+            kind: SimLoadKind::Centrifugal,
+            target: SimTargetRegion::AllBodies,
+            omega_rad_s: 120.0,
+            ..SimLoadItem::default()
+        },
+    ];
+    state.sim_setup.sync_items_to_legacy();
+    state.rebuild_fea_overlay_glyphs();
+
+    assert!(state.overlay_3d_lines.is_empty());
+    assert_eq!(state.colored_callouts.len(), 9);
+    assert!(
+        state.scene.overlay_meshes.len() >= 20,
+        "expected distinct solid meshes + tints + patch rings for all 6 support and 9 load kinds, got {}",
+        state.scene.overlay_meshes.len()
+    );
+    for mesh in &state.scene.overlay_meshes {
+        assert_eq!(mesh.positions.len(), mesh.normals.len());
+        assert!(!mesh.indices.is_empty());
+        for &[a, b, c] in &mesh.indices {
+            assert!((a as usize) < mesh.positions.len());
+            assert!((b as usize) < mesh.positions.len());
+            assert!((c as usize) < mesh.positions.len());
+        }
+        for n in &mesh.normals {
+            assert!(n.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    state.sim_setup.loads[8].enabled = false;
+    state.rebuild_fea_overlay_glyphs();
+    assert_eq!(state.colored_callouts.len(), 8);
+    Ok(())
+}

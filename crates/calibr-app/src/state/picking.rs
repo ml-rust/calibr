@@ -157,10 +157,11 @@ impl StudioState {
                 && let PickEntity::Face(face_id) = face_hit.entity
             {
                 let res = match target {
-                    SimCollectorTarget::Fixed => self
-                        .sim_set_fixed_support(None, Some((face_hit.body_id.0, face_id.index()))),
+                    SimCollectorTarget::Fixed => {
+                        self.sim_assign_picked_face_to_support(face_hit.body_id.0, face_id.index())
+                    }
                     SimCollectorTarget::Load => {
-                        self.sim_set_load(None, None, Some((face_hit.body_id.0, face_id.index())))
+                        self.sim_assign_picked_face_to_load(face_hit.body_id.0, face_id.index())
                     }
                 };
                 if res.is_ok() {

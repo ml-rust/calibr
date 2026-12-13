@@ -2245,3 +2245,216 @@ fn ui_sketch_extrude_merge_and_xz_cut_build_watertight_l_bracket_without_doc_app
     );
     Ok(())
 }
+
+#[test]
+fn sim_add_support_add_load_axp_dispatch_and_state_uri_sim_study()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let host = state.ensure_axp_host()?;
+    let dir = TempDirGuard(
+        std::env::temp_dir().join(format!("calibr_sim_study_test_{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let (sid, _token) =
+        rt.block_on(host.open_ai_session(&dir.0, EnforcementTier::DevNone, None))?;
+
+    let add_sup1 = state.dispatch_action(&StudioAction::SimAddSupport {
+        kind: Some("fixed".to_owned()),
+        face_set: Some("X-min".to_owned()),
+        body_id: None,
+        face_index: None,
+        name: Some("Clamp End".to_owned()),
+        patch_kind: None,
+        center_mm: None,
+        diameter_mm: None,
+        width_mm: None,
+        height_mm: None,
+        tangent_u: None,
+        normal: None,
+        radial_fixed: None,
+        axial_fixed: None,
+        tangential_fixed: None,
+        axis_origin_mm: None,
+        axis_dir: None,
+        fix_xyz: None,
+        disp_mm: None,
+        k_n_n_mm3: None,
+        k_t_n_mm3: None,
+    })?;
+    assert!(add_sup1.ok);
+    assert_eq!(add_sup1.data["count"], json!(1));
+
+    let add_sup2 = state.dispatch_action(&StudioAction::SimAddSupport {
+        kind: Some("roller".to_owned()),
+        face_set: Some("Y-min".to_owned()),
+        body_id: None,
+        face_index: None,
+        name: Some("Side Roller".to_owned()),
+        patch_kind: None,
+        center_mm: None,
+        diameter_mm: None,
+        width_mm: None,
+        height_mm: None,
+        tangent_u: None,
+        normal: None,
+        radial_fixed: None,
+        axial_fixed: None,
+        tangential_fixed: None,
+        axis_origin_mm: None,
+        axis_dir: None,
+        fix_xyz: None,
+        disp_mm: None,
+        k_n_n_mm3: None,
+        k_t_n_mm3: None,
+    })?;
+    assert!(add_sup2.ok);
+    assert_eq!(add_sup2.data["count"], json!(2));
+
+    let sel_sup = state.dispatch_action(&StudioAction::SimSelectSupport { index: 0 })?;
+    assert!(sel_sup.ok);
+    assert_eq!(state.sim_setup.active_support_idx, 0);
+
+    let add_load1 = state.dispatch_action(&StudioAction::SimAddLoad {
+        kind: Some("distributed_force".to_owned()),
+        face_set: Some("X-max".to_owned()),
+        body_id: None,
+        face_index: None,
+        name: Some("Tip Shear".to_owned()),
+        patch_kind: None,
+        center_mm: None,
+        diameter_mm: None,
+        width_mm: None,
+        height_mm: None,
+        tangent_u: None,
+        point_mm: None,
+        force_n: Some([0.0, 0.0, -500.0]),
+        pressure_mpa: None,
+        torque_nm: None,
+        ref_point_mm: None,
+        axis_dir: None,
+        moment_nm: None,
+        gravity_m_s2: None,
+        fluid_density_kg_m3: None,
+        compressive_only: None,
+        bearing_load_dir: None,
+        bearing_total_force_n: None,
+        omega_rad_s: None,
+        alpha_rad_s2: None,
+        coupling: None,
+    })?;
+    assert!(add_load1.ok);
+    assert_eq!(add_load1.data["count"], json!(1));
+
+    let add_load2 = state.dispatch_action(&StudioAction::SimAddLoad {
+        kind: Some("torque".to_owned()),
+        face_set: Some("X-max".to_owned()),
+        body_id: None,
+        face_index: None,
+        name: Some("Tip Torque".to_owned()),
+        patch_kind: None,
+        center_mm: None,
+        diameter_mm: None,
+        width_mm: None,
+        height_mm: None,
+        tangent_u: None,
+        point_mm: None,
+        force_n: None,
+        pressure_mpa: None,
+        torque_nm: Some(12.0),
+        ref_point_mm: None,
+        axis_dir: None,
+        moment_nm: None,
+        gravity_m_s2: None,
+        fluid_density_kg_m3: None,
+        compressive_only: None,
+        bearing_load_dir: None,
+        bearing_total_force_n: None,
+        omega_rad_s: None,
+        alpha_rad_s2: None,
+        coupling: None,
+    })?;
+    assert!(add_load2.ok);
+    assert_eq!(add_load2.data["count"], json!(2));
+
+    let sel_load = state.dispatch_action(&StudioAction::SimSelectLoad { index: 1 })?;
+    assert!(sel_load.ok);
+    assert_eq!(state.sim_setup.active_load_idx, 1);
+
+    let mesh_ctrl = state.dispatch_action(&StudioAction::SimSetMeshControl {
+        face_set: Some("X-max".to_owned()),
+        body_id: None,
+        face_index: None,
+        patch_kind: None,
+        center_mm: None,
+        diameter_mm: None,
+        width_mm: None,
+        height_mm: None,
+        tangent_u: None,
+        point_mm: None,
+        target_edge_mm: 4.0,
+        growth_rate: Some(1.35),
+        radius_mm: Some(12.0),
+        name: Some("Tip Refine".to_owned()),
+        clear: Some(true),
+    })?;
+    assert!(mesh_ctrl.ok);
+    assert_eq!(mesh_ctrl.data["count"], json!(1));
+
+    let fea_res = state.dispatch_action(&StudioAction::SimRunFea)?;
+    assert!(fea_res.ok);
+
+    let study_batch = host.read_state(&sid, &[calibr_axp::STATE_URI_SIM_STUDY.to_owned()])?;
+    let study_val = &study_batch
+        .entries
+        .get(calibr_axp::STATE_URI_SIM_STUDY)
+        .ok_or("missing state://studio/sim_study")?
+        .value;
+    assert_eq!(
+        study_val["supports"].as_array().map(Vec::len),
+        Some(2),
+        "expected 2 supports in state://studio/sim_study"
+    );
+    assert_eq!(
+        study_val["loads"].as_array().map(Vec::len),
+        Some(2),
+        "expected 2 loads in state://studio/sim_study"
+    );
+    assert_eq!(study_val["mesh_controls"].as_array().map(Vec::len), Some(1));
+    assert!(study_val["max_von_mises_mpa"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(study_val["net_applied_moment_nm"].is_array());
+    assert!(study_val["moment_balance_residual_n_m"].is_number());
+
+    let rem_sup = state.dispatch_action(&StudioAction::SimRemoveSupport {
+        index: Some(1),
+        id: None,
+    })?;
+    assert!(rem_sup.ok);
+    assert_eq!(rem_sup.data["count"], json!(1));
+
+    let rem_load = state.dispatch_action(&StudioAction::SimRemoveLoad {
+        index: Some(1),
+        id: None,
+    })?;
+    assert!(rem_load.ok);
+    assert_eq!(rem_load.data["count"], json!(1));
+
+    let updated_batch = host.read_state(&sid, &[calibr_axp::STATE_URI_SIM_STUDY.to_owned()])?;
+    let updated_val = &updated_batch
+        .entries
+        .get(calibr_axp::STATE_URI_SIM_STUDY)
+        .ok_or("missing updated state://studio/sim_study")?
+        .value;
+    assert_eq!(updated_val["supports"].as_array().map(Vec::len), Some(1));
+    assert_eq!(updated_val["loads"].as_array().map(Vec::len), Some(1));
+    Ok(())
+}

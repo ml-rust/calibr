@@ -130,6 +130,35 @@ impl StudioState {
                 guard.studio_state = Some(crate::viewport_bridge::snapshot_studio_state(self));
             }
         }
+        let sim_study = serde_json::json!({
+            "study_kind": self.sim_setup.study_kind.label(),
+            "element_order": format!("{:?}", self.sim_setup.element_order),
+            "material_id": self.sim_setup.material_id,
+            "material_name": self.sim_setup.material_name,
+            "youngs_modulus_mpa": self.sim_setup.youngs_modulus_mpa,
+            "poissons_ratio": self.sim_setup.poissons_ratio,
+            "yield_mpa": self.sim_setup.yield_mpa,
+            "fixed_set": self.sim_setup.fixed_set,
+            "load_set": self.sim_setup.load_set,
+            "supports": self.sim_setup.supports,
+            "loads": self.sim_setup.loads,
+            "mesh_controls": self.sim_setup.mesh_controls,
+            "active_support_idx": self.sim_setup.active_support_idx,
+            "active_load_idx": self.sim_setup.active_load_idx,
+            "min_fos": self.sim_setup.min_fos,
+            "total_applied_load_n": self.sim_setup.total_applied_load_n,
+            "total_reaction_n": self.sim_setup.total_reaction_n,
+            "reaction_balance_residual_n": self.sim_setup.reaction_balance_residual_n,
+            "net_applied_moment_nm": self.sim_setup.net_applied_moment_nm,
+            "net_reaction_moment_nm": self.sim_setup.net_reaction_moment_nm,
+            "moment_balance_residual_n_m": self.sim_setup.moment_balance_residual_n_m,
+            "buckling_load_factor": self.sim_setup.buckling_load_factor,
+            "modal_frequencies_hz": self.sim_setup.modal_frequencies_hz,
+            "h_adaptive_steps": self.sim_setup.h_adaptive_steps,
+            "possible_singularity": self.sim_setup.possible_singularity,
+            "max_displacement_mm": self.sim_setup.last_fea_result.as_ref().map(|r| r.max_displacement_mm),
+            "max_von_mises_mpa": self.sim_setup.last_fea_result.as_ref().map(|r| r.max_von_mises_mpa),
+        });
         let sync = LiveEngineSync {
             doc: self.history.doc.clone(),
             evaluation: self.last_eval.clone(),
@@ -142,6 +171,7 @@ impl StudioState {
             doc_hash: self.history.doc.content_hash(),
             eval_revision: self.geometry_revision,
             scene_revision: self.scene_revision,
+            sim_study: Some(sim_study),
         };
         let _ = host.engine().sync_from_live_state(sync);
     }

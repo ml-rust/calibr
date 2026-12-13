@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use calibr::sim::{StressProbeResult, compute_nodal_fos, probe_point_stress};
+use calibr::sim::{LoadCsys, StressProbeResult, compute_nodal_fos, probe_point_stress};
 use calibr::view::{FeaPlotMode, OverlayMesh3d, ScalarColorbar, ThemeMode};
 
 use super::fea_solve::{
@@ -12,8 +12,9 @@ use super::fea_solve::{
 };
 use super::{
     ComputeRevisionStamp, FeaSolveInput, FeaSolveOutput, InspectorPanel, SimCollectorTarget,
-    SimLoadDirection, SimLoadKind, SimMeshInput, SimMeshOutput, StudioState, execute_fea_solve,
-    execute_sim_mesh, extract_face_boundary_box,
+    SimLoadDirection, SimLoadItem, SimLoadKind, SimMeshInput, SimMeshOutput, SimSupportItem,
+    SimSupportKind, SimTargetRegion, StudioState, execute_fea_solve, execute_sim_mesh,
+    extract_face_boundary_box,
 };
 use crate::error::AppError;
 
@@ -38,14 +39,25 @@ impl StudioState {
                 "an FEA mesh or solve job is already running".to_string(),
             ));
         }
-        if self.sim_setup.fixed_set.trim().is_empty() {
+        self.sim_setup.reconcile_legacy_sync();
+        let has_active_support = self
+            .sim_setup
+            .supports
+            .iter()
+            .any(|s| s.enabled && !s.target.is_empty());
+        if !has_active_support {
             let msg = "Select a Fixed Support face in SimSetup before running FEA".to_string();
             self.active_sim_collector = Some(SimCollectorTarget::Fixed);
             self.inspector = InspectorPanel::SimSetup;
             self.toast = Some((true, msg.clone()));
             return Err(AppError::Cli(msg));
         }
-        if self.sim_setup.load_set.trim().is_empty() {
+        let has_active_load = self.sim_setup.loads.iter().any(|l| {
+            l.enabled
+                && (matches!(l.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal)
+                    || !l.target.is_empty())
+        });
+        if !has_active_load {
             let msg = "Select a Load face in SimSetup before running FEA".to_string();
             self.active_sim_collector = Some(SimCollectorTarget::Load);
             self.inspector = InspectorPanel::SimSetup;
@@ -119,6 +131,9 @@ impl StudioState {
         self.sim_setup.total_applied_load_n = output.total_applied_load_n;
         self.sim_setup.total_reaction_n = output.total_reaction_n;
         self.sim_setup.reaction_balance_residual_n = output.reaction_balance_residual_n;
+        self.sim_setup.net_applied_moment_nm = output.net_applied_moment_nm;
+        self.sim_setup.net_reaction_moment_nm = output.net_reaction_moment_nm;
+        self.sim_setup.moment_balance_residual_n_m = output.moment_balance_residual_n_m;
         self.sim_setup.buckling_load_factor = output.buckling_load_factor;
         self.sim_setup.modal_frequencies_hz = output.modal_frequencies_hz;
         self.sim_setup.h_adaptive_steps = output.h_adaptive_steps;
@@ -411,6 +426,7 @@ impl StudioState {
             }
         };
         self.sim_setup.fixed_set = next_set.clone();
+        self.sim_setup.sync_legacy_to_items();
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         self.sketch_dof_label = format!("Fixed Support: {next_set}");
@@ -431,6 +447,7 @@ impl StudioState {
                 _ => "X-max".to_string(),
             };
         }
+        self.sim_setup.sync_legacy_to_items();
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         let f = self.sim_setup.load_force_n;
@@ -474,6 +491,7 @@ impl StudioState {
         }
         if let Some(trimmed) = trimmed_face_set {
             self.sim_setup.fixed_set = trimmed.to_owned();
+            self.sim_setup.sync_legacy_to_items();
             self.inspector = InspectorPanel::SimSetup;
             self.update_sim_overlay_arrows();
             self.sketch_dof_label = format!("Fixed Support: {trimmed}");
@@ -534,6 +552,7 @@ impl StudioState {
             self.sim_assign_load(None);
             return Ok(());
         }
+        self.sim_setup.sync_legacy_to_items();
         self.inspector = InspectorPanel::SimSetup;
         self.update_sim_overlay_arrows();
         let f = self.sim_setup.load_force_n;
@@ -548,6 +567,76 @@ impl StudioState {
                 f[0], f[1], f[2], self.sim_setup.load_set
             ),
         ));
+        self.active_sim_collector = None;
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
+    /// Assigns a viewport-picked `(body_id, face_index)` onto `sim_setup.supports[active_support_idx]`
+    /// (creating `supports[0]` when empty) and synchronizes legacy fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `(body_id, face_index)` does not match an evaluated face.
+    pub fn sim_assign_picked_face_to_support(
+        &mut self,
+        body_id: u64,
+        face_index: u32,
+    ) -> Result<(), AppError> {
+        self.select_face(body_id, face_index, false)?;
+        let label = format!("Face {face_index} (Body {body_id})");
+        self.sim_setup.reconcile_legacy_sync();
+        if self.sim_setup.supports.is_empty() {
+            return self.sim_set_fixed_support(Some(&label), None);
+        }
+        let idx = self
+            .sim_setup
+            .active_support_idx
+            .min(self.sim_setup.supports.len() - 1);
+        self.sim_setup.supports[idx]
+            .target
+            .set_primary_face(label.clone());
+        self.sim_setup.sync_items_to_legacy();
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        self.sketch_dof_label = format!("Fixed Support: {label}");
+        self.toast = Some((false, format!("Assigned support {} face: {label}", idx + 1)));
+        self.active_sim_collector = None;
+        self.bump_sketch_revision();
+        Ok(())
+    }
+
+    /// Assigns a viewport-picked `(body_id, face_index)` onto `sim_setup.loads[active_load_idx]`
+    /// (creating `loads[0]` when empty) and synchronizes legacy fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `(body_id, face_index)` does not match an evaluated face.
+    pub fn sim_assign_picked_face_to_load(
+        &mut self,
+        body_id: u64,
+        face_index: u32,
+    ) -> Result<(), AppError> {
+        self.select_face(body_id, face_index, false)?;
+        let label = format!("Face {face_index} (Body {body_id})");
+        self.sim_setup.reconcile_legacy_sync();
+        if self.sim_setup.loads.is_empty() {
+            return self.sim_set_load(None, Some(&label), None);
+        }
+        let idx = self
+            .sim_setup
+            .active_load_idx
+            .min(self.sim_setup.loads.len() - 1);
+        self.sim_setup.loads[idx]
+            .target
+            .set_primary_face(label.clone());
+        self.sim_setup.sync_items_to_legacy();
+        self.inspector = InspectorPanel::SimSetup;
+        self.update_sim_overlay_arrows();
+        let f = self.sim_setup.loads[idx].force_n;
+        self.sketch_dof_label =
+            format!("Load [{:.0}, {:.0}, {:.0}] N on {label}", f[0], f[1], f[2]);
+        self.toast = Some((false, format!("Assigned load {} face: {label}", idx + 1)));
         self.active_sim_collector = None;
         self.bump_sketch_revision();
         Ok(())
@@ -592,11 +681,13 @@ impl StudioState {
             ));
         }
 
+        self.sim_setup.reconcile_legacy_sync();
         let scene_bbox = self
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
         let element_order = self.sim_setup.element_order;
+        let setup = self.sim_setup.clone();
         let stamp = self.next_compute_stamp();
         self.sim_setup.is_solving = true;
         self.sim_setup.active_job_id = stamp.job_id;
@@ -609,6 +700,7 @@ impl StudioState {
                 target_bid,
                 scene_bbox,
                 element_order,
+                setup,
             },
             stamp,
         ))
@@ -687,261 +779,996 @@ impl StudioState {
     }
 
     /// Rebuilds solid-shaded 3D FEA glyph meshes and translucent boundary face tints on
-    /// `self.scene.overlay_meshes`, plus unobstructed load magnitude callouts.
+    /// `self.scene.overlay_meshes`, plus unobstructed load magnitude callouts across all
+    /// enabled supports and loads.
     pub fn rebuild_fea_overlay_glyphs(&mut self) {
+        self.sim_setup.reconcile_legacy_sync();
         let (bmin, bmax) = self
             .scene
             .bounding_box()
             .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-        let mid = [
-            0.5 * (bmin[0] + bmax[0]),
-            0.5 * (bmin[1] + bmax[1]),
-            0.5 * (bmin[2] + bmax[2]),
-        ];
         let max_span = (bmax[0] - bmin[0])
             .max(bmax[1] - bmin[1])
             .max(bmax[2] - bmin[2])
             .max(10.0);
         let arrow_len = max_span * 0.28;
 
-        let fix_geom = face_geometry_metrics(&self.scene, &self.sim_setup.fixed_set);
-        let (fix_pt, fix_normal) = fix_geom.as_ref().map_or_else(
-            || match self.sim_setup.fixed_set.as_str() {
-                "Y-min" => ([mid[0], bmin[1], mid[2]], [0.0, -1.0, 0.0]),
-                "Z-min" => ([mid[0], mid[1], bmin[2]], [0.0, 0.0, -1.0]),
-                _ => ([bmin[0], mid[1], mid[2]], [-1.0, 0.0, 0.0]),
-            },
-            |g| (g.centroid, g.normal),
-        );
-        let load_geom = face_geometry_metrics(&self.scene, &self.sim_setup.load_set);
-        let (load_pt, load_normal, load_bounds) = load_geom.as_ref().map_or_else(
-            || {
-                let (pt, n) = match self.sim_setup.load_set.as_str() {
-                    "Y-max" => ([mid[0], bmax[1], mid[2]], [0.0, 1.0, 0.0]),
-                    "Z-max" => ([mid[0], mid[1], bmax[2]], [0.0, 0.0, 1.0]),
-                    _ => ([bmax[0], mid[1], mid[2]], [1.0, 0.0, 0.0]),
-                };
-                (pt, n, (bmin, bmax))
-            },
-            |g| (g.centroid, g.normal, g.bounds),
-        );
-
-        let f = self.sim_setup.load_force_n;
-        let f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt().max(1e-6);
-        let dir = match self.sim_setup.load_kind {
-            SimLoadKind::Pressure => {
-                let sign = if self.sim_setup.load_pressure_mpa >= 0.0 {
-                    -1.0
-                } else {
-                    1.0
-                };
-                [
-                    load_normal[0] * sign,
-                    load_normal[1] * sign,
-                    load_normal[2] * sign,
-                ]
-            }
-            _ => match self.sim_setup.load_direction {
-                SimLoadDirection::NormalToFace => {
-                    [-load_normal[0], -load_normal[1], -load_normal[2]]
-                }
-                _ => [f[0] / f_mag, f[1] / f_mag, f[2] / f_mag],
-            },
-        };
-        let surface_pad = 0.12;
-        let anchor_out = [
-            load_pt[0] + load_normal[0] * surface_pad,
-            load_pt[1] + load_normal[1] * surface_pad,
-            load_pt[2] + load_normal[2] * surface_pad,
-        ];
-
         self.overlay_3d_lines.clear();
         self.scene.overlay_meshes.clear();
         self.colored_callouts.clear();
 
-        let has_fixed = !self.sim_setup.fixed_set.trim().is_empty();
-        let has_load = !self.sim_setup.load_set.trim().is_empty();
-        if !has_fixed && !has_load {
-            self.bump_scene_revision();
-            return;
-        }
+        let callout_col = match self.theme {
+            ThemeMode::Light => [0.73, 0.11, 0.11, 1.0],
+            ThemeMode::Dark => [0.97, 0.44, 0.44, 1.0],
+        };
 
-        // Solid 12-segment green constraint cones + translucent fixed-face tint.
-        if has_fixed {
-            let (ft1, ft2) = orthonormal_tangent_basis(fix_normal);
-            if let Some(ref fg) = fix_geom
-                && let Some(tint_mesh) =
-                    build_face_tint_mesh(fg, fix_normal, 0.08, [0.10, 0.65, 0.36, 0.20])
-            {
-                self.scene.overlay_meshes.push(tint_mesh);
+        let supports = self.sim_setup.supports.clone();
+        for sup in &supports {
+            if !sup.enabled || sup.target.is_empty() {
+                continue;
             }
-            let (u_span, v_span) = fix_geom
-                .as_ref()
-                .and_then(|fg| {
-                    face_uv_spans(fg, ft1, ft2).map(|(u0, u1, v0, v1)| (u1 - u0, v1 - v0))
-                })
-                .unwrap_or((arrow_len, arrow_len));
-            let min_face_dim = u_span.min(v_span).max(4.0);
-            let cone_r = (min_face_dim * 0.16).clamp(1.0, arrow_len * 0.14);
-            let cone_h = cone_r * 1.45;
-            let fix_grid = fix_geom.as_ref().map_or_else(
-                || vec![fix_pt],
-                |fg| sample_face_grid_adaptive(fg, ft1, ft2, fix_normal, 0.10),
+            let target = resolve_glyph_target(&self.scene, &sup.target, (bmin, bmax), true);
+            emit_support_glyphs(
+                &mut self.scene.overlay_meshes,
+                sup,
+                &target,
+                arrow_len,
+                max_span,
             );
-            let mut fix_builder = OverlayMeshBuilder::default();
-            for pt in fix_grid {
-                let apex = [
-                    pt[0] + fix_normal[0] * 0.15,
-                    pt[1] + fix_normal[1] * 0.15,
-                    pt[2] + fix_normal[2] * 0.15,
-                ];
-                let base_c = [
-                    apex[0] + fix_normal[0] * cone_h,
-                    apex[1] + fix_normal[1] * cone_h,
-                    apex[2] + fix_normal[2] * cone_h,
-                ];
-                fix_builder.push_cone(base_c, apex, cone_r, 12);
+        }
+
+        let loads = self.sim_setup.loads.clone();
+        for load in &loads {
+            if !load.enabled {
+                continue;
             }
-            if !fix_builder.indices.is_empty() {
-                self.scene
-                    .overlay_meshes
-                    .push(fix_builder.into_mesh([0.10, 0.65, 0.36, 1.0]));
+            let is_body = matches!(load.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal);
+            if !is_body && load.target.is_empty() {
+                continue;
+            }
+            let target = resolve_glyph_target(&self.scene, &load.target, (bmin, bmax), false);
+            if let Some(callout) = emit_load_glyphs(
+                &mut self.scene.overlay_meshes,
+                load,
+                &target,
+                (bmin, bmax),
+                arrow_len,
+                max_span,
+            ) {
+                self.colored_callouts.push((callout, callout_col));
             }
         }
 
-        // Solid red/orange structural load FBD meshes + translucent load-face tint + unobstructed callout.
-        if has_load {
-            let callout_col = match self.theme {
-                ThemeMode::Light => [0.73, 0.11, 0.11, 1.0],
-                ThemeMode::Dark => [0.97, 0.44, 0.44, 1.0],
-            };
-            let (tu, tv) = orthonormal_tangent_basis(load_normal);
-            let dir_tag = self.sim_setup.load_direction.short_tag();
-
-            if let Some(ref lg) = load_geom
-                && let Some(tint_mesh) =
-                    build_face_tint_mesh(lg, load_normal, 0.08, [0.88, 0.18, 0.18, 0.22])
-            {
-                self.scene.overlay_meshes.push(tint_mesh);
-            }
-
-            let (callout_anchor, label_pos, force_label) = match self.sim_setup.load_kind {
-                SimLoadKind::DistributedForce | SimLoadKind::Pressure => {
-                    let grid_pts = load_geom.as_ref().map_or_else(
-                        || {
-                            distributed_face_anchors_adaptive(
-                                anchor_out,
-                                load_bounds,
-                                tu,
-                                tv,
-                                arrow_len * 0.45,
-                            )
-                        },
-                        |lg| sample_face_grid_adaptive(lg, tu, tv, load_normal, surface_pad),
-                    );
-                    let mut load_builder = OverlayMeshBuilder::default();
-                    let mut center_tail = anchor_out;
-                    let mid_idx = grid_pts.len() / 2;
-                    for (idx, pt) in grid_pts.iter().enumerate() {
-                        let (tail, tip) =
-                            oriented_arrow_endpoints(*pt, dir, load_normal, arrow_len);
-                        if idx == mid_idx {
-                            center_tail = tail;
-                        }
-                        load_builder.push_arrow(tail, tip, dir, arrow_len, false);
-                    }
-                    if !load_builder.indices.is_empty() {
-                        self.scene
-                            .overlay_meshes
-                            .push(load_builder.into_mesh([0.88, 0.18, 0.18, 1.0]));
-                    }
-                    let label = match self.sim_setup.load_kind {
-                        SimLoadKind::Pressure => {
-                            format!(
-                                "{:.2} MPa · Normal (Pressure)",
-                                self.sim_setup.load_pressure_mpa
-                            )
-                        }
-                        _ => format!("{} · {dir_tag} (Distributed)", format_force_label(f, f_mag)),
-                    };
-                    let lbl_pos =
-                        unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
-                    (center_tail, lbl_pos, label)
-                }
-                SimLoadKind::PointForce => {
-                    let (tail, tip) =
-                        oriented_arrow_endpoints(anchor_out, dir, load_normal, arrow_len);
-                    let mut load_builder = OverlayMeshBuilder::default();
-                    load_builder.push_arrow(tail, tip, dir, arrow_len, true);
-                    load_builder.push_sphere(anchor_out, arrow_len * 0.085, 10, 6);
-                    self.scene
-                        .overlay_meshes
-                        .push(load_builder.into_mesh([0.88, 0.18, 0.18, 1.0]));
-                    let lbl_pos =
-                        unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
-                    (
-                        tail,
-                        lbl_pos,
-                        format!("{} · {dir_tag} (Point)", format_force_label(f, f_mag)),
-                    )
-                }
-                SimLoadKind::Torque => {
-                    let r = arrow_len * 0.40;
-                    let tube_r = arrow_len * 0.036;
-                    let ccw = self.sim_setup.load_torque_nm >= 0.0;
-                    let sweep = if ccw {
-                        1.5 * std::f64::consts::PI
-                    } else {
-                        -1.5 * std::f64::consts::PI
-                    };
-                    let arc_center = [
-                        anchor_out[0] + load_normal[0] * (tube_r * 1.4),
-                        anchor_out[1] + load_normal[1] * (tube_r * 1.4),
-                        anchor_out[2] + load_normal[2] * (tube_r * 1.4),
-                    ];
-                    let mut torque_builder = OverlayMeshBuilder::default();
-                    let (end_pt, end_tangent) = torque_builder.push_torus_arc(
-                        arc_center,
-                        tu,
-                        tv,
-                        load_normal,
-                        r,
-                        tube_r,
-                        sweep,
-                        24,
-                        10,
-                    );
-                    let head_len = arrow_len * 0.22;
-                    let head_r = arrow_len * 0.10;
-                    let apex = [
-                        end_pt[0] + end_tangent[0] * head_len,
-                        end_pt[1] + end_tangent[1] * head_len,
-                        end_pt[2] + end_tangent[2] * head_len,
-                    ];
-                    torque_builder.push_cone(end_pt, apex, head_r, 12);
-                    self.scene
-                        .overlay_meshes
-                        .push(torque_builder.into_mesh([0.88, 0.35, 0.12, 1.0]));
-                    let lbl_pos = [
-                        end_pt[0] + load_normal[0] * (arrow_len * 0.35),
-                        end_pt[1] + load_normal[1] * (arrow_len * 0.35),
-                        end_pt[2] + load_normal[2] * (arrow_len * 0.35),
-                    ];
-                    (
-                        end_pt,
-                        lbl_pos,
-                        format!("{:.1} N·m (Torque)", self.sim_setup.load_torque_nm),
-                    )
-                }
-            };
-
-            self.colored_callouts = vec![(
-                (callout_anchor, callout_anchor, label_pos, force_label),
-                callout_col,
-            )];
-        }
         self.bump_scene_revision();
     }
+}
+
+enum GlyphPatch {
+    Circular {
+        center_mm: [f64; 3],
+        diameter_mm: f64,
+    },
+    Rect {
+        center_mm: [f64; 3],
+        width_mm: f64,
+        height_mm: f64,
+        tangent_u: [f64; 3],
+    },
+    Point {
+        pos_mm: [f64; 3],
+    },
+    AllBodies,
+}
+
+struct GlyphTargetInfo {
+    centroid: [f64; 3],
+    normal: [f64; 3],
+    bounds: ([f64; 3], [f64; 3]),
+    face_geom: Option<FaceLoadGeometry>,
+    patch: Option<GlyphPatch>,
+}
+
+fn fallback_face_anchor_normal(
+    label: &str,
+    bbox: ([f64; 3], [f64; 3]),
+    is_support: bool,
+) -> ([f64; 3], [f64; 3]) {
+    let (bmin, bmax) = bbox;
+    let mid = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.contains("y-min") {
+        ([mid[0], bmin[1], mid[2]], [0.0, -1.0, 0.0])
+    } else if lower.contains("y-max") {
+        ([mid[0], bmax[1], mid[2]], [0.0, 1.0, 0.0])
+    } else if lower.contains("z-min") {
+        ([mid[0], mid[1], bmin[2]], [0.0, 0.0, -1.0])
+    } else if lower.contains("z-max") {
+        ([mid[0], mid[1], bmax[2]], [0.0, 0.0, 1.0])
+    } else if lower.contains("x-min") {
+        ([bmin[0], mid[1], mid[2]], [-1.0, 0.0, 0.0])
+    } else if lower.contains("x-max") {
+        ([bmax[0], mid[1], mid[2]], [1.0, 0.0, 0.0])
+    } else if is_support {
+        ([bmin[0], mid[1], mid[2]], [-1.0, 0.0, 0.0])
+    } else {
+        ([bmax[0], mid[1], mid[2]], [1.0, 0.0, 0.0])
+    }
+}
+
+fn resolve_glyph_target(
+    scene: &calibr::view::CadScene,
+    region: &SimTargetRegion,
+    bbox: ([f64; 3], [f64; 3]),
+    is_support: bool,
+) -> GlyphTargetInfo {
+    match region {
+        SimTargetRegion::Faces(labels) => {
+            let first = labels
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .map_or("", String::as_str);
+            let geom = face_geometry_metrics(scene, first);
+            let (centroid, normal, bounds) = geom.as_ref().map_or_else(
+                || {
+                    let (pt, n) = fallback_face_anchor_normal(first, bbox, is_support);
+                    (pt, n, bbox)
+                },
+                |g| (g.centroid, g.normal, g.bounds),
+            );
+            GlyphTargetInfo {
+                centroid,
+                normal,
+                bounds,
+                face_geom: geom,
+                patch: None,
+            }
+        }
+        SimTargetRegion::CircularPatch {
+            face,
+            center_mm,
+            diameter_mm,
+        } => {
+            let geom = face_geometry_metrics(scene, face);
+            let (normal, bounds) = geom.as_ref().map_or_else(
+                || (fallback_face_anchor_normal(face, bbox, is_support).1, bbox),
+                |g| (g.normal, g.bounds),
+            );
+            let center = snap_point_to_geom(*center_mm, geom.as_ref());
+            GlyphTargetInfo {
+                centroid: center,
+                normal,
+                bounds,
+                face_geom: geom,
+                patch: Some(GlyphPatch::Circular {
+                    center_mm: center,
+                    diameter_mm: *diameter_mm,
+                }),
+            }
+        }
+        SimTargetRegion::RectPatch {
+            face,
+            center_mm,
+            width_mm,
+            height_mm,
+            tangent_u,
+        } => {
+            let geom = face_geometry_metrics(scene, face);
+            let (normal, bounds) = geom.as_ref().map_or_else(
+                || (fallback_face_anchor_normal(face, bbox, is_support).1, bbox),
+                |g| (g.normal, g.bounds),
+            );
+            let center = snap_point_to_geom(*center_mm, geom.as_ref());
+            GlyphTargetInfo {
+                centroid: center,
+                normal,
+                bounds,
+                face_geom: geom,
+                patch: Some(GlyphPatch::Rect {
+                    center_mm: center,
+                    width_mm: *width_mm,
+                    height_mm: *height_mm,
+                    tangent_u: *tangent_u,
+                }),
+            }
+        }
+        SimTargetRegion::Point { pos_mm } => GlyphTargetInfo {
+            centroid: *pos_mm,
+            normal: [0.0, 0.0, 1.0],
+            bounds: bbox,
+            face_geom: None,
+            patch: Some(GlyphPatch::Point { pos_mm: *pos_mm }),
+        },
+        SimTargetRegion::AllBodies => {
+            let mid = [
+                0.5 * (bbox.0[0] + bbox.1[0]),
+                0.5 * (bbox.0[1] + bbox.1[1]),
+                0.5 * (bbox.0[2] + bbox.1[2]),
+            ];
+            GlyphTargetInfo {
+                centroid: mid,
+                normal: [0.0, 0.0, 1.0],
+                bounds: bbox,
+                face_geom: None,
+                patch: Some(GlyphPatch::AllBodies),
+            }
+        }
+    }
+}
+
+fn snap_point_to_geom(p: [f64; 3], geom: Option<&FaceLoadGeometry>) -> [f64; 3] {
+    let Some(fg) = geom else {
+        return p;
+    };
+    if fg.triangles.is_empty() {
+        return p;
+    }
+    let mut best_pt = p;
+    let mut best_d2 = f64::INFINITY;
+    for &[a, b, c] in &fg.triangles {
+        let cand = closest_point_on_triangle_3d(p, a, b, c);
+        let d2 = (cand[0] - p[0]).powi(2) + (cand[1] - p[1]).powi(2) + (cand[2] - p[2]).powi(2);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_pt = cand;
+        }
+    }
+    best_pt
+}
+
+fn in_plane_tangent_basis(normal: [f64; 3], preferred_u: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let dot_un =
+        preferred_u[0] * normal[0] + preferred_u[1] * normal[1] + preferred_u[2] * normal[2];
+    let proj = [
+        preferred_u[0] - dot_un * normal[0],
+        preferred_u[1] - dot_un * normal[1],
+        preferred_u[2] - dot_un * normal[2],
+    ];
+    let len = (proj[0] * proj[0] + proj[1] * proj[1] + proj[2] * proj[2]).sqrt();
+    if len <= 1e-9 {
+        return orthonormal_tangent_basis(normal);
+    }
+    let u = [proj[0] / len, proj[1] / len, proj[2] / len];
+    let v = [
+        normal[1] * u[2] - normal[2] * u[1],
+        normal[2] * u[0] - normal[0] * u[2],
+        normal[0] * u[1] - normal[1] * u[0],
+    ];
+    (u, v)
+}
+
+fn sample_target_points(
+    info: &GlyphTargetInfo,
+    tu: [f64; 3],
+    tv: [f64; 3],
+    pad: f64,
+    arrow_len: f64,
+) -> Vec<[f64; 3]> {
+    let n = info.normal;
+    let lift = |p: [f64; 3]| [p[0] + n[0] * pad, p[1] + n[1] * pad, p[2] + n[2] * pad];
+    match &info.patch {
+        Some(GlyphPatch::Circular {
+            center_mm,
+            diameter_mm,
+        }) => {
+            let r = 0.5 * diameter_mm.max(0.5);
+            let c = lift(*center_mm);
+            if r < 2.0 {
+                return vec![c];
+            }
+            let d = r * 0.48;
+            vec![
+                c,
+                offset2(c, tu, d, tv, 0.0),
+                offset2(c, tu, -d, tv, 0.0),
+                offset2(c, tu, 0.0, tv, d),
+                offset2(c, tu, 0.0, tv, -d),
+            ]
+        }
+        Some(GlyphPatch::Rect {
+            center_mm,
+            width_mm,
+            height_mm,
+            tangent_u,
+        }) => {
+            let (ru, rv) = in_plane_tangent_basis(n, *tangent_u);
+            let hw = 0.30 * width_mm.max(0.5);
+            let hh = 0.30 * height_mm.max(0.5);
+            let c = lift(*center_mm);
+            if hw < 1.0 || hh < 1.0 {
+                return vec![c];
+            }
+            vec![
+                offset2(c, ru, -hw, rv, -hh),
+                offset2(c, ru, hw, rv, -hh),
+                offset2(c, ru, -hw, rv, hh),
+                offset2(c, ru, hw, rv, hh),
+            ]
+        }
+        Some(GlyphPatch::Point { pos_mm }) => vec![lift(*pos_mm)],
+        Some(GlyphPatch::AllBodies) => vec![lift(info.centroid)],
+        None => info.face_geom.as_ref().map_or_else(
+            || {
+                distributed_face_anchors_adaptive(
+                    lift(info.centroid),
+                    info.bounds,
+                    tu,
+                    tv,
+                    arrow_len * 0.45,
+                )
+            },
+            |fg| sample_face_grid_adaptive(fg, tu, tv, n, pad),
+        ),
+    }
+}
+
+fn emit_target_tint_and_frame(
+    overlays: &mut Vec<OverlayMesh3d>,
+    info: &GlyphTargetInfo,
+    tint_color: [f32; 4],
+    frame_color: [f32; 4],
+    arrow_len: f64,
+) {
+    let n = info.normal;
+    let (tu, tv) = orthonormal_tangent_basis(n);
+    match &info.patch {
+        Some(GlyphPatch::Circular {
+            center_mm,
+            diameter_mm,
+        }) => {
+            let r = (0.5 * diameter_mm).max(0.5);
+            let c = [
+                center_mm[0] + n[0] * 0.10,
+                center_mm[1] + n[1] * 0.10,
+                center_mm[2] + n[2] * 0.10,
+            ];
+            let mut tint = OverlayMeshBuilder::default();
+            tint.push_disc(c, tu, tv, r, n, 24);
+            if !tint.indices.is_empty() {
+                overlays.push(tint.into_mesh(tint_color));
+            }
+            let tube_r = (r * 0.08).clamp(0.25, arrow_len * 0.04);
+            let mut ring = OverlayMeshBuilder::default();
+            let ring_c = [
+                c[0] + n[0] * (tube_r * 0.6),
+                c[1] + n[1] * (tube_r * 0.6),
+                c[2] + n[2] * (tube_r * 0.6),
+            ];
+            let _ = ring.push_torus_arc(ring_c, tu, tv, n, r, tube_r, std::f64::consts::TAU, 28, 8);
+            if !ring.indices.is_empty() {
+                overlays.push(ring.into_mesh(frame_color));
+            }
+        }
+        Some(GlyphPatch::Rect {
+            center_mm,
+            width_mm,
+            height_mm,
+            tangent_u,
+        }) => {
+            let (ru, rv) = in_plane_tangent_basis(n, *tangent_u);
+            let hw = (0.5 * width_mm).max(0.5);
+            let hh = (0.5 * height_mm).max(0.5);
+            let c = [
+                center_mm[0] + n[0] * 0.10,
+                center_mm[1] + n[1] * 0.10,
+                center_mm[2] + n[2] * 0.10,
+            ];
+            let p00 = offset2(c, ru, -hw, rv, -hh);
+            let p10 = offset2(c, ru, hw, rv, -hh);
+            let p11 = offset2(c, ru, hw, rv, hh);
+            let p01 = offset2(c, ru, -hw, rv, hh);
+            let mut tint = OverlayMeshBuilder::default();
+            tint.push_quad(p00, p10, p11, p01, n);
+            if !tint.indices.is_empty() {
+                overlays.push(tint.into_mesh(tint_color));
+            }
+            let tube_r = (width_mm.min(*height_mm) * 0.035).clamp(0.25, arrow_len * 0.04);
+            let lift = [
+                n[0] * tube_r * 0.6,
+                n[1] * tube_r * 0.6,
+                n[2] * tube_r * 0.6,
+            ];
+            let q = [
+                [p00[0] + lift[0], p00[1] + lift[1], p00[2] + lift[2]],
+                [p10[0] + lift[0], p10[1] + lift[1], p10[2] + lift[2]],
+                [p11[0] + lift[0], p11[1] + lift[1], p11[2] + lift[2]],
+                [p01[0] + lift[0], p01[1] + lift[1], p01[2] + lift[2]],
+            ];
+            let mut frame = OverlayMeshBuilder::default();
+            for i in 0..4 {
+                let next = (i + 1) % 4;
+                frame.push_cylinder(q[i], q[next], tube_r, 8);
+                frame.push_sphere(q[i], tube_r * 1.15, 8, 5);
+            }
+            if !frame.indices.is_empty() {
+                overlays.push(frame.into_mesh(frame_color));
+            }
+        }
+        Some(GlyphPatch::Point { .. } | GlyphPatch::AllBodies) => {}
+        None => {
+            if let Some(fg) = &info.face_geom
+                && let Some(tint_mesh) = build_face_tint_mesh(fg, n, 0.08, tint_color)
+            {
+                overlays.push(tint_mesh);
+            }
+        }
+    }
+}
+
+fn normalized_or_fallback(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-9 && len.is_finite() {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+fn emit_support_glyphs(
+    overlays: &mut Vec<OverlayMesh3d>,
+    sup: &SimSupportItem,
+    info: &GlyphTargetInfo,
+    arrow_len: f64,
+    max_span: f64,
+) {
+    let n = sup
+        .normal
+        .map_or(info.normal, |ov| normalized_or_fallback(ov, info.normal));
+    let (tu, tv) = orthonormal_tangent_basis(n);
+    let (u_span, v_span) = info
+        .face_geom
+        .as_ref()
+        .and_then(|fg| face_uv_spans(fg, tu, tv).map(|(u0, u1, v0, v1)| (u1 - u0, v1 - v0)))
+        .unwrap_or((arrow_len, arrow_len));
+    let min_face_dim = u_span.min(v_span).max(4.0);
+    let glyph_r = (min_face_dim * 0.16).clamp(1.0, arrow_len * 0.14);
+
+    let (tint_color, solid_color) = match sup.kind {
+        SimSupportKind::Fixed => ([0.10, 0.65, 0.36, 0.20], [0.10, 0.65, 0.36, 1.0]),
+        SimSupportKind::Roller => ([0.12, 0.56, 0.85, 0.20], [0.12, 0.56, 0.85, 1.0]),
+        SimSupportKind::Pin => ([0.08, 0.68, 0.76, 0.20], [0.08, 0.68, 0.76, 1.0]),
+        SimSupportKind::PrescribedDisplacement => {
+            ([0.90, 0.58, 0.10, 0.18], [0.90, 0.58, 0.10, 1.0])
+        }
+        SimSupportKind::Symmetry => ([0.45, 0.42, 0.92, 0.22], [0.45, 0.42, 0.92, 1.0]),
+        SimSupportKind::ElasticWinkler => ([0.52, 0.72, 0.16, 0.20], [0.52, 0.72, 0.16, 1.0]),
+    };
+    emit_target_tint_and_frame(overlays, info, tint_color, solid_color, arrow_len);
+
+    let pts = if info.patch.is_some() {
+        sample_target_points(info, tu, tv, 0.12, arrow_len)
+    } else {
+        info.face_geom.as_ref().map_or_else(
+            || vec![info.centroid],
+            |fg| sample_face_grid_adaptive(fg, tu, tv, info.normal, 0.10),
+        )
+    };
+
+    let mut builder = OverlayMeshBuilder::default();
+    match sup.kind {
+        SimSupportKind::Fixed => {
+            let cone_h = glyph_r * 1.45;
+            for pt in pts {
+                let apex = [
+                    pt[0] + n[0] * 0.15,
+                    pt[1] + n[1] * 0.15,
+                    pt[2] + n[2] * 0.15,
+                ];
+                let base_c = [
+                    apex[0] + n[0] * cone_h,
+                    apex[1] + n[1] * cone_h,
+                    apex[2] + n[2] * cone_h,
+                ];
+                builder.push_cone(base_c, apex, glyph_r, 12);
+            }
+        }
+        SimSupportKind::Roller => {
+            let sphere_r = glyph_r * 0.72;
+            let plate_t = sphere_r * 0.38;
+            for pt in &pts {
+                let c = [
+                    pt[0] + n[0] * (sphere_r + 0.12),
+                    pt[1] + n[1] * (sphere_r + 0.12),
+                    pt[2] + n[2] * (sphere_r + 0.12),
+                ];
+                builder.push_sphere(c, sphere_r, 10, 6);
+                let p0 = [
+                    pt[0] + n[0] * (2.0 * sphere_r + 0.15),
+                    pt[1] + n[1] * (2.0 * sphere_r + 0.15),
+                    pt[2] + n[2] * (2.0 * sphere_r + 0.15),
+                ];
+                let p1 = [
+                    p0[0] + n[0] * plate_t,
+                    p0[1] + n[1] * plate_t,
+                    p0[2] + n[2] * plate_t,
+                ];
+                builder.push_cylinder(p0, p1, sphere_r * 1.55, 12);
+            }
+        }
+        SimSupportKind::Pin => {
+            let ax = normalized_or_fallback(sup.axis_dir, n);
+            let (pu, pv) = orthonormal_tangent_basis(ax);
+            let ring_r = (min_face_dim * 0.32).clamp(glyph_r * 1.3, arrow_len * 0.45);
+            let tube_r = (ring_r * 0.14).clamp(0.35, arrow_len * 0.04);
+            let half_off = ring_r * 0.32;
+            for sgn in [-1.0_f64, 1.0_f64] {
+                let c = [
+                    info.centroid[0] + ax[0] * (sgn * half_off),
+                    info.centroid[1] + ax[1] * (sgn * half_off),
+                    info.centroid[2] + ax[2] * (sgn * half_off),
+                ];
+                let _ = builder.push_torus_arc(
+                    c,
+                    pu,
+                    pv,
+                    ax,
+                    ring_r,
+                    tube_r,
+                    std::f64::consts::TAU,
+                    24,
+                    8,
+                );
+            }
+            let p0 = [
+                info.centroid[0] - ax[0] * (half_off * 1.3),
+                info.centroid[1] - ax[1] * (half_off * 1.3),
+                info.centroid[2] - ax[2] * (half_off * 1.3),
+            ];
+            let p1 = [
+                info.centroid[0] + ax[0] * (half_off * 1.3),
+                info.centroid[1] + ax[1] * (half_off * 1.3),
+                info.centroid[2] + ax[2] * (half_off * 1.3),
+            ];
+            builder.push_cylinder(p0, p1, tube_r * 0.85, 10);
+        }
+        SimSupportKind::PrescribedDisplacement => {
+            let disp_len = arrow_len * 0.65;
+            let basis = match sup.csys {
+                LoadCsys::LocalCartesian { x_axis, z_axis, .. } => {
+                    let z = normalized_or_fallback(z_axis, [0.0, 0.0, 1.0]);
+                    let (x, y) = in_plane_tangent_basis(z, x_axis);
+                    [x, y, z]
+                }
+                _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            };
+            for pt in pts.into_iter().take(4) {
+                builder.push_sphere(pt, glyph_r * 0.45, 8, 5);
+                for (axis_idx, &fixed) in sup.fix_xyz.iter().enumerate() {
+                    if !fixed {
+                        continue;
+                    }
+                    let sign = if sup.disp_mm[axis_idx] < 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let d = [
+                        basis[axis_idx][0] * sign,
+                        basis[axis_idx][1] * sign,
+                        basis[axis_idx][2] * sign,
+                    ];
+                    let (tail, tip) = oriented_arrow_endpoints(pt, d, n, disp_len);
+                    builder.push_arrow(tail, tip, d, disp_len, false);
+                }
+            }
+        }
+        SimSupportKind::Symmetry => {
+            let hw = (0.58 * u_span).max(max_span * 0.14);
+            let hh = (0.58 * v_span).max(max_span * 0.14);
+            let c = [
+                info.centroid[0] + n[0] * 0.14,
+                info.centroid[1] + n[1] * 0.14,
+                info.centroid[2] + n[2] * 0.14,
+            ];
+            let p00 = offset2(c, tu, -hw, tv, -hh);
+            let p10 = offset2(c, tu, hw, tv, -hh);
+            let p11 = offset2(c, tu, hw, tv, hh);
+            let p01 = offset2(c, tu, -hw, tv, hh);
+            let tube_r = (arrow_len * 0.032).clamp(0.3, 1.5);
+            let corners = [p00, p10, p11, p01];
+            for i in 0..4 {
+                let next = (i + 1) % 4;
+                builder.push_cylinder(corners[i], corners[next], tube_r, 8);
+            }
+            let tip_out = [
+                c[0] + n[0] * (arrow_len * 0.45),
+                c[1] + n[1] * (arrow_len * 0.45),
+                c[2] + n[2] * (arrow_len * 0.45),
+            ];
+            builder.push_arrow(c, tip_out, n, arrow_len * 0.45, false);
+        }
+        SimSupportKind::ElasticWinkler => {
+            let coil_h = arrow_len * 0.52;
+            let coil_r = glyph_r * 0.65;
+            let wire_r = (coil_r * 0.22).clamp(0.22, arrow_len * 0.028);
+            let steps = 8_usize;
+            for pt in pts {
+                let mut prev = [
+                    pt[0] + n[0] * 0.15,
+                    pt[1] + n[1] * 0.15,
+                    pt[2] + n[2] * 0.15,
+                ];
+                for s in 1..=steps {
+                    let t = (s as f64) / (steps as f64);
+                    let ang = std::f64::consts::TAU * 2.0 * t;
+                    let (sin_a, cos_a) = ang.sin_cos();
+                    let next = [
+                        pt[0]
+                            + n[0] * (0.15 + coil_h * t)
+                            + tu[0] * (coil_r * cos_a)
+                            + tv[0] * (coil_r * sin_a),
+                        pt[1]
+                            + n[1] * (0.15 + coil_h * t)
+                            + tu[1] * (coil_r * cos_a)
+                            + tv[1] * (coil_r * sin_a),
+                        pt[2]
+                            + n[2] * (0.15 + coil_h * t)
+                            + tu[2] * (coil_r * cos_a)
+                            + tv[2] * (coil_r * sin_a),
+                    ];
+                    builder.push_cylinder(prev, next, wire_r, 8);
+                    prev = next;
+                }
+                let pad_top = [
+                    pt[0] + n[0] * (0.15 + coil_h + wire_r * 1.8),
+                    pt[1] + n[1] * (0.15 + coil_h + wire_r * 1.8),
+                    pt[2] + n[2] * (0.15 + coil_h + wire_r * 1.8),
+                ];
+                builder.push_cylinder(prev, pad_top, coil_r * 1.15, 10);
+            }
+        }
+    }
+    if !builder.indices.is_empty() {
+        overlays.push(builder.into_mesh(solid_color));
+    }
+}
+
+type CalloutAnchor = ([f64; 3], [f64; 3], [f64; 3], String);
+
+fn emit_load_glyphs(
+    overlays: &mut Vec<OverlayMesh3d>,
+    load: &SimLoadItem,
+    info: &GlyphTargetInfo,
+    bbox: ([f64; 3], [f64; 3]),
+    arrow_len: f64,
+    max_span: f64,
+) -> Option<CalloutAnchor> {
+    let load_pt = info.centroid;
+    let load_normal = info.normal;
+    let (tu, tv) = orthonormal_tangent_basis(load_normal);
+    let surface_pad = 0.12;
+    let anchor_out = [
+        load_pt[0] + load_normal[0] * surface_pad,
+        load_pt[1] + load_normal[1] * surface_pad,
+        load_pt[2] + load_normal[2] * surface_pad,
+    ];
+    let f = load.force_n;
+    let f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt().max(1e-6);
+    let dir = match load.kind {
+        SimLoadKind::Pressure | SimLoadKind::Hydrostatic => {
+            let sign = if load.pressure_mpa >= 0.0 { -1.0 } else { 1.0 };
+            [
+                load_normal[0] * sign,
+                load_normal[1] * sign,
+                load_normal[2] * sign,
+            ]
+        }
+        _ => match load.direction {
+            SimLoadDirection::NormalToFace => [-load_normal[0], -load_normal[1], -load_normal[2]],
+            _ => [f[0] / f_mag, f[1] / f_mag, f[2] / f_mag],
+        },
+    };
+    let dir_tag = load.direction.short_tag();
+
+    let (tint_color, solid_color) = match load.kind {
+        SimLoadKind::Hydrostatic => ([0.14, 0.48, 0.88, 0.22], [0.14, 0.48, 0.88, 1.0]),
+        SimLoadKind::Bearing => ([0.92, 0.36, 0.14, 0.22], [0.92, 0.36, 0.14, 1.0]),
+        SimLoadKind::Torque => ([0.88, 0.18, 0.18, 0.22], [0.88, 0.35, 0.12, 1.0]),
+        SimLoadKind::RemoteForce => ([0.82, 0.22, 0.56, 0.20], [0.82, 0.22, 0.56, 1.0]),
+        SimLoadKind::Gravity => ([0.65, 0.35, 0.85, 0.15], [0.65, 0.35, 0.85, 1.0]),
+        SimLoadKind::Centrifugal => ([0.85, 0.45, 0.12, 0.15], [0.85, 0.45, 0.12, 1.0]),
+        _ => ([0.88, 0.18, 0.18, 0.22], [0.88, 0.18, 0.18, 1.0]),
+    };
+
+    if !matches!(load.kind, SimLoadKind::Gravity | SimLoadKind::Centrifugal) {
+        emit_target_tint_and_frame(overlays, info, tint_color, solid_color, arrow_len);
+    }
+
+    let mut builder = OverlayMeshBuilder::default();
+    let callout = match load.kind {
+        SimLoadKind::DistributedForce | SimLoadKind::Pressure => {
+            let grid_pts = sample_target_points(info, tu, tv, surface_pad, arrow_len);
+            let mut center_tail = anchor_out;
+            let mid_idx = grid_pts.len() / 2;
+            for (idx, pt) in grid_pts.iter().enumerate() {
+                let (tail, tip) = oriented_arrow_endpoints(*pt, dir, load_normal, arrow_len);
+                if idx == mid_idx {
+                    center_tail = tail;
+                }
+                builder.push_arrow(tail, tip, dir, arrow_len, false);
+            }
+            let label = match load.kind {
+                SimLoadKind::Pressure => {
+                    format!("{:.2} MPa · Normal (Pressure)", load.pressure_mpa)
+                }
+                _ => format!("{} · {dir_tag} (Distributed)", format_force_label(f, f_mag)),
+            };
+            let lbl_pos = unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
+            (center_tail, center_tail, lbl_pos, label)
+        }
+        SimLoadKind::Hydrostatic => {
+            let grid_pts = sample_target_points(info, tu, tv, surface_pad, arrow_len);
+            let g_vec = load.gravity_m_s2;
+            let p_at = |pt: [f64; 3]| -> f64 {
+                let dx_m = (pt[0] - load.ref_point_mm[0]) * 1e-3;
+                let dy_m = (pt[1] - load.ref_point_mm[1]) * 1e-3;
+                let dz_m = (pt[2] - load.ref_point_mm[2]) * 1e-3;
+                let p_mpa = load.pressure_mpa
+                    + (load.fluid_density_kg_m3
+                        * (g_vec[0] * dx_m + g_vec[1] * dy_m + g_vec[2] * dz_m))
+                        * 1e-6;
+                if load.compressive_only {
+                    p_mpa.max(0.0)
+                } else {
+                    p_mpa
+                }
+            };
+            let p_max = grid_pts
+                .iter()
+                .map(|pt| p_at(*pt).abs())
+                .fold(1e-6_f64, f64::max);
+            let mut center_tail = anchor_out;
+            let mid_idx = grid_pts.len() / 2;
+            for (idx, pt) in grid_pts.iter().enumerate() {
+                let p_val = p_at(*pt);
+                let scale = (0.35 + 0.75 * (p_val.abs() / p_max)).clamp(0.35, 1.15);
+                let d_pt = if p_val >= 0.0 {
+                    [-load_normal[0], -load_normal[1], -load_normal[2]]
+                } else {
+                    load_normal
+                };
+                let (tail, tip) =
+                    oriented_arrow_endpoints(*pt, d_pt, load_normal, arrow_len * scale);
+                if idx == mid_idx {
+                    center_tail = tail;
+                }
+                builder.push_arrow(tail, tip, d_pt, arrow_len * scale, false);
+            }
+            let lbl_pos = unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
+            (
+                center_tail,
+                center_tail,
+                lbl_pos,
+                format!("{:.2} MPa (Hydrostatic)", load.pressure_mpa),
+            )
+        }
+        SimLoadKind::PointForce => {
+            let (tail, tip) = oriented_arrow_endpoints(anchor_out, dir, load_normal, arrow_len);
+            builder.push_arrow(tail, tip, dir, arrow_len, true);
+            builder.push_sphere(anchor_out, arrow_len * 0.085, 10, 6);
+            let lbl_pos = unobstructed_load_callout_pos(load_pt, dir, load_normal, arrow_len);
+            (
+                tail,
+                tail,
+                lbl_pos,
+                format!("{} · {dir_tag} (Point)", format_force_label(f, f_mag)),
+            )
+        }
+        SimLoadKind::Bearing => {
+            let ax = normalized_or_fallback(load.axis_dir, [0.0, 0.0, 1.0]);
+            let load_d = normalized_or_fallback(load.bearing_load_dir, [0.0, 0.0, -1.0]);
+            let dot_la = load_d[0] * ax[0] + load_d[1] * ax[1] + load_d[2] * ax[2];
+            let perp = normalized_or_fallback(
+                [
+                    load_d[0] - dot_la * ax[0],
+                    load_d[1] - dot_la * ax[1],
+                    load_d[2] - dot_la * ax[2],
+                ],
+                tu,
+            );
+            let ortho = [
+                ax[1] * perp[2] - ax[2] * perp[1],
+                ax[2] * perp[0] - ax[0] * perp[2],
+                ax[0] * perp[1] - ax[1] * perp[0],
+            ];
+            let r_fan = (arrow_len * 0.45).max(4.0);
+            let center = load.axis_origin_mm.unwrap_or(load_pt);
+            for k in -2_i32..=2_i32 {
+                let theta = (f64::from(k) / 2.5) * (std::f64::consts::FRAC_PI_2 * 0.85);
+                let (sin_t, cos_t) = theta.sin_cos();
+                let rad = [
+                    perp[0] * cos_t + ortho[0] * sin_t,
+                    perp[1] * cos_t + ortho[1] * sin_t,
+                    perp[2] * cos_t + ortho[2] * sin_t,
+                ];
+                let len = arrow_len * 0.72 * cos_t.max(0.35);
+                let tip = [
+                    center[0] + rad[0] * r_fan,
+                    center[1] + rad[1] * r_fan,
+                    center[2] + rad[2] * r_fan,
+                ];
+                let tail = [
+                    tip[0] - rad[0] * len,
+                    tip[1] - rad[1] * len,
+                    tip[2] - rad[2] * len,
+                ];
+                builder.push_arrow(tail, tip, rad, len, false);
+            }
+            let lbl_pos = unobstructed_load_callout_pos(center, perp, load_normal, arrow_len);
+            (
+                center,
+                center,
+                lbl_pos,
+                format!("{:.0} N (Bearing)", load.bearing_total_force_n),
+            )
+        }
+        SimLoadKind::Torque => {
+            let ax = load
+                .torque_axis_dir
+                .map_or(load_normal, |v| normalized_or_fallback(v, load_normal));
+            let (atu, atv) = orthonormal_tangent_basis(ax);
+            let origin = load.axis_origin_mm.unwrap_or(load_pt);
+            let r = arrow_len * 0.40;
+            let tube_r = arrow_len * 0.036;
+            let ccw = load.torque_nm >= 0.0;
+            let sweep = if ccw {
+                1.5 * std::f64::consts::PI
+            } else {
+                -1.5 * std::f64::consts::PI
+            };
+            let arc_center = [
+                origin[0] + ax[0] * (tube_r * 1.4 + surface_pad),
+                origin[1] + ax[1] * (tube_r * 1.4 + surface_pad),
+                origin[2] + ax[2] * (tube_r * 1.4 + surface_pad),
+            ];
+            let (end_pt, end_tangent) =
+                builder.push_torus_arc(arc_center, atu, atv, ax, r, tube_r, sweep, 24, 10);
+            let head_len = arrow_len * 0.22;
+            let head_r = arrow_len * 0.10;
+            let apex = [
+                end_pt[0] + end_tangent[0] * head_len,
+                end_pt[1] + end_tangent[1] * head_len,
+                end_pt[2] + end_tangent[2] * head_len,
+            ];
+            builder.push_cone(end_pt, apex, head_r, 12);
+            let lbl_pos = [
+                end_pt[0] + ax[0] * (arrow_len * 0.35),
+                end_pt[1] + ax[1] * (arrow_len * 0.35),
+                end_pt[2] + ax[2] * (arrow_len * 0.35),
+            ];
+            (
+                end_pt,
+                end_pt,
+                lbl_pos,
+                format!("{:.1} N·m (Torque)", load.torque_nm),
+            )
+        }
+        SimLoadKind::RemoteForce => {
+            let pilot = load.ref_point_mm;
+            let grid_pts = sample_target_points(info, tu, tv, surface_pad, arrow_len);
+            let leader_r = (arrow_len * 0.018).clamp(0.22, 1.0);
+            for pt in grid_pts.iter().take(4) {
+                builder.push_cylinder(pilot, *pt, leader_r, 8);
+            }
+            builder.push_sphere(pilot, arrow_len * 0.09, 10, 6);
+            let f_dir = normalized_or_fallback(f, [0.0, 0.0, -1.0]);
+            let tip = [
+                pilot[0] + f_dir[0] * arrow_len,
+                pilot[1] + f_dir[1] * arrow_len,
+                pilot[2] + f_dir[2] * arrow_len,
+            ];
+            builder.push_arrow(pilot, tip, f_dir, arrow_len, true);
+            let lbl_pos = [
+                tip[0] + f_dir[0] * (arrow_len * 0.25),
+                tip[1] + f_dir[1] * (arrow_len * 0.25),
+                tip[2] + f_dir[2] * (arrow_len * 0.25),
+            ];
+            (
+                pilot,
+                pilot,
+                lbl_pos,
+                format!("{} (Remote)", format_force_label(f, f_mag)),
+            )
+        }
+        SimLoadKind::Gravity => {
+            let g = load.gravity_m_s2;
+            let g_mag = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            let g_dir = normalized_or_fallback(g, [0.0, 0.0, -1.0]);
+            let corner = [
+                bbox.1[0] + max_span * 0.14,
+                bbox.1[1] + max_span * 0.14,
+                bbox.1[2] + max_span * 0.14,
+            ];
+            let g_len = arrow_len * 0.85;
+            let tip = [
+                corner[0] + g_dir[0] * g_len,
+                corner[1] + g_dir[1] * g_len,
+                corner[2] + g_dir[2] * g_len,
+            ];
+            builder.push_sphere(corner, arrow_len * 0.075, 10, 6);
+            builder.push_arrow(corner, tip, g_dir, g_len, true);
+            let lbl_pos = [
+                tip[0] + g_dir[0] * (arrow_len * 0.25),
+                tip[1] + g_dir[1] * (arrow_len * 0.25),
+                tip[2] + g_dir[2] * (arrow_len * 0.25),
+            ];
+            (
+                corner,
+                corner,
+                lbl_pos,
+                format!("{g_mag:.2} m/s² (Gravity)"),
+            )
+        }
+        SimLoadKind::Centrifugal => {
+            let ax = normalized_or_fallback(load.axis_dir, [0.0, 0.0, 1.0]);
+            let origin = load.axis_origin_mm.unwrap_or(load.ref_point_mm);
+            let half_ax = max_span * 0.65;
+            let p0 = [
+                origin[0] - ax[0] * half_ax,
+                origin[1] - ax[1] * half_ax,
+                origin[2] - ax[2] * half_ax,
+            ];
+            let p1 = [
+                origin[0] + ax[0] * half_ax,
+                origin[1] + ax[1] * half_ax,
+                origin[2] + ax[2] * half_ax,
+            ];
+            let shaft_r = (arrow_len * 0.028).clamp(0.3, 1.5);
+            builder.push_cylinder(p0, p1, shaft_r, 10);
+            let (au, av) = orthonormal_tangent_basis(ax);
+            let arc_r = arrow_len * 0.35;
+            let (end_pt, end_tan) = builder.push_torus_arc(
+                p1,
+                au,
+                av,
+                ax,
+                arc_r,
+                shaft_r,
+                1.5 * std::f64::consts::PI,
+                20,
+                8,
+            );
+            let cone_apex = [
+                end_pt[0] + end_tan[0] * (arrow_len * 0.18),
+                end_pt[1] + end_tan[1] * (arrow_len * 0.18),
+                end_pt[2] + end_tan[2] * (arrow_len * 0.18),
+            ];
+            builder.push_cone(end_pt, cone_apex, arrow_len * 0.08, 10);
+            let rad_len = arrow_len * 0.55;
+            for dir_r in [au, [-au[0], -au[1], -au[2]], av, [-av[0], -av[1], -av[2]]] {
+                let tail = [
+                    origin[0] + dir_r[0] * (arc_r * 0.4),
+                    origin[1] + dir_r[1] * (arc_r * 0.4),
+                    origin[2] + dir_r[2] * (arc_r * 0.4),
+                ];
+                let tip = [
+                    tail[0] + dir_r[0] * rad_len,
+                    tail[1] + dir_r[1] * rad_len,
+                    tail[2] + dir_r[2] * rad_len,
+                ];
+                builder.push_arrow(tail, tip, dir_r, rad_len, false);
+            }
+            let lbl_pos = [
+                p1[0] + ax[0] * (arrow_len * 0.25),
+                p1[1] + ax[1] * (arrow_len * 0.25),
+                p1[2] + ax[2] * (arrow_len * 0.25),
+            ];
+            (
+                p1,
+                p1,
+                lbl_pos,
+                format!("{:.1} rad/s (Centrifugal)", load.omega_rad_s),
+            )
+        }
+    };
+
+    if !builder.indices.is_empty() {
+        overlays.push(builder.into_mesh(solid_color));
+    }
+    Some(callout)
 }
 
 fn unobstructed_load_callout_pos(
@@ -1021,6 +1848,22 @@ impl OverlayMeshBuilder {
         self.normals
             .push([normal[0] as f32, normal[1] as f32, normal[2] as f32]);
         idx
+    }
+
+    fn push_quad(
+        &mut self,
+        p0: [f64; 3],
+        p1: [f64; 3],
+        p2: [f64; 3],
+        p3: [f64; 3],
+        normal: [f64; 3],
+    ) {
+        let a = self.push_vertex(p0, normal);
+        let b = self.push_vertex(p1, normal);
+        let c = self.push_vertex(p2, normal);
+        let d = self.push_vertex(p3, normal);
+        self.indices.push([a, b, c]);
+        self.indices.push([a, c, d]);
     }
 
     fn push_disc(
@@ -1244,16 +2087,18 @@ impl OverlayMeshBuilder {
                 self.indices.push([a, c, d]);
             }
         }
-        let start_tangent = [tv[0] * sign, tv[1] * sign, tv[2] * sign];
-        let start_center = offset2(center, tu, major_r, normal, 0.0);
-        self.push_disc(
-            start_center,
-            tu,
-            normal,
-            tube_r,
-            [-start_tangent[0], -start_tangent[1], -start_tangent[2]],
-            tube_segs,
-        );
+        if (sweep.abs() - std::f64::consts::TAU).abs() > 1e-4 {
+            let start_tangent = [tv[0] * sign, tv[1] * sign, tv[2] * sign];
+            let start_center = offset2(center, tu, major_r, normal, 0.0);
+            self.push_disc(
+                start_center,
+                tu,
+                normal,
+                tube_r,
+                [-start_tangent[0], -start_tangent[1], -start_tangent[2]],
+                tube_segs,
+            );
+        }
         (end_center, end_tangent)
     }
 }

@@ -279,6 +279,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
         let app = state.read();
         ViewportLiveSlice::new(&app)
     });
+    let live_for_capture = viewport_live.clone();
     use_hook(|| {
         let should_capture = CAPTURE_MOUNTED_ROOT.with(std::cell::Cell::get);
         if should_capture {
@@ -287,6 +288,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             let pending_task = Rc::clone(&pending_state);
             let waker_task = Rc::clone(&waker);
             let mut state_sig = state;
+            let live_capture = live_for_capture.clone();
             dioxus_native::prelude::spawn(async move {
                 loop {
                     let next = std::future::poll_fn(|cx| {
@@ -301,6 +303,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                     state_sig.set(next);
                     let app = state_sig.read();
                     sync_bridge(&bridge.read(), &app);
+                    live_capture.reset_from_state(&app);
                 }
             });
             PENDING_MOUNT_CAPTURE.with(|slot| {
@@ -318,13 +321,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
 
     #[cfg(not(target_arch = "wasm32"))]
+    let mut prev_layout_stamp = use_hook(|| CopyValue::new(None));
+    #[cfg(not(target_arch = "wasm32"))]
     use_effect(move || {
         if !has_window {
             return;
         }
-        let (automation_enabled, rects_arc) = {
+        let (automation_enabled, rects_arc, layout_stamp) = {
             let app = state.read();
-            let _layout_trigger = (
+            let stamp = (
                 app.doc_title.len(),
                 app.workspace,
                 app.active_profile,
@@ -335,11 +340,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                 app.viewport_size,
                 app.layout_revision,
             );
-            (app.automation_enabled, app.live_dom_rects.clone())
+            (app.automation_enabled, app.live_dom_rects.clone(), stamp)
         };
         if !automation_enabled {
             return;
         }
+        if prev_layout_stamp.read().as_ref() == Some(&layout_stamp) {
+            return;
+        }
+        prev_layout_stamp.set(Some(layout_stamp));
         let mut nodes_cv = mounted_nodes.nodes;
         dioxus_native::prelude::spawn(async move {
             let snapshot: Vec<(String, Rc<MountedData>)> = nodes_cv
@@ -407,6 +416,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     });
 
     #[cfg(not(target_arch = "wasm32"))]
+    let live_for_axp = viewport_live.clone();
+    #[cfg(not(target_arch = "wasm32"))]
     use_hook(move || {
         if let Some(mut snap_rx) = pending_studio_snap_rx {
             dioxus_native::prelude::spawn(async move {
@@ -423,6 +434,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         let mut app = state.write();
                         let prep = app.prepare_live_action(&env.action);
                         sync_bridge(&bridge.read(), &app);
+                        live_for_axp.reset_from_state(&app);
                         prep
                     };
                     match prep {
@@ -442,6 +454,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                         app.sync_automation();
                                         app.sync_live_axp_engine();
                                         sync_bridge(&bridge.read(), &app);
+                                        live_for_axp.reset_from_state(&app);
                                     }
                                     let _ = env.reply_tx.send(Err(msg));
                                     continue;
@@ -451,6 +464,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                             rt.spawn_blocking(move || {
                                 let _ = tx.send(crate::state::execute_compute_job(*job));
                             });
+                            let live_job = live_for_axp.clone();
                             dioxus_native::prelude::spawn(async move {
                                 let reply = match job_rx.await {
                                     Ok(outcome) => {
@@ -459,6 +473,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                             .apply_compute_result(outcome)
                                             .map_err(|err| err.to_string());
                                         sync_bridge(&bridge.read(), &app);
+                                        live_job.reset_from_state(&app);
                                         res
                                     }
                                     Err(_) => {
@@ -471,6 +486,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                                         app.sync_automation();
                                         app.sync_live_axp_engine();
                                         sync_bridge(&bridge.read(), &app);
+                                        live_job.reset_from_state(&app);
                                         Err(msg)
                                     }
                                 };
@@ -564,6 +580,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             class: "{shell_cls}",
             "data-theme": "{theme_attr}",
             onmouseup: move |_| {
+                let has_pointer = viewport_live.has_active_pointer_drag();
                 let (has_sidebar, has_gizmo) = {
                     let app = state.read();
                     (
@@ -571,7 +588,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         app.active_gizmo_drag.is_some() || viewport_live.has_active_gizmo_drag(),
                     )
                 };
-                if has_sidebar || has_gizmo {
+                if has_sidebar || has_gizmo || has_pointer {
+                    let _ = viewport_live.take_pointer_drag();
                     let mut app = state.write();
                     viewport_live.flush_to_state(&mut app);
                     app.sidebar_drag_item = None;
@@ -579,11 +597,11 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         if let Err(err) = app.commit_gizmo_drag() {
                             app.toast = Some((true, format!("{err}")));
                         }
-                        sync_bridge(&bridge.read(), &app);
-                        viewport_live.reset_from_state(&app);
                         #[cfg(not(target_arch = "wasm32"))]
                         app.sync_live_axp_engine();
                     }
+                    sync_bridge(&bridge.read(), &app);
+                    viewport_live.reset_from_state(&app);
                 }
             },
             TopBar {}
@@ -750,6 +768,7 @@ fn capture_window_geometry(
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let viewport_live = try_consume_context::<ViewportLiveSlice>();
     let mut overlay_portal = use_context::<Signal<OverlayPortalState>>();
     let mut vp_focus = use_context::<Signal<Option<ViewportInputFocus>>>();
     let mut modifiers = use_signal(ModifiersState::empty);
@@ -975,6 +994,9 @@ fn GlobalShortcutsHost() -> Element {
                         vp_focus.set(None);
                     }
                     sync_bridge(&bridge.read(), &app);
+                    if let Some(ref slice) = viewport_live {
+                        slice.reset_from_state(&app);
+                    }
                 }
                 Key::Named(NamedKey::ArrowUp) if overlay_portal.read().is_open() => {
                     overlay_portal.write().move_highlight(-1);
@@ -984,8 +1006,8 @@ fn GlobalShortcutsHost() -> Element {
                 }
                 Key::Named(NamedKey::Tab) => {
                     let cur_focus = *vp_focus.read();
-                    if !input_focused
-                        || matches!(cur_focus, None | Some(ViewportInputFocus::DimHud))
+                    if (!input_focused && cur_focus.is_none())
+                        || cur_focus == Some(ViewportInputFocus::DimHud)
                     {
                         let mut app = state.write();
                         if let Some(ref mut hud) = app.dim_hud
@@ -1057,6 +1079,9 @@ fn GlobalShortcutsHost() -> Element {
                         app.toast = Some((true, format!("Undo failed: {err}")));
                     }
                     sync_bridge(&bridge.read(), &app);
+                    if let Some(ref slice) = viewport_live {
+                        slice.reset_from_state(&app);
+                    }
                 }
                 Key::Character(ch)
                     if (ctrl && ch.eq_ignore_ascii_case("y"))
@@ -1067,6 +1092,9 @@ fn GlobalShortcutsHost() -> Element {
                         app.toast = Some((true, format!("Redo failed: {err}")));
                     }
                     sync_bridge(&bridge.read(), &app);
+                    if let Some(ref slice) = viewport_live {
+                        slice.reset_from_state(&app);
+                    }
                 }
                 Key::Character(ch) if ctrl && ch == "1" => {
                     let mut app = state.write();
@@ -1213,6 +1241,9 @@ fn GlobalShortcutsHost() -> Element {
                     let mut app = state.write();
                     app.toggle_zen_mode();
                     sync_bridge(&bridge.read(), &app);
+                    if let Some(ref slice) = viewport_live {
+                        slice.reset_from_state(&app);
+                    }
                 }
                 Key::Character(ch) if !ctrl && !input_focused && ch.len() == 1 => {
                     if let Some(byte) = ch.bytes().next()
@@ -1222,6 +1253,9 @@ fn GlobalShortcutsHost() -> Element {
                         let mut app = state.write();
                         app.set_workspace(mode);
                         sync_bridge(&bridge.read(), &app);
+                        if let Some(ref slice) = viewport_live {
+                            slice.reset_from_state(&app);
+                        }
                     }
                 }
                 _ => {}

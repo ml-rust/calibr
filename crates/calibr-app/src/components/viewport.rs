@@ -3,17 +3,19 @@
 //! WAL crash recovery banner, file/export modals, dirty-close guard, and toasts.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
+use blitz_traits::events::BlitzPointerId;
 use calibr::view::{NavAction, NavModifiers, NavMouseButton, ProjectionMode, ShadingMode};
 use calibr_axp::StudioAction;
-use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
     Key as KbKey, NamedKey as KbNamedKey,
 };
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
+use dioxus_native::{CustomWidgetAttr, NodeHandle};
 
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
@@ -21,7 +23,8 @@ use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mou
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
-    PopupDragMode, PopupDragState, StudioState, ViewportLiveSlice, WorkspaceMode, WorkspaceProfile,
+    PointerButtonKind, PointerDragState, PopupDragMode, PopupDragState, StudioState,
+    ViewportLiveSlice, WorkspaceMode, WorkspaceProfile,
 };
 use crate::viewport_bridge::{
     CalibrViewportWidget, SharedViewportBridge, bridge_size, sync_bridge, sync_bridge_live,
@@ -29,22 +32,20 @@ use crate::viewport_bridge::{
 
 const RIGHT_CLICK_DRAG_DEADZONE_PX: f64 = 4.0;
 
-#[derive(Debug, Clone, Copy, Default)]
-struct PointerDragState {
-    action: Option<NavAction>,
-    button: Option<MouseButton>,
-    last_x: f64,
-    last_y: f64,
-    moved_px: f64,
-    drag_engaged: bool,
+fn map_mouse_button(btn: Option<MouseButton>) -> Option<PointerButtonKind> {
+    match btn {
+        Some(MouseButton::Primary) => Some(PointerButtonKind::Primary),
+        Some(MouseButton::Auxiliary) => Some(PointerButtonKind::Auxiliary),
+        Some(MouseButton::Secondary) => Some(PointerButtonKind::Secondary),
+        _ => None,
+    }
 }
 
-fn map_mouse_button(btn: Option<MouseButton>) -> Option<NavMouseButton> {
+fn pointer_button_to_nav(btn: PointerButtonKind) -> NavMouseButton {
     match btn {
-        Some(MouseButton::Primary) => Some(NavMouseButton::Left),
-        Some(MouseButton::Auxiliary) => Some(NavMouseButton::Middle),
-        Some(MouseButton::Secondary) => Some(NavMouseButton::Right),
-        _ => None,
+        PointerButtonKind::Primary => NavMouseButton::Left,
+        PointerButtonKind::Auxiliary => NavMouseButton::Middle,
+        PointerButtonKind::Secondary => NavMouseButton::Right,
     }
 }
 
@@ -206,7 +207,7 @@ pub fn Viewport() -> Element {
         try_consume_context::<ViewportLiveSlice>()
             .unwrap_or_else(|| ViewportLiveSlice::new(&state.read()))
     });
-    let mut drag = use_hook(|| CopyValue::new(PointerDragState::default()));
+    let mut stage_mounted: CopyValue<Option<Rc<MountedData>>> = use_hook(|| CopyValue::new(None));
     let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
     let vp_focus = try_consume_context::<Signal<Option<ViewportInputFocus>>>();
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
@@ -296,7 +297,11 @@ pub fn Viewport() -> Element {
     let live_down = viewport_live.clone();
     let live_move = viewport_live.clone();
     let live_up = viewport_live.clone();
-    let live_wheel = viewport_live;
+    let live_cancel = viewport_live.clone();
+    let live_wheel = viewport_live.clone();
+    let live_proj = viewport_live.clone();
+    let live_fit = viewport_live.clone();
+    let live_iso = viewport_live;
 
     rsx! {
         section {
@@ -353,9 +358,37 @@ pub fn Viewport() -> Element {
             },
             div {
                 class: "viewport-canvas-stage",
+                onmounted: move |evt| {
+                    stage_mounted.set(Some(evt.data()));
+                },
+                onpointerdown: move |evt: PointerEvent| {
+                    if let Some(ref handle) = *stage_mounted.read()
+                        && let Some(nh) = handle.downcast::<NodeHandle>()
+                        && let Some(pid) = BlitzPointerId::from_i32(evt.pointer_id())
+                    {
+                        let _ = nh.set_pointer_capture(pid);
+                    }
+                },
+                onpointerup: move |evt: PointerEvent| {
+                    if let Some(ref handle) = *stage_mounted.read()
+                        && let Some(nh) = handle.downcast::<NodeHandle>()
+                        && let Some(pid) = BlitzPointerId::from_i32(evt.pointer_id())
+                    {
+                        let _ = nh.release_pointer_capture(pid);
+                    }
+                },
+                onpointercancel: move |evt: PointerEvent| {
+                    if let Some(ref handle) = *stage_mounted.read()
+                        && let Some(nh) = handle.downcast::<NodeHandle>()
+                        && let Some(pid) = BlitzPointerId::from_i32(evt.pointer_id())
+                    {
+                        let _ = nh.release_pointer_capture(pid);
+                    }
+                    let _ = live_cancel.take_pointer_drag();
+                },
                 onmousedown: move |evt| {
                     let coords = evt.element_coordinates();
-                    let btn = evt.trigger_button();
+                    let btn = map_mouse_button(evt.trigger_button());
                     let mods_in = evt.modifiers();
                     let nav_mods = NavModifiers {
                         shift: mods_in.shift(),
@@ -379,14 +412,15 @@ pub fn Viewport() -> Element {
                         if let Some((w, h)) = bridge_size(&bridge.read()) {
                             app.set_viewport_size(w, h);
                         }
-                        if btn == Some(MouseButton::Primary) && app.begin_gizmo_drag(coords.x, coords.y)
+                        if btn == Some(PointerButtonKind::Primary)
+                            && app.begin_gizmo_drag(coords.x, coords.y)
                         {
                             consumed = true;
                             sync_bridge(&bridge.read(), &app);
                             live_down.reset_from_state(&app);
                             live_down.seed_gizmo_context_from_state(&app);
                             None
-                        } else if btn == Some(MouseButton::Primary)
+                        } else if btn == Some(PointerButtonKind::Primary)
                             && app.sketch_pointer_down(coords.x, coords.y)
                         {
                             consumed = true;
@@ -394,28 +428,29 @@ pub fn Viewport() -> Element {
                             live_down.reset_from_state(&app);
                             None
                         } else {
-                            let resolved = map_mouse_button(btn)
+                            let resolved = btn
+                                .map(pointer_button_to_nav)
                                 .and_then(|nb| app.nav_preset.resolve_drag(nb, nav_mods));
                             live_down.reset_from_state(&app);
                             resolved
                         }
                     };
                     if consumed {
-                        drag.set(PointerDragState::default());
+                        live_down.set_pointer_drag(PointerDragState::default());
                     } else {
-                        drag.set(PointerDragState {
+                        live_down.set_pointer_drag(PointerDragState {
                             action,
                             button: btn,
                             last_x: coords.x,
                             last_y: coords.y,
                             moved_px: 0.0,
-                            drag_engaged: btn != Some(MouseButton::Secondary),
+                            drag_engaged: btn != Some(PointerButtonKind::Secondary),
                         });
                     }
                 },
                 onmousemove: move |evt| {
                     let coords = evt.element_coordinates();
-                    let cur = *drag.read();
+                    let cur = live_move.pointer_drag();
                     if let Some((w, h)) = bridge_size(&bridge.read()) {
                         live_move.set_viewport_size(w, h);
                     }
@@ -440,7 +475,7 @@ pub fn Viewport() -> Element {
                         let next_moved = cur.moved_px + dx.hypot(dy);
                         let engaged =
                             cur.drag_engaged || next_moved >= RIGHT_CLICK_DRAG_DEADZONE_PX;
-                        drag.set(PointerDragState {
+                        live_move.set_pointer_drag(PointerDragState {
                             action: cur.action,
                             button: cur.button,
                             last_x: coords.x,
@@ -466,7 +501,7 @@ pub fn Viewport() -> Element {
                     } else {
                         let dx = coords.x - cur.last_x;
                         let dy = coords.y - cur.last_y;
-                        drag.set(PointerDragState {
+                        live_move.set_pointer_drag(PointerDragState {
                             action: cur.action,
                             button: cur.button,
                             last_x: coords.x,
@@ -477,8 +512,7 @@ pub fn Viewport() -> Element {
                     }
                 },
                 onmouseup: move |evt| {
-                    let cur = *drag.read();
-                    drag.set(PointerDragState::default());
+                    let cur = live_up.take_pointer_drag();
                     {
                         let mut app = state.write();
                         live_up.flush_to_state(&mut app);
@@ -498,7 +532,7 @@ pub fn Viewport() -> Element {
                     }
                     if cur.moved_px < RIGHT_CLICK_DRAG_DEADZONE_PX {
                         let coords = evt.element_coordinates();
-                        if cur.button == Some(MouseButton::Primary) {
+                        if cur.button == Some(PointerButtonKind::Primary) {
                             let mut app = state.write();
                             if let Some((w, h)) = bridge_size(&bridge.read()) {
                                 app.set_viewport_size(w, h);
@@ -520,7 +554,7 @@ pub fn Viewport() -> Element {
                             );
                             sync_bridge(&bridge.read(), &app);
                             live_up.reset_from_state(&app);
-                        } else if cur.button == Some(MouseButton::Secondary) {
+                        } else if cur.button == Some(PointerButtonKind::Secondary) {
                             let mut app = state.write();
                             if let Some((w, h)) = bridge_size(&bridge.read()) {
                                 app.set_viewport_size(w, h);
@@ -968,10 +1002,15 @@ pub fn Viewport() -> Element {
                             );
                         },
                         onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            let _ = app.dispatch_human_action(&StudioAction::ViewProjectionToggle);
-                            sync_bridge(&bridge.read(), &app);
+                        onclick: {
+                            let live = live_proj;
+                            move |_| {
+                                let mut app = state.write();
+                                let _ = app
+                                    .dispatch_human_action(&StudioAction::ViewProjectionToggle);
+                                sync_bridge(&bridge.read(), &app);
+                                live.reset_from_state(&app);
+                            }
                         },
                         "{proj_label}"
                     }
@@ -982,10 +1021,14 @@ pub fn Viewport() -> Element {
                             register_mounted_node(mounted_nodes, state, "hud.fit", evt.data());
                         },
                         onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            let _ = app.dispatch_human_action(&StudioAction::ViewFit);
-                            sync_bridge(&bridge.read(), &app);
+                        onclick: {
+                            let live = live_fit;
+                            move |_| {
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(&StudioAction::ViewFit);
+                                sync_bridge(&bridge.read(), &app);
+                                live.reset_from_state(&app);
+                            }
                         },
                         "Fit"
                     }
@@ -996,12 +1039,16 @@ pub fn Viewport() -> Element {
                             register_mounted_node(mounted_nodes, state, "hud.iso", evt.data());
                         },
                         onmousedown: move |evt| evt.stop_propagation(),
-                        onclick: move |_| {
-                            let mut app = state.write();
-                            let _ = app.dispatch_human_action(&StudioAction::ViewStandard {
-                                view: "iso".to_owned(),
-                            });
-                            sync_bridge(&bridge.read(), &app);
+                        onclick: {
+                            let live = live_iso;
+                            move |_| {
+                                let mut app = state.write();
+                                let _ = app.dispatch_human_action(&StudioAction::ViewStandard {
+                                    view: "iso".to_owned(),
+                                });
+                                sync_bridge(&bridge.read(), &app);
+                                live.reset_from_state(&app);
+                            }
                         },
                         "Iso"
                     }
@@ -1270,6 +1317,12 @@ pub fn Viewport() -> Element {
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{prompt.path_input}",
+                                    onfocus: move |_| {
+                                        state.write().text_input_focused = true;
+                                    },
+                                    onblur: move |_| {
+                                        state.write().text_input_focused = false;
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         let v = evt.value();
                                         if let Some(ref mut fp) = state.write().file_prompt {
@@ -1282,7 +1335,9 @@ pub fn Viewport() -> Element {
                                 button {
                                     class: "secondary-btn",
                                     onclick: move |_| {
-                                        state.write().file_prompt = None;
+                                        let mut app = state.write();
+                                        app.file_prompt = None;
+                                        app.text_input_focused = false;
                                     },
                                     "Cancel"
                                 }
@@ -1400,7 +1455,9 @@ pub fn Viewport() -> Element {
                             button {
                                 class: "icon-btn",
                                 onclick: move |_| {
-                                    state.write().inspector = InspectorPanel::Hidden;
+                                    let mut app = state.write();
+                                    app.inspector = InspectorPanel::Hidden;
+                                    app.text_input_focused = false;
                                 },
                                 "×"
                             }
@@ -1439,6 +1496,12 @@ pub fn Viewport() -> Element {
                                             class: "field-input",
                                             r#type: "text",
                                             value: "{export_path}",
+                                            onfocus: move |_| {
+                                                state.write().text_input_focused = true;
+                                            },
+                                            onblur: move |_| {
+                                                state.write().text_input_focused = false;
+                                            },
                                             oninput: move |evt: FormEvent| {
                                                 state.write().export_path = evt.value();
                                             },

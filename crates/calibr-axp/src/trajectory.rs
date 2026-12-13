@@ -9,6 +9,12 @@ pub const TRAJECTORY_SCHEMA_VERSION: u32 = 1;
 
 const MIN_RESOLUTION_PX: u32 = 16;
 const MAX_RESOLUTION_PX: u32 = 16_384;
+const MIN_UI_SCALE: f32 = 0.5;
+const MAX_UI_SCALE: f32 = 3.0;
+const MIN_MOTION_FPS: u32 = 1;
+const MAX_MOTION_FPS: u32 = 120;
+const MIN_PACE_WPM: u32 = 60;
+const MAX_PACE_WPM: u32 = 300;
 
 /// Versioned deterministic Studio walkthrough trajectory (`trajectory.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,14 +28,38 @@ pub struct Trajectory {
     pub title: String,
     /// Short summary of the engineering task demonstrated by the trajectory.
     pub description: String,
-    /// Optional render dimensions `[width, height]` in pixels (even values in `16..=16384`).
+    /// Optional render dimensions `[width, height]` in physical pixels (even values in `16..=16384`).
     #[serde(default)]
     pub resolution: Option<[u32; 2]>,
+    /// Optional HiDPI UI layout scale in `0.5..=3.0` (defaults to `1.0`).
+    #[serde(default)]
+    pub ui_scale: Option<f32>,
+    /// Optional motion interpolation frame rate in `1..=120` (defaults to `60`).
+    #[serde(default)]
+    pub motion_fps: Option<u32>,
+    /// Optional narration pacing floor in words per minute (`60..=300`).
+    #[serde(default)]
+    pub pace_wpm: Option<u32>,
     /// Optional initial `.calibr` CST document applied before step 1.
     #[serde(default)]
     pub initial_cst: Option<String>,
     /// Ordered sequence of deterministic Studio actions and assertions.
     pub steps: Vec<TrajectoryStep>,
+}
+
+/// Optional per-step motion choreography beat durations in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepTransition {
+    /// Pointer glide duration in milliseconds.
+    #[serde(default)]
+    pub glide_ms: u64,
+    /// Click-ripple duration in milliseconds.
+    #[serde(default)]
+    pub click_ms: u64,
+    /// Camera interpolation duration in milliseconds.
+    #[serde(default)]
+    pub camera_ms: u64,
 }
 
 /// Single step in a [`Trajectory`] recording narration, action, camera, and assertions.
@@ -47,7 +77,7 @@ pub struct TrajectoryStep {
     /// Optional semantic UI identifier for pointer targeting and spotlighting.
     #[serde(default)]
     pub target_semantic_id: Option<String>,
-    /// Optional explicit 3D camera pose applied before executing `action`.
+    /// Optional explicit 3D camera pose applied after executing `action`.
     #[serde(default)]
     pub camera: Option<TrajectoryCamera>,
     /// Step hold/transition duration in milliseconds (`> 0`).
@@ -55,6 +85,9 @@ pub struct TrajectoryStep {
     /// Optional explicit motion flag for video frame stepping.
     #[serde(default)]
     pub motion: Option<bool>,
+    /// Optional per-step motion choreography beat durations in milliseconds.
+    #[serde(default)]
+    pub transition: Option<StepTransition>,
     /// Optional deterministic state assertions evaluated after `action`.
     #[serde(default)]
     pub assert: Option<StepAssertion>,
@@ -241,6 +274,28 @@ impl Trajectory {
         if self.steps.is_empty() {
             return Err("trajectory steps must not be empty".to_owned());
         }
+        if let Some(scale) = self.ui_scale
+            && (!scale.is_finite() || !(MIN_UI_SCALE..=MAX_UI_SCALE).contains(&scale))
+        {
+            return Err(format!(
+                "trajectory ui_scale ({scale}) must lie in [{MIN_UI_SCALE}, {MAX_UI_SCALE}]"
+            ));
+        }
+        if let Some(fps) = self.motion_fps
+            && !(MIN_MOTION_FPS..=MAX_MOTION_FPS).contains(&fps)
+        {
+            return Err(format!(
+                "trajectory motion_fps ({fps}) must lie in [{MIN_MOTION_FPS}, {MAX_MOTION_FPS}]"
+            ));
+        }
+        if let Some(wpm) = self.pace_wpm
+            && !(MIN_PACE_WPM..=MAX_PACE_WPM).contains(&wpm)
+        {
+            return Err(format!(
+                "trajectory pace_wpm ({wpm}) must lie in [{MIN_PACE_WPM}, {MAX_PACE_WPM}]"
+            ));
+        }
+        let scale = self.ui_scale.unwrap_or(1.0);
         if let Some([w, h]) = self.resolution {
             if !(MIN_RESOLUTION_PX..=MAX_RESOLUTION_PX).contains(&w)
                 || !(MIN_RESOLUTION_PX..=MAX_RESOLUTION_PX).contains(&h)
@@ -252,6 +307,15 @@ impl Trajectory {
             if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
                 return Err(format!(
                     "trajectory resolution [{w}, {h}] must use even width and height"
+                ));
+            }
+            let logical_w = (w as f32 / scale).round() as u32;
+            let logical_h = (h as f32 / scale).round() as u32;
+            let roundtrip_w = (logical_w as f32 * scale).round() as u32;
+            let roundtrip_h = (logical_h as f32 * scale).round() as u32;
+            if logical_w == 0 || logical_h == 0 || roundtrip_w != w || roundtrip_h != h {
+                return Err(format!(
+                    "trajectory resolution [{w}, {h}] is not an exact physical round-trip at ui_scale {scale}"
                 ));
             }
         }
@@ -414,6 +478,9 @@ mod tests {
             title: "Mounting Bracket Walkthrough".to_owned(),
             description: "Build and inspect a 6061-T6 L-bracket.".to_owned(),
             resolution: Some([1280, 720]),
+            ui_scale: None,
+            motion_fps: None,
+            pace_wpm: None,
             initial_cst: None,
             steps: vec![
                 TrajectoryStep {
@@ -427,6 +494,7 @@ mod tests {
                     camera: None,
                     duration_ms: 800,
                     motion: Some(false),
+                    transition: None,
                     assert: Some(StepAssertion {
                         workspace: Some("part".to_owned()),
                         ..StepAssertion::default()
@@ -446,6 +514,7 @@ mod tests {
                     }),
                     duration_ms: 700,
                     motion: Some(true),
+                    transition: None,
                     assert: None,
                 },
                 TrajectoryStep {
@@ -459,6 +528,7 @@ mod tests {
                     camera: None,
                     duration_ms: 1200,
                     motion: Some(true),
+                    transition: None,
                     assert: Some(StepAssertion {
                         body_count: Some(1),
                         watertight: Some(true),
@@ -570,5 +640,55 @@ mod tests {
                 forbidden.action_name()
             );
         }
+    }
+
+    #[test]
+    fn trajectory_validates_hidpi_scale_motion_fps_pace_wpm_and_transition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut traj = sample_trajectory();
+        traj.resolution = Some([2560, 1440]);
+        traj.ui_scale = Some(2.0);
+        traj.motion_fps = Some(60);
+        traj.pace_wpm = Some(140);
+        traj.steps[0].transition = Some(StepTransition {
+            glide_ms: 280,
+            click_ms: 120,
+            camera_ms: 450,
+        });
+        traj.validate()?;
+
+        let raw = serde_json::to_string_pretty(&traj)?;
+        let decoded = Trajectory::from_json_str(&raw)?;
+        assert_eq!(traj, decoded);
+
+        let mut bad_scale_low = traj.clone();
+        bad_scale_low.ui_scale = Some(0.25);
+        assert!(bad_scale_low.validate().is_err());
+
+        let mut bad_scale_high = traj.clone();
+        bad_scale_high.ui_scale = Some(3.5);
+        assert!(bad_scale_high.validate().is_err());
+
+        let mut bad_roundtrip = traj.clone();
+        bad_roundtrip.resolution = Some([1000, 720]);
+        bad_roundtrip.ui_scale = Some(3.0);
+        assert!(bad_roundtrip.validate().is_err());
+
+        let mut bad_fps_zero = traj.clone();
+        bad_fps_zero.motion_fps = Some(0);
+        assert!(bad_fps_zero.validate().is_err());
+
+        let mut bad_fps_high = traj.clone();
+        bad_fps_high.motion_fps = Some(121);
+        assert!(bad_fps_high.validate().is_err());
+
+        let mut bad_wpm_low = traj.clone();
+        bad_wpm_low.pace_wpm = Some(59);
+        assert!(bad_wpm_low.validate().is_err());
+
+        let mut bad_wpm_high = traj;
+        bad_wpm_high.pace_wpm = Some(301);
+        assert!(bad_wpm_high.validate().is_err());
+        Ok(())
     }
 }

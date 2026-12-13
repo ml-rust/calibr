@@ -980,6 +980,9 @@ mod tests {
             title: "SRT Skip Test".to_owned(),
             description: "Verify empty narration steps advance timestamps.".to_owned(),
             resolution: None,
+            ui_scale: None,
+            motion_fps: None,
+            pace_wpm: None,
             initial_cst: None,
             steps: vec![
                 TrajectoryStep {
@@ -991,6 +994,7 @@ mod tests {
                     camera: None,
                     duration_ms: 800,
                     motion: None,
+                    transition: None,
                     assert: None,
                 },
                 TrajectoryStep {
@@ -1002,6 +1006,7 @@ mod tests {
                     camera: None,
                     duration_ms: 500,
                     motion: None,
+                    transition: None,
                     assert: None,
                 },
                 TrajectoryStep {
@@ -1013,6 +1018,7 @@ mod tests {
                     camera: None,
                     duration_ms: 1_200,
                     motion: None,
+                    transition: None,
                     assert: None,
                 },
             ],

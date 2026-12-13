@@ -1,5 +1,6 @@
 //! Row 2 Context-Sensitive CAD Tool Strip (`36 px`) with inline 18px SVG icons and flyout carets.
 
+use calibr::view::FeaPlotMode;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
@@ -258,7 +259,7 @@ const SIM_CAM_TOOLS: &[&[ToolSpec]] = &[
     &[
         ToolSpec {
             icon: CadIcon::Check,
-            label: "Run FEA",
+            label: "FEA",
             flyout: false,
         },
         ToolSpec {
@@ -751,7 +752,7 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
             &[
                 ToolSpec {
                     icon: CadIcon::Check,
-                    label: "Run FEA",
+                    label: "FEA",
                     flyout: false,
                 },
                 ToolSpec {
@@ -872,20 +873,26 @@ pub fn execute_toolbar_action(
 
     match label {
         // --- Sim & Sim/CAM ---
-        "Run FEA" | "Von Mises" => {
-            let _ = app.run_live_fea()?;
+        "FEA" | "Mesh" | "Fixture" | "Fix Support" | "Load" | "Apply Load" => {
+            app.open_sim_setup_inspector();
         }
-        "Mesh" => {
-            let _ = app.sim_generate_mesh()?;
-        }
-        "Fixture" | "Fix Support" => {
-            app.sim_assign_fixed_support();
-        }
-        "Load" | "Apply Load" => {
-            app.sim_assign_load(None);
+        "Von Mises" => {
+            app.sim_setup.plot_mode = FeaPlotMode::VonMises;
+            if app.sim_setup.last_fea_result.is_some() {
+                app.apply_fea_post_settings();
+            } else {
+                app.open_sim_setup_inspector();
+            }
         }
         "Probe" => {
-            let _ = app.run_live_measure();
+            app.sim_setup.probe_mode = !app.sim_setup.probe_mode;
+            app.open_sim_setup_inspector();
+            let msg = if app.sim_setup.probe_mode {
+                "Stress Probe active: click any point on the model".to_string()
+            } else {
+                "Stress Probe disabled".to_string()
+            };
+            app.toast = Some((false, msg));
         }
         "Design Study" => {
             app.open_design_study();
@@ -1294,6 +1301,8 @@ mod tests {
         assert!(!draft.contains(&"Extrude"));
 
         let sim = visible_tool_labels(WorkspaceProfile::SimCam, WorkspaceMode::Part);
+        assert!(sim.contains(&"FEA"));
+        assert!(!sim.contains(&"Run FEA"));
         assert!(sim.contains(&"Mesh"));
         assert!(sim.contains(&"Fixture"));
         assert!(sim.contains(&"Von Mises"));

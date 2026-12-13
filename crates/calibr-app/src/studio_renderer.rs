@@ -1965,4 +1965,108 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn status_bar_affordance_classes_hide_timeline_when_tree_open_and_topbar_shows_fea()
+    -> Result<(), String> {
+        use crate::state::FeatureTreeRow;
+
+        fn collect_dom_summary(renderer: &PersistentStudioRenderer) -> (bool, bool, bool, String) {
+            let inner = renderer.doc.inner.borrow();
+            let mut has_status_chip = false;
+            let mut has_status_readout = false;
+            let mut has_timeline_chip = false;
+            let mut full_text = String::new();
+            inner.visit(|_id, node| {
+                if let Some(el) = node.element_data() {
+                    if let Some(cls) = el.attr(blitz_dom::local_name!("class")) {
+                        for tok in cls.split_whitespace() {
+                            if tok == "status-chip" {
+                                has_status_chip = true;
+                            } else if tok == "status-readout" {
+                                has_status_readout = true;
+                            } else if tok == "timeline-chip" {
+                                has_timeline_chip = true;
+                            }
+                        }
+                    }
+                } else if let Some(txt) = node.text_data() {
+                    full_text.push_str(&txt.content);
+                    full_text.push(' ');
+                }
+            });
+            (
+                has_status_chip,
+                has_status_readout,
+                has_timeline_chip,
+                full_text,
+            )
+        }
+
+        let mut state = StudioState {
+            left_dock_open: true,
+            fps_label: "1166.6 ms".to_owned(),
+            last_render_ms: Some(1166.6),
+            open_popover_id: Some("topbar.workspace-switcher".to_owned()),
+            ..StudioState::default()
+        };
+        state.features.push(FeatureTreeRow {
+            id: 1,
+            body_id: Some(1),
+            icon: crate::components::icons::CadIcon::Extrude,
+            label: "Extrude Base".to_owned(),
+            suppressed: false,
+            rolled_back: false,
+            has_error: false,
+            is_selected: false,
+        });
+
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        for sem_id in [
+            "status.osnap",
+            "status.ortho",
+            "status.nav-preset",
+            "status.ui-zoom",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing status semantic id '{sem_id}'"
+            );
+        }
+
+        let (has_chip, has_readout, has_timeline, text) = collect_dom_summary(&renderer);
+        assert!(
+            !has_chip,
+            "status bar must not render bordered .status-chip"
+        );
+        assert!(
+            has_readout,
+            "status bar must render borderless .status-readout spans"
+        );
+        assert!(
+            !has_timeline,
+            "redundant .timeline-chip strip must hide when left Feature Tree is open"
+        );
+        assert!(
+            !text.contains("1166.6 ms"),
+            "conflicting raw frame timer must not render in status bar"
+        );
+        assert!(
+            !text.contains("FEA/CFD"),
+            "TopBar workspace switcher must not advertise unimplemented CFD"
+        );
+        assert!(
+            text.contains("FEA") && text.contains('▾'),
+            "TopBar must show FEA and status pickers must include ▾ chevron"
+        );
+
+        state.left_dock_open = false;
+        let _ = renderer.render_frame(&state, false, None)?;
+        let (_chip2, _readout2, has_timeline_closed, _text2) = collect_dom_summary(&renderer);
+        assert!(
+            has_timeline_closed,
+            "timeline chips should still render when left Feature Tree is collapsed"
+        );
+        Ok(())
+    }
 }

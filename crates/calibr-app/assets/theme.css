@@ -1488,12 +1488,26 @@
   color: var(--danger);
 }
 
-.status-chip {
+.status-readout {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   height: 2rem;
-  padding: 0 5px;
+  padding: 0 2px;
+  background-color: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 1.2rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.status-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 2rem;
+  padding: 0 6px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
@@ -1501,6 +1515,18 @@
   font-size: 1.2rem;
   white-space: nowrap;
   flex-shrink: 0;
+  cursor: pointer;
+}
+
+.status-picker:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.status-caret {
+  font-size: 1.0rem;
+  color: var(--text-muted);
+  line-height: 1;
 }
 
 .status-sep {
@@ -1730,14 +1756,27 @@
   color: var(--accent);
 }
 
-/* Status Bar Live Toggle Chips (F3 OSNAP / F8 ORTHO) */
+/* Status Bar Live Toggle Controls (F3 OSNAP / F8 ORTHO) */
 .status-toggle {
-  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 2rem;
+  padding: 0 6px;
+  border-radius: 3px;
+  background-color: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  font-size: 1.2rem;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
 }
 
 .status-toggle:hover {
-  border-color: var(--border-strong);
+  background-color: var(--bg-elevated);
+  border-color: var(--border-subtle);
   color: var(--text-primary);
 }
 

@@ -66,7 +66,7 @@ pub fn TopBar() -> Element {
             let opt = SelectOption::new(mode.switcher_slug(), mode.label())
                 .with_semantic_id(format!("workspace.{}", ui_semantic_slug(mode.label())));
             if matches!(mode, WorkspaceMode::Sim) {
-                opt.with_hint("FEA/CFD")
+                opt.with_hint("FEA")
             } else {
                 opt
             }

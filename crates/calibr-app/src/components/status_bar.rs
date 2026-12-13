@@ -9,7 +9,7 @@ use crate::components::icons::CadIconSvg;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::document::compute_scene_mass_props;
 use crate::state::{StudioState, WorkspaceMode, WorkspaceProfile};
-use crate::viewport_bridge::{SharedViewportBridge, bridge_render_ms, sync_bridge};
+use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
 fn nav_preset_label(preset: NavPreset) -> String {
     format!("Nav: {}", preset.label())
@@ -53,12 +53,11 @@ pub fn StatusBar() -> Element {
         active_profile,
         nav_preset,
         selection_label,
-        state_render_ms,
-        fps_label,
         mass_measure_label,
         osnap_enabled,
         ortho_enabled,
         ui_zoom_percent,
+        left_tree_open,
     ) = {
         let app = state.read();
         let mm_label = if let Some((res, _)) = app.active_measures.last() {
@@ -80,12 +79,11 @@ pub fn StatusBar() -> Element {
             app.active_profile,
             app.nav_preset,
             app.selection_label.clone(),
-            app.last_render_ms,
-            app.fps_label.clone(),
             mm_label,
             app.osnap_enabled,
             app.ortho_enabled,
             app.ui_zoom_percent,
+            !app.zen_mode && app.left_dock_open,
         )
     };
     let show_dof_chip = !dof_label.is_empty()
@@ -99,34 +97,23 @@ pub fn StatusBar() -> Element {
         (4, 14)
     };
 
-    let render_time_label = bridge_render_ms(&bridge.read())
-        .or(state_render_ms)
-        .map_or_else(
-            || {
-                if fps_label.contains("120 FPS") || fps_label.is_empty() {
-                    "-- ms".to_string()
-                } else {
-                    fps_label
-                }
-            },
-            |ms| format!("{ms:.1} ms"),
-        );
-
     let nav_label = nav_preset_label(nav_preset);
 
     rsx! {
         footer { class: "status-bar",
             div { class: "status-left",
-                span { class: "status-chip mono", "{unit_label}" }
+                span { class: "status-readout mono", "{unit_label}" }
                 if show_dof_chip {
-                    span { class: "status-chip", "{dof_label}" }
+                    div { class: "status-sep" }
+                    span { class: "status-readout", "{dof_label}" }
                 }
+                div { class: "status-sep" }
                 button {
                     id: "status.osnap",
                     class: if osnap_enabled {
-                        "status-chip status-toggle active mono"
+                        "status-toggle active mono"
                     } else {
-                        "status-chip status-toggle mono"
+                        "status-toggle mono"
                     },
                     title: "Toggle Object Snap (F3)",
                     onmounted: move |evt| {
@@ -142,9 +129,9 @@ pub fn StatusBar() -> Element {
                 button {
                     id: "status.ortho",
                     class: if ortho_enabled {
-                        "status-chip status-toggle active mono"
+                        "status-toggle active mono"
                     } else {
-                        "status-chip status-toggle mono"
+                        "status-toggle mono"
                     },
                     title: "Toggle Orthogonal Lock (F8)",
                     onmounted: move |evt| {
@@ -160,41 +147,41 @@ pub fn StatusBar() -> Element {
             }
 
             div { class: "status-center",
-                for feat in features.iter().take(max_timeline_chips) {
-                    span {
-                        key: "tl-{feat.id}",
-                        class: {
-                            let mut cls = String::from("timeline-chip");
-                            if feat.is_selected {
-                                cls.push_str(" selected");
-                            }
-                            if feat.has_error {
-                                cls.push_str(" has-error");
-                            }
-                            cls
-                        },
-                        title: "{feat.label}",
-                        CadIconSvg { icon: feat.icon, size: 11 }
-                        span { class: "timeline-chip-label", "{compact_timeline_label(&feat.label, label_budget)}" }
+                if !left_tree_open {
+                    for feat in features.iter().take(max_timeline_chips) {
+                        span {
+                            key: "tl-{feat.id}",
+                            class: {
+                                let mut cls = String::from("timeline-chip");
+                                if feat.is_selected {
+                                    cls.push_str(" selected");
+                                }
+                                if feat.has_error {
+                                    cls.push_str(" has-error");
+                                }
+                                cls
+                            },
+                            title: "{feat.label}",
+                            CadIconSvg { icon: feat.icon, size: 11 }
+                            span { class: "timeline-chip-label", "{compact_timeline_label(&feat.label, label_budget)}" }
+                        }
                     }
-                }
-                if features.len() > max_timeline_chips {
-                    span {
-                        class: "timeline-chip timeline-overflow-chip mono",
-                        title: "{features.len()} total features",
-                        "+{features.len() - max_timeline_chips}"
+                    if features.len() > max_timeline_chips {
+                        span {
+                            class: "timeline-chip timeline-overflow-chip mono",
+                            title: "{features.len()} total features",
+                            "+{features.len() - max_timeline_chips}"
+                        }
                     }
                 }
             }
 
             div { class: "status-right",
-                span { class: "status-chip mono", "{mass_measure_label}" }
-                div { class: "status-sep" }
-                span { class: "status-chip mono", "{render_time_label}" }
+                span { class: "status-readout mono", "{mass_measure_label}" }
                 div { class: "status-sep" }
                 button {
                     id: "status.nav-preset",
-                    class: "status-chip",
+                    class: "status-picker",
                     onmounted: move |evt| {
                         register_mounted_node(
                             mounted_nodes,
@@ -208,12 +195,13 @@ pub fn StatusBar() -> Element {
                         let _ = app.dispatch_human_action(&StudioAction::StatusCycleNavPreset);
                         sync_bridge(&bridge.read(), &app);
                     },
-                    "{nav_label}"
+                    span { "{nav_label}" }
+                    span { class: "status-caret", "▾" }
                 }
                 div { class: "status-sep" }
                 button {
                     id: "status.ui-zoom",
-                    class: "status-chip mono",
+                    class: "status-picker mono",
                     title: "Cycle Interface Size (90% / 100% / 110% / 125%)",
                     onmounted: move |evt| {
                         register_mounted_node(
@@ -228,10 +216,11 @@ pub fn StatusBar() -> Element {
                         let _ = app.dispatch_human_action(&StudioAction::StatusCycleUiZoom);
                         sync_bridge(&bridge.read(), &app);
                     },
-                    "UI {ui_zoom_percent}%"
+                    span { "UI {ui_zoom_percent}%" }
+                    span { class: "status-caret", "▾" }
                 }
                 div { class: "status-sep" }
-                span { class: "status-chip mono", "{selection_label}" }
+                span { class: "status-readout mono", "{selection_label}" }
             }
         }
     }

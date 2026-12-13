@@ -2,7 +2,10 @@
 
 use calibr::model::CstDocument;
 use calibr::view::{OrbitCamera, ThemeMode};
-use calibr_axp::{OnboardingTutorialSpec, StudioAction, TutorialPredicate, TutorialStep};
+use calibr_axp::{
+    OnboardingTutorialSpec, StudioAction, TutorialPredicate, TutorialStep,
+    is_tutorial_control_action,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{InspectorPanel, SimSetupState, StudioState, WorkspaceMode};
@@ -71,22 +74,7 @@ impl OnboardingTutorial {
     pub fn from_json(raw: &str) -> Result<Self, String> {
         let spec: OnboardingTutorialSpec =
             serde_json::from_str(raw).map_err(|err| format!("invalid tutorial JSON: {err}"))?;
-        if spec.id.trim().is_empty() {
-            return Err("tutorial id must not be empty".to_owned());
-        }
-        if spec.title.trim().is_empty() {
-            return Err("tutorial title must not be empty".to_owned());
-        }
-        if spec.steps.is_empty() {
-            return Err("tutorial steps must not be empty".to_owned());
-        }
-        if spec.current_step >= spec.steps.len() {
-            return Err(format!(
-                "tutorial current_step ({}) out of bounds for {} steps",
-                spec.current_step,
-                spec.steps.len()
-            ));
-        }
+        spec.validate()?;
         Ok(Self::from(spec))
     }
 
@@ -737,6 +725,12 @@ impl StudioState {
             .and_then(OnboardingTutorial::current_step_ref)
             .and_then(|step| step.action.clone())
             .ok_or_else(|| "active tutorial step has no Show Me action".to_owned())?;
+        if is_tutorial_control_action(&action) {
+            return Err(format!(
+                "tutorial Show Me cannot execute tutorial control action `{}`",
+                action.action_name()
+            ));
+        }
         self.dispatch_action(&action)
             .map(|_| ())
             .map_err(|err| err.to_string())

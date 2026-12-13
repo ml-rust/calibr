@@ -817,6 +817,32 @@ fn closing_unit1_sidebar_status_overlays_tutorials_and_assistant_actions_work()
     );
     let _ = state.dispatch_action(&StudioAction::TutorialDismiss)?;
 
+    // Recursive tutorial-control actions are rejected in both JSON loading and runtime dispatch.
+    let recursive_spec = calibr_axp::OnboardingTutorialSpec {
+        id: "recursive-guard".to_owned(),
+        title: "Recursive Guard".to_owned(),
+        steps: vec![calibr_axp::TutorialStep {
+            title: "Self Call".to_owned(),
+            narration: "Must be rejected cleanly.".to_owned(),
+            action: Some(StudioAction::TutorialShowMe),
+            target_semantic_id: None,
+            predicate: None,
+        }],
+        current_step: 0,
+    };
+    let recursive_json =
+        serde_json::to_string(&recursive_spec).map_err(|err| AppError::Render(err.to_string()))?;
+    assert!(crate::state::OnboardingTutorial::from_json(&recursive_json).is_err());
+
+    state.start_tutorial_from_spec(recursive_spec);
+    assert!(state.run_tutorial_show_me().is_err());
+    assert!(
+        state
+            .dispatch_action(&StudioAction::TutorialShowMe)
+            .is_err()
+    );
+    let _ = state.dispatch_action(&StudioAction::TutorialDismiss)?;
+
     // 6. Assistant Drawer: AssistantSetTab, AssistantRunPlaybook, AssistantNewThread, PendingPatch
     let tab_res = state.dispatch_action(&StudioAction::AssistantSetTab {
         tab: "playbooks".to_owned(),

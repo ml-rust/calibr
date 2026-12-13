@@ -2415,18 +2415,13 @@ impl StudioState {
             }
         };
 
-        if !matches!(
-            action,
-            StudioAction::TutorialStart { .. }
-                | StudioAction::TutorialAdvance
-                | StudioAction::TutorialDismiss
-                | StudioAction::TutorialShowMe
-        ) && let Some(pred) = self
-            .active_tutorial
-            .as_ref()
-            .and_then(crate::state::OnboardingTutorial::current_step_ref)
-            .and_then(|step| step.predicate.as_ref())
-            .cloned()
+        if !calibr_axp::is_tutorial_control_action(action)
+            && let Some(pred) = self
+                .active_tutorial
+                .as_ref()
+                .and_then(crate::state::OnboardingTutorial::current_step_ref)
+                .and_then(|step| step.predicate.as_ref())
+                .cloned()
             && crate::state::OnboardingTutorial::evaluate_predicate(&pred, self)
         {
             self.advance_tutorial_step();

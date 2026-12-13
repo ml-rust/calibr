@@ -154,6 +154,59 @@ pub struct OnboardingTutorialSpec {
     pub current_step: usize,
 }
 
+/// Returns `true` when `action` controls tutorial lifecycle (`tutorial_start`,
+/// `tutorial_advance`, `tutorial_dismiss`, or `tutorial_show_me`) and must not
+/// be nested inside a tutorial or trajectory step.
+#[must_use]
+pub const fn is_tutorial_control_action(action: &StudioAction) -> bool {
+    matches!(
+        action,
+        StudioAction::TutorialStart { .. }
+            | StudioAction::TutorialAdvance
+            | StudioAction::TutorialDismiss
+            | StudioAction::TutorialShowMe
+    )
+}
+
+impl OnboardingTutorialSpec {
+    /// Validates identifiers, step bounds, and forbids recursive tutorial-control actions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error string when metadata or any step action is invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("tutorial id must not be empty".to_owned());
+        }
+        if self.title.trim().is_empty() {
+            return Err("tutorial title must not be empty".to_owned());
+        }
+        if self.steps.is_empty() {
+            return Err("tutorial steps must not be empty".to_owned());
+        }
+        if self.current_step >= self.steps.len() {
+            return Err(format!(
+                "tutorial current_step ({}) out of bounds for {} steps",
+                self.current_step,
+                self.steps.len()
+            ));
+        }
+        for (idx, step) in self.steps.iter().enumerate() {
+            if let Some(action) = &step.action
+                && is_tutorial_control_action(action)
+            {
+                return Err(format!(
+                    "tutorial step {} (`{}`) cannot invoke tutorial control action `{}`",
+                    idx + 1,
+                    step.title,
+                    action.action_name()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Trajectory {
     /// Parses a [`Trajectory`] from JSON and validates all invariants.
     ///
@@ -263,6 +316,13 @@ fn validate_step(step_num: usize, step: &TrajectoryStep) -> Result<(), String> {
         return Err(format!(
             "step {step_num} (`{}`) duration_ms must be greater than 0",
             step.title
+        ));
+    }
+    if is_tutorial_control_action(&step.action) {
+        return Err(format!(
+            "step {step_num} (`{}`) cannot invoke tutorial control action `{}`",
+            step.title,
+            step.action.action_name()
         ));
     }
     if let Some(cam) = &step.camera {
@@ -472,5 +532,43 @@ mod tests {
         });
         assert!(bad_ssim.validate().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn trajectory_and_tutorial_reject_recursive_tutorial_control_actions() {
+        for forbidden in [
+            StudioAction::TutorialShowMe,
+            StudioAction::TutorialAdvance,
+            StudioAction::TutorialDismiss,
+            StudioAction::TutorialStart {
+                tutorial_id: "sketch-extrude".to_owned(),
+            },
+        ] {
+            let mut traj = sample_trajectory();
+            traj.steps[0].action = forbidden.clone();
+            assert!(
+                traj.validate().is_err(),
+                "trajectory should reject `{}`",
+                forbidden.action_name()
+            );
+
+            let spec = OnboardingTutorialSpec {
+                id: "bad-tutorial".to_owned(),
+                title: "Bad Tutorial".to_owned(),
+                steps: vec![TutorialStep {
+                    title: "Recursive".to_owned(),
+                    narration: "Must fail validation.".to_owned(),
+                    action: Some(forbidden.clone()),
+                    target_semantic_id: None,
+                    predicate: None,
+                }],
+                current_step: 0,
+            };
+            assert!(
+                spec.validate().is_err(),
+                "tutorial spec should reject `{}`",
+                forbidden.action_name()
+            );
+        }
     }
 }

@@ -94,7 +94,7 @@ pub use server::{CALIBR_CAD_PROFILE, MAX_AXP_HTTP_BODY_BYTES, build_loopback_rou
 #[cfg(not(target_arch = "wasm32"))]
 pub use trajectory::{
     OnboardingTutorialSpec, StepAssertion, TRAJECTORY_SCHEMA_VERSION, Trajectory, TrajectoryCamera,
-    TrajectoryStep, TutorialPredicate, TutorialStep,
+    TrajectoryStep, TutorialPredicate, TutorialStep, is_tutorial_control_action,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use workflows::{compute_cam_for_eval, compute_cfd_for_eval, compute_mbd_for_eval};

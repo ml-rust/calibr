@@ -1343,6 +1343,65 @@ mod tests {
     }
 
     #[test]
+    fn inspector_and_toolbar_semantic_ids_resolve_physical_rects() -> Result<(), String> {
+        use crate::state::FeatureBuilderKind;
+
+        // 1. FeatureBuilder semantic IDs: feature.primary, feature.merge, feature.apply, feature.close.
+        let mut fb_state = StudioState::default();
+        fb_state.open_feature_builder(FeatureBuilderKind::Extrude);
+        let fb_renderer = PersistentStudioRenderer::new(&fb_state, 1280, 720, 1.0)?;
+        for id in [
+            "feature.primary",
+            "feature.merge",
+            "feature.symmetric",
+            "feature.apply",
+            "feature.close",
+        ] {
+            assert!(
+                fb_renderer.element_rect_physical(id).is_some(),
+                "missing FeatureBuilder semantic element '{id}'"
+            );
+        }
+
+        // 2. SimSetup semantic IDs + Sim toolbar tool.fea.
+        let mut sim_state = StudioState::default();
+        sim_state.set_workspace(WorkspaceMode::Sim);
+        sim_state.open_sim_setup_inspector();
+        let sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+        for id in [
+            "tool.fea",
+            "sim.mat.al_6061_t6",
+            "sim.order.tet4",
+            "sim.order.tet10",
+            "sim.fixed_set",
+            "sim.load_set",
+            "sim.force_fz",
+            "sim.mesh",
+            "sim.run_study",
+            "sim.plot.von_mises",
+            "sim.plot.displacement",
+            "sim.plot.fos",
+        ] {
+            assert!(
+                sim_renderer.element_rect_physical(id).is_some(),
+                "missing SimSetup semantic element '{id}'"
+            );
+        }
+
+        // 3. Drawing toolbar tool.base-view.
+        let mut draw_state = StudioState::default();
+        draw_state.set_workspace(WorkspaceMode::Drawing);
+        let draw_renderer = PersistentStudioRenderer::new(&draw_state, 1280, 720, 1.0)?;
+        assert!(
+            draw_renderer
+                .element_rect_physical("tool.base-view")
+                .is_some(),
+            "missing Drawing toolbar semantic element 'tool.base-view'"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn dirty_rect_pointer_compositing_is_bit_exact_across_sequential_moves() -> Result<(), String> {
         let state = StudioState::blank();
         for scale in [1.0_f32, 2.0_f32] {

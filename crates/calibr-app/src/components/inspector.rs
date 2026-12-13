@@ -239,9 +239,18 @@ pub fn Inspector() -> Element {
                                 div { class: "field-row",
                                     span { class: "field-label", "{primary_label}" }
                                     input {
+                                        id: "feature.primary",
                                         class: "field-input",
                                         r#type: "text",
                                         value: "{fb.primary_value}",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "feature.primary",
+                                                evt.data(),
+                                            );
+                                        },
                                         onfocus: move |_| {
                                             state.write().text_input_focused = true;
                                         },
@@ -686,23 +695,38 @@ pub fn Inspector() -> Element {
                                 }
                                 div { class: "sim-preset-grid",
                                     for (slug, label) in quick_presets {
-                                        button {
-                                            key: "matlr-{slug}",
-                                            class: if sim_setup.material_id == slug {
-                                                "mode-chip active"
-                                            } else {
-                                                "mode-chip"
-                                            },
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                if let Err(err) = app.dispatch_human_action(&StudioAction::SimApplyMaterial {
-                                                    slug: slug.to_owned(),
-                                                }) {
-                                                    app.toast = Some((true, format!("{err}")));
+                                        {
+                                            let mat_id = format!("sim.mat.{slug}");
+                                            let mat_id_mount = mat_id.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "matlr-{slug}",
+                                                    id: "{mat_id}",
+                                                    class: if sim_setup.material_id == slug {
+                                                        "mode-chip active"
+                                                    } else {
+                                                        "mode-chip"
+                                                    },
+                                                    onmounted: move |evt| {
+                                                        register_mounted_node(
+                                                            mounted_nodes,
+                                                            state,
+                                                            mat_id_mount.clone(),
+                                                            evt.data(),
+                                                        );
+                                                    },
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        if let Err(err) = app.dispatch_human_action(&StudioAction::SimApplyMaterial {
+                                                            slug: slug.to_owned(),
+                                                        }) {
+                                                            app.toast = Some((true, format!("{err}")));
+                                                        }
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "{label}"
                                                 }
-                                                sync_bridge(&bridge.read(), &app);
-                                            },
-                                            "{label}"
+                                            }
                                         }
                                     }
                                 }
@@ -710,10 +734,19 @@ pub fn Inspector() -> Element {
                                     span { class: "field-label", "Order" }
                                     div { class: "chip-row",
                                         button {
+                                            id: "sim.order.tet4",
                                             class: if sim_setup.element_order == ElementOrder::Tet4 {
                                                 "mode-chip active"
                                             } else {
                                                 "mode-chip"
+                                            },
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    "sim.order.tet4",
+                                                    evt.data(),
+                                                );
                                             },
                                             onclick: move |_| {
                                                 state.write().sim_setup.element_order = ElementOrder::Tet4;
@@ -721,10 +754,19 @@ pub fn Inspector() -> Element {
                                             "Tet4"
                                         }
                                         button {
+                                            id: "sim.order.tet10",
                                             class: if sim_setup.element_order == ElementOrder::Tet10Straight {
                                                 "mode-chip active"
                                             } else {
                                                 "mode-chip"
+                                            },
+                                            onmounted: move |evt| {
+                                                register_mounted_node(
+                                                    mounted_nodes,
+                                                    state,
+                                                    "sim.order.tet10",
+                                                    evt.data(),
+                                                );
                                             },
                                             onclick: move |_| {
                                                 state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
@@ -792,9 +834,18 @@ pub fn Inspector() -> Element {
                             div { class: "field-row",
                                 span { class: "field-label", "Fixed Set" }
                                 input {
+                                    id: "sim.fixed_set",
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{sim_setup.fixed_set}",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.fixed_set",
+                                            evt.data(),
+                                        );
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         let mut app = state.write();
                                         app.sim_setup.fixed_set = evt.value();
@@ -807,9 +858,18 @@ pub fn Inspector() -> Element {
                             div { class: "field-row",
                                 span { class: "field-label", "Load Set" }
                                 input {
+                                    id: "sim.load_set",
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{sim_setup.load_set}",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.load_set",
+                                            evt.data(),
+                                        );
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         let mut app = state.write();
                                         app.sim_setup.load_set = evt.value();
@@ -822,9 +882,18 @@ pub fn Inspector() -> Element {
                             div { class: "field-row",
                                 span { class: "field-label", "Force Fz (N)" }
                                 input {
+                                    id: "sim.force_fz",
                                     class: "field-input",
                                     r#type: "text",
                                     value: "{sim_setup.load_force_n[2]:.1}",
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.force_fz",
+                                            evt.data(),
+                                        );
+                                    },
                                     oninput: move |evt: FormEvent| {
                                         if let Ok(v) = evt.value().trim().parse::<f64>() {
                                             let mut app = state.write();
@@ -838,8 +907,17 @@ pub fn Inspector() -> Element {
                             }
                             div { class: "sim-actions-row",
                                 button {
+                                    id: "sim.mesh",
                                     class: "secondary-btn",
                                     disabled: sim_setup.is_solving,
+                                    onmounted: move |evt| {
+                                        register_mounted_node(
+                                            mounted_nodes,
+                                            state,
+                                            "sim.mesh",
+                                            evt.data(),
+                                        );
+                                    },
                                     onclick: move |_| {
                                         dispatch_sim_mesh(state, bridge);
                                     },
@@ -857,7 +935,16 @@ pub fn Inspector() -> Element {
                                     }
                                 } else {
                                     button {
+                                        id: "sim.run_study",
                                         class: "primary-btn",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                "sim.run_study",
+                                                evt.data(),
+                                            );
+                                        },
                                         onclick: move |_| {
                                             dispatch_fea_study(state, bridge);
                                         },
@@ -881,25 +968,40 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                                 div { class: "chip-row",
-                                    for (mode, mode_label) in [
-                                        (FeaPlotMode::VonMises, "Von Mises"),
-                                        (FeaPlotMode::Displacement, "Displacement"),
-                                        (FeaPlotMode::FactorOfSafety, "FOS"),
+                                    for (mode, mode_slug, mode_label) in [
+                                        (FeaPlotMode::VonMises, "von_mises", "Von Mises"),
+                                        (FeaPlotMode::Displacement, "displacement", "Displacement"),
+                                        (FeaPlotMode::FactorOfSafety, "fos", "FOS"),
                                     ] {
-                                        button {
-                                            key: "plot-{mode_label}",
-                                            class: if sim_setup.plot_mode == mode {
-                                                "mode-chip active"
-                                            } else {
-                                                "mode-chip"
-                                            },
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                app.sim_setup.plot_mode = mode;
-                                                app.apply_fea_post_settings();
-                                                sync_bridge(&bridge.read(), &app);
-                                            },
-                                            "{mode_label}"
+                                        {
+                                            let plot_id = format!("sim.plot.{mode_slug}");
+                                            let plot_id_mount = plot_id.clone();
+                                            rsx! {
+                                                button {
+                                                    key: "plot-{mode_label}",
+                                                    id: "{plot_id}",
+                                                    class: if sim_setup.plot_mode == mode {
+                                                        "mode-chip active"
+                                                    } else {
+                                                        "mode-chip"
+                                                    },
+                                                    onmounted: move |evt| {
+                                                        register_mounted_node(
+                                                            mounted_nodes,
+                                                            state,
+                                                            plot_id_mount.clone(),
+                                                            evt.data(),
+                                                        );
+                                                    },
+                                                    onclick: move |_| {
+                                                        let mut app = state.write();
+                                                        app.sim_setup.plot_mode = mode;
+                                                        app.apply_fea_post_settings();
+                                                        sync_bridge(&bridge.read(), &app);
+                                                    },
+                                                    "{mode_label}"
+                                                }
+                                            }
                                         }
                                     }
                                 }

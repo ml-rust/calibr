@@ -33,11 +33,15 @@ impl StudioState {
         self.scene_revision = self.scene_revision.saturating_add(1);
     }
 
-    /// Bumps the geometry revision (invalidating cached `SceneBvh` and mass properties) and scene revision.
+    /// Bumps the geometry revision (invalidating cached `SceneBvh`, mass properties, and FEA mesh wireframe) and scene revision.
     pub fn bump_geometry_revision(&mut self) {
         self.geometry_revision = self.geometry_revision.saturating_add(1);
         self.bvh_cache = None;
         self.mass_props_cache = None;
+        if !self.sim_mesh_wireframe_lines.is_empty() {
+            self.sim_mesh_wireframe_lines.clear();
+            self.sketch_revision = self.sketch_revision.saturating_add(1);
+        }
         self.bump_scene_revision();
     }
 
@@ -251,6 +255,8 @@ impl StudioState {
         }
         if prev_workspace == WorkspaceMode::Sim || had_sim_setup {
             self.overlay_3d_lines.clear();
+            self.sim_mesh_wireframe_lines.clear();
+            self.colored_callouts.clear();
             self.bump_sketch_revision();
         }
     }

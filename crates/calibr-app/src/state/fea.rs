@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use calibr::sim::{StressProbeResult, compute_nodal_fos, probe_point_stress};
-use calibr::view::{FeaPlotMode, GpuOverlayLine3d, ScalarColorbar};
+use calibr::view::{FeaPlotMode, GpuOverlayLine3d, ScalarColorbar, ThemeMode};
 
 use super::fea_solve::{
-    face_centroid_from_set_name, map_nodal_scalars_to_scene_bodies, max_principal_stress_mpa,
+    face_anchor_and_normal, map_nodal_scalars_to_scene_bodies, max_principal_stress_mpa,
     von_mises_stress_mpa,
 };
 use super::{
@@ -178,9 +178,10 @@ impl StudioState {
             peak_amp
         };
 
+        self.sim_mesh_wireframe_lines.clear();
         self.update_sim_overlay_arrows();
         self.inspector = InspectorPanel::SimSetup;
-        self.bump_scene_revision();
+        self.bump_sketch_revision();
         peak_metric
     }
 
@@ -597,6 +598,7 @@ impl StudioState {
     pub(crate) fn apply_sim_mesh_output(&mut self, output: SimMeshOutput) -> (usize, usize) {
         self.sim_setup.is_solving = false;
         self.sim_setup.active_cancel = None;
+        self.sim_mesh_wireframe_lines = output.surface_wireframe_lines;
         self.update_sim_overlay_arrows();
         self.sketch_dof_label = format!(
             "Mesh ({}): {} nodes · {} elements",
@@ -657,7 +659,8 @@ impl StudioState {
         }
     }
 
-    /// Populates 3D world-space green support markers and red force arrows for `self.sim_setup`.
+    /// Populates face-anchored 3D fixed-support glyphs, multi-wing force arrows, and
+    /// force magnitude callouts for `self.sim_setup`.
     pub fn update_sim_overlay_arrows(&mut self) {
         let (bmin, bmax) = self
             .scene
@@ -668,54 +671,191 @@ impl StudioState {
             0.5 * (bmin[1] + bmax[1]),
             0.5 * (bmin[2] + bmax[2]),
         ];
-        let arrow_len = ((bmax[0] - bmin[0]).max(bmax[1] - bmin[1]).max(10.0)) * 0.25;
-        let fix_pt = face_centroid_from_set_name(&self.scene, &self.sim_setup.fixed_set).unwrap_or(
-            match self.sim_setup.fixed_set.as_str() {
-                "Y-min" => [mid[0], bmin[1], mid[2]],
-                "Z-min" => [mid[0], mid[1], bmin[2]],
-                _ => [bmin[0], mid[1], mid[2]],
-            },
-        );
-        let load_pt = face_centroid_from_set_name(&self.scene, &self.sim_setup.load_set).unwrap_or(
-            match self.sim_setup.load_set.as_str() {
-                "Y-max" => [mid[0], bmax[1], mid[2]],
-                "Z-max" => [mid[0], mid[1], bmax[2]],
-                _ => [bmax[0], mid[1], mid[2]],
-            },
-        );
+        let max_span = (bmax[0] - bmin[0])
+            .max(bmax[1] - bmin[1])
+            .max(bmax[2] - bmin[2])
+            .max(10.0);
+        let arrow_len = max_span * 0.28;
+
+        let (fix_pt, fix_normal) = face_anchor_and_normal(&self.scene, &self.sim_setup.fixed_set)
+            .unwrap_or_else(|| match self.sim_setup.fixed_set.as_str() {
+                "Y-min" => ([mid[0], bmin[1], mid[2]], [0.0, -1.0, 0.0]),
+                "Z-min" => ([mid[0], mid[1], bmin[2]], [0.0, 0.0, -1.0]),
+                _ => ([bmin[0], mid[1], mid[2]], [-1.0, 0.0, 0.0]),
+            });
+        let (load_pt, load_normal) = face_anchor_and_normal(&self.scene, &self.sim_setup.load_set)
+            .unwrap_or_else(|| match self.sim_setup.load_set.as_str() {
+                "Y-max" => ([mid[0], bmax[1], mid[2]], [0.0, 1.0, 0.0]),
+                "Z-max" => ([mid[0], mid[1], bmax[2]], [0.0, 0.0, 1.0]),
+                _ => ([bmax[0], mid[1], mid[2]], [1.0, 0.0, 0.0]),
+            });
+
         let f = self.sim_setup.load_force_n;
         let f_mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt().max(1e-6);
         let dir = [f[0] / f_mag, f[1] / f_mag, f[2] / f_mag];
-        let load_tail = [
-            load_pt[0] - dir[0] * arrow_len,
-            load_pt[1] - dir[1] * arrow_len,
-            load_pt[2] - dir[2] * arrow_len,
+        let outward_dot =
+            dir[0] * load_normal[0] + dir[1] * load_normal[1] + dir[2] * load_normal[2];
+        let surface_pad = (max_span * 0.02).clamp(1.0, 3.0);
+        let anchor_out = [
+            load_pt[0] + load_normal[0] * surface_pad,
+            load_pt[1] + load_normal[1] * surface_pad,
+            load_pt[2] + load_normal[2] * surface_pad,
         ];
+        let (load_tail, load_tip) = if outward_dot > 0.2 {
+            (
+                anchor_out,
+                [
+                    anchor_out[0] + dir[0] * arrow_len,
+                    anchor_out[1] + dir[1] * arrow_len,
+                    anchor_out[2] + dir[2] * arrow_len,
+                ],
+            )
+        } else {
+            (
+                [
+                    anchor_out[0] - dir[0] * arrow_len,
+                    anchor_out[1] - dir[1] * arrow_len,
+                    anchor_out[2] - dir[2] * arrow_len,
+                ],
+                anchor_out,
+            )
+        };
 
         self.overlay_3d_lines.clear();
-        // Green fixed-support triad cross
-        let fix_col = [0.18, 0.85, 0.45, 1.0];
-        let s = arrow_len * 0.35;
-        self.overlay_3d_lines.push(GpuOverlayLine3d {
-            start: [fix_pt[0] - s, fix_pt[1], fix_pt[2]],
-            end: [fix_pt[0] + s, fix_pt[1], fix_pt[2]],
-            color: fix_col,
-        });
-        self.overlay_3d_lines.push(GpuOverlayLine3d {
-            start: [fix_pt[0], fix_pt[1] - s, fix_pt[2]],
-            end: [fix_pt[0], fix_pt[1] + s, fix_pt[2]],
-            color: fix_col,
-        });
-        self.overlay_3d_lines.push(GpuOverlayLine3d {
-            start: [fix_pt[0], fix_pt[1], fix_pt[2] - s],
-            end: [fix_pt[0], fix_pt[1], fix_pt[2] + s],
-            color: fix_col,
-        });
-        // Red structural load arrow
+
+        // Surface-normal-aligned fixed-support pyramid & ground hatch outside fixed face.
+        let fix_col = match self.theme {
+            ThemeMode::Light => [0.04, 0.55, 0.28, 1.0],
+            ThemeMode::Dark => [0.18, 0.85, 0.45, 1.0],
+        };
+        let (ft1, ft2) = orthonormal_tangent_basis(fix_normal);
+        let s = arrow_len * 0.28;
+        let apex = [
+            fix_pt[0] + fix_normal[0] * 0.8,
+            fix_pt[1] + fix_normal[1] * 0.8,
+            fix_pt[2] + fix_normal[2] * 0.8,
+        ];
+        let base_c = [
+            apex[0] + fix_normal[0] * (s * 0.85),
+            apex[1] + fix_normal[1] * (s * 0.85),
+            apex[2] + fix_normal[2] * (s * 0.85),
+        ];
+        let half_b = s * 0.65;
+        let corners = [
+            offset2(base_c, ft1, half_b, ft2, half_b),
+            offset2(base_c, ft1, -half_b, ft2, half_b),
+            offset2(base_c, ft1, -half_b, ft2, -half_b),
+            offset2(base_c, ft1, half_b, ft2, -half_b),
+        ];
+        for i in 0..4 {
+            self.overlay_3d_lines.push(GpuOverlayLine3d {
+                start: apex,
+                end: corners[i],
+                color: fix_col,
+            });
+            self.overlay_3d_lines.push(GpuOverlayLine3d {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+                color: fix_col,
+            });
+        }
+        for frac in [-0.7, 0.0, 0.7] {
+            let h_start = offset2(base_c, ft1, frac * half_b, ft2, 0.0);
+            let h_end = [
+                h_start[0] + fix_normal[0] * (s * 0.32) - ft1[0] * (s * 0.28),
+                h_start[1] + fix_normal[1] * (s * 0.32) - ft1[1] * (s * 0.28),
+                h_start[2] + fix_normal[2] * (s * 0.32) - ft1[2] * (s * 0.28),
+            ];
+            self.overlay_3d_lines.push(GpuOverlayLine3d {
+                start: h_start,
+                end: h_end,
+                color: fix_col,
+            });
+        }
+
+        // Red structural load arrow (shaft + 4 arrowhead chevron wings).
+        let load_col = match self.theme {
+            ThemeMode::Light => [0.78, 0.11, 0.11, 1.0],
+            ThemeMode::Dark => [0.96, 0.28, 0.24, 1.0],
+        };
         self.overlay_3d_lines.push(GpuOverlayLine3d {
             start: load_tail,
-            end: load_pt,
-            color: [0.95, 0.25, 0.22, 1.0],
+            end: load_tip,
+            color: load_col,
         });
+        let (lu, lv) = orthonormal_tangent_basis(dir);
+        let head_len = arrow_len * 0.28;
+        let head_r = arrow_len * 0.12;
+        let head_base = [
+            load_tip[0] - dir[0] * head_len,
+            load_tip[1] - dir[1] * head_len,
+            load_tip[2] - dir[2] * head_len,
+        ];
+        for wing_end in [
+            offset2(head_base, lu, head_r, lv, 0.0),
+            offset2(head_base, lu, -head_r, lv, 0.0),
+            offset2(head_base, lu, 0.0, lv, head_r),
+            offset2(head_base, lu, 0.0, lv, -head_r),
+        ] {
+            self.overlay_3d_lines.push(GpuOverlayLine3d {
+                start: load_tip,
+                end: wing_end,
+                color: load_col,
+            });
+        }
+
+        // Force magnitude callout beside the load arrow tail.
+        let force_label = format_force_label(f, f_mag);
+        let callout_col = match self.theme {
+            ThemeMode::Light => [0.73, 0.11, 0.11, 1.0],
+            ThemeMode::Dark => [0.97, 0.44, 0.44, 1.0],
+        };
+        let label_pos = [
+            load_tail[0] + load_normal[0] * (arrow_len * 0.18),
+            load_tail[1] + load_normal[1] * (arrow_len * 0.18),
+            load_tail[2] + load_normal[2] * (arrow_len * 0.18) + arrow_len * 0.12,
+        ];
+        self.colored_callouts = vec![((load_tail, load_tail, label_pos, force_label), callout_col)];
+    }
+}
+
+fn orthonormal_tangent_basis(axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let ref_ax = if axis[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let c1 = [
+        axis[1] * ref_ax[2] - axis[2] * ref_ax[1],
+        axis[2] * ref_ax[0] - axis[0] * ref_ax[2],
+        axis[0] * ref_ax[1] - axis[1] * ref_ax[0],
+    ];
+    let len1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2])
+        .sqrt()
+        .max(1e-12);
+    let t1 = [c1[0] / len1, c1[1] / len1, c1[2] / len1];
+    let t2 = [
+        axis[1] * t1[2] - axis[2] * t1[1],
+        axis[2] * t1[0] - axis[0] * t1[2],
+        axis[0] * t1[1] - axis[1] * t1[0],
+    ];
+    (t1, t2)
+}
+
+#[inline]
+fn offset2(origin: [f64; 3], a: [f64; 3], sa: f64, b: [f64; 3], sb: f64) -> [f64; 3] {
+    [
+        origin[0] + a[0] * sa + b[0] * sb,
+        origin[1] + a[1] * sa + b[1] * sb,
+        origin[2] + a[2] * sa + b[2] * sb,
+    ]
+}
+
+fn format_force_label(f: [f64; 3], f_mag: f64) -> String {
+    let nz: Vec<f64> = f.into_iter().filter(|&v| v.abs() > 1e-3).collect();
+    if nz.len() == 1 {
+        format!("{:.0} N", nz[0])
+    } else {
+        format!("{f_mag:.0} N")
     }
 }

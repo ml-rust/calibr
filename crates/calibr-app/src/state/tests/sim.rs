@@ -273,6 +273,8 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     assert_eq!(state.workspace, WorkspaceMode::Drawing);
     assert_eq!(state.inspector, InspectorPanel::Hidden);
     assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.sim_mesh_wireframe_lines.is_empty());
+    assert!(state.colored_callouts.is_empty());
 
     // 2. Direct DrawingGenerate from Sim (with SimSetup open) also closes SimSetup and clears arrows.
     let _ = state.dispatch_action(&StudioAction::WorkspaceSet {
@@ -293,5 +295,82 @@ fn leaving_sim_closes_sim_setup_and_clears_overlay_arrows_via_workspace_set_and_
     assert_eq!(state.workspace, WorkspaceMode::Drawing);
     assert_eq!(state.inspector, InspectorPanel::Hidden);
     assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.sim_mesh_wireframe_lines.is_empty());
+    assert!(state.colored_callouts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wireframe()
+-> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let l_bracket_cst = concat!(
+        "calibr 1\n",
+        "units mm\n",
+        "lifecycle in_work\n",
+        "body 1 \"LBracket\"\n",
+        "feature 1 extrude \"L-Flange\" body=1 {\n",
+        "    plane = xz\n",
+        "    points = [[0 mm, 0 mm], [80 mm, 0 mm], [80 mm, 10 mm], [12 mm, 10 mm], [12 mm, 60 mm], [0 mm, 60 mm]]\n",
+        "    distance = 40 mm\n",
+        "}\n",
+    );
+    state
+        .dispatch_action(&StudioAction::DocApplyCst {
+            cst_source: l_bracket_cst.to_owned(),
+        })
+        .map_err(|e| AppError::Render(e.to_string()))?;
+
+    state.set_workspace(WorkspaceMode::Sim);
+    state.update_sim_overlay_arrows();
+
+    let red_lines: Vec<_> = state
+        .overlay_3d_lines
+        .iter()
+        .filter(|l| l.color[0] > 0.7 && l.color[1] < 0.35)
+        .collect();
+    assert!(
+        red_lines.len() >= 5,
+        "expected shaft + 4 arrowhead wings (>= 5 segments), got {}",
+        red_lines.len()
+    );
+    // Arrow tip sits at x ~= 80+pad, z <= 10.0 on the horizontal flange (never mid-air z = 30.0).
+    let tip = red_lines[0].end;
+    assert!(
+        tip[0] >= 79.0 && tip[2] <= 10.0,
+        "expected X-max arrow tip on horizontal flange (x>=79, z<=10), got {tip:?}"
+    );
+    assert!(
+        state
+            .colored_callouts
+            .iter()
+            .any(|((_, _, _, lbl), _)| lbl == "-1000 N"),
+        "expected '-1000 N' callout in {:?}",
+        state.colored_callouts
+    );
+
+    // SimGenerateMesh populates persistent Tet4 wireframe outside overlay_3d_lines.
+    let (nodes, elems) = state.sim_generate_mesh()?;
+    assert!(nodes >= 4 && elems >= 1);
+    assert!(
+        !state.sim_mesh_wireframe_lines.is_empty(),
+        "expected non-empty sim_mesh_wireframe_lines after sim_generate_mesh"
+    );
+
+    // Solving clears pre-solve wireframe overlay cleanly while keeping arrows.
+    let _ = state.run_live_fea()?;
+    assert!(
+        state.sim_mesh_wireframe_lines.is_empty(),
+        "expected sim_mesh_wireframe_lines to clear when FEA contours apply"
+    );
+    assert!(!state.overlay_3d_lines.is_empty());
+
+    // Re-meshing then leaving Sim clears wireframe, arrows, and callouts.
+    let _ = state.sim_generate_mesh()?;
+    assert!(!state.sim_mesh_wireframe_lines.is_empty());
+    state.set_workspace(WorkspaceMode::Drawing);
+    assert!(state.sim_mesh_wireframe_lines.is_empty());
+    assert!(state.overlay_3d_lines.is_empty());
+    assert!(state.colored_callouts.is_empty());
     Ok(())
 }

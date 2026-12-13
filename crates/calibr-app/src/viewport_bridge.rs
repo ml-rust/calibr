@@ -91,6 +91,8 @@ pub struct ViewportSnapshot {
     pub witness_lines: Vec<([f64; 3], [f64; 3], [f32; 4])>,
     /// Active 3D world-space colored overlay lines (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
+    /// Extracted Tet4/Tet10 surface boundary triangle edges rendered while pre-solve FEA mesh is active.
+    pub sim_mesh_wireframe_lines: Vec<([f32; 3], [f32; 3])>,
     /// Active pickable 3D direct-manipulation gizmo handles rendered into viewport overlays.
     pub gizmo_handles: Vec<GizmoHandle>,
     /// Monotonic revision counter bumped on every visual change.
@@ -133,6 +135,7 @@ impl ViewportSnapshot {
             colored_callouts: state.colored_callouts.clone(),
             witness_lines: state.witness_lines.clone(),
             overlay_3d_lines: state.overlay_3d_lines.clone(),
+            sim_mesh_wireframe_lines: state.sim_mesh_wireframe_lines.clone(),
             gizmo_handles: state.active_gizmo_handles.clone(),
             scene_revision: state.scene_revision,
             sketch_revision: state.sketch_revision,
@@ -397,6 +400,24 @@ pub(crate) fn build_overlay_scene(
         }
     }
 
+    let mesh_wire_col = sim_mesh_wire_color(snap.theme);
+    for &(ma, mb) in &snap.sim_mesh_wireframe_lines {
+        let wa = [f64::from(ma[0]), f64::from(ma[1]), f64::from(ma[2])];
+        let wb = [f64::from(mb[0]), f64::from(mb[1]), f64::from(mb[2])];
+        if let (Some(pa), Some(pb)) = (
+            snap.scene.camera.project_point(wa, vp_w, vp_h),
+            snap.scene.camera.project_point(wb, vp_w, vp_h),
+        ) {
+            combined.push(OverlayPrimitive::Line {
+                start: [pa[0], pa[1]],
+                end: [pb[0], pb[1]],
+                color: mesh_wire_col,
+                width: 0.9 * scale,
+                dashed: false,
+            });
+        }
+    }
+
     for o_line in &snap.overlay_3d_lines {
         if let (Some(pa), Some(pb)) = (
             snap.scene.camera.project_point(o_line.start, vp_w, vp_h),
@@ -610,10 +631,27 @@ pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuO
     lines
 }
 
+#[inline]
+const fn sim_mesh_wire_color(theme: ThemeMode) -> [f32; 4] {
+    match theme {
+        ThemeMode::Light => [0.10, 0.30, 0.56, 0.58],
+        ThemeMode::Dark => [0.55, 0.78, 0.96, 0.50],
+    }
+}
+
 /// Builds 3D world-space overlay line segments (active sketch, measures, witness lines, and FEA arrows)
 /// for direct GPU overlay rendering via `WgpuViewportPipeline::render_to_texture_view_with_overlay`.
 pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
     let mut lines = snap.overlay_3d_lines.clone();
+
+    let mesh_wire_col = sim_mesh_wire_color(snap.theme);
+    for &(ma, mb) in &snap.sim_mesh_wireframe_lines {
+        lines.push(GpuOverlayLine3d {
+            start: [f64::from(ma[0]), f64::from(ma[1]), f64::from(ma[2])],
+            end: [f64::from(mb[0]), f64::from(mb[1]), f64::from(mb[2])],
+            color: mesh_wire_col,
+        });
+    }
 
     for &(wa, wb, color) in &snap.witness_lines {
         lines.push(GpuOverlayLine3d {

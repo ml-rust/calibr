@@ -1,6 +1,6 @@
 //! Static FEA solve input/output and the solve driver.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,34 +37,248 @@ fn parse_face_set_name(set_name: &str) -> Option<(u32, BodyId)> {
     Some((face_idx, BodyId(body_num)))
 }
 
-pub(super) fn face_centroid_from_set_name(scene: &CadScene, set_name: &str) -> Option<[f64; 3]> {
-    let (face_idx, bid) = parse_face_set_name(set_name)?;
-    let body = scene.bodies.get(&bid)?;
-    let mut acc = [0.0_f64; 3];
-    let mut count = 0_usize;
-    for (tri, fid) in body
-        .mesh
-        .welded_triangles
-        .iter()
-        .zip(body.mesh.triangle_faces.iter())
-    {
-        if fid.index() != face_idx {
+fn normalize_vec3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-12 && len.is_finite() {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+/// Evaluates the area-weighted centroid and outward surface normal for `"Face N (Body M)"`
+/// or extremal axis boundary sets (`"X-min"`, `"X-max"`, `"Y-min"`, `"Y-max"`, `"Z-min"`, `"Z-max"`).
+pub(super) fn face_anchor_and_normal(
+    scene: &CadScene,
+    set_name: &str,
+) -> Option<([f64; 3], [f64; 3])> {
+    if let Some((face_idx, bid)) = parse_face_set_name(set_name) {
+        let body = scene.bodies.get(&bid)?;
+        let mut area2_sum = 0.0_f64;
+        let mut weighted_c = [0.0_f64; 3];
+        let mut weighted_n = [0.0_f64; 3];
+        for (tri, fid) in body
+            .mesh
+            .welded_triangles
+            .iter()
+            .zip(body.mesh.triangle_faces.iter())
+        {
+            if fid.index() != face_idx {
+                continue;
+            }
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                body.mesh.welded_positions.get(tri[0]),
+                body.mesh.welded_positions.get(tri[1]),
+                body.mesh.welded_positions.get(tri[2]),
+            ) else {
+                continue;
+            };
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let area2 = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+                .sqrt()
+                .max(1e-12);
+            let tc = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            area2_sum += area2;
+            for k in 0..3 {
+                weighted_c[k] += tc[k] * area2;
+                weighted_n[k] += cross[k];
+            }
+        }
+        if area2_sum <= 0.0 {
+            return None;
+        }
+        let inv = 1.0 / area2_sum;
+        let centroid = [
+            weighted_c[0] * inv,
+            weighted_c[1] * inv,
+            weighted_c[2] * inv,
+        ];
+        return Some((centroid, normalize_vec3(weighted_n, [0.0, 0.0, 1.0])));
+    }
+
+    let lower = set_name.trim().to_ascii_lowercase();
+    let (axis, want_max) = if lower.contains("y-max") {
+        (1_usize, true)
+    } else if lower.contains("y-min") {
+        (1_usize, false)
+    } else if lower.contains("z-max") {
+        (2_usize, true)
+    } else if lower.contains("z-min") {
+        (2_usize, false)
+    } else if lower.contains("x-max") {
+        (0_usize, true)
+    } else if lower.contains("x-min") {
+        (0_usize, false)
+    } else {
+        return None;
+    };
+
+    #[derive(Clone, Copy)]
+    struct FaceAccum {
+        area2: f64,
+        weighted_c: [f64; 3],
+        weighted_n: [f64; 3],
+        fmin: [f64; 3],
+        fmax: [f64; 3],
+    }
+
+    let mut faces: BTreeMap<(BodyId, u32), FaceAccum> = BTreeMap::new();
+    let mut global_min = [f64::INFINITY; 3];
+    let mut global_max = [f64::NEG_INFINITY; 3];
+
+    for (&bid, body) in &scene.bodies {
+        if !body.visible {
             continue;
         }
-        for &vi in tri {
-            if let Some(&p) = body.mesh.welded_positions.get(vi) {
-                acc[0] += p[0];
-                acc[1] += p[1];
-                acc[2] += p[2];
-                count += 1;
+        for (tri, fid) in body
+            .mesh
+            .welded_triangles
+            .iter()
+            .zip(body.mesh.triangle_faces.iter())
+        {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                body.mesh.welded_positions.get(tri[0]),
+                body.mesh.welded_positions.get(tri[1]),
+                body.mesh.welded_positions.get(tri[2]),
+            ) else {
+                continue;
+            };
+            let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let cross = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let area2 = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+                .sqrt()
+                .max(1e-12);
+            let tc = [
+                (p0[0] + p1[0] + p2[0]) / 3.0,
+                (p0[1] + p1[1] + p2[1]) / 3.0,
+                (p0[2] + p1[2] + p2[2]) / 3.0,
+            ];
+            for p in [p0, p1, p2] {
+                for k in 0..3 {
+                    global_min[k] = global_min[k].min(p[k]);
+                    global_max[k] = global_max[k].max(p[k]);
+                }
+            }
+            let entry = faces.entry((bid, fid.index())).or_insert(FaceAccum {
+                area2: 0.0,
+                weighted_c: [0.0; 3],
+                weighted_n: [0.0; 3],
+                fmin: [f64::INFINITY; 3],
+                fmax: [f64::NEG_INFINITY; 3],
+            });
+            entry.area2 += area2;
+            for k in 0..3 {
+                entry.weighted_c[k] += tc[k] * area2;
+                entry.weighted_n[k] += cross[k];
+                for p in [p0, p1, p2] {
+                    entry.fmin[k] = entry.fmin[k].min(p[k]);
+                    entry.fmax[k] = entry.fmax[k].max(p[k]);
+                }
             }
         }
     }
-    if count == 0 {
+
+    if faces.is_empty() {
         return None;
     }
-    let inv = 1.0 / (count as f64);
-    Some([acc[0] * inv, acc[1] * inv, acc[2] * inv])
+
+    let span = (global_max[axis] - global_min[axis]).max(1.0);
+    let tol = (span * 1e-3).max(1e-2);
+    let target_ext = if want_max {
+        global_max[axis]
+    } else {
+        global_min[axis]
+    };
+
+    // 1. Prefer flat boundary faces lying directly on the extremal plane.
+    let mut flat_area = 0.0_f64;
+    let mut flat_c = [0.0_f64; 3];
+    let mut flat_n = [0.0_f64; 3];
+    for face in faces.values() {
+        let touches_ext = if want_max {
+            face.fmax[axis] >= target_ext - tol
+        } else {
+            face.fmin[axis] <= target_ext + tol
+        };
+        let is_planar_at_ext = (face.fmax[axis] - face.fmin[axis]) <= tol;
+        if touches_ext && is_planar_at_ext {
+            flat_area += face.area2;
+            for k in 0..3 {
+                flat_c[k] += face.weighted_c[k];
+                flat_n[k] += face.weighted_n[k];
+            }
+        }
+    }
+
+    let mut fallback_dir = [0.0_f64; 3];
+    fallback_dir[axis] = if want_max { 1.0 } else { -1.0 };
+
+    if flat_area > 0.0 {
+        let inv = 1.0 / flat_area;
+        let centroid = [flat_c[0] * inv, flat_c[1] * inv, flat_c[2] * inv];
+        let mut n = normalize_vec3(flat_n, fallback_dir);
+        if n[axis] * fallback_dir[axis] < 0.0 {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        return Some((centroid, n));
+    }
+
+    // 2. Curved extremal face fallback: pick the touching face whose centroid is most extreme.
+    let mut best: Option<&FaceAccum> = None;
+    for face in faces.values() {
+        let touches_ext = if want_max {
+            face.fmax[axis] >= target_ext - tol
+        } else {
+            face.fmin[axis] <= target_ext + tol
+        };
+        if !touches_ext || face.area2 <= 0.0 {
+            continue;
+        }
+        let c_val = face.weighted_c[axis] / face.area2;
+        let replace = match best {
+            None => true,
+            Some(prev) => {
+                let prev_val = prev.weighted_c[axis] / prev.area2;
+                if want_max {
+                    c_val > prev_val
+                } else {
+                    c_val < prev_val
+                }
+            }
+        };
+        if replace {
+            best = Some(face);
+        }
+    }
+
+    best.map(|face| {
+        let inv = 1.0 / face.area2;
+        let centroid = [
+            face.weighted_c[0] * inv,
+            face.weighted_c[1] * inv,
+            face.weighted_c[2] * inv,
+        ];
+        let mut n = normalize_vec3(face.weighted_n, fallback_dir);
+        if n[axis] * fallback_dir[axis] < 0.0 {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        (centroid, n)
+    })
 }
 
 /// Self-contained `Send + 'static` input snapshot for synchronous or background FEA execution.
@@ -126,11 +340,54 @@ pub(crate) struct SimMeshInput {
 }
 
 /// Pure tetrahedral meshing output returned by [`execute_sim_mesh`] and applied onto [`StudioState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SimMeshOutput {
     pub(crate) node_count: usize,
     pub(crate) element_count: usize,
     pub(crate) order_tag: &'static str,
+    pub(crate) surface_wireframe_lines: Vec<([f32; 3], [f32; 3])>,
+}
+
+/// Extracts deduplicated boundary surface triangle edges from `tet_mesh` in deterministic order.
+fn extract_surface_wireframe_lines(tet_mesh: &TetMesh) -> Vec<([f32; 3], [f32; 3])> {
+    let mut face_counts: BTreeMap<[usize; 3], usize> = BTreeMap::new();
+    for elem in &tet_mesh.elements {
+        if elem.len() < 4 {
+            continue;
+        }
+        let corners = [elem[0], elem[1], elem[2], elem[3]];
+        let face_tuples = [
+            [corners[0], corners[1], corners[2]],
+            [corners[0], corners[1], corners[3]],
+            [corners[0], corners[2], corners[3]],
+            [corners[1], corners[2], corners[3]],
+        ];
+        for mut tri in face_tuples {
+            tri.sort_unstable();
+            *face_counts.entry(tri).or_insert(0) += 1;
+        }
+    }
+
+    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (tri, count) in face_counts {
+        if count == 1 {
+            edges.insert((tri[0], tri[1]));
+            edges.insert((tri[1], tri[2]));
+            edges.insert((tri[0], tri[2]));
+        }
+    }
+
+    edges
+        .into_iter()
+        .filter_map(|(u, v)| {
+            let a = tet_mesh.nodes.get(u)?;
+            let b = tet_mesh.nodes.get(v)?;
+            Some((
+                [a[0] as f32, a[1] as f32, a[2] as f32],
+                [b[0] as f32, b[1] as f32, b[2] as f32],
+            ))
+        })
+        .collect()
 }
 
 /// Pure tetrahedral mesh generator shared by synchronous tests and non-blocking background UI dispatch.
@@ -167,10 +424,13 @@ pub(crate) fn execute_sim_mesh(input: SimMeshInput) -> Result<SimMeshOutput, App
         ElementOrder::Tet10Curved => "Tet10Curved",
     };
 
+    let surface_wireframe_lines = extract_surface_wireframe_lines(&tet_mesh);
+
     Ok(SimMeshOutput {
         node_count: tet_mesh.nodes.len(),
         element_count: tet_mesh.elements.len(),
         order_tag,
+        surface_wireframe_lines,
     })
 }
 

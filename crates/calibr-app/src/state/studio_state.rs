@@ -197,6 +197,8 @@ pub struct StudioState {
     pub print_preflight: crate::print_preflight::PrintPreflightState,
     /// Active 3D world-space overlay line segments (sketch, measure, and FEA load/support arrows).
     pub overlay_3d_lines: Vec<GpuOverlayLine3d>,
+    /// Extracted Tet4/Tet10 surface boundary triangle edges rendered while pre-solve FEA mesh is active.
+    pub sim_mesh_wireframe_lines: Vec<([f32; 3], [f32; 3])>,
     /// Active pickable 3D direct-manipulation gizmo handles rendered in the viewport.
     pub active_gizmo_handles: Vec<GizmoHandle>,
     /// Active interactive 3D gizmo drag session, if a handle is currently being dragged.
@@ -385,6 +387,7 @@ impl Default for StudioState {
             ergo: crate::ergo::ErgoPanelState::default(),
             print_preflight: crate::print_preflight::PrintPreflightState::default(),
             overlay_3d_lines: Vec::new(),
+            sim_mesh_wireframe_lines: Vec::new(),
             active_gizmo_handles: Vec::new(),
             active_gizmo_drag: None,
             sketch_draw_anchor: None,

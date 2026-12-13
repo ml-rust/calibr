@@ -54,10 +54,11 @@ pub use pbr::{
 };
 pub use raster::{RenderConfig, RenderedFrame, render_scene};
 pub use scene::{
-    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
-    DrawingTitleBlock, DrawingViewRender, FeaPlotMode, FeaPostConfig, HoverState, OverlayLine3d,
-    OverlayMesh3d, ScalarColorbar, SceneBody, SelectionState, ShadingMode, colormap_fos,
-    next_geometry_revision, scalar_colorbar_rect,
+    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingBalloon, DrawingBomTable,
+    DrawingDatumTag, DrawingDetailMarker, DrawingDim2d, DrawingGdtFrame, DrawingSectionMarker,
+    DrawingSheetRender, DrawingTitleBlock, DrawingViewRender, FeaPlotMode, FeaPostConfig,
+    HoverState, OverlayLine3d, OverlayMesh3d, ScalarColorbar, SceneBody, SelectionState,
+    ShadingMode, colormap_fos, next_geometry_revision, scalar_colorbar_rect,
 };
 pub use section::{
     ClippedTriangle, SectionPlane, SectionSet, clip_triangle_against_planes,

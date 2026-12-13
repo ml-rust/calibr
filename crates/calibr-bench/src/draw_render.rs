@@ -80,6 +80,8 @@ pub fn drawing_sheet_to_render(
         views,
         title_block,
         bottom_inset_px: options.bottom_inset_px,
+        bom_table: None,
+        sheet_size_label: format!("{:?}", sheet.size),
     }
 }
 
@@ -92,6 +94,7 @@ fn tessellate_projected_view(
     let mut visible_segments = Vec::new();
     let mut hidden_segments = Vec::new();
     let mut center_segments = Vec::new();
+    let mut hatch_segments = Vec::new();
 
     for dc in &pv.curves {
         tessellate_view_curve(
@@ -100,6 +103,7 @@ fn tessellate_projected_view(
             &mut visible_segments,
             &mut hidden_segments,
             &mut center_segments,
+            &mut hatch_segments,
         );
     }
 
@@ -118,8 +122,14 @@ fn tessellate_projected_view(
         visible_segments,
         hidden_segments,
         center_segments,
+        hatch_segments,
         bounds_mm: pv.bounds_2d,
         dimensions,
+        section_markers: Vec::new(),
+        detail_markers: Vec::new(),
+        gdt_frames: Vec::new(),
+        datum_tags: Vec::new(),
+        balloons: Vec::new(),
         use_shared_scale,
     }
 }
@@ -130,13 +140,13 @@ fn tessellate_view_curve(
     visible: &mut Vec<([f64; 2], [f64; 2])>,
     hidden: &mut Vec<([f64; 2], [f64; 2])>,
     center: &mut Vec<([f64; 2], [f64; 2])>,
+    hatch: &mut Vec<([f64; 2], [f64; 2])>,
 ) {
     let target = match layer {
         DrawingLayer::Hidden => hidden,
         DrawingLayer::Center => center,
-        DrawingLayer::Visible | DrawingLayer::Hatch | DrawingLayer::Border | DrawingLayer::Gdt => {
-            visible
-        }
+        DrawingLayer::Hatch => hatch,
+        DrawingLayer::Visible | DrawingLayer::Border | DrawingLayer::Gdt => visible,
         DrawingLayer::Dim | DrawingLayer::BendUp | DrawingLayer::BendDown | DrawingLayer::Text => {
             return;
         }

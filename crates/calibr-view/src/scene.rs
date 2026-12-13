@@ -509,6 +509,74 @@ pub struct DrawingDim2d {
     pub is_leader: bool,
 }
 
+/// Section cutting-plane line and directional arrows drawn on a parent view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingSectionMarker {
+    /// Cut line start endpoint in view-local mm.
+    pub a_mm: [f64; 2],
+    /// Cut line end endpoint in view-local mm.
+    pub b_mm: [f64; 2],
+    /// Viewing direction vector in view-local 2D coordinates.
+    pub view_dir_2d: [f64; 2],
+    /// Section identifier letter (for example `"A"`).
+    pub label: String,
+}
+
+/// Circular detail view crop boundary and callout drawn on a parent view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingDetailMarker {
+    /// Circle center `[x, y]` in view-local mm.
+    pub center_mm: [f64; 2],
+    /// Crop circle radius in view-local mm.
+    pub radius_mm: f64,
+    /// Detail identifier label (for example `"DETAIL A"`).
+    pub label: String,
+}
+
+/// GD&T Feature Control Frame rendered with leader arrow and multi-cell tolerance compartments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingGdtFrame {
+    /// Leader arrow target `[x, y]` in view-local mm.
+    pub target_mm: [f64; 2],
+    /// Top-left frame origin `[x, y]` in view-local mm.
+    pub box_mm: [f64; 2],
+    /// Ordered compartment strings (symbol, tolerance, datum refs).
+    pub cells: Vec<String>,
+}
+
+/// ISO/ASME datum feature triangle and letter box rendered on a view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingDatumTag {
+    /// Base triangle attachment point `[x, y]` in view-local mm.
+    pub anchor_mm: [f64; 2],
+    /// Datum square box center `[x, y]` in view-local mm.
+    pub box_mm: [f64; 2],
+    /// Datum identifier letter (for example `"A"`).
+    pub letter: String,
+}
+
+/// Numbered BOM item balloon with leader line anchored to a component in the view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrawingBalloon {
+    /// Target attachment point `[x, y]` on the component in view-local mm.
+    pub target_mm: [f64; 2],
+    /// Balloon circle center `[x, y]` in view-local mm.
+    pub center_mm: [f64; 2],
+    /// One-based BOM item number printed inside the balloon.
+    pub item_no: u32,
+}
+
+/// Paper-space Bill-of-Materials table rendered above or beside the title block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawingBomTable {
+    /// Table title header (for example `"BILL OF MATERIALS"`).
+    pub title: String,
+    /// Column header labels (for example `["ITEM", "PART NO", "DESCRIPTION", "QTY"]`).
+    pub headers: Vec<String>,
+    /// Ordered table rows matching [`Self::headers`].
+    pub rows: Vec<Vec<String>>,
+}
+
 /// Projected 2D view placed on a paper-space engineering drawing sheet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawingViewRender {
@@ -522,10 +590,28 @@ pub struct DrawingViewRender {
     pub hidden_segments: Vec<([f64; 2], [f64; 2])>,
     /// Dash-dot chain centerline segments in view-local mm.
     pub center_segments: Vec<([f64; 2], [f64; 2])>,
+    /// Thin section cross-hatch segments in view-local mm.
+    #[serde(default)]
+    pub hatch_segments: Vec<([f64; 2], [f64; 2])>,
     /// View-local axis-aligned bounds `(min_xy, max_xy)` in mm.
     pub bounds_mm: ([f64; 2], [f64; 2]),
     /// Engineering dimension annotations in view-local mm.
     pub dimensions: Vec<DrawingDim2d>,
+    /// Section cut markers drawn on this view.
+    #[serde(default)]
+    pub section_markers: Vec<DrawingSectionMarker>,
+    /// Circular detail markers drawn on this view.
+    #[serde(default)]
+    pub detail_markers: Vec<DrawingDetailMarker>,
+    /// GD&T feature control frames anchored to this view.
+    #[serde(default)]
+    pub gdt_frames: Vec<DrawingGdtFrame>,
+    /// Datum feature tags anchored to this view.
+    #[serde(default)]
+    pub datum_tags: Vec<DrawingDatumTag>,
+    /// BOM item balloons anchored to this view.
+    #[serde(default)]
+    pub balloons: Vec<DrawingBalloon>,
     /// Whether this view participates in the shared orthographic scale (`false` for reference ISO).
     pub use_shared_scale: bool,
 }
@@ -545,7 +631,7 @@ pub struct DrawingTitleBlock {
     pub rev: String,
     /// Sheet pagination (for example `"1/1"`).
     pub sheet: String,
-    /// Draws third-angle projection symbol when `true`.
+    /// Draws third-angle projection symbol when `true` (or first-angle when `false`).
     pub third_angle: bool,
 }
 
@@ -558,6 +644,12 @@ pub struct DrawingSheetRender {
     pub title_block: DrawingTitleBlock,
     /// Extra bottom margin in logical pixels reserved for UI sheet tabs and command bar.
     pub bottom_inset_px: f32,
+    /// Optional paper-space BOM table rendered above the title block.
+    #[serde(default)]
+    pub bom_table: Option<DrawingBomTable>,
+    /// Sheet size tag displayed on the border (for example `"A3"`, `"A4"`).
+    #[serde(default)]
+    pub sheet_size_label: String,
 }
 
 /// Tessellated B-Rep solid or open surface body stored inside a [`CadScene`].

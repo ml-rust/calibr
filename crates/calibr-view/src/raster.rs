@@ -17,9 +17,10 @@ use crate::pbr::{
     aces_tonemap, apply_screen_space_ao, eval_cook_torrance_pbr, ground_plane_shadow_attenuation,
 };
 use crate::scene::{
-    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingDim2d, DrawingSheetRender,
-    DrawingViewRender, FeaPlotMode, FeaPostConfig, ScalarColorbar, SceneBody, ShadingMode,
-    colormap_fos, eval_fea_scalar_srgb, fea_colormap_srgb,
+    CadScene, DiffHighlight, DiffTag, DisplayMaterial, DrawingBalloon, DrawingBomTable,
+    DrawingDatumTag, DrawingDetailMarker, DrawingDim2d, DrawingGdtFrame, DrawingSectionMarker,
+    DrawingSheetRender, DrawingViewRender, FeaPlotMode, FeaPostConfig, ScalarColorbar, SceneBody,
+    ShadingMode, colormap_fos, eval_fea_scalar_srgb, fea_colormap_srgb,
 };
 use crate::section::{
     SectionPlane, clip_triangle_against_planes_with_scalars, collect_section_scalar_samples,
@@ -3098,6 +3099,20 @@ fn render_drawing_sheet_frame(sheet: &DrawingSheetRender, config: &RenderConfig)
         center_col,
     );
 
+    if !sheet.sheet_size_label.is_empty() {
+        draw_bitmap_text(
+            &sheet.sheet_size_label,
+            [ix0 + 8.0, iy0 + 6.0],
+            subtle_col,
+            1.1,
+            &mut fb,
+        );
+    }
+
+    if let Some(ref bom) = sheet.bom_table {
+        draw_sheet_bom_table(&mut fb, bom, ix1, iy0, iy1 - 114.0, ink, subtle_col);
+    }
+
     fb.downsample(config.width, config.height)
 }
 
@@ -3141,6 +3156,25 @@ fn render_drawing_view(
             cy_px - ((p[1] - mid_y) * scale) as f32,
         ]
     };
+
+    // 0. Thin section cross-hatch lines.
+    let hatch_col = [0.28_f32, 0.33, 0.40, 0.80];
+    for &(a, b) in &view.hatch_segments {
+        let pa = map_pt(a);
+        let pb = map_pt(b);
+        fb.draw_aa_line(AaLineArgs {
+            a: [pa[0] * ss, pa[1] * ss],
+            b: [pb[0] * ss, pb[1] * ss],
+            za: None,
+            zb: None,
+            color: hatch_col,
+            width: 0.8,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+    }
 
     // 1. Dashed hidden lines.
     for &(a, b) in &view.hidden_segments {
@@ -3191,6 +3225,23 @@ fn render_drawing_view(
     }
     for dim in &view.dimensions {
         draw_engineering_dim_label(fb, dim, &map_pt, dim_col);
+    }
+
+    // 4b. Section cut markers, detail circles, GD&T frames, datum tags, and BOM balloons.
+    for sec in &view.section_markers {
+        draw_section_marker(fb, sec, &map_pt, ink, center_col);
+    }
+    for det in &view.detail_markers {
+        draw_detail_marker(fb, det, &map_pt, scale, dim_col);
+    }
+    for gdt in &view.gdt_frames {
+        draw_gdt_frame(fb, gdt, &map_pt, ink, dim_col);
+    }
+    for datum in &view.datum_tags {
+        draw_datum_tag(fb, datum, &map_pt, ink);
+    }
+    for balloon in &view.balloons {
+        draw_bom_balloon(fb, balloon, &map_pt, ink, dim_col);
     }
 
     // 5. View label centered below the view geometry.
@@ -3447,10 +3498,10 @@ fn draw_iso_title_block(
     draw_bitmap_text("TITLE", [x0 + 8.0, y0 + 5.0], subtle_col, 1.0, fb);
     draw_bitmap_text(&tb.title, [x0 + 8.0, y0 + 17.0], ink, 1.75, fb);
 
-    // Left cell (rows 2-3): Third-Angle Projection symbol.
+    // Left cell (rows 2-3): ISO Third-Angle or First-Angle Projection symbol.
+    let scy = r1 + 33.0;
     if tb.third_angle {
         let scx = x0 + 26.0;
-        let scy = r1 + 33.0;
         draw_overlay_circle([scx, scy], 12.0, ink, 1.3, false, fb);
         draw_overlay_circle([scx, scy], 6.0, ink, 1.3, false, fb);
         draw_chain_line(fb, [scx - 16.0, scy], [x0 + 78.0, scy], center_col, 0.9);
@@ -3462,6 +3513,37 @@ fn draw_iso_title_block(
             [tx1, scy - 12.0],
             [tx1, scy + 12.0],
             [tx0, scy + 6.0],
+        ];
+        for i in 0..4 {
+            let a = pts[i];
+            let b = pts[(i + 1) % 4];
+            fb.draw_aa_line(AaLineArgs {
+                a: [a[0] * ss, a[1] * ss],
+                b: [b[0] * ss, b[1] * ss],
+                za: None,
+                zb: None,
+                color: ink,
+                width: 1.3,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 0.0,
+                depth_mode: DepthTestMode::None,
+            });
+        }
+    } else {
+        // First-Angle: cone frustum on left, concentric circles on right.
+        let scx = x0 + 60.0;
+        draw_overlay_circle([scx, scy], 12.0, ink, 1.3, false, fb);
+        draw_overlay_circle([scx, scy], 6.0, ink, 1.3, false, fb);
+        draw_chain_line(fb, [x0 + 8.0, scy], [scx + 16.0, scy], center_col, 0.9);
+        draw_chain_line(fb, [scx, scy - 16.0], [scx, scy + 16.0], center_col, 0.9);
+        let tx0 = x0 + 12.0;
+        let tx1 = x0 + 38.0;
+        let pts = [
+            [tx0, scy - 12.0],
+            [tx1, scy - 6.0],
+            [tx1, scy + 6.0],
+            [tx0, scy + 12.0],
         ];
         for i in 0..4 {
             let a = pts[i];
@@ -3497,6 +3579,322 @@ fn draw_iso_title_block(
 
     draw_bitmap_text("SHEET", [v_rev + 8.0, r2 + 4.0], subtle_col, 0.95, fb);
     draw_bitmap_text(&tb.sheet, [v_rev + 8.0, r2 + 15.0], ink, 1.4, fb);
+}
+
+fn draw_section_marker<F: Fn([f64; 2]) -> [f32; 2]>(
+    fb: &mut FrameBuffer,
+    sec: &DrawingSectionMarker,
+    map_pt: &F,
+    ink: [f32; 4],
+    center_col: [f32; 4],
+) {
+    let ss = fb.ss;
+    let pa = map_pt(sec.a_mm);
+    let pb = map_pt(sec.b_mm);
+    draw_chain_line(fb, pa, pb, center_col, 1.2);
+    let vlen = sec.view_dir_2d[0].hypot(sec.view_dir_2d[1]).max(1e-6);
+    let vx = (sec.view_dir_2d[0] / vlen) as f32;
+    let vy = -(sec.view_dir_2d[1] / vlen) as f32;
+    for end_pt in [pa, pb] {
+        let stem_end = [end_pt[0] + vx * 14.0, end_pt[1] + vy * 14.0];
+        fb.draw_aa_line(AaLineArgs {
+            a: [end_pt[0] * ss, end_pt[1] * ss],
+            b: [stem_end[0] * ss, stem_end[1] * ss],
+            za: None,
+            zb: None,
+            color: ink,
+            width: 1.8,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+        draw_arrowhead(fb, end_pt, [-vx, -vy], ink);
+        draw_bitmap_text(
+            &sec.label,
+            [stem_end[0] + vx * 6.0 - 3.0, stem_end[1] + vy * 6.0 - 4.0],
+            ink,
+            1.25,
+            fb,
+        );
+    }
+}
+
+fn draw_detail_marker<F: Fn([f64; 2]) -> [f32; 2]>(
+    fb: &mut FrameBuffer,
+    det: &DrawingDetailMarker,
+    map_pt: &F,
+    scale: f64,
+    color: [f32; 4],
+) {
+    let ss = fb.ss;
+    let center = map_pt(det.center_mm);
+    let r_px = ((det.radius_mm * scale) as f32).max(8.0);
+    let segs = 36_usize;
+    for i in (0..segs).step_by(2) {
+        let a0 = (i as f32) * std::f32::consts::TAU / (segs as f32);
+        let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+        let p0 = [center[0] + r_px * a0.cos(), center[1] + r_px * a0.sin()];
+        let p1 = [center[0] + r_px * a1.cos(), center[1] + r_px * a1.sin()];
+        fb.draw_aa_line(AaLineArgs {
+            a: [p0[0] * ss, p0[1] * ss],
+            b: [p1[0] * ss, p1[1] * ss],
+            za: None,
+            zb: None,
+            color,
+            width: 1.2,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+    }
+    let lbl_pos = [
+        center[0] + r_px * 0.72 + 4.0,
+        center[1] - r_px * 0.72 - 10.0,
+    ];
+    draw_bitmap_text(&det.label, lbl_pos, color, 1.15, fb);
+}
+
+fn draw_gdt_frame<F: Fn([f64; 2]) -> [f32; 2]>(
+    fb: &mut FrameBuffer,
+    gdt: &DrawingGdtFrame,
+    map_pt: &F,
+    ink: [f32; 4],
+    dim_col: [f32; 4],
+) {
+    if gdt.cells.is_empty() {
+        return;
+    }
+    let ss = fb.ss;
+    let pt = map_pt(gdt.target_mm);
+    let pb = map_pt(gdt.box_mm);
+    let cell_h = 20.0_f32;
+    let mut cell_widths: Vec<f32> = Vec::with_capacity(gdt.cells.len());
+    let mut total_w = 0.0_f32;
+    for cell in &gdt.cells {
+        let w = (bitmap_text_width(cell, 1.15) + 12.0).max(22.0);
+        cell_widths.push(w);
+        total_w += w;
+    }
+    let x0 = pb[0];
+    let y0 = pb[1];
+    fill_rect_px(fb, x0, y0, x0 + total_w, y0 + cell_h, [1.0, 1.0, 1.0, 1.0]);
+    stroke_rect_px(fb, x0, y0, x0 + total_w, y0 + cell_h, ink, 1.2);
+    let mut cx = x0;
+    for (idx, (cell, cw)) in gdt.cells.iter().zip(cell_widths.iter()).enumerate() {
+        if idx > 0 {
+            fb.draw_aa_line(AaLineArgs {
+                a: [cx * ss, y0 * ss],
+                b: [cx * ss, (y0 + cell_h) * ss],
+                za: None,
+                zb: None,
+                color: ink,
+                width: 1.0,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 0.0,
+                depth_mode: DepthTestMode::None,
+            });
+        }
+        let tw = bitmap_text_width(cell, 1.15);
+        draw_bitmap_text(cell, [cx + 0.5 * (*cw - tw), y0 + 5.0], ink, 1.15, fb);
+        cx += *cw;
+    }
+    let anchor_box = [x0, y0 + 0.5 * cell_h];
+    fb.draw_aa_line(AaLineArgs {
+        a: [pt[0] * ss, pt[1] * ss],
+        b: [anchor_box[0] * ss, anchor_box[1] * ss],
+        za: None,
+        zb: None,
+        color: dim_col,
+        width: 1.0,
+        dashed: false,
+        dash_offset_px: 0.0,
+        depth_bias: 0.0,
+        depth_mode: DepthTestMode::None,
+    });
+    draw_arrowhead(
+        fb,
+        pt,
+        [pt[0] - anchor_box[0], pt[1] - anchor_box[1]],
+        dim_col,
+    );
+}
+
+fn draw_datum_tag<F: Fn([f64; 2]) -> [f32; 2]>(
+    fb: &mut FrameBuffer,
+    datum: &DrawingDatumTag,
+    map_pt: &F,
+    ink: [f32; 4],
+) {
+    let ss = fb.ss;
+    let pa = map_pt(datum.anchor_mm);
+    let pb = map_pt(datum.box_mm);
+    let dx = pb[0] - pa[0];
+    let dy = pb[1] - pa[1];
+    let len = dx.hypot(dy).max(1e-4);
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+    let tri_h = 8.0_f32;
+    let half_base = 5.0_f32;
+    let tip = [pa[0] + ux * tri_h, pa[1] + uy * tri_h];
+    let b1 = [pa[0] + px * half_base, pa[1] + py * half_base];
+    let b2 = [pa[0] - px * half_base, pa[1] - py * half_base];
+    draw_overlay_polygon(&[tip, b1, b2], &[], ink, fb);
+    fb.draw_aa_line(AaLineArgs {
+        a: [tip[0] * ss, tip[1] * ss],
+        b: [pb[0] * ss, pb[1] * ss],
+        za: None,
+        zb: None,
+        color: ink,
+        width: 1.1,
+        dashed: false,
+        dash_offset_px: 0.0,
+        depth_bias: 0.0,
+        depth_mode: DepthTestMode::None,
+    });
+    let side = 20.0_f32;
+    let bx0 = pb[0] - 0.5 * side;
+    let by0 = pb[1] - 0.5 * side;
+    fill_rect_px(fb, bx0, by0, bx0 + side, by0 + side, [1.0, 1.0, 1.0, 1.0]);
+    stroke_rect_px(fb, bx0, by0, bx0 + side, by0 + side, ink, 1.2);
+    let tw = bitmap_text_width(&datum.letter, 1.2);
+    draw_bitmap_text(&datum.letter, [pb[0] - 0.5 * tw, pb[1] - 4.5], ink, 1.2, fb);
+}
+
+fn draw_bom_balloon<F: Fn([f64; 2]) -> [f32; 2]>(
+    fb: &mut FrameBuffer,
+    balloon: &DrawingBalloon,
+    map_pt: &F,
+    ink: [f32; 4],
+    dim_col: [f32; 4],
+) {
+    let ss = fb.ss;
+    let pt = map_pt(balloon.target_mm);
+    let pc = map_pt(balloon.center_mm);
+    let r_px = 11.0_f32;
+    fb.draw_aa_line(AaLineArgs {
+        a: [pt[0] * ss, pt[1] * ss],
+        b: [pc[0] * ss, pc[1] * ss],
+        za: None,
+        zb: None,
+        color: dim_col,
+        width: 1.0,
+        dashed: false,
+        dash_offset_px: 0.0,
+        depth_bias: 0.0,
+        depth_mode: DepthTestMode::None,
+    });
+    draw_overlay_circle(pt, 2.5, dim_col, 1.5, true, fb);
+    draw_overlay_circle(pc, r_px, [1.0, 1.0, 1.0, 1.0], 1.0, true, fb);
+    draw_overlay_circle(pc, r_px, ink, 1.3, false, fb);
+    let label = balloon.item_no.to_string();
+    let tw = bitmap_text_width(&label, 1.15);
+    draw_bitmap_text(&label, [pc[0] - 0.5 * tw, pc[1] - 4.0], ink, 1.15, fb);
+}
+
+fn draw_sheet_bom_table(
+    fb: &mut FrameBuffer,
+    bom: &DrawingBomTable,
+    ix1: f32,
+    iy0: f32,
+    max_bottom_y: f32,
+    ink: [f32; 4],
+    subtle_col: [f32; 4],
+) {
+    if bom.headers.is_empty() {
+        return;
+    }
+    let ss = fb.ss;
+    let cols = bom.headers.len();
+    let mut col_w = vec![44.0_f32; cols];
+    for (ci, h) in bom.headers.iter().enumerate() {
+        col_w[ci] = col_w[ci].max(bitmap_text_width(h, 0.95) + 12.0);
+    }
+    for row in &bom.rows {
+        for (ci, cell) in row.iter().enumerate().take(cols) {
+            col_w[ci] = col_w[ci].max(bitmap_text_width(cell, 0.95) + 12.0);
+        }
+    }
+    let total_w: f32 = col_w.iter().sum::<f32>().min(376.0);
+    let row_h = 18.0_f32;
+    let header_rows = if bom.title.is_empty() { 1 } else { 2 };
+    let max_rows =
+        (((max_bottom_y - iy0 - 16.0) / row_h).floor() as usize).saturating_sub(header_rows);
+    let shown_rows = bom.rows.len().min(max_rows);
+    let total_h = ((header_rows + shown_rows) as f32) * row_h;
+    let x0 = ix1 - total_w;
+    let y0 = iy0 + 6.0;
+
+    fill_rect_px(fb, x0, y0, ix1, y0 + total_h, [0.99, 0.992, 0.996, 1.0]);
+    stroke_rect_px(fb, x0, y0, ix1, y0 + total_h, ink, 1.3);
+
+    let mut cur_y = y0;
+    if !bom.title.is_empty() {
+        draw_bitmap_text(&bom.title, [x0 + 6.0, cur_y + 4.5], ink, 1.0, fb);
+        cur_y += row_h;
+        fb.draw_aa_line(AaLineArgs {
+            a: [x0 * ss, cur_y * ss],
+            b: [ix1 * ss, cur_y * ss],
+            za: None,
+            zb: None,
+            color: ink,
+            width: 1.0,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+    }
+
+    let scale_x = total_w / col_w.iter().sum::<f32>().max(1.0);
+    let mut cx = x0;
+    let col_header_top = cur_y;
+    for (ci, hdr) in bom.headers.iter().enumerate() {
+        let w = col_w[ci] * scale_x;
+        if ci > 0 {
+            fb.draw_aa_line(AaLineArgs {
+                a: [cx * ss, col_header_top * ss],
+                b: [cx * ss, (y0 + total_h) * ss],
+                za: None,
+                zb: None,
+                color: subtle_col,
+                width: 0.85,
+                dashed: false,
+                dash_offset_px: 0.0,
+                depth_bias: 0.0,
+                depth_mode: DepthTestMode::None,
+            });
+        }
+        draw_bitmap_text(hdr, [cx + 5.0, cur_y + 4.5], subtle_col, 0.95, fb);
+        cx += w;
+    }
+    cur_y += row_h;
+
+    for row in bom.rows.iter().take(shown_rows) {
+        fb.draw_aa_line(AaLineArgs {
+            a: [x0 * ss, cur_y * ss],
+            b: [ix1 * ss, cur_y * ss],
+            za: None,
+            zb: None,
+            color: subtle_col,
+            width: 0.85,
+            dashed: false,
+            dash_offset_px: 0.0,
+            depth_bias: 0.0,
+            depth_mode: DepthTestMode::None,
+        });
+        let mut rx = x0;
+        for (ci, cell) in row.iter().enumerate().take(cols) {
+            let w = col_w[ci] * scale_x;
+            draw_bitmap_text(cell, [rx + 5.0, cur_y + 4.5], ink, 0.95, fb);
+            rx += w;
+        }
+        cur_y += row_h;
+    }
 }
 
 #[inline]
@@ -4153,6 +4551,7 @@ mod tests {
                 ],
                 hidden_segments: Vec::new(),
                 center_segments: Vec::new(),
+                hatch_segments: Vec::new(),
                 bounds_mm: ([0.0, 0.0], [80.0, 30.0]),
                 dimensions: vec![
                     DrawingDim2d {
@@ -4170,6 +4569,11 @@ mod tests {
                         is_leader: true,
                     },
                 ],
+                section_markers: Vec::new(),
+                detail_markers: Vec::new(),
+                gdt_frames: Vec::new(),
+                datum_tags: Vec::new(),
+                balloons: Vec::new(),
                 use_shared_scale: true,
             }],
             title_block: crate::scene::DrawingTitleBlock {
@@ -4182,6 +4586,8 @@ mod tests {
                 third_angle: true,
             },
             bottom_inset_px: 0.0,
+            bom_table: None,
+            sheet_size_label: "A3".to_string(),
         });
 
         let cfg = RenderConfig {
@@ -4430,7 +4836,13 @@ mod tests {
                 visible_segments: vec![([-20.0, -15.0], [20.0, -15.0])],
                 hidden_segments: Vec::new(),
                 center_segments: vec![([-25.0, 0.0], [25.0, 0.0])],
+                hatch_segments: Vec::new(),
                 dimensions: Vec::new(),
+                section_markers: Vec::new(),
+                detail_markers: Vec::new(),
+                gdt_frames: Vec::new(),
+                datum_tags: Vec::new(),
+                balloons: Vec::new(),
                 use_shared_scale: true,
             }],
             title_block: crate::scene::DrawingTitleBlock {
@@ -4443,6 +4855,8 @@ mod tests {
                 third_angle: true,
             },
             bottom_inset_px: 34.0,
+            bom_table: None,
+            sheet_size_label: "A3".to_string(),
         });
         let cfg = RenderConfig {
             width: 240,
@@ -4451,6 +4865,97 @@ mod tests {
         };
         let frame = render_scene(&scene, None, &cfg)?;
         assert_eq!(frame.rgba.len(), 240 * 378 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn drawing_sheet_renders_hatch_section_detail_gdt_datum_balloon_and_bom()
+    -> Result<(), ViewError> {
+        let mut scene = CadScene::default();
+        scene.drawing_sheet = Some(DrawingSheetRender {
+            views: vec![DrawingViewRender {
+                label: "SECTION A-A".to_string(),
+                rect_norm: [0.05, 0.08, 0.58, 0.86],
+                bounds_mm: ([0.0, 0.0], [80.0, 40.0]),
+                visible_segments: vec![
+                    ([0.0, 0.0], [80.0, 0.0]),
+                    ([80.0, 0.0], [80.0, 40.0]),
+                    ([80.0, 40.0], [0.0, 40.0]),
+                    ([0.0, 40.0], [0.0, 0.0]),
+                ],
+                hidden_segments: Vec::new(),
+                center_segments: vec![([40.0, -4.0], [40.0, 44.0])],
+                hatch_segments: vec![
+                    ([4.0, 4.0], [16.0, 16.0]),
+                    ([12.0, 4.0], [24.0, 16.0]),
+                    ([20.0, 4.0], [32.0, 16.0]),
+                ],
+                dimensions: Vec::new(),
+                section_markers: vec![DrawingSectionMarker {
+                    a_mm: [40.0, -5.0],
+                    b_mm: [40.0, 45.0],
+                    view_dir_2d: [1.0, 0.0],
+                    label: "A".to_string(),
+                }],
+                detail_markers: vec![DrawingDetailMarker {
+                    center_mm: [65.0, 28.0],
+                    radius_mm: 10.0,
+                    label: "DETAIL B".to_string(),
+                }],
+                gdt_frames: vec![DrawingGdtFrame {
+                    target_mm: [20.0, 40.0],
+                    box_mm: [24.0, 50.0],
+                    cells: vec!["//".to_string(), "0.05".to_string(), "A".to_string()],
+                }],
+                datum_tags: vec![DrawingDatumTag {
+                    anchor_mm: [40.0, 0.0],
+                    box_mm: [40.0, -14.0],
+                    letter: "A".to_string(),
+                }],
+                balloons: vec![DrawingBalloon {
+                    target_mm: [70.0, 15.0],
+                    center_mm: [92.0, 22.0],
+                    item_no: 1,
+                }],
+                use_shared_scale: true,
+            }],
+            title_block: crate::scene::DrawingTitleBlock {
+                title: "ASSEMBLY SECTION".to_string(),
+                material: "AL 6061-T6".to_string(),
+                scale: "1:1".to_string(),
+                units: "MM".to_string(),
+                rev: "B".to_string(),
+                sheet: "1/2".to_string(),
+                third_angle: false,
+            },
+            bottom_inset_px: 0.0,
+            bom_table: Some(DrawingBomTable {
+                title: "BILL OF MATERIALS".to_string(),
+                headers: vec!["ITEM".to_string(), "PART NO".to_string(), "QTY".to_string()],
+                rows: vec![
+                    vec!["1".to_string(), "PN-001".to_string(), "1".to_string()],
+                    vec!["2".to_string(), "ISO4762-M8".to_string(), "2".to_string()],
+                ],
+            }),
+            sheet_size_label: "A3".to_string(),
+        });
+        let cfg = RenderConfig {
+            width: 960,
+            height: 640,
+            supersample: 1,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+        let dark_pixels = frame
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 180 || px[1] < 180 || px[2] < 180)
+            .count();
+        assert!(
+            dark_pixels > 2_500,
+            "expected rich hatch/GD&T/BOM/balloon/first-angle ink pixels, got {dark_pixels}"
+        );
         Ok(())
     }
 

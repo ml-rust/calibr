@@ -199,6 +199,21 @@ fn rgba_to_luminance(rgba: &[u8]) -> Vec<f64> {
         .collect()
 }
 
+fn clamp_inclusive_pixel_bounds(min_f: f32, max_f: f32, limit: usize) -> Option<(usize, usize)> {
+    if limit == 0 || !min_f.is_finite() || !max_f.is_finite() {
+        return None;
+    }
+    let max_limit = (limit - 1) as isize;
+    let lo_i = min_f.floor() as isize;
+    let hi_i = max_f.ceil() as isize;
+    if hi_i < 0 || lo_i > max_limit || lo_i > hi_i {
+        return None;
+    }
+    let lo = lo_i.clamp(0, max_limit) as usize;
+    let hi = hi_i.clamp(0, max_limit) as usize;
+    (lo <= hi).then_some((lo, hi))
+}
+
 struct FrameBuffer {
     sw: usize,
     sh: usize,
@@ -280,13 +295,16 @@ impl FrameBuffer {
         let half_w = (0.5 * line.width * self.ss).max(0.5);
         let pad = half_w + 1.5;
 
-        let min_x = ((x0.min(x1) - pad).floor() as isize).max(0) as usize;
-        let max_x = ((x0.max(x1) + pad).ceil() as isize).min((self.sw as isize) - 1) as usize;
-        let min_y = ((y0.min(y1) - pad).floor() as isize).max(0) as usize;
-        let max_y = ((y0.max(y1) + pad).ceil() as isize).min((self.sh as isize) - 1) as usize;
-        if min_x > max_x || min_y > max_y {
+        let Some((min_x, max_x)) =
+            clamp_inclusive_pixel_bounds(x0.min(x1) - pad, x0.max(x1) + pad, self.sw)
+        else {
             return;
-        }
+        };
+        let Some((min_y, max_y)) =
+            clamp_inclusive_pixel_bounds(y0.min(y1) - pad, y0.max(y1) + pad, self.sh)
+        else {
+            return;
+        };
 
         let dx = x1 - x0;
         let dy = y1 - y0;
@@ -914,15 +932,20 @@ fn rasterize_screen_tri(
         return;
     }
 
-    let min_x = (scr[0][0].min(scr[1][0]).min(scr[2][0]).floor() as isize).max(0) as usize;
-    let max_x = (scr[0][0].max(scr[1][0]).max(scr[2][0]).ceil() as isize).min((fb.sw as isize) - 1)
-        as usize;
-    let min_y = (scr[0][1].min(scr[1][1]).min(scr[2][1]).floor() as isize).max(0) as usize;
-    let max_y = (scr[0][1].max(scr[1][1]).max(scr[2][1]).ceil() as isize).min((fb.sh as isize) - 1)
-        as usize;
-    if min_x > max_x || min_y > max_y {
+    let Some((min_x, max_x)) = clamp_inclusive_pixel_bounds(
+        scr[0][0].min(scr[1][0]).min(scr[2][0]).floor() as f32,
+        scr[0][0].max(scr[1][0]).max(scr[2][0]).ceil() as f32,
+        fb.sw,
+    ) else {
         return;
-    }
+    };
+    let Some((min_y, max_y)) = clamp_inclusive_pixel_bounds(
+        scr[0][1].min(scr[1][1]).min(scr[2][1]).floor() as f32,
+        scr[0][1].max(scr[1][1]).max(scr[2][1]).ceil() as f32,
+        fb.sh,
+    ) else {
+        return;
+    };
 
     let inv_area = 1.0 / area;
 
@@ -2045,13 +2068,12 @@ fn draw_overlay_polygon(
         return;
     }
 
-    let x0 = (min_x.floor() as isize).max(0) as usize;
-    let x1 = (max_x.ceil() as isize).min((fb.sw as isize) - 1) as usize;
-    let y0 = (min_y.floor() as isize).max(0) as usize;
-    let y1 = (max_y.ceil() as isize).min((fb.sh as isize) - 1) as usize;
-    if x0 > x1 || y0 > y1 {
+    let Some((x0, x1)) = clamp_inclusive_pixel_bounds(min_x, max_x, fb.sw) else {
         return;
-    }
+    };
+    let Some((y0, y1)) = clamp_inclusive_pixel_bounds(min_y, max_y, fb.sh) else {
+        return;
+    };
 
     let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
     let alpha = color[3].clamp(0.0, 1.0);
@@ -2120,13 +2142,12 @@ fn draw_overlay_circle(
     let half_w = (0.5 * width * ss).max(0.5);
     let pad = r + half_w + 1.5;
 
-    let x0 = ((cx - pad).floor() as isize).max(0) as usize;
-    let x1 = ((cx + pad).ceil() as isize).min((fb.sw as isize) - 1) as usize;
-    let y0 = ((cy - pad).floor() as isize).max(0) as usize;
-    let y1 = ((cy + pad).ceil() as isize).min((fb.sh as isize) - 1) as usize;
-    if x0 > x1 || y0 > y1 {
+    let Some((x0, x1)) = clamp_inclusive_pixel_bounds(cx - pad, cx + pad, fb.sw) else {
         return;
-    }
+    };
+    let Some((y0, y1)) = clamp_inclusive_pixel_bounds(cy - pad, cy + pad, fb.sh) else {
+        return;
+    };
 
     let col_lin = srgb_to_linear([color[0], color[1], color[2]]);
     let base_a = color[3].clamp(0.0, 1.0);
@@ -2307,30 +2328,16 @@ fn draw_viewcube(scene: &CadScene, palette: &ThemePalette, fb: &mut FrameBuffer)
 }
 
 fn fill_screen_quad(quad: &[[f32; 2]; 4], col_lin: [f32; 3], alpha: f32, fb: &mut FrameBuffer) {
-    let min_x = (quad
-        .iter()
-        .map(|p| p[0])
-        .fold(f32::INFINITY, f32::min)
-        .floor() as isize)
-        .max(0) as usize;
-    let max_x = (quad
-        .iter()
-        .map(|p| p[0])
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil() as isize)
-        .min((fb.sw as isize) - 1) as usize;
-    let min_y = (quad
-        .iter()
-        .map(|p| p[1])
-        .fold(f32::INFINITY, f32::min)
-        .floor() as isize)
-        .max(0) as usize;
-    let max_y = (quad
-        .iter()
-        .map(|p| p[1])
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil() as isize)
-        .min((fb.sh as isize) - 1) as usize;
+    let min_xf = quad.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let max_xf = quad.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+    let min_yf = quad.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_yf = quad.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let Some((min_x, max_x)) = clamp_inclusive_pixel_bounds(min_xf, max_xf, fb.sw) else {
+        return;
+    };
+    let Some((min_y, max_y)) = clamp_inclusive_pixel_bounds(min_yf, max_yf, fb.sh) else {
+        return;
+    };
 
     for py in min_y..=max_y {
         let fy = (py as f32) + 0.5;
@@ -2686,26 +2693,95 @@ fn draw_scalar_colorbar(
     }
 }
 
+fn clip_segment_to_rect(
+    a: [f32; 2],
+    b: [f32; 2],
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Option<(f32, f32)> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    for (p, q) in [
+        (-dx, a[0] - min_x),
+        (dx, max_x - a[0]),
+        (-dy, a[1] - min_y),
+        (dy, max_y - a[1]),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((t0, t1))
+}
+
 fn draw_chain_line(fb: &mut FrameBuffer, a: [f32; 2], b: [f32; 2], color: [f32; 4], width: f32) {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+        return;
+    }
     let ss = fb.ss;
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let total = dx.hypot(dy);
-    if total < 1e-3 {
+    if !total.is_finite() || total < 1e-3 {
         return;
     }
-    let ux = dx / total;
-    let uy = dy / total;
+    let vp_w = (fb.sw as f32) / ss.max(1.0);
+    let vp_h = (fb.sh as f32) / ss.max(1.0);
+    let Some((t0, t1)) = clip_segment_to_rect(a, b, -32.0, -32.0, vp_w + 32.0, vp_h + 32.0) else {
+        return;
+    };
+    let clipped_a = [a[0] + dx * t0, a[1] + dy * t0];
+    let clipped_b = [a[0] + dx * t1, a[1] + dy * t1];
+    let cdx = clipped_b[0] - clipped_a[0];
+    let cdy = clipped_b[1] - clipped_a[1];
+    let clipped_total = cdx.hypot(cdy);
+    if !clipped_total.is_finite() || clipped_total < 1e-3 {
+        return;
+    }
+    let ux = cdx / clipped_total;
+    let uy = cdy / clipped_total;
     let pattern: [(f32, bool); 4] = [(12.0, true), (3.5, false), (2.5, true), (3.5, false)];
     let mut dist = 0.0_f32;
     let mut idx = 0usize;
-    while dist < total {
+    while dist < clipped_total {
         let (seg_len, draw_on) = pattern[idx % pattern.len()];
-        let next = (dist + seg_len).min(total);
+        let next = (dist + seg_len).min(clipped_total);
+        if next <= dist {
+            break;
+        }
         if draw_on {
             fb.draw_aa_line(AaLineArgs {
-                a: [(a[0] + ux * dist) * ss, (a[1] + uy * dist) * ss],
-                b: [(a[0] + ux * next) * ss, (a[1] + uy * next) * ss],
+                a: [
+                    (clipped_a[0] + ux * dist) * ss,
+                    (clipped_a[1] + uy * dist) * ss,
+                ],
+                b: [
+                    (clipped_a[0] + ux * next) * ss,
+                    (clipped_a[1] + uy * next) * ss,
+                ],
                 za: None,
                 zb: None,
                 color,
@@ -4100,6 +4176,41 @@ mod tests {
             clipped_high_rgb[2] > clipped_high_rgb[0].saturating_add(60),
             "expected in-range body to remain blue after ISO clip, got {clipped_high_rgb:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_drawing_sheet_title_block_clips_without_usize_wrap() -> Result<(), ViewError> {
+        let mut scene = CadScene::default();
+        scene.drawing_sheet = Some(DrawingSheetRender {
+            views: vec![DrawingViewRender {
+                label: "FRONT".to_string(),
+                rect_norm: [0.05, 0.1, 0.95, 0.7],
+                bounds_mm: ([-20.0, -15.0], [20.0, 15.0]),
+                visible_segments: vec![([-20.0, -15.0], [20.0, -15.0])],
+                hidden_segments: Vec::new(),
+                center_segments: vec![([-25.0, 0.0], [25.0, 0.0])],
+                dimensions: Vec::new(),
+                use_shared_scale: true,
+            }],
+            title_block: crate::scene::DrawingTitleBlock {
+                title: "Narrow Viewport Check".to_string(),
+                material: "AL 6061-T6".to_string(),
+                scale: "1:1".to_string(),
+                units: "MM".to_string(),
+                rev: "A".to_string(),
+                sheet: "1/1".to_string(),
+                third_angle: true,
+            },
+            bottom_inset_px: 34.0,
+        });
+        let cfg = RenderConfig {
+            width: 240,
+            height: 378,
+            supersample: 2,
+        };
+        let frame = render_scene(&scene, None, &cfg)?;
+        assert_eq!(frame.rgba.len(), 240 * 378 * 4);
         Ok(())
     }
 }

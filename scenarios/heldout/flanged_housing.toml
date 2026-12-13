@@ -1,0 +1,25 @@
+id = "flanged_housing"
+brief = """
+Construct a single-body steel flanged housing in millimeters:
+1. Base flange: 100 mm (X) x 80 mm (Y) x 14 mm (Z) starting at origin (0, 0, 0).
+2. Central boss: 40 mm (X) x 40 mm (Y) x 36 mm (Z) starting at (30, 20, 14), auto-unioned into Body 1.
+3. Central underside blind pocket on XY plane (z = 0..10): 20 mm (X) x 20 mm (Y) at u=40, v=30, depth 10 mm along +Z.
+Assign material preset steel_1045, run linear static FEA, generate a 2D engineering drawing, and export STEP and 3MF deliverables.
+"""
+
+[checks]
+watertight = true
+min_bodies = 1
+max_bodies = 1
+volume_mm3 = [165000.0, 166200.0]
+require_hygiene_clean = true
+max_fea_residual = 1e-4
+require_drawing = true
+export_formats = ["step", "3mf"]
+screenshot_angles = ["iso", "front", "top"]
+max_retries = 2
+
+[checks.bbox_mm]
+min = [0.0, 0.0, 0.0]
+max = [100.0, 80.0, 50.0]
+tol_mm = 0.5

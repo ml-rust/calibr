@@ -1,0 +1,30 @@
+[package]
+name = "calibr-dogfood"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Blind AXP 0.2.0 dogfooding actor, independent oracle auditor, and scenario harness for Calibr"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axp-client = { version = "0.2.0", default-features = false, features = ["tls"] }
+axp-proto = { version = "0.2.0", features = ["rkyv"] }
+png = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+toml = "1"
+
+[dev-dependencies]
+axum = "0.8"
+calibr = { path = "../..", default-features = false, features = ["rayon", "store", "wgpu"] }
+calibr-app = { path = "../calibr-app" }
+calibr-axp = { path = "../calibr-axp" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+id = "mounting_bracket"
+brief = """
+Start from a blank millimeter CAD document and construct a single solid 6061-T6 aluminum L-shaped mounting bracket:
+1. Horizontal base flange: 80 mm (X) x 40 mm (Y) x 10 mm (Z) starting at origin (0, 0, 0).
+2. Upright mounting wall: 12 mm (X) x 40 mm (Y) x 50 mm (Z) starting at (0, 0, 10), unioned into Body 1.
+3. Blind rectangular slot cut on the XZ front face (y = 0..15): 20 mm wide along X (x = 30..50) by 6 mm tall along Z (z = 2..8), depth 15 mm into +Y.
+Assign material preset al_6061_t6, run linear static FEA, generate a 2D engineering drawing, save the canonical .calibr document, and export STEP and 3MF deliverables.
+"""
+
+[checks]
+watertight = true
+min_bodies = 1
+max_bodies = 1
+volume_mm3 = [53800.0, 54600.0]
+require_hygiene_clean = true
+max_fea_residual = 1e-4
+require_drawing = true
+export_formats = ["step", "3mf"]
+screenshot_angles = ["iso", "front", "top"]
+max_retries = 2
+
+[checks.bbox_mm]
+min = [0.0, 0.0, 0.0]
+max = [80.0, 40.0, 60.0]
+tol_mm = 0.5

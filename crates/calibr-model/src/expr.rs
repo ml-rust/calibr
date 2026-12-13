@@ -786,22 +786,56 @@ fn validate_arity(func: BuiltinFn, argc: usize, expr: &str) -> Result<(), ModelE
 }
 
 /// Topologically resolved table of named model parameters and their SI quantities.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParameterTable {
     raw_exprs: BTreeMap<String, String>,
     parsed: BTreeMap<String, Expr>,
     values: BTreeMap<String, Quantity>,
     order: Vec<String>,
+    default_unit: Unit,
+}
+
+impl Default for ParameterTable {
+    fn default() -> Self {
+        Self {
+            raw_exprs: BTreeMap::new(),
+            parsed: BTreeMap::new(),
+            values: BTreeMap::new(),
+            order: Vec::new(),
+            default_unit: Unit::Mm,
+        }
+    }
 }
 
 impl ParameterTable {
-    /// Creates an empty [`ParameterTable`].
+    /// Creates an empty [`ParameterTable`] defaulting bare lengths to millimeters.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Parses and topologically resolves all named parameter expressions in deterministic order.
+    /// Returns a copy of this parameter table with `default_unit` used for bare numeric lengths.
+    #[must_use]
+    pub const fn with_default_unit(mut self, default_unit: Unit) -> Self {
+        self.default_unit = default_unit;
+        self
+    }
+
+    /// Returns the document default unit applied to bare numeric lengths.
+    #[must_use]
+    pub const fn default_unit(&self) -> Unit {
+        self.default_unit
+    }
+
+    /// Parses and topologically resolves all named parameter expressions using millimeter defaults.
     pub fn from_exprs(raw: &BTreeMap<String, String>) -> Result<Self, ModelError> {
+        Self::from_exprs_with_unit(raw, Unit::Mm)
+    }
+
+    /// Parses and topologically resolves all named parameter expressions with `default_unit`.
+    pub fn from_exprs_with_unit(
+        raw: &BTreeMap<String, String>,
+        default_unit: Unit,
+    ) -> Result<Self, ModelError> {
         let mut parsed = BTreeMap::new();
         let mut deps_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut rev_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -876,6 +910,7 @@ impl ParameterTable {
             parsed,
             values,
             order,
+            default_unit,
         })
     }
 

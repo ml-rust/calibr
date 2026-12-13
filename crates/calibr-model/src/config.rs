@@ -135,7 +135,7 @@ impl FamilyTable {
             }
         }
 
-        let parameters = ParameterTable::from_exprs(&raw_params)?;
+        let parameters = ParameterTable::from_exprs_with_unit(&raw_params, doc.header().units)?;
         let dag = FeatureDag::from_document_with_config(doc, active.as_ref())?;
         let plan = dag.evaluation_plan()?;
 

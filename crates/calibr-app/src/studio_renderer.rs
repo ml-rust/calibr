@@ -310,6 +310,7 @@ impl PersistentStudioRenderer {
 
 fn prepare_render_state(state: &StudioState, viewport_rect: [u32; 4]) -> StudioState {
     let mut owned = state.clone();
+    owned.automation_enabled = false;
     #[cfg(not(target_arch = "wasm32"))]
     {
         owned.axp_host = None;

@@ -15,6 +15,7 @@ pub mod status_bar;
 pub mod tool_strip;
 pub mod top_bar;
 pub mod viewport;
+pub mod widgets;
 
 pub use assistant::{CopilotDrawer, DetachedAssistantProps, DetachedAssistantRoot};
 pub use icons::{BrandMark, CadIcon, CadIconSvg};
@@ -22,3 +23,7 @@ pub use icons::{BrandMark, CadIcon, CadIconSvg};
 pub use root::register_live_action_receiver;
 pub use root::{RootApp, StudioRoot, StudioRootProps};
 pub use start_hub::StartHub;
+pub use widgets::{
+    NumericSlider, OverlayPortalState, PointerDragReorder, PopoverSelect, SelectOption,
+    ShellOverlayPortal, VirtualDataGrid, VirtualList, VirtualTree,
+};

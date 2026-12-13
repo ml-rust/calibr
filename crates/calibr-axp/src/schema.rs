@@ -95,7 +95,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 123-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 128-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -380,6 +380,49 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 json!({ "type": ["integer", "null"], "minimum": 0 }),
             )]),
             &[],
+        ),
+        branch(
+            "sidebar_rename_feature",
+            "Rename a feature in the Left Sidebar feature tree.",
+            props(&[
+                ("feature_id", json!({ "type": "integer", "minimum": 0 })),
+                ("name", json!({ "type": "string" })),
+            ]),
+            &["feature_id", "name"],
+        ),
+        branch(
+            "sidebar_set_feature_suppressed",
+            "Suppress or unsuppress a feature by feature_id.",
+            props(&[
+                ("feature_id", json!({ "type": "integer", "minimum": 0 })),
+                ("suppressed", json!({ "type": "boolean" })),
+                ("cascade", json!({ "type": "boolean" })),
+            ]),
+            &["feature_id", "suppressed"],
+        ),
+        branch(
+            "sidebar_move_feature_before",
+            "Move feature_id before before_feature_id or to the end when null.",
+            props(&[
+                ("feature_id", json!({ "type": "integer", "minimum": 0 })),
+                (
+                    "before_feature_id",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+            ]),
+            &["feature_id"],
+        ),
+        branch(
+            "sidebar_suppress_blocked_dependents",
+            "Confirm suppressing the blocked feature and its active dependents.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sidebar_toggle_feature_expanded",
+            "Toggle expanded state of feature row by feature_id.",
+            props(&[("feature_id", json!({ "type": "integer", "minimum": 0 }))]),
+            &["feature_id"],
         ),
         branch(
             "sidebar_toggle_body_expanded",

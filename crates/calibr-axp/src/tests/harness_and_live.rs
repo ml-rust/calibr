@@ -1427,6 +1427,11 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::SidebarSelectFeature { .. } => "sidebar_select_feature",
             StudioAction::SidebarToggleBodyVisibility { .. } => "sidebar_toggle_body_visibility",
             StudioAction::SidebarSetRollback { .. } => "sidebar_set_rollback",
+            StudioAction::SidebarRenameFeature { .. } => "sidebar_rename_feature",
+            StudioAction::SidebarSetFeatureSuppressed { .. } => "sidebar_set_feature_suppressed",
+            StudioAction::SidebarMoveFeatureBefore { .. } => "sidebar_move_feature_before",
+            StudioAction::SidebarSuppressBlockedDependents => "sidebar_suppress_blocked_dependents",
+            StudioAction::SidebarToggleFeatureExpanded { .. } => "sidebar_toggle_feature_expanded",
             StudioAction::SidebarToggleBodyExpanded { .. } => "sidebar_toggle_body_expanded",
             StudioAction::SidebarIsolateBody { .. } => "sidebar_isolate_body",
             StudioAction::SidebarApplyConfig { .. } => "sidebar_apply_config",
@@ -1611,6 +1616,21 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         StudioAction::SidebarSetRollback {
             feature_id: Some(1),
         },
+        StudioAction::SidebarRenameFeature {
+            feature_id: 1,
+            name: "Renamed".to_owned(),
+        },
+        StudioAction::SidebarSetFeatureSuppressed {
+            feature_id: 1,
+            suppressed: true,
+            cascade: false,
+        },
+        StudioAction::SidebarMoveFeatureBefore {
+            feature_id: 2,
+            before_feature_id: Some(1),
+        },
+        StudioAction::SidebarSuppressBlockedDependents,
+        StudioAction::SidebarToggleFeatureExpanded { feature_id: 1 },
         StudioAction::SidebarToggleBodyExpanded { body_id: 1 },
         StudioAction::SidebarIsolateBody { body_id: None },
         StudioAction::SidebarApplyConfig {
@@ -1880,7 +1900,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             clear: Some(false),
         },
     ];
-    assert_eq!(samples.len(), 123);
+    assert_eq!(samples.len(), 128);
 
     let schema = studio_action_input_schema();
     let branches = schema

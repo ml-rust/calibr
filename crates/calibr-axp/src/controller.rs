@@ -217,6 +217,37 @@ pub enum StudioAction {
         /// Target rollback feature identifier, or `None` to roll forward to the end.
         feature_id: Option<u64>,
     },
+    /// Renames a feature in the Left Sidebar feature tree via `PatchOp::RenameFeature`.
+    SidebarRenameFeature {
+        /// Target feature identifier.
+        feature_id: u64,
+        /// New human-readable feature name.
+        name: String,
+    },
+    /// Suppresses or unsuppresses a feature via `PatchOp::SetFeatureSuppressed`.
+    SidebarSetFeatureSuppressed {
+        /// Target feature identifier.
+        feature_id: u64,
+        /// Desired suppression state.
+        suppressed: bool,
+        /// When `true`, also suppress active downstream dependents instead of opening cascade dialog.
+        #[serde(default)]
+        cascade: bool,
+    },
+    /// Reorders `feature_id` before `before_feature_id` (or to the end when `None`) via `PatchOp::MoveFeatureBefore`.
+    SidebarMoveFeatureBefore {
+        /// Feature to move.
+        feature_id: u64,
+        /// Target feature before which `feature_id` is placed (`None` moves to end).
+        before_feature_id: Option<u64>,
+    },
+    /// Confirms suppressing the blocked feature and its active dependents in the cascade dialog.
+    SidebarSuppressBlockedDependents,
+    /// Toggles the expanded/collapsed state of a feature row in the Left Sidebar by `feature_id`.
+    SidebarToggleFeatureExpanded {
+        /// Numeric feature identifier.
+        feature_id: u64,
+    },
     /// Toggles the expanded/collapsed state of a body row in the Left Sidebar by `body_id`.
     SidebarToggleBodyExpanded {
         /// Numeric body identifier.
@@ -879,6 +910,11 @@ impl StudioAction {
             Self::SidebarSelectFeature { .. } => "sidebar_select_feature",
             Self::SidebarToggleBodyVisibility { .. } => "sidebar_toggle_body_visibility",
             Self::SidebarSetRollback { .. } => "sidebar_set_rollback",
+            Self::SidebarRenameFeature { .. } => "sidebar_rename_feature",
+            Self::SidebarSetFeatureSuppressed { .. } => "sidebar_set_feature_suppressed",
+            Self::SidebarMoveFeatureBefore { .. } => "sidebar_move_feature_before",
+            Self::SidebarSuppressBlockedDependents => "sidebar_suppress_blocked_dependents",
+            Self::SidebarToggleFeatureExpanded { .. } => "sidebar_toggle_feature_expanded",
             Self::SidebarToggleBodyExpanded { .. } => "sidebar_toggle_body_expanded",
             Self::SidebarIsolateBody { .. } => "sidebar_isolate_body",
             Self::SidebarApplyConfig { .. } => "sidebar_apply_config",

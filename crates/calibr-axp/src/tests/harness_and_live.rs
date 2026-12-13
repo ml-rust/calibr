@@ -1498,6 +1498,10 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             StudioAction::CamGenerate { .. } => "cam_generate",
             StudioAction::SimRunCfd { .. } => "sim_run_cfd",
             StudioAction::SimRunMbd { .. } => "sim_run_mbd",
+            StudioAction::SimOpenSetup => "sim_open_setup",
+            StudioAction::SimSetElementOrder { .. } => "sim_set_element_order",
+            StudioAction::SimSetStudyKind { .. } => "sim_set_study_kind",
+            StudioAction::SimSetPlotMode { .. } => "sim_set_plot_mode",
         }
     }
 
@@ -1780,8 +1784,18 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
             duration_s: Some(0.5),
             gravity_m_s2: Some(9.806_65),
         },
+        StudioAction::SimOpenSetup,
+        StudioAction::SimSetElementOrder {
+            order: "tet4".to_owned(),
+        },
+        StudioAction::SimSetStudyKind {
+            kind: "static".to_owned(),
+        },
+        StudioAction::SimSetPlotMode {
+            mode: "von_mises".to_owned(),
+        },
     ];
-    assert_eq!(samples.len(), 112);
+    assert_eq!(samples.len(), 116);
 
     let schema = studio_action_input_schema();
     let branches = schema

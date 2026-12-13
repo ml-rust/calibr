@@ -592,6 +592,23 @@ pub enum StudioAction {
         #[serde(default)]
         gravity_m_s2: Option<f64>,
     },
+    /// Opens the FEA Simulation Setup inspector drawer without executing a solve or mesh.
+    SimOpenSetup,
+    /// Sets the FEA tetrahedral element order (`"tet4"` or `"tet10"`).
+    SimSetElementOrder {
+        /// Element order slug (`"tet4"` or `"tet10"`).
+        order: String,
+    },
+    /// Sets the FEA study formulation (`"static"`, `"modal"`, `"buckling"`, `"h_adaptive"`, `"orthotropic"`, or `"thermo_mech"`).
+    SimSetStudyKind {
+        /// Study kind slug.
+        kind: String,
+    },
+    /// Sets the FEA post-processing scalar plot mode (`"von_mises"`, `"displacement"`, or `"fos"`).
+    SimSetPlotMode {
+        /// Plot mode slug (`"von_mises"`, `"displacement"`, or `"fos"`).
+        mode: String,
+    },
 }
 
 impl StudioAction {
@@ -711,6 +728,10 @@ impl StudioAction {
             Self::CamGenerate { .. } => "cam_generate",
             Self::SimRunCfd { .. } => "sim_run_cfd",
             Self::SimRunMbd { .. } => "sim_run_mbd",
+            Self::SimOpenSetup => "sim_open_setup",
+            Self::SimSetElementOrder { .. } => "sim_set_element_order",
+            Self::SimSetStudyKind { .. } => "sim_set_study_kind",
+            Self::SimSetPlotMode { .. } => "sim_set_plot_mode",
         }
     }
 }

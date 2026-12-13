@@ -1029,6 +1029,42 @@ pub(crate) fn studio_action_input_schema() -> Value {
             ]),
             &[],
         ),
+        branch(
+            "sim_open_setup",
+            "Open the FEA simulation setup inspector without executing a solve or mesh.",
+            props(&[]),
+            &[],
+        ),
+        branch(
+            "sim_set_element_order",
+            "Set the FEA tetrahedral element order (tet4 or tet10).",
+            props(&[(
+                "order",
+                json!({ "type": "string", "enum": ["tet4", "tet10"] }),
+            )]),
+            &["order"],
+        ),
+        branch(
+            "sim_set_study_kind",
+            "Set the FEA study formulation (static, modal, buckling, h_adaptive, orthotropic, or thermo_mech).",
+            props(&[(
+                "kind",
+                json!({
+                    "type": "string",
+                    "enum": ["static", "modal", "buckling", "h_adaptive", "orthotropic", "thermo_mech"]
+                }),
+            )]),
+            &["kind"],
+        ),
+        branch(
+            "sim_set_plot_mode",
+            "Set the FEA post-processing scalar plot mode (von_mises, displacement, or fos).",
+            props(&[(
+                "mode",
+                json!({ "type": "string", "enum": ["von_mises", "displacement", "fos"] }),
+            )]),
+            &["mode"],
+        ),
     ];
 
     json!({

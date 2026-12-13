@@ -9,6 +9,7 @@ use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind, extract_profil
 use calibr::view::{DisplayMaterial, GizmoKind, NavPreset, ProjectionMode, StandardView};
 
 use crate::components::icons::CadIcon;
+use crate::components::tool_strip::execute_toolbar_action;
 use crate::document::compute_scene_mass_props;
 use crate::error::AppError;
 use crate::state::fea_solve::mesh_aabb;
@@ -17,7 +18,9 @@ use crate::state::{
     BodyTreeRow, DimHudState, DraftingCommand, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
     StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
 };
-use crate::viewport_bridge::{ViewportSnapshot, build_overlay_3d_lines};
+use crate::viewport_bridge::{
+    ViewportSnapshot, build_overlay_3d_lines, build_sketch_preview_3d_lines,
+};
 
 use super::support::sample_box_state;
 
@@ -2672,5 +2675,374 @@ fn g0d5_toolbar_and_palette_open_setup_without_silent_mutation() -> Result<(), A
         let _ = state.execute_palette_command(cmd)?;
         assert_eq!(state.history.doc.content_hash(), after_loft);
     }
+    Ok(())
+}
+
+#[test]
+fn interactive_slot_polygon_ellipse_draw_and_preview_lines() -> Result<(), AppError> {
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sketch);
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.snap_view(StandardView::Top);
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    assert!(state.active_sketch.is_some());
+
+    // Slot: click start, move for preview, click end.
+    execute_toolbar_action(&mut state, "Slot", CadIcon::Slot)?;
+    assert!(state.sketch_pointer_down(400.0, 300.0));
+    assert!(state.sketch_pointer_move(560.0, 340.0));
+    let slot_preview = build_sketch_preview_3d_lines(&ViewportSnapshot::from_state(&state));
+    assert!(!slot_preview.is_empty());
+    assert!(state.sketch_pointer_down(560.0, 340.0));
+
+    // Polygon: click center, move for preview, click perimeter (2 crosshair + 6 sides = 8).
+    state.sketch_polygon_sides = 6;
+    execute_toolbar_action(&mut state, "Polygon", CadIcon::Polygon)?;
+    assert!(state.sketch_pointer_down(420.0, 420.0));
+    assert!(state.sketch_pointer_move(500.0, 460.0));
+    let poly_preview = build_sketch_preview_3d_lines(&ViewportSnapshot::from_state(&state));
+    assert_eq!(poly_preview.len(), 8);
+    assert!(state.sketch_pointer_down(500.0, 460.0));
+
+    // Ellipse: click center, move for preview, click extent (2 crosshair + 48 segments = 50).
+    execute_toolbar_action(&mut state, "Ellipse", CadIcon::Ellipse)?;
+    assert!(state.sketch_pointer_down(640.0, 360.0));
+    assert!(state.sketch_pointer_move(760.0, 430.0));
+    let ell_preview = build_sketch_preview_3d_lines(&ViewportSnapshot::from_state(&state));
+    assert_eq!(ell_preview.len(), 50);
+    assert!(state.sketch_pointer_down(760.0, 430.0));
+
+    let (sk, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+    assert!(
+        sk.segments
+            .values()
+            .any(|s| matches!(s.kind, SketchSegmentKind::Slot { .. }))
+    );
+    assert!(
+        sk.segments
+            .values()
+            .any(|s| matches!(s.kind, SketchSegmentKind::Polygon { sides: 6, .. }))
+    );
+    assert!(
+        sk.segments
+            .values()
+            .any(|s| matches!(s.kind, SketchSegmentKind::Ellipse { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn sketch_drag_solve_updates_point_live_and_commits_undo() -> Result<(), AppError> {
+    use calibr::sketch::{PointHandle, SketchConstraint, SketchConstraintId};
+
+    let mut state = sample_box_state()?;
+    state.set_workspace(WorkspaceMode::Sketch);
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.snap_view(StandardView::Top);
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    let (p0, p1) = {
+        let (sk, _) = state
+            .active_sketch
+            .as_mut()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+        let p0 = sk.add_point([0.0, 0.0], true, false)?;
+        let p1 = sk.add_point([4.0, 3.0], false, false)?;
+        sk.add_constraint(SketchConstraint::Distance(
+            PointHandle::Point(p0),
+            PointHandle::Point(p1),
+            5.0,
+        ))?;
+        let _ = sk.add_line([0.0, 0.0], [4.0, 3.0], false, false)?;
+        (p0, p1)
+    };
+    let _ = SketchConstraintId(0);
+    state.active_tool = None;
+
+    let (vp_w, vp_h) = (state.viewport_size.0.max(1), state.viewport_size.1.max(1));
+    let world = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+        .0
+        .plane
+        .lift_point([4.0, 3.0]);
+    let px = state
+        .scene
+        .camera
+        .project_point(world, vp_w, vp_h)
+        .ok_or_else(|| AppError::Render("failed to project point".to_string()))?;
+
+    assert!(state.sketch_pointer_down(f64::from(px[0]), f64::from(px[1])));
+    assert!(state.active_sketch_drag.is_some());
+
+    let live = crate::state::viewport_live::ViewportLiveSlice::new(&state);
+    assert!(live.sketch_pointer_move_live(f64::from(px[0]) + 45.0, f64::from(px[1]) - 35.0));
+    live.flush_to_state(&mut state);
+
+    let moved_xy = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+        .0
+        .get_point(p1)?
+        .xy;
+    let dist_from_origin = moved_xy[0].hypot(moved_xy[1]);
+    assert!(
+        (dist_from_origin - 5.0).abs() < 1e-4,
+        "drag_solve must preserve distance 5.0, got {dist_from_origin}"
+    );
+    assert!(
+        (moved_xy[0] - 4.0).abs() > 1e-3 || (moved_xy[1] - 3.0).abs() > 1e-3,
+        "point did not move during drag_solve: {moved_xy:?}"
+    );
+
+    assert!(state.sketch_pointer_up());
+    assert!(state.active_sketch_drag.is_none());
+    assert!(!state.sketch_undo_stack.is_empty());
+
+    assert!(state.undo()?);
+    let reverted_xy = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+        .0
+        .get_point(p1)?
+        .xy;
+    assert!((reverted_xy[0] - 4.0).abs() < 1e-8);
+    assert!((reverted_xy[1] - 3.0).abs() < 1e-8);
+    let _ = p0;
+    Ok(())
+}
+
+#[test]
+fn convert_brep_edge_projects_with_real_ptn_provenance() -> Result<(), AppError> {
+    use calibr::model::PersistentRefDto;
+
+    let mut state = sample_box_state()?;
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sketch);
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    let edge_ids = state
+        .last_eval
+        .as_ref()
+        .and_then(|ev| ev.bodies.get(&BodyId(1)))
+        .map(|b| b.solid.edge_ids())
+        .ok_or_else(|| AppError::Render("missing body 1 in last_eval".to_string()))?;
+
+    let mut chosen = None;
+    for eid in edge_ids {
+        if let Ok(seg_id) = state.convert_brep_edge_to_sketch(1, eid.index()) {
+            chosen = Some((eid, seg_id));
+            break;
+        }
+    }
+    let (eid, seg_id) =
+        chosen.ok_or_else(|| AppError::Render("no non-perpendicular box edge projected".into()))?;
+
+    let (sk, _) = state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+    assert!(sk.get_segment(seg_id)?.fixed);
+    assert_eq!(sk.projected_edges.len(), 1);
+    let proj = sk
+        .projected_edges
+        .get(&seg_id)
+        .ok_or_else(|| AppError::Render("missing projected_edges entry".to_string()))?;
+    assert_eq!(proj.target_segment, seg_id);
+    assert!(!proj.is_broken);
+
+    let eval = state
+        .last_eval
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing last_eval".to_string()))?;
+    let body_state = eval
+        .bodies
+        .get(&BodyId(1))
+        .ok_or_else(|| AppError::Render("missing body 1 in last_eval".to_string()))?;
+    let expected = body_state
+        .history
+        .iter()
+        .find_map(|h| h.edge_result_ref(eid))
+        .map(PersistentRefDto::from)
+        .ok_or_else(|| AppError::Render("missing edge_result_ref in body history".to_string()))?;
+    assert_eq!(proj.source, expected);
+    assert_ne!(proj.source.origin.feature_id, 0);
+    Ok(())
+}
+
+#[test]
+fn sketch_construction_toggle_and_overlay_3d_lines_nurbs_ellipse_slot_polygon()
+-> Result<(), AppError> {
+    use cadr::nurbs::NurbsCurve2d;
+    use calibr::sketch::{PointHandle, SketchConstraint};
+    use calibr::view::{ThemeMode, ThemePalette};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sketch);
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+
+    let construction_seg = {
+        let (sk, _) = state
+            .active_sketch
+            .as_mut()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+        let line = sk.add_line([0.0, 0.0], [10.0, 0.0], false, false)?;
+        let _ell = sk.add_ellipse([20.0, 0.0], [24.0, 0.0], 2.0, false, false)?;
+        let _slot = sk.add_slot([0.0, 10.0], [8.0, 10.0], 1.5, false, false)?;
+        let _poly = sk.add_polygon([20.0, 12.0], 3.0, 6, 0.0, false, false)?;
+        let nc = NurbsCurve2d::from_cartesian_weights(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[[0.0, 20.0], [5.0, 25.0], [10.0, 20.0]],
+            &[1.0, 1.0, 1.0],
+        )
+        .map_err(|e| AppError::Render(e.to_string()))?;
+        let _nurbs = sk.add_nurbs(nc, false, false)?;
+
+        // Also include an overconstrained fixed+contradictory pair to exercise DOF colors.
+        let p0 = sk.add_point([30.0, 0.0], true, false)?;
+        let p1 = sk.add_point([35.0, 0.0], true, false)?;
+        sk.add_constraint(SketchConstraint::Distance(
+            PointHandle::Point(p0),
+            PointHandle::Point(p1),
+            12.0,
+        ))?;
+        let _ = sk.add_line([30.0, 0.0], [35.0, 0.0], false, false)?;
+        line
+    };
+
+    state.select_sketch_segment(construction_seg, false);
+    state.toggle_sketch_construction()?;
+    state.selected_sketch_segments.clear();
+    assert!(
+        state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+            .0
+            .get_segment(construction_seg)?
+            .is_construction
+    );
+
+    let lines = build_overlay_3d_lines(&ViewportSnapshot::from_state(&state));
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let construction_count = lines
+        .iter()
+        .filter(|l| l.color == palette.sketch_construction)
+        .count();
+    // Dashed construction segment splits into multiple sub-dashes.
+    assert!(
+        construction_count >= 2,
+        "expected dashed construction segments"
+    );
+    // Ellipse + Slot + Polygon + NURBS + overconstrained line yield > 60 3D overlay segments.
+    assert!(
+        lines.len() > 60,
+        "expected full curve discretization, got {}",
+        lines.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn sketch_inline_dim_edit_driven_toggle_and_constraint_glyph_delete() -> Result<(), AppError> {
+    use calibr::sketch::{PointHandle, SketchConstraint, SketchConstraintEntry};
+
+    // Verify backward-compatible deserialization of legacy SketchConstraintEntry JSON.
+    let legacy_json = r#"{"id":0,"constraint":{"Horizontal":0},"enabled":true}"#;
+    let legacy_entry: SketchConstraintEntry =
+        serde_json::from_str(legacy_json).map_err(|e| AppError::Render(e.to_string()))?;
+    assert!(!legacy_entry.driven);
+    assert!(legacy_entry.expr.is_none());
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sketch);
+    state.scene.camera.projection = ProjectionMode::Orthographic;
+    state.snap_view(StandardView::Top);
+    execute_toolbar_action(&mut state, "Line", CadIcon::Line)?;
+    let (p1, dim_cid, glyph_cid) = {
+        let (sk, _) = state
+            .active_sketch
+            .as_mut()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?;
+        let p0 = sk.add_point([0.0, 0.0], true, false)?;
+        let p1 = sk.add_point([10.0, 0.0], false, false)?;
+        let seg = sk.add_line([0.0, 0.0], [10.0, 0.0], false, false)?;
+        let dim_cid = sk.add_constraint(SketchConstraint::HorizontalDistance(
+            PointHandle::Point(p0),
+            PointHandle::Point(p1),
+            10.0,
+        ))?;
+        let glyph_cid = sk.add_constraint(SketchConstraint::Horizontal(seg))?;
+        (p1, dim_cid, glyph_cid)
+    };
+
+    // Click dimension callout on canvas -> opens inline dim edit popover.
+    let callouts = state.sketch_dim_callout_hits();
+    let (_, bounds, _) = callouts
+        .into_iter()
+        .find(|(cid, _, _)| *cid == dim_cid)
+        .ok_or_else(|| AppError::Render("missing dim callout hit".to_string()))?;
+    let cx = 0.5 * (bounds[0] + bounds[2]);
+    let cy = 0.5 * (bounds[1] + bounds[3]);
+    state.active_tool = None;
+    assert!(state.sketch_pointer_down(cx, cy));
+    assert_eq!(
+        state.sketch_dim_edit.as_ref().map(|d| d.constraint_id),
+        Some(dim_cid)
+    );
+
+    // Commit expression edit and check solved point + stored expr.
+    state.commit_sketch_dim_edit(dim_cid, "20 * 0.5 + 2", false)?;
+    assert!(state.sketch_dim_edit.is_none());
+    let sk_after = &state
+        .active_sketch
+        .as_ref()
+        .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+        .0;
+    assert!((sk_after.get_point(p1)?.xy[0] - 12.0).abs() < 1e-6);
+    assert_eq!(
+        sk_after.get_constraint(dim_cid)?.expr.as_deref(),
+        Some("20 * 0.5 + 2")
+    );
+
+    // Toggle driving <-> driven.
+    state.toggle_sketch_constraint_driven(dim_cid)?;
+    assert!(
+        state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+            .0
+            .get_constraint(dim_cid)?
+            .driven
+    );
+
+    // Click constraint glyph -> select it -> Delete removes it cleanly.
+    let glyphs = state.sketch_constraint_glyph_hits();
+    let (_, g_pos) = glyphs
+        .into_iter()
+        .find(|(cid, _)| *cid == glyph_cid)
+        .ok_or_else(|| AppError::Render("missing constraint glyph hit".to_string()))?;
+    assert!(state.sketch_pointer_down(g_pos[0], g_pos[1]));
+    assert_eq!(state.selected_sketch_constraint, Some(glyph_cid));
+    assert!(state.delete_selected_sketch_items());
+    assert!(state.selected_sketch_constraint.is_none());
+    assert!(
+        state
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| AppError::Render("missing active_sketch".to_string()))?
+            .0
+            .get_constraint(glyph_cid)
+            .is_err()
+    );
     Ok(())
 }

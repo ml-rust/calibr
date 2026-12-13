@@ -646,9 +646,18 @@ impl StudioState {
             || self.sidebar_drag_item.is_some();
 
         let _ = self.cancel_gizmo_drag();
+        if let Some(drag) = self.active_sketch_drag.take()
+            && let Some((ref mut sk, _)) = self.active_sketch
+        {
+            *sk = drag.initial_sketch;
+            self.refresh_sketch_dof();
+        }
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.selected_sketch_constraint = None;
+        self.hovered_sketch_constraint = None;
+        self.sketch_dim_edit = None;
         self.pending_sketch_plane_pick = false;
         self.active_sim_collector = None;
         self.command_palette = None;
@@ -917,6 +926,13 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.active_sketch_drag = None;
+        self.selected_sketch_segments.clear();
+        self.selected_sketch_constraint = None;
+        self.hovered_sketch_constraint = None;
+        self.sketch_dim_edit = None;
+        self.sketch_undo_stack.clear();
+        self.sketch_redo_stack.clear();
         self.isolated_body = None;
         self.isolated_instance = None;
         self.pre_isolation_visibility.clear();

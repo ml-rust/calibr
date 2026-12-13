@@ -54,8 +54,9 @@ pub(crate) use fea_solve::{
 };
 pub use palette::{default_palette_items, palette_items_for_profile};
 pub use part_types::{
-    ActiveGizmoDrag, ContextMenuState, DimHudState, DraftingCommand, ExplodeStepEntry,
-    MakerShapeKind, explode_axis_from_label, explode_axis_label,
+    ActiveGizmoDrag, ActiveSketchDrag, ContextMenuState, DimHudState, DraftingCommand,
+    ExplodeStepEntry, MakerShapeKind, SketchDimEditState, explode_axis_from_label,
+    explode_axis_label,
 };
 pub(crate) use sim_types::MassPropsCache;
 pub use sim_types::{
@@ -63,6 +64,7 @@ pub use sim_types::{
     SimLoadItem, SimLoadKind, SimMeshControlItem, SimSetupState, SimStudyKind, SimSupportItem,
     SimSupportKind, SimTargetRegion,
 };
+pub(crate) use sketch::{sketch_constraint_glyph_hits_parts, sketch_dim_callout_hits_parts};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;
 pub use tool_setup::{ToolSetupKind, ToolSetupState};

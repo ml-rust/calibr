@@ -45,6 +45,9 @@ pub struct UnitExprInputProps {
     /// Optional commit handler invoked on `onchange` or blur when dirty.
     #[props(default)]
     pub on_commit: Option<EventHandler<String>>,
+    /// Commits dirty draft text on `onblur` and `onchange` when `true` (default `true`).
+    #[props(default = true)]
+    pub commit_on_blur: bool,
 }
 
 /// Class A inset editable box (`.unit-expr-wrap` + `.field-input` + trailing `.unit-badge`).
@@ -110,7 +113,8 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                     onblur: move |_| {
                         is_focused.set(false);
                         state.write().text_input_focused = false;
-                        if let Some(val) = draft.write().take()
+                        if props.commit_on_blur
+                            && let Some(val) = draft.write().take()
                             && let Some(cb) = &on_commit
                         {
                             cb.call(val);
@@ -121,7 +125,7 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                     },
                     oninput: move |evt: FormEvent| {
                         let next_val = evt.value();
-                        if on_commit.is_some() {
+                        if props.commit_on_blur && on_commit.is_some() {
                             draft.set(Some(next_val.clone()));
                         }
                         if let Some(cb) = &on_input {
@@ -131,7 +135,9 @@ pub fn UnitExprInput(props: UnitExprInputProps) -> Element {
                     onchange: move |evt: FormEvent| {
                         let next_val = evt.value();
                         draft.set(None);
-                        if let Some(cb) = &on_commit {
+                        if props.commit_on_blur
+                            && let Some(cb) = &on_commit
+                        {
                             cb.call(next_val);
                         }
                     },

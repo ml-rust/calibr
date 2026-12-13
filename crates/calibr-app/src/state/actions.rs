@@ -210,8 +210,11 @@ fn parse_sketch_tool(raw: &str) -> Result<CadIcon, AppError> {
         "circle" => Ok(CadIcon::Circle),
         "arc" => Ok(CadIcon::Arc),
         "spline" => Ok(CadIcon::Spline),
+        "slot" => Ok(CadIcon::Slot),
+        "polygon" => Ok(CadIcon::Polygon),
+        "ellipse" => Ok(CadIcon::Ellipse),
         other => Err(AppError::Cli(format!(
-            "unknown sketch tool '{other}'; expected line, rect, circle, arc, or spline"
+            "unknown sketch tool '{other}'; expected line, rect, circle, arc, spline, slot, polygon, or ellipse"
         ))),
     }
 }

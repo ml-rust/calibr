@@ -27,6 +27,8 @@ pub enum ToolSetupKind {
     SketchTrim,
     /// 2D sketch extend confirmation.
     SketchExtend,
+    /// 2D sketch geometric constraint application.
+    SketchConstraint,
     /// Open NURBS loft surface creation.
     SurfaceLoft,
     /// Open NURBS sweep surface creation.
@@ -80,6 +82,7 @@ impl ToolSetupKind {
             Self::SketchOffset => "2D Offset",
             Self::SketchTrim => "2D Trim",
             Self::SketchExtend => "2D Extend",
+            Self::SketchConstraint => "Sketch Constraint",
             Self::SurfaceLoft => "Loft Surface",
             Self::SurfaceSweep => "Sweep Surface",
             Self::SurfaceBoundaryFill => "Boundary Fill",
@@ -289,6 +292,16 @@ impl ToolSetupState {
                 axis: String::new(),
                 error: None,
             },
+            ToolSetupKind::SketchConstraint => Self {
+                kind,
+                target_summary,
+                primary_value: String::new(),
+                secondary_value: String::new(),
+                tertiary_value: String::new(),
+                mode: "Horizontal".to_string(),
+                axis: String::new(),
+                error: None,
+            },
             ToolSetupKind::SketchTrim
             | ToolSetupKind::SketchExtend
             | ToolSetupKind::SurfaceLoft
@@ -347,6 +360,12 @@ impl StudioState {
             | ToolSetupKind::SketchTrim
             | ToolSetupKind::SketchExtend => {
                 format!("Active sketch: {sketch_segs} segments")
+            }
+            ToolSetupKind::SketchConstraint => {
+                format!(
+                    "Selected segments: {} ({sketch_segs} total)",
+                    self.selected_sketch_segments.len()
+                )
             }
             ToolSetupKind::SurfaceLoft
             | ToolSetupKind::SurfaceSweep
@@ -499,6 +518,9 @@ impl StudioState {
             }
             ToolSetupKind::SketchExtend => {
                 self.sketch_extend()?;
+            }
+            ToolSetupKind::SketchConstraint => {
+                let _ = self.apply_constraint_to_selected_segments(&setup.mode)?;
             }
             ToolSetupKind::SurfaceLoft => {
                 let _ = self.surface_loft()?;

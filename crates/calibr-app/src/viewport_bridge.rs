@@ -1,6 +1,7 @@
 //! Custom `dioxus-native` 3D CAD viewport bridge supporting zero-readback `wgpu` rendering
 //! and headless CPU compositing via `VelloCpuImageRenderer`.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -8,11 +9,14 @@ use anyrender::{AntiAliasing, Paint, PaintScene, RenderContext, ResourceId, Scen
 use anyrender_vello_gpu::wgpu;
 use blitz_dom::node::ComputedStyles;
 use calibr::model::LifecycleState;
-use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind};
+use calibr::sketch::{
+    ConflictKind, EntityDofStatus, IconCullConfig, Sketch2d, SketchConstraintId, SketchEntityRef,
+    SketchSegmentId, SketchSegmentKind, analyze_sketch,
+};
 use calibr::view::{
     CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive,
-    OverlayScene, RenderConfig, ThemeMode, WgpuViewportPipeline, gizmo_handles_to_overlay_lines,
-    render_scene,
+    OverlayScene, RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline,
+    gizmo_handles_to_overlay_lines, render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -21,7 +25,10 @@ use peniko::{Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageForm
 use wgpu_context::DeviceHandle;
 
 use crate::components::icons::CadIcon;
-use crate::state::{StudioState, WorkspaceMode, WorldCallout};
+use crate::state::{
+    StudioState, WorkspaceMode, WorldCallout, sketch_constraint_glyph_hits_parts,
+    sketch_dim_callout_hits_parts,
+};
 
 const DARK_CLEAR_RGBA_U8: [u8; 4] = [17, 20, 25, 255];
 const LIGHT_CLEAR_RGBA_U8: [u8; 4] = [243, 245, 248, 255];
@@ -85,6 +92,16 @@ pub struct ViewportSnapshot {
     pub sketch_hover_point: Option<[f64; 2]>,
     /// Accumulated freehand spline stroke samples `[u, v]` during live drag.
     pub sketch_scribble_points: Vec<[f64; 2]>,
+    /// Selected 2D sketch segment IDs for highlight.
+    pub selected_sketch_segments: BTreeSet<SketchSegmentId>,
+    /// Selected 2D sketch constraint ID for entity highlight.
+    pub selected_sketch_constraint: Option<SketchConstraintId>,
+    /// Hovered 2D sketch constraint ID for entity highlight.
+    pub hovered_sketch_constraint: Option<SketchConstraintId>,
+    /// Side count used for interactive Polygon preview.
+    pub sketch_polygon_sides: u32,
+    /// End radius used for interactive Slot preview.
+    pub sketch_slot_radius_mm: f64,
     /// Optional 3D measurement probes projected onto the viewport.
     pub active_measures: Vec<(MeasureResult, MeasurePrecision)>,
     /// Optional world-space direct-edit triad anchor.
@@ -201,6 +218,23 @@ impl ViewportSnapshot {
             } else {
                 state.sketch_scribble_points.clone()
             },
+            selected_sketch_segments: if in_drawing_workspace {
+                BTreeSet::new()
+            } else {
+                state.selected_sketch_segments.clone()
+            },
+            selected_sketch_constraint: if in_drawing_workspace {
+                None
+            } else {
+                state.selected_sketch_constraint
+            },
+            hovered_sketch_constraint: if in_drawing_workspace {
+                None
+            } else {
+                state.hovered_sketch_constraint
+            },
+            sketch_polygon_sides: state.sketch_polygon_sides,
+            sketch_slot_radius_mm: state.sketch_slot_radius_mm,
             active_measures,
             world_triad_anchor,
             world_callouts,
@@ -397,6 +431,9 @@ pub fn sync_bridge_live(
         }
         snap.sketch_hover_point = sk.sketch_hover_point;
         snap.sketch_scribble_points = sk.sketch_scribble_points;
+        if !snap.in_drawing_workspace {
+            snap.hovered_sketch_constraint = sk.hovered_sketch_constraint;
+        }
     }
     guard.latest = Arc::new(snap);
     guard.dirty = true;
@@ -465,6 +502,44 @@ pub(crate) fn build_overlay_scene(
         if scale_strokes {
             for prim in combined.primitives.iter_mut().skip(before) {
                 scale_prim(prim);
+            }
+        }
+        let palette = ThemePalette::for_mode(snap.theme);
+        for (cid_opt, hl_color) in [
+            (snap.hovered_sketch_constraint, palette.hover),
+            (snap.selected_sketch_constraint, palette.select),
+        ] {
+            if let Some(cid) = cid_opt {
+                if let Some((_, pos)) = sketch_constraint_glyph_hits_parts(
+                    sketch,
+                    icon_cfg,
+                    &snap.scene.camera,
+                    (vp_w, vp_h),
+                )
+                .into_iter()
+                .find(|(id, _)| *id == cid)
+                {
+                    combined.push(OverlayPrimitive::Circle {
+                        center: [pos[0] as f32, pos[1] as f32],
+                        radius: 11.0 * scale,
+                        color: hl_color,
+                        width: 1.8 * scale,
+                        filled: false,
+                    });
+                } else if let Some((_, [x0, y0, x1, y1], _)) =
+                    sketch_dim_callout_hits_parts(sketch, &snap.scene.camera, (vp_w, vp_h))
+                        .into_iter()
+                        .find(|(id, _, _)| *id == cid)
+                {
+                    let (rx0, ry0, rx1, ry1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+                    combined.push(OverlayPrimitive::Polyline {
+                        points: vec![[rx0, ry0], [rx1, ry0], [rx1, ry1], [rx0, ry1]],
+                        closed: true,
+                        color: hl_color,
+                        width: 1.5 * scale,
+                        dashed: false,
+                    });
+                }
             }
         }
     }
@@ -724,6 +799,67 @@ fn push_sketch_arc_3d_lines(
     }
 }
 
+fn push_sketch_polyline_3d_lines(
+    lines: &mut Vec<GpuOverlayLine3d>,
+    plane: &calibr::sketch::SketchPlane,
+    pts: &[[f64; 2]],
+    closed: bool,
+    dashed: bool,
+    color: [f32; 4],
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let edge_count = if closed { pts.len() } else { pts.len() - 1 };
+    if !dashed {
+        for i in 0..edge_count {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            lines.push(GpuOverlayLine3d {
+                start: plane.lift_point(a),
+                end: plane.lift_point(b),
+                color,
+            });
+        }
+        return;
+    }
+    const DASH_LEN: f64 = 1.6;
+    const GAP_LEN: f64 = 1.0;
+    const PERIOD: f64 = DASH_LEN + GAP_LEN;
+    let mut accum = 0.0_f64;
+    for i in 0..edge_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let seg_len = dx.hypot(dy);
+        if seg_len <= 1e-9 {
+            continue;
+        }
+        let mut s = 0.0_f64;
+        while s < seg_len - 1e-9 {
+            let phase = (accum + s).rem_euclid(PERIOD);
+            if phase < DASH_LEN {
+                let take = (DASH_LEN - phase).min(seg_len - s);
+                let t0 = s / seg_len;
+                let t1 = (s + take) / seg_len;
+                let p0 = [a[0] + t0 * dx, a[1] + t0 * dy];
+                let p1 = [a[0] + t1 * dx, a[1] + t1 * dy];
+                lines.push(GpuOverlayLine3d {
+                    start: plane.lift_point(p0),
+                    end: plane.lift_point(p1),
+                    color,
+                });
+                s += take;
+            } else {
+                let skip = (PERIOD - phase).min(seg_len - s);
+                s += skip.max(1e-6);
+            }
+        }
+        accum += seg_len;
+    }
+}
+
 /// Builds 3D world-space sketch tool hover crosshair and rubber-band preview line segments.
 pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayLine3d> {
     let mut lines = Vec::new();
@@ -735,7 +871,14 @@ pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuO
     };
     if !matches!(
         tool,
-        CadIcon::Line | CadIcon::Rectangle | CadIcon::Circle | CadIcon::Arc | CadIcon::Spline
+        CadIcon::Line
+            | CadIcon::Rectangle
+            | CadIcon::Circle
+            | CadIcon::Arc
+            | CadIcon::Spline
+            | CadIcon::Slot
+            | CadIcon::Polygon
+            | CadIcon::Ellipse
     ) {
         return lines;
     }
@@ -833,6 +976,68 @@ pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuO
                     );
                 }
             }
+            CadIcon::Slot => {
+                let r = snap.sketch_slot_radius_mm.max(0.5);
+                if let Ok((pts, closed)) = (SketchSegmentKind::Slot {
+                    center_a: anchor,
+                    center_b: hover,
+                    radius: r,
+                })
+                .sample_polyline(24)
+                {
+                    push_sketch_polyline_3d_lines(
+                        &mut lines,
+                        &sketch.plane,
+                        &pts,
+                        closed,
+                        false,
+                        preview_col,
+                    );
+                }
+            }
+            CadIcon::Polygon => {
+                let dx = hover[0] - anchor[0];
+                let dy = hover[1] - anchor[1];
+                let radius = dx.hypot(dy);
+                if radius > 1e-6 {
+                    let kind = SketchSegmentKind::Polygon {
+                        center: anchor,
+                        radius,
+                        sides: snap.sketch_polygon_sides.max(3),
+                        rotation: dy.atan2(dx),
+                    };
+                    if let Ok((pts, closed)) = kind.sample_polyline(16) {
+                        push_sketch_polyline_3d_lines(
+                            &mut lines,
+                            &sketch.plane,
+                            &pts,
+                            closed,
+                            false,
+                            preview_col,
+                        );
+                    }
+                }
+            }
+            CadIcon::Ellipse => {
+                let radius = (hover[0] - anchor[0]).hypot(hover[1] - anchor[1]);
+                if radius > 1e-6 {
+                    let kind = SketchSegmentKind::Ellipse {
+                        center: anchor,
+                        major_end: hover,
+                        minor_radius: (radius * 0.5).max(0.5),
+                    };
+                    if let Ok((pts, closed)) = kind.sample_polyline(32) {
+                        push_sketch_polyline_3d_lines(
+                            &mut lines,
+                            &sketch.plane,
+                            &pts,
+                            closed,
+                            false,
+                            preview_col,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -894,49 +1099,65 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
     }
 
     if let Some((ref sketch, _)) = snap.active_sketch {
-        let sk_col = match snap.theme {
-            ThemeMode::Light => [3.0 / 255.0, 105.0 / 255.0, 161.0 / 255.0, 1.0],
-            ThemeMode::Dark => [0.24, 0.68, 1.0, 1.0],
-        };
-        for seg in sketch.segments.values() {
-            match seg.kind {
-                SketchSegmentKind::Line { start, end } => {
-                    lines.push(GpuOverlayLine3d {
-                        start: sketch.plane.lift_point(start),
-                        end: sketch.plane.lift_point(end),
-                        color: sk_col,
-                    });
+        let palette = ThemePalette::for_mode(snap.theme);
+        let diag = analyze_sketch(sketch, 1e-9).ok();
+        let selected_con = snap
+            .selected_sketch_constraint
+            .and_then(|cid| sketch.constraints.get(&cid));
+        let hovered_con = snap
+            .hovered_sketch_constraint
+            .and_then(|cid| sketch.constraints.get(&cid));
+        for (&sid, seg) in &sketch.segments {
+            let is_broken = sketch
+                .projected_edges
+                .get(&sid)
+                .is_some_and(|proj| proj.is_broken);
+            let er = SketchEntityRef::Segment(sid);
+            let is_selected = snap.selected_sketch_segments.contains(&sid)
+                || selected_con.is_some_and(|c| c.constraint.references_entity(er));
+            let is_hovered = hovered_con.is_some_and(|c| c.constraint.references_entity(er));
+            let color = if is_broken {
+                palette.sketch_broken
+            } else if is_selected {
+                palette.select
+            } else if is_hovered {
+                palette.hover
+            } else if seg.is_construction {
+                palette.sketch_construction
+            } else {
+                match diag
+                    .as_ref()
+                    .and_then(|d| d.entity_status.get(&er).copied())
+                {
+                    Some(EntityDofStatus::FullyConstrained) => palette.sketch_full,
+                    Some(EntityDofStatus::OverConstrained) => {
+                        let is_inconsistent = diag.as_ref().is_some_and(|d| {
+                            d.conflicts.iter().any(|c_diag| {
+                                c_diag.kind == ConflictKind::Inconsistent
+                                    && sketch
+                                        .constraints
+                                        .get(&c_diag.id)
+                                        .is_some_and(|entry| entry.constraint.references_entity(er))
+                            })
+                        });
+                        if is_inconsistent {
+                            palette.sketch_inconsistent
+                        } else {
+                            palette.sketch_redundant
+                        }
+                    }
+                    Some(EntityDofStatus::UnderConstrained) | None => palette.sketch_under,
                 }
-                SketchSegmentKind::Circle { center, radius } => {
-                    push_sketch_arc_3d_lines(
-                        &mut lines,
-                        &sketch.plane,
-                        center,
-                        radius,
-                        0.0,
-                        std::f64::consts::TAU,
-                        32,
-                        sk_col,
-                    );
-                }
-                SketchSegmentKind::Arc {
-                    center,
-                    radius,
-                    start_angle,
-                    sweep,
-                } => {
-                    push_sketch_arc_3d_lines(
-                        &mut lines,
-                        &sketch.plane,
-                        center,
-                        radius,
-                        start_angle,
-                        sweep,
-                        16,
-                        sk_col,
-                    );
-                }
-                _ => {}
+            };
+            if let Ok((pts, closed)) = seg.kind.sample_polyline(32) {
+                push_sketch_polyline_3d_lines(
+                    &mut lines,
+                    &sketch.plane,
+                    &pts,
+                    closed,
+                    seg.is_construction,
+                    color,
+                );
             }
         }
     }
@@ -1737,6 +1958,73 @@ mod tests {
         assert!(
             body_specs[0].fill_color[3] < empty_specs[0].fill_color[3],
             "expected lower datum fill alpha when bodies exist"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn build_overlay_3d_lines_distinguishes_redundant_from_inconsistent_conflicts()
+    -> Result<(), calibr::sketch::SketchError> {
+        use calibr::sketch::{PointHandle, SketchConstraint, SketchPlane};
+
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+
+        // Redundant case: segment coincident to two fixed horizontal points + Horizontal constraint (0 residual).
+        let mut red_state = StudioState::blank();
+        let mut red_sketch = Sketch2d::new(SketchPlane::xy());
+        let p0 = red_sketch.add_point([0.0, 0.0], true, false)?;
+        let p1 = red_sketch.add_point([10.0, 0.0], true, false)?;
+        let seg_red = red_sketch.add_line([0.0, 0.0], [10.0, 0.0], false, false)?;
+        red_sketch.add_constraint(SketchConstraint::Coincident(
+            PointHandle::Point(p0),
+            PointHandle::SegmentStart(seg_red),
+        ))?;
+        red_sketch.add_constraint(SketchConstraint::Coincident(
+            PointHandle::Point(p1),
+            PointHandle::SegmentEnd(seg_red),
+        ))?;
+        red_sketch.add_constraint(SketchConstraint::Horizontal(seg_red))?;
+        red_state.active_sketch = Some((red_sketch, IconCullConfig::default()));
+        let red_lines = build_overlay_3d_lines(&ViewportSnapshot::from_state(&red_state));
+        assert!(
+            red_lines
+                .iter()
+                .any(|l| l.color == palette.sketch_redundant),
+            "expected redundant segment to use palette.sketch_redundant"
+        );
+        assert!(
+            !red_lines
+                .iter()
+                .any(|l| l.color == palette.sketch_inconsistent),
+            "redundant-only sketch must not use palette.sketch_inconsistent"
+        );
+
+        // Inconsistent case: same fixed endpoints with conflicting Distance constraint.
+        let mut inc_state = StudioState::blank();
+        let mut inc_sketch = Sketch2d::new(SketchPlane::xy());
+        let ip0 = inc_sketch.add_point([0.0, 0.0], true, false)?;
+        let ip1 = inc_sketch.add_point([10.0, 0.0], true, false)?;
+        let seg_inc = inc_sketch.add_line([0.0, 0.0], [10.0, 0.0], false, false)?;
+        inc_sketch.add_constraint(SketchConstraint::Coincident(
+            PointHandle::Point(ip0),
+            PointHandle::SegmentStart(seg_inc),
+        ))?;
+        inc_sketch.add_constraint(SketchConstraint::Coincident(
+            PointHandle::Point(ip1),
+            PointHandle::SegmentEnd(seg_inc),
+        ))?;
+        inc_sketch.add_constraint(SketchConstraint::Distance(
+            PointHandle::SegmentStart(seg_inc),
+            PointHandle::SegmentEnd(seg_inc),
+            5.0,
+        ))?;
+        inc_state.active_sketch = Some((inc_sketch, IconCullConfig::default()));
+        let inc_lines = build_overlay_3d_lines(&ViewportSnapshot::from_state(&inc_state));
+        assert!(
+            inc_lines
+                .iter()
+                .any(|l| l.color == palette.sketch_inconsistent),
+            "expected inconsistent segment to use palette.sketch_inconsistent"
         );
         Ok(())
     }

@@ -56,6 +56,16 @@ pub enum CadIcon {
     Rectangle,
     /// Smooth 2D NURBS spline curve with handles.
     Spline,
+    /// Straight obround 2D slot profile.
+    Slot,
+    /// Regular N-sided 2D polygon profile.
+    Polygon,
+    /// Closed 2D ellipse curve.
+    Ellipse,
+    /// Toggle reference/construction geometry on sketch segments.
+    Construction,
+    /// Project 3D B-Rep edge onto active sketch plane.
+    ConvertEntities,
     /// Trim curve or segment at intersection.
     Trim,
     /// Extend open segment to nearest boundary.
@@ -117,8 +127,8 @@ pub enum CadIcon {
 }
 
 impl CadIcon {
-    /// All 54 vector CAD icons in deterministic display order.
-    pub const ALL: [Self; 54] = [
+    /// All 59 vector CAD icons in deterministic display order.
+    pub const ALL: [Self; 59] = [
         Self::Part,
         Self::Sketch,
         Self::Assembly,
@@ -144,6 +154,11 @@ impl CadIcon {
         Self::Circle,
         Self::Rectangle,
         Self::Spline,
+        Self::Slot,
+        Self::Polygon,
+        Self::Ellipse,
+        Self::Construction,
+        Self::ConvertEntities,
         Self::Trim,
         Self::Extend,
         Self::Offset2d,
@@ -204,6 +219,11 @@ impl CadIcon {
             Self::Circle => "Circle",
             Self::Rectangle => "Rectangle",
             Self::Spline => "Spline",
+            Self::Slot => "Slot",
+            Self::Polygon => "Polygon",
+            Self::Ellipse => "Ellipse",
+            Self::Construction => "Construction",
+            Self::ConvertEntities => "Convert Entities",
             Self::Trim => "Trim",
             Self::Extend => "Extend",
             Self::Offset2d => "Offset",
@@ -250,6 +270,7 @@ impl CadIcon {
             Self::Arc => "A",
             Self::Circle => "O",
             Self::Rectangle => "G",
+            Self::Construction => "Q",
             Self::Trim => "T",
             Self::Measure => "M",
             Self::Section => "X",
@@ -281,6 +302,15 @@ impl CadIcon {
             Self::Zen => "Collapse chrome docks for maximum 3D viewport focus.",
             Self::Mention => "Reference this item in the Assistant chat.",
             Self::Rollback => "Roll back feature history to this feature.",
+            Self::Slot => "Sketch a straight obround slot with semicircular ends.",
+            Self::Polygon => "Sketch a regular N-sided polygon.",
+            Self::Ellipse => "Sketch a closed 2D ellipse from center and major axis.",
+            Self::Construction => {
+                "Toggle construction (reference) mode on selected sketch segments."
+            }
+            Self::ConvertEntities => {
+                "Project a 3D B-Rep edge associatively onto the active sketch plane."
+            }
             _ => "Calibr Studio parametric CAD command.",
         }
     }
@@ -470,6 +500,29 @@ pub fn CadIconSvg(icon: CadIcon, #[props(default = 16)] size: u32) -> Element {
                     circle { cx: "3", cy: "14", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
                     circle { cx: "9", cy: "9", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
                     circle { cx: "15", cy: "4", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                },
+                CadIcon::Slot => rsx! {
+                    rect { x: "2.5", y: "5.5", width: "13", height: "7", rx: "3.5" }
+                    circle { cx: "6", cy: "9", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "12", cy: "9", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                },
+                CadIcon::Polygon => rsx! {
+                    polygon { points: "9,2.5 14.6,5.8 14.6,12.2 9,15.5 3.4,12.2 3.4,5.8" }
+                    circle { cx: "9", cy: "9", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                },
+                CadIcon::Ellipse => rsx! {
+                    ellipse { cx: "9", cy: "9", rx: "6.5", ry: "4" }
+                    circle { cx: "9", cy: "9", r: "1.2", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                },
+                CadIcon::Construction => rsx! {
+                    line { x1: "3", y1: "14", x2: "15", y2: "4", stroke_dasharray: "2.5 2.5" }
+                    circle { cx: "3", cy: "14", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                    circle { cx: "15", cy: "4", r: "1.3", class: "svg-accent", fill: "currentColor", stroke: "none" }
+                },
+                CadIcon::ConvertEntities => rsx! {
+                    polygon { points: "3,4 11,4 11,11 3,11", stroke_dasharray: "2 1.5" }
+                    line { x1: "11", y1: "11", x2: "15.5", y2: "15.5", class: "svg-accent", stroke: "currentColor" }
+                    polyline { points: "12,15.5 15.5,15.5 15.5,12", class: "svg-accent", stroke: "currentColor" }
                 },
                 CadIcon::Trim => rsx! {
                     line { x1: "3", y1: "14", x2: "14", y2: "3" }

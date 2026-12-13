@@ -306,6 +306,9 @@ pub fn Viewport() -> Element {
         pending_sketch_plane_pick,
         sketch_plane_offset_mm,
         sketch_live_dims,
+        sketch_dim_edit,
+        selected_sketch_constraint_info,
+        viewport_bounds,
         material_library_modal,
         sim_material_id,
     ) = {
@@ -340,10 +343,21 @@ pub fn Viewport() -> Element {
             }
             _ => None,
         };
+        let sel_con_info = app
+            .selected_sketch_constraint
+            .filter(|_| app.sketch_dim_edit.is_none())
+            .and_then(|cid| {
+                let (sk, _) = app.active_sketch.as_ref()?;
+                let entry = sk.constraints.get(&cid)?;
+                Some((cid, format!("{:?}", entry.constraint)))
+            });
         (
             app.pending_sketch_plane_pick,
             app.sketch_plane_offset_mm,
             live_dims,
+            app.sketch_dim_edit.clone(),
+            sel_con_info,
+            app.viewport_size,
             app.material_library_modal.clone(),
             app.sim_setup.material_id.clone(),
         )
@@ -784,6 +798,158 @@ pub fn Viewport() -> Element {
                         None => "left: 50%; top: 14px; transform: translateX(-50%);".to_owned(),
                     },
                     "{dims_label}"
+                }
+            }
+
+            // Inline Sketch Dimension Callout Editor (`sketch.dim_edit`)
+            if !zen_mode && let Some(ref edit) = sketch_dim_edit {
+                {
+                    let cid = edit.constraint_id;
+                    let max_x = f64::from(viewport_bounds.0.saturating_sub(260)).max(16.0);
+                    let max_y = f64::from(viewport_bounds.1.saturating_sub(110)).max(48.0);
+                    let px_x = (edit.screen_pos[0] + 10.0).clamp(16.0, max_x);
+                    let px_y = (edit.screen_pos[1] + 10.0).clamp(48.0, max_y);
+                    let is_driven = edit.driven;
+                    let expr_for_apply = edit.expr_text.clone();
+                    let expr_for_key = edit.expr_text.clone();
+                    rsx! {
+                        div {
+                            id: "sketch.dim_edit.popover",
+                            class: "sketch-dim-edit-popover",
+                            style: format!("left: {px_x:.0}px; top: {px_y:.0}px;"),
+                            onmousedown: move |evt| evt.stop_propagation(),
+                            UnitExprInput {
+                                id: Some("sketch.dim_edit".to_owned()),
+                                label: format!("Dim #{}", cid.0),
+                                value: edit.expr_text.clone(),
+                                unit: edit.unit.clone(),
+                                focused: true,
+                                commit_on_blur: false,
+                                on_input: move |raw: String| {
+                                    let mut app = state.write();
+                                    if let Some(ref mut d) = app.sketch_dim_edit {
+                                        d.expr_text = raw;
+                                        d.error = None;
+                                    }
+                                },
+                                on_commit: move |raw: String| {
+                                    let mut app = state.write();
+                                    let driven_flag = app
+                                        .sketch_dim_edit
+                                        .as_ref()
+                                        .map_or(is_driven, |d| d.driven);
+                                    if let Err(err) =
+                                        app.commit_sketch_dim_edit(cid, &raw, driven_flag)
+                                    {
+                                        app.toast = Some((true, format!("{err}")));
+                                    }
+                                    app.text_input_focused = false;
+                                    sync_bridge(&bridge.read(), &app);
+                                },
+                                on_key_down: move |evt: KeyboardEvent| {
+                                    match evt.key() {
+                                        KbKey::Named(KbNamedKey::Enter) => {
+                                            evt.prevent_default();
+                                            let mut app = state.write();
+                                            let (raw, driven_flag) = app
+                                                .sketch_dim_edit
+                                                .as_ref()
+                                                .map_or((expr_for_key.clone(), is_driven), |d| {
+                                                    (d.expr_text.clone(), d.driven)
+                                                });
+                                            if let Err(err) =
+                                                app.commit_sketch_dim_edit(cid, &raw, driven_flag)
+                                            {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            app.text_input_focused = false;
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                        KbKey::Named(KbNamedKey::Escape) => {
+                                            evt.prevent_default();
+                                            let mut app = state.write();
+                                            app.sketch_dim_edit = None;
+                                            app.text_input_focused = false;
+                                            app.bump_sketch_revision();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                        _ => {}
+                                    }
+                                },
+                            }
+                            div { class: "sketch-dim-edit-actions",
+                                button {
+                                    id: "sketch.dim_edit.driven",
+                                    class: if is_driven { "chip-btn active" } else { "chip-btn" },
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.toggle_sketch_constraint_driven(cid) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    if is_driven { "Driven" } else { "Driving" }
+                                }
+                                button {
+                                    id: "sketch.dim_edit.apply",
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        let (raw, driven_flag) = app
+                                            .sketch_dim_edit
+                                            .as_ref()
+                                            .map_or((expr_for_apply.clone(), is_driven), |d| {
+                                                (d.expr_text.clone(), d.driven)
+                                            });
+                                        if let Err(err) =
+                                            app.commit_sketch_dim_edit(cid, &raw, driven_flag)
+                                        {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        app.text_input_focused = false;
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Apply"
+                                }
+                                button {
+                                    id: "sketch.dim_edit.cancel",
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.sketch_dim_edit = None;
+                                        app.text_input_focused = false;
+                                        app.bump_sketch_revision();
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Cancel"
+                                }
+                            }
+                            if let Some(ref err) = edit.error {
+                                div { class: "inspector-error", "{err}" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Selected Sketch Constraint Pill with Delete action
+            if !zen_mode && let Some((cid, ref con_summary)) = selected_sketch_constraint_info {
+                div {
+                    id: "sketch.constraint_pill",
+                    class: "sketch-constraint-pill mono",
+                    onmousedown: move |evt| evt.stop_propagation(),
+                    span { "Constraint #{cid.0}: {con_summary}" }
+                    button {
+                        id: "sketch.constraint_delete",
+                        class: "secondary-btn",
+                        onclick: move |_| {
+                            let mut app = state.write();
+                            if app.delete_selected_sketch_items() {
+                                sync_bridge(&bridge.read(), &app);
+                            }
+                        },
+                        "Delete"
+                    }
                 }
             }
 

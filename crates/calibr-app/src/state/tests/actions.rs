@@ -2458,3 +2458,61 @@ fn sim_add_support_add_load_axp_dispatch_and_state_uri_sim_study()
     assert_eq!(updated_val["loads"].as_array().map(Vec::len), Some(1));
     Ok(())
 }
+
+#[test]
+fn sketch_shapes_and_modify_tools_dispatch_via_tool_invoke_and_enter_tool() -> Result<(), AppError>
+{
+    let mut state = StudioState::blank();
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "sketch".to_owned(),
+    })?;
+    state.sketch_start_with_offset(Some("xy"), Some(0.0), None)?;
+
+    for (label, expected_icon) in [
+        ("Slot", crate::components::icons::CadIcon::Slot),
+        ("Polygon", crate::components::icons::CadIcon::Polygon),
+        ("Ellipse", crate::components::icons::CadIcon::Ellipse),
+    ] {
+        let res = state.dispatch_action(&StudioAction::ToolInvoke {
+            label: label.to_owned(),
+        })?;
+        assert!(res.ok, "ToolInvoke '{label}' failed: {}", res.summary);
+        assert_eq!(
+            state.active_tool,
+            Some(expected_icon),
+            "ToolInvoke '{label}' did not activate {expected_icon:?}"
+        );
+    }
+
+    for (label, expected_kind) in [
+        ("Trim", crate::state::ToolSetupKind::SketchTrim),
+        ("Extend", crate::state::ToolSetupKind::SketchExtend),
+        ("Offset", crate::state::ToolSetupKind::SketchOffset),
+        ("Fillet", crate::state::ToolSetupKind::SketchFillet),
+    ] {
+        let res = state.dispatch_action(&StudioAction::ToolInvoke {
+            label: label.to_owned(),
+        })?;
+        assert!(res.ok, "ToolInvoke '{label}' failed: {}", res.summary);
+        assert!(
+            matches!(
+                &state.inspector,
+                crate::state::InspectorPanel::ToolSetup(setup) if setup.kind == expected_kind
+            ),
+            "ToolInvoke '{label}' did not open {expected_kind:?}"
+        );
+    }
+
+    for (raw, expected_icon) in [
+        ("slot", crate::components::icons::CadIcon::Slot),
+        ("polygon", crate::components::icons::CadIcon::Polygon),
+        ("ellipse", crate::components::icons::CadIcon::Ellipse),
+    ] {
+        let res = state.dispatch_action(&StudioAction::SketchEnterTool {
+            tool: raw.to_owned(),
+        })?;
+        assert!(res.ok, "SketchEnterTool '{raw}' failed: {}", res.summary);
+        assert_eq!(state.active_tool, Some(expected_icon));
+    }
+    Ok(())
+}

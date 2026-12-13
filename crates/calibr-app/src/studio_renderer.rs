@@ -910,6 +910,34 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     } else {
         dom_h.update(&[0]);
     }
+    dom_h.update(&[u8::from(state.sketch_construction_mode)]);
+    dom_h.update(
+        &state
+            .selected_sketch_constraint
+            .map_or(u64::MAX, |id| u64::from(id.0))
+            .to_le_bytes(),
+    );
+    dom_h.update(
+        &state
+            .hovered_sketch_constraint
+            .map_or(u64::MAX, |id| u64::from(id.0))
+            .to_le_bytes(),
+    );
+    if let Some(ref edit) = state.sketch_dim_edit {
+        dom_h.update(&[1, u8::from(edit.driven)]);
+        dom_h.update(&edit.constraint_id.0.to_le_bytes());
+        hash_str(&mut dom_h, &edit.expr_text);
+        hash_str(&mut dom_h, &edit.unit);
+        hash_f64_slice(&mut dom_h, &edit.screen_pos);
+        if let Some(ref err) = edit.error {
+            dom_h.update(&[1]);
+            hash_str(&mut dom_h, err);
+        } else {
+            dom_h.update(&[0]);
+        }
+    } else {
+        dom_h.update(&[0]);
+    }
     let dom_digest = *dom_h.finalize().as_bytes();
 
     // Base (viewport + DOM) digest extends `dom_digest` with viewport-only camera/scene/overlay fields.
@@ -2692,6 +2720,287 @@ mod tests {
         assert!(
             renderer.element_rect_physical("sim.load_set").is_some(),
             "sim.load_set collector must remain visible for CircularPatch host face"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sketch_ui_state_invalidates_dom_h_and_dim_edit_blur_preserves_cancel_and_driven()
+    -> Result<(), String> {
+        use blitz_dom::Document as _;
+        use blitz_traits::events::{
+            BlitzKeyEvent, BlitzPointerEvent, BlitzPointerId, KeyState, MouseEventButton,
+            MouseEventButtons, Point, PointerCoords, PointerDetails, UiEvent,
+        };
+        use calibr::sketch::{PointHandle, Sketch2d, SketchConstraint, SketchPlane};
+        use calibr::view::{ProjectionMode, StandardView};
+        use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
+            Code, Key, Location, Modifiers, NamedKey,
+        };
+
+        let collect_text_by_id = |renderer: &PersistentStudioRenderer, id: &str| -> String {
+            let inner = renderer.doc.inner.borrow();
+            let Some(root_id) = inner.get_element_by_id(id) else {
+                return String::new();
+            };
+            let mut text = String::new();
+            let mut stack = vec![root_id];
+            while let Some(nid) = stack.pop() {
+                if let Some(node) = inner.get_node(nid) {
+                    if let Some(t) = node.text_data() {
+                        text.push_str(&t.content);
+                    }
+                    for &child in node.children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
+            text
+        };
+
+        let make_pointer = |x: f32, y: f32, buttons: MouseEventButtons| BlitzPointerEvent {
+            id: BlitzPointerId::mouse(),
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
+            button: MouseEventButton::Main,
+            buttons,
+            mods: Modifiers::empty(),
+            details: PointerDetails::default(),
+            element: Point { x, y },
+            active_pointers: Default::default(),
+        };
+
+        let click_id = |renderer: &mut PersistentStudioRenderer, id: &str| -> Result<(), String> {
+            let rect = renderer
+                .element_rect_logical(id)
+                .ok_or_else(|| format!("missing element '{id}'"))?;
+            let cx = rect[0] + rect[2] * 0.5;
+            let cy = rect[1] + rect[3] * 0.5;
+            renderer
+                .doc
+                .handle_ui_event(UiEvent::PointerDown(make_pointer(
+                    cx,
+                    cy,
+                    MouseEventButtons::Primary,
+                )));
+            renderer
+                .doc
+                .handle_ui_event(UiEvent::PointerUp(make_pointer(
+                    cx,
+                    cy,
+                    MouseEventButtons::None,
+                )));
+            let _ = renderer.doc.poll(None);
+            renderer.doc.resolve_and_settle(0.0, None);
+            Ok(())
+        };
+
+        let mut state = StudioState::blank();
+        state.set_workspace(WorkspaceMode::Sketch);
+        state.scene.camera.projection = ProjectionMode::Orthographic;
+        state.snap_view(StandardView::Top);
+        let mut sk = Sketch2d::new(SketchPlane::xy());
+        let p0 = sk
+            .add_point([0.0, 0.0], true, false)
+            .map_err(|e| e.to_string())?;
+        let p1 = sk
+            .add_point([10.0, 0.0], false, false)
+            .map_err(|e| e.to_string())?;
+        let seg = sk
+            .add_line([0.0, 0.0], [10.0, 0.0], false, false)
+            .map_err(|e| e.to_string())?;
+        let dim_cid = sk
+            .add_constraint(SketchConstraint::HorizontalDistance(
+                PointHandle::Point(p0),
+                PointHandle::Point(p1),
+                10.0,
+            ))
+            .map_err(|e| e.to_string())?;
+        let glyph_cid = sk
+            .add_constraint(SketchConstraint::Horizontal(seg))
+            .map_err(|e| e.to_string())?;
+        state.active_sketch = Some((sk, Default::default()));
+        state.pending_sketch_plane_pick = false;
+        state.bump_sketch_revision();
+
+        let vp = compute_layout(&state, 1280, 800).viewport_rect;
+        let mut prev_dom_h = state_render_digests(&state, vp).0;
+
+        state.sketch_construction_mode = true;
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "sketch_construction_mode must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        state.hovered_sketch_constraint = Some(glyph_cid);
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "hovered_sketch_constraint must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        state.selected_sketch_constraint = Some(glyph_cid);
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "selected_sketch_constraint must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        assert!(state.open_sketch_dim_edit(dim_cid, [240.0, 200.0]));
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "opening sketch_dim_edit must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        if let Some(ref mut edit) = state.sketch_dim_edit {
+            edit.expr_text = "25.0".to_owned();
+        }
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "sketch_dim_edit.expr_text change must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        if let Some(ref mut edit) = state.sketch_dim_edit {
+            edit.driven = true;
+        }
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "sketch_dim_edit.driven change must invalidate dom_h"
+        );
+        prev_dom_h = dom_h;
+
+        if let Some(ref mut edit) = state.sketch_dim_edit {
+            edit.error = Some("bad expr".to_owned());
+        }
+        let dom_h = state_render_digests(&state, vp).0;
+        assert_ne!(
+            prev_dom_h, dom_h,
+            "sketch_dim_edit.error change must invalidate dom_h"
+        );
+
+        // Verify #sketch.constraint_pill renders when a constraint is selected and dim_edit is closed.
+        state.sketch_dim_edit = None;
+        let pill_renderer = PersistentStudioRenderer::new(&state, 1280, 800, 1.0)?;
+        assert!(
+            pill_renderer
+                .element_rect_physical("sketch.constraint_pill")
+                .is_some()
+        );
+
+        // Reset edit to driving "10.00" and verify DOM popover blur/Driven/Cancel behavior.
+        assert!(state.open_sketch_dim_edit(dim_cid, [240.0, 200.0]));
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 800, 1.0)?;
+        assert!(
+            renderer
+                .element_rect_physical("sketch.dim_edit.popover")
+                .is_some()
+        );
+        assert_eq!(
+            collect_text_by_id(&renderer, "sketch.dim_edit.driven"),
+            "Driving"
+        );
+
+        // Focus input, type a draft value ("42"), then click Driven:
+        // blur MUST NOT prematurely commit "42" or close the popover, and Driven must persist.
+        click_id(&mut renderer, "sketch.dim_edit")
+            .map_err(|e| format!("initial focus click: {e}"))?;
+        for ch in ["4", "2"] {
+            renderer
+                .doc
+                .handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+                    key: Key::Character(ch.into()),
+                    code: Code::Digit4,
+                    modifiers: Modifiers::empty(),
+                    location: Location::Standard,
+                    is_auto_repeating: false,
+                    is_composing: false,
+                    state: KeyState::Pressed,
+                    text: Some(ch.into()),
+                }));
+        }
+        let _ = renderer.doc.poll(None);
+        renderer.doc.resolve_and_settle(0.0, None);
+
+        click_id(&mut renderer, "sketch.dim_edit.driven")
+            .map_err(|e| format!("driven click: {e}"))?;
+        assert!(
+            renderer
+                .element_rect_physical("sketch.dim_edit.popover")
+                .is_some(),
+            "clicking Driven must blur input without closing #sketch.dim_edit.popover"
+        );
+        assert_eq!(
+            collect_text_by_id(&renderer, "sketch.dim_edit.driven"),
+            "Driven",
+            "Driven toggle must persist in DOM"
+        );
+
+        // Clicking Cancel closes popover cleanly without committing draft expression.
+        click_id(&mut renderer, "sketch.dim_edit.cancel")
+            .map_err(|e| format!("cancel click: {e}"))?;
+        assert!(
+            renderer
+                .element_rect_physical("sketch.dim_edit.popover")
+                .is_none(),
+            "clicking Cancel must close #sketch.dim_edit.popover"
+        );
+        let bridge_snap = renderer
+            .bridge
+            .lock()
+            .map_err(|e| e.to_string())?
+            .latest
+            .clone();
+        let (sk_after, _) = bridge_snap
+            .active_sketch
+            .as_ref()
+            .ok_or_else(|| "missing active_sketch on bridge".to_owned())?;
+        assert!(
+            (sk_after.get_point(p1).map_err(|e| e.to_string())?.xy[0] - 10.0).abs() < 1e-6,
+            "Cancel must preserve original constraint value (10.0 mm)"
+        );
+
+        // Sync host state with closed popover, then re-open, type "24", and press Enter to commit.
+        state.sketch_dim_edit = None;
+        let _ = renderer.render_frame(&state, false, None)?;
+        assert!(state.open_sketch_dim_edit(dim_cid, [260.0, 220.0]));
+        let _ = renderer.render_frame(&state, false, None)?;
+        click_id(&mut renderer, "sketch.dim_edit")
+            .map_err(|e| format!("reopen focus click: {e}"))?;
+        renderer
+            .doc
+            .handle_ui_event(UiEvent::KeyDown(BlitzKeyEvent {
+                key: Key::Named(NamedKey::Enter),
+                code: Code::Enter,
+                modifiers: Modifiers::empty(),
+                location: Location::Standard,
+                is_auto_repeating: false,
+                is_composing: false,
+                state: KeyState::Pressed,
+                text: None,
+            }));
+        let _ = renderer.doc.poll(None);
+        renderer.doc.resolve_and_settle(0.0, None);
+        assert!(
+            renderer
+                .element_rect_physical("sketch.dim_edit.popover")
+                .is_none(),
+            "pressing Enter must commit and close #sketch.dim_edit.popover"
         );
         Ok(())
     }

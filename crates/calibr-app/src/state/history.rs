@@ -130,6 +130,23 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if reverting the inverse patch or re-evaluating fails.
     pub fn undo(&mut self) -> Result<bool, AppError> {
+        if self.in_sketch_session()
+            && let Some(prev_sk) = self.sketch_undo_stack.pop()
+        {
+            if let Some((ref mut cur_sk, _)) = self.active_sketch {
+                let current_snapshot = cur_sk.clone();
+                self.sketch_redo_stack.push(current_snapshot);
+                *cur_sk = prev_sk;
+            }
+            self.selected_sketch_constraint = None;
+            self.sketch_dim_edit = None;
+            self.refresh_sketch_dof();
+            self.toast = Some((
+                false,
+                format!("Undo sketch edit ({} left)", self.sketch_undo_stack.len()),
+            ));
+            return Ok(true);
+        }
         match self.history.undo()? {
             Some(label) => {
                 self.sync_configs_from_doc();
@@ -172,6 +189,23 @@ impl StudioState {
     ///
     /// Returns [`AppError`] if re-applying the forward patch or re-evaluating fails.
     pub fn redo(&mut self) -> Result<bool, AppError> {
+        if self.in_sketch_session()
+            && let Some(next_sk) = self.sketch_redo_stack.pop()
+        {
+            if let Some((ref mut cur_sk, _)) = self.active_sketch {
+                let current_snapshot = cur_sk.clone();
+                self.sketch_undo_stack.push(current_snapshot);
+                *cur_sk = next_sk;
+            }
+            self.selected_sketch_constraint = None;
+            self.sketch_dim_edit = None;
+            self.refresh_sketch_dof();
+            self.toast = Some((
+                false,
+                format!("Redo sketch edit ({} left)", self.sketch_redo_stack.len()),
+            ));
+            return Ok(true);
+        }
         match self.history.redo()? {
             Some(label) => {
                 self.sync_configs_from_doc();

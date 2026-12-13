@@ -584,14 +584,15 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             "data-theme": "{theme_attr}",
             onmouseup: move |_| {
                 let has_pointer = viewport_live.has_active_pointer_drag();
-                let (has_sidebar, has_gizmo) = {
+                let (has_sidebar, has_gizmo, has_sketch_drag) = {
                     let app = state.read();
                     (
                         app.sidebar_drag_item.is_some(),
                         app.active_gizmo_drag.is_some() || viewport_live.has_active_gizmo_drag(),
+                        app.active_sketch_drag.is_some() || viewport_live.has_active_sketch_drag(),
                     )
                 };
-                if has_sidebar || has_gizmo || has_pointer {
+                if has_sidebar || has_gizmo || has_sketch_drag || has_pointer {
                     let _ = viewport_live.take_pointer_drag();
                     let mut app = state.write();
                     viewport_live.flush_to_state(&mut app);
@@ -603,6 +604,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
                         #[cfg(not(target_arch = "wasm32"))]
                         app.sync_live_axp_engine();
                     }
+                    let _ = app.sketch_pointer_up();
                     sync_bridge(&bridge.read(), &app);
                     viewport_live.reset_from_state(&app);
                 }
@@ -1007,6 +1009,15 @@ fn GlobalShortcutsHost() -> Element {
                     sync_bridge(&bridge.read(), &app);
                     if let Some(ref slice) = viewport_live {
                         slice.reset_from_state(&app);
+                    }
+                }
+                Key::Named(NamedKey::Delete | NamedKey::Backspace) if !input_focused => {
+                    let mut app = state.write();
+                    if app.in_sketch_session() && app.delete_selected_sketch_items() {
+                        sync_bridge(&bridge.read(), &app);
+                        if let Some(ref slice) = viewport_live {
+                            slice.reset_from_state(&app);
+                        }
                     }
                 }
                 Key::Named(NamedKey::ArrowUp) if overlay_portal.read().is_open() => {

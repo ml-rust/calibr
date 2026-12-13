@@ -9,7 +9,7 @@ use cadr::mesh::HalfEdgeMesh;
 use calibr::assembly::{InstanceId, KinematicJoint, MateSpec};
 use calibr::features::{PartEvaluation, RegenCacheStats};
 use calibr::model::{BodyId, ConfigId, ContentHash, CstDocument, LifecycleState, ModelStore};
-use calibr::sketch::{IconCullConfig, Sketch2d};
+use calibr::sketch::{IconCullConfig, Sketch2d, SketchConstraintId, SketchSegmentId};
 use calibr::view::{
     CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, NavPreset,
     OverlayScene, PickHit, SceneBvh, ThemeMode,
@@ -18,11 +18,11 @@ use calibr::view::{
 use calibr_axp::{ActivityBus, CalibrAxpHost, LiveStudioController};
 
 use super::{
-    ActiveGizmoDrag, BodyTreeRow, CommandPaletteState, ContextMenuState, CopilotState, DimHudState,
-    DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState, InspectorPanel,
-    MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow,
+    ActiveGizmoDrag, ActiveSketchDrag, BodyTreeRow, CommandPaletteState, ContextMenuState,
+    CopilotState, DimHudState, DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState,
+    InspectorPanel, MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow,
     PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget, SimSetupState,
-    SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult, SessionCacheFileGuard};
@@ -232,6 +232,26 @@ pub struct StudioState {
     pub sketch_hover_point: Option<[f64; 2]>,
     /// Accumulated freehand stylus/pointer stroke samples `[u, v]` for `fit_scribble_nurbs`.
     pub sketch_scribble_points: Vec<[f64; 2]>,
+    /// Active interactive 2D sketch point drag session (`drag_solve`).
+    pub active_sketch_drag: Option<ActiveSketchDrag>,
+    /// Selected 2D sketch segment IDs in the active sketch.
+    pub selected_sketch_segments: BTreeSet<SketchSegmentId>,
+    /// Selected 2D sketch constraint ID (for glyph highlight and `Delete` removal).
+    pub selected_sketch_constraint: Option<SketchConstraintId>,
+    /// Hovered 2D sketch constraint ID (badge or dimension callout).
+    pub hovered_sketch_constraint: Option<SketchConstraintId>,
+    /// Inline dimension callout editor (`sketch.dim_edit`) popover state.
+    pub sketch_dim_edit: Option<SketchDimEditState>,
+    /// When `true`, newly drawn sketch segments are marked as construction geometry.
+    pub sketch_construction_mode: bool,
+    /// Side count (`>= 3`) used by interactive regular Polygon sketching.
+    pub sketch_polygon_sides: u32,
+    /// End radius in millimetres used by interactive Slot sketching.
+    pub sketch_slot_radius_mm: f64,
+    /// Undo snapshots for the active 2D sketch session.
+    pub sketch_undo_stack: Vec<Sketch2d>,
+    /// Redo snapshots for the active 2D sketch session.
+    pub sketch_redo_stack: Vec<Sketch2d>,
     /// Editable half-edge triangle meshes keyed by imported mesh [`BodyId`].
     pub mesh_bodies: BTreeMap<BodyId, HalfEdgeMesh>,
     /// Analytic/NURBS B-Rep models converted from imported mesh bodies for STEP/IGES export.
@@ -429,6 +449,16 @@ impl Default for StudioState {
             sketch_draw_anchor: None,
             sketch_hover_point: None,
             sketch_scribble_points: Vec::new(),
+            active_sketch_drag: None,
+            selected_sketch_segments: BTreeSet::new(),
+            selected_sketch_constraint: None,
+            hovered_sketch_constraint: None,
+            sketch_dim_edit: None,
+            sketch_construction_mode: false,
+            sketch_polygon_sides: 6,
+            sketch_slot_radius_mm: 4.0,
+            sketch_undo_stack: Vec::new(),
+            sketch_redo_stack: Vec::new(),
             mesh_bodies: BTreeMap::new(),
             converted_brep_bodies: BTreeMap::new(),
             copilot: CopilotState::default(),

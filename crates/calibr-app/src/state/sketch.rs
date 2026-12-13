@@ -1,16 +1,21 @@
 //! `StudioState` sketch workspace actions.
 
-use cadr::brep::BooleanOp;
+use cadr::brep::{BooleanOp, EdgeId};
 use cadr::nurbs::NurbsCurve2d;
-use calibr::model::{EntityKindDto, LocalRoleDto, OriginFeatureDto, PersistentRefDto};
-use calibr::sketch::{
-    IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint, SketchEntityRef,
-    SketchError, SketchPlane, SketchPointId, SketchSegmentId, SketchSegmentKind,
-    SketchSolverConfig, analyze_sketch, apply_profile_boolean_to_sketch, extract_profiles,
-    fillet_corner, fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d,
-    solve_sketch, trim_segment,
+use calibr::model::{
+    BodyId, Dimension, EntityKindDto, LocalRoleDto, OriginFeatureDto, PersistentRefDto, Unit,
 };
-use calibr::view::{CadScene, OrbitCamera, PickEntity, ProjectionMode, StandardView};
+use calibr::sketch::{
+    DragTarget, IconCullConfig, OsnapConfig, PointHandle, Sketch2d, SketchConstraint,
+    SketchConstraintId, SketchEntityRef, SketchError, SketchPlane, SketchPointId, SketchSegmentId,
+    SketchSegmentKind, SketchSolverConfig, analyze_sketch, apply_profile_boolean_to_sketch,
+    compute_constraint_icons, drag_solve, extract_profiles, fillet_corner, fit_scribble_nurbs,
+    offset_segments, project_brep_edge, snap_cursor_2d, solve_sketch, trim_segment,
+};
+use calibr::view::{
+    CadScene, OrbitCamera, PickEntity, ProjectionMode, StandardView,
+    sketch_dimension_callout_geometry,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::SketchPointRef;
 use calibr_axp::StudioAction;
@@ -18,18 +23,14 @@ use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
 use super::picking::ray_for_pixel_with;
-use super::{StudioState, WorkspaceMode, WorkspaceProfile};
+use super::{ActiveSketchDrag, SketchDimEditState, StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn project_screen_to_sketch_2d_with(
+pub(crate) fn project_screen_to_sketch_2d_raw(
     camera: &OrbitCamera,
     viewport_size: (u32, u32),
     sketch: &Sketch2d,
-    draw_anchor: Option<[f64; 2]>,
-    osnap_enabled: bool,
-    ortho_enabled: bool,
     px: f64,
     py: f64,
 ) -> Option<[f64; 2]> {
@@ -59,10 +60,24 @@ pub(crate) fn project_screen_to_sketch_2d_with(
         hit[1] - plane.origin[1],
         hit[2] - plane.origin[2],
     ];
-    let raw_uv = [
+    Some([
         rel[0] * plane.u_axis[0] + rel[1] * plane.u_axis[1] + rel[2] * plane.u_axis[2],
         rel[0] * plane.v_axis[0] + rel[1] * plane.v_axis[1] + rel[2] * plane.v_axis[2],
-    ];
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_screen_to_sketch_2d_with(
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    sketch: &Sketch2d,
+    draw_anchor: Option<[f64; 2]>,
+    osnap_enabled: bool,
+    ortho_enabled: bool,
+    px: f64,
+    py: f64,
+) -> Option<[f64; 2]> {
+    let raw_uv = project_screen_to_sketch_2d_raw(camera, viewport_size, sketch, px, py)?;
     let mut cfg = OsnapConfig {
         ortho_enabled,
         ..OsnapConfig::default()
@@ -118,6 +133,56 @@ pub(crate) fn step_sketch_pointer_move(
     hover_changed || scribble_appended
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_sketch_drag_solve_move(
+    drag: &mut crate::state::ActiveSketchDrag,
+    sketch: &mut Sketch2d,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    ortho_enabled: bool,
+    hover_point: &mut Option<[f64; 2]>,
+    px: f64,
+    py: f64,
+) -> bool {
+    let Some(target_uv) = project_screen_to_sketch_2d_with(
+        camera,
+        viewport_size,
+        sketch,
+        Some(drag.start_uv),
+        false,
+        ortho_enabled,
+        px,
+        py,
+    ) else {
+        return false;
+    };
+    let cpu = CpuClient::new(CpuDevice::new());
+    let cfg = SketchSolverConfig {
+        max_iterations: 25,
+        ..SketchSolverConfig::default()
+    };
+    let mut trial = sketch.clone();
+    if drag_solve::<CpuRuntime>(
+        &mut trial,
+        &[DragTarget {
+            handle: drag.handle,
+            target_xy: target_uv,
+        }],
+        &cpu,
+        DType::F64,
+        &cfg,
+    )
+    .is_ok()
+    {
+        *sketch = trial;
+        drag.current_uv = target_uv;
+        *hover_point = Some(target_uv);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) const fn is_sketch_draw_tool_active_parts(
     in_sketch_2d: bool,
     active_tool: Option<CadIcon>,
@@ -131,8 +196,127 @@ pub(crate) const fn is_sketch_draw_tool_active_parts(
                     | CadIcon::Circle
                     | CadIcon::Arc
                     | CadIcon::Spline
+                    | CadIcon::Slot
+                    | CadIcon::Polygon
+                    | CadIcon::Ellipse
             )
         )
+}
+
+pub(crate) fn sketch_dim_callout_hits_parts(
+    sketch: &Sketch2d,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+) -> Vec<(SketchConstraintId, [f64; 4], String)> {
+    let (vp_w, vp_h) = (viewport_size.0.max(1), viewport_size.1.max(1));
+    let mut out = Vec::new();
+    for (&cid, entry) in &sketch.constraints {
+        if !entry.enabled {
+            continue;
+        }
+        let Some((_, _, uv_text, label)) = sketch_dimension_callout_geometry(
+            sketch,
+            &entry.constraint,
+            entry.driven,
+            entry.expr.as_deref(),
+        ) else {
+            continue;
+        };
+        let world = sketch.plane.lift_point(uv_text);
+        let Some(px) = camera.project_point(world, vp_w, vp_h) else {
+            continue;
+        };
+        let est_w = (label.chars().count() as f64) * 7.8 + 14.0;
+        let est_h = 20.0;
+        let x0 = f64::from(px[0]) - 6.0;
+        let y0 = f64::from(px[1]) - 4.0;
+        out.push((cid, [x0, y0, x0 + est_w, y0 + est_h], label));
+    }
+    out
+}
+
+pub(crate) fn sketch_constraint_glyph_hits_parts(
+    sketch: &Sketch2d,
+    icon_cfg: &IconCullConfig,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+) -> Vec<(SketchConstraintId, [f64; 2])> {
+    let (vp_w, vp_h) = (viewport_size.0.max(1), viewport_size.1.max(1));
+    let mut out = Vec::new();
+    for icon in compute_constraint_icons(sketch, icon_cfg) {
+        if icon.lod == calibr::sketch::IconLodTier::Hidden {
+            continue;
+        }
+        let Some(entry) = sketch.constraints.get(&icon.constraint_id) else {
+            continue;
+        };
+        if matches!(
+            entry.constraint,
+            SketchConstraint::Distance(_, _, _)
+                | SketchConstraint::HorizontalDistance(_, _, _)
+                | SketchConstraint::VerticalDistance(_, _, _)
+                | SketchConstraint::Radius(_, _)
+                | SketchConstraint::Diameter(_, _)
+                | SketchConstraint::Angle(_, _, _)
+        ) {
+            continue;
+        }
+        let uv = [
+            icon.anchor_uv[0] + icon.offset_uv[0],
+            icon.anchor_uv[1] + icon.offset_uv[1],
+        ];
+        let world = sketch.plane.lift_point(uv);
+        if let Some(px) = camera.project_point(world, vp_w, vp_h) {
+            out.push((icon.constraint_id, [f64::from(px[0]), f64::from(px[1])]));
+        }
+    }
+    out
+}
+
+pub(crate) fn pick_sketch_dim_callout_at_parts(
+    sketch: &Sketch2d,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    px: f64,
+    py: f64,
+) -> Option<SketchConstraintId> {
+    sketch_dim_callout_hits_parts(sketch, camera, viewport_size)
+        .into_iter()
+        .find(|(_, [x0, y0, x1, y1], _)| {
+            px >= x0 - 4.0 && px <= x1 + 4.0 && py >= y0 - 4.0 && py <= y1 + 4.0
+        })
+        .map(|(cid, _, _)| cid)
+}
+
+pub(crate) fn pick_sketch_constraint_glyph_at_parts(
+    sketch: &Sketch2d,
+    icon_cfg: &IconCullConfig,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    px: f64,
+    py: f64,
+) -> Option<SketchConstraintId> {
+    let mut best: Option<(SketchConstraintId, f64)> = None;
+    for (cid, pos) in sketch_constraint_glyph_hits_parts(sketch, icon_cfg, camera, viewport_size) {
+        let d = (pos[0] - px).hypot(pos[1] - py);
+        if d <= 12.0 && best.is_none_or(|(_, bd)| d < bd) {
+            best = Some((cid, d));
+        }
+    }
+    best.map(|(cid, _)| cid)
+}
+
+pub(crate) fn pick_sketch_constraint_hover_at_parts(
+    sketch: &Sketch2d,
+    icon_cfg: &IconCullConfig,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    px: f64,
+    py: f64,
+) -> Option<SketchConstraintId> {
+    pick_sketch_dim_callout_at_parts(sketch, camera, viewport_size, px, py).or_else(|| {
+        pick_sketch_constraint_glyph_at_parts(sketch, icon_cfg, camera, viewport_size, px, py)
+    })
 }
 
 impl StudioState {
@@ -735,16 +919,22 @@ impl StudioState {
             let mut sk = Sketch2d::new(plane);
             if let Ok(edge_ids) = body_state.solid.face_edge_ids(fid) {
                 for (idx, eid) in edge_ids.into_iter().enumerate() {
-                    let src_ref = PersistentRefDto {
-                        origin: OriginFeatureDto {
-                            feature_id: bid.0,
-                            step: 0,
-                        },
-                        kind: EntityKindDto::Edge,
-                        role: LocalRoleDto::Side { index: idx as u32 },
-                        split_index: 0,
-                        lineage_hash: idx as u64,
-                    };
+                    let src_ref = body_state
+                        .history
+                        .iter()
+                        .rev()
+                        .find_map(|h| h.edge_result_ref(eid))
+                        .map(PersistentRefDto::from)
+                        .unwrap_or_else(|| PersistentRefDto {
+                            origin: OriginFeatureDto {
+                                feature_id: bid.0,
+                                step: 0,
+                            },
+                            kind: EntityKindDto::Edge,
+                            role: LocalRoleDto::Side { index: idx as u32 },
+                            split_index: 0,
+                            lineage_hash: idx as u64,
+                        });
                     if project_brep_edge(&mut sk, &body_state.solid.model, eid, src_ref).is_ok() {
                         projected_count += 1;
                     }
@@ -761,12 +951,743 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.active_sketch_drag = None;
+        self.selected_sketch_segments.clear();
+        self.selected_sketch_constraint = None;
+        self.hovered_sketch_constraint = None;
+        self.sketch_dim_edit = None;
+        self.sketch_undo_stack.clear();
+        self.sketch_redo_stack.clear();
         self.refresh_sketch_dof();
         self.toast = Some((
             false,
             format!("Sketch started on face ({projected_count} projected edges)"),
         ));
         Ok(projected_count)
+    }
+
+    pub(super) fn push_sketch_undo(&mut self) {
+        if let Some((ref sk, _)) = self.active_sketch {
+            self.sketch_undo_stack.push(sk.clone());
+            if self.sketch_undo_stack.len() > 64 {
+                self.sketch_undo_stack.remove(0);
+            }
+            self.sketch_redo_stack.clear();
+        }
+    }
+
+    /// Resolves real PTN provenance (`PersistentRefDto`) for `(bid, eid)` from the evaluated body's
+    /// `EvolutionHistory` without synthesizing fake `OriginFeatureDto` entries.
+    pub(crate) fn resolve_edge_persistent_ref_dto(
+        &self,
+        bid: BodyId,
+        eid: EdgeId,
+    ) -> Result<PersistentRefDto, AppError> {
+        let eval = self.last_eval.as_ref().ok_or_else(|| {
+            AppError::Cli("no evaluated 3D model available for Convert Entities".to_owned())
+        })?;
+        let body_state = eval
+            .bodies
+            .get(&bid)
+            .ok_or_else(|| AppError::Cli(format!("body {} not found in evaluation", bid.0)))?;
+        let pref = body_state
+            .history
+            .iter()
+            .rev()
+            .find_map(|h| h.edge_result_ref(eid))
+            .ok_or_else(|| {
+                AppError::Cli(format!(
+                    "edge {} on body {} has no persistent PTN provenance",
+                    eid.index(),
+                    bid.0
+                ))
+            })?;
+        Ok(PersistentRefDto::from(pref))
+    }
+
+    /// Projects a 3D B-Rep edge `(body_id, edge_index)` onto `active_sketch.plane` with real PTN
+    /// provenance (`ProjectedEdgeRef`) and records sketch undo history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists, PTN provenance is missing, or projection fails.
+    pub fn convert_brep_edge_to_sketch(
+        &mut self,
+        body_id: u64,
+        edge_index: u32,
+    ) -> Result<SketchSegmentId, AppError> {
+        if self.last_eval.is_none() && !self.history.doc.features().is_empty() {
+            let _ = self.evaluate_and_sync_scene()?;
+        }
+        let bid = BodyId(body_id);
+        let eid = {
+            let eval = self.last_eval.as_ref().ok_or_else(|| {
+                AppError::Cli("no evaluated 3D bodies available for Convert Entities".to_owned())
+            })?;
+            let body_state = eval.bodies.get(&bid).ok_or_else(|| {
+                AppError::Cli(format!("unknown body_id {body_id} for Convert Entities"))
+            })?;
+            body_state
+                .solid
+                .edge_ids()
+                .into_iter()
+                .find(|e| e.index() == edge_index)
+                .ok_or_else(|| {
+                    AppError::Cli(format!("unknown edge_index {edge_index} on body {body_id}"))
+                })?
+        };
+        let src_ref = self.resolve_edge_persistent_ref_dto(bid, eid)?;
+        let model = self
+            .last_eval
+            .as_ref()
+            .and_then(|e| e.bodies.get(&bid))
+            .map(|b| b.solid.model.clone())
+            .ok_or_else(|| AppError::Cli(format!("missing B-Rep model for body {body_id}")))?;
+        self.push_sketch_undo();
+        let seg_id = {
+            let sketch = self.ensure_active_sketch();
+            project_brep_edge(sketch, &model, eid, src_ref)?
+        };
+        self.selected_sketch_segments.clear();
+        self.selected_sketch_segments.insert(seg_id);
+        self.refresh_sketch_dof();
+        self.toast = Some((
+            false,
+            format!("Convert Entities: projected Edge {edge_index} (Body {body_id})"),
+        ));
+        Ok(seg_id)
+    }
+
+    /// Projects all currently selected 3D B-Rep edges onto `active_sketch.plane` with real PTN
+    /// provenance, returning the count of projected segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if an edge lacks provenance or fails projection.
+    pub fn convert_selected_edges_to_sketch(&mut self) -> Result<usize, AppError> {
+        let edges: Vec<(u64, u32)> = self
+            .scene
+            .selection
+            .selected_edges
+            .iter()
+            .map(|&(bid, eid)| (bid.0, eid.index()))
+            .collect();
+        let mut count = 0usize;
+        for (bid, eidx) in edges {
+            let _ = self.convert_brep_edge_to_sketch(bid, eidx)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Sets `is_construction` on all currently selected sketch segments via
+    /// [`Sketch2d::set_segment_construction`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists or no segments are selected.
+    pub fn set_selected_sketch_segments_construction(
+        &mut self,
+        is_construction: bool,
+    ) -> Result<usize, AppError> {
+        let selected: Vec<SketchSegmentId> =
+            self.selected_sketch_segments.iter().copied().collect();
+        if selected.is_empty() {
+            return Err(AppError::Cli(
+                "select one or more sketch segments to toggle construction".to_owned(),
+            ));
+        }
+        self.push_sketch_undo();
+        let mut count = 0usize;
+        {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            for sid in selected {
+                sketch.set_segment_construction(sid, is_construction)?;
+                count += 1;
+            }
+        }
+        self.refresh_sketch_dof();
+        Ok(count)
+    }
+
+    /// Toggles construction mode on selected sketch segments (or toggles default construction draw
+    /// mode when no sketch segment is selected).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists.
+    pub fn toggle_sketch_construction(&mut self) -> Result<(), AppError> {
+        if self.active_sketch.is_some() && !self.selected_sketch_segments.is_empty() {
+            let next_state = self.active_sketch.as_ref().is_some_and(|(sk, _)| {
+                self.selected_sketch_segments
+                    .iter()
+                    .any(|sid| sk.segments.get(sid).is_some_and(|s| !s.is_construction))
+            });
+            let count = self.set_selected_sketch_segments_construction(next_state)?;
+            self.toast = Some((
+                false,
+                if next_state {
+                    format!("Sketch: marked {count} segment(s) as construction")
+                } else {
+                    format!("Sketch: converted {count} construction segment(s) to solid geometry")
+                },
+            ));
+        } else {
+            self.sketch_construction_mode = !self.sketch_construction_mode;
+            self.bump_sketch_revision();
+            self.toast = Some((
+                false,
+                if self.sketch_construction_mode {
+                    "Sketch: Construction draw mode ON".to_owned()
+                } else {
+                    "Sketch: Construction draw mode OFF".to_owned()
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Selects or toggles a sketch segment by ID for Construction / Dimension / Constraint actions.
+    pub fn select_sketch_segment(&mut self, sid: SketchSegmentId, append: bool) {
+        if !append {
+            self.selected_sketch_segments.clear();
+        }
+        self.selected_sketch_segments.insert(sid);
+        self.selected_sketch_constraint = None;
+        self.bump_sketch_revision();
+    }
+
+    /// Opens the inline `UnitExprInput` + `Driven` toggle popover (`sketch.dim_edit`) for
+    /// dimensional constraint `cid` anchored near `screen_pos`.
+    pub fn open_sketch_dim_edit(&mut self, cid: SketchConstraintId, screen_pos: [f64; 2]) -> bool {
+        let Some((ref sketch, _)) = self.active_sketch else {
+            return false;
+        };
+        let Ok(entry) = sketch.get_constraint(cid) else {
+            return false;
+        };
+        let (default_text, unit) = match entry.constraint {
+            SketchConstraint::Distance(_, _, v)
+            | SketchConstraint::HorizontalDistance(_, _, v)
+            | SketchConstraint::VerticalDistance(_, _, v)
+            | SketchConstraint::Radius(_, v)
+            | SketchConstraint::Diameter(_, v) => (format!("{v:.2}"), "mm".to_owned()),
+            SketchConstraint::Angle(_, _, rad) => {
+                (format!("{:.1}", rad.to_degrees()), "deg".to_owned())
+            }
+            _ => return false,
+        };
+        let expr_text = entry
+            .expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(default_text, str::to_owned);
+        self.selected_sketch_constraint = Some(cid);
+        self.sketch_dim_edit = Some(SketchDimEditState {
+            constraint_id: cid,
+            expr_text,
+            driven: entry.driven,
+            unit,
+            screen_pos,
+            error: None,
+        });
+        self.bump_sketch_revision();
+        true
+    }
+
+    /// Commits an inline `sketch.dim_edit` expression (e.g. `"width * 0.5"`) and `driven` flag
+    /// onto the active sketch, solving driving constraints or measuring driven ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if expression parsing, validation, or constraint solving fails.
+    pub fn commit_sketch_dim_edit(
+        &mut self,
+        cid: SketchConstraintId,
+        expr_raw: &str,
+        driven: bool,
+    ) -> Result<(), AppError> {
+        let trimmed = expr_raw.trim();
+        let is_angle = self
+            .active_sketch
+            .as_ref()
+            .and_then(|(sk, _)| sk.get_constraint(cid).ok())
+            .is_some_and(|e| matches!(e.constraint, SketchConstraint::Angle(_, _, _)));
+        let resolved_val = if is_angle {
+            let deg = self.eval_inline_expr(
+                &trimmed.replace('°', " deg"),
+                Some(Dimension::ANGLE),
+                Unit::Deg,
+            )?;
+            deg.to_radians()
+        } else {
+            self.eval_inline_length_mm(trimmed)?
+        };
+        let expr_meta = if trimmed.parse::<f64>().is_ok() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+        self.push_sketch_undo();
+        let prev_snapshot = self.active_sketch.as_ref().map(|(sk, _)| sk.clone());
+        let apply_res: Result<(), AppError> = {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            sketch.set_constraint_value(cid, resolved_val)?;
+            sketch.set_constraint_expr(cid, expr_meta)?;
+            sketch.set_constraint_driven(cid, driven)?;
+            if !driven {
+                let cpu = CpuClient::new(CpuDevice::new());
+                let _ = solve_sketch::<CpuRuntime>(
+                    sketch,
+                    &cpu,
+                    DType::F64,
+                    &SketchSolverConfig::default(),
+                )?;
+            } else {
+                sketch.update_driven_constraint_values()?;
+            }
+            Ok(())
+        };
+        if let Err(err) = apply_res {
+            if let (Some(prev), Some((sk, _))) = (prev_snapshot, &mut self.active_sketch) {
+                *sk = prev;
+            }
+            let _ = self.sketch_undo_stack.pop();
+            if let Some(ref mut edit) = self.sketch_dim_edit {
+                edit.error = Some(err.to_string());
+            }
+            return Err(err);
+        }
+        self.sketch_dim_edit = None;
+        self.refresh_sketch_dof();
+        let mode_lbl = if driven { "driven" } else { "driving" };
+        self.toast = Some((false, format!("Updated {mode_lbl} dimension: {trimmed}")));
+        Ok(())
+    }
+
+    /// Toggles driving vs driven mode on constraint `cid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch exists or `cid` is invalid.
+    pub fn toggle_sketch_constraint_driven(
+        &mut self,
+        cid: SketchConstraintId,
+    ) -> Result<bool, AppError> {
+        let next_driven = {
+            let Some((sketch, _)) = &self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            !sketch.get_constraint(cid)?.driven
+        };
+        self.push_sketch_undo();
+        {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            sketch.set_constraint_driven(cid, next_driven)?;
+            if !next_driven {
+                let cpu = CpuClient::new(CpuDevice::new());
+                let _ = solve_sketch::<CpuRuntime>(
+                    sketch,
+                    &cpu,
+                    DType::F64,
+                    &SketchSolverConfig::default(),
+                )?;
+            }
+        }
+        if let Some(ref mut edit) = self.sketch_dim_edit
+            && edit.constraint_id == cid
+        {
+            edit.driven = next_driven;
+            if let Some((ref sk, _)) = self.active_sketch
+                && let Ok(entry) = sk.get_constraint(cid)
+                && let Ok(Some(v)) = sk.measure_constraint_value(&entry.constraint)
+            {
+                edit.expr_text = if matches!(entry.constraint, SketchConstraint::Angle(_, _, _)) {
+                    format!("{:.1}", v.to_degrees())
+                } else {
+                    format!("{v:.2}")
+                };
+            }
+        }
+        self.refresh_sketch_dof();
+        Ok(next_driven)
+    }
+
+    /// Removes the selected sketch constraint (or selected sketch segment(s)) cleanly with undo.
+    pub fn delete_selected_sketch_items(&mut self) -> bool {
+        if let Some(cid) = self.selected_sketch_constraint.take() {
+            self.push_sketch_undo();
+            if let Some((ref mut sk, _)) = self.active_sketch
+                && sk.remove_constraint(cid).is_ok()
+            {
+                if self
+                    .sketch_dim_edit
+                    .as_ref()
+                    .is_some_and(|e| e.constraint_id == cid)
+                {
+                    self.sketch_dim_edit = None;
+                }
+                self.refresh_sketch_dof();
+                self.toast = Some((false, format!("Removed sketch constraint #{}", cid.0)));
+                return true;
+            }
+        }
+        if !self.selected_sketch_segments.is_empty() {
+            let sids: Vec<SketchSegmentId> =
+                self.selected_sketch_segments.iter().copied().collect();
+            self.push_sketch_undo();
+            let mut removed = 0usize;
+            if let Some((ref mut sk, _)) = self.active_sketch {
+                for sid in sids {
+                    if sk.remove_segment(sid).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+            self.selected_sketch_segments.clear();
+            if removed > 0 {
+                self.refresh_sketch_dof();
+                self.toast = Some((false, format!("Deleted {removed} sketch segment(s)")));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Adds a smart dimension constraint to the currently selected sketch segment and opens
+    /// the inline `sketch.dim_edit` popover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no active sketch or segment selection exists.
+    pub fn add_dimension_to_selected_segment(&mut self) -> Result<SketchConstraintId, AppError> {
+        let sid = self
+            .selected_sketch_segments
+            .iter()
+            .next()
+            .copied()
+            .ok_or_else(|| {
+                AppError::Cli("click a sketch segment to place a dimension".to_owned())
+            })?;
+        self.push_sketch_undo();
+        let (cid, screen_pos) = {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            let seg = sketch.get_segment(sid)?.clone();
+            let constraint = match seg.kind {
+                SketchSegmentKind::Line { start, end } => {
+                    let len = (end[0] - start[0]).hypot(end[1] - start[1]).max(0.1);
+                    SketchConstraint::Distance(
+                        PointHandle::SegmentStart(sid),
+                        PointHandle::SegmentEnd(sid),
+                        len,
+                    )
+                }
+                SketchSegmentKind::Circle { radius, .. } => {
+                    SketchConstraint::Diameter(sid, 2.0 * radius)
+                }
+                SketchSegmentKind::Arc { radius, .. }
+                | SketchSegmentKind::Slot { radius, .. }
+                | SketchSegmentKind::Polygon { radius, .. } => {
+                    SketchConstraint::Radius(sid, radius)
+                }
+                _ => {
+                    return Err(AppError::Cli(
+                        "dimensioning requires a line, arc, circle, slot, or polygon segment"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let cid = sketch.add_constraint(constraint)?;
+            let uv_mid = seg.kind.midpoint().unwrap_or([0.0, 0.0]);
+            let w3 = sketch.plane.lift_point(uv_mid);
+            let px = self
+                .scene
+                .camera
+                .project_point(w3, self.viewport_size.0.max(1), self.viewport_size.1.max(1))
+                .map_or([320.0, 220.0], |p| [f64::from(p[0]), f64::from(p[1])]);
+            (cid, px)
+        };
+        self.refresh_sketch_dof();
+        let _ = self.open_sketch_dim_edit(cid, screen_pos);
+        self.toast = Some((false, "Added dimension constraint".to_owned()));
+        Ok(cid)
+    }
+
+    /// Applies a named geometric constraint (`"horizontal"`, `"vertical"`, `"coincident"`,
+    /// `"tangent"`, `"parallel"`, `"perpendicular"`, `"equal"`, `"concentric"`, `"fixed"`) to the
+    /// currently selected sketch segment(s) and solves.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the selection does not match the constraint arity or solving fails.
+    pub fn apply_constraint_to_selected_segments(&mut self, kind: &str) -> Result<usize, AppError> {
+        let sids: Vec<SketchSegmentId> = self.selected_sketch_segments.iter().copied().collect();
+        if sids.is_empty() {
+            return Err(AppError::Cli(
+                "select one or two sketch segments before applying a constraint".to_owned(),
+            ));
+        }
+        self.push_sketch_undo();
+        let con_count = {
+            let Some((sketch, _)) = &mut self.active_sketch else {
+                return Err(AppError::Sketch(SketchError::InvalidOperation(
+                    "no active sketch".to_owned(),
+                )));
+            };
+            let norm = kind.trim().to_ascii_lowercase();
+            let constraint = match norm.as_str() {
+                "horizontal" => SketchConstraint::Horizontal(sids[0]),
+                "vertical" => SketchConstraint::Vertical(sids[0]),
+                "fixed" => SketchConstraint::Fixed(SketchEntityRef::Segment(sids[0])),
+                "coincident" => {
+                    let b = *sids.get(1).ok_or_else(|| {
+                        AppError::Cli("Coincident requires 2 selected segments".to_owned())
+                    })?;
+                    SketchConstraint::Coincident(
+                        PointHandle::SegmentEnd(sids[0]),
+                        PointHandle::SegmentStart(b),
+                    )
+                }
+                "tangent" => {
+                    let b = *sids.get(1).ok_or_else(|| {
+                        AppError::Cli("Tangent requires 2 selected segments".to_owned())
+                    })?;
+                    SketchConstraint::Tangent(sids[0], b)
+                }
+                "parallel" => {
+                    let b = *sids.get(1).ok_or_else(|| {
+                        AppError::Cli("Parallel requires 2 selected segments".to_owned())
+                    })?;
+                    SketchConstraint::Parallel(sids[0], b)
+                }
+                "perpendicular" => {
+                    let b = *sids.get(1).ok_or_else(|| {
+                        AppError::Cli("Perpendicular requires 2 selected segments".to_owned())
+                    })?;
+                    SketchConstraint::Perpendicular(sids[0], b)
+                }
+                "concentric" => {
+                    let b = *sids.get(1).ok_or_else(|| {
+                        AppError::Cli("Concentric requires 2 selected arcs/circles".to_owned())
+                    })?;
+                    SketchConstraint::Concentric(sids[0], b)
+                }
+                "equal" => {
+                    let b = *sids.get(1).ok_or_else(|| {
+                        AppError::Cli("Equal requires 2 selected segments".to_owned())
+                    })?;
+                    let sa = sketch.get_segment(sids[0])?;
+                    let sb = sketch.get_segment(b)?;
+                    if matches!(
+                        sa.kind,
+                        SketchSegmentKind::Circle { .. } | SketchSegmentKind::Arc { .. }
+                    ) && matches!(
+                        sb.kind,
+                        SketchSegmentKind::Circle { .. } | SketchSegmentKind::Arc { .. }
+                    ) {
+                        SketchConstraint::EqualRadius(sids[0], b)
+                    } else {
+                        SketchConstraint::EqualLength(sids[0], b)
+                    }
+                }
+                other => {
+                    return Err(AppError::Cli(format!(
+                        "unsupported constraint kind `{other}`"
+                    )));
+                }
+            };
+            let _ = sketch.add_constraint(constraint)?;
+            let cpu = CpuClient::new(CpuDevice::new());
+            let _ = solve_sketch::<CpuRuntime>(
+                sketch,
+                &cpu,
+                DType::F64,
+                &SketchSolverConfig::default(),
+            )?;
+            sketch.constraints.len()
+        };
+        self.refresh_sketch_dof();
+        self.toast = Some((false, format!("Applied {kind} constraint & solved")));
+        Ok(con_count)
+    }
+
+    /// Computes screen-space hit-test boxes `(cid, [x0, y0, x1, y1], label)` for all visible
+    /// dimensional constraint callouts in the active sketch.
+    #[must_use]
+    pub fn sketch_dim_callout_hits(&self) -> Vec<(SketchConstraintId, [f64; 4], String)> {
+        let Some((ref sketch, _)) = self.active_sketch else {
+            return Vec::new();
+        };
+        sketch_dim_callout_hits_parts(sketch, &self.scene.camera, self.viewport_size)
+    }
+
+    /// Returns screen-space centers `(cid, [x, y])` for visible geometric constraint glyphs.
+    #[must_use]
+    pub fn sketch_constraint_glyph_hits(&self) -> Vec<(SketchConstraintId, [f64; 2])> {
+        let Some((ref sketch, ref icon_cfg)) = self.active_sketch else {
+            return Vec::new();
+        };
+        sketch_constraint_glyph_hits_parts(sketch, icon_cfg, &self.scene.camera, self.viewport_size)
+    }
+
+    #[must_use]
+    pub(crate) fn pick_sketch_dim_callout_at(
+        &self,
+        px: f64,
+        py: f64,
+    ) -> Option<SketchConstraintId> {
+        let (sketch, _) = self.active_sketch.as_ref()?;
+        pick_sketch_dim_callout_at_parts(sketch, &self.scene.camera, self.viewport_size, px, py)
+    }
+
+    #[must_use]
+    pub(crate) fn pick_sketch_constraint_glyph_at(
+        &self,
+        px: f64,
+        py: f64,
+    ) -> Option<SketchConstraintId> {
+        let (sketch, icon_cfg) = self.active_sketch.as_ref()?;
+        pick_sketch_constraint_glyph_at_parts(
+            sketch,
+            icon_cfg,
+            &self.scene.camera,
+            self.viewport_size,
+            px,
+            py,
+        )
+    }
+
+    fn pick_sketch_point_handle_at(&self, px: f64, py: f64) -> Option<(PointHandle, [f64; 2])> {
+        let (sketch, _) = self.active_sketch.as_ref()?;
+        let uv = project_screen_to_sketch_2d_raw(
+            &self.scene.camera,
+            self.viewport_size,
+            sketch,
+            px,
+            py,
+        )?;
+        let tol = self.pixel_pick_tolerance(12.0);
+        let mut best: Option<(PointHandle, [f64; 2], f64)> = None;
+        let mut consider = |handle: PointHandle, pos: [f64; 2]| {
+            let d = (pos[0] - uv[0]).hypot(pos[1] - uv[1]);
+            if d <= tol && best.is_none_or(|(_, _, bd)| d < bd) {
+                best = Some((handle, pos, d));
+            }
+        };
+        for (&pid, pt) in &sketch.points {
+            if !pt.fixed {
+                consider(PointHandle::Point(pid), pt.xy);
+            }
+        }
+        for (&sid, seg) in &sketch.segments {
+            if seg.fixed {
+                continue;
+            }
+            match seg.kind {
+                SketchSegmentKind::Line { start, end } => {
+                    consider(PointHandle::SegmentStart(sid), start);
+                    consider(PointHandle::SegmentEnd(sid), end);
+                }
+                SketchSegmentKind::Arc { center, .. } => {
+                    consider(PointHandle::SegmentCenter(sid), center);
+                    if let Ok(s) = seg.kind.start_point() {
+                        consider(PointHandle::SegmentStart(sid), s);
+                    }
+                    if let Ok(e) = seg.kind.end_point() {
+                        consider(PointHandle::SegmentEnd(sid), e);
+                    }
+                }
+                SketchSegmentKind::Circle { center, .. } => {
+                    consider(PointHandle::SegmentCenter(sid), center);
+                }
+                SketchSegmentKind::Ellipse {
+                    center, major_end, ..
+                } => {
+                    consider(PointHandle::SegmentCenter(sid), center);
+                    consider(PointHandle::SegmentStart(sid), major_end);
+                }
+                SketchSegmentKind::Slot { .. } => {
+                    if let Some(c) = seg.kind.center_point() {
+                        consider(PointHandle::SegmentCenter(sid), c);
+                    }
+                }
+                SketchSegmentKind::Polygon { center, .. } => {
+                    consider(PointHandle::SegmentCenter(sid), center);
+                    if let Ok(v0) = seg.kind.start_point() {
+                        consider(PointHandle::SegmentStart(sid), v0);
+                    }
+                }
+                SketchSegmentKind::Nurbs(_) => {
+                    if let Ok(s) = seg.kind.start_point() {
+                        consider(PointHandle::SegmentStart(sid), s);
+                    }
+                    if let Ok(e) = seg.kind.end_point() {
+                        consider(PointHandle::SegmentEnd(sid), e);
+                    }
+                }
+            }
+        }
+        best.map(|(h, pos, _)| (h, pos))
+    }
+
+    fn pick_sketch_segment_at(&self, px: f64, py: f64) -> Option<SketchSegmentId> {
+        let (sketch, _) = self.active_sketch.as_ref()?;
+        let uv = project_screen_to_sketch_2d_raw(
+            &self.scene.camera,
+            self.viewport_size,
+            sketch,
+            px,
+            py,
+        )?;
+        let tol = self.pixel_pick_tolerance(10.0);
+        let mut best: Option<(SketchSegmentId, f64)> = None;
+        for (&sid, seg) in &sketch.segments {
+            let Ok((pts, closed)) = seg.kind.sample_polyline(32) else {
+                continue;
+            };
+            if pts.len() < 2 {
+                continue;
+            }
+            let edge_count = if closed { pts.len() } else { pts.len() - 1 };
+            let mut min_d = f64::INFINITY;
+            for i in 0..edge_count {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len2 = dx * dx + dy * dy;
+                let d = if len2 <= 1e-18 {
+                    (uv[0] - a[0]).hypot(uv[1] - a[1])
+                } else {
+                    let t = (((uv[0] - a[0]) * dx + (uv[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                    (uv[0] - (a[0] + t * dx)).hypot(uv[1] - (a[1] + t * dy))
+                };
+                min_d = min_d.min(d);
+            }
+            if min_d <= tol && best.is_none_or(|(_, bd)| min_d < bd) {
+                best = Some((sid, min_d));
+            }
+        }
+        best.map(|(sid, _)| sid)
     }
 
     /// Intersects the viewport ray at `(px, py)` with the active sketch plane and snaps via
@@ -787,7 +1708,7 @@ impl StudioState {
     }
 
     /// Returns `true` when the active workspace/profile is in 2D sketch mode and an interactive
-    /// sketch draw tool (`Line`, `Rectangle`, `Circle`, `Arc`, or `Spline`) is selected.
+    /// sketch draw tool is selected.
     #[must_use]
     pub const fn is_sketch_draw_tool_active(&self) -> bool {
         let in_2d =
@@ -795,8 +1716,9 @@ impl StudioState {
         is_sketch_draw_tool_active_parts(in_2d, self.active_tool)
     }
 
-    /// Enters interactive canvas sketch draw mode for `icon` (`Line`, `Rectangle`, `Circle`,
-    /// `Arc`, or `Spline`) without inserting hardcoded geometry.
+    /// Enters interactive canvas sketch mode for `icon` (`Line`, `Rectangle`, `Circle`, `Arc`,
+    /// `Slot`, `Polygon`, `Ellipse`, `Spline`, `ConvertEntities`, or `Measure`) without inserting
+    /// hardcoded geometry.
     pub fn enter_sketch_tool(&mut self, icon: CadIcon) {
         if !self.in_sketch_session() && self.active_profile != WorkspaceProfile::Drafting2d {
             self.enter_sketch_session();
@@ -806,6 +1728,7 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.active_sketch_drag = None;
         self.refresh_sketch_dof();
         let prompt = match icon {
             CadIcon::Line => "Line tool: click start and end points on the canvas (Esc to exit)",
@@ -816,8 +1739,21 @@ impl StudioState {
             CadIcon::Arc => {
                 "Arc tool: click center then start/radius point on the canvas (Esc to exit)"
             }
+            CadIcon::Slot => "Slot tool: click two end centers on the canvas (Esc to exit)",
+            CadIcon::Polygon => {
+                "Polygon tool: click center then vertex radius on the canvas (Esc to exit)"
+            }
+            CadIcon::Ellipse => {
+                "Ellipse tool: click center then major-axis endpoint on the canvas (Esc to exit)"
+            }
             CadIcon::Spline => {
                 "Spline tool: press and drag on the canvas to sketch a curve (Esc to exit)"
+            }
+            CadIcon::ConvertEntities => {
+                "Convert Entities: click any 3D B-Rep edge to project onto the sketch plane"
+            }
+            CadIcon::Measure => {
+                "Dimension tool: click a sketch segment to place a driving/driven dimension"
             }
             _ => "Sketch tool active (Esc to exit)",
         };
@@ -827,6 +1763,19 @@ impl StudioState {
     /// Cancels an in-progress sketch draw anchor/scribble stroke, or exits the active sketch draw
     /// tool if no anchor is currently placed. Returns `true` when an active sketch state was cleared.
     pub fn cancel_sketch_draw_or_tool(&mut self) -> bool {
+        if let Some(drag) = self.active_sketch_drag.take() {
+            if let Some((ref mut sk, _)) = self.active_sketch {
+                *sk = drag.initial_sketch;
+                self.refresh_sketch_dof();
+            }
+            self.toast = Some((false, "Canceled sketch drag".to_string()));
+            return true;
+        }
+        if self.sketch_dim_edit.take().is_some() {
+            self.bump_sketch_revision();
+            self.toast = Some((false, "Closed inline dimension editor".to_string()));
+            return true;
+        }
         if self.sketch_draw_anchor.is_some() || !self.sketch_scribble_points.is_empty() {
             self.sketch_draw_anchor = None;
             self.sketch_scribble_points.clear();
@@ -834,22 +1783,113 @@ impl StudioState {
             self.toast = Some((false, "Canceled active sketch segment".to_string()));
             return true;
         }
-        if self.is_sketch_draw_tool_active() {
+        if self.is_sketch_draw_tool_active()
+            || matches!(
+                self.active_tool,
+                Some(CadIcon::ConvertEntities | CadIcon::Measure)
+            )
+        {
             self.active_tool = None;
             self.sketch_hover_point = None;
             self.bump_sketch_revision();
-            self.toast = Some((false, "Exited sketch draw tool".to_string()));
+            self.toast = Some((false, "Exited sketch tool".to_string()));
             return true;
         }
         false
     }
 
-    /// Handles pointer-down in Sketch or Drafting2D mode for interactive `Line`, `Rect`, `Circle`,
-    /// `Arc`, and freehand `Spline` drawing.
+    /// Handles pointer-down in Sketch or Drafting2D mode for interactive drawing, `Convert Entities`,
+    /// `Dimension` placement, inline dimension callout click, constraint glyph click, and `drag_solve`.
     pub fn sketch_pointer_down(&mut self, px: f64, py: f64) -> bool {
-        if !self.is_sketch_draw_tool_active() {
+        let in_2d =
+            self.in_sketch_session() || matches!(self.active_profile, WorkspaceProfile::Drafting2d);
+        if !in_2d || self.pending_sketch_plane_pick {
             return false;
         }
+
+        if self.active_tool == Some(CadIcon::ConvertEntities) {
+            let (origin, dir) = self.ray_for_pixel(px, py);
+            let edge_tol = self.pixel_pick_tolerance(8.0);
+            let vert_tol = self.pixel_pick_tolerance(10.0);
+            let bvh = self.cached_bvh();
+            let hits = bvh.pick_ray(origin, dir, edge_tol, vert_tol);
+            if let Some(edge_hit) = hits
+                .into_iter()
+                .find(|h| matches!(h.entity, PickEntity::Edge(_)))
+                && let PickEntity::Edge(eid) = edge_hit.entity
+            {
+                if let Err(err) = self.convert_brep_edge_to_sketch(edge_hit.body_id.0, eid.index())
+                {
+                    self.toast = Some((true, format!("{err}")));
+                }
+                return true;
+            }
+            self.toast = Some((true, "Convert Entities: click a 3D B-Rep edge".to_owned()));
+            return true;
+        }
+
+        if self.active_tool == Some(CadIcon::Measure) {
+            if let Some(cid) = self.pick_sketch_dim_callout_at(px, py) {
+                return self.open_sketch_dim_edit(cid, [px, py]);
+            }
+            if let Some(sid) = self.pick_sketch_segment_at(px, py) {
+                self.selected_sketch_segments.clear();
+                self.selected_sketch_segments.insert(sid);
+                if let Err(err) = self.add_dimension_to_selected_segment() {
+                    self.toast = Some((true, format!("{err}")));
+                }
+                return true;
+            }
+            return false;
+        }
+
+        if !self.is_sketch_draw_tool_active() {
+            if self.active_tool.is_some() {
+                return false;
+            }
+            if let Some(cid) = self.pick_sketch_dim_callout_at(px, py) {
+                return self.open_sketch_dim_edit(cid, [px, py]);
+            }
+            if let Some(cid) = self.pick_sketch_constraint_glyph_at(px, py) {
+                self.selected_sketch_constraint = Some(cid);
+                self.selected_sketch_segments.clear();
+                self.sketch_dim_edit = None;
+                self.bump_sketch_revision();
+                self.toast = Some((
+                    false,
+                    format!("Selected constraint #{} (press Delete to remove)", cid.0),
+                ));
+                return true;
+            }
+            if let Some((handle, start_uv)) = self.pick_sketch_point_handle_at(px, py)
+                && let Some((ref sk, _)) = self.active_sketch
+            {
+                self.selected_sketch_constraint = None;
+                self.sketch_dim_edit = None;
+                self.active_sketch_drag = Some(ActiveSketchDrag {
+                    handle,
+                    initial_sketch: sk.clone(),
+                    start_uv,
+                    current_uv: start_uv,
+                });
+                self.sketch_hover_point = Some(start_uv);
+                self.bump_sketch_revision();
+                return true;
+            }
+            if let Some(sid) = self.pick_sketch_segment_at(px, py) {
+                self.select_sketch_segment(sid, false);
+                return true;
+            }
+            if self.selected_sketch_constraint.take().is_some()
+                || !self.selected_sketch_segments.is_empty()
+                || self.sketch_dim_edit.take().is_some()
+            {
+                self.selected_sketch_segments.clear();
+                self.bump_sketch_revision();
+            }
+            return false;
+        }
+
         let Some(tool) = self.active_tool else {
             return false;
         };
@@ -890,11 +1930,15 @@ impl StudioState {
                 return true;
             }
             self.sketch_draw_anchor = None;
+            self.push_sketch_undo();
+            let is_constr = self.sketch_construction_mode;
+            let slot_r = self.sketch_slot_radius_mm.max(0.5);
+            let poly_sides = self.sketch_polygon_sides.max(3);
             let msg = {
                 let sketch = self.ensure_active_sketch();
                 match tool {
                     CadIcon::Line => {
-                        let _ = sketch.add_line(anchor, pt, false, false);
+                        let _ = sketch.add_line(anchor, pt, false, is_constr);
                         format!("Sketch: line drawn ({dist:.1} mm)")
                     }
                     CadIcon::Rectangle => {
@@ -903,10 +1947,10 @@ impl StudioState {
                         let p2 = pt;
                         let p3 = [anchor[0], pt[1]];
                         if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
-                            sketch.add_line(p0, p1, false, false),
-                            sketch.add_line(p1, p2, false, false),
-                            sketch.add_line(p2, p3, false, false),
-                            sketch.add_line(p3, p0, false, false),
+                            sketch.add_line(p0, p1, false, is_constr),
+                            sketch.add_line(p1, p2, false, is_constr),
+                            sketch.add_line(p2, p3, false, is_constr),
+                            sketch.add_line(p3, p0, false, is_constr),
                         ) {
                             let _ = sketch.add_constraint(SketchConstraint::Horizontal(s0));
                             let _ = sketch.add_constraint(SketchConstraint::Vertical(s1));
@@ -920,7 +1964,7 @@ impl StudioState {
                         )
                     }
                     CadIcon::Circle => {
-                        let _ = sketch.add_circle(anchor, dist, false, false);
+                        let _ = sketch.add_circle(anchor, dist, false, is_constr);
                         format!("Sketch: circle drawn (R{dist:.1} mm)")
                     }
                     CadIcon::Arc => {
@@ -931,9 +1975,23 @@ impl StudioState {
                             start_ang,
                             std::f64::consts::FRAC_PI_2,
                             false,
-                            false,
+                            is_constr,
                         );
                         format!("Sketch: 90° arc drawn (R{dist:.1} mm)")
+                    }
+                    CadIcon::Slot => {
+                        let _ = sketch.add_slot(anchor, pt, slot_r, false, is_constr);
+                        format!("Sketch: slot drawn (span {dist:.1} mm, R{slot_r:.1} mm)")
+                    }
+                    CadIcon::Polygon => {
+                        let rot = dy.atan2(dx);
+                        let _ = sketch.add_polygon(anchor, dist, poly_sides, rot, false, is_constr);
+                        format!("Sketch: {poly_sides}-sided polygon drawn (R{dist:.1} mm)")
+                    }
+                    CadIcon::Ellipse => {
+                        let minor = (dist * 0.5).max(0.5);
+                        let _ = sketch.add_ellipse(anchor, pt, minor, false, is_constr);
+                        format!("Sketch: ellipse drawn (a={dist:.1}, b={minor:.1} mm)")
                     }
                     _ => "Sketch updated".to_string(),
                 }
@@ -960,6 +2018,18 @@ impl StudioState {
                     "Arc center ({:.1}, {:.1}) — click start/radius point (Esc to cancel)",
                     pt[0], pt[1]
                 ),
+                CadIcon::Slot => format!(
+                    "Slot center A ({:.1}, {:.1}) — click center B (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
+                CadIcon::Polygon => format!(
+                    "Polygon center ({:.1}, {:.1}) — click vertex radius (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
+                CadIcon::Ellipse => format!(
+                    "Ellipse center ({:.1}, {:.1}) — click major axis endpoint (Esc to cancel)",
+                    pt[0], pt[1]
+                ),
                 _ => "Click next point (Esc to cancel)".to_string(),
             };
             self.toast = Some((false, prompt));
@@ -967,9 +2037,42 @@ impl StudioState {
         true
     }
 
-    /// Updates `sketch_hover_point` for live snap crosshair / rubber-band preview and accumulates
-    /// freehand stroke samples when drawing a `Spline` in Sketch or Drafting2D mode.
+    /// Updates `sketch_hover_point`, interactive `drag_solve`, constraint hover highlight, and
+    /// freehand `Spline` stroke samples in Sketch or Drafting2D mode.
     pub fn sketch_pointer_move(&mut self, px: f64, py: f64) -> bool {
+        if let Some(mut drag) = self.active_sketch_drag.clone() {
+            let Some((ref mut sketch, _)) = self.active_sketch else {
+                return false;
+            };
+            if step_sketch_drag_solve_move(
+                &mut drag,
+                sketch,
+                &self.scene.camera,
+                self.viewport_size,
+                self.ortho_enabled,
+                &mut self.sketch_hover_point,
+                px,
+                py,
+            ) {
+                self.active_sketch_drag = Some(drag);
+                self.refresh_sketch_dof();
+                return true;
+            }
+            return false;
+        }
+        let in_2d =
+            self.in_sketch_session() || matches!(self.active_profile, WorkspaceProfile::Drafting2d);
+        if in_2d && self.active_tool.is_none() {
+            let next_hover = self
+                .pick_sketch_dim_callout_at(px, py)
+                .or_else(|| self.pick_sketch_constraint_glyph_at(px, py));
+            if next_hover != self.hovered_sketch_constraint {
+                self.hovered_sketch_constraint = next_hover;
+                self.bump_sketch_revision();
+                return true;
+            }
+            return false;
+        }
         if !self.is_sketch_draw_tool_active() {
             return false;
         }
@@ -996,8 +2099,20 @@ impl StudioState {
         changed
     }
 
-    /// Completes a freehand `Spline` stroke by fitting a clamped cubic NURBS via [`fit_scribble_nurbs`].
+    /// Completes an active `drag_solve` session (committing to sketch undo history) or a freehand
+    /// `Spline` stroke by fitting a clamped cubic NURBS via [`fit_scribble_nurbs`].
     pub fn sketch_pointer_up(&mut self) -> bool {
+        if let Some(drag) = self.active_sketch_drag.take() {
+            self.sketch_undo_stack.push(drag.initial_sketch);
+            if self.sketch_undo_stack.len() > 64 {
+                self.sketch_undo_stack.remove(0);
+            }
+            self.sketch_redo_stack.clear();
+            self.sketch_hover_point = None;
+            self.refresh_sketch_dof();
+            self.toast = Some((false, "Sketch: committed live drag".to_owned()));
+            return true;
+        }
         let in_2d = self.workspace == WorkspaceMode::Sketch
             || self.active_profile == WorkspaceProfile::Drafting2d;
         if !in_2d
@@ -1012,9 +2127,11 @@ impl StudioState {
             self.bump_sketch_revision();
             return false;
         }
+        let is_constr = self.sketch_construction_mode;
         if let Ok(nurbs) = fit_scribble_nurbs(&pts, 0.25, false) {
+            self.push_sketch_undo();
             let sketch = self.ensure_active_sketch();
-            let _ = sketch.add_segment(SketchSegmentKind::Nurbs(nurbs), false, false);
+            let _ = sketch.add_segment(SketchSegmentKind::Nurbs(nurbs), false, is_constr);
             self.refresh_sketch_dof();
             self.toast = Some((
                 false,
@@ -1098,6 +2215,13 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.active_sketch_drag = None;
+        self.selected_sketch_segments.clear();
+        self.selected_sketch_constraint = None;
+        self.hovered_sketch_constraint = None;
+        self.sketch_dim_edit = None;
+        self.sketch_undo_stack.clear();
+        self.sketch_redo_stack.clear();
         if self.scene.bodies.is_empty()
             && matches!(norm.as_deref(), None | Some("xy"))
             && offset.abs() <= 1e-9
@@ -1375,6 +2499,13 @@ impl StudioState {
             self.sketch_draw_anchor = None;
             self.sketch_hover_point = None;
             self.sketch_scribble_points.clear();
+            self.active_sketch_drag = None;
+            self.selected_sketch_segments.clear();
+            self.selected_sketch_constraint = None;
+            self.hovered_sketch_constraint = None;
+            self.sketch_dim_edit = None;
+            self.sketch_undo_stack.clear();
+            self.sketch_redo_stack.clear();
             self.sketch_dof_label.clear();
             self.workspace = next_ws;
             self.restore_3d_camera();
@@ -1406,6 +2537,13 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
+        self.active_sketch_drag = None;
+        self.selected_sketch_segments.clear();
+        self.selected_sketch_constraint = None;
+        self.hovered_sketch_constraint = None;
+        self.sketch_dim_edit = None;
+        self.sketch_undo_stack.clear();
+        self.sketch_redo_stack.clear();
         self.refresh_sketch_dof();
         self.workspace = next_ws;
         self.frame_finished_sketch_camera(sketch_bbox);

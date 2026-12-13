@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use cadr::brep::{EdgeId, FaceId};
 use calibr::model::{BodyId, CstDocument};
+use calibr::sketch::{PointHandle, Sketch2d, SketchConstraintId};
 use calibr::view::GizmoKind;
 use serde::{Deserialize, Serialize};
 
@@ -350,4 +351,34 @@ pub struct ActiveGizmoDrag {
     pub explode_base_draft_distance_mm: f64,
     /// Pre-drag draft distance text for exact `Esc` revert.
     pub explode_base_draft_distance_text: String,
+}
+
+/// Active interactive 2D sketch point/handle drag session driven off-VDOM via `drag_solve`.
+#[derive(Debug, Clone)]
+pub struct ActiveSketchDrag {
+    /// Target 2D handle pulled by the cursor.
+    pub handle: PointHandle,
+    /// Unmodified sketch snapshot captured at pointer-down for history commit and `Esc` revert.
+    pub initial_sketch: Sketch2d,
+    /// Initial `[u, v]` coordinates of `handle` at pointer-down.
+    pub start_uv: [f64; 2],
+    /// Most recent cursor target `[u, v]` coordinates on the sketch plane.
+    pub current_uv: [f64; 2],
+}
+
+/// Inline dimension callout edit popover (`sketch.dim_edit`) state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SketchDimEditState {
+    /// Target dimensional constraint identifier being edited.
+    pub constraint_id: SketchConstraintId,
+    /// Raw expression or numeric string in the inline `UnitExprInput`.
+    pub expr_text: String,
+    /// Whether this constraint is driven (`true`) or driving (`false`).
+    pub driven: bool,
+    /// Unit badge string (`"mm"` or `"deg"`).
+    pub unit: String,
+    /// Logical viewport anchor `[x, y]` for the floating popover.
+    pub screen_pos: [f64; 2],
+    /// Optional inline validation or solver error message.
+    pub error: Option<String>,
 }

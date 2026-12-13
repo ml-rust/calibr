@@ -4372,10 +4372,23 @@
   color: var(--accent);
 }
 
-.tool-strip.sketch-ribbon .tool-btn {
-  padding: 0 4px;
+.tool-strip.sketch-ribbon {
+  gap: 4px;
+  padding: 0 6px;
+}
+
+.tool-strip.sketch-ribbon .tool-group {
   gap: 2px;
-  font-size: 1.1rem;
+}
+
+.tool-strip.sketch-ribbon .tool-divider {
+  margin: 0 1px;
+}
+
+.tool-strip.sketch-ribbon .tool-btn {
+  padding: 0 3px;
+  gap: 2px;
+  font-size: 1.05rem;
 }
 
 .tool-strip.sketch-pick-gated {
@@ -4391,9 +4404,9 @@
 }
 
 .tool-strip.sketch-ribbon .popover-select-trigger.compact {
-  padding: 0 5px;
-  gap: 3px;
-  font-size: 1.1rem;
+  padding: 0 4px;
+  gap: 2px;
+  font-size: 1.05rem;
 }
 
 .tool-btn.tool-finish-sketch {
@@ -4766,6 +4779,47 @@
 [data-theme="light"] .sketch-live-dims {
   background-color: rgba(255, 255, 255, 0.94);
   color: #0f172a;
+}
+
+.sketch-dim-edit-popover {
+  position: absolute;
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 22.0rem;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background-color: var(--bg-panel);
+  box-shadow: var(--shadow-md);
+}
+
+.sketch-dim-edit-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.sketch-constraint-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background-color: var(--bg-hud);
+  color: var(--text-primary);
+  font-size: 1.15rem;
+  box-shadow: var(--shadow-sm);
 }
 
 /* Sim Material Library Picker & 2-Pane Modal */

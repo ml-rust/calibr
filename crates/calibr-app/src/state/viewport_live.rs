@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use cadr::brep::TessellationLod;
 use calibr::features::EvaluatorConfig;
 use calibr::model::{BodyId, ConfigId, FeatureId};
-use calibr::sketch::{IconCullConfig, Sketch2d, SketchPlane};
+use calibr::sketch::{IconCullConfig, Sketch2d, SketchConstraintId, SketchPlane};
 use calibr::view::{
     CadScene, DisplayMaterial, HoverState, NavAction, OrbitCamera, SceneBody, SceneBvh,
 };
@@ -16,8 +16,11 @@ use super::core::{orbit_camera_by, pan_camera_by, zoom_camera_by};
 use super::explode::translate_scene_body_delta;
 use super::gizmo::{build_gizmo_patch_with, compute_gizmo_delta};
 use super::picking::{hover_pick_with_bvh, pixel_pick_tolerance_for};
-use super::sketch::{is_sketch_draw_tool_active_parts, step_sketch_pointer_move};
-use super::{ActiveGizmoDrag, StudioState, WorkspaceProfile, explode_axis_label};
+use super::sketch::{
+    is_sketch_draw_tool_active_parts, pick_sketch_constraint_hover_at_parts,
+    step_sketch_drag_solve_move, step_sketch_pointer_move,
+};
+use super::{ActiveGizmoDrag, ActiveSketchDrag, StudioState, WorkspaceProfile, explode_axis_label};
 use crate::components::icons::CadIcon;
 use crate::viewport_bridge::SharedViewportBridge;
 
@@ -105,7 +108,11 @@ pub struct ViewportLiveData {
     pub sketch_hover_point: Option<[f64; 2]>,
     /// Accumulated freehand spline stroke samples `[u, v]` during live drag.
     pub sketch_scribble_points: Vec<[f64; 2]>,
-    /// `true` when live sketch hover/scribble differs from `StudioState`.
+    /// Live hovered 2D sketch constraint badge or dimension callout identifier.
+    pub hovered_sketch_constraint: Option<SketchConstraintId>,
+    /// Active interactive 2D sketch point drag session (`drag_solve`).
+    pub active_sketch_drag: Option<ActiveSketchDrag>,
+    /// `true` when live sketch hover/scribble/drag differs from `StudioState`.
     pub sketch_dirty: bool,
     /// Active interactive 3D gizmo drag session, if any.
     pub active_gizmo_drag: Option<ActiveGizmoDrag>,
@@ -163,6 +170,8 @@ impl ViewportLiveData {
             sketch_draw_anchor: state.sketch_draw_anchor,
             sketch_hover_point: state.sketch_hover_point,
             sketch_scribble_points: state.sketch_scribble_points.clone(),
+            hovered_sketch_constraint: state.hovered_sketch_constraint,
+            active_sketch_drag: state.active_sketch_drag.clone(),
             sketch_dirty: false,
             active_gizmo_drag: state.active_gizmo_drag.clone(),
             gizmo_context: None,
@@ -206,6 +215,8 @@ pub struct LiveSketchDelta {
     pub sketch_hover_point: Option<[f64; 2]>,
     /// Live freehand spline samples `[u, v]`.
     pub sketch_scribble_points: Vec<[f64; 2]>,
+    /// Live hovered 2D sketch constraint badge or dimension callout identifier.
+    pub hovered_sketch_constraint: Option<SketchConstraintId>,
 }
 
 /// Thread-safe, non-reactive off-VDOM viewport slice provided via Dioxus context (`use_context_provider`)
@@ -270,6 +281,7 @@ impl ViewportLiveSlice {
             && data.in_sketch_2d == in_2d
             && data.osnap_enabled == state.osnap_enabled
             && data.ortho_enabled == state.ortho_enabled
+            && data.hovered_sketch_constraint == state.hovered_sketch_constraint
         {
             return;
         }
@@ -302,6 +314,8 @@ impl ViewportLiveSlice {
             data.sketch_draw_anchor = state.sketch_draw_anchor;
             data.sketch_hover_point = state.sketch_hover_point;
             data.sketch_scribble_points = state.sketch_scribble_points.clone();
+            data.hovered_sketch_constraint = state.hovered_sketch_constraint;
+            data.active_sketch_drag = state.active_sketch_drag.clone();
         }
         if !data.gizmo_dirty {
             data.active_gizmo_drag = state.active_gizmo_drag.clone();
@@ -430,9 +444,14 @@ impl ViewportLiveSlice {
             return false;
         };
         data.active_gizmo_drag.is_some()
+            || data.active_sketch_drag.is_some()
             || !data.sketch_scribble_points.is_empty()
             || (nav_action_none
-                && is_sketch_draw_tool_active_parts(data.in_sketch_2d, data.active_tool))
+                && (is_sketch_draw_tool_active_parts(data.in_sketch_2d, data.active_tool)
+                    || (data.in_sketch_2d
+                        && data.active_tool.is_none()
+                        && (data.active_sketch.is_some()
+                            || data.hovered_sketch_constraint.is_some()))))
     }
 
     /// Returns `true` when a 2D sketch draw tool is currently active in the live slice.
@@ -451,6 +470,15 @@ impl ViewportLiveSlice {
             .lock()
             .ok()
             .is_some_and(|data| data.active_gizmo_drag.is_some())
+    }
+
+    /// Returns `true` when an interactive 2D sketch point drag (`drag_solve`) is active.
+    #[must_use]
+    pub fn has_active_sketch_drag(&self) -> bool {
+        self.data
+            .lock()
+            .ok()
+            .is_some_and(|data| data.active_sketch_drag.is_some())
     }
 
     /// Returns the live hovered entity currently stored in this slice.
@@ -553,11 +581,62 @@ impl ViewportLiveSlice {
         }
     }
 
-    /// Updates live sketch hover point and freehand spline samples off-VDOM, returning `true` on change.
+    /// Updates live sketch hover point, freehand spline samples, and interactive `drag_solve`
+    /// off-VDOM, returning `true` on change.
     pub fn sketch_pointer_move_live(&self, px: f64, py: f64) -> bool {
         let Ok(mut data) = self.data.lock() else {
             return false;
         };
+        if let Some(mut drag) = data.active_sketch_drag.clone() {
+            let camera = data.camera;
+            let viewport_size = data.viewport_size;
+            let ortho_enabled = data.ortho_enabled;
+            let mut next_hover = data.sketch_hover_point;
+            let solved = {
+                let Some((ref mut sketch, _)) = data.active_sketch else {
+                    return false;
+                };
+                step_sketch_drag_solve_move(
+                    &mut drag,
+                    sketch,
+                    &camera,
+                    viewport_size,
+                    ortho_enabled,
+                    &mut next_hover,
+                    px,
+                    py,
+                )
+            };
+            if solved {
+                data.active_sketch_drag = Some(drag);
+                data.sketch_hover_point = next_hover;
+                data.sketch_dirty = true;
+                self.bump_revision();
+                return true;
+            }
+            return false;
+        }
+        if data.in_sketch_2d && data.active_tool.is_none() {
+            let camera = data.camera;
+            let viewport_size = data.viewport_size;
+            let next_hover = data.active_sketch.as_ref().and_then(|(sketch, icon_cfg)| {
+                pick_sketch_constraint_hover_at_parts(
+                    sketch,
+                    icon_cfg,
+                    &camera,
+                    viewport_size,
+                    px,
+                    py,
+                )
+            });
+            if next_hover != data.hovered_sketch_constraint {
+                data.hovered_sketch_constraint = next_hover;
+                data.sketch_dirty = true;
+                self.bump_revision();
+                return true;
+            }
+            return false;
+        }
         if !is_sketch_draw_tool_active_parts(data.in_sketch_2d, data.active_tool) {
             return false;
         }
@@ -736,6 +815,7 @@ impl ViewportLiveSlice {
                 active_sketch: data.active_sketch.clone(),
                 sketch_hover_point: data.sketch_hover_point,
                 sketch_scribble_points: data.sketch_scribble_points.clone(),
+                hovered_sketch_constraint: data.hovered_sketch_constraint,
             })
         } else {
             None
@@ -774,11 +854,17 @@ impl ViewportLiveSlice {
             data.hover_dirty = false;
         }
         if data.sketch_dirty {
-            if state.active_sketch.is_none() && data.active_sketch.is_some() {
+            if (state.active_sketch.is_none() || data.active_sketch_drag.is_some())
+                && data.active_sketch.is_some()
+            {
                 state.active_sketch = data.active_sketch.clone();
+            }
+            if let Some(ref drag) = data.active_sketch_drag {
+                state.active_sketch_drag = Some(drag.clone());
             }
             state.sketch_hover_point = data.sketch_hover_point;
             state.sketch_scribble_points = data.sketch_scribble_points.clone();
+            state.hovered_sketch_constraint = data.hovered_sketch_constraint;
             state.bump_sketch_revision();
             data.sketch_dirty = false;
         }
@@ -812,5 +898,75 @@ impl ViewportLiveSlice {
         if let Some([sx, sy]) = explode_screen {
             state.update_gizmo_drag(sx, sy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ViewportLiveSlice;
+    use crate::state::{StudioState, WorkspaceMode};
+    use crate::viewport_bridge::{new_shared_bridge, sync_bridge_live};
+    use calibr::sketch::SketchConstraint;
+    use calibr::view::{ProjectionMode, StandardView};
+
+    #[test]
+    fn sketch_pointer_move_live_updates_hovered_constraint_and_syncs_bridge()
+    -> Result<(), crate::error::AppError> {
+        let mut state = StudioState::blank();
+        state.set_workspace(WorkspaceMode::Sketch);
+        state.sketch_start_with_offset(Some("xy"), Some(0.0), None)?;
+        state.set_viewport_size(800, 600);
+        state.scene.camera.projection = ProjectionMode::Orthographic;
+        state.snap_view(StandardView::Top);
+        state.active_tool = None;
+
+        let glyph_cid = {
+            let (sk, _) = state.active_sketch.as_mut().ok_or_else(|| {
+                crate::error::AppError::Render("missing active_sketch".to_owned())
+            })?;
+            let seg = sk.add_line([0.0, 0.0], [20.0, 0.0], false, false)?;
+            sk.add_constraint(SketchConstraint::Horizontal(seg))?
+        };
+        state.bump_sketch_revision();
+
+        let glyphs = state.sketch_constraint_glyph_hits();
+        let (_, g_pos) = glyphs
+            .into_iter()
+            .find(|(cid, _)| *cid == glyph_cid)
+            .ok_or_else(|| {
+                crate::error::AppError::Render("missing constraint glyph hit".to_owned())
+            })?;
+
+        let bridge = new_shared_bridge(&state);
+        let live = ViewportLiveSlice::new(&state);
+        assert!(live.is_gizmo_or_sketch_active(true));
+
+        assert!(live.sketch_pointer_move_live(g_pos[0], g_pos[1]));
+        assert!(sync_bridge_live(&bridge, &live));
+        let hovered_on_bridge = bridge
+            .lock()
+            .map_err(|e| crate::error::AppError::Render(e.to_string()))?
+            .latest
+            .hovered_sketch_constraint;
+        assert_eq!(hovered_on_bridge, Some(glyph_cid));
+
+        // Repeating move at the same spot does not churn revisions.
+        assert!(!live.sketch_pointer_move_live(g_pos[0], g_pos[1]));
+
+        // Moving away clears hovered_sketch_constraint and flushes cleanly to StudioState.
+        assert!(live.sketch_pointer_move_live(2.0, 2.0));
+        assert!(sync_bridge_live(&bridge, &live));
+        let cleared_on_bridge = bridge
+            .lock()
+            .map_err(|e| crate::error::AppError::Render(e.to_string()))?
+            .latest
+            .hovered_sketch_constraint;
+        assert_eq!(cleared_on_bridge, None);
+
+        // Hover again and flush into StudioState.
+        assert!(live.sketch_pointer_move_live(g_pos[0], g_pos[1]));
+        live.flush_to_state(&mut state);
+        assert_eq!(state.hovered_sketch_constraint, Some(glyph_cid));
+        Ok(())
     }
 }

@@ -416,6 +416,21 @@ const EXTRA_COMPAT_TOOLS: &[ToolSpec] = &[
         flyout: true,
     },
     ToolSpec {
+        icon: CadIcon::Slot,
+        label: "Slot",
+        flyout: false,
+    },
+    ToolSpec {
+        icon: CadIcon::Polygon,
+        label: "Polygon",
+        flyout: false,
+    },
+    ToolSpec {
+        icon: CadIcon::Ellipse,
+        label: "Ellipse",
+        flyout: false,
+    },
+    ToolSpec {
         icon: CadIcon::Extrude,
         label: "Region Union",
         flyout: false,
@@ -456,6 +471,14 @@ pub fn resolve_toolbar_spec(
     if let Some(spec) = EXTRA_COMPAT_TOOLS
         .iter()
         .find(|s| s.label.eq_ignore_ascii_case(target))
+    {
+        return Some(*spec);
+    }
+    if workspace == WorkspaceMode::Sketch
+        && let Some(spec) = DRAFTING_2D_TOOLS
+            .iter()
+            .flat_map(|g| g.iter())
+            .find(|s| s.label.eq_ignore_ascii_case(target))
     {
         return Some(*spec);
     }
@@ -657,23 +680,13 @@ fn tools_for_workspace(mode: WorkspaceMode) -> &'static [&'static [ToolSpec]] {
             ],
             &[
                 ToolSpec {
-                    icon: CadIcon::Trim,
-                    label: "Trim",
+                    icon: CadIcon::Construction,
+                    label: "Construction",
                     flyout: false,
                 },
                 ToolSpec {
-                    icon: CadIcon::Extend,
-                    label: "Extend",
-                    flyout: false,
-                },
-                ToolSpec {
-                    icon: CadIcon::Offset2d,
-                    label: "Offset",
-                    flyout: false,
-                },
-                ToolSpec {
-                    icon: CadIcon::Fillet2d,
-                    label: "Fillet",
+                    icon: CadIcon::ConvertEntities,
+                    label: "Convert",
                     flyout: false,
                 },
             ],
@@ -1112,8 +1125,18 @@ pub fn execute_toolbar_action(
         "Cancel" => {
             let _ = app.sketch_finish(true)?;
         }
-        "Line" | "Rect" | "Circle" | "Arc" | "Spline" => {
+        "Line" | "Rect" | "Circle" | "Arc" | "Spline" | "Slot" | "Polygon" | "Ellipse" => {
             app.enter_sketch_tool(icon);
+        }
+        "Construction" => {
+            app.active_tool = None;
+            app.toggle_sketch_construction()?;
+        }
+        "Convert" | "Convert Entities" => {
+            if !app.scene.selection.selected_edges.is_empty() && app.active_sketch.is_some() {
+                let _ = app.convert_selected_edges_to_sketch()?;
+            }
+            app.enter_sketch_tool(CadIcon::ConvertEntities);
         }
         "Trim" => {
             if app.workspace == WorkspaceMode::Surface {
@@ -1137,7 +1160,7 @@ pub fn execute_toolbar_action(
             }
         }
         "Constraint" => {
-            app.sketch_add_constraint()?;
+            app.open_tool_setup(crate::state::ToolSetupKind::SketchConstraint);
         }
         "Region Union" => {
             let _ = app.apply_sketch_region_boolean(cadr::brep::BooleanOp::Union)?;
@@ -1151,8 +1174,10 @@ pub fn execute_toolbar_action(
         "Dimension" | "Dim" => {
             if app.workspace == WorkspaceMode::Drawing {
                 let _ = app.rebuild_drawing_sheet(false, true, true)?;
+            } else if !app.selected_sketch_segments.is_empty() {
+                let _ = app.add_dimension_to_selected_segment()?;
             } else {
-                app.sketch_add_dimension()?;
+                app.enter_sketch_tool(CadIcon::Measure);
             }
         }
         "Layers" | "Layer" => {
@@ -1260,6 +1285,18 @@ pub fn execute_toolbar_action(
         }
     }
     Ok(())
+}
+
+fn dispatch_toolbar_tool(
+    mut state: Signal<StudioState>,
+    bridge: CopyValue<SharedViewportBridge>,
+    label: String,
+) {
+    let mut app = state.write();
+    if let Err(err) = app.dispatch_human_action(&StudioAction::ToolInvoke { label }) {
+        app.toast = Some((true, format!("{err}")));
+    }
+    sync_bridge(&bridge.read(), &app);
 }
 
 /// Context-sensitive Row 2 tool strip (`36 px`).
@@ -1400,6 +1437,48 @@ pub fn ToolStrip() -> Element {
                             }
                         }
                     }
+                    if in_sketch && group.first().is_some_and(|t| t.label == "Line") {
+                        PopoverSelect {
+                            id: "tool.shapes".to_owned(),
+                            label: "Shapes".to_owned(),
+                            options: vec![
+                                SelectOption::new("Slot", "Slot")
+                                    .with_semantic_id("tool.slot"),
+                                SelectOption::new("Polygon", "Polygon")
+                                    .with_semantic_id("tool.polygon"),
+                                SelectOption::new("Ellipse", "Ellipse")
+                                    .with_semantic_id("tool.ellipse"),
+                            ],
+                            selected: String::new(),
+                            compact: true,
+                            preferred_width: Some(128.0),
+                            on_select: move |shape_label: String| {
+                                dispatch_toolbar_tool(state, bridge, shape_label);
+                            },
+                        }
+                    }
+                    if in_sketch && group.first().is_some_and(|t| t.label == "Construction") {
+                        PopoverSelect {
+                            id: "tool.sketch-modify".to_owned(),
+                            label: "Modify".to_owned(),
+                            options: vec![
+                                SelectOption::new("Trim", "Trim")
+                                    .with_semantic_id("tool.trim"),
+                                SelectOption::new("Extend", "Extend")
+                                    .with_semantic_id("tool.extend"),
+                                SelectOption::new("Offset", "Offset")
+                                    .with_semantic_id("tool.offset"),
+                                SelectOption::new("Fillet", "Fillet")
+                                    .with_semantic_id("tool.fillet"),
+                            ],
+                            selected: String::new(),
+                            compact: true,
+                            preferred_width: Some(128.0),
+                            on_select: move |mod_label: String| {
+                                dispatch_toolbar_tool(state, bridge, mod_label);
+                            },
+                        }
+                    }
                     if in_sketch && g_idx == groups.len().saturating_sub(1) {
                         PopoverSelect {
                             id: "tool.region".to_owned(),
@@ -1416,15 +1495,7 @@ pub fn ToolStrip() -> Element {
                             compact: true,
                             preferred_width: Some(156.0),
                             on_select: move |region_label: String| {
-                                let mut app = state.write();
-                                if let Err(err) = app.dispatch_human_action(
-                                    &StudioAction::ToolInvoke {
-                                        label: region_label,
-                                    },
-                                ) {
-                                    app.toast = Some((true, format!("{err}")));
-                                }
-                                sync_bridge(&bridge.read(), &app);
+                                dispatch_toolbar_tool(state, bridge, region_label);
                             },
                         }
                     }

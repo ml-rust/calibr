@@ -2906,6 +2906,17 @@ pub fn Inspector() -> Element {
                                 &["Coincident", "Concentric", "Parallel", "Distance"]
                             }
                             ToolSetupKind::SheetEdgeFlange => &["right", "left", "front", "back"],
+                            ToolSetupKind::SketchConstraint => &[
+                                "Horizontal",
+                                "Vertical",
+                                "Coincident",
+                                "Tangent",
+                                "Parallel",
+                                "Perpendicular",
+                                "Equal",
+                                "Concentric",
+                                "Fixed",
+                            ],
                             _ => &[],
                         };
                         let current_axis = ts.axis.clone();

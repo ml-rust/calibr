@@ -16,6 +16,13 @@ use vidr::time::Rational;
 use crate::state::StudioState;
 use crate::studio_renderer::{PersistentStudioRenderer, SyntheticPointer};
 
+/// Numerator of the fixed `1/60_000` second session recording timebase.
+pub const SESSION_TIMEBASE_NUM: u32 = 1;
+/// Denominator of the fixed `1/60_000` second session recording timebase (`60` ticks per ms).
+pub const SESSION_TIMEBASE_DEN: u32 = 60_000;
+/// Number of session timebase ticks per millisecond.
+pub const TICKS_PER_MS: i64 = 60;
+
 /// Configuration for [`SessionRecorder`].
 #[derive(Debug, Clone)]
 pub struct SessionRecorderConfig {
@@ -72,8 +79,8 @@ pub struct SessionRecorder<W: Read + Write + Seek> {
     writer: Option<W>,
     mux: Option<OutputMux<W>>,
     frame_count: u64,
-    total_duration_ms: u64,
-    ms_since_keyframe: u64,
+    total_ticks: u64,
+    ticks_since_keyframe: u64,
 }
 
 impl<W: Read + Write + Seek> std::fmt::Debug for SessionRecorder<W> {
@@ -83,7 +90,11 @@ impl<W: Read + Write + Seek> std::fmt::Debug for SessionRecorder<W> {
             .field("height", &self.config.height)
             .field("container", &self.config.container)
             .field("frame_count", &self.frame_count)
-            .field("total_duration_ms", &self.total_duration_ms)
+            .field("total_ticks", &self.total_ticks)
+            .field(
+                "total_duration_ms",
+                &(self.total_ticks / (TICKS_PER_MS as u64)),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -114,8 +125,11 @@ impl<W: Read + Write + Seek> SessionRecorder<W> {
         }
         check_chapter_timestamps(&config.chapters)?;
 
-        let time_base = Rational::new(1, 1_000)
-            .map_err(|err| format!("invalid millisecond time base: {err}"))?;
+        let time_base = Rational::new(
+            i64::from(SESSION_TIMEBASE_NUM),
+            u64::from(SESSION_TIMEBASE_DEN),
+        )
+        .map_err(|err| format!("invalid session time base: {err}"))?;
         let frame_rate = Rational::new(i64::from(config.motion_fps), 1)
             .map_err(|err| format!("invalid motion frame rate {}: {err}", config.motion_fps))?;
 
@@ -159,23 +173,34 @@ impl<W: Read + Write + Seek> SessionRecorder<W> {
             writer: Some(writer),
             mux: None,
             frame_count: 0,
-            total_duration_ms: 0,
-            ms_since_keyframe: 0,
+            total_ticks: 0,
+            ticks_since_keyframe: 0,
         })
     }
 
-    /// Encodes one straight-alpha RGBA8 frame with explicit millisecond `duration_ms`.
+    /// Encodes one straight-alpha RGBA8 frame with explicit `duration_ticks` in `1/60_000` second units.
     ///
     /// # Errors
     ///
-    /// Returns an error string on RGBA buffer length mismatch, timestamp overflow, conversion
-    /// error, encoding error, or muxer I/O failure.
-    pub fn write_rgba_frame(
+    /// Returns an error string if `duration_ticks <= 0`, `OutputKind::Mkv` receives `< 60` ticks,
+    /// the RGBA buffer length mismatches, or encoding/muxing fails.
+    pub fn write_rgba_frame_ticks(
         &mut self,
         rgba: &[u8],
-        duration_ms: u64,
+        duration_ticks: i64,
         force_keyframe: bool,
     ) -> Result<(), String> {
+        if duration_ticks <= 0 {
+            return Err(format!(
+                "frame duration_ticks must be positive, got {duration_ticks}"
+            ));
+        }
+        if self.config.container == OutputKind::Mkv && duration_ticks < TICKS_PER_MS {
+            return Err(format!(
+                "MKV container requires duration_ticks >= {TICKS_PER_MS} (1 ms), got {duration_ticks}"
+            ));
+        }
+
         let width_usize = self.config.width as usize;
         let height_usize = self.config.height as usize;
         let expected_bytes = width_usize
@@ -191,19 +216,22 @@ impl<W: Read + Write + Seek> SessionRecorder<W> {
             ));
         }
 
-        let dur_ms = duration_ms.max(1);
-        let pts = i64::try_from(self.total_duration_ms).map_err(|_| {
+        let pts = i64::try_from(self.total_ticks).map_err(|_| {
             format!(
-                "session duration {} ms overflows i64 pts",
-                self.total_duration_ms
+                "session duration {} ticks overflows i64 pts",
+                self.total_ticks
             )
         })?;
-        let dur_i64 = i64::try_from(dur_ms)
-            .map_err(|_| format!("frame duration {dur_ms} ms overflows i64 duration"))?;
+        let dur_u64 = u64::try_from(duration_ticks)
+            .map_err(|_| format!("frame duration {duration_ticks} ticks overflows u64"))?;
+        let keyframe_interval_ticks = self
+            .config
+            .keyframe_interval_ms
+            .saturating_mul(TICKS_PER_MS as u64);
 
         let emit_key = force_keyframe
             || self.frame_count == 0
-            || self.ms_since_keyframe >= self.config.keyframe_interval_ms;
+            || self.ticks_since_keyframe >= keyframe_interval_ticks;
 
         rgba8_to_nv12_into(
             rgba,
@@ -216,18 +244,38 @@ impl<W: Read + Write + Seek> SessionRecorder<W> {
 
         let packets = self
             .encoder
-            .send_host(&self.host_frame, pts, dur_i64, emit_key)
+            .send_host(&self.host_frame, pts, duration_ticks, emit_key)
             .map_err(|err| format!("AV1 encode failed: {err}"))?;
         self.write_packets(&packets)?;
 
         self.frame_count = self.frame_count.saturating_add(1);
-        self.total_duration_ms = self.total_duration_ms.saturating_add(dur_ms);
-        self.ms_since_keyframe = if emit_key {
-            dur_ms
+        self.total_ticks = self.total_ticks.saturating_add(dur_u64);
+        self.ticks_since_keyframe = if emit_key {
+            dur_u64
         } else {
-            self.ms_since_keyframe.saturating_add(dur_ms)
+            self.ticks_since_keyframe.saturating_add(dur_u64)
         };
         Ok(())
+    }
+
+    /// Encodes one straight-alpha RGBA8 frame with explicit millisecond `duration_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on RGBA buffer length mismatch, timestamp overflow, conversion
+    /// error, encoding error, or muxer I/O failure.
+    pub fn write_rgba_frame(
+        &mut self,
+        rgba: &[u8],
+        duration_ms: u64,
+        force_keyframe: bool,
+    ) -> Result<(), String> {
+        let dur_ms = duration_ms.max(1);
+        let duration_ticks = i64::try_from(dur_ms)
+            .ok()
+            .and_then(|ms| ms.checked_mul(TICKS_PER_MS))
+            .ok_or_else(|| format!("frame duration {dur_ms} ms overflows i64 ticks"))?;
+        self.write_rgba_frame_ticks(rgba, duration_ticks, force_keyframe)
     }
 
     /// Renders `state` via `renderer` and writes the resulting frame with `duration_ms`.
@@ -284,7 +332,7 @@ impl<W: Read + Write + Seek> SessionRecorder<W> {
 
         Ok(SessionRecordStats {
             frame_count: self.frame_count,
-            total_duration_ms: self.total_duration_ms,
+            total_duration_ms: self.total_ticks / (TICKS_PER_MS as u64),
             bytes_written,
         })
     }
@@ -563,6 +611,69 @@ mod tests {
             &["01 Overview", "02 Camera Orbit", "03 Final Inspection"],
         )?;
         let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn session_recorder_1_60000_mp4_mixed_motion_and_held_frames_and_mkv_tick_guard()
+    -> Result<(), String> {
+        let mut state = StudioState::blank();
+        state.doc_title = "tick_timebase.calibr".to_string();
+        let mut renderer = PersistentStudioRenderer::new(&state, 160, 120, 1.0)?;
+        let rgba = renderer.render_frame(&state, true, None)?.to_vec();
+
+        // 1. MP4 round-trip with mixed 1000-tick (60 fps) motion frames and 180_000-tick (3 s) held frame.
+        let mp4_path = scratch_video_path("session_60k_mp4", "mp4");
+        let mp4_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&mp4_path)
+            .map_err(|err| format!("create {}: {err}", mp4_path.display()))?;
+        let mut mp4_cfg = SessionRecorderConfig::new(160, 120, OutputKind::Mp4);
+        mp4_cfg.motion_fps = 60;
+        let mut mp4_rec = SessionRecorder::new(mp4_file, mp4_cfg)?;
+
+        for _ in 0..12u32 {
+            mp4_rec.write_rgba_frame_ticks(&rgba, 1_000, false)?;
+        }
+        mp4_rec.write_rgba_frame_ticks(&rgba, 180_000, false)?;
+
+        let mp4_stats = mp4_rec.finish()?;
+        assert_eq!(mp4_stats.frame_count, 13);
+        assert_eq!(mp4_stats.total_duration_ms, 3_200);
+        assert!(mp4_stats.bytes_written > 0);
+
+        let input = Input::open(&mp4_path)
+            .map_err(|err| format!("open {} failed: {err}", mp4_path.display()))?;
+        let track = input
+            .video_track()
+            .map_err(|err| format!("missing video track in {}: {err}", mp4_path.display()))?;
+        assert_eq!(track.timebase.num, 1);
+        assert_eq!(track.timebase.den, 60_000);
+        let _ = std::fs::remove_file(&mp4_path);
+
+        // 2. MKV enforces >= 60 ticks (1 ms) while accepting >= 60 ticks.
+        let mkv_path = scratch_video_path("session_60k_mkv", "mkv");
+        let mkv_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&mkv_path)
+            .map_err(|err| format!("create {}: {err}", mkv_path.display()))?;
+        let mut mkv_rec = SessionRecorder::new(
+            mkv_file,
+            SessionRecorderConfig::new(160, 120, OutputKind::Mkv),
+        )?;
+        assert!(mkv_rec.write_rgba_frame_ticks(&rgba, 0, false).is_err());
+        assert!(mkv_rec.write_rgba_frame_ticks(&rgba, 59, false).is_err());
+        mkv_rec.write_rgba_frame_ticks(&rgba, 60, false)?;
+        let mkv_stats = mkv_rec.finish()?;
+        assert_eq!(mkv_stats.frame_count, 1);
+        assert_eq!(mkv_stats.total_duration_ms, 1);
+        let _ = std::fs::remove_file(&mkv_path);
         Ok(())
     }
 }

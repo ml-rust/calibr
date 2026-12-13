@@ -1,4 +1,4 @@
-/* Calibr Studio Structural Layout Grid (74px Top Chrome, 196px Left Dock, 204px Idle-Hidden Inspector, 28px Status Bar) */
+/* Calibr Studio Structural Layout Grid (74px Top Chrome, 244px Left Dock, 264px Idle-Hidden Inspector, 28px Status Bar) */
 
 * {
   box-sizing: border-box;
@@ -48,9 +48,9 @@ textarea {
 /* Row 1: 38px Top Bar */
 .top-bar {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   height: 3.8rem;
   padding: 0 6px;
   background-color: var(--bg-surface);
@@ -65,12 +65,17 @@ textarea {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
+}
+
+.top-bar-left {
+  overflow: hidden;
 }
 
 .top-bar-center {
   justify-content: center;
+  overflow: hidden;
 }
 
 .top-bar-right {
@@ -121,22 +126,22 @@ textarea {
 }
 
 .studio-body-left {
-  grid-template-columns: 19.6rem 1fr;
+  grid-template-columns: 24.4rem 1fr;
 }
 
 .studio-body-right {
-  grid-template-columns: 1fr 20.4rem;
+  grid-template-columns: 1fr 26.4rem;
 }
 
 .studio-body-3col {
-  grid-template-columns: 19.6rem 1fr 20.4rem;
+  grid-template-columns: 24.4rem 1fr 26.4rem;
 }
 
-/* Left Sidebar (196px) */
+/* Left Sidebar (244px) */
 .left-sidebar {
   display: flex;
   flex-direction: column;
-  width: 19.6rem;
+  width: 24.4rem;
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -189,11 +194,11 @@ textarea {
   flex: 1;
 }
 
-/* Right Inspector (204px, hidden when idle) */
+/* Right Inspector (264px, hidden when idle) */
 .right-inspector {
   display: flex;
   flex-direction: column;
-  width: 20.4rem;
+  width: 26.4rem;
   height: 100%;
   min-height: 0;
   min-width: 0;
@@ -205,7 +210,9 @@ textarea {
 .inspector-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
+  overflow-y: scroll;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) var(--bg-input);
   padding: 8px;
   display: flex;
   flex-direction: column;

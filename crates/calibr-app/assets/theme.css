@@ -42,13 +42,13 @@
 }
 
 .doc-title {
-  font-size: 1.2rem;
+  font-size: 1.15rem;
   font-weight: 500;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 140px;
+  max-width: 9rem;
   min-width: 0;
 }
 
@@ -57,11 +57,11 @@
   align-items: center;
   gap: 3px;
   height: 2rem;
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: var(--radius-pill);
-  font-size: 1.1rem;
+  font-size: 1.0rem;
   font-weight: 500;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   border: 1px solid transparent;
   flex-shrink: 0;
@@ -94,14 +94,14 @@
 .config-pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   height: 2.2rem;
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 1.1rem;
+  font-size: 1.05rem;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
@@ -122,20 +122,23 @@
   border-radius: var(--radius-sm);
   background-color: var(--bg-input);
   border: 1px solid var(--border-subtle);
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .ws-tab {
   display: inline-flex;
   align-items: center;
-  gap: 2.5px;
+  gap: 2px;
   height: 2.4rem;
-  padding: 0 4px;
+  padding: 0 2.5px;
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 1.1rem;
+  font-size: 1.05rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -157,14 +160,14 @@
 .cmd-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 2.4rem;
-  padding: 0 6px;
+  padding: 0 4px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-input);
   color: var(--text-muted);
-  font-size: 1.15rem;
+  font-size: 1.08rem;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -183,10 +186,10 @@
 }
 
 .cmd-trigger {
-  min-width: 11.2rem;
+  min-width: 8.2rem;
   width: auto;
   justify-content: space-between;
-  padding: 0 6px;
+  padding: 0 4px;
   flex-shrink: 0;
 }
 
@@ -199,8 +202,8 @@
 
 .kbd-chip {
   font-family: var(--font-mono);
-  font-size: 1.1rem;
-  padding: 0 4px;
+  font-size: 1.0rem;
+  padding: 0 3px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
@@ -446,24 +449,27 @@
 }
 
 .sidebar-drag-handle {
-  color: var(--text-muted);
+  display: none;
+  align-items: center;
+  color: var(--text-secondary);
   font-size: 1.1rem;
   line-height: 1;
   letter-spacing: -1px;
   cursor: grab;
   user-select: none;
-  opacity: 0.55;
   flex-shrink: 0;
 }
 
 .tree-row:hover .sidebar-drag-handle,
-.param-row:hover .sidebar-drag-handle {
-  opacity: 1;
+.tree-row:focus-within .sidebar-drag-handle,
+.param-row:hover .sidebar-drag-handle,
+.param-row:focus-within .sidebar-drag-handle {
+  display: inline-flex;
   color: var(--accent);
 }
 
 .sidebar-mention-btn {
-  display: inline-flex;
+  display: none;
   align-items: center;
   justify-content: center;
   width: 1.7rem;
@@ -472,18 +478,19 @@
   border-radius: var(--radius-xs);
   border: 1px solid transparent;
   background-color: transparent;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 1.1rem;
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
-  opacity: 0.65;
 }
 
 .tree-row:hover .sidebar-mention-btn,
-.param-row:hover .sidebar-mention-btn {
-  opacity: 1;
+.tree-row:focus-within .sidebar-mention-btn,
+.param-row:hover .sidebar-mention-btn,
+.param-row:focus-within .sidebar-mention-btn {
+  display: inline-flex;
   border-color: var(--accent-border);
   background-color: var(--accent-soft);
   color: var(--accent);
@@ -507,6 +514,15 @@
   color: var(--text-secondary);
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.sidebar-rollback-btn {
+  display: none;
+}
+
+.tree-row:hover .sidebar-rollback-btn,
+.tree-row:focus-within .sidebar-rollback-btn {
+  display: inline-flex;
 }
 
 .sidebar-action-btn:hover {
@@ -665,6 +681,59 @@
   background-color: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+}
+
+/* Compact SimSetup Inspector Layout */
+.sim-setup-card {
+  gap: 3px;
+  padding: 5px;
+}
+
+.sim-setup-card .field-row {
+  padding: 2px 5px;
+}
+
+.sim-section-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1px 2px 3px 2px;
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.sim-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.sim-preset-grid .mode-chip {
+  padding: 2px 3px;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sim-actions-row {
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-end;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+.sim-actions-row .primary-btn,
+.sim-actions-row .secondary-btn {
+  height: 2.4rem;
+  padding: 0 9px;
+  font-size: 1.2rem;
 }
 
 /* Exploded View Inspector Panel */
@@ -1232,8 +1301,14 @@
 
 .toast-pill.is-error {
   border-color: var(--danger);
-  background-color: var(--danger-soft);
-  color: var(--danger);
+  background-color: #2b181c;
+  color: #fecaca;
+}
+
+[data-theme="light"] .toast-pill.is-error {
+  border-color: #dc2626;
+  background-color: #fef2f2;
+  color: #991b1b;
 }
 
 .toast-pill.toast-raised {
@@ -1277,6 +1352,7 @@
   gap: 3px;
   height: 2rem;
   min-width: 0;
+  max-width: 10rem;
   padding: 0 5px;
   border-radius: 3px;
   background-color: var(--bg-elevated);
@@ -1284,7 +1360,12 @@
   color: var(--text-secondary);
   font-size: 1.2rem;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  flex-shrink: 1;
+}
+
+.timeline-overflow-chip {
   flex-shrink: 0;
 }
 
@@ -1509,14 +1590,14 @@
 .profile-pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   height: 2.2rem;
-  padding: 0 5px;
+  padding: 0 4px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
   background-color: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 1.1rem;
+  font-size: 1.05rem;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;

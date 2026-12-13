@@ -18,10 +18,10 @@ pub const TOP_BAR_ROW1_PX: u32 = 38;
 pub const TOOL_STRIP_ROW2_PX: u32 = 36;
 
 /// Left sidebar dock width in logical pixels when open.
-pub const LEFT_DOCK_WIDTH_PX: u32 = 196;
+pub const LEFT_DOCK_WIDTH_PX: u32 = 244;
 
 /// Contextual right inspector dock width in logical pixels when active.
-pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 204;
+pub const RIGHT_INSPECTOR_WIDTH_PX: u32 = 264;
 
 /// Bottom status strip height in logical pixels when visible.
 pub const STATUS_BAR_HEIGHT_PX: u32 = 28;
@@ -666,7 +666,7 @@ mod tests {
         state.ui_zoom_percent = 125;
         let m125 = compute_layout(&state, 1280, 720);
         assert_eq!(m125.top_bar_px, 93);
-        assert_eq!(m125.left_dock_px, 245);
+        assert_eq!(m125.left_dock_px, 305);
         assert_eq!(m125.bottom_bar_px, 35);
     }
 }

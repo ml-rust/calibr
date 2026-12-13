@@ -215,7 +215,7 @@ pub fn Sidebar() -> Element {
                                 span {
                                     class: "tree-row-label",
                                     title: "{feat.label}",
-                                    "{truncate_sidebar_label(&feat.label, 15)}"
+                                    "{feat.label}"
                                 }
                                 if feat.has_error {
                                     span { class: "tree-badge-err", "ERR" }
@@ -240,7 +240,7 @@ pub fn Sidebar() -> Element {
                                     CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                 }
                                 button {
-                                    class: "sidebar-action-btn",
+                                    class: "sidebar-action-btn sidebar-rollback-btn",
                                     title: "Set Rollback Here",
                                     onclick: {
                                         let fid = feat.id;
@@ -375,7 +375,7 @@ pub fn Sidebar() -> Element {
                                         span {
                                             class: "tree-row-label",
                                             title: "{body.label}",
-                                            {truncate_sidebar_label(&body.label, if child_count > 0 { 8 } else { 12 })}
+                                            "{body.label}"
                                         }
                                         if body.is_open_surface {
                                             span { class: "body-kind-chip", "Surface" }
@@ -473,7 +473,7 @@ pub fn Sidebar() -> Element {
                                                 span {
                                                     class: "tree-row-label",
                                                     title: "{feat.label}",
-                                                    "{truncate_sidebar_label(&feat.label, 11)}"
+                                                    "{feat.label}"
                                                 }
                                                 if feat.has_error {
                                                     span { class: "tree-badge-err", "ERR" }
@@ -498,7 +498,7 @@ pub fn Sidebar() -> Element {
                                                     CadIconSvg { icon: CadIcon::Mention, size: 11 }
                                                 }
                                                 button {
-                                                    class: "sidebar-action-btn",
+                                                    class: "sidebar-action-btn sidebar-rollback-btn",
                                                     title: "Set Rollback Here",
                                                     onclick: {
                                                         let fid = feat.id;
@@ -644,28 +644,5 @@ pub fn Sidebar() -> Element {
                 }
             }
         }
-    }
-}
-
-fn truncate_sidebar_label(label: &str, max_chars: usize) -> String {
-    if label.chars().count() <= max_chars {
-        return label.to_owned();
-    }
-    let keep = max_chars.saturating_sub(1);
-    let prefix: String = label.chars().take(keep).collect();
-    let trimmed = prefix.trim_end_matches([' ', '(', '-']);
-    format!("{trimmed}…")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::truncate_sidebar_label;
-
-    #[test]
-    fn truncate_sidebar_label_preserves_short_and_trims_trailing_punct() {
-        assert_eq!(truncate_sidebar_label("Body 1", 13), "Body 1");
-        assert_eq!(truncate_sidebar_label("Extrude1 (Boss)", 10), "Extrude1…");
-        assert_eq!(truncate_sidebar_label("Fillet - Outer Edge", 9), "Fillet…");
-        assert_eq!(truncate_sidebar_label("BaseSketch12345", 10), "BaseSketc…");
     }
 }

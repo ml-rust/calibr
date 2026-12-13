@@ -1294,6 +1294,55 @@ mod tests {
     }
 
     #[test]
+    fn top_bar_sections_do_not_overlap_at_1280x720_and_2560x1440() -> Result<(), String> {
+        let mut state = StudioState::blank();
+        state.doc_title = "mounting_bracket.calibr".to_string();
+
+        for (scale, expected_phys) in [
+            (1.0_f32, (1280_u32, 720_u32)),
+            (2.0_f32, (2560_u32, 1440_u32)),
+        ] {
+            let renderer = PersistentStudioRenderer::new(&state, 1280, 720, scale)?;
+            assert_eq!(renderer.physical_dimensions(), expected_phys);
+
+            let profile = renderer
+                .element_rect_physical("topbar.profile")
+                .ok_or_else(|| format!("missing topbar.profile at scale={scale}"))?;
+            let part = renderer
+                .element_rect_physical("workspace.part")
+                .ok_or_else(|| format!("missing workspace.part at scale={scale}"))?;
+            let drawing = renderer
+                .element_rect_physical("workspace.drawing")
+                .ok_or_else(|| format!("missing workspace.drawing at scale={scale}"))?;
+            let sim = renderer
+                .element_rect_physical("workspace.sim")
+                .ok_or_else(|| format!("missing workspace.sim at scale={scale}"))?;
+            let render = renderer
+                .element_rect_physical("workspace.render")
+                .ok_or_else(|| format!("missing workspace.render at scale={scale}"))?;
+            let home = renderer
+                .element_rect_physical("topbar.home")
+                .ok_or_else(|| format!("missing topbar.home at scale={scale}"))?;
+
+            assert!(
+                profile[0] + profile[2] <= part[0],
+                "scale={scale}: .top-bar-left profile ({profile:?}) overlaps workspace.part ({part:?})"
+            );
+            for (tab_name, tab_rect) in [
+                ("workspace.drawing", drawing),
+                ("workspace.sim", sim),
+                ("workspace.render", render),
+            ] {
+                assert!(
+                    tab_rect[0] + tab_rect[2] <= home[0],
+                    "scale={scale}: {tab_name} ({tab_rect:?}) overlaps topbar.home ({home:?})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dirty_rect_pointer_compositing_is_bit_exact_across_sequential_moves() -> Result<(), String> {
         let state = StudioState::blank();
         for scale in [1.0_f32, 2.0_f32] {

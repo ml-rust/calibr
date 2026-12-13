@@ -91,7 +91,7 @@ pub fn StatusBar() -> Element {
             || workspace == WorkspaceMode::Sketch
             || (active_profile == WorkspaceProfile::Drafting2d
                 && workspace != WorkspaceMode::Drawing));
-    let (max_timeline_chips, label_budget) = if show_dof_chip && dof_label.chars().count() > 18 {
+    let (max_timeline_chips, label_budget) = if show_dof_chip && dof_label.chars().count() > 10 {
         (3, 12)
     } else {
         (4, 14)
@@ -178,7 +178,7 @@ pub fn StatusBar() -> Element {
                 }
                 if features.len() > max_timeline_chips {
                     span {
-                        class: "timeline-chip mono",
+                        class: "timeline-chip timeline-overflow-chip mono",
                         title: "{features.len()} total features",
                         "+{features.len() - max_timeline_chips}"
                     }

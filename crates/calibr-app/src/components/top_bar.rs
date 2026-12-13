@@ -145,7 +145,7 @@ pub fn TopBar() -> Element {
                                         );
                                         sync_bridge(&bridge.read(), &app);
                                     },
-                                    CadIconSvg { icon: mode.icon(), size: 12 }
+                                    CadIconSvg { icon: mode.icon(), size: 11 }
                                     span { "{mode.label()}" }
                                 }
                             }
@@ -184,8 +184,8 @@ pub fn TopBar() -> Element {
                         let mut app = state.write();
                         let _ = app.dispatch_human_action(&StudioAction::PaletteToggle);
                     },
-                    CadIconSvg { icon: CadIcon::Search, size: 12 }
-                    span { class: "cmd-trigger-label", "Search..." }
+                    CadIconSvg { icon: CadIcon::Search, size: 11 }
+                    span { class: "cmd-trigger-label", "Search" }
                     span { class: "kbd-chip", "{SEARCH_SHORTCUT_CHIP}" }
                 }
                 button {

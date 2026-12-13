@@ -1,4 +1,4 @@
-//! Context-sensitive Right Inspector (`260 px`, hidden when idle or `ExportModal`)
+//! Context-sensitive Right Inspector (`264 px`, hidden when idle or `ExportModal`)
 //! for Feature Edit, Direct Edit, STEP Healing, Measurement, CST Diff, Error Detail, and Model Store.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,7 +23,7 @@ use crate::state::{
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
-/// Right contextual inspector panel (`260 px`).
+/// Right contextual inspector panel (`264 px`).
 #[component]
 pub fn Inspector() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
@@ -628,74 +628,77 @@ pub fn Inspector() -> Element {
                             ("silicone_60a", "Silicone 60A"),
                         ];
                         rsx! {
-                            div { class: "chip-row",
-                                for study in SimStudyKind::ALL {
-                                    button {
-                                        key: "study-{study.label()}",
-                                        class: if sim_setup.study_kind == study {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
-                                        },
-                                        onclick: move |_| {
-                                            state.write().sim_setup.study_kind = study;
-                                        },
-                                        "{study.label()}"
+                            div { class: "inspector-card sim-setup-card",
+                                div { class: "sim-section-head",
+                                    span { "Study & Material" }
+                                    span { class: "section-count", "{matlr_count} DB" }
+                                }
+                                div { class: "chip-row",
+                                    for study in SimStudyKind::ALL {
+                                        button {
+                                            key: "study-{study.label()}",
+                                            class: if sim_setup.study_kind == study {
+                                                "mode-chip active"
+                                            } else {
+                                                "mode-chip"
+                                            },
+                                            onclick: move |_| {
+                                                state.write().sim_setup.study_kind = study;
+                                            },
+                                            "{study.label()}"
+                                        }
                                     }
                                 }
-                            }
-                            div { class: "chip-row",
-                                for (slug, label) in quick_presets {
-                                    button {
-                                        key: "matlr-{slug}",
-                                        class: if sim_setup.material_id == slug {
-                                            "mode-chip active"
-                                        } else {
-                                            "mode-chip"
-                                        },
-                                        onclick: move |_| {
-                                            let mut app = state.write();
-                                            if let Err(err) = app.dispatch_human_action(&StudioAction::SimApplyMaterial {
-                                                slug: slug.to_owned(),
-                                            }) {
-                                                app.toast = Some((true, format!("{err}")));
-                                            }
-                                            sync_bridge(&bridge.read(), &app);
-                                        },
-                                        "{label}"
+                                div { class: "sim-preset-grid",
+                                    for (slug, label) in quick_presets {
+                                        button {
+                                            key: "matlr-{slug}",
+                                            class: if sim_setup.material_id == slug {
+                                                "mode-chip active"
+                                            } else {
+                                                "mode-chip"
+                                            },
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let Err(err) = app.dispatch_human_action(&StudioAction::SimApplyMaterial {
+                                                    slug: slug.to_owned(),
+                                                }) {
+                                                    app.toast = Some((true, format!("{err}")));
+                                                }
+                                                sync_bridge(&bridge.read(), &app);
+                                            },
+                                            "{label}"
+                                        }
                                     }
                                 }
-                            }
-                            div { class: "chip-row",
-                                button {
-                                    class: if sim_setup.element_order == ElementOrder::Tet4 {
-                                        "mode-chip active"
-                                    } else {
-                                        "mode-chip"
-                                    },
-                                    onclick: move |_| {
-                                        state.write().sim_setup.element_order = ElementOrder::Tet4;
-                                    },
-                                    "Tet4"
-                                }
-                                button {
-                                    class: if sim_setup.element_order == ElementOrder::Tet10Straight {
-                                        "mode-chip active"
-                                    } else {
-                                        "mode-chip"
-                                    },
-                                    onclick: move |_| {
-                                        state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
-                                    },
-                                    "Tet10"
-                                }
-                            }
-                            div { class: "inspector-card",
                                 div { class: "field-row",
-                                    span { class: "field-label", "matlr DB" }
-                                    span { class: "field-value mono", "{matlr_count} presets" }
+                                    span { class: "field-label", "Order" }
+                                    div { class: "chip-row",
+                                        button {
+                                            class: if sim_setup.element_order == ElementOrder::Tet4 {
+                                                "mode-chip active"
+                                            } else {
+                                                "mode-chip"
+                                            },
+                                            onclick: move |_| {
+                                                state.write().sim_setup.element_order = ElementOrder::Tet4;
+                                            },
+                                            "Tet4"
+                                        }
+                                        button {
+                                            class: if sim_setup.element_order == ElementOrder::Tet10Straight {
+                                                "mode-chip active"
+                                            } else {
+                                                "mode-chip"
+                                            },
+                                            onclick: move |_| {
+                                                state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
+                                            },
+                                            "Tet10"
+                                        }
+                                    }
                                 }
-                                div { class: "field-row field-stacked",
+                                div { class: "field-row",
                                     span { class: "field-label", "Material" }
                                     input {
                                         class: "field-input",
@@ -798,7 +801,7 @@ pub fn Inspector() -> Element {
                                     },
                                 }
                             }
-                            div { style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 6px;",
+                            div { class: "sim-actions-row",
                                 button {
                                     class: "secondary-btn",
                                     disabled: sim_setup.is_solving,
@@ -828,9 +831,9 @@ pub fn Inspector() -> Element {
                                 }
                             }
                             }
-                            div { class: "inspector-card",
-                                div { class: "field-row",
-                                    span { class: "field-label", "Plot Mode" }
+                            div { class: "inspector-card sim-setup-card",
+                                div { class: "sim-section-head",
+                                    span { "Post-Process" }
                                     span { class: "field-value mono",
                                         {
                                             match sim_setup.plot_mode {

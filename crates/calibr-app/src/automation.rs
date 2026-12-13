@@ -670,7 +670,7 @@ mod tests {
         assert!(vp_closed.is_some());
         if let Some(vp) = vp_closed {
             assert!(vp.visible);
-            assert_eq!(vp.rect_physical[0], 100 + 196);
+            assert_eq!(vp.rect_physical[0], 100 + 244);
             assert_eq!(
                 closed_tree.safe_open_center[0],
                 vp.rect_physical[0] + vp.rect_physical[2] / 2

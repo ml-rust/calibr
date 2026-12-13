@@ -99,6 +99,8 @@ pub struct ViewportSnapshot {
     pub scene_revision: u64,
     /// Monotonic revision counter bumped when 2D sketch/overlay geometry changes.
     pub sketch_revision: u64,
+    /// Monotonic revision counter bumped for off-VDOM 60–120 Hz live pointer updates.
+    pub live_revision: u64,
 }
 
 impl ViewportSnapshot {
@@ -139,6 +141,7 @@ impl ViewportSnapshot {
             gizmo_handles: state.active_gizmo_handles.clone(),
             scene_revision: state.scene_revision,
             sketch_revision: state.sketch_revision,
+            live_revision: 0,
         }
     }
 }
@@ -281,6 +284,50 @@ pub fn sync_bridge(bridge: &SharedViewportBridge, state: &StudioState) {
         );
         state.sync_automation();
     }
+}
+
+/// Applies off-VDOM live camera, hover, sketch, and gizmo overrides from `live` onto `bridge`
+/// without reading or writing reactive `Signal<StudioState>`.
+pub fn sync_bridge_live(
+    bridge: &SharedViewportBridge,
+    live: &crate::state::ViewportLiveSlice,
+) -> bool {
+    let Some(delta) = live.snapshot_delta_for_bridge() else {
+        return false;
+    };
+    let Ok(mut guard) = bridge.lock() else {
+        return false;
+    };
+    if guard.latest.live_revision == delta.live_revision {
+        return false;
+    }
+    let mut snap = (*guard.latest).clone();
+    snap.live_revision = delta.live_revision;
+    if delta.camera.is_some() || delta.hover.is_some() || delta.preview_bodies.is_some() {
+        let mut scene = (*snap.scene).clone();
+        if let Some(cam) = delta.camera {
+            scene.camera = cam;
+        }
+        if let Some(hover) = delta.hover {
+            scene.hover = hover;
+        }
+        if let Some(preview_bodies) = delta.preview_bodies {
+            for (bid, body) in preview_bodies {
+                scene.bodies.insert(bid, body);
+            }
+        }
+        snap.scene = Arc::new(scene);
+    }
+    if let Some(sk) = delta.sketch_override {
+        if let Some(active) = sk.active_sketch {
+            snap.active_sketch = Some(active);
+        }
+        snap.sketch_hover_point = sk.sketch_hover_point;
+        snap.sketch_scribble_points = sk.sketch_scribble_points;
+    }
+    guard.latest = Arc::new(snap);
+    guard.dirty = true;
+    true
 }
 
 /// Reads the last painted viewport dimensions `(width, height)` from `bridge`.
@@ -784,6 +831,7 @@ struct GpuTextureTarget {
     resource_id: ResourceId,
     rendered_revision: u64,
     rendered_sketch_revision: u64,
+    rendered_live_revision: u64,
     rendered_theme: ThemeMode,
     rendered_scale_bits: u32,
 }
@@ -843,6 +891,7 @@ impl GpuTextureTarget {
             resource_id,
             rendered_revision: 0,
             rendered_sketch_revision: 0,
+            rendered_live_revision: 0,
             rendered_theme: ThemeMode::Dark,
             rendered_scale_bits: 0,
         })
@@ -866,6 +915,7 @@ impl GpuTextureTarget {
         self.height = height;
         self.rendered_revision = 0;
         self.rendered_sketch_revision = 0;
+        self.rendered_live_revision = 0;
         self.rendered_scale_bits = 0;
         Some(())
     }
@@ -875,6 +925,7 @@ impl GpuTextureTarget {
 struct CachedOverlay {
     sketch_revision: u64,
     scene_revision: u64,
+    live_revision: u64,
     size: (u32, u32),
     scale_bits: u32,
     include_sketch_preview: bool,
@@ -889,6 +940,7 @@ pub struct CalibrViewportWidget {
     pending_unregister: Vec<ResourceId>,
     last_frame_revision: u64,
     last_sketch_revision: u64,
+    last_live_revision: u64,
     last_frame_size: (u32, u32),
     last_frame_scale_bits: u32,
     last_frame_theme: ThemeMode,
@@ -908,6 +960,7 @@ impl CalibrViewportWidget {
             pending_unregister: Vec::new(),
             last_frame_revision: 0,
             last_sketch_revision: 0,
+            last_live_revision: 0,
             last_frame_size: (0, 0),
             last_frame_scale_bits: 1.0_f32.to_bits(),
             last_frame_theme: ThemeMode::Dark,
@@ -929,6 +982,7 @@ impl CalibrViewportWidget {
         self.cached_blob.is_some()
             && self.last_frame_revision == snap.scene_revision
             && self.last_sketch_revision == snap.sketch_revision
+            && self.last_live_revision == snap.live_revision
             && self.last_frame_size == (width, height)
             && self.last_frame_scale_bits == scale_bits
             && self.last_frame_theme == snap.theme
@@ -948,6 +1002,7 @@ impl CalibrViewportWidget {
         let valid = self.cached_overlay.as_ref().is_some_and(|c| {
             c.sketch_revision == snap.sketch_revision
                 && c.scene_revision == snap.scene_revision
+                && c.live_revision == snap.live_revision
                 && c.size == (width, height)
                 && c.scale_bits == scale_bits
                 && c.include_sketch_preview == include_sketch_preview
@@ -958,6 +1013,7 @@ impl CalibrViewportWidget {
             self.cached_overlay = Some(CachedOverlay {
                 sketch_revision: snap.sketch_revision,
                 scene_revision: snap.scene_revision,
+                live_revision: snap.live_revision,
                 size: (width, height),
                 scale_bits,
                 include_sketch_preview,
@@ -997,6 +1053,7 @@ impl CalibrViewportWidget {
         let needs_gpu_render = self.gpu_target.as_ref().is_some_and(|t| {
             t.rendered_revision != snap.scene_revision
                 || t.rendered_sketch_revision != snap.sketch_revision
+                || t.rendered_live_revision != snap.live_revision
                 || t.rendered_theme != snap.theme
                 || t.rendered_scale_bits != scale_bits
         });
@@ -1030,12 +1087,14 @@ impl CalibrViewportWidget {
                 .ok()?;
             target.rendered_revision = snap.scene_revision;
             target.rendered_sketch_revision = snap.sketch_revision;
+            target.rendered_live_revision = snap.live_revision;
             target.rendered_theme = snap.theme;
             target.rendered_scale_bits = scale_bits;
             measured_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
         self.last_frame_revision = snap.scene_revision;
         self.last_sketch_revision = snap.sketch_revision;
+        self.last_live_revision = snap.live_revision;
         self.last_frame_size = (width, height);
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
@@ -1076,6 +1135,7 @@ impl CalibrViewportWidget {
         self.cached_blob = Some(blob.clone());
         self.last_frame_revision = snap.scene_revision;
         self.last_sketch_revision = snap.sketch_revision;
+        self.last_live_revision = snap.live_revision;
         self.last_frame_size = (width, height);
         self.last_frame_scale_bits = scale_bits;
         self.last_frame_theme = snap.theme;
@@ -1099,6 +1159,7 @@ impl Widget for CalibrViewportWidget {
             guard.dirty
                 || guard.latest.scene_revision != self.last_frame_revision
                 || guard.latest.sketch_revision != self.last_sketch_revision
+                || guard.latest.live_revision != self.last_live_revision
                 || guard.latest.theme != self.last_frame_theme
                 || guard.latest.scene.drawing_sheet.is_some() != self.last_frame_is_drawing
                 || (guard.cpu_supersample.clamp(1, 4) as u8) != self.last_cpu_supersample

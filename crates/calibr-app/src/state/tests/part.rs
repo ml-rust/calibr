@@ -1653,3 +1653,136 @@ fn modal_contextual_sketch_session_returns_to_parent_workspace() -> Result<(), A
     assert_eq!(state.workspace, WorkspaceMode::SheetMetal);
     Ok(())
 }
+
+#[test]
+fn layout_revision_ignores_scene_and_sketch_revisions_and_bumps_on_layout_changes() {
+    let mut state = StudioState::default();
+    let base_layout = state.layout_revision;
+    let same_size = state.viewport_size;
+
+    state.bump_scene_revision();
+    state.bump_geometry_revision();
+    state.bump_sketch_revision();
+    state.orbit_by(12.0, -8.0);
+    state.pan_by(10.0, 6.0);
+    state.zoom_by(-1.0, 0.0, 0.0);
+    state.hover_at(320.0, 240.0);
+    state.set_viewport_size(same_size.0, same_size.1);
+    assert_eq!(
+        state.layout_revision, base_layout,
+        "viewport/scene/sketch/hover/no-op resize updates must not bump layout_revision"
+    );
+
+    state.set_viewport_size(same_size.0 + 40, same_size.1 + 20);
+    assert!(state.layout_revision > base_layout);
+
+    let after_resize = state.layout_revision;
+    state.toggle_zen_mode();
+    assert!(state.layout_revision > after_resize);
+
+    let after_zen = state.layout_revision;
+    state.set_workspace(WorkspaceMode::Assembly);
+    assert!(state.layout_revision > after_zen);
+
+    let after_ws = state.layout_revision;
+    let _ = state.set_ui_zoom_percent(125);
+    assert!(state.layout_revision > after_ws);
+
+    let after_zoom = state.layout_revision;
+    let tab_idx = state.new_document_tab();
+    assert_eq!(tab_idx, 1);
+    assert!(state.layout_revision > after_zoom);
+
+    let after_new_tab = state.layout_revision;
+    assert!(state.switch_document_tab(0));
+    assert!(state.layout_revision > after_new_tab);
+
+    let after_switch = state.layout_revision;
+    assert!(state.close_document_tab(1));
+    assert!(state.layout_revision > after_switch);
+}
+
+#[test]
+fn viewport_live_60hz_hover_orbit_sketch_and_gizmo_zero_undo_and_atomic_commit()
+-> Result<(), AppError> {
+    use std::time::Instant;
+
+    use calibr::view::GizmoKind;
+
+    use crate::state::ViewportLiveSlice;
+    use crate::viewport_bridge::{new_shared_bridge, sync_bridge_live};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    let _ = state.cached_bvh();
+    let bridge = new_shared_bridge(&state);
+    let live = ViewportLiveSlice::new(&state);
+
+    let initial_layout_rev = state.layout_revision;
+    let initial_scene_rev = state.scene_revision;
+    let initial_undo = state.history.undo_labels.len();
+    let (w, h) = state.viewport_size;
+
+    // 60 sequential hover + orbit + bridge sync ticks stay off-VDOM and under 4 ms per tick.
+    let t0 = Instant::now();
+    for i in 0..60_u32 {
+        let px = f64::from(w) * (0.35 + f64::from(i % 20) * 0.015);
+        let py = f64::from(h) * (0.35 + f64::from(i % 15) * 0.02);
+        let _ = live.hover_at_live(&bridge, px, py);
+        live.orbit_by_live(1.5, 0.5);
+        let _ = sync_bridge_live(&bridge, &live);
+    }
+    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / 60.0;
+    assert!(
+        avg_ms < 4.0,
+        "expected 60 hover/orbit/bridge sync ticks to average < 4 ms/tick, got {avg_ms:.3} ms/tick"
+    );
+    assert_eq!(state.layout_revision, initial_layout_rev);
+    assert_eq!(state.scene_revision, initial_scene_rev);
+    assert_eq!(state.history.undo_labels.len(), initial_undo);
+    assert!(live.revision() >= 60);
+
+    let synced_live_rev = bridge
+        .lock()
+        .map_err(|_| AppError::Render("bridge mutex poisoned".to_string()))?
+        .latest
+        .live_revision;
+    assert_eq!(synced_live_rev, live.revision());
+
+    // Flush camera/hover back to StudioState, then run 60 sketch move ticks with zero undo pushes.
+    live.flush_to_state(&mut state);
+    state.set_workspace(WorkspaceMode::Sketch);
+    state.enter_sketch_tool(CadIcon::Spline);
+    live.reset_from_state(&state);
+    let layout_before_sketch = state.layout_revision;
+    let undo_before_sketch = state.history.undo_labels.len();
+    for i in 0..60_u32 {
+        let px = f64::from(w) * 0.4 + f64::from(i) * 2.0;
+        let py = f64::from(h) * 0.5 + f64::from(i % 7) * 1.5;
+        let _ = live.sketch_pointer_move_live(px, py);
+        let _ = sync_bridge_live(&bridge, &live);
+    }
+    assert_eq!(state.history.undo_labels.len(), undo_before_sketch);
+    assert_eq!(state.layout_revision, layout_before_sketch);
+
+    // Gizmo drag: 60 live preview updates push 0 undo entries; 1 commit pushes 1 undo entry.
+    state.set_workspace(WorkspaceMode::Part);
+    let layout_before_gizmo = state.layout_revision;
+    let undo_before_gizmo = state.history.undo_labels.len();
+    state.start_gizmo_drag_for_handle(1, GizmoKind::PushPullArrow, [400.0, 300.0]);
+    live.reset_from_state(&state);
+    live.seed_gizmo_context_from_state(&state);
+
+    for i in 1..=60_u32 {
+        let _ = live.update_gizmo_drag_live(400.0, 300.0 - f64::from(i) * 0.5);
+        let _ = sync_bridge_live(&bridge, &live);
+    }
+    assert_eq!(state.history.undo_labels.len(), undo_before_gizmo);
+    assert_eq!(state.layout_revision, layout_before_gizmo);
+
+    live.flush_to_state(&mut state);
+    assert!(state.commit_gizmo_drag()?);
+    assert_eq!(state.history.undo_labels.len(), undo_before_gizmo + 1);
+    assert_eq!(state.layout_revision, layout_before_gizmo);
+    Ok(())
+}

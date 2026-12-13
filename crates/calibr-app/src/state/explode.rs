@@ -11,6 +11,28 @@ use super::{
 };
 use crate::components::icons::CadIcon;
 
+pub(crate) fn translate_scene_body_delta(
+    body: &mut calibr::view::SceneBody,
+    delta: [f64; 3],
+    eye: [f64; 3],
+) {
+    for pos in &mut body.mesh.welded_positions {
+        pos[0] += delta[0];
+        pos[1] += delta[1];
+        pos[2] += delta[2];
+    }
+    for (a, b) in &mut body.open_boundary_edges {
+        a[0] += delta[0];
+        a[1] += delta[1];
+        a[2] += delta[2];
+        b[0] += delta[0];
+        b[1] += delta[1];
+        b[2] += delta[2];
+    }
+    body.render_mesh = body.mesh.to_render_buffers(eye);
+    body.mark_geometry_dirty();
+}
+
 impl StudioState {
     /// Opens the right-hand Exploded View Inspector panel and highlights the `Explode` tool
     /// without auto-exploding the assembly.

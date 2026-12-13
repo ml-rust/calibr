@@ -9,15 +9,129 @@ use calibr::sketch::{
     fillet_corner, fit_scribble_nurbs, offset_segments, project_brep_edge, snap_cursor_2d,
     solve_sketch, trim_segment,
 };
-use calibr::view::StandardView;
+use calibr::view::{OrbitCamera, StandardView};
 #[cfg(not(target_arch = "wasm32"))]
 use calibr_axp::SketchPointRef;
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
+use super::picking::ray_for_pixel_with;
 use super::{StudioState, WorkspaceMode, WorkspaceProfile};
 use crate::components::icons::CadIcon;
 use crate::error::AppError;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_screen_to_sketch_2d_with(
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    sketch: &Sketch2d,
+    draw_anchor: Option<[f64; 2]>,
+    osnap_enabled: bool,
+    ortho_enabled: bool,
+    px: f64,
+    py: f64,
+) -> Option<[f64; 2]> {
+    let (ray_origin, ray_dir) = ray_for_pixel_with(camera, viewport_size, px, py);
+    let plane = &sketch.plane;
+    let p_norm = plane.normal();
+    let denom = ray_dir[0] * p_norm[0] + ray_dir[1] * p_norm[1] + ray_dir[2] * p_norm[2];
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let diff = [
+        plane.origin[0] - ray_origin[0],
+        plane.origin[1] - ray_origin[1],
+        plane.origin[2] - ray_origin[2],
+    ];
+    let t = (diff[0] * p_norm[0] + diff[1] * p_norm[1] + diff[2] * p_norm[2]) / denom;
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    let hit = [
+        ray_origin[0] + ray_dir[0] * t,
+        ray_origin[1] + ray_dir[1] * t,
+        ray_origin[2] + ray_dir[2] * t,
+    ];
+    let rel = [
+        hit[0] - plane.origin[0],
+        hit[1] - plane.origin[1],
+        hit[2] - plane.origin[2],
+    ];
+    let raw_uv = [
+        rel[0] * plane.u_axis[0] + rel[1] * plane.u_axis[1] + rel[2] * plane.u_axis[2],
+        rel[0] * plane.v_axis[0] + rel[1] * plane.v_axis[1] + rel[2] * plane.v_axis[2],
+    ];
+    let mut cfg = OsnapConfig {
+        ortho_enabled,
+        ..OsnapConfig::default()
+    };
+    if !osnap_enabled {
+        cfg.enabled.clear();
+    }
+    Some(snap_cursor_2d(sketch, raw_uv, draw_anchor, &cfg).map_or(raw_uv, |c| c.point))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_sketch_pointer_move(
+    active_tool: Option<CadIcon>,
+    sketch: &Sketch2d,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    draw_anchor: Option<[f64; 2]>,
+    osnap_enabled: bool,
+    ortho_enabled: bool,
+    hover_point: &mut Option<[f64; 2]>,
+    scribble_points: &mut Vec<[f64; 2]>,
+    px: f64,
+    py: f64,
+) -> bool {
+    let Some(pt) = project_screen_to_sketch_2d_with(
+        camera,
+        viewport_size,
+        sketch,
+        draw_anchor,
+        osnap_enabled,
+        ortho_enabled,
+        px,
+        py,
+    ) else {
+        return hover_point.take().is_some();
+    };
+
+    let hover_changed =
+        hover_point.is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4);
+    *hover_point = Some(pt);
+
+    let mut scribble_appended = false;
+    if active_tool == Some(CadIcon::Spline) && !scribble_points.is_empty() {
+        let far_enough = scribble_points
+            .last()
+            .is_none_or(|last| (last[0] - pt[0]).hypot(last[1] - pt[1]) > 0.25);
+        if far_enough {
+            scribble_points.push(pt);
+            scribble_appended = true;
+        }
+    }
+
+    hover_changed || scribble_appended
+}
+
+pub(crate) const fn is_sketch_draw_tool_active_parts(
+    in_sketch_2d: bool,
+    active_tool: Option<CadIcon>,
+) -> bool {
+    in_sketch_2d
+        && matches!(
+            active_tool,
+            Some(
+                CadIcon::Line
+                    | CadIcon::Rectangle
+                    | CadIcon::Circle
+                    | CadIcon::Arc
+                    | CadIcon::Spline
+            )
+        )
+}
 
 impl StudioState {
     // -------------------------------------------------------------------------
@@ -479,46 +593,15 @@ impl StudioState {
     #[must_use]
     pub fn project_screen_to_sketch_2d(&self, px: f64, py: f64) -> Option<[f64; 2]> {
         let (sketch, _) = self.active_sketch.as_ref()?;
-        let (ray_origin, ray_dir) = self.ray_for_pixel(px, py);
-        let plane = &sketch.plane;
-        let p_norm = plane.normal();
-        let denom = ray_dir[0] * p_norm[0] + ray_dir[1] * p_norm[1] + ray_dir[2] * p_norm[2];
-        if denom.abs() < 1e-9 {
-            return None;
-        }
-        let diff = [
-            plane.origin[0] - ray_origin[0],
-            plane.origin[1] - ray_origin[1],
-            plane.origin[2] - ray_origin[2],
-        ];
-        let t = (diff[0] * p_norm[0] + diff[1] * p_norm[1] + diff[2] * p_norm[2]) / denom;
-        if !t.is_finite() || t < 0.0 {
-            return None;
-        }
-        let hit = [
-            ray_origin[0] + ray_dir[0] * t,
-            ray_origin[1] + ray_dir[1] * t,
-            ray_origin[2] + ray_dir[2] * t,
-        ];
-        let rel = [
-            hit[0] - plane.origin[0],
-            hit[1] - plane.origin[1],
-            hit[2] - plane.origin[2],
-        ];
-        let raw_uv = [
-            rel[0] * plane.u_axis[0] + rel[1] * plane.u_axis[1] + rel[2] * plane.u_axis[2],
-            rel[0] * plane.v_axis[0] + rel[1] * plane.v_axis[1] + rel[2] * plane.v_axis[2],
-        ];
-        let mut cfg = OsnapConfig {
-            ortho_enabled: self.ortho_enabled,
-            ..OsnapConfig::default()
-        };
-        if !self.osnap_enabled {
-            cfg.enabled.clear();
-        }
-        Some(
-            snap_cursor_2d(sketch, raw_uv, self.sketch_draw_anchor, &cfg)
-                .map_or(raw_uv, |c| c.point),
+        project_screen_to_sketch_2d_with(
+            &self.scene.camera,
+            self.viewport_size,
+            sketch,
+            self.sketch_draw_anchor,
+            self.osnap_enabled,
+            self.ortho_enabled,
+            px,
+            py,
         )
     }
 
@@ -528,17 +611,7 @@ impl StudioState {
     pub const fn is_sketch_draw_tool_active(&self) -> bool {
         let in_2d =
             self.in_sketch_session() || matches!(self.active_profile, WorkspaceProfile::Drafting2d);
-        in_2d
-            && matches!(
-                self.active_tool,
-                Some(
-                    CadIcon::Line
-                        | CadIcon::Rectangle
-                        | CadIcon::Circle
-                        | CadIcon::Arc
-                        | CadIcon::Spline
-                )
-            )
+        is_sketch_draw_tool_active_parts(in_2d, self.active_tool)
     }
 
     /// Enters interactive canvas sketch draw mode for `icon` (`Line`, `Rectangle`, `Circle`,
@@ -720,36 +793,26 @@ impl StudioState {
             return false;
         }
         let _ = self.ensure_active_sketch();
-        let Some(pt) = self.project_screen_to_sketch_2d(px, py) else {
-            if self.sketch_hover_point.take().is_some() {
-                self.bump_sketch_revision();
-                return true;
-            }
+        let Some((ref sketch, _)) = self.active_sketch else {
             return false;
         };
-
-        let hover_changed = self
-            .sketch_hover_point
-            .is_none_or(|prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-4);
-        self.sketch_hover_point = Some(pt);
-
-        let mut scribble_appended = false;
-        if self.active_tool == Some(CadIcon::Spline) && !self.sketch_scribble_points.is_empty() {
-            let far_enough = self
-                .sketch_scribble_points
-                .last()
-                .is_none_or(|last| (last[0] - pt[0]).hypot(last[1] - pt[1]) > 0.25);
-            if far_enough {
-                self.sketch_scribble_points.push(pt);
-                scribble_appended = true;
-            }
-        }
-
-        if hover_changed || scribble_appended {
+        let changed = step_sketch_pointer_move(
+            self.active_tool,
+            sketch,
+            &self.scene.camera,
+            self.viewport_size,
+            self.sketch_draw_anchor,
+            self.osnap_enabled,
+            self.ortho_enabled,
+            &mut self.sketch_hover_point,
+            &mut self.sketch_scribble_points,
+            px,
+            py,
+        );
+        if changed {
             self.bump_sketch_revision();
-            return true;
         }
-        false
+        changed
     }
 
     /// Completes a freehand `Spline` stroke by fitting a clamped cubic NURBS via [`fit_scribble_nurbs`].

@@ -1,0 +1,707 @@
+//! Off-VDOM 60–120 Hz viewport interaction slice isolated from reactive `Signal<StudioState>`.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cadr::brep::TessellationLod;
+use calibr::features::EvaluatorConfig;
+use calibr::model::{BodyId, ConfigId, FeatureId};
+use calibr::sketch::{IconCullConfig, Sketch2d, SketchPlane};
+use calibr::view::{CadScene, DisplayMaterial, HoverState, OrbitCamera, SceneBody, SceneBvh};
+
+use super::core::{orbit_camera_by, pan_camera_by, zoom_camera_by};
+use super::explode::translate_scene_body_delta;
+use super::gizmo::{build_gizmo_patch_with, compute_gizmo_delta};
+use super::picking::{hover_pick_with_bvh, pixel_pick_tolerance_for};
+use super::sketch::{is_sketch_draw_tool_active_parts, step_sketch_pointer_move};
+use super::{ActiveGizmoDrag, StudioState, WorkspaceProfile, explode_axis_label};
+use crate::components::icons::CadIcon;
+use crate::viewport_bridge::SharedViewportBridge;
+
+/// Captured invariant context for off-VDOM 60 Hz gizmo drag preview evaluation.
+#[derive(Debug, Clone)]
+pub struct LiveGizmoContext {
+    /// Next feature identifier to assign in preview CST patches.
+    pub next_fid: FeatureId,
+    /// Upstream dependency feature identifiers for the dragged body.
+    pub deps: Vec<FeatureId>,
+    /// Pre-resolved persistent reference anchor for the dragged face, if any.
+    pub resolved_face_anchor: Option<String>,
+    /// Pre-resolved midpoint for the dragged edge, if any.
+    pub resolved_edge_midpoint: Option<[f64; 3]>,
+    /// Active document configuration identifier at drag start.
+    pub active_config_id: Option<ConfigId>,
+    /// Active 2D sketches map at drag start.
+    pub active_sketches: BTreeMap<String, Sketch2d>,
+    /// Scene pull direction at drag start.
+    pub pull_direction: [f32; 3],
+    /// Display materials keyed by body identifier.
+    pub base_materials: BTreeMap<BodyId, DisplayMaterial>,
+    /// Base `SceneBody` snapshot when dragging an assembly explode step.
+    pub explode_base_body: Option<SceneBody>,
+    /// Explode factor captured at drag start.
+    pub explode_factor: f64,
+}
+
+/// Plain mutable state for high-frequency pointer hover, orbit/pan/zoom, sketch preview, and gizmo drags.
+#[derive(Debug, Clone)]
+pub struct ViewportLiveData {
+    /// Cached viewport pixel dimensions `(width, height)`.
+    pub viewport_size: (u32, u32),
+    /// Live viewport orbit camera.
+    pub camera: OrbitCamera,
+    /// `true` when `camera` has live drag edits not yet flushed into `StudioState`.
+    pub camera_dirty: bool,
+    /// Live hovered entity under the pointer.
+    pub hover: HoverState,
+    /// `true` when `hover` differs from the last synced `StudioState` hover.
+    pub hover_dirty: bool,
+    /// Active CAD toolbar tool mirrored for off-VDOM sketch checks.
+    pub active_tool: Option<CadIcon>,
+    /// `true` when 2D sketch or `Drafting2d` interaction is active.
+    pub in_sketch_2d: bool,
+    /// Mirrors `StudioState::osnap_enabled`.
+    pub osnap_enabled: bool,
+    /// Mirrors `StudioState::ortho_enabled`.
+    pub ortho_enabled: bool,
+    /// Active 2D sketch mirrored for off-VDOM ray-to-plane snap math.
+    pub active_sketch: Option<(Sketch2d, IconCullConfig)>,
+    /// First-click anchor point `[u, v]` for interactive sketch rubber-band preview.
+    pub sketch_draw_anchor: Option<[f64; 2]>,
+    /// Live 2D cursor hover coordinate `[u, v]` on the active sketch plane.
+    pub sketch_hover_point: Option<[f64; 2]>,
+    /// Accumulated freehand spline stroke samples `[u, v]` during live drag.
+    pub sketch_scribble_points: Vec<[f64; 2]>,
+    /// `true` when live sketch hover/scribble differs from `StudioState`.
+    pub sketch_dirty: bool,
+    /// Active interactive 3D gizmo drag session, if any.
+    pub active_gizmo_drag: Option<ActiveGizmoDrag>,
+    /// Invariant evaluation context captured when gizmo drag started.
+    pub gizmo_context: Option<LiveGizmoContext>,
+    /// Most recent screen coordinate `[x, y]` during a gizmo drag.
+    pub last_gizmo_screen: Option<[f64; 2]>,
+    /// Staged preview meshes produced during off-VDOM gizmo drag.
+    pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
+    /// Live formatted `dim_hud` delta readout produced during gizmo drag.
+    pub gizmo_dim_label: Option<String>,
+    /// `true` when a gizmo drag preview updated ahead of `StudioState`.
+    pub gizmo_dirty: bool,
+    /// Cached SAH BVH paired with the `geometry_revision` it was built for.
+    pub bvh_cache: Option<(u64, Arc<SceneBvh>)>,
+    /// `StudioState::geometry_revision` currently tracked by this live slice.
+    pub bvh_geometry_revision: u64,
+    /// Last `StudioState::scene_revision` synchronized into this slice.
+    pub synced_scene_revision: u64,
+    /// Last `StudioState::sketch_revision` synchronized into this slice.
+    pub synced_sketch_revision: u64,
+    /// Last `StudioState::geometry_revision` synchronized into this slice.
+    pub synced_geometry_revision: u64,
+}
+
+impl ViewportLiveData {
+    /// Captures an initial [`ViewportLiveData`] snapshot from `state`.
+    #[must_use]
+    pub fn from_state(state: &StudioState) -> Self {
+        Self {
+            viewport_size: state.viewport_size,
+            camera: state.scene.camera,
+            camera_dirty: false,
+            hover: state.scene.hover,
+            hover_dirty: false,
+            active_tool: state.active_tool,
+            in_sketch_2d: state.in_sketch_session()
+                || matches!(state.active_profile, WorkspaceProfile::Drafting2d),
+            osnap_enabled: state.osnap_enabled,
+            ortho_enabled: state.ortho_enabled,
+            active_sketch: state.active_sketch.clone(),
+            sketch_draw_anchor: state.sketch_draw_anchor,
+            sketch_hover_point: state.sketch_hover_point,
+            sketch_scribble_points: state.sketch_scribble_points.clone(),
+            sketch_dirty: false,
+            active_gizmo_drag: state.active_gizmo_drag.clone(),
+            gizmo_context: None,
+            last_gizmo_screen: None,
+            preview_bodies: None,
+            gizmo_dim_label: None,
+            gizmo_dirty: false,
+            bvh_cache: state.bvh_cache.clone(),
+            bvh_geometry_revision: state.geometry_revision,
+            synced_scene_revision: state.scene_revision,
+            synced_sketch_revision: state.sketch_revision,
+            synced_geometry_revision: state.geometry_revision,
+        }
+    }
+}
+
+/// Extracted live overrides applied by `sync_bridge_live` without nesting mutex locks.
+#[derive(Debug, Clone)]
+pub struct LiveBridgeDelta {
+    /// Monotonic `ViewportLiveSlice` revision.
+    pub live_revision: u64,
+    /// Updated camera when `camera_dirty` was set.
+    pub camera: Option<OrbitCamera>,
+    /// Updated hover highlight when `hover_dirty` was set.
+    pub hover: Option<HoverState>,
+    /// Updated sketch state when `sketch_dirty` was set.
+    pub sketch_override: Option<LiveSketchDelta>,
+    /// Staged body mesh overrides when `gizmo_dirty` produced preview meshes.
+    pub preview_bodies: Option<BTreeMap<BodyId, SceneBody>>,
+}
+
+/// Sketch overlay fields transferred by [`LiveBridgeDelta`].
+#[derive(Debug, Clone)]
+pub struct LiveSketchDelta {
+    /// Active sketch if initialized lazily off-VDOM.
+    pub active_sketch: Option<(Sketch2d, IconCullConfig)>,
+    /// Live cursor hover coordinate `[u, v]` on the active sketch plane.
+    pub sketch_hover_point: Option<[f64; 2]>,
+    /// Live freehand spline samples `[u, v]`.
+    pub sketch_scribble_points: Vec<[f64; 2]>,
+}
+
+/// Thread-safe, non-reactive off-VDOM viewport slice provided via Dioxus context (`use_context_provider`)
+/// without subscribing `StudioRoot` or other VDOM components to 60–120 Hz pointer updates.
+#[derive(Clone, Debug)]
+pub struct ViewportLiveSlice {
+    data: Arc<Mutex<ViewportLiveData>>,
+    revision: Arc<AtomicU64>,
+}
+
+impl ViewportLiveSlice {
+    /// Creates a new [`ViewportLiveSlice`] initialized from `state`.
+    #[must_use]
+    pub fn new(state: &StudioState) -> Self {
+        Self {
+            data: Arc::new(Mutex::new(ViewportLiveData::from_state(state))),
+            revision: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns the monotonic off-VDOM live revision counter.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Increments and returns the off-VDOM live revision counter.
+    pub fn bump_revision(&self) -> u64 {
+        self.revision
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    /// Updates cached viewport pixel dimensions without touching `Signal<StudioState>`.
+    pub fn set_viewport_size(&self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Ok(mut data) = self.data.lock() {
+            data.viewport_size = (width, height);
+        }
+    }
+
+    /// Refreshes non-dirty live fields from `state` when `StudioState` revisions advanced outside `onmousemove`.
+    pub fn sync_from_state_if_needed(&self, state: &StudioState) {
+        let Ok(mut data) = self.data.lock() else {
+            return;
+        };
+        let in_2d = state.in_sketch_session()
+            || matches!(state.active_profile, WorkspaceProfile::Drafting2d);
+        if data.synced_scene_revision == state.scene_revision
+            && data.synced_sketch_revision == state.sketch_revision
+            && data.synced_geometry_revision == state.geometry_revision
+            && data.viewport_size == state.viewport_size
+            && data.active_tool == state.active_tool
+            && data.in_sketch_2d == in_2d
+            && data.osnap_enabled == state.osnap_enabled
+            && data.ortho_enabled == state.ortho_enabled
+        {
+            return;
+        }
+        data.viewport_size = state.viewport_size;
+        if !data.camera_dirty {
+            data.camera = state.scene.camera;
+        }
+        if !data.hover_dirty {
+            data.hover = state.scene.hover;
+        }
+        data.active_tool = state.active_tool;
+        data.in_sketch_2d = in_2d;
+        data.osnap_enabled = state.osnap_enabled;
+        data.ortho_enabled = state.ortho_enabled;
+        if !data.sketch_dirty {
+            data.active_sketch = state.active_sketch.clone();
+            data.sketch_draw_anchor = state.sketch_draw_anchor;
+            data.sketch_hover_point = state.sketch_hover_point;
+            data.sketch_scribble_points = state.sketch_scribble_points.clone();
+        }
+        if !data.gizmo_dirty {
+            data.active_gizmo_drag = state.active_gizmo_drag.clone();
+        }
+        if state.geometry_revision != data.bvh_geometry_revision {
+            data.bvh_cache = state.bvh_cache.clone();
+            data.bvh_geometry_revision = state.geometry_revision;
+            data.hover = state.scene.hover;
+            data.hover_dirty = false;
+        } else if data.bvh_cache.is_none() && state.bvh_cache.is_some() {
+            data.bvh_cache = state.bvh_cache.clone();
+        }
+        data.synced_scene_revision = state.scene_revision;
+        data.synced_sketch_revision = state.sketch_revision;
+        data.synced_geometry_revision = state.geometry_revision;
+    }
+
+    /// Unconditionally resets all live fields and dirty flags from `state` after `StudioState` syncs.
+    pub fn reset_from_state(&self, state: &StudioState) {
+        let Ok(mut data) = self.data.lock() else {
+            return;
+        };
+        let preserved_bvh = if data.bvh_geometry_revision == state.geometry_revision {
+            state.bvh_cache.clone().or_else(|| data.bvh_cache.clone())
+        } else {
+            state.bvh_cache.clone()
+        };
+        *data = ViewportLiveData::from_state(state);
+        data.bvh_cache = preserved_bvh;
+    }
+
+    /// Captures invariant gizmo evaluation context after `StudioState::begin_gizmo_drag` succeeds.
+    pub fn seed_gizmo_context_from_state(&self, state: &StudioState) {
+        let Some(ref drag) = state.active_gizmo_drag else {
+            return;
+        };
+        let fid = state.next_feature_id();
+        let deps: Vec<FeatureId> = state
+            .latest_feature_id_for_body(drag.target_body)
+            .into_iter()
+            .collect();
+        let resolved_face_anchor = drag
+            .target_face
+            .and_then(|f| state.resolve_face_ptn_anchor(drag.target_body, f));
+        let resolved_edge_midpoint = drag
+            .target_edge
+            .and_then(|e| state.resolve_edge_midpoint(drag.target_body, e));
+        let base_materials = state
+            .scene
+            .bodies
+            .iter()
+            .map(|(&bid, b)| (bid, b.material))
+            .collect();
+        let explode_base_body = if drag.explode_base_steps.is_some() {
+            state.scene.bodies.get(&drag.target_body).cloned()
+        } else {
+            None
+        };
+        let ctx = LiveGizmoContext {
+            next_fid: fid,
+            deps,
+            resolved_face_anchor,
+            resolved_edge_midpoint,
+            active_config_id: state.active_config_id,
+            active_sketches: state.active_sketches_map(),
+            pull_direction: state.scene.pull_direction,
+            base_materials,
+            explode_base_body,
+            explode_factor: state.explode_factor,
+        };
+        if let Ok(mut data) = self.data.lock() {
+            data.active_gizmo_drag = Some(drag.clone());
+            data.gizmo_context = Some(ctx);
+            data.last_gizmo_screen = Some(drag.start_screen);
+            data.preview_bodies = None;
+            data.gizmo_dim_label = None;
+            data.gizmo_dirty = false;
+        }
+    }
+
+    /// Returns `true` when an interactive gizmo drag, spline stroke, or 2D sketch draw tool is active.
+    #[must_use]
+    pub fn is_gizmo_or_sketch_active(&self, nav_action_none: bool) -> bool {
+        let Ok(data) = self.data.lock() else {
+            return false;
+        };
+        data.active_gizmo_drag.is_some()
+            || !data.sketch_scribble_points.is_empty()
+            || (nav_action_none
+                && is_sketch_draw_tool_active_parts(data.in_sketch_2d, data.active_tool))
+    }
+
+    /// Returns `true` when a 2D sketch draw tool is currently active in the live slice.
+    #[must_use]
+    pub fn is_sketch_draw_tool_active(&self) -> bool {
+        let Ok(data) = self.data.lock() else {
+            return false;
+        };
+        is_sketch_draw_tool_active_parts(data.in_sketch_2d, data.active_tool)
+    }
+
+    /// Returns `true` when an interactive gizmo drag is currently active in the live slice.
+    #[must_use]
+    pub fn has_active_gizmo_drag(&self) -> bool {
+        self.data
+            .lock()
+            .ok()
+            .is_some_and(|data| data.active_gizmo_drag.is_some())
+    }
+
+    /// Returns the live hovered entity currently stored in this slice.
+    #[must_use]
+    pub fn hover(&self) -> HoverState {
+        self.data
+            .lock()
+            .ok()
+            .map_or_else(HoverState::default, |d| d.hover)
+    }
+
+    /// Returns the live camera currently stored in this slice.
+    #[must_use]
+    pub fn camera(&self) -> Option<OrbitCamera> {
+        self.data.lock().ok().map(|d| d.camera)
+    }
+
+    /// Orbits the live camera by pixel deltas `(dx, dy)` without writing `Signal<StudioState>`.
+    pub fn orbit_by_live(&self, dx: f64, dy: f64) {
+        if let Ok(mut data) = self.data.lock() {
+            orbit_camera_by(&mut data.camera, dx, dy);
+            data.camera_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    /// Pans the live camera by pixel deltas `(dx, dy)` without writing `Signal<StudioState>`.
+    pub fn pan_by_live(&self, dx: f64, dy: f64) {
+        if let Ok(mut data) = self.data.lock() {
+            let h = data.viewport_size.1;
+            pan_camera_by(&mut data.camera, h, dx, dy);
+            data.camera_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    /// Zooms the live camera toward pixel cursor `(cursor_x, cursor_y)` without writing `Signal<StudioState>`.
+    pub fn zoom_by_live(&self, delta_y: f64, cursor_x: f64, cursor_y: f64) {
+        if let Ok(mut data) = self.data.lock() {
+            let (w, h) = data.viewport_size;
+            let ndc_x = (cursor_x / f64::from(w.max(1))) * 2.0 - 1.0;
+            let ndc_y = 1.0 - (cursor_y / f64::from(h.max(1))) * 2.0;
+            zoom_camera_by(&mut data.camera, delta_y, ndc_x, ndc_y);
+            data.camera_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    /// Runs cached SAH BVH hover picking at `(px, py)` off-VDOM, returning `true` when hover changed.
+    pub fn hover_at_live(&self, bridge: &SharedViewportBridge, px: f64, py: f64) -> bool {
+        let (cached_bvh, rev_key, camera, vp_size, prev_hover) = {
+            let Ok(data) = self.data.lock() else {
+                return false;
+            };
+            let bvh = data
+                .bvh_cache
+                .as_ref()
+                .filter(|(rev, _)| *rev == data.bvh_geometry_revision)
+                .map(|(_, b)| Arc::clone(b));
+            (
+                bvh,
+                data.bvh_geometry_revision,
+                data.camera,
+                data.viewport_size,
+                data.hover,
+            )
+        };
+
+        let bvh = match cached_bvh {
+            Some(b) => b,
+            None => {
+                let scene = match bridge.lock() {
+                    Ok(guard) => Arc::clone(&guard.latest.scene),
+                    Err(_) => return false,
+                };
+                let built = Arc::new(SceneBvh::build(&scene));
+                if let Ok(mut data) = self.data.lock()
+                    && data.bvh_geometry_revision == rev_key
+                {
+                    data.bvh_cache = Some((rev_key, Arc::clone(&built)));
+                }
+                built
+            }
+        };
+
+        let next_hover = hover_pick_with_bvh(&bvh, &camera, vp_size, px, py);
+        if next_hover == prev_hover {
+            return false;
+        }
+        if let Ok(mut data) = self.data.lock() {
+            if data.hover == next_hover {
+                return false;
+            }
+            data.hover = next_hover;
+            data.hover_dirty = true;
+            self.bump_revision();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates live sketch hover point and freehand spline samples off-VDOM, returning `true` on change.
+    pub fn sketch_pointer_move_live(&self, px: f64, py: f64) -> bool {
+        let Ok(mut data) = self.data.lock() else {
+            return false;
+        };
+        if !is_sketch_draw_tool_active_parts(data.in_sketch_2d, data.active_tool) {
+            return false;
+        }
+        let active_tool = data.active_tool;
+        let camera = data.camera;
+        let viewport_size = data.viewport_size;
+        let draw_anchor = data.sketch_draw_anchor;
+        let osnap_enabled = data.osnap_enabled;
+        let ortho_enabled = data.ortho_enabled;
+        let data_ref = &mut *data;
+        let (sketch, _) = data_ref
+            .active_sketch
+            .get_or_insert_with(|| (Sketch2d::new(SketchPlane::xy()), IconCullConfig::default()));
+
+        let changed = step_sketch_pointer_move(
+            active_tool,
+            sketch,
+            &camera,
+            viewport_size,
+            draw_anchor,
+            osnap_enabled,
+            ortho_enabled,
+            &mut data_ref.sketch_hover_point,
+            &mut data_ref.sketch_scribble_points,
+            px,
+            py,
+        );
+        if changed {
+            data_ref.sketch_dirty = true;
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// Updates the live gizmo drag delta and stages preview body meshes off-VDOM with zero undo pushes.
+    pub fn update_gizmo_drag_live(&self, screen_x: f64, screen_y: f64) -> bool {
+        let (drag_snap, ctx_opt, camera_eye) = {
+            let Ok(mut data) = self.data.lock() else {
+                return false;
+            };
+            let mm_per_px =
+                pixel_pick_tolerance_for(&data.camera, data.viewport_size, 1.0).max(0.15);
+            let Some(ref mut drag) = data.active_gizmo_drag else {
+                return false;
+            };
+            let delta =
+                compute_gizmo_delta(drag.kind, drag.start_screen, screen_x, screen_y, mm_per_px);
+            drag.current_delta_mm = delta;
+            let drag_snap = drag.clone();
+            let unit = if drag_snap.kind == calibr::view::GizmoKind::DraftAngleRing {
+                "deg"
+            } else {
+                "mm"
+            };
+            data.last_gizmo_screen = Some([screen_x, screen_y]);
+            data.gizmo_dim_label = Some(format!("{delta:+.2} {unit}"));
+            data.gizmo_dirty = true;
+            (drag_snap, data.gizmo_context.clone(), data.camera.eye)
+        };
+
+        let Some(ctx) = ctx_opt else {
+            self.bump_revision();
+            return true;
+        };
+
+        if drag_snap.explode_base_steps.is_some() {
+            let (axis_idx, pos_axis, neg_axis) = match drag_snap.kind {
+                calibr::view::GizmoKind::TranslateAxisX => {
+                    (0usize, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0])
+                }
+                calibr::view::GizmoKind::TranslateAxisY => {
+                    (1usize, [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])
+                }
+                _ => (2usize, [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]),
+            };
+            let base_along = drag_snap.explode_base_offset[axis_idx];
+            let signed_dist = base_along + drag_snap.current_delta_mm;
+            let (unit_axis, abs_dist) = if signed_dist >= 0.0 {
+                (pos_axis, signed_dist)
+            } else {
+                (neg_axis, -signed_dist)
+            };
+            let factor = if drag_snap.explode_base_factor <= 1e-6 {
+                1.0
+            } else {
+                ctx.explode_factor.max(1e-6)
+            };
+            let full_dist = abs_dist / factor;
+            let target_offset = [
+                unit_axis[0] * abs_dist,
+                unit_axis[1] * abs_dist,
+                unit_axis[2] * abs_dist,
+            ];
+            let delta = [
+                target_offset[0] - drag_snap.explode_base_offset[0],
+                target_offset[1] - drag_snap.explode_base_offset[1],
+                target_offset[2] - drag_snap.explode_base_offset[2],
+            ];
+            if let Ok(mut data) = self.data.lock() {
+                data.gizmo_dim_label = Some(format!(
+                    "{full_dist:.1} mm ({})",
+                    explode_axis_label(unit_axis)
+                ));
+                if let Some(mut body) = ctx.explode_base_body {
+                    translate_scene_body_delta(&mut body, delta, camera_eye);
+                    let mut bodies = BTreeMap::new();
+                    bodies.insert(drag_snap.target_body, body);
+                    data.preview_bodies = Some(bodies);
+                }
+                self.bump_revision();
+            }
+            return true;
+        }
+
+        if let Some((patch, _)) = build_gizmo_patch_with(
+            &drag_snap,
+            &drag_snap.base_cst,
+            ctx.next_fid,
+            ctx.deps,
+            ctx.resolved_face_anchor.as_deref(),
+            ctx.resolved_edge_midpoint,
+            ctx.pull_direction,
+        ) {
+            let mut preview_doc = drag_snap.base_cst.clone();
+            if preview_doc.apply_patch(&patch).is_ok()
+                && let Ok(eval) = calibr::features::evaluate_document(
+                    &preview_doc,
+                    ctx.active_config_id,
+                    &ctx.active_sketches,
+                    &EvaluatorConfig::default(),
+                )
+            {
+                let mut preview_scene = CadScene::default();
+                for (&bid, body_state) in &eval.bodies {
+                    let mat = ctx
+                        .base_materials
+                        .get(&bid)
+                        .copied()
+                        .unwrap_or_else(DisplayMaterial::aluminum);
+                    let _ = preview_scene.add_solid(
+                        bid,
+                        body_state.name.clone(),
+                        &body_state.solid.model,
+                        body_state.solid.solid,
+                        TessellationLod::Drag,
+                        mat,
+                    );
+                }
+                if let Ok(mut data) = self.data.lock() {
+                    data.preview_bodies = Some(preview_scene.bodies);
+                    self.bump_revision();
+                }
+                return true;
+            }
+        }
+        self.bump_revision();
+        true
+    }
+
+    /// Captures dirty overrides for `sync_bridge_live` without holding `self.data` across bridge locks.
+    #[must_use]
+    pub fn snapshot_delta_for_bridge(&self) -> Option<LiveBridgeDelta> {
+        let rev = self.revision();
+        if rev == 0 {
+            return None;
+        }
+        let Ok(data) = self.data.lock() else {
+            return None;
+        };
+        if !data.camera_dirty && !data.hover_dirty && !data.sketch_dirty && !data.gizmo_dirty {
+            return None;
+        }
+        let sketch_override = if data.sketch_dirty {
+            Some(LiveSketchDelta {
+                active_sketch: data.active_sketch.clone(),
+                sketch_hover_point: data.sketch_hover_point,
+                sketch_scribble_points: data.sketch_scribble_points.clone(),
+            })
+        } else {
+            None
+        };
+        Some(LiveBridgeDelta {
+            live_revision: rev,
+            camera: data.camera_dirty.then_some(data.camera),
+            hover: data.hover_dirty.then_some(data.hover),
+            sketch_override,
+            preview_bodies: if data.gizmo_dirty {
+                data.preview_bodies.clone()
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Flushes any dirty live camera, hover, sketch, or gizmo delta back into `StudioState`.
+    pub fn flush_to_state(&self, state: &mut StudioState) {
+        let Ok(mut data) = self.data.lock() else {
+            return;
+        };
+        if data.viewport_size.0 > 0 && data.viewport_size.1 > 0 {
+            state.set_viewport_size(data.viewport_size.0, data.viewport_size.1);
+        }
+        if data.camera_dirty {
+            state.scene.camera = data.camera;
+            state.bump_scene_revision();
+            data.camera_dirty = false;
+        }
+        if data.hover_dirty {
+            if state.scene.hover != data.hover {
+                state.scene.hover = data.hover;
+                state.bump_scene_revision();
+            }
+            data.hover_dirty = false;
+        }
+        if data.sketch_dirty {
+            if state.active_sketch.is_none() && data.active_sketch.is_some() {
+                state.active_sketch = data.active_sketch.clone();
+            }
+            state.sketch_hover_point = data.sketch_hover_point;
+            state.sketch_scribble_points = data.sketch_scribble_points.clone();
+            state.bump_sketch_revision();
+            data.sketch_dirty = false;
+        }
+        let explode_screen = if data.gizmo_dirty {
+            let is_explode = data
+                .active_gizmo_drag
+                .as_ref()
+                .is_some_and(|d| d.explode_base_steps.is_some());
+            if let (Some(s_drag), Some(l_drag)) = (
+                state.active_gizmo_drag.as_mut(),
+                data.active_gizmo_drag.as_ref(),
+            ) {
+                s_drag.current_delta_mm = l_drag.current_delta_mm;
+            }
+            if let (Some(hud), Some(lbl)) = (state.dim_hud.as_mut(), data.gizmo_dim_label.as_ref())
+                && let Some(slot) = hud.fields.first_mut()
+            {
+                slot.1 = lbl.clone();
+            }
+            data.preview_bodies = None;
+            data.gizmo_dirty = false;
+            if is_explode {
+                data.last_gizmo_screen
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(data);
+        if let Some([sx, sy]) = explode_screen {
+            state.update_gizmo_drag(sx, sy);
+        }
+    }
+}

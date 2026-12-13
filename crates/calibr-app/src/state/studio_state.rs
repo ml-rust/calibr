@@ -148,6 +148,8 @@ pub struct StudioState {
     pub geometry_revision: u64,
     /// Monotonic revision counter bumped when 2D sketch or overlay geometry changes.
     pub sketch_revision: u64,
+    /// Monotonic revision counter bumped only on dock, panel, workspace, tab, zoom, or viewport-size layout changes.
+    pub layout_revision: u64,
     /// Last reported physical viewport pixel dimensions `(width, height)`.
     pub viewport_size: (u32, u32),
     /// Real measured duration of the most recent viewport render in milliseconds.
@@ -371,6 +373,7 @@ impl Default for StudioState {
             scene_revision: 1,
             geometry_revision: 1,
             sketch_revision: 1,
+            layout_revision: 1,
             viewport_size: (1196, 798),
             last_render_ms: None,
             history: CommandHistory::default(),

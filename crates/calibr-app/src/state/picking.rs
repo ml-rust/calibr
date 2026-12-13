@@ -4,11 +4,82 @@ use std::sync::Arc;
 
 use cadr::brep::{EdgeId, FaceId};
 use calibr::model::BodyId;
-use calibr::view::{HoverState, PickEntity, PickHit, ProjectionMode, SceneBvh};
+use calibr::view::{HoverState, OrbitCamera, PickEntity, PickHit, ProjectionMode, SceneBvh};
 
 use super::{InspectorPanel, MassPropsCache, StudioState};
 use crate::document::compute_scene_mass_props;
 use crate::error::AppError;
+
+pub(crate) fn pixel_pick_tolerance_for(
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    px: f64,
+) -> f64 {
+    let h = f64::from(viewport_size.1.max(1));
+    let half_h = 0.5 * h;
+    let world_tol = match camera.projection {
+        ProjectionMode::Perspective => {
+            let dx = camera.target[0] - camera.eye[0];
+            let dy = camera.target[1] - camera.eye[1];
+            let dz = camera.target[2] - camera.eye[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
+            dist * (camera.fov_y * 0.5).tan() * (px / half_h)
+        }
+        ProjectionMode::Orthographic => camera.ortho_half_height * (px / half_h),
+    };
+    world_tol.max(1e-4)
+}
+
+pub(crate) fn ray_for_pixel_with(
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    px: f64,
+    py: f64,
+) -> ([f64; 3], [f64; 3]) {
+    let w = f64::from(viewport_size.0.max(1));
+    let h = f64::from(viewport_size.1.max(1));
+    let ndc_x = (px / w) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (py / h) * 2.0;
+    let aspect = w / h;
+    camera.screen_ray(ndc_x, ndc_y, aspect)
+}
+
+pub(crate) fn hover_pick_with_bvh(
+    bvh: &SceneBvh,
+    camera: &OrbitCamera,
+    viewport_size: (u32, u32),
+    px: f64,
+    py: f64,
+) -> HoverState {
+    let (origin, dir) = ray_for_pixel_with(camera, viewport_size, px, py);
+    let edge_tol = pixel_pick_tolerance_for(camera, viewport_size, 6.0);
+    let vert_tol = pixel_pick_tolerance_for(camera, viewport_size, 9.0);
+    let hits = bvh.pick_ray(origin, dir, edge_tol, vert_tol);
+    if let Some(hit) = hits.first() {
+        match hit.entity {
+            PickEntity::Face(fid) => HoverState {
+                body_id: Some(hit.body_id),
+                face_id: Some(fid),
+                edge_id: None,
+                vertex_id: None,
+            },
+            PickEntity::Edge(eid) => HoverState {
+                body_id: Some(hit.body_id),
+                face_id: None,
+                edge_id: Some(eid),
+                vertex_id: None,
+            },
+            PickEntity::Vertex(vid) => HoverState {
+                body_id: Some(hit.body_id),
+                face_id: None,
+                edge_id: None,
+                vertex_id: Some(vid),
+            },
+        }
+    } else {
+        HoverState::default()
+    }
+}
 impl StudioState {
     /// Returns the cached [`SceneBvh`] for the current `geometry_revision`, building it once on miss.
     pub fn cached_bvh(&mut self) -> Arc<SceneBvh> {
@@ -26,28 +97,11 @@ impl StudioState {
     /// Computes world-space picking tolerance corresponding to `px` screen pixels at the camera target.
     #[must_use]
     pub fn pixel_pick_tolerance(&self, px: f64) -> f64 {
-        let h = f64::from(self.viewport_size.1.max(1));
-        let half_h = 0.5 * h;
-        let world_tol = match self.scene.camera.projection {
-            ProjectionMode::Perspective => {
-                let dx = self.scene.camera.target[0] - self.scene.camera.eye[0];
-                let dy = self.scene.camera.target[1] - self.scene.camera.eye[1];
-                let dz = self.scene.camera.target[2] - self.scene.camera.eye[2];
-                let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-3);
-                dist * (self.scene.camera.fov_y * 0.5).tan() * (px / half_h)
-            }
-            ProjectionMode::Orthographic => self.scene.camera.ortho_half_height * (px / half_h),
-        };
-        world_tol.max(1e-4)
+        pixel_pick_tolerance_for(&self.scene.camera, self.viewport_size, px)
     }
 
     pub(super) fn ray_for_pixel(&self, px: f64, py: f64) -> ([f64; 3], [f64; 3]) {
-        let w = f64::from(self.viewport_size.0.max(1));
-        let h = f64::from(self.viewport_size.1.max(1));
-        let ndc_x = (px / w) * 2.0 - 1.0;
-        let ndc_y = 1.0 - (py / h) * 2.0;
-        let aspect = w / h;
-        self.scene.camera.screen_ray(ndc_x, ndc_y, aspect)
+        ray_for_pixel_with(&self.scene.camera, self.viewport_size, px, py)
     }
 
     fn apply_pick_hit(&mut self, hit: PickHit, suffix: Option<(usize, usize)>) {
@@ -109,37 +163,8 @@ impl StudioState {
 
     /// Performs cached SAH BVH hover picking at viewport pixel `(px, py)` and repaints only when hover changes.
     pub fn hover_at(&mut self, px: f64, py: f64) {
-        let (origin, dir) = self.ray_for_pixel(px, py);
-        let edge_tol = self.pixel_pick_tolerance(6.0);
-        let vert_tol = self.pixel_pick_tolerance(9.0);
         let bvh = self.cached_bvh();
-        let hits = bvh.pick_ray(origin, dir, edge_tol, vert_tol);
-
-        let next_hover = if let Some(hit) = hits.first() {
-            match hit.entity {
-                PickEntity::Face(fid) => HoverState {
-                    body_id: Some(hit.body_id),
-                    face_id: Some(fid),
-                    edge_id: None,
-                    vertex_id: None,
-                },
-                PickEntity::Edge(eid) => HoverState {
-                    body_id: Some(hit.body_id),
-                    face_id: None,
-                    edge_id: Some(eid),
-                    vertex_id: None,
-                },
-                PickEntity::Vertex(vid) => HoverState {
-                    body_id: Some(hit.body_id),
-                    face_id: None,
-                    edge_id: None,
-                    vertex_id: Some(vid),
-                },
-            }
-        } else {
-            HoverState::default()
-        };
-
+        let next_hover = hover_pick_with_bvh(&bvh, &self.scene.camera, self.viewport_size, px, py);
         if self.scene.hover != next_hover {
             self.scene.hover = next_hover;
             self.bump_scene_revision();

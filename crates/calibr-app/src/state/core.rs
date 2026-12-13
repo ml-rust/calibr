@@ -14,6 +14,24 @@ use super::{
 use crate::document::CommandHistory;
 use crate::error::AppError;
 
+pub(crate) fn orbit_camera_by(camera: &mut OrbitCamera, dx: f64, dy: f64) {
+    let scale = 0.008;
+    camera.orbit(dx * scale, dy * scale);
+}
+
+pub(crate) fn pan_camera_by(camera: &mut OrbitCamera, viewport_h: u32, dx: f64, dy: f64) {
+    let h = f64::from(viewport_h.max(1));
+    camera.pan(dx / h, dy / h);
+}
+
+pub(crate) fn zoom_camera_by(camera: &mut OrbitCamera, delta_y: f64, ndc_x: f64, ndc_y: f64) {
+    if !delta_y.is_finite() || delta_y.abs() <= f64::EPSILON {
+        return;
+    }
+    let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+    camera.zoom_toward_cursor(ndc_x, ndc_y, factor);
+}
+
 impl StudioState {
     /// Publishes an `ActivityEvent` onto the in-process [`ActivityBus`](calibr_axp::ActivityBus).
     #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +71,11 @@ impl StudioState {
         self.bump_scene_revision();
     }
 
+    /// Bumps the monotonic layout revision (dock, panel, workspace, tab, zoom, or viewport size).
+    pub fn bump_layout_revision(&mut self) {
+        self.layout_revision = self.layout_revision.saturating_add(1);
+    }
+
     /// Returns the total number of times `SceneBvh` has been rebuilt (diagnostic/test counter).
     #[must_use]
     pub const fn bvh_build_count(&self) -> u64 {
@@ -71,24 +94,23 @@ impl StudioState {
         self.history.dirty
     }
 
-    /// Updates cached viewport pixel dimensions.
+    /// Updates cached viewport pixel dimensions, bumping `layout_revision` only when dimensions change.
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
-        if width > 0 && height > 0 {
+        if width > 0 && height > 0 && self.viewport_size != (width, height) {
             self.viewport_size = (width, height);
+            self.bump_layout_revision();
         }
     }
 
     /// Orbits the active 3D camera by pixel deltas `(dx, dy)` without rebuilding any meshes.
     pub fn orbit_by(&mut self, dx: f64, dy: f64) {
-        let scale = 0.008;
-        self.scene.camera.orbit(dx * scale, dy * scale);
+        orbit_camera_by(&mut self.scene.camera, dx, dy);
         self.bump_scene_revision();
     }
 
     /// Pans the active 3D camera by pixel deltas `(dx, dy)` so geometry tracks the pointer 1:1.
     pub fn pan_by(&mut self, dx: f64, dy: f64) {
-        let h = f64::from(self.viewport_size.1.max(1));
-        self.scene.camera.pan(dx / h, dy / h);
+        pan_camera_by(&mut self.scene.camera, self.viewport_size.1, dx, dy);
         self.bump_scene_revision();
     }
 
@@ -100,8 +122,7 @@ impl StudioState {
         if !delta_y.is_finite() || delta_y.abs() <= f64::EPSILON {
             return;
         }
-        let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-        self.scene.camera.zoom_toward_cursor(ndc_x, ndc_y, factor);
+        zoom_camera_by(&mut self.scene.camera, delta_y, ndc_x, ndc_y);
         self.bump_scene_revision();
     }
 
@@ -214,6 +235,7 @@ impl StudioState {
     /// Toggles Zen mode (`>= 94%` viewport area).
     pub fn toggle_zen_mode(&mut self) {
         self.zen_mode = !self.zen_mode;
+        self.bump_layout_revision();
         self.bump_scene_revision();
     }
 
@@ -352,6 +374,9 @@ impl StudioState {
             self.inspector = InspectorPanel::RenderStudio;
             self.scene.shading = ShadingMode::RealisticPbr;
             self.bump_scene_revision();
+        }
+        if prev_workspace != mode {
+            self.bump_layout_revision();
         }
         self.sync_active_tab_metadata();
     }
@@ -608,7 +633,10 @@ impl StudioState {
     /// syncing persisted settings when interactive.
     pub fn set_ui_zoom_percent(&mut self, percent: u16) -> u16 {
         let normalized = crate::settings::normalize_ui_zoom_percent(percent);
-        self.ui_zoom_percent = normalized;
+        if self.ui_zoom_percent != normalized {
+            self.ui_zoom_percent = normalized;
+            self.bump_layout_revision();
+        }
         self.copilot.settings.studio.ui_zoom_percent = normalized;
         self.toast = Some((false, format!("Interface size: {normalized}%")));
         #[cfg(not(target_arch = "wasm32"))]
@@ -889,6 +917,7 @@ impl StudioState {
         });
         self.active_tab_idx = self.open_tabs.len() - 1;
         self.show_start_hub = false;
+        self.bump_layout_revision();
         self.active_tab_idx
     }
 
@@ -908,6 +937,7 @@ impl StudioState {
             self.restore_tab_snapshot(*session);
         }
         self.sync_active_tab_metadata();
+        self.bump_layout_revision();
         true
     }
 
@@ -929,6 +959,7 @@ impl StudioState {
             self.active_tab_idx = self.open_tabs.len().saturating_sub(1);
         }
         self.sync_active_tab_metadata();
+        self.bump_layout_revision();
         true
     }
 

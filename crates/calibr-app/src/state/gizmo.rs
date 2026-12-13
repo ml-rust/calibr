@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use cadr::brep::{EdgeId, FaceId, TessellationLod};
 use calibr::features::EvaluatorConfig;
-use calibr::model::{BodyId, CstPatch, FeatureDecl, FeatureId, PatchOp};
+use calibr::model::{BodyId, CstDocument, CstPatch, FeatureDecl, FeatureId, PatchOp};
 use calibr::view::{DisplayMaterial, GizmoHandle, GizmoKind, pick_gizmo_handle};
 
 use super::fea_solve::mesh_aabb;
@@ -12,6 +12,213 @@ use super::inspector::format_persistent_ref_anchor;
 use super::{ActiveGizmoDrag, DimHudState, InspectorPanel, StudioState, explode_axis_label};
 use crate::document::upsert_param_patch;
 use crate::error::AppError;
+
+pub(crate) fn compute_gizmo_delta(
+    kind: GizmoKind,
+    start_screen: [f64; 2],
+    screen_x: f64,
+    screen_y: f64,
+    mm_per_px: f64,
+) -> f64 {
+    let dx = screen_x - start_screen[0];
+    let dy = start_screen[1] - screen_y;
+    match kind {
+        GizmoKind::TranslateAxisX => dx * mm_per_px,
+        GizmoKind::DraftAngleRing => (dx * 0.25).clamp(-30.0, 30.0),
+        GizmoKind::FilletRadiusHandle => (dx.hypot(dy) * mm_per_px * 0.5).clamp(0.2, 12.0),
+        _ => dy * mm_per_px,
+    }
+}
+
+pub(crate) fn build_gizmo_patch_with(
+    drag: &ActiveGizmoDrag,
+    doc: &CstDocument,
+    fid: FeatureId,
+    deps: Vec<FeatureId>,
+    resolved_face_anchor: Option<&str>,
+    resolved_edge_midpoint: Option<[f64; 3]>,
+    pull_direction: [f32; 3],
+) -> Option<(CstPatch, String)> {
+    let delta = drag.current_delta_mm;
+    if !delta.is_finite() || delta.abs() < 1e-3 {
+        return None;
+    }
+    match drag.kind {
+        GizmoKind::PushPullArrow => {
+            if let Some(anchor) = resolved_face_anchor {
+                let mut params = BTreeMap::new();
+                params.insert("target".to_string(), anchor.to_string());
+                params.insert("distance".to_string(), format!("{delta:.2} mm"));
+                let mut decl =
+                    FeatureDecl::new(fid, "offset_face", format!("OffsetFace {}", fid.0))
+                        .with_deps(deps)
+                        .with_params(params);
+                decl.body = Some(drag.target_body);
+                return Some((
+                    CstPatch::single(PatchOp::InsertFeature {
+                        before: None,
+                        feature: Box::new(decl),
+                    }),
+                    format!("OffsetFace {delta:+.2} mm"),
+                ));
+            }
+            if let Some(p) = doc
+                .params()
+                .into_iter()
+                .find(|p| p.name.eq_ignore_ascii_case("height"))
+                && let Some(cur) = p
+                    .expr
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<f64>().ok())
+            {
+                let next_h = (cur + delta).max(1.0);
+                return Some((
+                    upsert_param_patch("height", format!("{next_h:.2} mm")),
+                    format!("Push/Pull height {delta:+.2} mm"),
+                ));
+            }
+            let cut = delta < 0.0;
+            let mut params = BTreeMap::new();
+            params.insert("origin".to_string(), "[0 mm, 0 mm, 0 mm]".to_string());
+            params.insert("width".to_string(), "40 mm".to_string());
+            params.insert("depth".to_string(), "30 mm".to_string());
+            params.insert(
+                "height".to_string(),
+                format!("{:.2} mm", delta.abs().max(0.5)),
+            );
+            if cut {
+                params.insert("cut".to_string(), "true".to_string());
+            }
+            let mut decl = FeatureDecl::new(fid, "box", format!("PushPull {}", fid.0))
+                .with_deps(deps)
+                .with_params(params);
+            decl.body = Some(drag.target_body);
+            Some((
+                CstPatch::single(PatchOp::InsertFeature {
+                    before: None,
+                    feature: Box::new(decl),
+                }),
+                format!("Push/Pull {delta:+.2} mm"),
+            ))
+        }
+        GizmoKind::FilletRadiusHandle => {
+            let rad = delta.abs().clamp(0.5, 12.0);
+            let mut params = BTreeMap::new();
+            params.insert("radius".to_string(), format!("{rad:.2} mm"));
+            if let Some(mid) = resolved_edge_midpoint {
+                params.insert(
+                    "edges".to_string(),
+                    format!(
+                        "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
+                        mid[0], mid[1], mid[2]
+                    ),
+                );
+                params.insert("edge_tol".to_string(), "2 mm".to_string());
+            } else {
+                params.insert("edges".to_string(), "all".to_string());
+            }
+            let mut decl = FeatureDecl::new(fid, "fillet", format!("Fillet R{rad:.1}"))
+                .with_deps(deps)
+                .with_params(params);
+            decl.body = Some(drag.target_body);
+            Some((
+                CstPatch::single(PatchOp::InsertFeature {
+                    before: None,
+                    feature: Box::new(decl),
+                }),
+                format!("Fillet R{rad:.2} mm"),
+            ))
+        }
+        GizmoKind::DraftAngleRing => {
+            let ang = delta.clamp(-30.0, 30.0);
+            let pull_str = format!(
+                "[{:.3}, {:.3}, {:.3}]",
+                pull_direction[0], pull_direction[1], pull_direction[2]
+            );
+            if let Some(anchor) = resolved_face_anchor {
+                let mut params = BTreeMap::new();
+                params.insert("face_ref".to_string(), anchor.to_string());
+                params.insert("angle_deg".to_string(), format!("{ang:.2}"));
+                params.insert("pull_direction".to_string(), pull_str);
+                let mut decl =
+                    FeatureDecl::new(fid, "draft_face", format!("DraftFace {ang:.1}deg"))
+                        .with_deps(deps)
+                        .with_params(params);
+                decl.body = Some(drag.target_body);
+                return Some((
+                    CstPatch::single(PatchOp::InsertFeature {
+                        before: None,
+                        feature: Box::new(decl),
+                    }),
+                    format!("DraftFace {ang:+.1}°"),
+                ));
+            }
+            let mut params = BTreeMap::new();
+            params.insert("angle_deg".to_string(), format!("{ang:.2}"));
+            params.insert("pull_direction".to_string(), pull_str);
+            let mut decl = FeatureDecl::new(fid, "draft", format!("Draft {ang:.1}deg"))
+                .with_deps(deps)
+                .with_params(params);
+            decl.body = Some(drag.target_body);
+            Some((
+                CstPatch::single(PatchOp::InsertFeature {
+                    before: None,
+                    feature: Box::new(decl),
+                }),
+                format!("Draft {ang:+.1}°"),
+            ))
+        }
+        GizmoKind::TranslateAxisX | GizmoKind::TranslateAxisY | GizmoKind::TranslateAxisZ => {
+            if let Some(anchor) = resolved_face_anchor {
+                let (dx, dy, dz) = match drag.kind {
+                    GizmoKind::TranslateAxisX => (delta, 0.0, 0.0),
+                    GizmoKind::TranslateAxisY => (0.0, delta, 0.0),
+                    _ => (0.0, 0.0, delta),
+                };
+                let mut params = BTreeMap::new();
+                params.insert("target".to_string(), anchor.to_string());
+                params.insert(
+                    "delta".to_string(),
+                    format!("[{dx:.2} mm, {dy:.2} mm, {dz:.2} mm]"),
+                );
+                let mut decl = FeatureDecl::new(fid, "move_face", format!("MoveFace {}", fid.0))
+                    .with_deps(deps)
+                    .with_params(params);
+                decl.body = Some(drag.target_body);
+                return Some((
+                    CstPatch::single(PatchOp::InsertFeature {
+                        before: None,
+                        feature: Box::new(decl),
+                    }),
+                    format!("MoveFace [{dx:+.2}, {dy:+.2}, {dz:+.2}] mm"),
+                ));
+            }
+            let target_param = match drag.kind {
+                GizmoKind::TranslateAxisX => "width",
+                GizmoKind::TranslateAxisY => "depth",
+                _ => "height",
+            };
+            if let Some(p) = doc
+                .params()
+                .into_iter()
+                .find(|p| p.name.eq_ignore_ascii_case(target_param))
+                && let Some(cur) = p
+                    .expr
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<f64>().ok())
+            {
+                let next_v = (cur + delta).max(1.0);
+                return Some((
+                    upsert_param_patch(target_param, format!("{next_v:.2} mm")),
+                    format!("Direct {target_param} {delta:+.2} mm"),
+                ));
+            }
+            None
+        }
+    }
+}
 
 impl StudioState {
     /// Activates Direct Edit mode with a world-space triad anchor and `DirectEdit` inspector panel.
@@ -327,7 +534,7 @@ impl StudioState {
         Some(format_persistent_ref_anchor(&pref))
     }
 
-    fn resolve_edge_midpoint(&self, bid: BodyId, eid: EdgeId) -> Option<[f64; 3]> {
+    pub(super) fn resolve_edge_midpoint(&self, bid: BodyId, eid: EdgeId) -> Option<[f64; 3]> {
         let body = self.scene.bodies.get(&bid)?;
         let edge = body.mesh.edges.iter().find(|e| e.edge == eid)?;
         if edge.vertex_indices.is_empty() {
@@ -338,207 +545,26 @@ impl StudioState {
     }
 
     pub(super) fn build_gizmo_patch(&self, drag: &ActiveGizmoDrag) -> Option<(CstPatch, String)> {
-        let delta = drag.current_delta_mm;
-        if !delta.is_finite() || delta.abs() < 1e-3 {
-            return None;
-        }
         let fid = self.next_feature_id();
         let deps: Vec<FeatureId> = self
             .latest_feature_id_for_body(drag.target_body)
             .into_iter()
             .collect();
-        match drag.kind {
-            GizmoKind::PushPullArrow => {
-                // When an explicit face is picked and has a live PTN anchor, bind `offset_face`
-                // directly to that PTN ref instead of appending a hardcoded box.
-                if let Some(target_face) = drag.target_face
-                    && let Some(anchor) =
-                        self.resolve_face_ptn_anchor(drag.target_body, target_face)
-                {
-                    let mut params = BTreeMap::new();
-                    params.insert("target".to_string(), anchor);
-                    params.insert("distance".to_string(), format!("{delta:.2} mm"));
-                    let mut decl =
-                        FeatureDecl::new(fid, "offset_face", format!("OffsetFace {}", fid.0))
-                            .with_deps(deps)
-                            .with_params(params);
-                    decl.body = Some(drag.target_body);
-                    return Some((
-                        CstPatch::single(PatchOp::InsertFeature {
-                            before: None,
-                            feature: Box::new(decl),
-                        }),
-                        format!("OffsetFace {delta:+.2} mm"),
-                    ));
-                }
-                // Otherwise update top-level `height` param if present for smooth parametric drag.
-                if let Some(p) = self
-                    .history
-                    .doc
-                    .params()
-                    .into_iter()
-                    .find(|p| p.name.eq_ignore_ascii_case("height"))
-                    && let Some(cur) = p
-                        .expr
-                        .split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse::<f64>().ok())
-                {
-                    let next_h = (cur + delta).max(1.0);
-                    return Some((
-                        upsert_param_patch("height", format!("{next_h:.2} mm")),
-                        format!("Push/Pull height {delta:+.2} mm"),
-                    ));
-                }
-                let cut = delta < 0.0;
-                let mut params = BTreeMap::new();
-                params.insert("origin".to_string(), "[0 mm, 0 mm, 0 mm]".to_string());
-                params.insert("width".to_string(), "40 mm".to_string());
-                params.insert("depth".to_string(), "30 mm".to_string());
-                params.insert(
-                    "height".to_string(),
-                    format!("{:.2} mm", delta.abs().max(0.5)),
-                );
-                if cut {
-                    params.insert("cut".to_string(), "true".to_string());
-                }
-                let mut decl = FeatureDecl::new(fid, "box", format!("PushPull {}", fid.0))
-                    .with_deps(deps)
-                    .with_params(params);
-                decl.body = Some(drag.target_body);
-                Some((
-                    CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
-                        feature: Box::new(decl),
-                    }),
-                    format!("Push/Pull {delta:+.2} mm"),
-                ))
-            }
-            GizmoKind::FilletRadiusHandle => {
-                let rad = delta.abs().clamp(0.5, 12.0);
-                let mut params = BTreeMap::new();
-                params.insert("radius".to_string(), format!("{rad:.2} mm"));
-                if let Some(target_edge) = drag.target_edge
-                    && let Some(mid) = self.resolve_edge_midpoint(drag.target_body, target_edge)
-                {
-                    params.insert(
-                        "edges".to_string(),
-                        format!(
-                            "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
-                            mid[0], mid[1], mid[2]
-                        ),
-                    );
-                    params.insert("edge_tol".to_string(), "2 mm".to_string());
-                } else {
-                    params.insert("edges".to_string(), "all".to_string());
-                }
-                let mut decl = FeatureDecl::new(fid, "fillet", format!("Fillet R{rad:.1}"))
-                    .with_deps(deps)
-                    .with_params(params);
-                decl.body = Some(drag.target_body);
-                Some((
-                    CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
-                        feature: Box::new(decl),
-                    }),
-                    format!("Fillet R{rad:.2} mm"),
-                ))
-            }
-            GizmoKind::DraftAngleRing => {
-                let ang = delta.clamp(-30.0, 30.0);
-                let pull = self.scene.pull_direction;
-                let pull_str = format!("[{:.3}, {:.3}, {:.3}]", pull[0], pull[1], pull[2]);
-                if let Some(target_face) = drag.target_face
-                    && let Some(anchor) =
-                        self.resolve_face_ptn_anchor(drag.target_body, target_face)
-                {
-                    let mut params = BTreeMap::new();
-                    params.insert("face_ref".to_string(), anchor);
-                    params.insert("angle_deg".to_string(), format!("{ang:.2}"));
-                    params.insert("pull_direction".to_string(), pull_str);
-                    let mut decl =
-                        FeatureDecl::new(fid, "draft_face", format!("DraftFace {ang:.1}deg"))
-                            .with_deps(deps)
-                            .with_params(params);
-                    decl.body = Some(drag.target_body);
-                    return Some((
-                        CstPatch::single(PatchOp::InsertFeature {
-                            before: None,
-                            feature: Box::new(decl),
-                        }),
-                        format!("DraftFace {ang:+.1}°"),
-                    ));
-                }
-                let mut params = BTreeMap::new();
-                params.insert("angle_deg".to_string(), format!("{ang:.2}"));
-                params.insert("pull_direction".to_string(), pull_str);
-                let mut decl = FeatureDecl::new(fid, "draft", format!("Draft {ang:.1}deg"))
-                    .with_deps(deps)
-                    .with_params(params);
-                decl.body = Some(drag.target_body);
-                Some((
-                    CstPatch::single(PatchOp::InsertFeature {
-                        before: None,
-                        feature: Box::new(decl),
-                    }),
-                    format!("Draft {ang:+.1}°"),
-                ))
-            }
-            GizmoKind::TranslateAxisX | GizmoKind::TranslateAxisY | GizmoKind::TranslateAxisZ => {
-                if let Some(target_face) = drag.target_face
-                    && let Some(anchor) =
-                        self.resolve_face_ptn_anchor(drag.target_body, target_face)
-                {
-                    let (dx, dy, dz) = match drag.kind {
-                        GizmoKind::TranslateAxisX => (delta, 0.0, 0.0),
-                        GizmoKind::TranslateAxisY => (0.0, delta, 0.0),
-                        _ => (0.0, 0.0, delta),
-                    };
-                    let mut params = BTreeMap::new();
-                    params.insert("target".to_string(), anchor);
-                    params.insert(
-                        "delta".to_string(),
-                        format!("[{dx:.2} mm, {dy:.2} mm, {dz:.2} mm]"),
-                    );
-                    let mut decl =
-                        FeatureDecl::new(fid, "move_face", format!("MoveFace {}", fid.0))
-                            .with_deps(deps)
-                            .with_params(params);
-                    decl.body = Some(drag.target_body);
-                    return Some((
-                        CstPatch::single(PatchOp::InsertFeature {
-                            before: None,
-                            feature: Box::new(decl),
-                        }),
-                        format!("MoveFace [{dx:+.2}, {dy:+.2}, {dz:+.2}] mm"),
-                    ));
-                }
-                let target_param = match drag.kind {
-                    GizmoKind::TranslateAxisX => "width",
-                    GizmoKind::TranslateAxisY => "depth",
-                    _ => "height",
-                };
-                if let Some(p) = self
-                    .history
-                    .doc
-                    .params()
-                    .into_iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(target_param))
-                    && let Some(cur) = p
-                        .expr
-                        .split_whitespace()
-                        .next()
-                        .and_then(|t| t.parse::<f64>().ok())
-                {
-                    let next_v = (cur + delta).max(1.0);
-                    return Some((
-                        upsert_param_patch(target_param, format!("{next_v:.2} mm")),
-                        format!("Direct {target_param} {delta:+.2} mm"),
-                    ));
-                }
-                None
-            }
-        }
+        let face_anchor = drag
+            .target_face
+            .and_then(|fid_ref| self.resolve_face_ptn_anchor(drag.target_body, fid_ref));
+        let edge_mid = drag
+            .target_edge
+            .and_then(|eid_ref| self.resolve_edge_midpoint(drag.target_body, eid_ref));
+        build_gizmo_patch_with(
+            drag,
+            &self.history.doc,
+            fid,
+            deps,
+            face_anchor.as_deref(),
+            edge_mid,
+            self.scene.pull_direction,
+        )
     }
 
     /// Updates the active gizmo drag delta from `(screen_x, screen_y)`, refreshes the live
@@ -548,14 +574,8 @@ impl StudioState {
         let Some(ref mut drag) = self.active_gizmo_drag else {
             return;
         };
-        let dx = screen_x - drag.start_screen[0];
-        let dy = drag.start_screen[1] - screen_y;
-        let delta = match drag.kind {
-            GizmoKind::TranslateAxisX => dx * mm_per_px,
-            GizmoKind::DraftAngleRing => (dx * 0.25).clamp(-30.0, 30.0),
-            GizmoKind::FilletRadiusHandle => (dx.hypot(dy) * mm_per_px * 0.5).clamp(0.2, 12.0),
-            _ => dy * mm_per_px,
-        };
+        let delta =
+            compute_gizmo_delta(drag.kind, drag.start_screen, screen_x, screen_y, mm_per_px);
         drag.current_delta_mm = delta;
         let unit = if drag.kind == GizmoKind::DraftAngleRing {
             "deg"

@@ -22,6 +22,7 @@ use crate::components::status_bar::StatusBar;
 use crate::components::tool_strip::{ToolStrip, execute_toolbar_action};
 use crate::components::top_bar::TopBar;
 use crate::components::viewport::{Viewport, dispatch_open_file};
+use crate::components::widgets::{OverlayPortalState, ShellOverlayPortal};
 use crate::document::{has_native_file_dialog, open_file_dialog, save_file_dialog};
 use crate::scenes::default_launch_state;
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,6 +103,14 @@ fn take_live_action_receiver() -> Option<calibr_axp::LiveActionReceiver> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.take()
+}
+
+/// Identifies which viewport overlay input currently holds keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewportInputFocus {
+    DimHud,
+    PaletteQuery,
+    DraftingCommand,
 }
 
 /// Live registry of mounted Blitz DOM element handles keyed by semantic UI element ID.
@@ -301,6 +310,8 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
     let mounted_nodes = use_context_provider(|| LiveMountedNodes {
         nodes: CopyValue::new(BTreeMap::new()),
     });
+    let _overlay_portal = use_context_provider(|| Signal::new(OverlayPortalState::default()));
+    let _vp_focus = use_context_provider(|| Signal::new(None::<ViewportInputFocus>));
 
     #[cfg(not(target_arch = "wasm32"))]
     use_effect(move || {
@@ -585,6 +596,7 @@ pub fn StudioRoot(props: StudioRootProps) -> Element {
             if !zen_mode {
                 StatusBar {}
             }
+            ShellOverlayPortal {}
             if show_start_hub {
                 StartHub {}
             } else if let Some(tut) = active_tutorial {
@@ -732,6 +744,8 @@ fn capture_window_geometry(
 fn GlobalShortcutsHost() -> Element {
     let mut state = use_context::<Signal<StudioState>>();
     let bridge = use_context::<CopyValue<SharedViewportBridge>>();
+    let mut overlay_portal = use_context::<Signal<OverlayPortalState>>();
+    let mut vp_focus = use_context::<Signal<Option<ViewportInputFocus>>>();
     let mut modifiers = use_signal(ModifiersState::empty);
     let window_ctx = try_consume_context::<Arc<dyn Window>>();
     #[cfg(not(target_arch = "wasm32"))]
@@ -936,6 +950,10 @@ fn GlobalShortcutsHost() -> Element {
 
             match &key_event.logical_key {
                 Key::Named(NamedKey::Escape) => {
+                    if overlay_portal.read().is_open() {
+                        overlay_portal.write().close();
+                        return;
+                    }
                     let mut app = state.write();
                     let has_transient_popup = app.active_gizmo_drag.is_some()
                         || app.command_palette.is_some()
@@ -947,33 +965,76 @@ fn GlobalShortcutsHost() -> Element {
                     if has_transient_popup || !app.cancel_sketch_draw_or_tool() {
                         app.dismiss_overlays();
                     }
+                    if !app.text_input_focused {
+                        vp_focus.set(None);
+                    }
                     sync_bridge(&bridge.read(), &app);
                 }
-                Key::Named(NamedKey::Tab) if !input_focused => {
-                    let mut app = state.write();
-                    if let Some(ref mut hud) = app.dim_hud
-                        && !hud.fields.is_empty()
+                Key::Named(NamedKey::ArrowUp) if overlay_portal.read().is_open() => {
+                    overlay_portal.write().move_highlight(-1);
+                }
+                Key::Named(NamedKey::ArrowDown) if overlay_portal.read().is_open() => {
+                    overlay_portal.write().move_highlight(1);
+                }
+                Key::Named(NamedKey::Tab) => {
+                    let cur_focus = *vp_focus.read();
+                    if !input_focused
+                        || matches!(cur_focus, None | Some(ViewportInputFocus::DimHud))
                     {
-                        hud.active_idx = (hud.active_idx + 1) % hud.fields.len();
+                        let mut app = state.write();
+                        if let Some(ref mut hud) = app.dim_hud
+                            && !hud.fields.is_empty()
+                        {
+                            let len = hud.fields.len();
+                            hud.active_idx = if shift {
+                                (hud.active_idx + len - 1) % len
+                            } else {
+                                (hud.active_idx + 1) % len
+                            };
+                        }
                     }
                 }
-                Key::Named(NamedKey::Enter) if !input_focused => {
-                    let top_palette_cmd = state
-                        .read()
-                        .command_palette
-                        .as_ref()
-                        .and_then(|(_, items)| items.first().map(|(label, _, _)| label.clone()));
+                Key::Named(NamedKey::Enter) => {
+                    if overlay_portal.read().is_open() {
+                        let taken = overlay_portal.write().take_selection(None);
+                        if let Some((val, cb)) = taken
+                            && let Some(cb) = cb
+                        {
+                            cb.call(val);
+                        }
+                        return;
+                    }
+                    let cur_focus = *vp_focus.read();
+                    let top_palette_cmd = if !input_focused
+                        || cur_focus == Some(ViewportInputFocus::PaletteQuery)
+                    {
+                        state
+                            .read()
+                            .command_palette
+                            .as_ref()
+                            .and_then(|(_, items)| items.first().map(|(label, _, _)| label.clone()))
+                    } else {
+                        None
+                    };
                     if let Some(cmd_label) = top_palette_cmd {
                         let mut app = state.write();
                         if let Err(err) = app.execute_palette_command(&cmd_label) {
                             app.toast = Some((true, format!("{err}")));
                         }
+                        app.text_input_focused = false;
+                        vp_focus.set(None);
                         sync_bridge(&bridge.read(), &app);
-                    } else if state.read().dim_hud.is_some() {
+                    } else if state.read().dim_hud.is_some()
+                        && (!input_focused || cur_focus == Some(ViewportInputFocus::DimHud))
+                    {
                         let mut app = state.write();
                         app.commit_dim_hud();
+                        app.text_input_focused = false;
+                        vp_focus.set(None);
                         sync_bridge(&bridge.read(), &app);
-                    } else if state.read().is_drafting_bar_visible()
+                    } else if (!input_focused
+                        || cur_focus == Some(ViewportInputFocus::DraftingCommand))
+                        && state.read().is_drafting_bar_visible()
                         && !state.read().drafting_command_input.trim().is_empty()
                     {
                         let mut app = state.write();

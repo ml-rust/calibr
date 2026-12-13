@@ -9,12 +9,15 @@ use calibr::view::{NavAction, NavModifiers, NavMouseButton, ProjectionMode, Shad
 use calibr_axp::StudioAction;
 use dioxus_native::CustomWidgetAttr;
 use dioxus_native::prelude::dioxus_html::input_data::MouseButton;
+use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
+    Key as KbKey, NamedKey as KbNamedKey,
+};
 use dioxus_native::prelude::*;
 use dioxus_native::winit::window::Window;
 
 use crate::components::assistant::CopilotDrawer;
 use crate::components::icons::{BrandMark, CadIcon, CadIconSvg};
-use crate::components::root::{LiveMountedNodes, register_mounted_node};
+use crate::components::root::{LiveMountedNodes, ViewportInputFocus, register_mounted_node};
 use crate::document::{export_file_dialog, has_native_file_dialog, open_file_dialog};
 use crate::state::{
     ContextMenuState, DraftingCommand, FilePromptMode, FilePromptState, InspectorPanel,
@@ -201,6 +204,7 @@ pub fn Viewport() -> Element {
     let mounted_nodes = use_context::<LiveMountedNodes>();
     let mut drag = use_signal(PointerDragState::default);
     let mut popup_drag: Signal<Option<PopupDragState>> = use_context_provider(|| Signal::new(None));
+    let vp_focus = try_consume_context::<Signal<Option<ViewportInputFocus>>>();
     let has_window = try_consume_context::<Arc<dyn Window>>().is_some();
 
     let widget_attr = use_hook(|| {
@@ -685,6 +689,26 @@ pub fn Viewport() -> Element {
                                 class: "field-input",
                                 r#type: "text",
                                 value: "{val}",
+                                onfocus: move |_| {
+                                    let mut app = state.write();
+                                    app.text_input_focused = true;
+                                    if let Some(ref mut h) = app.dim_hud
+                                        && idx < h.fields.len()
+                                    {
+                                        h.active_idx = idx;
+                                    }
+                                    if let Some(mut focus) = vp_focus {
+                                        focus.set(Some(ViewportInputFocus::DimHud));
+                                    }
+                                },
+                                onblur: move |_| {
+                                    state.write().text_input_focused = false;
+                                    if let Some(mut focus) = vp_focus
+                                        && *focus.read() == Some(ViewportInputFocus::DimHud)
+                                    {
+                                        focus.set(None);
+                                    }
+                                },
                                 oninput: move |evt: FormEvent| {
                                     let v = evt.value();
                                     let mut app = state.write();
@@ -693,6 +717,49 @@ pub fn Viewport() -> Element {
                                     {
                                         slot.1 = v;
                                         h.active_idx = idx;
+                                    }
+                                },
+                                onkeydown: move |evt: KeyboardEvent| {
+                                    if has_window {
+                                        return;
+                                    }
+                                    match evt.key() {
+                                        KbKey::Named(KbNamedKey::Enter) => {
+                                            evt.prevent_default();
+                                            let mut app = state.write();
+                                            app.commit_dim_hud();
+                                            app.text_input_focused = false;
+                                            if let Some(mut focus) = vp_focus {
+                                                focus.set(None);
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                        KbKey::Named(KbNamedKey::Tab) => {
+                                            evt.prevent_default();
+                                            let shift = evt.modifiers().shift();
+                                            let mut app = state.write();
+                                            if let Some(ref mut h) = app.dim_hud
+                                                && !h.fields.is_empty()
+                                            {
+                                                let len = h.fields.len();
+                                                h.active_idx = if shift {
+                                                    (h.active_idx + len - 1) % len
+                                                } else {
+                                                    (h.active_idx + 1) % len
+                                                };
+                                            }
+                                        }
+                                        KbKey::Named(KbNamedKey::Escape) => {
+                                            evt.prevent_default();
+                                            let mut app = state.write();
+                                            app.dim_hud = None;
+                                            app.text_input_focused = false;
+                                            if let Some(mut focus) = vp_focus {
+                                                focus.set(None);
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                        _ => {}
                                     }
                                 },
                             }
@@ -1015,8 +1082,61 @@ pub fn Viewport() -> Element {
                             r#type: "text",
                             placeholder: "Type a CAD command...",
                             value: "{query}",
+                            onfocus: move |_| {
+                                state.write().text_input_focused = true;
+                                if let Some(mut focus) = vp_focus {
+                                    focus.set(Some(ViewportInputFocus::PaletteQuery));
+                                }
+                            },
+                            onblur: move |_| {
+                                state.write().text_input_focused = false;
+                                if let Some(mut focus) = vp_focus
+                                    && *focus.read() == Some(ViewportInputFocus::PaletteQuery)
+                                {
+                                    focus.set(None);
+                                }
+                            },
                             oninput: move |evt: FormEvent| {
                                 state.write().filter_command_palette(&evt.value());
+                            },
+                            onkeydown: move |evt: KeyboardEvent| {
+                                if has_window {
+                                    return;
+                                }
+                                match evt.key() {
+                                    KbKey::Named(KbNamedKey::Enter) => {
+                                        evt.prevent_default();
+                                        let top_cmd = state
+                                            .read()
+                                            .command_palette
+                                            .as_ref()
+                                            .and_then(|(_, list)| {
+                                                list.first().map(|(label, _, _)| label.clone())
+                                            });
+                                        if let Some(cmd_label) = top_cmd {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.execute_palette_command(&cmd_label)
+                                            {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            app.text_input_focused = false;
+                                            if let Some(mut focus) = vp_focus {
+                                                focus.set(None);
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    }
+                                    KbKey::Named(KbNamedKey::Escape) => {
+                                        evt.prevent_default();
+                                        let mut app = state.write();
+                                        app.command_palette = None;
+                                        app.text_input_focused = false;
+                                        if let Some(mut focus) = vp_focus {
+                                            focus.set(None);
+                                        }
+                                    }
+                                    _ => {}
+                                }
                             },
                         }
                         span { class: "kbd-chip", "Esc" }
@@ -1531,8 +1651,38 @@ pub fn Viewport() -> Element {
                             r#type: "text",
                             placeholder: "LINE, CIRCLE, ARC, OFFSET, TRIM, LAYER, BLOCK, DIM",
                             value: "{drafting_input}",
+                            onfocus: move |_| {
+                                state.write().text_input_focused = true;
+                                if let Some(mut focus) = vp_focus {
+                                    focus.set(Some(ViewportInputFocus::DraftingCommand));
+                                }
+                            },
+                            onblur: move |_| {
+                                state.write().text_input_focused = false;
+                                if let Some(mut focus) = vp_focus
+                                    && *focus.read() == Some(ViewportInputFocus::DraftingCommand)
+                                {
+                                    focus.set(None);
+                                }
+                            },
                             oninput: move |evt: FormEvent| {
                                 state.write().drafting_command_input = evt.value();
+                            },
+                            onkeydown: move |evt: KeyboardEvent| {
+                                if has_window {
+                                    return;
+                                }
+                                if let KbKey::Named(KbNamedKey::Enter) = evt.key() {
+                                    evt.prevent_default();
+                                    let mut app = state.write();
+                                    let raw = app.drafting_command_input.clone();
+                                    if !raw.trim().is_empty() {
+                                        if let Err(err) = app.dispatch_drafting_command(&raw) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                }
                             },
                         }
                         button {

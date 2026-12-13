@@ -11,8 +11,8 @@ use calibr::model::LifecycleState;
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind};
 use calibr::view::{
     CadScene, GizmoHandle, GpuOverlayLine3d, MeasurePrecision, MeasureResult, OverlayPrimitive,
-    OverlayScene, RenderConfig, ThemeMode, ThemePalette, WgpuViewportPipeline,
-    gizmo_handles_to_overlay_lines, render_scene,
+    OverlayScene, RenderConfig, ThemeMode, WgpuViewportPipeline, gizmo_handles_to_overlay_lines,
+    render_scene,
 };
 use dioxus_native::Widget;
 use kurbo::{Affine, Rect};
@@ -367,7 +367,6 @@ pub(crate) fn build_overlay_scene(
         combined.push_triad(&snap.scene.camera, [px[0], px[1]], 44.0 * scale);
     }
 
-    let vp_pal = ThemePalette::for_mode(snap.theme);
     for (wa, wb, col) in &snap.witness_lines {
         if let (Some(pa), Some(pb)) = (
             snap.scene.camera.project_point(*wa, vp_w, vp_h),
@@ -430,7 +429,10 @@ pub(crate) fn build_overlay_scene(
         }
     }
 
-    let callout_col = vp_pal.text_fg;
+    let callout_col = match snap.theme {
+        ThemeMode::Light => [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 1.0],
+        ThemeMode::Dark => [248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 1.0],
+    };
     for (wa, wb, wt, label) in &snap.world_callouts {
         if let (Some(pa), Some(pb), Some(pt)) = (
             snap.scene.camera.project_point(*wa, vp_w, vp_h),
@@ -514,7 +516,10 @@ pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuO
         let dz = snap.scene.camera.eye[2] - snap.scene.camera.target[2];
         let cam_dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let arm = (cam_dist * 0.015).clamp(1.2, 6.0);
-        let cross_col = [0.65, 0.88, 1.0, 0.85];
+        let cross_col = match snap.theme {
+            ThemeMode::Light => [3.0 / 255.0, 105.0 / 255.0, 161.0 / 255.0, 0.92],
+            ThemeMode::Dark => [0.65, 0.88, 1.0, 0.85],
+        };
         lines.push(GpuOverlayLine3d {
             start: sketch.plane.lift_point([hover[0] - arm, hover[1]]),
             end: sketch.plane.lift_point([hover[0] + arm, hover[1]]),
@@ -527,7 +532,10 @@ pub(crate) fn build_sketch_preview_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuO
         });
     }
 
-    let preview_col = [1.0, 0.62, 0.18, 1.0];
+    let preview_col = match snap.theme {
+        ThemeMode::Light => [180.0 / 255.0, 83.0 / 255.0, 9.0 / 255.0, 1.0],
+        ThemeMode::Dark => [1.0, 0.62, 0.18, 1.0],
+    };
     if tool == CadIcon::Spline {
         for pair in snap.sketch_scribble_points.windows(2) {
             lines.push(GpuOverlayLine3d {
@@ -623,7 +631,10 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
         });
     }
 
-    let measure_col = [0.16, 0.78, 0.92, 1.0];
+    let measure_col = match snap.theme {
+        ThemeMode::Light => [3.0 / 255.0, 105.0 / 255.0, 161.0 / 255.0, 1.0],
+        ThemeMode::Dark => [0.16, 0.78, 0.92, 1.0],
+    };
     for &(res, _) in &snap.active_measures {
         lines.push(GpuOverlayLine3d {
             start: res.primary_point,
@@ -633,7 +644,10 @@ pub(crate) fn build_overlay_3d_lines(snap: &ViewportSnapshot) -> Vec<GpuOverlayL
     }
 
     if let Some((ref sketch, _)) = snap.active_sketch {
-        let sk_col = [0.24, 0.68, 1.0, 1.0];
+        let sk_col = match snap.theme {
+            ThemeMode::Light => [3.0 / 255.0, 105.0 / 255.0, 161.0 / 255.0, 1.0],
+            ThemeMode::Dark => [0.24, 0.68, 1.0, 1.0],
+        };
         for seg in sketch.segments.values() {
             match seg.kind {
                 SketchSegmentKind::Line { start, end } => {

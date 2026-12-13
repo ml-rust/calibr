@@ -511,7 +511,7 @@
     {
       "chapter": "04 Structural FEA",
       "title": "Generate Tet4 Mesh",
-      "narration": "Generate the tetrahedral mesh and preview loads.",
+      "narration": "Generate the tetrahedral finite-element mesh.",
       "action": {
         "action": "sim_generate_mesh"
       },

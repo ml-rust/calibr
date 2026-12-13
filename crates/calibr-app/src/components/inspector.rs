@@ -264,7 +264,7 @@ pub fn Inspector() -> Element {
                                 UnitExprInput {
                                     id: Some("feature.primary".to_owned()),
                                     label: primary_label.to_owned(),
-                                    value: fb.primary_value.clone(),
+                                    value: strip_matching_unit_suffix(&fb.primary_value, primary_unit),
                                     unit: primary_unit.to_owned(),
                                     on_input: move |next_val: String| {
                                         let mut app = state.write();
@@ -276,7 +276,7 @@ pub fn Inspector() -> Element {
                                 if show_blank_dims || show_revolve_dims || show_hole_depth || show_chamfer_d2 {
                                     UnitExprInput {
                                         label: secondary_label.to_owned(),
-                                        value: fb.secondary_value.clone(),
+                                        value: strip_matching_unit_suffix(&fb.secondary_value, "mm"),
                                         unit: "mm".to_owned(),
                                         on_input: move |next_val: String| {
                                             let mut app = state.write();
@@ -291,7 +291,7 @@ pub fn Inspector() -> Element {
                                 if show_blank_dims || show_revolve_dims {
                                     UnitExprInput {
                                         label: tertiary_label.to_owned(),
-                                        value: fb.tertiary_value.clone(),
+                                        value: strip_matching_unit_suffix(&fb.tertiary_value, "mm"),
                                         unit: "mm".to_owned(),
                                         on_input: move |next_val: String| {
                                             let mut app = state.write();
@@ -735,7 +735,11 @@ pub fn Inspector() -> Element {
                                                 );
                                             },
                                             onclick: move |_| {
-                                                state.write().sim_setup.element_order = ElementOrder::Tet4;
+                                                let mut app = state.write();
+                                                let _ = app.dispatch_human_action(&StudioAction::SimSetElementOrder {
+                                                    order: "tet4".to_owned(),
+                                                });
+                                                sync_bridge(&bridge.read(), &app);
                                             },
                                             "Tet4"
                                         }
@@ -755,7 +759,11 @@ pub fn Inspector() -> Element {
                                                 );
                                             },
                                             onclick: move |_| {
-                                                state.write().sim_setup.element_order = ElementOrder::Tet10Straight;
+                                                let mut app = state.write();
+                                                let _ = app.dispatch_human_action(&StudioAction::SimSetElementOrder {
+                                                    order: "tet10".to_owned(),
+                                                });
+                                                sync_bridge(&bridge.read(), &app);
                                             },
                                             "Tet10"
                                         }
@@ -1951,4 +1959,40 @@ fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedVi
         app.toast = Some((true, format!("{err}")));
     }
     sync_bridge(&bridge.read(), &app);
+}
+
+fn strip_matching_unit_suffix(raw: &str, unit: &str) -> String {
+    let trimmed = raw.trim();
+    if unit.is_empty() {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let unit_lower = unit.to_ascii_lowercase();
+    if lower.len() > unit_lower.len() && lower.ends_with(&unit_lower) {
+        let head = trimmed[..trimmed.len() - unit.len()].trim_end();
+        if !head.is_empty()
+            && (head.ends_with(|c: char| c.is_ascii_digit() || c == '.' || c == ')'))
+        {
+            return head.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_matching_unit_suffix;
+
+    #[test]
+    fn strip_matching_unit_suffix_removes_trailing_badge_unit_only() {
+        assert_eq!(strip_matching_unit_suffix("20.0 mm", "mm"), "20.0");
+        assert_eq!(strip_matching_unit_suffix("10mm", "mm"), "10");
+        assert_eq!(strip_matching_unit_suffix("360.0 deg", "deg"), "360.0");
+        assert_eq!(
+            strip_matching_unit_suffix("width * 0.5", "mm"),
+            "width * 0.5"
+        );
+        assert_eq!(strip_matching_unit_suffix("20 in", "mm"), "20 in");
+        assert_eq!(strip_matching_unit_suffix("through", "mm"), "through");
+    }
 }

@@ -1623,6 +1623,7 @@ impl StudioState {
                     )));
                 }
                 self.bump_sketch_revision();
+                self.toast = Some((false, format!("Material: {}", self.sim_setup.material_name)));
                 (
                     format!(
                         "Applied FEA material preset '{}'",
@@ -2446,6 +2447,11 @@ impl StudioState {
                 };
                 self.sim_setup.element_order = elem_order;
                 self.bump_sketch_revision();
+                let order_label = match elem_order {
+                    ElementOrder::Tet4 => "Tet4",
+                    ElementOrder::Tet10Straight | ElementOrder::Tet10Curved => "Tet10",
+                };
+                self.toast = Some((false, format!("Mesh element order: {order_label}")));
                 (
                     format!("Set FEA element order to {norm}"),
                     json!({ "element_order": norm }),

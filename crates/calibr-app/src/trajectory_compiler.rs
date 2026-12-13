@@ -1,7 +1,8 @@
 //! Zero-LLM deterministic trajectory replay compiler emitting CI reports,
-//! chaptered VFR video, Markdown guides with PNG keyframes, and `tutorial.json`.
+//! chaptered VFR video, Markdown guides, voiceover scripts, SRT captions, and `tutorial.json`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -32,14 +33,14 @@ pub enum TrajectoryVideoMode {
     Mp4,
     /// Encode chaptered AV1 Matroska (`walkthrough.mkv`).
     Mkv,
-    /// Skip video encoding while keeping PNG keyframes, `guide.md`, `tutorial.json`, and `report.json`.
+    /// Skip video encoding while keeping PNG keyframes, `guide.md`, `script.md`, `captions.srt`, `tutorial.json`, and `report.json`.
     None,
 }
 
 /// Configuration options passed to [`compile_trajectory`] and [`compile_trajectory_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileTrajectoryOptions {
-    /// Destination directory where `report.json`, `guide.md`, `tutorial.json`, `frames/`, and optional video are written.
+    /// Destination directory where `report.json`, `guide.md`, `script.md`, `captions.srt`, `tutorial.json`, `frames/`, and optional video are written.
     pub out_dir: PathBuf,
     /// Video container encoding mode.
     pub video: TrajectoryVideoMode,
@@ -105,6 +106,10 @@ pub struct TrajectoryReport {
     pub guide_path: String,
     /// Output directory-relative interactive tutorial JSON filename (`"tutorial.json"`).
     pub tutorial_path: String,
+    /// Output directory-relative SubRip caption filename (`"captions.srt"`).
+    pub captions_path: String,
+    /// Output directory-relative voiceover and direction script filename (`"script.md"`).
+    pub script_path: String,
 }
 
 /// Reads a JSON file from `path`, validates it as a [`Trajectory`], and compiles all artifacts.
@@ -122,7 +127,7 @@ pub fn compile_trajectory_file(
     compile_trajectory(&trajectory, opts)
 }
 
-/// Replays `trajectory` deterministically without any LLM calls and writes CI, video, doc, and tutorial outputs.
+/// Replays `trajectory` deterministically without any LLM calls and writes CI, video, doc, script, caption, and tutorial outputs.
 ///
 /// # Errors
 ///
@@ -276,6 +281,24 @@ pub fn compile_trajectory(
     fs::write(&tutorial_abs, tutorial_json)
         .map_err(|err| format!("failed to write `{}`: {err}", tutorial_abs.display()))?;
 
+    let captions_rel = "captions.srt".to_owned();
+    let captions_srt = render_captions_srt(trajectory);
+    let captions_abs = opts.out_dir.join(&captions_rel);
+    fs::write(&captions_abs, captions_srt)
+        .map_err(|err| format!("failed to write `{}`: {err}", captions_abs.display()))?;
+
+    let script_rel = "script.md".to_owned();
+    let script_md = render_voiceover_script(
+        trajectory,
+        &step_reports,
+        [phys_w, phys_h],
+        video_path.as_deref(),
+        &captions_rel,
+    );
+    let script_abs = opts.out_dir.join(&script_rel);
+    fs::write(&script_abs, script_md)
+        .map_err(|err| format!("failed to write `{}`: {err}", script_abs.display()))?;
+
     let failed_steps = step_reports.iter().filter(|s| !s.passed).count();
     let report = TrajectoryReport {
         schema_version: trajectory.schema_version,
@@ -288,6 +311,8 @@ pub fn compile_trajectory(
         video_path,
         guide_path: guide_rel,
         tutorial_path: tutorial_rel,
+        captions_path: captions_rel,
+        script_path: script_rel,
     };
 
     let report_json = serde_json::to_string_pretty(&report)
@@ -655,6 +680,151 @@ fn block_ssim(
     if den <= 0.0 { 1.0 } else { num / den }
 }
 
+fn step_frame_path(steps: &[StepReport], idx: usize) -> String {
+    steps.get(idx).map_or_else(
+        || format!("frames/step-{:02}.png", idx + 1),
+        |r| r.frame_path.clone(),
+    )
+}
+
+fn format_hms_ms(total_ms: u64, ms_sep: char) -> String {
+    let ms = total_ms % 1_000;
+    let total_secs = total_ms / 1_000;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours:02}:{mins:02}:{secs:02}{ms_sep}{ms:03}")
+}
+
+fn format_srt_timestamp(total_ms: u64) -> String {
+    format_hms_ms(total_ms, ',')
+}
+
+fn format_script_timestamp(total_ms: u64) -> String {
+    format_hms_ms(total_ms, '.')
+}
+
+fn format_duration_mm_ss_ms(total_ms: u64) -> String {
+    let ms = total_ms % 1_000;
+    let total_secs = total_ms / 1_000;
+    let secs = total_secs % 60;
+    let mins = total_secs / 60;
+    format!("{mins:02}:{secs:02}.{ms:03}")
+}
+
+fn render_captions_srt(trajectory: &Trajectory) -> String {
+    let mut srt = String::new();
+    let mut start_ms = 0u64;
+    let mut cue_num = 1usize;
+
+    for step in &trajectory.steps {
+        let end_ms = start_ms.saturating_add(step.duration_ms);
+        let text = step.narration.trim();
+        if !text.is_empty() {
+            if !srt.is_empty() {
+                srt.push('\n');
+            }
+            let _ = writeln!(
+                srt,
+                "{cue_num}\n{} --> {}\n{text}",
+                format_srt_timestamp(start_ms),
+                format_srt_timestamp(end_ms),
+            );
+            cue_num += 1;
+        }
+        start_ms = end_ms;
+    }
+
+    srt
+}
+
+fn render_voiceover_script(
+    trajectory: &Trajectory,
+    steps: &[StepReport],
+    resolution: [u32; 2],
+    video_path: Option<&str>,
+    captions_path: &str,
+) -> String {
+    let total_ms = trajectory
+        .steps
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.duration_ms));
+    let video_label = video_path.unwrap_or("none");
+
+    let mut md = String::new();
+    let _ = write!(
+        md,
+        "# {}\n\n{}\n\n- Total duration: `{}` (`{} ms`)\n- Resolution: `{}x{}`\n- Video: `{}`\n- Captions: `{}`\n\n",
+        trajectory.title,
+        trajectory.description,
+        format_duration_mm_ss_ms(total_ms),
+        total_ms,
+        resolution[0],
+        resolution[1],
+        video_label,
+        captions_path,
+    );
+
+    let mut current_chapter: Option<&str> = None;
+    let mut start_ms = 0u64;
+    for (idx, step) in trajectory.steps.iter().enumerate() {
+        let end_ms = start_ms.saturating_add(step.duration_ms);
+        if current_chapter != Some(step.chapter.as_str()) {
+            current_chapter = Some(step.chapter.as_str());
+            let _ = write!(md, "## {}\n\n", step.chapter);
+        }
+
+        let _ = write!(
+            md,
+            "### Step {}: {}\n\nTimecode: `{} - {}` (`{} ms`)\n\n",
+            idx + 1,
+            step.title,
+            format_script_timestamp(start_ms),
+            format_script_timestamp(end_ms),
+            step.duration_ms,
+        );
+
+        let narration = step.narration.trim();
+        if narration.is_empty() {
+            md.push_str("> (no spoken narration)\n\n");
+        } else {
+            for line in narration.lines() {
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() {
+                    md.push_str(">\n");
+                } else {
+                    let _ = writeln!(md, "> {trimmed}");
+                }
+            }
+            md.push('\n');
+        }
+
+        let action_name = steps
+            .get(idx)
+            .map_or_else(|| step.action.action_name(), |r| r.action.as_str());
+        let _ = writeln!(md, "- Action: `{action_name}`");
+        if let Some(target_id) = &step.target_semantic_id {
+            let _ = writeln!(md, "- Spotlight: `{target_id}`");
+        }
+        if let Some(cam) = &step.camera {
+            let _ = writeln!(
+                md,
+                "- Camera: eye `{:?}`, target `{:?}`",
+                cam.eye, cam.target
+            );
+        }
+        let motion = step.motion.unwrap_or(false);
+        let _ = writeln!(md, "- Motion: `{motion}`");
+        let frame_rel = step_frame_path(steps, idx);
+        let _ = write!(md, "- Keyframe: [{frame_rel}]({frame_rel})\n\n");
+
+        start_ms = end_ms;
+    }
+
+    md
+}
+
 fn render_markdown_guide(trajectory: &Trajectory, steps: &[StepReport]) -> String {
     let mut md = String::new();
     md.push_str(&format!(
@@ -667,10 +837,7 @@ fn render_markdown_guide(trajectory: &Trajectory, steps: &[StepReport]) -> Strin
             current_chapter = Some(step.chapter.as_str());
             md.push_str(&format!("## {}\n\n", step.chapter));
         }
-        let frame_rel = steps.get(idx).map_or_else(
-            || format!("frames/step-{:02}.png", idx + 1),
-            |r| r.frame_path.clone(),
-        );
+        let frame_rel = step_frame_path(steps, idx);
         md.push_str(&format!(
             "### Step {}: {}\n\n{}\n\n![{}]({frame_rel})\n\n",
             idx + 1,
@@ -707,6 +874,99 @@ mod tests {
         Ok(())
     }
 
+    fn parse_srt_timestamp_ms(ts: &str) -> Result<u64, Box<dyn std::error::Error>> {
+        let (hms, ms_str) = ts
+            .split_once(',')
+            .ok_or_else(|| format!("missing ',' in SRT timestamp `{ts}`"))?;
+        if ms_str.len() != 3 {
+            return Err(format!("SRT milliseconds must be 3 digits in `{ts}`").into());
+        }
+        let mut parts = hms.split(':');
+        let hh_str = parts
+            .next()
+            .ok_or_else(|| format!("missing hours in SRT timestamp `{ts}`"))?;
+        let mm_str = parts
+            .next()
+            .ok_or_else(|| format!("missing minutes in SRT timestamp `{ts}`"))?;
+        let ss_str = parts
+            .next()
+            .ok_or_else(|| format!("missing seconds in SRT timestamp `{ts}`"))?;
+        if parts.next().is_some() || hh_str.len() < 2 || mm_str.len() != 2 || ss_str.len() != 2 {
+            return Err(format!("invalid HH:MM:SS format in SRT timestamp `{ts}`").into());
+        }
+        let hh: u64 = hh_str.parse()?;
+        let mm: u64 = mm_str.parse()?;
+        let ss: u64 = ss_str.parse()?;
+        let ms: u64 = ms_str.parse()?;
+        if mm >= 60 || ss >= 60 || ms >= 1_000 {
+            return Err(format!("out-of-range time field in SRT timestamp `{ts}`").into());
+        }
+        Ok((hh * 3_600 + mm * 60 + ss) * 1_000 + ms)
+    }
+
+    #[test]
+    fn format_srt_timestamp_handles_boundaries_and_hours() {
+        assert_eq!(format_srt_timestamp(0), "00:00:00,000");
+        assert_eq!(format_srt_timestamp(800), "00:00:00,800");
+        assert_eq!(format_srt_timestamp(61_234), "00:01:01,234");
+        assert_eq!(format_srt_timestamp(3_661_005), "01:01:01,005");
+    }
+
+    #[test]
+    fn render_captions_srt_skips_empty_narration_while_advancing_time() {
+        use calibr_axp::{TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+        let traj = Trajectory {
+            schema_version: TRAJECTORY_SCHEMA_VERSION,
+            id: "srt_skip_test".to_owned(),
+            title: "SRT Skip Test".to_owned(),
+            description: "Verify empty narration steps advance timestamps.".to_owned(),
+            resolution: None,
+            initial_cst: None,
+            steps: vec![
+                TrajectoryStep {
+                    chapter: "One".to_owned(),
+                    title: "First".to_owned(),
+                    narration: "  First line. ".to_owned(),
+                    action: StudioAction::ViewFit,
+                    target_semantic_id: None,
+                    camera: None,
+                    duration_ms: 800,
+                    motion: None,
+                    assert: None,
+                },
+                TrajectoryStep {
+                    chapter: "One".to_owned(),
+                    title: "Silent".to_owned(),
+                    narration: "   ".to_owned(),
+                    action: StudioAction::ViewFit,
+                    target_semantic_id: None,
+                    camera: None,
+                    duration_ms: 500,
+                    motion: None,
+                    assert: None,
+                },
+                TrajectoryStep {
+                    chapter: "One".to_owned(),
+                    title: "Third".to_owned(),
+                    narration: "Third line.".to_owned(),
+                    action: StudioAction::ViewFit,
+                    target_semantic_id: None,
+                    camera: None,
+                    duration_ms: 1_200,
+                    motion: None,
+                    assert: None,
+                },
+            ],
+        };
+
+        let srt = render_captions_srt(&traj);
+        assert_eq!(
+            srt,
+            "1\n00:00:00,000 --> 00:00:00,800\nFirst line.\n\n2\n00:00:01,300 --> 00:00:02,500\nThird line.\n"
+        );
+    }
+
     #[test]
     fn public_trajectories_compile_cleanly_for_ci_docs_and_tutorial()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -729,6 +989,9 @@ mod tests {
         );
 
         for traj_path in traj_paths {
+            let traj_raw = fs::read_to_string(&traj_path)?;
+            let trajectory = Trajectory::from_json_str(&traj_raw)?;
+
             let out_dir = std::env::temp_dir().join(format!(
                 "calibr_traj_test_{}_{}",
                 std::process::id(),
@@ -757,12 +1020,101 @@ mod tests {
                 report.id, report.steps
             );
             assert_eq!(report.failed_steps, 0);
+            assert_eq!(report.captions_path, "captions.srt");
+            assert_eq!(report.script_path, "script.md");
             assert!(out_dir.join(&report.guide_path).is_file());
+            assert!(out_dir.join(&report.captions_path).is_file());
+            assert!(out_dir.join(&report.script_path).is_file());
             assert!(out_dir.join("report.json").is_file());
 
             let guide_text = fs::read_to_string(out_dir.join(&report.guide_path))?;
             assert!(guide_text.contains("## "));
             assert!(guide_text.contains("!["));
+
+            let total_duration_ms: u64 = report.steps.iter().map(|s| s.duration_ms).sum();
+
+            let srt_text = fs::read_to_string(out_dir.join(&report.captions_path))?;
+            let cues: Vec<&str> = srt_text
+                .trim_end()
+                .split("\n\n")
+                .filter(|b| !b.is_empty())
+                .collect();
+            let spoken_steps: Vec<(u64, u64, &str)> = {
+                let mut out = Vec::new();
+                let mut cursor = 0u64;
+                for step in &trajectory.steps {
+                    let end = cursor.saturating_add(step.duration_ms);
+                    let trimmed = step.narration.trim();
+                    if !trimmed.is_empty() {
+                        out.push((cursor, end, trimmed));
+                    }
+                    cursor = end;
+                }
+                out
+            };
+            assert_eq!(cues.len(), spoken_steps.len());
+
+            let mut cue_duration_sum_ms = 0u64;
+            for (cue_idx, cue_block) in cues.iter().enumerate() {
+                let mut lines = cue_block.lines();
+                let num_line = lines.next().ok_or("missing SRT cue number")?;
+                assert_eq!(num_line, (cue_idx + 1).to_string());
+                let timing_line = lines.next().ok_or("missing SRT timing line")?;
+                let (start_str, end_str) = timing_line
+                    .split_once(" --> ")
+                    .ok_or("missing ' --> ' in SRT timing line")?;
+                let start_ms = parse_srt_timestamp_ms(start_str)?;
+                let end_ms = parse_srt_timestamp_ms(end_str)?;
+                let (exp_start, exp_end, exp_text) = spoken_steps[cue_idx];
+                assert_eq!(start_ms, exp_start);
+                assert_eq!(end_ms, exp_end);
+                assert!(end_ms > start_ms);
+                cue_duration_sum_ms += end_ms.saturating_sub(start_ms);
+                let body: Vec<&str> = lines.collect();
+                assert_eq!(body.join("\n"), exp_text);
+            }
+            assert_eq!(cue_duration_sum_ms, total_duration_ms);
+
+            let script_text = fs::read_to_string(out_dir.join(&report.script_path))?;
+            assert!(script_text.contains(&format!("# {}", trajectory.title)));
+            assert!(script_text.contains(&trajectory.description));
+            assert!(script_text.contains(&format_duration_mm_ss_ms(total_duration_ms)));
+            let [res_w, res_h] = trajectory
+                .resolution
+                .unwrap_or([DEFAULT_WIDTH, DEFAULT_HEIGHT]);
+            assert!(script_text.contains(&format!("{res_w}x{res_h}")));
+            assert!(script_text.contains(&report.captions_path));
+            if let Some(video_rel) = &report.video_path {
+                assert!(script_text.contains(video_rel));
+            }
+            let mut step_cursor_ms = 0u64;
+            for (idx, step) in trajectory.steps.iter().enumerate() {
+                let step_end_ms = step_cursor_ms.saturating_add(step.duration_ms);
+                assert!(script_text.contains(&format!("## {}", step.chapter)));
+                assert!(script_text.contains(&format!("### Step {}: {}", idx + 1, step.title)));
+                assert!(script_text.contains(&format!(
+                    "{} - {}",
+                    format_script_timestamp(step_cursor_ms),
+                    format_script_timestamp(step_end_ms)
+                )));
+                assert!(script_text.contains(&format!("{} ms", step.duration_ms)));
+                for line in step.narration.trim().lines() {
+                    assert!(script_text.contains(line.trim_end()));
+                }
+                assert!(script_text.contains(step.action.action_name()));
+                if let Some(target_id) = &step.target_semantic_id {
+                    assert!(script_text.contains("Spotlight"));
+                    assert!(script_text.contains(target_id));
+                }
+                if let Some(cam) = &step.camera {
+                    assert!(script_text.contains("Camera"));
+                    assert!(script_text.contains(&format!("{:?}", cam.eye)));
+                    assert!(script_text.contains(&format!("{:?}", cam.target)));
+                }
+                assert!(script_text.contains("Motion"));
+                assert!(script_text.contains(&format!("frames/step-{:02}.png", idx + 1)));
+                step_cursor_ms = step_end_ms;
+            }
 
             let tutorial_raw = fs::read_to_string(out_dir.join(&report.tutorial_path))?;
             let tutorial = OnboardingTutorial::from_json(&tutorial_raw)?;

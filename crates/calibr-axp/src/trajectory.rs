@@ -40,6 +40,9 @@ pub struct Trajectory {
     /// Optional narration pacing floor in words per minute (`60..=300`).
     #[serde(default)]
     pub pace_wpm: Option<u32>,
+    /// Optional workbench and 3D viewport theme (`"light"` or `"dark"`).
+    #[serde(default)]
+    pub theme: Option<String>,
     /// Optional initial `.calibr` CST document applied before step 1.
     #[serde(default)]
     pub initial_cst: Option<String>,
@@ -295,6 +298,14 @@ impl Trajectory {
                 "trajectory pace_wpm ({wpm}) must lie in [{MIN_PACE_WPM}, {MAX_PACE_WPM}]"
             ));
         }
+        if let Some(theme) = &self.theme
+            && theme != "light"
+            && theme != "dark"
+        {
+            return Err(format!(
+                "trajectory theme `{theme}` must be \"light\" or \"dark\""
+            ));
+        }
         let scale = self.ui_scale.unwrap_or(1.0);
         if let Some([w, h]) = self.resolution {
             if !(MIN_RESOLUTION_PX..=MAX_RESOLUTION_PX).contains(&w)
@@ -481,6 +492,7 @@ mod tests {
             ui_scale: None,
             motion_fps: None,
             pace_wpm: None,
+            theme: None,
             initial_cst: None,
             steps: vec![
                 TrajectoryStep {
@@ -686,9 +698,23 @@ mod tests {
         bad_wpm_low.pace_wpm = Some(59);
         assert!(bad_wpm_low.validate().is_err());
 
-        let mut bad_wpm_high = traj;
+        let mut bad_wpm_high = traj.clone();
         bad_wpm_high.pace_wpm = Some(301);
         assert!(bad_wpm_high.validate().is_err());
+
+        for valid_theme in [None, Some("light"), Some("dark")] {
+            let mut themed = traj.clone();
+            themed.theme = valid_theme.map(str::to_owned);
+            themed.validate()?;
+        }
+        for invalid_theme in ["sepia", "LIGHT", ""] {
+            let mut themed = traj.clone();
+            themed.theme = Some(invalid_theme.to_owned());
+            assert!(
+                themed.validate().is_err(),
+                "expected theme `{invalid_theme}` to fail validation"
+            );
+        }
         Ok(())
     }
 }

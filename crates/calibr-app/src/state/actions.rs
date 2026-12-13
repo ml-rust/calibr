@@ -8,8 +8,9 @@ use std::sync::Arc;
 use calibr::assembly::JointId;
 use calibr::draw::{export_sheet_dxf, export_sheet_pdfa2b, export_sheet_svg};
 use calibr::model::{BodyId, CstPatch, FeatureDecl, FeatureId, PatchOp};
+use calibr::sim::ElementOrder;
 use calibr::sketch::SketchConstraint;
-use calibr::view::{NavPreset, ShadingMode, StandardView};
+use calibr::view::{FeaPlotMode, NavPreset, ShadingMode, StandardView};
 use calibr_axp::{ActivityPhase, ActorKind, StudioAction, StudioActionResult};
 use calibr_ergo::PostureMode;
 use matlr::MaterialRegistry;
@@ -17,7 +18,7 @@ use serde_json::json;
 
 use super::{
     CopilotPlaybookKind, CopilotTab, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
-    StudioState, WorkspaceMode, WorkspaceProfile,
+    SimStudyKind, StudioState, WorkspaceMode, WorkspaceProfile,
 };
 use crate::automation::build_studio_automation_state;
 use crate::components::icons::CadIcon;
@@ -2418,6 +2419,73 @@ impl StudioState {
                 let summary = format!("MBD simulation complete ({steps} steps)");
                 self.toast = Some((false, summary.clone()));
                 (summary, data)
+            }
+            StudioAction::SimOpenSetup => {
+                self.open_sim_setup_inspector();
+                (
+                    "Opened FEA Simulation Setup".to_owned(),
+                    json!({ "inspector": "SimSetup" }),
+                )
+            }
+            StudioAction::SimSetElementOrder { order } => {
+                let norm = order.trim().to_ascii_lowercase();
+                let elem_order = match norm.as_str() {
+                    "tet4" => ElementOrder::Tet4,
+                    "tet10" => ElementOrder::Tet10Straight,
+                    other => {
+                        return Err(AppError::Cli(format!(
+                            "unknown element order '{other}'; expected tet4 or tet10"
+                        )));
+                    }
+                };
+                self.sim_setup.element_order = elem_order;
+                self.bump_sketch_revision();
+                (
+                    format!("Set FEA element order to {norm}"),
+                    json!({ "element_order": norm }),
+                )
+            }
+            StudioAction::SimSetStudyKind { kind } => {
+                let norm = kind.trim().to_ascii_lowercase();
+                let study = match norm.as_str() {
+                    "static" => SimStudyKind::Static,
+                    "modal" => SimStudyKind::Modal,
+                    "buckling" => SimStudyKind::Buckling,
+                    "h_adaptive" => SimStudyKind::HAdaptive,
+                    "orthotropic" => SimStudyKind::Orthotropic,
+                    "thermo_mech" => SimStudyKind::ThermoMech,
+                    other => {
+                        return Err(AppError::Cli(format!(
+                            "unknown FEA study kind '{other}'; expected static, modal, buckling, h_adaptive, orthotropic, or thermo_mech"
+                        )));
+                    }
+                };
+                self.sim_setup.study_kind = study;
+                self.bump_sketch_revision();
+                (
+                    format!("Set FEA study kind to {}", study.label()),
+                    json!({ "study_kind": study.label() }),
+                )
+            }
+            StudioAction::SimSetPlotMode { mode } => {
+                let norm = mode.trim().to_ascii_lowercase();
+                let plot_mode = match norm.as_str() {
+                    "von_mises" => FeaPlotMode::VonMises,
+                    "displacement" => FeaPlotMode::Displacement,
+                    "fos" => FeaPlotMode::FactorOfSafety,
+                    other => {
+                        return Err(AppError::Cli(format!(
+                            "unknown FEA plot mode '{other}'; expected von_mises, displacement, or fos"
+                        )));
+                    }
+                };
+                self.sim_setup.plot_mode = plot_mode;
+                self.apply_fea_post_settings();
+                self.bump_scene_revision();
+                (
+                    format!("Set FEA plot mode to {norm}"),
+                    json!({ "plot_mode": norm }),
+                )
             }
         };
 

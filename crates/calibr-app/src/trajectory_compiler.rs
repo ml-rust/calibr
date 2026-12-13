@@ -27,6 +27,10 @@ const DEFAULT_HEIGHT: u32 = 720;
 const DEFAULT_UI_SCALE: f32 = 1.0;
 const DEFAULT_MOTION_FPS: u32 = 60;
 const MIN_TICK_UNIT: u64 = 60;
+#[cfg(any(test, feature = "video-export"))]
+const GLIDE_HOVER_SETTLE_MS: u64 = 220;
+#[cfg(any(test, feature = "video-export"))]
+const GLIDE_HOVER_SETTLE_TICKS: u64 = GLIDE_HOVER_SETTLE_MS * MIN_TICK_UNIT;
 const PACE_SETTLE_PADDING_MS: u64 = 800;
 const SSIM_C1: f64 = 6.5025;
 const SSIM_C2: f64 = 58.5225;
@@ -334,30 +338,51 @@ pub fn compile_trajectory(
         #[cfg(feature = "video-export")]
         let mut spent_ticks = 0u64;
 
-        // Beat 1: Eased pointer glide from previous target to current semantic target.
+        // Beat 1: Fast-to-slow eased pointer glide with distance-based duration and 220 ms VFR hover pause.
         #[cfg(feature = "video-export")]
-        if let Some((ref mut recorder, _)) = video_state {
-            let glide_frames = split_beat_frame_ticks(sched.glide_ticks, sched.frame_ticks);
-            if !glide_frames.is_empty()
-                && let Some(end_pos) = pre_target_pos
-            {
-                let start_pos =
-                    prev_pointer.unwrap_or_else(|| viewport_center_physical(&step_metrics, scale));
-                let n = glide_frames.len();
-                for (fi, &fticks) in glide_frames.iter().enumerate() {
-                    let t = (fi + 1) as f32 / n as f32;
-                    let e = ease_in_out_cubic(t);
-                    let ptr = SyntheticPointer {
-                        x: start_pos[0] + (end_pos[0] - start_pos[0]) * e,
-                        y: start_pos[1] + (end_pos[1] - start_pos[1]) * e,
-                        click_progress: None,
-                    };
-                    let rgba = renderer.render_frame(&state, true, Some(ptr))?;
-                    let fticks_i64 = i64::try_from(fticks)
-                        .map_err(|_| format!("glide frame ticks {fticks} overflows i64"))?;
-                    recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
-                    spent_ticks = spent_ticks.saturating_add(fticks);
-                }
+        if let Some((ref mut recorder, _)) = video_state
+            && let Some(tr) = step.transition
+            && tr.glide_ms > 0
+            && let Some(end_pos) = pre_target_pos
+        {
+            let start_pos =
+                prev_pointer.unwrap_or_else(|| viewport_center_physical(&step_metrics, scale));
+            let dx = end_pos[0] - start_pos[0];
+            let dy = end_pos[1] - start_pos[1];
+            let dist_phys = (dx * dx + dy * dy).sqrt();
+            let dist_logical = dist_phys / scale.max(0.5);
+            let glide_ticks = effective_glide_ticks(sched, tr.glide_ms, dist_logical);
+            let (travel_ticks, settle_ticks) =
+                split_glide_travel_and_settle_ticks(glide_ticks, sched.frame_ticks);
+            let travel_frames = split_beat_frame_ticks(travel_ticks, sched.frame_ticks);
+            let n = travel_frames.len();
+            for (fi, &fticks) in travel_frames.iter().enumerate() {
+                let t = (fi + 1) as f32 / n as f32;
+                let e = ease_out_quint(t);
+                let ptr = SyntheticPointer {
+                    x: start_pos[0] + dx * e,
+                    y: start_pos[1] + dy * e,
+                    click_progress: None,
+                };
+                let rgba = renderer.render_frame(&state, true, Some(ptr))?;
+                let fticks_i64 = i64::try_from(fticks)
+                    .map_err(|_| format!("glide frame ticks {fticks} overflows i64"))?;
+                recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                spent_ticks = spent_ticks.saturating_add(fticks);
+            }
+            if settle_ticks >= MIN_TICK_UNIT {
+                let settle_ptr = SyntheticPointer {
+                    x: end_pos[0],
+                    y: end_pos[1],
+                    click_progress: None,
+                };
+                let rgba = renderer.render_frame(&state, true, Some(settle_ptr))?;
+                let settle_i64 = i64::try_from(settle_ticks)
+                    .map_err(|_| format!("glide settle ticks {settle_ticks} overflows i64"))?;
+                recorder.write_rgba_frame_ticks(rgba, settle_i64, false)?;
+                spent_ticks = spent_ticks.saturating_add(settle_ticks);
+            }
+            if !travel_frames.is_empty() || settle_ticks >= MIN_TICK_UNIT {
                 prev_pointer = Some(end_pos);
             }
         }
@@ -780,14 +805,54 @@ fn viewport_center_physical(metrics: &LayoutMetrics, scale: f32) -> [f32; 2] {
     ]
 }
 
-#[cfg(feature = "video-export")]
-fn ease_in_out_cubic(t: f32) -> f32 {
-    let u = t.clamp(0.0, 1.0);
-    if u < 0.5 {
-        4.0 * u * u * u
-    } else {
-        1.0 - (-2.0 * u + 2.0).powi(3) * 0.5
+#[cfg(any(test, feature = "video-export"))]
+fn recommended_glide_ms(dist_logical: f32) -> u64 {
+    if !dist_logical.is_finite() || dist_logical < 2.0 {
+        return 0;
     }
+    (220.0 + 10.0 * dist_logical.sqrt())
+        .clamp(250.0, 550.0)
+        .round() as u64
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn effective_glide_ticks(sched: StepSchedule, configured_glide_ms: u64, dist_logical: f32) -> u64 {
+    if configured_glide_ms == 0 {
+        return 0;
+    }
+    let travel_ms = recommended_glide_ms(dist_logical);
+    let target_ms = if travel_ms > 0 {
+        configured_glide_ms.max(travel_ms.saturating_add(GLIDE_HOVER_SETTLE_MS))
+    } else {
+        configured_glide_ms
+    };
+    let target_ticks = target_ms.saturating_mul(MIN_TICK_UNIT);
+    let min_hold_ticks = sched.frame_ticks.min(sched.total_ticks);
+    let max_glide_ticks = sched
+        .glide_ticks
+        .saturating_add(sched.hold_ticks.saturating_sub(min_hold_ticks));
+    target_ticks.min(max_glide_ticks)
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn split_glide_travel_and_settle_ticks(total_glide_ticks: u64, frame_ticks: u64) -> (u64, u64) {
+    if total_glide_ticks < MIN_TICK_UNIT {
+        return (0, 0);
+    }
+    if total_glide_ticks > GLIDE_HOVER_SETTLE_TICKS.saturating_add(frame_ticks) {
+        (
+            total_glide_ticks - GLIDE_HOVER_SETTLE_TICKS,
+            GLIDE_HOVER_SETTLE_TICKS,
+        )
+    } else {
+        (total_glide_ticks, 0)
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn ease_out_quint(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - u).powi(5)
 }
 
 #[cfg(feature = "video-export")]
@@ -1627,6 +1692,83 @@ mod tests {
     }
 
     #[test]
+    fn recommended_glide_ms_and_ease_out_quint_behave_smoothly() {
+        assert_eq!(recommended_glide_ms(0.0), 0);
+        assert_eq!(recommended_glide_ms(1.99), 0);
+        assert_eq!(recommended_glide_ms(f32::NAN), 0);
+        assert_eq!(recommended_glide_ms(2.0), 250);
+        assert_eq!(recommended_glide_ms(100.0), 320);
+        assert_eq!(recommended_glide_ms(1000.0), 536);
+        assert_eq!(recommended_glide_ms(2000.0), 550);
+
+        let distances = [
+            0.0_f32, 1.5, 2.0, 10.0, 50.0, 100.0, 300.0, 600.0, 1000.0, 2000.0,
+        ];
+        let mut prev = 0u64;
+        for d in distances {
+            let ms = recommended_glide_ms(d);
+            assert!(
+                ms >= prev,
+                "recommended_glide_ms decreased at d={d}: {ms} < {prev}"
+            );
+            if d >= 2.0 {
+                assert!((250..=550).contains(&ms));
+            }
+            prev = ms;
+        }
+
+        assert_eq!(ease_out_quint(0.0), 0.0);
+        assert_eq!(ease_out_quint(1.0), 1.0);
+        assert!(ease_out_quint(0.25) > 0.65);
+        assert!(ease_out_quint(0.5) > ease_out_quint(0.25));
+        assert!(ease_out_quint(0.75) > ease_out_quint(0.5));
+        assert!(ease_out_quint(1.0) >= ease_out_quint(0.75));
+    }
+
+    #[test]
+    fn effective_glide_ticks_folds_hold_slack_and_reserves_hover_settle() {
+        let sched = StepSchedule {
+            start_ticks: 0,
+            total_ticks: 300_000,
+            frame_ticks: 1_000,
+            glide_ticks: 30_000,
+            click_ticks: 45_000,
+            camera_ticks: 0,
+            hold_ticks: 225_000,
+        };
+        // dist=2000 -> travel=550 ms + 220 ms hover pause = 770 ms (46_200 ticks).
+        let eff = effective_glide_ticks(sched, 500, 2000.0);
+        assert_eq!(eff, 770 * MIN_TICK_UNIT);
+        let (travel, settle) = split_glide_travel_and_settle_ticks(eff, sched.frame_ticks);
+        assert_eq!(travel, 550 * MIN_TICK_UNIT);
+        assert_eq!(settle, GLIDE_HOVER_SETTLE_TICKS);
+        let remaining_hold = sched
+            .total_ticks
+            .saturating_sub(travel + settle + sched.click_ticks + sched.camera_ticks);
+        assert!(remaining_hold >= sched.frame_ticks);
+        assert_eq!(
+            travel + settle + sched.click_ticks + sched.camera_ticks + remaining_hold,
+            sched.total_ticks
+        );
+
+        let tight = StepSchedule {
+            start_ticks: 0,
+            total_ticks: 60_000,
+            frame_ticks: 1_000,
+            glide_ticks: 15_000,
+            click_ticks: 44_000,
+            camera_ticks: 0,
+            hold_ticks: 1_000,
+        };
+        let eff_tight = effective_glide_ticks(tight, 250, 2000.0);
+        assert_eq!(eff_tight, 15_000);
+        assert_eq!(
+            eff_tight + tight.click_ticks + tight.camera_ticks + tight.frame_ticks,
+            tight.total_ticks
+        );
+    }
+
+    #[test]
     fn tutorial_1440p60_validates_and_passes_all_steps_without_video()
     -> Result<(), Box<dyn std::error::Error>> {
         let traj_path =
@@ -1640,6 +1782,30 @@ mod tests {
         assert_eq!(traj.steps.len(), 11);
 
         let schedules = build_step_schedules(&traj);
+        for (step, sched) in traj.steps.iter().zip(schedules.iter()) {
+            assert_eq!(
+                sched.glide_ticks + sched.click_ticks + sched.camera_ticks + sched.hold_ticks,
+                sched.total_ticks
+            );
+            assert!(sched.hold_ticks >= sched.frame_ticks.min(sched.total_ticks));
+            if step.target_semantic_id.is_some() {
+                let tr = step
+                    .transition
+                    .ok_or("targeted tutorial step missing transition")?;
+                assert!((500..=750).contains(&tr.glide_ms));
+                assert_eq!(tr.click_ms, 750);
+                let max_glide = effective_glide_ticks(*sched, tr.glide_ms, 2000.0);
+                assert_eq!(max_glide, 770 * MIN_TICK_UNIT);
+                let (travel, settle) =
+                    split_glide_travel_and_settle_ticks(max_glide, sched.frame_ticks);
+                assert_eq!(travel, 550 * MIN_TICK_UNIT);
+                assert_eq!(settle, GLIDE_HOVER_SETTLE_TICKS);
+                let spent = travel + settle + sched.click_ticks + sched.camera_ticks;
+                let remaining_hold = sched.total_ticks.saturating_sub(spent);
+                assert!(remaining_hold >= sched.frame_ticks);
+                assert_eq!(spent + remaining_hold, sched.total_ticks);
+            }
+        }
         let total_ms = schedules.last().map_or(0, |s| s.end_ms());
         assert!(
             (50_000..=75_000).contains(&total_ms),

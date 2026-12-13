@@ -77,6 +77,21 @@
     },
     {
       "chapter": "03 Material & FEA",
+      "title": "Open Simulation Setup",
+      "narration": "Open the FEA simulation setup panel to configure material, mesh, and solver settings.",
+      "action": {
+        "action": "sim_open_setup"
+      },
+      "target_semantic_id": "tool.fea",
+      "duration_ms": 800,
+      "motion": false,
+      "assert": {
+        "workspace": "sim",
+        "body_count": 1
+      }
+    },
+    {
+      "chapter": "03 Material & FEA",
       "title": "Assign 6061-T6 Aluminum",
       "narration": "Assign the 6061-T6 aluminum alloy preset to Body 1 so mass properties and structural stiffness match flight hardware.",
       "action": {
@@ -97,7 +112,7 @@
       "action": {
         "action": "sim_generate_mesh"
       },
-      "target_semantic_id": "tool.mesh",
+      "target_semantic_id": "sim.mesh",
       "duration_ms": 900,
       "motion": false,
       "assert": {
@@ -111,7 +126,7 @@
       "action": {
         "action": "sim_run_fea"
       },
-      "target_semantic_id": "tool.run-fea",
+      "target_semantic_id": "sim.run_study",
       "duration_ms": 1000,
       "motion": false,
       "assert": {

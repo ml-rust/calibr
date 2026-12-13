@@ -20,7 +20,7 @@
       },
       "target_semantic_id": "tool.create-sketch",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -150,7 +150,7 @@
       },
       "target_semantic_id": "tool.create-sketch",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -280,7 +280,7 @@
       },
       "target_semantic_id": "tool.create-sketch",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -433,9 +433,9 @@
         "action": "workspace_set",
         "workspace": "simulation"
       },
-      "target_semantic_id": "topbar.workspace-switcher",
+      "target_semantic_id": "workspace.sim",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -476,7 +476,7 @@
       },
       "target_semantic_id": "sim.mat.al_6061_t6",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -538,7 +538,7 @@
       },
       "target_semantic_id": "sim.fixed_set",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -560,7 +560,7 @@
       },
       "target_semantic_id": "sim.load_set",
       "duration_ms": 1800,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,
@@ -593,38 +593,15 @@
     },
     {
       "chapter": "05 Engineering Drawing",
-      "title": "Switch to Drawing Workbench",
-      "narration": "Open the Drawing sheet with simulation closed.",
+      "title": "Project Four-View Engineering Drawing",
+      "narration": "Switch to the Drawing workbench to inspect the four-view orthographic sheet.",
       "action": {
         "action": "workspace_set",
         "workspace": "drawing"
       },
-      "target_semantic_id": "topbar.workspace-switcher",
-      "duration_ms": 1800,
-      "motion": false,
-      "transition": {
-        "glide_ms": 450,
-        "click_ms": 650,
-        "camera_ms": 0
-      },
-      "assert": {
-        "workspace": "drawing",
-        "body_count": 1
-      }
-    },
-    {
-      "chapter": "05 Engineering Drawing",
-      "title": "Generate Four-View HLR Sheet",
-      "narration": "Click Insert Base View to project the four-view drawing.",
-      "action": {
-        "action": "drawing_generate",
-        "include_section": false,
-        "include_dims": true,
-        "show_title_block": true
-      },
-      "target_semantic_id": "drawing.insert_base_view",
+      "target_semantic_id": "workspace.drawing",
       "duration_ms": 2200,
-      "motion": false,
+      "motion": true,
       "transition": {
         "glide_ms": 450,
         "click_ms": 650,

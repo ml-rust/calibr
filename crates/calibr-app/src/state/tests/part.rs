@@ -1477,9 +1477,20 @@ fn sketch_rect_with_inner_circle_hole_extrude_produces_exact_volume() -> Result<
 }
 
 #[test]
-fn entering_drawing_workspace_stays_empty_until_drawing_generate_and_hides_3d_overlays()
--> Result<(), AppError> {
-    use calibr_axp::StudioAction;
+fn entering_drawing_workspace_auto_projects_nonempty_and_keeps_empty_blank() -> Result<(), AppError>
+{
+    let mut empty_state = StudioState::blank();
+    assert!(empty_state.scene.bodies.is_empty());
+    empty_state.set_workspace(WorkspaceMode::Drawing);
+    assert!(
+        empty_state.scene.drawing_sheet.is_none(),
+        "empty document in Drawing mode must stay clean blank paper-space"
+    );
+    let empty_snap = ViewportSnapshot::from_state(&empty_state);
+    assert!(empty_snap.scene.drawing_sheet.is_none());
+    assert!(!empty_snap.scene.show_viewcube);
+    assert!(!empty_snap.scene.show_triad);
+    assert!(!empty_snap.scene.show_grid);
 
     let mut state = StudioState::blank();
     state.open_sample("mounting-bracket")?;
@@ -1490,23 +1501,9 @@ fn entering_drawing_workspace_stays_empty_until_drawing_generate_and_hides_3d_ov
     // Even under Drafting2d profile, Drawing workspace never shows the 2D sketch command bar.
     state.set_profile(WorkspaceProfile::Drafting2d);
     assert!(!state.is_drafting_bar_visible());
-    assert!(
-        state.scene.drawing_sheet.is_none(),
-        "entering Drawing tab must not eagerly project a drawing_sheet"
-    );
-
-    let _ = state
-        .dispatch_action(&StudioAction::DrawingGenerate {
-            include_section: false,
-            include_dims: Some(true),
-            show_title_block: Some(true),
-            export_format: None,
-            export_path: None,
-        })
-        .map_err(|e| AppError::Render(e.to_string()))?;
 
     let sheet = state.scene.drawing_sheet.as_ref().ok_or_else(|| {
-        AppError::Render("expected drawing_sheet after DrawingGenerate".to_string())
+        AppError::Render("expected immediate 4-view drawing_sheet on Drawing entry".to_string())
     })?;
     assert_eq!(sheet.views.len(), 4);
     assert!(sheet.views.iter().all(|v| !v.visible_segments.is_empty()));
@@ -1985,18 +1982,42 @@ fn drawing_workspace_isolates_paper_space_and_clears_toast_on_switch() -> Result
     state.set_workspace(WorkspaceMode::Part);
     assert!(state.toast.is_some());
 
-    // Switching workspace clears stale toast and isolates Drawing paper-space.
+    // Empty document stays blank white paper-space on Drawing switch.
+    let mut empty = StudioState::blank();
+    empty.toast = Some((false, "Stale".to_string()));
+    empty.set_workspace(WorkspaceMode::Drawing);
+    assert_eq!(empty.toast, None);
+    assert!(empty.scene.drawing_sheet.is_none());
+    let empty_snap = ViewportSnapshot::from_state(&empty);
+    assert!(empty_snap.in_drawing_workspace);
+    assert!(empty_snap.scene.drawing_sheet.is_none());
+    assert!(empty_snap.scene.bodies.is_empty());
+    let white_frame = render_snapshot_rgba8(&empty_snap, 16, 16, 1)
+        .ok_or_else(|| AppError::Render("missing blank drawing paper frame".to_string()))?;
+    assert!(
+        white_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [255, 255, 255, 255])
+    );
+
+    // Non-empty document clears stale toast, auto-projects 4-view sheet, and strips all 3D overlays.
     state.set_workspace(WorkspaceMode::Drawing);
     assert_eq!(state.toast, None);
-    assert!(state.scene.drawing_sheet.is_none());
+    let sheet = state
+        .scene
+        .drawing_sheet
+        .as_ref()
+        .ok_or_else(|| AppError::Render("expected auto-projected drawing_sheet".to_string()))?;
+    assert_eq!(sheet.views.len(), 4);
 
     let snap = ViewportSnapshot::from_state(&state);
     assert!(snap.in_drawing_workspace);
-    assert!(snap.scene.drawing_sheet.is_none());
+    assert!(snap.scene.drawing_sheet.is_some());
     assert!(!snap.scene.show_viewcube);
     assert!(!snap.scene.show_triad);
     assert!(!snap.scene.show_grid);
-    assert!(snap.scene.bodies.is_empty());
     assert!(snap.scene.scalar_legend.is_none());
     assert!(snap.world_callouts.is_empty());
     assert!(snap.colored_callouts.is_empty());
@@ -2008,16 +2029,6 @@ fn drawing_workspace_isolates_paper_space_and_clears_toast_on_switch() -> Result
             .is_empty()
     );
     assert!(build_overlay_3d_lines(&snap).is_empty());
-
-    let white_frame = render_snapshot_rgba8(&snap, 16, 16, 1)
-        .ok_or_else(|| AppError::Render("missing blank drawing paper frame".to_string()))?;
-    assert!(
-        white_frame
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|&px| px == [255, 255, 255, 255])
-    );
     Ok(())
 }
 

@@ -33,6 +33,7 @@ mod tests;
 mod viewport_live;
 mod workspace;
 
+pub(crate) use actions::parse_workspace_mode;
 pub use compute::ComputeRevisionStamp;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use compute::{PreparedLiveAction, execute_compute_job};
@@ -44,6 +45,8 @@ pub use copilot_types::{
     ConnectionStatus, CopilotMessage, CopilotPendingPatch, CopilotPlaybookKind, CopilotState,
     CopilotTab, ToolTraceEntry, format_token_count,
 };
+#[cfg(any(test, feature = "video-export"))]
+pub(crate) use fea_solve::face_anchor_and_normal;
 pub(crate) use fea_solve::{
     FeaSolveInput, FeaSolveOutput, SimMeshInput, SimMeshOutput, build_bcs_and_loads_for_mesh,
     execute_fea_solve, execute_sim_mesh, extract_face_boundary_box,
@@ -54,7 +57,9 @@ pub use part_types::{
     MakerShapeKind, explode_axis_from_label, explode_axis_label,
 };
 pub(crate) use sim_types::MassPropsCache;
-pub use sim_types::{SimCollectorTarget, SimSetupState, SimStudyKind};
+pub use sim_types::{
+    SimCollectorTarget, SimLoadDirection, SimLoadKind, SimSetupState, SimStudyKind,
+};
 pub use start_hub::{OnboardingTutorial, StartHubSample, start_hub_samples, start_hub_tutorials};
 pub use studio_state::StudioState;
 pub use viewport_live::{

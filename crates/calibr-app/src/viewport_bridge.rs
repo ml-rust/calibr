@@ -130,9 +130,9 @@ impl ViewportSnapshot {
             scene.show_viewcube = false;
             scene.show_triad = false;
             scene.show_grid = false;
+            scene.scalar_legend = None;
             if scene.drawing_sheet.is_none() {
                 scene.bodies.clear();
-                scene.scalar_legend = None;
             }
             (
                 None,

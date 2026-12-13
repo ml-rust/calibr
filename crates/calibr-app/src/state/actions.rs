@@ -49,7 +49,7 @@ fn parse_render_quality_preset(raw: &str) -> Result<RenderQualityPreset, AppErro
         ))),
     }
 }
-fn parse_workspace_mode(raw: &str) -> Result<WorkspaceMode, AppError> {
+pub(crate) fn parse_workspace_mode(raw: &str) -> Result<WorkspaceMode, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "part" | "modeling" => Ok(WorkspaceMode::Part),
         "surface" => Ok(WorkspaceMode::Surface),

@@ -379,6 +379,12 @@ impl StudioState {
             self.scene.shading = ShadingMode::RealisticPbr;
             self.bump_scene_revision();
         }
+        if mode == WorkspaceMode::Drawing
+            && !self.scene.bodies.is_empty()
+            && self.scene.drawing_sheet.is_none()
+        {
+            let _ = self.rebuild_drawing_sheet(false, true, true);
+        }
         if prev_workspace != mode {
             self.toast = None;
             self.focused_semantic_id = None;

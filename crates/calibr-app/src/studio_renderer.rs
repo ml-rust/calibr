@@ -702,6 +702,8 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &sim.study_kind);
     let _ = serde_json::to_writer(&mut w, &sim.element_order);
     let _ = serde_json::to_writer(&mut w, &sim.plot_mode);
+    let _ = serde_json::to_writer(&mut w, &sim.load_kind);
+    let _ = serde_json::to_writer(&mut w, &sim.load_direction);
     let _ = serde_json::to_writer(&mut w, &sim.min_fos);
     let _ = serde_json::to_writer(&mut w, &sim.last_probe);
     let _ = serde_json::to_writer(&mut w, &sim.total_reaction_n);
@@ -717,6 +719,8 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
             sim.yield_mpa,
             sim.fos_threshold,
             sim.iso_clip_min,
+            sim.load_pressure_mpa,
+            sim.load_torque_nm,
         ],
     );
     hash_f64_slice(&mut dom_h, &sim.load_force_n);
@@ -1497,6 +1501,8 @@ mod tests {
             "sim.order.tet10",
             "sim.fixed_set",
             "sim.load_set",
+            "sim.load_kind",
+            "sim.load_direction",
             "sim.force_fz",
             "sim.mesh",
             "sim.run_study",
@@ -1760,9 +1766,9 @@ mod tests {
         }
         assert!(
             draw_renderer
-                .element_rect_physical("drawing.insert_base_view")
+                .element_rect_physical("drawing.empty_prompt")
                 .is_some(),
-            "missing 'drawing.insert_base_view' CTA in empty Drawing workspace"
+            "missing 'drawing.empty_prompt' in empty Drawing workspace"
         );
 
         let mut datum_state = StudioState::blank();
@@ -1860,17 +1866,17 @@ mod tests {
         let draw_vp = compute_layout(&draw_state, 1280, 720).viewport_rect;
         let vp_cx = draw_vp[0] as f32 + (draw_vp[2] as f32) * 0.5;
         let draw_renderer = PersistentStudioRenderer::new(&draw_state, 1280, 720, 1.0)?;
-        let base_btn = draw_renderer
-            .element_rect_physical("drawing.insert_base_view")
-            .ok_or_else(|| "missing drawing.insert_base_view".to_owned())?;
-        let base_cx = base_btn[0] + base_btn[2] * 0.5;
+        let empty_prompt = draw_renderer
+            .element_rect_physical("drawing.empty_prompt")
+            .ok_or_else(|| "missing drawing.empty_prompt".to_owned())?;
+        let empty_cx = empty_prompt[0] + empty_prompt[2] * 0.5;
         assert!(
-            base_btn[0] < vp_cx && base_btn[0] + base_btn[2] > vp_cx,
-            "drawing.insert_base_view {base_btn:?} must span viewport center x={vp_cx}"
+            empty_prompt[0] < vp_cx && empty_prompt[0] + empty_prompt[2] > vp_cx,
+            "drawing.empty_prompt {empty_prompt:?} must span viewport center x={vp_cx}"
         );
         assert!(
-            (base_cx - vp_cx).abs() < 4.0,
-            "drawing.insert_base_view center {base_cx} diverged from viewport center {vp_cx}"
+            (empty_cx - vp_cx).abs() < 4.0,
+            "drawing.empty_prompt center {empty_cx} diverged from viewport center {vp_cx}"
         );
 
         let mut datum_state = StudioState::blank();

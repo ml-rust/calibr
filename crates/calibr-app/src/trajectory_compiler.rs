@@ -13,12 +13,12 @@ use calibr::view::OrbitCamera;
 use calibr_axp::{StepAssertion, StudioAction, Trajectory, TrajectoryCamera};
 use serde::{Deserialize, Serialize};
 
-use crate::automation::compute_ui_tree;
+use crate::automation::{compute_ui_tree, ui_semantic_slug};
 use crate::components::CadIcon;
 use crate::render_studio::encode_rgba8_to_png;
-#[cfg(any(test, feature = "video-export"))]
-use crate::state::WorkspaceMode;
 use crate::state::{LayoutMetrics, StudioState, compute_layout};
+#[cfg(any(test, feature = "video-export"))]
+use crate::state::{SimCollectorTarget, WorkspaceMode, face_anchor_and_normal};
 use crate::studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,
 };
@@ -354,6 +354,10 @@ pub fn compile_trajectory(
                 || step
                     .transition
                     .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0));
+        let has_step_motion = step.motion == Some(true)
+            || step
+                .transition
+                .is_some_and(|tr| tr.glide_ms > 0 || tr.click_ms > 0);
 
         #[cfg(feature = "video-export")]
         let mut spent_ticks = 0u64;
@@ -403,6 +407,108 @@ pub fn compile_trajectory(
                     project_sketch_uv_to_physical(&state, &drag_metrics, scale, *max);
                 let _ = min;
             }
+        } else if has_step_motion
+            && let Some((trigger_id, option_id)) = dropdown_choreography_targets(&step.action)
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_dropdown_select_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    trigger_id,
+                    &option_id,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("dropdown frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = (trigger_id, option_id);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (trigger_id, option_id);
+        } else if has_step_motion
+            && let StudioAction::SketchStart {
+                plane: Some(plane),
+                offset_mm,
+                ..
+            } = &step.action
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_sketch_start_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    plane,
+                    *offset_mm,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks).map_err(|_| {
+                            format!("sketch-start frame ticks {fticks} overflows i64")
+                        })?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = (plane, offset_mm);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (plane, offset_mm);
+        } else if has_step_motion
+            && let Some((collector_id, target_kind, face_set)) = sim_face_pick_targets(&step.action)
+        {
+            #[cfg(feature = "video-export")]
+            if let Some((ref mut recorder, _)) = video_state {
+                let outcome = run_sim_face_pick_choreography(
+                    &mut renderer,
+                    &mut state,
+                    logical_w,
+                    logical_h,
+                    scale,
+                    sched,
+                    collector_id,
+                    target_kind,
+                    face_set,
+                    prev_pointer,
+                    |rgba, fticks, _, _| {
+                        let fticks_i64 = i64::try_from(fticks)
+                            .map_err(|_| format!("face-pick frame ticks {fticks} overflows i64"))?;
+                        recorder.write_rgba_frame_ticks(rgba, fticks_i64, false)?;
+                        Ok(())
+                    },
+                )?;
+                spent_ticks = spent_ticks.saturating_add(outcome.spent_ticks);
+                drag_end_pointer = outcome.end_pointer;
+                if let Some(end_ptr) = drag_end_pointer {
+                    prev_pointer = Some(end_ptr);
+                }
+            } else {
+                let _ = (collector_id, target_kind, face_set);
+            }
+            #[cfg(not(feature = "video-export"))]
+            let _ = (collector_id, target_kind, face_set);
         } else {
             // Beat 1: Fast-to-slow eased pointer glide with distance-based duration and 220 ms VFR hover pause.
             #[cfg(feature = "video-export")]
@@ -843,16 +949,14 @@ fn logical_size_from_physical(phys_w: u32, phys_h: u32, scale: f32) -> Result<(u
     Ok((logical_w, logical_h))
 }
 
-/// Projects sketch-plane `[u, v]` coordinates into physical window pixels `[x, y]`.
+/// Projects 3D world coordinates `[x, y, z]` into physical window pixels `[x, y]`.
 #[must_use]
-pub fn project_sketch_uv_to_physical(
+pub fn project_world_to_physical(
     state: &StudioState,
     metrics: &LayoutMetrics,
     scale: f32,
-    uv: [f64; 2],
+    world: [f64; 3],
 ) -> Option<[f32; 2]> {
-    let (sketch, _) = state.active_sketch.as_ref()?;
-    let world = sketch.plane.lift_point(uv);
     let [vx, vy, vw, vh] = metrics.viewport_rect;
     let proj = state
         .scene
@@ -865,6 +969,19 @@ pub fn project_sketch_uv_to_physical(
         (vx as f32) * scale + proj[0] * scale,
         (vy as f32) * scale + proj[1] * scale,
     ])
+}
+
+/// Projects sketch-plane `[u, v]` coordinates into physical window pixels `[x, y]`.
+#[must_use]
+pub fn project_sketch_uv_to_physical(
+    state: &StudioState,
+    metrics: &LayoutMetrics,
+    scale: f32,
+    uv: [f64; 2],
+) -> Option<[f32; 2]> {
+    let (sketch, _) = state.active_sketch.as_ref()?;
+    let world = sketch.plane.lift_point(uv);
+    project_world_to_physical(state, metrics, scale, world)
 }
 
 fn resolve_beat4_settled_pointer(
@@ -886,6 +1003,468 @@ fn resolve_beat4_settled_pointer(
     Ok(resolve_step_pointer_pos(
         renderer, state, phys_w, phys_h, scale, target_id,
     ))
+}
+
+fn dropdown_choreography_targets(action: &StudioAction) -> Option<(&'static str, String)> {
+    match action {
+        StudioAction::WorkspaceSet { workspace } => {
+            let slug = crate::state::parse_workspace_mode(workspace)
+                .map(|m| ui_semantic_slug(m.label()))
+                .unwrap_or_else(|_| ui_semantic_slug(workspace));
+            Some(("topbar.workspace-switcher", format!("workspace.{slug}")))
+        }
+        StudioAction::SimApplyMaterial { slug } => {
+            Some(("sim.material", format!("sim.mat.{slug}")))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+fn sim_face_pick_targets(
+    action: &StudioAction,
+) -> Option<(&'static str, SimCollectorTarget, &str)> {
+    match action {
+        StudioAction::SimSetFixedSupport {
+            face_set: Some(fs), ..
+        } => Some(("sim.fixed_set", SimCollectorTarget::Fixed, fs.as_str())),
+        StudioAction::SimSetLoad {
+            face_set: Some(fs), ..
+        } => Some(("sim.load_set", SimCollectorTarget::Load, fs.as_str())),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(test, feature = "video-export")))]
+fn sim_face_pick_targets(action: &StudioAction) -> Option<(&'static str, u8, &str)> {
+    match action {
+        StudioAction::SimSetFixedSupport {
+            face_set: Some(fs), ..
+        } => Some(("sim.fixed_set", 0, fs.as_str())),
+        StudioAction::SimSetLoad {
+            face_set: Some(fs), ..
+        } => Some(("sim.load_set", 1, fs.as_str())),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn glide_and_click_pos<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    metrics: &LayoutMetrics,
+    scale: f32,
+    sched: StepSchedule,
+    cur_ptr: &mut Option<[f32; 2]>,
+    remaining: &mut u64,
+    spent_ticks: &mut u64,
+    end_pos: [f32; 2],
+    glide_ms: u64,
+    click_ms: u64,
+    mut on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let start = cur_ptr.unwrap_or_else(|| viewport_center_physical(metrics, scale));
+    let dist_logical = (end_pos[0] - start[0]).hypot(end_pos[1] - start[1]) / scale.max(0.5);
+    let raw_glide = effective_glide_ticks(sched, glide_ms, dist_logical).min(*remaining);
+    let (travel, settle) = split_glide_travel_and_settle_ticks(raw_glide, sched.frame_ticks);
+    let s = emit_glide_frames(
+        renderer,
+        state,
+        start,
+        end_pos,
+        travel,
+        settle,
+        sched.frame_ticks,
+        |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+    )?;
+    *spent_ticks = spent_ticks.saturating_add(s);
+    *remaining = remaining.saturating_sub(s);
+    *cur_ptr = Some(end_pos);
+
+    if click_ms > 0 {
+        let click_ticks = click_ms.saturating_mul(MIN_TICK_UNIT).min(*remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            end_pos,
+            click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        *spent_ticks = spent_ticks.saturating_add(c);
+        *remaining = remaining.saturating_sub(c);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn emit_hold_frames<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &StudioState,
+    ptr_pos: Option<[f32; 2]>,
+    hold_ms: u64,
+    frame_ticks: u64,
+    remaining: &mut u64,
+    spent_ticks: &mut u64,
+    mut on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let hold_budget = hold_ms.saturating_mul(MIN_TICK_UNIT).min(*remaining);
+    let frames = split_beat_frame_ticks(hold_budget, frame_ticks);
+    let ptr = ptr_pos.map_or(
+        SyntheticPointer {
+            x: -100.0,
+            y: -100.0,
+            click_progress: None,
+        },
+        |p| SyntheticPointer {
+            x: p[0],
+            y: p[1],
+            click_progress: None,
+        },
+    );
+    let send_ptr = ptr_pos.map(|_| ptr);
+    for fticks in frames {
+        let rgba = renderer.render_frame(state, false, send_ptr)?;
+        on_frame(rgba, fticks, state, ptr)?;
+        *spent_ticks = spent_ticks.saturating_add(fticks);
+        *remaining = remaining.saturating_sub(fticks);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn run_dropdown_select_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    trigger_id: &str,
+    option_id: &str,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if let Some(trigger_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, trigger_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            trigger_pos,
+            350,
+            180,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.open_popover_id = Some(trigger_id.to_owned());
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        300,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    if let Some(opt_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, option_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            opt_pos,
+            350,
+            200,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.open_popover_id = None;
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn run_sketch_start_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    plane: &str,
+    offset_mm: Option<f64>,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let mut metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if !state.pending_sketch_plane_pick {
+        if let Some(create_pos) =
+            resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, "tool.create-sketch")
+        {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                create_pos,
+                350,
+                180,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.enter_sketch_session();
+        metrics = compute_layout(state, logical_w, logical_h);
+        state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+        let _ = renderer.render_frame(state, false, None)?;
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            350,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    if let Some(offset) = offset_mm
+        && offset.abs() > 1e-6
+    {
+        if let Some(off_pos) = resolve_step_pointer_pos(
+            renderer,
+            state,
+            phys_w,
+            phys_h,
+            scale,
+            "sketch.pick_plane.offset",
+        ) {
+            glide_and_click_pos(
+                renderer,
+                state,
+                &metrics,
+                scale,
+                sched,
+                &mut cur_ptr,
+                &mut remaining,
+                &mut spent_ticks,
+                off_pos,
+                300,
+                150,
+                |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+            )?;
+        }
+        state.focused_semantic_id = Some("sketch.pick_plane.offset".to_owned());
+        state.sketch_plane_offset_mm = offset;
+        state.bump_sketch_revision();
+        let _ = renderer.render_frame(state, false, None)?;
+        emit_hold_frames(
+            renderer,
+            state,
+            cur_ptr,
+            350,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        state.focused_semantic_id = None;
+    }
+
+    let plane_id = format!("sketch.pick_plane.{}", plane.trim().to_ascii_lowercase());
+    if let Some(plane_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, &plane_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            plane_pos,
+            300,
+            200,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
+}
+
+#[cfg(any(test, feature = "video-export"))]
+#[allow(clippy::too_many_arguments)]
+fn run_sim_face_pick_choreography<F>(
+    renderer: &mut PersistentStudioRenderer,
+    state: &mut StudioState,
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+    sched: StepSchedule,
+    collector_id: &str,
+    target_kind: SimCollectorTarget,
+    face_set: &str,
+    initial_pointer: Option<[f32; 2]>,
+    mut on_frame: F,
+) -> Result<DragChoreographyOutcome, String>
+where
+    F: FnMut(&[u8], u64, &StudioState, SyntheticPointer) -> Result<(), String>,
+{
+    let (phys_w, phys_h) = renderer.physical_dimensions();
+    let max_motion_ticks = sched
+        .total_ticks
+        .saturating_sub(sched.frame_ticks.min(sched.total_ticks));
+    let mut remaining = max_motion_ticks;
+    let mut spent_ticks = 0u64;
+    let metrics = compute_layout(state, logical_w, logical_h);
+    state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+    let mut cur_ptr = initial_pointer;
+
+    if let Some(collector_pos) =
+        resolve_step_pointer_pos(renderer, state, phys_w, phys_h, scale, collector_id)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            collector_pos,
+            350,
+            180,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+    }
+
+    state.active_sim_collector = Some(target_kind);
+    let _ = renderer.render_frame(state, false, None)?;
+    emit_hold_frames(
+        renderer,
+        state,
+        cur_ptr,
+        250,
+        sched.frame_ticks,
+        &mut remaining,
+        &mut spent_ticks,
+        |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+    )?;
+
+    if let Some((world_pt, _)) = face_anchor_and_normal(&state.scene, face_set)
+        && let Some(face_pos) = project_world_to_physical(state, &metrics, scale, world_pt)
+    {
+        glide_and_click_pos(
+            renderer,
+            state,
+            &metrics,
+            scale,
+            sched,
+            &mut cur_ptr,
+            &mut remaining,
+            &mut spent_ticks,
+            face_pos,
+            350,
+            0,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        let vx = (face_pos[0] / scale.max(0.5)) - metrics.viewport_rect[0] as f32;
+        let vy = (face_pos[1] / scale.max(0.5)) - metrics.viewport_rect[1] as f32;
+        state.hover_at(f64::from(vx), f64::from(vy));
+        emit_hold_frames(
+            renderer,
+            state,
+            Some(face_pos),
+            250,
+            sched.frame_ticks,
+            &mut remaining,
+            &mut spent_ticks,
+            |rgba, fticks, st, ptr| on_frame(rgba, fticks, st, ptr),
+        )?;
+        let click_ticks = 200_u64.saturating_mul(MIN_TICK_UNIT).min(remaining);
+        let c = emit_click_frames(
+            renderer,
+            state,
+            face_pos,
+            click_ticks,
+            sched.frame_ticks,
+            |rgba, fticks, ptr| on_frame(rgba, fticks, state, ptr),
+        )?;
+        spent_ticks = spent_ticks.saturating_add(c);
+    }
+
+    state.scene.hover = calibr::view::HoverState::default();
+    state.bump_scene_revision();
+    state.active_sim_collector = None;
+    Ok(DragChoreographyOutcome {
+        spent_ticks,
+        end_pointer: cur_ptr,
+    })
 }
 
 #[cfg(any(test, feature = "video-export"))]
@@ -2143,7 +2722,7 @@ mod tests {
         assert_eq!(traj.motion_fps, Some(60));
         assert_eq!(traj.pace_wpm, Some(140));
         assert_eq!(traj.theme.as_deref(), Some("light"));
-        assert_eq!(traj.steps.len(), 29);
+        assert_eq!(traj.steps.len(), 28);
         assert!(
             traj.steps
                 .iter()
@@ -2181,14 +2760,30 @@ mod tests {
                 )
             })
             .ok_or("missing drawing workspace entry step")?;
-        let drawing_gen_idx = traj
-            .steps
-            .iter()
-            .position(|step| matches!(step.action, StudioAction::DrawingGenerate { .. }))
-            .ok_or("missing drawing_generate step")?;
+        assert!(
+            !traj
+                .steps
+                .iter()
+                .any(|step| matches!(step.action, StudioAction::DrawingGenerate { .. })),
+            "mounting_bracket_1440p60 must not contain redundant DrawingGenerate after auto-projecting Drawing entry"
+        );
         assert_eq!(
-            traj.steps[drawing_gen_idx].target_semantic_id.as_deref(),
-            Some("drawing.insert_base_view")
+            traj.steps[drawing_enter_idx].target_semantic_id.as_deref(),
+            Some("workspace.drawing")
+        );
+        assert!(
+            traj.steps
+                .iter()
+                .filter(|step| matches!(
+                    step.action,
+                    StudioAction::SketchStart { .. }
+                        | StudioAction::WorkspaceSet { .. }
+                        | StudioAction::SimApplyMaterial { .. }
+                        | StudioAction::SimSetFixedSupport { .. }
+                        | StudioAction::SimSetLoad { .. }
+                ))
+                .all(|step| step.motion == Some(true)),
+            "SketchStart, WorkspaceSet, SimApplyMaterial, SimSetFixedSupport, and SimSetLoad must enable motion: true"
         );
 
         let schedules = build_step_schedules(&traj);
@@ -2245,17 +2840,17 @@ mod tests {
             report.steps
         );
         assert_eq!(report.failed_steps, 0);
-        assert_eq!(report.total_steps, 29);
+        assert_eq!(report.total_steps, 28);
         for step in &report.steps {
             verify_non_black_png(&out_dir.join(&step.frame_path))?;
         }
+        let step_pre_drawing_png =
+            fs::read(out_dir.join(&report.steps[drawing_enter_idx - 1].frame_path))?;
         let step_drawing_enter_png =
             fs::read(out_dir.join(&report.steps[drawing_enter_idx].frame_path))?;
-        let step_drawing_gen_png =
-            fs::read(out_dir.join(&report.steps[drawing_gen_idx].frame_path))?;
         assert_ne!(
-            step_drawing_enter_png, step_drawing_gen_png,
-            "drawing entry frame and drawing_generate frame must be visually distinct"
+            step_pre_drawing_png, step_drawing_enter_png,
+            "drawing entry frame must differ from previous FEA frame"
         );
         let step_pre_fit_png = fs::read(out_dir.join(&report.steps[view_fit_idx - 1].frame_path))?;
         let step_view_fit_png = fs::read(out_dir.join(&report.steps[view_fit_idx].frame_path))?;
@@ -2769,6 +3364,153 @@ mod tests {
             settled, None,
             "Beat 4 must return None (no ghost cursor) once FeatureBuilderApply closes the panel"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn trajectory_choreographies_open_popovers_show_datum_triad_and_pick_3d_faces()
+    -> Result<(), String> {
+        let mut state = StudioState::blank();
+        let metrics = compute_layout(&state, 1280, 720);
+        state.set_viewport_size(metrics.viewport_rect[2], metrics.viewport_rect[3]);
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+
+        let sched = StepSchedule {
+            start_ticks: 0,
+            total_ticks: 240_000,
+            frame_ticks: 1_000,
+            glide_ticks: 27_000,
+            click_ticks: 39_000,
+            camera_ticks: 0,
+            hold_ticks: 174_000,
+        };
+
+        // 1. SketchStart choreography enters pending_sketch_plane_pick datum triad + focuses offset.
+        let mut saw_datum_triad = false;
+        let mut saw_offset_focus = false;
+        let sketch_out = run_sketch_start_choreography(
+            &mut renderer,
+            &mut state,
+            1280,
+            720,
+            1.0,
+            sched,
+            "xy",
+            Some(10.0),
+            None,
+            |_rgba, _fticks, st, _ptr| {
+                if st.pending_sketch_plane_pick {
+                    saw_datum_triad = true;
+                }
+                if st.focused_semantic_id.as_deref() == Some("sketch.pick_plane.offset") {
+                    saw_offset_focus = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(sketch_out.spent_ticks > 0);
+        assert!(
+            saw_datum_triad,
+            "expected pending_sketch_plane_pick triad hold"
+        );
+        assert!(
+            saw_offset_focus,
+            "expected sketch.pick_plane.offset focus hold"
+        );
+
+        // Build a solid bracket via mounting-bracket sample for Sim + dropdown tests.
+        let mut sim_state = StudioState::blank();
+        sim_state
+            .open_sample("mounting-bracket")
+            .map_err(|e| format!("open sample failed: {e}"))?;
+        let sim_metrics = compute_layout(&sim_state, 1280, 720);
+        sim_state.set_viewport_size(sim_metrics.viewport_rect[2], sim_metrics.viewport_rect[3]);
+        let mut sim_renderer = PersistentStudioRenderer::new(&sim_state, 1280, 720, 1.0)?;
+
+        // 2. WorkspaceSet dropdown choreography opens topbar.workspace-switcher and locates workspace.sim.
+        let mut saw_ws_popover = false;
+        let ws_out = run_dropdown_select_choreography(
+            &mut sim_renderer,
+            &mut sim_state,
+            1280,
+            720,
+            1.0,
+            sched,
+            "topbar.workspace-switcher",
+            "workspace.sim",
+            None,
+            |_rgba, _fticks, st, _ptr| {
+                if st.open_popover_id.as_deref() == Some("topbar.workspace-switcher") {
+                    saw_ws_popover = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(ws_out.spent_ticks > 0);
+        assert!(
+            saw_ws_popover,
+            "expected topbar.workspace-switcher open popover"
+        );
+        assert!(sim_state.open_popover_id.is_none());
+
+        sim_state
+            .dispatch_action(&StudioAction::WorkspaceSet {
+                workspace: "simulation".to_owned(),
+            })
+            .map_err(|e| format!("WorkspaceSet failed: {e}"))?;
+        sim_state
+            .dispatch_action(&StudioAction::SimOpenSetup)
+            .map_err(|e| format!("SimOpenSetup failed: {e}"))?;
+
+        // 3. SimApplyMaterial dropdown choreography opens sim.material searchable popover.
+        let mut saw_mat_popover = false;
+        let mat_out = run_dropdown_select_choreography(
+            &mut sim_renderer,
+            &mut sim_state,
+            1280,
+            720,
+            1.0,
+            sched,
+            "sim.material",
+            "sim.mat.steel_1045",
+            None,
+            |_rgba, _fticks, st, _ptr| {
+                if st.open_popover_id.as_deref() == Some("sim.material") {
+                    saw_mat_popover = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(mat_out.spent_ticks > 0);
+        assert!(saw_mat_popover, "expected sim.material open popover");
+
+        // 4. SimSetFixedSupport face-pick choreography activates collector and projects X-min face centroid.
+        let mut saw_collector_ring = false;
+        let face_out = run_sim_face_pick_choreography(
+            &mut sim_renderer,
+            &mut sim_state,
+            1280,
+            720,
+            1.0,
+            sched,
+            "sim.fixed_set",
+            SimCollectorTarget::Fixed,
+            "X-min",
+            None,
+            |_rgba, _fticks, st, _ptr| {
+                if st.active_sim_collector == Some(SimCollectorTarget::Fixed) {
+                    saw_collector_ring = true;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(face_out.spent_ticks > 0);
+        assert!(saw_collector_ring, "expected active_sim_collector ring");
+        assert!(sim_state.active_sim_collector.is_none());
+        let (x_min_world, _) =
+            face_anchor_and_normal(&sim_state.scene, "X-min").ok_or("missing X-min anchor")?;
+        let sim_vp = compute_layout(&sim_state, 1280, 720);
+        assert!(project_world_to_physical(&sim_state, &sim_vp, 1.0, x_min_world).is_some());
         Ok(())
     }
 }

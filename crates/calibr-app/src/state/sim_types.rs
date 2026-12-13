@@ -64,6 +64,216 @@ const fn default_fos_threshold() -> f64 {
     2.0
 }
 
+/// Structural load formulation applied on `sim_setup.load_set`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SimLoadKind {
+    /// Total force `[Fx, Fy, Fz]` distributed evenly across all nodes on `load_set`.
+    #[default]
+    DistributedForce,
+    /// Uniform normal surface pressure in `MPa` acting inward along `-face_normal`.
+    Pressure,
+    /// Concentrated `[Fx, Fy, Fz]` force applied to the single node nearest the face centroid.
+    PointForce,
+    /// Rotational torque/moment in `N·m` about `face_normal` assembled as tangential force couples.
+    Torque,
+}
+
+impl SimLoadKind {
+    /// All 4 structural load types in canonical selector order.
+    pub const ALL: [Self; 4] = [
+        Self::DistributedForce,
+        Self::Pressure,
+        Self::PointForce,
+        Self::Torque,
+    ];
+
+    /// Human-readable dropdown label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DistributedForce => "Distributed Force",
+            Self::Pressure => "Normal Pressure",
+            Self::PointForce => "Point Load",
+            Self::Torque => "Torque / Moment",
+        }
+    }
+
+    /// Semantic option slug suffix (`sim.load_kind.<slug>`).
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::DistributedForce => "distributed",
+            Self::Pressure => "pressure",
+            Self::PointForce => "point",
+            Self::Torque => "torque",
+        }
+    }
+
+    /// Magnitude input row label in `SimSetup`.
+    #[must_use]
+    pub const fn field_label(self) -> &'static str {
+        match self {
+            Self::DistributedForce => "Force Fz",
+            Self::Pressure => "Pressure",
+            Self::PointForce => "Point Fz",
+            Self::Torque => "Torque",
+        }
+    }
+
+    /// Engineering unit badge for the active load magnitude input.
+    #[must_use]
+    pub const fn unit_label(self) -> &'static str {
+        match self {
+            Self::DistributedForce | Self::PointForce => "N",
+            Self::Pressure => "MPa",
+            Self::Torque => "N·m",
+        }
+    }
+
+    /// Compact suffix displayed on 3D viewport load callouts.
+    #[must_use]
+    pub const fn callout_tag(self) -> &'static str {
+        match self {
+            Self::DistributedForce => "Distributed",
+            Self::Pressure => "Pressure",
+            Self::PointForce => "Point",
+            Self::Torque => "Torque",
+        }
+    }
+}
+
+const fn default_pressure_mpa() -> f64 {
+    1.0
+}
+
+const fn default_torque_nm() -> f64 {
+    10.0
+}
+
+/// Explicit directional basis for structural force loads in `SimSetup`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum SimLoadDirection {
+    /// Global `-Z` (`[0, 0, -1]`).
+    #[default]
+    GlobalNegZ,
+    /// Global `+Z` (`[0, 0, 1]`).
+    GlobalPosZ,
+    /// Global `-X` (`[-1, 0, 0]`).
+    GlobalNegX,
+    /// Global `+X` (`[1, 0, 0]`).
+    GlobalPosX,
+    /// Global `-Y` (`[0, -1, 0]`).
+    GlobalNegY,
+    /// Global `+Y` (`[0, 1, 0]`).
+    GlobalPosY,
+    /// Inward normal to the selected load face (`-face_normal`).
+    NormalToFace,
+    /// Arbitrary user-specified `[Fx, Fy, Fz]` vector.
+    CustomVector,
+}
+
+impl SimLoadDirection {
+    /// All 8 force direction presets in canonical selector order.
+    pub const ALL: [Self; 8] = [
+        Self::GlobalNegZ,
+        Self::GlobalPosZ,
+        Self::GlobalNegX,
+        Self::GlobalPosX,
+        Self::GlobalNegY,
+        Self::GlobalPosY,
+        Self::NormalToFace,
+        Self::CustomVector,
+    ];
+
+    /// Dropdown display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GlobalNegZ => "Global -Z",
+            Self::GlobalPosZ => "Global +Z",
+            Self::GlobalNegX => "Global -X",
+            Self::GlobalPosX => "Global +X",
+            Self::GlobalNegY => "Global -Y",
+            Self::GlobalPosY => "Global +Y",
+            Self::NormalToFace => "Normal to Face",
+            Self::CustomVector => "Custom Vector",
+        }
+    }
+
+    /// Semantic option slug suffix (`sim.load_direction.<slug>`).
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::GlobalNegZ => "neg_z",
+            Self::GlobalPosZ => "pos_z",
+            Self::GlobalNegX => "neg_x",
+            Self::GlobalPosX => "pos_x",
+            Self::GlobalNegY => "neg_y",
+            Self::GlobalPosY => "pos_y",
+            Self::NormalToFace => "normal",
+            Self::CustomVector => "custom",
+        }
+    }
+
+    /// Compact axis tag displayed on 3D viewport load callouts.
+    #[must_use]
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::GlobalNegZ => "-Z",
+            Self::GlobalPosZ => "+Z",
+            Self::GlobalNegX => "-X",
+            Self::GlobalPosX => "+X",
+            Self::GlobalNegY => "-Y",
+            Self::GlobalPosY => "+Y",
+            Self::NormalToFace => "Normal",
+            Self::CustomVector => "Vec",
+        }
+    }
+
+    /// Unit vector for cardinal presets (`None` for `NormalToFace` and `CustomVector`).
+    #[must_use]
+    pub const fn cardinal_unit(self) -> Option<[f64; 3]> {
+        match self {
+            Self::GlobalNegZ => Some([0.0, 0.0, -1.0]),
+            Self::GlobalPosZ => Some([0.0, 0.0, 1.0]),
+            Self::GlobalNegX => Some([-1.0, 0.0, 0.0]),
+            Self::GlobalPosX => Some([1.0, 0.0, 0.0]),
+            Self::GlobalNegY => Some([0.0, -1.0, 0.0]),
+            Self::GlobalPosY => Some([0.0, 1.0, 0.0]),
+            Self::NormalToFace | Self::CustomVector => None,
+        }
+    }
+
+    /// Infers the matching [`SimLoadDirection`] from a force vector `[fx, fy, fz]`.
+    #[must_use]
+    pub fn from_force_vector(f: [f64; 3]) -> Self {
+        let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+        if mag <= 1e-9 {
+            return Self::GlobalNegZ;
+        }
+        let u = [f[0] / mag, f[1] / mag, f[2] / mag];
+        for cand in [
+            Self::GlobalNegZ,
+            Self::GlobalPosZ,
+            Self::GlobalNegX,
+            Self::GlobalPosX,
+            Self::GlobalNegY,
+            Self::GlobalPosY,
+        ] {
+            if let Some(c) = cand.cardinal_unit()
+                && (u[0] * c[0] + u[1] * c[1] + u[2] * c[2]) > 0.999
+            {
+                return cand;
+            }
+        }
+        Self::CustomVector
+    }
+}
+
 /// Target boundary-condition collector focused for interactive 3D face picking in `SimSetup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SimCollectorTarget {
@@ -102,8 +312,20 @@ pub struct SimSetupState {
     pub fixed_set: String,
     /// Named boundary region or selected face set for structural load application (`"X-max"`, `"Y-max"`, `"Z-max"`, or `"Face N (Body M)"`).
     pub load_set: String,
-    /// Total applied force vector `[Fx, Fy, Fz]` in Newtons distributed across `load_set`.
+    /// Active structural load formulation (`DistributedForce`, `Pressure`, `PointForce`, `Torque`).
+    #[serde(default)]
+    pub load_kind: SimLoadKind,
+    /// Directional preset for force loads (`Global -Z`, `Normal to Face`, `Custom Vector`, etc.).
+    #[serde(default)]
+    pub load_direction: SimLoadDirection,
+    /// Total applied force vector `[Fx, Fy, Fz]` in Newtons for `DistributedForce` and `PointForce`.
     pub load_force_n: [f64; 3],
+    /// Uniform normal surface pressure in MPa (`N/mm^2`) for `Pressure`.
+    #[serde(default = "default_pressure_mpa")]
+    pub load_pressure_mpa: f64,
+    /// Rotational torque/moment in `N·m` about the load face normal for `Torque`.
+    #[serde(default = "default_torque_nm")]
+    pub load_torque_nm: f64,
     /// `true` while an asynchronous background FEA solve is currently executing.
     #[serde(skip)]
     pub is_solving: bool,
@@ -178,7 +400,11 @@ impl PartialEq for SimSetupState {
             && self.delta_temp_c == other.delta_temp_c
             && self.fixed_set == other.fixed_set
             && self.load_set == other.load_set
+            && self.load_kind == other.load_kind
+            && self.load_direction == other.load_direction
             && self.load_force_n == other.load_force_n
+            && self.load_pressure_mpa == other.load_pressure_mpa
+            && self.load_torque_nm == other.load_torque_nm
             && self.is_solving == other.is_solving
             && self.plot_mode == other.plot_mode
             && self.fos_threshold == other.fos_threshold
@@ -240,7 +466,11 @@ impl SimSetupState {
             delta_temp_c: 45.0,
             fixed_set: String::new(),
             load_set: String::new(),
+            load_kind: SimLoadKind::DistributedForce,
+            load_direction: SimLoadDirection::GlobalNegZ,
             load_force_n: [0.0, 0.0, -1000.0],
+            load_pressure_mpa: default_pressure_mpa(),
+            load_torque_nm: default_torque_nm(),
             is_solving: false,
             active_cancel: None,
             active_job_id: 0,

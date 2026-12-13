@@ -356,8 +356,8 @@ fn l_bracket_x_max_load_anchor_lands_on_flange_with_arrow_wings_and_tet4_wirefra
         state
             .colored_callouts
             .iter()
-            .any(|((_, _, _, lbl), _)| lbl == "-1000 N"),
-        "expected '-1000 N' callout in {:?}",
+            .any(|((_, _, _, lbl), _)| lbl.starts_with("-1000 N") && lbl.contains("Distributed")),
+        "expected '-1000 N ... (Distributed)' callout in {:?}",
         state.colored_callouts
     );
 
@@ -432,5 +432,173 @@ fn sim_setup_defaults_unassigned_blocks_solve_until_set_and_routes_collector_fac
     state.update_sim_overlay_arrows();
     assert!(state.overlay_3d_lines.is_empty());
     assert!(state.colored_callouts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sim_load_kind_assemblies_and_3d_fbd_glyphs_verify_physics() -> Result<(), AppError> {
+    use crate::state::fea_solve::{build_bcs_and_loads_for_mesh_with_geom, face_geometry_metrics};
+    use crate::state::{SimLoadDirection, SimLoadKind, SimSetupState};
+
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.set_workspace(WorkspaceMode::Sim);
+    state.sim_setup.fixed_set = "X-min".to_owned();
+    state.sim_setup.load_set = "X-max".to_owned();
+    state.sim_setup.load_force_n = [0.0, 0.0, -1000.0];
+    state.sim_setup.load_pressure_mpa = 2.0;
+    state.sim_setup.load_torque_nm = 12.0;
+
+    let geom = face_geometry_metrics(&state.scene, "X-max")
+        .ok_or_else(|| AppError::Render("missing X-max face geometry".to_owned()))?;
+    assert!(geom.area_mm2 > 1.0);
+    assert!(!geom.perimeter_edges.is_empty());
+
+    // Synthetic regular 3x3 face mesh on X-max plane (x = geom.centroid[0]) + fixed X-min nodes.
+    let mut nodes: Vec<[f64; 3]> = vec![
+        [0.0, -10.0, -5.0],
+        [0.0, 10.0, -5.0],
+        [0.0, -10.0, 5.0],
+        [0.0, 10.0, 5.0],
+    ];
+    for iy in [-10.0_f64, 0.0, 10.0] {
+        for iz in [-5.0_f64, 0.0, 5.0] {
+            nodes.push([
+                geom.centroid[0],
+                geom.centroid[1] + iy,
+                geom.centroid[2] + iz,
+            ]);
+        }
+    }
+
+    // 1. DistributedForce: equal split across all 9 load nodes + multi-arrow 3D FBD (>= 9*5 + 8 envelope lines).
+    let mut setup = SimSetupState {
+        fixed_set: "X-min".to_owned(),
+        load_set: "X-max".to_owned(),
+        load_kind: SimLoadKind::DistributedForce,
+        load_direction: SimLoadDirection::GlobalNegZ,
+        load_force_n: [0.0, 0.0, -900.0],
+        ..SimSetupState::default()
+    };
+    let (_, _, _, dist_loads) =
+        build_bcs_and_loads_for_mesh_with_geom(&nodes, &setup, None, None, Some(geom.clone()));
+    assert_eq!(dist_loads.len(), 9);
+    let dist_sum: [f64; 3] = dist_loads.iter().fold([0.0; 3], |a, l| {
+        [
+            a[0] + l.force_n[0],
+            a[1] + l.force_n[1],
+            a[2] + l.force_n[2],
+        ]
+    });
+    assert!((dist_sum[2] + 900.0).abs() < 1e-6);
+
+    state.sim_setup.load_kind = SimLoadKind::DistributedForce;
+    state.update_sim_overlay_arrows();
+    let dist_lines = state.overlay_3d_lines.len();
+    assert!(
+        state
+            .colored_callouts
+            .first()
+            .is_some_and(|((_, _, _, lbl), _)| lbl.contains("Distributed") && lbl.contains("-Z")),
+        "expected Distributed callout, got {:?}",
+        state.colored_callouts
+    );
+
+    // 2. Pressure: F_total = p_mpa * area_mm2 * (-normal).
+    setup.load_kind = SimLoadKind::Pressure;
+    setup.load_pressure_mpa = 2.5;
+    let (_, _, _, press_loads) =
+        build_bcs_and_loads_for_mesh_with_geom(&nodes, &setup, None, None, Some(geom.clone()));
+    assert_eq!(press_loads.len(), 9);
+    let press_sum: [f64; 3] = press_loads.iter().fold([0.0; 3], |a, l| {
+        [
+            a[0] + l.force_n[0],
+            a[1] + l.force_n[1],
+            a[2] + l.force_n[2],
+        ]
+    });
+    let expected_mag = 2.5 * geom.area_mm2;
+    let got_mag =
+        (press_sum[0] * press_sum[0] + press_sum[1] * press_sum[1] + press_sum[2] * press_sum[2])
+            .sqrt();
+    assert!((got_mag - expected_mag).abs() < 1e-6);
+    assert!(
+        press_sum[0] * geom.normal[0]
+            + press_sum[1] * geom.normal[1]
+            + press_sum[2] * geom.normal[2]
+            < 0.0,
+        "pressure must act inward along -normal"
+    );
+
+    // 3. PointForce: concentrated force on single node nearest centroid + fewer glyph lines than Distributed.
+    setup.load_kind = SimLoadKind::PointForce;
+    setup.load_force_n = [0.0, 0.0, -500.0];
+    let (_, _, _, pt_loads) =
+        build_bcs_and_loads_for_mesh_with_geom(&nodes, &setup, None, None, Some(geom.clone()));
+    assert_eq!(pt_loads.len(), 1);
+    assert_eq!(pt_loads[0].force_n, [0.0, 0.0, -500.0]);
+    let closest_pos = nodes[pt_loads[0].node];
+    assert!(
+        (closest_pos[1] - geom.centroid[1]).abs() < 1e-6
+            && (closest_pos[2] - geom.centroid[2]).abs() < 1e-6
+    );
+
+    state.sim_setup.load_kind = SimLoadKind::PointForce;
+    state.update_sim_overlay_arrows();
+    let pt_lines = state.overlay_3d_lines.len();
+    assert!(
+        dist_lines > pt_lines + 30,
+        "expected multi-arrow distributed FBD ({dist_lines}) to emit substantially more lines than single-arrow PointForce ({pt_lines})"
+    );
+    assert!(
+        state
+            .colored_callouts
+            .first()
+            .is_some_and(|((_, _, _, lbl), _)| lbl.contains("Point")),
+    );
+
+    // 4. Torque: zero net force + exact moment M_nmm * n around centroid.
+    setup.load_kind = SimLoadKind::Torque;
+    setup.load_torque_nm = 15.0;
+    let (_, _, _, torque_loads) =
+        build_bcs_and_loads_for_mesh_with_geom(&nodes, &setup, None, None, Some(geom.clone()));
+    assert_eq!(torque_loads.len(), 9);
+    let mut net_f = [0.0_f64; 3];
+    let mut net_m = [0.0_f64; 3];
+    for load in &torque_loads {
+        let p = nodes[load.node];
+        let r = [
+            p[0] - geom.centroid[0],
+            p[1] - geom.centroid[1],
+            p[2] - geom.centroid[2],
+        ];
+        let f = load.force_n;
+        net_f[0] += f[0];
+        net_f[1] += f[1];
+        net_f[2] += f[2];
+        net_m[0] += r[1] * f[2] - r[2] * f[1];
+        net_m[1] += r[2] * f[0] - r[0] * f[2];
+        net_m[2] += r[0] * f[1] - r[1] * f[0];
+    }
+    let net_f_norm = (net_f[0] * net_f[0] + net_f[1] * net_f[1] + net_f[2] * net_f[2]).sqrt();
+    assert!(
+        net_f_norm < 1e-8,
+        "Torque couple must have zero net force, got {net_f_norm}"
+    );
+    let axial_moment_nmm =
+        net_m[0] * geom.normal[0] + net_m[1] * geom.normal[1] + net_m[2] * geom.normal[2];
+    assert!(
+        (axial_moment_nmm - 15_000.0).abs() < 1e-5,
+        "Torque axial moment must equal 15000 N*mm, got {axial_moment_nmm}"
+    );
+
+    state.sim_setup.load_kind = SimLoadKind::Torque;
+    state.update_sim_overlay_arrows();
+    assert!(
+        state
+            .colored_callouts
+            .first()
+            .is_some_and(|((_, _, _, lbl), _)| lbl.contains("Torque")),
+    );
     Ok(())
 }

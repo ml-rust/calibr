@@ -20,8 +20,8 @@ use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimSetupState, SimStudyKind,
-    StudioState, explode_axis_from_label, explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadKind,
+    SimSetupState, SimStudyKind, StudioState, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -657,6 +657,55 @@ pub fn Inspector() -> Element {
                             .iter()
                             .map(|study| SelectOption::new(study.label(), study.label()))
                             .collect();
+                        let load_kind_options: Vec<SelectOption> = SimLoadKind::ALL
+                            .iter()
+                            .map(|kind| {
+                                SelectOption::new(kind.label(), kind.label())
+                                    .with_semantic_id(format!("sim.load_kind.{}", kind.slug()))
+                            })
+                            .collect();
+                        let load_dir_options: Vec<SelectOption> = SimLoadDirection::ALL
+                            .iter()
+                            .map(|dir| {
+                                SelectOption::new(dir.label(), dir.label())
+                                    .with_semantic_id(format!("sim.load_direction.{}", dir.slug()))
+                            })
+                            .collect();
+                        let load_dir_enabled = matches!(
+                            sim_setup.load_kind,
+                            SimLoadKind::DistributedForce | SimLoadKind::PointForce
+                        );
+                        let load_mag_val = {
+                            let f = sim_setup.load_force_n;
+                            let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+                            match sim_setup.load_kind {
+                                SimLoadKind::DistributedForce | SimLoadKind::PointForce => {
+                                    match sim_setup.load_direction {
+                                        SimLoadDirection::GlobalNegZ
+                                        | SimLoadDirection::GlobalPosZ => {
+                                            format!("{:.1}", f[2])
+                                        }
+                                        SimLoadDirection::GlobalNegX
+                                        | SimLoadDirection::GlobalPosX => {
+                                            format!("{:.1}", f[0])
+                                        }
+                                        SimLoadDirection::GlobalNegY
+                                        | SimLoadDirection::GlobalPosY => {
+                                            format!("{:.1}", f[1])
+                                        }
+                                        SimLoadDirection::NormalToFace
+                                        | SimLoadDirection::CustomVector => {
+                                            format!("{mag:.1}")
+                                        }
+                                    }
+                                }
+                                SimLoadKind::Pressure => {
+                                    format!("{:.2}", sim_setup.load_pressure_mpa)
+                                }
+                                SimLoadKind::Torque => format!("{:.1}", sim_setup.load_torque_nm),
+                            }
+                        };
+                        let load_mag_value = load_mag_val;
                         let material_options: Vec<SelectOption> = SimSetupState::available_presets()
                             .into_iter()
                             .map(|(slug, name)| {
@@ -993,19 +1042,153 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                             }
+                            PopoverSelect {
+                                id: "sim.load_kind".to_owned(),
+                                label: "Load Type".to_owned(),
+                                options: load_kind_options,
+                                selected: sim_setup.load_kind.label().to_owned(),
+                                compact: true,
+                                preferred_width: Some(220.0),
+                                on_select: move |label: String| {
+                                    if let Some(kind) = SimLoadKind::ALL
+                                        .into_iter()
+                                        .find(|k| k.label() == label)
+                                    {
+                                        let mut app = state.write();
+                                        app.sim_setup.load_kind = kind;
+                                        app.update_sim_overlay_arrows();
+                                        app.bump_sketch_revision();
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                },
+                            }
+                            PopoverSelect {
+                                id: "sim.load_direction".to_owned(),
+                                label: "Direction".to_owned(),
+                                options: load_dir_options,
+                                selected: if load_dir_enabled {
+                                    sim_setup.load_direction.label().to_owned()
+                                } else {
+                                    SimLoadDirection::NormalToFace.label().to_owned()
+                                },
+                                disabled: !load_dir_enabled,
+                                compact: true,
+                                preferred_width: Some(220.0),
+                                on_select: move |label: String| {
+                                    if let Some(dir) = SimLoadDirection::ALL
+                                        .into_iter()
+                                        .find(|d| d.label() == label)
+                                    {
+                                        let mut app = state.write();
+                                        let f = app.sim_setup.load_force_n;
+                                        let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2])
+                                            .sqrt()
+                                            .max(1.0);
+                                        app.sim_setup.load_direction = dir;
+                                        if let Some(u) = dir.cardinal_unit() {
+                                            app.sim_setup.load_force_n =
+                                                [u[0] * mag, u[1] * mag, u[2] * mag];
+                                        }
+                                        app.update_sim_overlay_arrows();
+                                        app.bump_sketch_revision();
+                                        sync_bridge(&bridge.read(), &app);
+                                    }
+                                },
+                            }
+                            if load_dir_enabled
+                                && sim_setup.load_direction == SimLoadDirection::CustomVector
+                            {
+                                UnitExprInput {
+                                    label: "Fx".to_owned(),
+                                    value: format!("{:.1}", sim_setup.load_force_n[0]),
+                                    unit: "N".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::FORCE),
+                                            Unit::Newton,
+                                        ) {
+                                            app.sim_setup.load_force_n[0] = v;
+                                            app.update_sim_overlay_arrows();
+                                            app.bump_sketch_revision();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                }
+                                UnitExprInput {
+                                    label: "Fy".to_owned(),
+                                    value: format!("{:.1}", sim_setup.load_force_n[1]),
+                                    unit: "N".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::FORCE),
+                                            Unit::Newton,
+                                        ) {
+                                            app.sim_setup.load_force_n[1] = v;
+                                            app.update_sim_overlay_arrows();
+                                            app.bump_sketch_revision();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                }
+                                UnitExprInput {
+                                    label: "Fz".to_owned(),
+                                    value: format!("{:.1}", sim_setup.load_force_n[2]),
+                                    unit: "N".to_owned(),
+                                    on_input: move |raw: String| {
+                                        let mut app = state.write();
+                                        if let Ok(v) = app.eval_inline_expr(
+                                            &raw,
+                                            Some(Dimension::FORCE),
+                                            Unit::Newton,
+                                        ) {
+                                            app.sim_setup.load_force_n[2] = v;
+                                            app.update_sim_overlay_arrows();
+                                            app.bump_sketch_revision();
+                                            sync_bridge(&bridge.read(), &app);
+                                        }
+                                    },
+                                }
+                            } else {
                             UnitExprInput {
                                 id: Some("sim.force_fz".to_owned()),
-                                label: "Force Fz".to_owned(),
-                                value: format!("{:.1}", sim_setup.load_force_n[2]),
-                                unit: "N".to_owned(),
+                                label: sim_setup.load_kind.field_label().to_owned(),
+                                value: load_mag_value,
+                                unit: sim_setup.load_kind.unit_label().to_owned(),
                                 on_input: move |raw: String| {
                                     let mut app = state.write();
-                                    if let Ok(v) = app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::FORCE),
-                                        Unit::Newton,
-                                    ) {
-                                        app.sim_setup.load_force_n[2] = v;
+                                    let (dim, unit) = match app.sim_setup.load_kind {
+                                        SimLoadKind::DistributedForce | SimLoadKind::PointForce => {
+                                            (Some(Dimension::FORCE), Unit::Newton)
+                                        }
+                                        SimLoadKind::Pressure => {
+                                            (Some(Dimension::PRESSURE), Unit::MegaPascal)
+                                        }
+                                        SimLoadKind::Torque => {
+                                            (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
+                                        }
+                                    };
+                                    if let Ok(v) = app.eval_inline_expr(&raw, dim, unit) {
+                                        match app.sim_setup.load_kind {
+                                            SimLoadKind::DistributedForce
+                                            | SimLoadKind::PointForce => {
+                                                let dir = app.sim_setup.load_direction;
+                                                apply_directed_load_magnitude(
+                                                    &mut app.sim_setup.load_force_n,
+                                                    dir,
+                                                    v,
+                                                );
+                                            }
+                                            SimLoadKind::Pressure => {
+                                                app.sim_setup.load_pressure_mpa = v;
+                                            }
+                                            SimLoadKind::Torque => {
+                                                app.sim_setup.load_torque_nm = v;
+                                            }
+                                        }
                                         app.update_sim_overlay_arrows();
                                         app.bump_sketch_revision();
                                         sync_bridge(&bridge.read(), &app);
@@ -1013,13 +1196,36 @@ pub fn Inspector() -> Element {
                                 },
                                 on_commit: move |raw: String| {
                                     let mut app = state.write();
-                                    match app.eval_inline_expr(
-                                        &raw,
-                                        Some(Dimension::FORCE),
-                                        Unit::Newton,
-                                    ) {
+                                    let (dim, unit) = match app.sim_setup.load_kind {
+                                        SimLoadKind::DistributedForce | SimLoadKind::PointForce => {
+                                            (Some(Dimension::FORCE), Unit::Newton)
+                                        }
+                                        SimLoadKind::Pressure => {
+                                            (Some(Dimension::PRESSURE), Unit::MegaPascal)
+                                        }
+                                        SimLoadKind::Torque => {
+                                            (Some(Dimension::DIMENSIONLESS), Unit::Dimensionless)
+                                        }
+                                    };
+                                    match app.eval_inline_expr(&raw, dim, unit) {
                                         Ok(v) => {
-                                            app.sim_setup.load_force_n[2] = v;
+                                            match app.sim_setup.load_kind {
+                                                SimLoadKind::DistributedForce
+                                                | SimLoadKind::PointForce => {
+                                                    let dir = app.sim_setup.load_direction;
+                                                    apply_directed_load_magnitude(
+                                                        &mut app.sim_setup.load_force_n,
+                                                        dir,
+                                                        v,
+                                                    );
+                                                }
+                                                SimLoadKind::Pressure => {
+                                                    app.sim_setup.load_pressure_mpa = v;
+                                                }
+                                                SimLoadKind::Torque => {
+                                                    app.sim_setup.load_torque_nm = v;
+                                                }
+                                            }
                                             app.update_sim_overlay_arrows();
                                             app.bump_sketch_revision();
                                             sync_bridge(&bridge.read(), &app);
@@ -1029,6 +1235,7 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 },
+                            }
                             }
                             div { class: "sim-actions-row",
                                 button {
@@ -1973,6 +2180,31 @@ fn dispatch_fea_study(mut state: Signal<StudioState>, bridge: CopyValue<SharedVi
         app.toast = Some((true, format!("{err}")));
     }
     sync_bridge(&bridge.read(), &app);
+}
+
+fn apply_directed_load_magnitude(force_n: &mut [f64; 3], dir: SimLoadDirection, value: f64) {
+    match dir {
+        SimLoadDirection::GlobalNegZ | SimLoadDirection::GlobalPosZ => {
+            *force_n = [0.0, 0.0, value];
+        }
+        SimLoadDirection::GlobalNegX | SimLoadDirection::GlobalPosX => {
+            *force_n = [value, 0.0, 0.0];
+        }
+        SimLoadDirection::GlobalNegY | SimLoadDirection::GlobalPosY => {
+            *force_n = [0.0, value, 0.0];
+        }
+        SimLoadDirection::NormalToFace | SimLoadDirection::CustomVector => {
+            let cur_mag =
+                (force_n[0] * force_n[0] + force_n[1] * force_n[1] + force_n[2] * force_n[2])
+                    .sqrt();
+            if cur_mag > 1e-6 {
+                let s = value.abs() / cur_mag;
+                *force_n = [force_n[0] * s, force_n[1] * s, force_n[2] * s];
+            } else {
+                *force_n = [0.0, 0.0, value];
+            }
+        }
+    }
 }
 
 fn strip_matching_unit_suffix(raw: &str, unit: &str) -> String {

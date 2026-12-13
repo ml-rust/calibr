@@ -18,7 +18,7 @@ use matlr::{ElasticLaw, MaterialRegistry};
 use numr::dtype::DType;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 
-use super::{SimSetupState, SimStudyKind};
+use super::{SimLoadDirection, SimLoadKind, SimSetupState, SimStudyKind};
 use crate::error::AppError;
 
 fn parse_face_set_name(set_name: &str) -> Option<(u32, BodyId)> {
@@ -46,17 +46,47 @@ fn normalize_vec3(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Evaluates the area-weighted centroid and outward surface normal for `"Face N (Body M)"`
-/// or extremal axis boundary sets (`"X-min"`, `"X-max"`, `"Y-min"`, `"Y-max"`, `"Z-min"`, `"Z-max"`).
-pub(super) fn face_anchor_and_normal(
-    scene: &CadScene,
-    set_name: &str,
-) -> Option<([f64; 3], [f64; 3])> {
+/// Geometric properties of a selected CAD face set for load assembly and 3D glyph placement.
+#[derive(Debug, Clone)]
+pub(crate) struct FaceLoadGeometry {
+    pub(crate) centroid: [f64; 3],
+    pub(crate) normal: [f64; 3],
+    pub(crate) area_mm2: f64,
+    pub(crate) bounds: ([f64; 3], [f64; 3]),
+    pub(crate) perimeter_edges: Vec<([f64; 3], [f64; 3])>,
+    pub(crate) triangles: Vec<[[f64; 3]; 3]>,
+}
+
+fn collect_boundary_edges_from_indexed_tris(
+    positions: &[[f64; 3]],
+    indexed_tris: &[[usize; 3]],
+) -> Vec<([f64; 3], [f64; 3])> {
+    let mut edge_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for tri in indexed_tris {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    edge_counts
+        .into_iter()
+        .filter(|&(_, count)| count == 1)
+        .filter_map(|((a, b), _)| Some((*positions.get(a)?, *positions.get(b)?)))
+        .collect()
+}
+
+/// Evaluates the area-weighted centroid, outward surface normal, surface area (`mm^2`), AABB,
+/// perimeter boundary edges, and face triangles for `"Face N (Body M)"` or extremal axis sets.
+pub(crate) fn face_geometry_metrics(scene: &CadScene, set_name: &str) -> Option<FaceLoadGeometry> {
     if let Some((face_idx, bid)) = parse_face_set_name(set_name) {
         let body = scene.bodies.get(&bid)?;
         let mut area2_sum = 0.0_f64;
         let mut weighted_c = [0.0_f64; 3];
         let mut weighted_n = [0.0_f64; 3];
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut indexed_tris: Vec<[usize; 3]> = Vec::new();
+        let mut triangles: Vec<[[f64; 3]; 3]> = Vec::new();
         for (tri, fid) in body
             .mesh
             .welded_triangles
@@ -73,6 +103,14 @@ pub(super) fn face_anchor_and_normal(
             ) else {
                 continue;
             };
+            indexed_tris.push(*tri);
+            triangles.push([p0, p1, p2]);
+            for p in [p0, p1, p2] {
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(p[k]);
+                    bmax[k] = bmax[k].max(p[k]);
+                }
+            }
             let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
             let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
             let cross = [
@@ -103,7 +141,16 @@ pub(super) fn face_anchor_and_normal(
             weighted_c[1] * inv,
             weighted_c[2] * inv,
         ];
-        return Some((centroid, normalize_vec3(weighted_n, [0.0, 0.0, 1.0])));
+        let perimeter_edges =
+            collect_boundary_edges_from_indexed_tris(&body.mesh.welded_positions, &indexed_tris);
+        return Some(FaceLoadGeometry {
+            centroid,
+            normal: normalize_vec3(weighted_n, [0.0, 0.0, 1.0]),
+            area_mm2: 0.5 * area2_sum,
+            bounds: (bmin, bmax),
+            perimeter_edges,
+            triangles,
+        });
     }
 
     let lower = set_name.trim().to_ascii_lowercase();
@@ -123,13 +170,15 @@ pub(super) fn face_anchor_and_normal(
         return None;
     };
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     struct FaceAccum {
         area2: f64,
         weighted_c: [f64; 3],
         weighted_n: [f64; 3],
         fmin: [f64; 3],
         fmax: [f64; 3],
+        indexed_tris: Vec<[usize; 3]>,
+        triangles: Vec<[[f64; 3]; 3]>,
     }
 
     let mut faces: BTreeMap<(BodyId, u32), FaceAccum> = BTreeMap::new();
@@ -180,8 +229,12 @@ pub(super) fn face_anchor_and_normal(
                 weighted_n: [0.0; 3],
                 fmin: [f64::INFINITY; 3],
                 fmax: [f64::NEG_INFINITY; 3],
+                indexed_tris: Vec::new(),
+                triangles: Vec::new(),
             });
             entry.area2 += area2;
+            entry.indexed_tris.push(*tri);
+            entry.triangles.push([p0, p1, p2]);
             for k in 0..3 {
                 entry.weighted_c[k] += tc[k] * area2;
                 entry.weighted_n[k] += cross[k];
@@ -205,11 +258,14 @@ pub(super) fn face_anchor_and_normal(
         global_min[axis]
     };
 
-    // 1. Prefer flat boundary faces lying directly on the extremal plane.
     let mut flat_area = 0.0_f64;
     let mut flat_c = [0.0_f64; 3];
     let mut flat_n = [0.0_f64; 3];
-    for face in faces.values() {
+    let mut flat_min = [f64::INFINITY; 3];
+    let mut flat_max = [f64::NEG_INFINITY; 3];
+    let mut flat_edges: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    let mut flat_tris: Vec<[[f64; 3]; 3]> = Vec::new();
+    for ((bid, _), face) in &faces {
         let touches_ext = if want_max {
             face.fmax[axis] >= target_ext - tol
         } else {
@@ -221,7 +277,16 @@ pub(super) fn face_anchor_and_normal(
             for k in 0..3 {
                 flat_c[k] += face.weighted_c[k];
                 flat_n[k] += face.weighted_n[k];
+                flat_min[k] = flat_min[k].min(face.fmin[k]);
+                flat_max[k] = flat_max[k].max(face.fmax[k]);
             }
+            if let Some(body) = scene.bodies.get(bid) {
+                flat_edges.extend(collect_boundary_edges_from_indexed_tris(
+                    &body.mesh.welded_positions,
+                    &face.indexed_tris,
+                ));
+            }
+            flat_tris.extend_from_slice(&face.triangles);
         }
     }
 
@@ -235,12 +300,18 @@ pub(super) fn face_anchor_and_normal(
         if n[axis] * fallback_dir[axis] < 0.0 {
             n = [-n[0], -n[1], -n[2]];
         }
-        return Some((centroid, n));
+        return Some(FaceLoadGeometry {
+            centroid,
+            normal: n,
+            area_mm2: 0.5 * flat_area,
+            bounds: (flat_min, flat_max),
+            perimeter_edges: flat_edges,
+            triangles: flat_tris,
+        });
     }
 
-    // 2. Curved extremal face fallback: pick the touching face whose centroid is most extreme.
-    let mut best: Option<&FaceAccum> = None;
-    for face in faces.values() {
+    let mut best: Option<((BodyId, u32), &FaceAccum)> = None;
+    for (&key, face) in &faces {
         let touches_ext = if want_max {
             face.fmax[axis] >= target_ext - tol
         } else {
@@ -252,7 +323,7 @@ pub(super) fn face_anchor_and_normal(
         let c_val = face.weighted_c[axis] / face.area2;
         let replace = match best {
             None => true,
-            Some(prev) => {
+            Some((_, prev)) => {
                 let prev_val = prev.weighted_c[axis] / prev.area2;
                 if want_max {
                     c_val > prev_val
@@ -262,11 +333,11 @@ pub(super) fn face_anchor_and_normal(
             }
         };
         if replace {
-            best = Some(face);
+            best = Some((key, face));
         }
     }
 
-    best.map(|face| {
+    best.map(|((bid, _), face)| {
         let inv = 1.0 / face.area2;
         let centroid = [
             face.weighted_c[0] * inv,
@@ -277,8 +348,35 @@ pub(super) fn face_anchor_and_normal(
         if n[axis] * fallback_dir[axis] < 0.0 {
             n = [-n[0], -n[1], -n[2]];
         }
-        (centroid, n)
+        let perimeter_edges = scene
+            .bodies
+            .get(&bid)
+            .map(|body| {
+                collect_boundary_edges_from_indexed_tris(
+                    &body.mesh.welded_positions,
+                    &face.indexed_tris,
+                )
+            })
+            .unwrap_or_default();
+        FaceLoadGeometry {
+            centroid,
+            normal: n,
+            area_mm2: 0.5 * face.area2,
+            bounds: (face.fmin, face.fmax),
+            perimeter_edges,
+            triangles: face.triangles.clone(),
+        }
     })
+}
+
+/// Evaluates the area-weighted centroid and outward surface normal for `"Face N (Body M)"`
+/// or extremal axis boundary sets (`"X-min"`, `"X-max"`, `"Y-min"`, `"Y-max"`, `"Z-min"`, `"Z-max"`).
+#[cfg_attr(not(any(test, feature = "video-export")), allow(dead_code))]
+pub(crate) fn face_anchor_and_normal(
+    scene: &CadScene,
+    set_name: &str,
+) -> Option<([f64; 3], [f64; 3])> {
+    face_geometry_metrics(scene, set_name).map(|geom| (geom.centroid, geom.normal))
 }
 
 /// Self-contained `Send + 'static` input snapshot for synchronous or background FEA execution.
@@ -289,6 +387,7 @@ pub(crate) struct FeaSolveInput {
     pub(crate) scene_bbox: ([f64; 3], [f64; 3]),
     pub(crate) fixed_face_box: Option<([f64; 3], [f64; 3])>,
     pub(crate) load_face_box: Option<([f64; 3], [f64; 3])>,
+    pub(crate) load_face_geom: Option<FaceLoadGeometry>,
     pub(crate) setup: SimSetupState,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
 }
@@ -445,6 +544,79 @@ pub(crate) fn build_bcs_and_loads_for_mesh(
     DirichletBc,
     Vec<NodalLoad>,
 ) {
+    build_bcs_and_loads_for_mesh_with_geom(nodes, setup, fixed_face_box, load_face_box, None)
+}
+
+fn infer_load_geom_from_nodes(
+    nodes: &[[f64; 3]],
+    load_nodes: &BTreeSet<usize>,
+    set_name: &str,
+    load_face_box: Option<([f64; 3], [f64; 3])>,
+) -> FaceLoadGeometry {
+    let mut sum = [0.0_f64; 3];
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut count = 0usize;
+    for &ni in load_nodes {
+        if let Some(&p) = nodes.get(ni) {
+            count += 1;
+            for k in 0..3 {
+                sum[k] += p[k];
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+    }
+    let centroid = if count > 0 {
+        let inv = 1.0 / (count as f64);
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    } else {
+        [0.0; 3]
+    };
+    let lower = set_name.trim().to_ascii_lowercase();
+    let normal = if lower.contains("y-max") {
+        [0.0, 1.0, 0.0]
+    } else if lower.contains("y-min") {
+        [0.0, -1.0, 0.0]
+    } else if lower.contains("z-max") {
+        [0.0, 0.0, 1.0]
+    } else if lower.contains("z-min") {
+        [0.0, 0.0, -1.0]
+    } else if lower.contains("x-min") {
+        [-1.0, 0.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let (eff_min, eff_max) = load_face_box.unwrap_or((bmin, bmax));
+    let mut spans = [
+        (eff_max[0] - eff_min[0]).max(0.0),
+        (eff_max[1] - eff_min[1]).max(0.0),
+        (eff_max[2] - eff_min[2]).max(0.0),
+    ];
+    spans.sort_by(|a, b| b.total_cmp(a));
+    let area_mm2 = (spans[0] * spans[1]).max(1.0);
+    FaceLoadGeometry {
+        centroid,
+        normal,
+        area_mm2,
+        bounds: (eff_min, eff_max),
+        perimeter_edges: Vec::new(),
+        triangles: Vec::new(),
+    }
+}
+
+pub(crate) fn build_bcs_and_loads_for_mesh_with_geom(
+    nodes: &[[f64; 3]],
+    setup: &SimSetupState,
+    fixed_face_box: Option<([f64; 3], [f64; 3])>,
+    load_face_box: Option<([f64; 3], [f64; 3])>,
+    load_face_geom: Option<FaceLoadGeometry>,
+) -> (
+    BTreeSet<usize>,
+    BTreeSet<usize>,
+    DirichletBc,
+    Vec<NodalLoad>,
+) {
     let fixed_nodes = select_boundary_nodes_with_box(nodes, &setup.fixed_set, true, fixed_face_box);
     let mut load_nodes =
         select_boundary_nodes_with_box(nodes, &setup.load_set, false, load_face_box);
@@ -461,20 +633,140 @@ pub(crate) fn build_bcs_and_loads_for_mesh(
         fix_xyz: [true, true, true],
         prescribed_mm: [0.0, 0.0, 0.0],
     };
-    let n_load = load_nodes.len().max(1) as f64;
-    let per_node_force = [
-        setup.load_force_n[0] / n_load,
-        setup.load_force_n[1] / n_load,
-        setup.load_force_n[2] / n_load,
-    ];
-    let loads: Vec<NodalLoad> = load_nodes
-        .iter()
-        .copied()
-        .map(|node| NodalLoad {
-            node,
-            force_n: per_node_force,
-        })
-        .collect();
+    let geom = load_face_geom.unwrap_or_else(|| {
+        infer_load_geom_from_nodes(nodes, &load_nodes, &setup.load_set, load_face_box)
+    });
+    let resolved_force_n = match setup.load_direction {
+        SimLoadDirection::NormalToFace => {
+            let f = setup.load_force_n;
+            let mag = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
+            [
+                -geom.normal[0] * mag,
+                -geom.normal[1] * mag,
+                -geom.normal[2] * mag,
+            ]
+        }
+        _ => setup.load_force_n,
+    };
+    let loads: Vec<NodalLoad> = match setup.load_kind {
+        SimLoadKind::DistributedForce => {
+            let n_load = load_nodes.len().max(1) as f64;
+            let per_node_force = [
+                resolved_force_n[0] / n_load,
+                resolved_force_n[1] / n_load,
+                resolved_force_n[2] / n_load,
+            ];
+            load_nodes
+                .iter()
+                .copied()
+                .map(|node| NodalLoad {
+                    node,
+                    force_n: per_node_force,
+                })
+                .collect()
+        }
+        SimLoadKind::Pressure => {
+            let n_load = load_nodes.len().max(1) as f64;
+            let total_mag = setup.load_pressure_mpa * geom.area_mm2.max(1e-6);
+            let total_force = [
+                -geom.normal[0] * total_mag,
+                -geom.normal[1] * total_mag,
+                -geom.normal[2] * total_mag,
+            ];
+            let per_node_force = [
+                total_force[0] / n_load,
+                total_force[1] / n_load,
+                total_force[2] / n_load,
+            ];
+            load_nodes
+                .iter()
+                .copied()
+                .map(|node| NodalLoad {
+                    node,
+                    force_n: per_node_force,
+                })
+                .collect()
+        }
+        SimLoadKind::PointForce => {
+            let closest = load_nodes
+                .iter()
+                .copied()
+                .filter_map(|ni| {
+                    let p = nodes.get(ni)?;
+                    let d2 = (p[0] - geom.centroid[0]).powi(2)
+                        + (p[1] - geom.centroid[1]).powi(2)
+                        + (p[2] - geom.centroid[2]).powi(2);
+                    Some((ni, d2))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            closest
+                .map(|(node, _)| NodalLoad {
+                    node,
+                    force_n: resolved_force_n,
+                })
+                .into_iter()
+                .collect()
+        }
+        SimLoadKind::Torque => {
+            let n = normalize_vec3(geom.normal, [1.0, 0.0, 0.0]);
+            let mut r_perps: Vec<(usize, [f64; 3])> = Vec::with_capacity(load_nodes.len());
+            let mut r_mean = [0.0_f64; 3];
+            for &ni in &load_nodes {
+                if let Some(&p) = nodes.get(ni) {
+                    let r = [
+                        p[0] - geom.centroid[0],
+                        p[1] - geom.centroid[1],
+                        p[2] - geom.centroid[2],
+                    ];
+                    let r_dot_n = r[0] * n[0] + r[1] * n[1] + r[2] * n[2];
+                    let rp = [
+                        r[0] - r_dot_n * n[0],
+                        r[1] - r_dot_n * n[1],
+                        r[2] - r_dot_n * n[2],
+                    ];
+                    r_mean[0] += rp[0];
+                    r_mean[1] += rp[1];
+                    r_mean[2] += rp[2];
+                    r_perps.push((ni, rp));
+                }
+            }
+            if r_perps.is_empty() {
+                Vec::new()
+            } else {
+                let inv_cnt = 1.0 / (r_perps.len() as f64);
+                r_mean[0] *= inv_cnt;
+                r_mean[1] *= inv_cnt;
+                r_mean[2] *= inv_cnt;
+                let mut sum_r2 = 0.0_f64;
+                for (_, rp) in &mut r_perps {
+                    rp[0] -= r_mean[0];
+                    rp[1] -= r_mean[1];
+                    rp[2] -= r_mean[2];
+                    sum_r2 += rp[0] * rp[0] + rp[1] * rp[1] + rp[2] * rp[2];
+                }
+                if sum_r2 <= 1e-9 {
+                    Vec::new()
+                } else {
+                    let m_nmm = setup.load_torque_nm * 1000.0;
+                    let scale = m_nmm / sum_r2;
+                    r_perps
+                        .into_iter()
+                        .map(|(node, rp)| {
+                            let cross = [
+                                n[1] * rp[2] - n[2] * rp[1],
+                                n[2] * rp[0] - n[0] * rp[2],
+                                n[0] * rp[1] - n[1] * rp[0],
+                            ];
+                            NodalLoad {
+                                node,
+                                force_n: [scale * cross[0], scale * cross[1], scale * cross[2]],
+                            }
+                        })
+                        .collect()
+                }
+            }
+        }
+    };
     (fixed_nodes, load_nodes, bc, loads)
 }
 
@@ -540,14 +832,20 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
         let setup_ref = &setup;
         let fix_box = input.fixed_face_box;
         let load_box = input.load_face_box;
+        let load_geom = input.load_face_geom.clone();
         let h_res = solve_h_adaptive_static::<CpuRuntime, _, _>(
             &h_cfg,
             &solver_cfg,
             &mat,
             |edge_mm| generate_tet_mesh_from_solid(model, solid, edge_mm, order),
             |mesh| {
-                let (_, _, bc, loads) =
-                    build_bcs_and_loads_for_mesh(&mesh.nodes, setup_ref, fix_box, load_box);
+                let (_, _, bc, loads) = build_bcs_and_loads_for_mesh_with_geom(
+                    &mesh.nodes,
+                    setup_ref,
+                    fix_box,
+                    load_box,
+                    load_geom.clone(),
+                );
                 Ok((vec![bc], loads, Vec::new()))
             },
             &cpu,
@@ -585,12 +883,20 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
     )
     .map_err(|e| AppError::Render(format!("FEA tet mesh failed: {e}")))?;
 
-    let (fixed_nodes, load_nodes, bc, loads) = build_bcs_and_loads_for_mesh(
+    let (fixed_nodes, load_nodes, bc, loads) = build_bcs_and_loads_for_mesh_with_geom(
         &tet_mesh.nodes,
         &setup,
         input.fixed_face_box,
         input.load_face_box,
+        input.load_face_geom,
     );
+    let net_applied_n = loads.iter().fold([0.0_f64; 3], |acc, l| {
+        [
+            acc[0] + l.force_n[0],
+            acc[1] + l.force_n[1],
+            acc[2] + l.force_n[2],
+        ]
+    });
 
     match setup.study_kind {
         SimStudyKind::Static => {
@@ -791,7 +1097,7 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 equilibrium_residual: r.equilibrium_residual,
                 reaction_forces_n: Vec::new(),
                 total_reaction_n: [0.0; 3],
-                total_applied_load_n: setup.load_force_n,
+                total_applied_load_n: net_applied_n,
                 reaction_balance_residual_n: 0.0,
             };
             Ok(FeaSolveOutput {
@@ -801,7 +1107,7 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 mesh: Arc::new(tet_mesh),
                 static_result: Some(Arc::new(static_equiv)),
                 nodal_displacement_mag_mm: disp_mags,
-                total_applied_load_n: Some(setup.load_force_n),
+                total_applied_load_n: Some(net_applied_n),
                 total_reaction_n: None,
                 reaction_balance_residual_n: None,
                 buckling_load_factor: None,
@@ -852,7 +1158,7 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 equilibrium_residual: r.equilibrium_residual,
                 reaction_forces_n: Vec::new(),
                 total_reaction_n: [0.0; 3],
-                total_applied_load_n: setup.load_force_n,
+                total_applied_load_n: net_applied_n,
                 reaction_balance_residual_n: 0.0,
             };
             Ok(FeaSolveOutput {
@@ -862,7 +1168,7 @@ pub(crate) fn execute_fea_solve(input: FeaSolveInput) -> Result<FeaSolveOutput, 
                 mesh: Arc::new(tet_mesh),
                 static_result: Some(Arc::new(static_equiv)),
                 nodal_displacement_mag_mm: disp_mags,
-                total_applied_load_n: Some(setup.load_force_n),
+                total_applied_load_n: Some(net_applied_n),
                 total_reaction_n: None,
                 reaction_balance_residual_n: None,
                 buckling_load_factor: None,

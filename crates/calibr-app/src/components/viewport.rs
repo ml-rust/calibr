@@ -1786,40 +1786,22 @@ pub fn Viewport() -> Element {
                 if !has_drawing_sheet {
                     div { class: "paper-space-frame",
                         div { class: "paper-space-border",
-                            div { class: "paper-empty-prompt",
+                            div {
+                                id: "drawing.empty_prompt",
+                                class: "paper-empty-prompt",
+                                onmounted: move |evt| {
+                                    register_mounted_node(
+                                        mounted_nodes,
+                                        state,
+                                        "drawing.empty_prompt",
+                                        evt.data(),
+                                    );
+                                },
                                 span { class: "paper-empty-title",
                                     "Empty Drawing Sheet"
                                 }
                                 span { class: "paper-empty-sub",
-                                    "Project orthographic and isometric views from the active 3D model onto this sheet."
-                                }
-                                button {
-                                    id: "drawing.insert_base_view",
-                                    class: "primary-btn",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            "drawing.insert_base_view",
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if let Err(err) = app.dispatch_human_action(
-                                            &StudioAction::DrawingGenerate {
-                                                include_section: false,
-                                                include_dims: Some(true),
-                                                show_title_block: Some(true),
-                                                export_format: None,
-                                                export_path: None,
-                                            },
-                                        ) {
-                                            app.toast = Some((true, format!("{err}")));
-                                        }
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    "Insert Base View"
+                                    "No 3D model yet — create a part in Part mode to view its engineering drawing."
                                 }
                             }
                             div { class: "paper-title-block",

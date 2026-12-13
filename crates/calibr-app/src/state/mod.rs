@@ -75,9 +75,9 @@ pub use viewport_live::{
 pub use workspace::{
     BodyTreeRow, CommandPaletteItem, CommandPaletteState, DocumentTabSummary, FeatureBuilderKind,
     FeatureBuilderState, FeatureTreeRow, FilePromptMode, FilePromptState, InitialStudioState,
-    InspectorPanel, LEFT_DOCK_WIDTH_PX, LayoutMetrics, ParamRow, PopupDragMode, PopupDragState,
-    RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SidebarDragItem, SketchSessionState,
-    TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, WorkspaceProfile, WorldCallout,
-    compute_layout,
+    InspectorPanel, LEFT_DOCK_WIDTH_PX, LayoutMetrics, ParamRow, PartCollectorTarget,
+    PopupDragMode, PopupDragState, RIGHT_INSPECTOR_WIDTH_PX, STATUS_BAR_HEIGHT_PX, SidebarDragItem,
+    SketchSessionState, TOOL_STRIP_ROW2_PX, TOP_BAR_ROW1_PX, WorkspaceMode, WorkspaceProfile,
+    WorldCallout, compute_layout,
 };
 pub(crate) use workspace::{DocumentSessionSnapshot, DocumentTabEntry, scale_chrome_px};

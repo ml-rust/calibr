@@ -21,8 +21,9 @@ use super::{
     ActiveGizmoDrag, ActiveSketchDrag, BodyTreeRow, CommandPaletteState, ContextMenuState,
     CopilotState, DimHudState, DocumentTabEntry, ExplodeStepEntry, FeatureTreeRow, FilePromptState,
     InspectorPanel, MassPropsCache, MaterialLibraryModalState, OnboardingTutorial, ParamRow,
-    PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget, SimSetupState,
-    SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile, WorldCallout,
+    PartCollectorTarget, PersistentAssistantRuntime, SidebarDragItem, SimCollectorTarget,
+    SimSetupState, SketchDimEditState, SketchSessionState, WorkspaceMode, WorkspaceProfile,
+    WorldCallout,
 };
 use crate::components::icons::CadIcon;
 use crate::document::{CommandHistory, ImportedFileResult, SessionCacheFileGuard};
@@ -91,6 +92,8 @@ pub struct StudioState {
     pub startup_modal: bool,
     /// Suppression cascade warning dialog `(blocked_feature, dependent_features)`.
     pub cascade_dialog: Option<(String, Vec<String>)>,
+    /// Blocked feature ID and active dependent IDs paired with `cascade_dialog` for `Suppress Dependents`.
+    pub cascade_blocked_feature: Option<(u64, Vec<u64>)>,
     /// Bottom notification pill `(is_error, message)`.
     pub toast: Option<(bool, String)>,
     /// Zero-based index inside `features` after which the orange `RollbackCursor` bar is drawn.
@@ -101,6 +104,12 @@ pub struct StudioState {
     pub bodies: Vec<BodyTreeRow>,
     /// Body IDs currently collapsed in the Left Dock per-body feature tree (empty = all expanded).
     pub collapsed_bodies: BTreeSet<u64>,
+    /// Feature IDs currently collapsed in `sidebar.features.tree` (empty = all expanded).
+    pub collapsed_features: BTreeSet<u64>,
+    /// Active inline feature-rename draft `(feature_id, draft_name)` in `sidebar.features.tree`.
+    pub renaming_feature: Option<(u64, String)>,
+    /// Feature ID currently hovered in `sidebar.features.tree` for parent/child highlight.
+    pub hovered_feature_id: Option<u64>,
     /// Parametric variables listed in the Left Dock.
     pub params: Vec<ParamRow>,
     /// Compact sketch DOF or conflict status string rendered in the status strip.
@@ -206,6 +215,8 @@ pub struct StudioState {
     pub material_library_modal: MaterialLibraryModalState,
     /// Active Class B face-selection collector in `InspectorPanel::SimSetup`, if any.
     pub active_sim_collector: Option<SimCollectorTarget>,
+    /// Active Class B B-Rep selection collector in `FeatureBuilder` or `ToolSetup`, if any.
+    pub active_part_collector: Option<PartCollectorTarget>,
     /// `true` when Sketch mode is waiting for the user to pick a 3D datum plane (`XY`/`XZ`/`YZ`) or planar face.
     pub pending_sketch_plane_pick: bool,
     /// Signed normal offset in millimetres applied when picking a datum plane for a new sketch.
@@ -379,11 +390,15 @@ impl Default for StudioState {
             tooltip: None,
             startup_modal: false,
             cascade_dialog: None,
+            cascade_blocked_feature: None,
             toast: None,
             rollback_index: None,
             features: Vec::new(),
             bodies: Vec::new(),
             collapsed_bodies: BTreeSet::new(),
+            collapsed_features: BTreeSet::new(),
+            renaming_feature: None,
+            hovered_feature_id: None,
             params: Vec::new(),
             sketch_dof_label: "Manifold Ready".to_string(),
             nav_preset: NavPreset::Calibr,
@@ -436,6 +451,7 @@ impl Default for StudioState {
             sim_setup: SimSetupState::default(),
             material_library_modal: MaterialLibraryModalState::default(),
             active_sim_collector: None,
+            active_part_collector: None,
             pending_sketch_plane_pick: false,
             sketch_plane_offset_mm: 0.0,
             design_study: crate::study::DesignStudyState::default(),

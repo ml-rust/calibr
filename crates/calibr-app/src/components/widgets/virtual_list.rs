@@ -1,6 +1,13 @@
 //! Windowed [`VirtualList`] and [`VirtualTree`] Blitz primitives with pure slice calculation.
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use blitz_traits::events::BlitzPointerId;
+use dioxus_native::NodeHandle;
 use dioxus_native::prelude::*;
+
+use super::drag_reorder::{DragReorderState, compute_drop_index, resolve_reorder_target};
 
 /// Visible row window `[start, end)` and top/bottom spacer heights computed by [`compute_virtual_window`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,12 +176,35 @@ pub struct VirtualTreeProps {
     pub on_toggle: EventHandler<String>,
     /// Callback invoked with `node.id` when a tree row is selected.
     pub on_select: EventHandler<String>,
+    /// Optional per-`node.id` extra CSS class names appended to `.virtual-tree-row`.
+    #[props(default)]
+    pub extra_row_classes: BTreeMap<String, String>,
+    /// Optional hover callback receiving `Some(node.id)` on enter and `None` on container leave.
+    #[props(default)]
+    pub on_hover: Option<EventHandler<Option<String>>>,
+    /// Optional double-click callback receiving `node.id` (e.g. inline rename).
+    #[props(default)]
+    pub on_double_click: Option<EventHandler<String>>,
+    /// Optional custom label element renderer keyed by `node.id`.
+    #[props(default)]
+    pub render_label: Option<Callback<String, Element>>,
+    /// Optional trailing controls renderer keyed by `node.id`.
+    #[props(default)]
+    pub render_trailing: Option<Callback<String, Element>>,
+    /// Optional element rendered directly after row `node.id` (e.g. rollback bar).
+    #[props(default)]
+    pub render_after_row: Option<Callback<String, Element>>,
+    /// Optional drag-reorder handler receiving `(from_idx, to_idx)`.
+    #[props(default)]
+    pub on_reorder: Option<EventHandler<(usize, usize)>>,
 }
 
 /// Fixed-row-height virtualized tree for large feature, assembly, and CAE study hierarchies.
 #[component]
 pub fn VirtualTree(props: VirtualTreeProps) -> Element {
     let mut scroll_sig = use_signal(|| 0.0_f32);
+    let mut container_mounted = use_signal(|| None::<Rc<MountedData>>);
+    let mut drag_state = use_signal(|| None::<DragReorderState>);
     let safe_vh = if props.viewport_height_px.is_finite() && props.viewport_height_px > 0.0 {
         props.viewport_height_px
     } else {
@@ -185,21 +215,72 @@ pub fn VirtualTree(props: VirtualTreeProps) -> Element {
     } else {
         24.0
     };
+    let node_count = props.nodes.len();
     let win = compute_virtual_window(
         *scroll_sig.read(),
         safe_vh,
         safe_rh,
-        props.nodes.len(),
+        node_count,
         props.overscan,
     );
+    let active_drag = *drag_state.read();
+    let tree_cls = if active_drag.is_some() {
+        "virtual-list virtual-tree is-dragging"
+    } else {
+        "virtual-list virtual-tree"
+    };
 
     rsx! {
         div {
             id: "{props.id}",
-            class: "virtual-list virtual-tree",
-            style: "height: {safe_vh:.1}px;",
+            class: "{tree_cls}",
+            style: "height: {safe_vh:.1}px; position: relative;",
+            onmounted: move |evt| {
+                container_mounted.set(Some(evt.data()));
+            },
             onscroll: move |evt: ScrollEvent| {
                 scroll_sig.set(evt.scroll_top() as f32);
+            },
+            onmouseleave: move |_| {
+                if let Some(ref handler) = props.on_hover {
+                    handler.call(None);
+                }
+            },
+            onpointermove: move |evt: PointerEvent| {
+                if props.on_reorder.is_none() {
+                    return;
+                }
+                let Some(cur) = *drag_state.read() else {
+                    return;
+                };
+                let y = evt.element_coordinates().y as f32 + *scroll_sig.read();
+                let next_drop = compute_drop_index(0.0, y, safe_rh, node_count);
+                if next_drop != cur.drop_idx {
+                    drag_state.set(Some(DragReorderState {
+                        source_idx: cur.source_idx,
+                        drop_idx: next_drop,
+                    }));
+                }
+            },
+            onpointerup: move |evt: PointerEvent| {
+                let Some(cur) = drag_state.write().take() else {
+                    return;
+                };
+                if let Some(ref handle) = *container_mounted.read()
+                    && let Some(nh) = handle.downcast::<NodeHandle>()
+                    && let Some(pid) = BlitzPointerId::from_i32(evt.pointer_id())
+                {
+                    let _ = nh.release_pointer_capture(pid);
+                }
+                let Some(ref on_reorder) = props.on_reorder else {
+                    return;
+                };
+                let y = evt.element_coordinates().y as f32 + *scroll_sig.read();
+                let final_slot = compute_drop_index(0.0, y, safe_rh, node_count);
+                let target_idx = resolve_reorder_target(cur.source_idx, final_slot, node_count);
+                if target_idx != cur.source_idx && cur.source_idx < node_count {
+                    on_reorder.call((cur.source_idx, target_idx));
+                }
             },
             if win.top_spacer_px > 0.0 {
                 div {
@@ -212,12 +293,28 @@ pub fn VirtualTree(props: VirtualTreeProps) -> Element {
                     {
                         let node_id_toggle = node.id.clone();
                         let node_id_select = node.id.clone();
+                        let node_id_hover = node.id.clone();
+                        let node_id_dbl = node.id.clone();
+                        let node_id_label = node.id.clone();
+                        let node_id_trail = node.id.clone();
+                        let node_id_after = node.id.clone();
                         let indent_px = 6 + node.depth * 14;
-                        let row_cls = if node.selected {
-                            "virtual-tree-row selected"
-                        } else {
-                            "virtual-tree-row"
-                        };
+                        let extra = props
+                            .extra_row_classes
+                            .get(&node.id)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let is_drag_src = active_drag.is_some_and(|d| d.source_idx == idx);
+                        let row_cls = format!(
+                            "virtual-tree-row{}{}{}",
+                            if node.selected { " selected" } else { "" },
+                            if is_drag_src { " dragging" } else { "" },
+                            if extra.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" {extra}")
+                            }
+                        );
                         let badge_cls = match node.badge_tone.as_deref() {
                             Some("ok") => "virtual-tree-badge is-ok",
                             Some("warn") => "virtual-tree-badge is-warn",
@@ -230,9 +327,39 @@ pub fn VirtualTree(props: VirtualTreeProps) -> Element {
                                 id: "{props.id}.{node.id}",
                                 class: "{row_cls}",
                                 style: "height: {safe_rh:.1}px; padding-left: {indent_px}px;",
+                                onmouseenter: move |_| {
+                                    if let Some(ref handler) = props.on_hover {
+                                        handler.call(Some(node_id_hover.clone()));
+                                    }
+                                },
                                 onclick: move |_| {
                                     props.on_select.call(node_id_select.clone());
                                 },
+                                ondoubleclick: move |_| {
+                                    if let Some(ref handler) = props.on_double_click {
+                                        handler.call(node_id_dbl.clone());
+                                    }
+                                },
+                                if props.on_reorder.is_some() {
+                                    button {
+                                        class: "drag-reorder-handle",
+                                        title: "Drag to reorder",
+                                        onpointerdown: move |evt: PointerEvent| {
+                                            evt.stop_propagation();
+                                            if let Some(ref handle) = *container_mounted.read()
+                                                && let Some(nh) = handle.downcast::<NodeHandle>()
+                                                && let Some(pid) = BlitzPointerId::from_i32(evt.pointer_id())
+                                            {
+                                                let _ = nh.set_pointer_capture(pid);
+                                            }
+                                            drag_state.set(Some(DragReorderState {
+                                                source_idx: idx,
+                                                drop_idx: idx,
+                                            }));
+                                        },
+                                        "⋮⋮"
+                                    }
+                                }
                                 if node.has_children {
                                     button {
                                         class: "virtual-tree-disclosure",
@@ -245,11 +372,32 @@ pub fn VirtualTree(props: VirtualTreeProps) -> Element {
                                 } else {
                                     span { class: "virtual-tree-disclosure-spacer" }
                                 }
-                                span { class: "virtual-tree-label", "{node.label}" }
+                                if let Some(ref render_label) = props.render_label {
+                                    {render_label.call(node_id_label)}
+                                } else {
+                                    span { class: "virtual-tree-label", "{node.label}" }
+                                }
                                 if let Some(ref badge) = node.badge {
                                     span { class: "{badge_cls}", "{badge}" }
                                 }
+                                if let Some(ref render_trailing) = props.render_trailing {
+                                    {render_trailing.call(node_id_trail)}
+                                }
                             }
+                            if let Some(ref render_after) = props.render_after_row {
+                                {render_after.call(node_id_after)}
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(drag) = active_drag {
+                {
+                    let drop_y = (drag.drop_idx as f32) * safe_rh - *scroll_sig.read();
+                    rsx! {
+                        div {
+                            class: "drag-reorder-drop-line",
+                            style: "top: {drop_y:.1}px;",
                         }
                     }
                 }

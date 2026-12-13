@@ -776,9 +776,29 @@ impl StudioState {
                         }
                         fb.edge_mode = norm;
                     }
+                    "end_condition" => fb.end_condition = value.clone(),
+                    "offset_from_surface" | "surface_offset" => {
+                        fb.offset_from_surface_mm = value.clone();
+                    }
+                    "draft_angle" | "draft_deg" => fb.draft_angle_deg = value.clone(),
+                    "thin_feature" => fb.thin_feature = parse_bool_flag(value)?,
+                    "thin_wall" | "thin_wall_mm" => fb.thin_wall_mm = value.clone(),
+                    "direction2" | "direction2_enabled" => {
+                        fb.direction2_enabled = parse_bool_flag(value)?;
+                    }
+                    "direction2_distance" | "distance2" => fb.direction2_distance = value.clone(),
+                    "tangent_chain" => fb.tangent_chain = parse_bool_flag(value)?,
+                    "chamfer_mode" => fb.chamfer_mode = value.clone(),
+                    "chamfer_angle" | "chamfer_angle_deg" => fb.chamfer_angle_deg = value.clone(),
+                    "variable_radius" => fb.variable_radius_enabled = parse_bool_flag(value)?,
+                    "variable_radius_end" => fb.variable_radius_end = value.clone(),
+                    "hole_standard" => fb.hole_standard = value.clone(),
+                    "hole_kind" => fb.hole_kind = value.clone(),
+                    "hole_size" => fb.hole_size = value.clone(),
+                    "hole_fit" => fb.hole_fit = value.clone(),
                     other => {
                         return Err(AppError::Cli(format!(
-                            "unknown feature builder parameter '{other}'; expected primary, secondary, tertiary, symmetric, merge, through_all, or edge_mode"
+                            "unknown feature builder parameter '{other}'"
                         )));
                     }
                 }
@@ -1286,6 +1306,53 @@ impl StudioState {
                         "feature_id": feature_id,
                         "rollback_index": self.rollback_index,
                     }),
+                )
+            }
+            StudioAction::SidebarRenameFeature { feature_id, name } => {
+                self.rename_feature(FeatureId(*feature_id), name)?;
+                (
+                    format!("Renamed feature #{feature_id} to '{name}'"),
+                    json!({ "feature_id": feature_id, "name": name }),
+                )
+            }
+            StudioAction::SidebarSetFeatureSuppressed {
+                feature_id,
+                suppressed,
+                cascade,
+            } => {
+                self.set_feature_suppressed(FeatureId(*feature_id), *suppressed, *cascade)?;
+                (
+                    format!("Feature #{feature_id} suppressed={suppressed}"),
+                    json!({
+                        "feature_id": feature_id,
+                        "suppressed": suppressed,
+                        "cascade_dialog": self.cascade_dialog.is_some(),
+                    }),
+                )
+            }
+            StudioAction::SidebarMoveFeatureBefore {
+                feature_id,
+                before_feature_id,
+            } => {
+                self.move_feature_before(FeatureId(*feature_id), before_feature_id.map(FeatureId))?;
+                (
+                    format!("Moved feature #{feature_id} before {before_feature_id:?}"),
+                    json!({ "feature_id": feature_id, "before_feature_id": before_feature_id }),
+                )
+            }
+            StudioAction::SidebarSuppressBlockedDependents => {
+                self.suppress_blocked_dependents()?;
+                (
+                    "Suppressed blocked downstream dependents".to_owned(),
+                    json!({ "cascade_dialog": self.cascade_dialog.is_some() }),
+                )
+            }
+            StudioAction::SidebarToggleFeatureExpanded { feature_id } => {
+                self.toggle_feature_expanded(*feature_id);
+                let collapsed = self.collapsed_features.contains(feature_id);
+                (
+                    format!("Feature #{feature_id} expanded: {}", !collapsed),
+                    json!({ "feature_id": feature_id, "expanded": !collapsed }),
                 )
             }
             StudioAction::SidebarToggleBodyExpanded { body_id } => {

@@ -744,10 +744,16 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &state.toast);
     let _ = serde_json::to_writer(&mut w, &state.command_palette);
     let _ = serde_json::to_writer(&mut w, &state.cascade_dialog);
+    let _ = serde_json::to_writer(&mut w, &state.cascade_blocked_feature);
+    let _ = serde_json::to_writer(&mut w, &state.rollback_index);
+    let _ = serde_json::to_writer(&mut w, &state.collapsed_features);
+    let _ = serde_json::to_writer(&mut w, &state.renaming_feature);
+    let _ = serde_json::to_writer(&mut w, &state.hovered_feature_id);
     let _ = serde_json::to_writer(&mut w, &state.mass_summary);
     let _ = serde_json::to_writer(&mut w, &state.copilot.active_tab);
     let _ = serde_json::to_writer(&mut w, &state.copilot.popup);
     let _ = serde_json::to_writer(&mut w, &state.active_sim_collector);
+    let _ = serde_json::to_writer(&mut w, &state.active_part_collector);
     let _ = serde_json::to_writer(&mut w, &state.scene.shading);
     let _ = serde_json::to_writer(&mut w, &state.scene.hdri_env);
     let _ = serde_json::to_writer(&mut w, &cam.projection);
@@ -3001,6 +3007,162 @@ mod tests {
                 .element_rect_physical("sketch.dim_edit.popover")
                 .is_none(),
             "pressing Enter must commit and close #sketch.dim_edit.popover"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn g1d2_virtual_feature_tree_rollback_cascade_and_part_collectors_dom() -> Result<(), String> {
+        use crate::state::{
+            FeatureBuilderKind, InspectorPanel, PartCollectorTarget, ToolSetupKind,
+        };
+        use calibr::model::CstDocument;
+
+        let src = concat!(
+            "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Plate\"\n",
+            "config 1 \"Default\" {\n}\n",
+            "feature 1 box \"Base 1\" body=1 {\n",
+            "    width = 40 mm\n    depth = 30 mm\n    height = 10 mm\n}\n",
+            "feature 2 hole \"Mount Hole\" body=1 deps=1 {\n",
+            "    diameter = 6 mm\n    depth = through\n    entry_point = [20 mm, 15 mm, 10 mm]\n    direction = [0, 0, -1]\n}\n",
+            "feature 3 fillet \"Fillet 3\" body=1 deps=2 {\n",
+            "    radius = 1 mm\n    edges = sharp\n}\n",
+        );
+        let mut state = StudioState::default();
+        state.history.doc = CstDocument::parse(src).map_err(|e| e.to_string())?;
+        let _ = state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+        state.left_dock_open = true;
+        state.rollback_index = Some(1);
+        state.hovered_feature_id = Some(2);
+        state.cascade_dialog = Some(("Extrude 2".to_string(), vec!["Fillet 3".to_string()]));
+        state.cascade_blocked_feature = Some((2, vec![3]));
+
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        for sem_id in [
+            "sidebar.features.tree",
+            "sidebar.rollback_bar",
+            "cascade.suppress_dependents",
+            "cascade.cancel",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing G1.2 semantic id '{sem_id}'"
+            );
+        }
+
+        // Open FeatureBuilder(Extrude) with OffsetFromSurface + Direction 2 + Thin Feature.
+        state.cascade_dialog = None;
+        state.open_feature_builder(FeatureBuilderKind::Extrude);
+        if let InspectorPanel::FeatureBuilder(ref mut fb) = state.inspector {
+            fb.end_condition = "Offset from Surface".to_string();
+            fb.direction2_enabled = true;
+            fb.thin_feature = true;
+        }
+        let _ = renderer.render_frame(&state, false, None)?;
+        for sem_id in [
+            "feature.collector.body",
+            "feature.end_condition",
+            "feature.collector.face",
+            "feature.offset_from_surface",
+            "feature.draft_angle",
+            "feature.direction2",
+            "feature.direction2_distance",
+            "feature.thin_feature",
+            "feature.thin_wall",
+            "feature.apply",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing Extrude collector/SOTA semantic id '{sem_id}'"
+            );
+        }
+
+        // Open FeatureBuilder(Hole) with ISO Metric standard -> verify PopoverSelects.
+        state.open_feature_builder(FeatureBuilderKind::Hole);
+        if let InspectorPanel::FeatureBuilder(ref mut fb) = state.inspector {
+            fb.hole_standard = "ISO Metric".to_string();
+        }
+        let _ = renderer.render_frame(&state, false, None)?;
+        for sem_id in [
+            "feature.collector.face",
+            "feature.hole_standard",
+            "feature.hole_kind",
+            "feature.hole_size",
+            "feature.hole_fit",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing Hole Wizard semantic id '{sem_id}'"
+            );
+        }
+
+        // Open ToolSetup(CircularPattern) -> verify Class B axis collector, equal_spacing & skip input.
+        state.open_tool_setup(ToolSetupKind::CircularPattern);
+        let _ = renderer.render_frame(&state, false, None)?;
+        for sem_id in [
+            "tool.pattern",
+            "tool_setup.collector.body",
+            "tool_setup.collector.axis",
+            "tool_setup.primary",
+            "tool_setup.secondary",
+            "tool_setup.equal_spacing",
+            "tool_setup.skip_instances",
+            "tool_setup.apply",
+        ] {
+            assert!(
+                renderer.element_rect_physical(sem_id).is_some(),
+                "missing CircularPattern semantic id '{sem_id}'"
+            );
+        }
+
+        // Rollback before a nested sketch at index 0 must still render `sidebar.rollback_bar`.
+        let nested_sketch_src = concat!(
+            "calibr 1\nunits mm\nlifecycle in_work\nbody 1 \"Plate\"\n",
+            "feature 1 sketch \"Sk1\" {\n    plane = xy\n    width = 20 mm\n    height = 20 mm\n}\n",
+            "feature 2 extrude \"Boss\" body=1 deps=1 {\n",
+            "    plane = xy\n    width = 20 mm\n    height = 20 mm\n    distance = 10 mm\n",
+            "}\n",
+        );
+        let mut nested_state = StudioState::default();
+        nested_state.history.doc =
+            CstDocument::parse(nested_sketch_src).map_err(|e| e.to_string())?;
+        nested_state.active_config_id = None;
+        let _ = nested_state
+            .evaluate_and_sync_scene()
+            .map_err(|e| e.to_string())?;
+        nested_state.left_dock_open = true;
+        nested_state.rollback_index = Some(0);
+        let nested_renderer = PersistentStudioRenderer::new(&nested_state, 1280, 720, 1.0)?;
+        assert!(
+            nested_renderer
+                .element_rect_physical("sidebar.rollback_bar")
+                .is_some(),
+            "sidebar.rollback_bar must stay visible when rolled back at nested sketch"
+        );
+
+        // Verify dom_h invalidation on G1.2 UI state mutations.
+        let rect = [0, 0, 1280, 720];
+        let base_h = state_render_digests(&state, rect).0;
+        state.active_part_collector = Some(PartCollectorTarget::ToolAxis);
+        let after_col = state_render_digests(&state, rect).0;
+        assert_ne!(base_h, after_col, "active_part_collector must update dom_h");
+
+        state.renaming_feature = Some((2, "Renamed".to_string()));
+        let after_ren = state_render_digests(&state, rect).0;
+        assert_ne!(after_col, after_ren, "renaming_feature must update dom_h");
+
+        state.collapsed_features.insert(2);
+        let after_colp = state_render_digests(&state, rect).0;
+        assert_ne!(
+            after_ren, after_colp,
+            "collapsed_features must update dom_h"
+        );
+
+        state.hovered_feature_id = Some(3);
+        let after_hov = state_render_digests(&state, rect).0;
+        assert_ne!(
+            after_colp, after_hov,
+            "hovered_feature_id must update dom_h"
         );
         Ok(())
     }

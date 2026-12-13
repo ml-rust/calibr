@@ -11,10 +11,14 @@ use crate::error::AppError;
 /// Tool category configured inside [`InspectorPanel::ToolSetup`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ToolSetupKind {
-    /// Linear body pattern (`count`, `spacing`, `axis`).
+    /// Linear body/feature pattern (`count`, `spacing`, `axis`, optional Direction 2).
     LinearPattern,
-    /// Planar mirror (`plane`).
+    /// Circular body/feature pattern (`count`, `angle`, `axis`).
+    CircularPattern,
+    /// Planar mirror (`plane` or picked B-Rep face).
     Mirror,
+    /// ISO/ANSI Hole Wizard (`standard`, `size`, `fit`, `kind`, entry face/point).
+    Hole,
     /// Multi-body boolean / Maker group (`Union`, `Cut`, `Intersect`).
     Boolean,
     /// Maker box primitive (`width`, `depth`, `height`).
@@ -75,7 +79,9 @@ impl ToolSetupKind {
     pub const fn title(self) -> &'static str {
         match self {
             Self::LinearPattern => "Linear Pattern",
+            Self::CircularPattern => "Circular Pattern",
             Self::Mirror => "Mirror Body",
+            Self::Hole => "Hole Wizard",
             Self::Boolean => "Boolean Operation",
             Self::AddBox => "Box Primitive",
             Self::SketchFillet => "2D Fillet",
@@ -125,13 +131,83 @@ pub struct ToolSetupState {
     pub axis: String,
     /// Last validation or execution error shown inline.
     pub error: Option<String>,
+    /// Selected source/target body ID (`None` uses active body).
+    pub source_body_id: Option<u64>,
+    /// Display label for `source_body_id` collector chip.
+    pub source_body_label: String,
+    /// Optional feature IDs `(id, label)` to pattern/mirror at feature level.
+    pub source_feature_ids: Vec<(u64, String)>,
+    /// Picked B-Rep axis/direction `(origin_mm, dir, label)` for Dir 1 / Circular axis.
+    pub axis_ref: Option<([f64; 3], [f64; 3], String)>,
+    /// Picked B-Rep axis/direction `(origin_mm, dir, label)` for Dir 2.
+    pub axis2_ref: Option<([f64; 3], [f64; 3], String)>,
+    /// Picked B-Rep symmetry plane `(origin_mm, normal, label)` for Mirror.
+    pub plane_ref: Option<([f64; 3], [f64; 3], String)>,
+    /// Direction 2 enabled flag for `LinearPattern`.
+    pub dir2_enabled: bool,
+    /// Direction 2 instance count for `LinearPattern`.
+    pub dir2_count: String,
+    /// Direction 2 spacing in mm for `LinearPattern`.
+    pub dir2_spacing: String,
+    /// Direction 2 preset axis (`"X"`, `"Y"`, `"Z"`).
+    pub dir2_axis: String,
+    /// Comma-separated skipped instance indices (`"1"` or `"1:0, 2:1"`).
+    pub skip_instances: String,
+    /// Circular pattern equal-spacing flag (`true` divides total angle by `count`).
+    pub equal_spacing: bool,
+    /// Mirror keep-original toggle.
+    pub keep_original: bool,
+    /// Mirror merge-across-seam toggle.
+    pub merge: bool,
+    /// Picked entry face PTN anchor for `ToolSetupKind::Hole`.
+    pub face_anchor: Option<String>,
+    /// Display label for `face_anchor` chip.
+    pub face_label: String,
+    /// Picked 3D entry point for `ToolSetupKind::Hole`.
+    pub point_mm: Option<[f64; 3]>,
+    /// Display label for `point_mm` chip.
+    pub point_label: String,
+    /// Hole standard (`"ISO Metric"`, `"ANSI Unified"`, `"Custom"`).
+    pub hole_standard: String,
+    /// Hole kind (`"Clearance"`, `"Tapped"`, `"Counterbore"`, `"Countersink"`, `"Simple"`).
+    pub hole_kind: String,
+    /// Hole fastener size (`"M6"`, `"1/4-20"`, etc.).
+    pub hole_size: String,
+    /// Hole fit class (`"Close"`, `"Normal"`, `"Loose"`).
+    pub hole_fit: String,
 }
 
 impl ToolSetupState {
+    fn with_part_defaults(mut self) -> Self {
+        self.source_body_id = None;
+        self.source_body_label = String::new();
+        self.source_feature_ids = Vec::new();
+        self.axis_ref = None;
+        self.axis2_ref = None;
+        self.plane_ref = None;
+        self.dir2_enabled = false;
+        self.dir2_count = "2".to_string();
+        self.dir2_spacing = "40 mm".to_string();
+        self.dir2_axis = "Y".to_string();
+        self.skip_instances = String::new();
+        self.equal_spacing = true;
+        self.keep_original = true;
+        self.merge = true;
+        self.face_anchor = None;
+        self.face_label = String::new();
+        self.point_mm = None;
+        self.point_label = String::new();
+        self.hole_standard = "ISO Metric".to_string();
+        self.hole_kind = "Clearance".to_string();
+        self.hole_size = "M6".to_string();
+        self.hole_fit = "Normal".to_string();
+        self
+    }
+
     /// Builds default parameters and target summary for `kind`.
     #[must_use]
     pub fn defaults_for(kind: ToolSetupKind, target_summary: String) -> Self {
-        match kind {
+        let base = match kind {
             ToolSetupKind::LinearPattern => Self {
                 kind,
                 target_summary,
@@ -141,6 +217,50 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: "X".to_string(),
                 error: None,
+                source_body_id: None,
+                source_body_label: String::new(),
+                source_feature_ids: Vec::new(),
+                axis_ref: None,
+                axis2_ref: None,
+                plane_ref: None,
+                dir2_enabled: false,
+                dir2_count: "2".to_string(),
+                dir2_spacing: "40 mm".to_string(),
+                dir2_axis: "Y".to_string(),
+                skip_instances: String::new(),
+                equal_spacing: true,
+                keep_original: true,
+                merge: true,
+                face_anchor: None,
+                face_label: String::new(),
+                point_mm: None,
+                point_label: String::new(),
+                hole_standard: "ISO Metric".to_string(),
+                hole_kind: "Clearance".to_string(),
+                hole_size: "M6".to_string(),
+                hole_fit: "Normal".to_string(),
+            },
+            ToolSetupKind::CircularPattern => Self {
+                kind,
+                target_summary,
+                primary_value: "4".to_string(),
+                secondary_value: "360 deg".to_string(),
+                tertiary_value: String::new(),
+                mode: String::new(),
+                axis: "Z".to_string(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
+            },
+            ToolSetupKind::Hole => Self {
+                kind,
+                target_summary,
+                primary_value: "6.6 mm".to_string(),
+                secondary_value: "through".to_string(),
+                tertiary_value: String::new(),
+                mode: "Normal".to_string(),
+                axis: String::new(),
+                error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::Mirror => Self {
                 kind,
@@ -151,6 +271,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: "YZ".to_string(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::Boolean => Self {
                 kind,
@@ -161,6 +282,7 @@ impl ToolSetupState {
                 mode: "Union".to_string(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::AddBox => Self {
                 kind,
@@ -171,6 +293,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SketchFillet => Self {
                 kind,
@@ -181,6 +304,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SketchOffset => Self {
                 kind,
@@ -191,6 +315,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SurfaceThicken => Self {
                 kind,
@@ -201,6 +326,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SurfaceExtend => Self {
                 kind,
@@ -211,6 +337,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::MeshMove => Self {
                 kind,
@@ -221,6 +348,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::MeshScale => Self {
                 kind,
@@ -231,6 +359,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::MeshPlaneCut => Self {
                 kind,
@@ -241,6 +370,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: "Z".to_string(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::MeshSmooth => Self {
                 kind,
@@ -251,6 +381,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::MeshDecimate => Self {
                 kind,
@@ -261,6 +392,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::AssemblyMate => Self {
                 kind,
@@ -271,6 +403,7 @@ impl ToolSetupState {
                 mode: "Coincident".to_string(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SheetBaseFlange => Self {
                 kind,
@@ -281,6 +414,7 @@ impl ToolSetupState {
                 mode: String::new(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SheetEdgeFlange => Self {
                 kind,
@@ -291,6 +425,7 @@ impl ToolSetupState {
                 mode: "right".to_string(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SketchConstraint => Self {
                 kind,
@@ -301,6 +436,7 @@ impl ToolSetupState {
                 mode: "Horizontal".to_string(),
                 axis: String::new(),
                 error: None,
+                ..Self::empty_shell(kind, String::new())
             },
             ToolSetupKind::SketchTrim
             | ToolSetupKind::SketchExtend
@@ -312,16 +448,46 @@ impl ToolSetupState {
             | ToolSetupKind::MeshRepair
             | ToolSetupKind::MeshConvertToBrep
             | ToolSetupKind::AssemblyInsert
-            | ToolSetupKind::SheetUnfold => Self {
-                kind,
-                target_summary,
-                primary_value: String::new(),
-                secondary_value: String::new(),
-                tertiary_value: String::new(),
-                mode: String::new(),
-                axis: String::new(),
-                error: None,
-            },
+            | ToolSetupKind::SheetUnfold => Self::empty_shell(kind, target_summary),
+        };
+        Self {
+            target_summary: base.target_summary.clone(),
+            ..base.with_part_defaults()
+        }
+    }
+
+    fn empty_shell(kind: ToolSetupKind, target_summary: String) -> Self {
+        Self {
+            kind,
+            target_summary,
+            primary_value: String::new(),
+            secondary_value: String::new(),
+            tertiary_value: String::new(),
+            mode: String::new(),
+            axis: String::new(),
+            error: None,
+            source_body_id: None,
+            source_body_label: String::new(),
+            source_feature_ids: Vec::new(),
+            axis_ref: None,
+            axis2_ref: None,
+            plane_ref: None,
+            dir2_enabled: false,
+            dir2_count: "2".to_string(),
+            dir2_spacing: "40 mm".to_string(),
+            dir2_axis: "Y".to_string(),
+            skip_instances: String::new(),
+            equal_spacing: true,
+            keep_original: true,
+            merge: true,
+            face_anchor: None,
+            face_label: String::new(),
+            point_mm: None,
+            point_label: String::new(),
+            hole_standard: "ISO Metric".to_string(),
+            hole_kind: "Clearance".to_string(),
+            hole_size: "M6".to_string(),
+            hole_fit: "Normal".to_string(),
         }
     }
 }
@@ -343,7 +509,10 @@ impl StudioState {
             .map_or(0, |(sk, _)| sk.segments.len());
 
         let target_summary = match kind {
-            ToolSetupKind::LinearPattern | ToolSetupKind::Mirror => {
+            ToolSetupKind::LinearPattern
+            | ToolSetupKind::CircularPattern
+            | ToolSetupKind::Mirror
+            | ToolSetupKind::Hole => {
                 format!(
                     "Target Body {} ({active_body_count} body/bodies)",
                     target_body.0
@@ -403,6 +572,17 @@ impl StudioState {
         };
 
         let mut setup = ToolSetupState::defaults_for(kind, target_summary);
+        if matches!(
+            kind,
+            ToolSetupKind::LinearPattern
+                | ToolSetupKind::CircularPattern
+                | ToolSetupKind::Mirror
+                | ToolSetupKind::Hole
+        ) && active_body_count > 0
+        {
+            setup.source_body_id = Some(target_body.0);
+            setup.source_body_label = format!("Body {}", target_body.0);
+        }
         if kind == ToolSetupKind::LinearPattern {
             let (bmin, bmax) = self
                 .scene
@@ -411,6 +591,7 @@ impl StudioState {
             let spacing = ((bmax[0] - bmin[0]) + 12.0).max(24.0);
             setup.secondary_value = format!("{spacing:.1} mm");
         }
+        self.active_part_collector = None;
         self.inspector = InspectorPanel::ToolSetup(setup);
         self.toast = Some((
             false,
@@ -431,6 +612,7 @@ impl StudioState {
         let result = self.execute_tool_setup(&setup);
         match result {
             Ok(()) => {
+                self.active_part_collector = None;
                 self.inspector = InspectorPanel::Hidden;
                 Ok(())
             }
@@ -447,6 +629,7 @@ impl StudioState {
     /// Cancels [`InspectorPanel::ToolSetup`] without modifying document geometry.
     pub fn cancel_tool_setup(&mut self) {
         if matches!(self.inspector, InspectorPanel::ToolSetup(_)) {
+            self.active_part_collector = None;
             self.inspector = InspectorPanel::Hidden;
         }
     }
@@ -461,20 +644,141 @@ impl StudioState {
                 )?;
                 let count = count_val.round().clamp(2.0, 64.0) as usize;
                 let spacing_mm = self.eval_inline_length_mm(&setup.secondary_value)?.max(0.1);
-                let dir = match setup.axis.trim().to_ascii_uppercase().as_str() {
-                    "Y" => [0.0, 1.0, 0.0],
-                    "Z" => [0.0, 0.0, 1.0],
-                    _ => [1.0, 0.0, 0.0],
+                let dir = if let Some((_, d, _)) = &setup.axis_ref {
+                    *d
+                } else {
+                    match setup.axis.trim().to_ascii_uppercase().as_str() {
+                        "Y" => [0.0, 1.0, 0.0],
+                        "Z" => [0.0, 0.0, 1.0],
+                        _ => [1.0, 0.0, 0.0],
+                    }
                 };
-                let _ = self.append_linear_pattern_feature_with(count, spacing_mm, dir)?;
+                let dir2 = if setup.dir2_enabled {
+                    let c2 = self
+                        .eval_inline_expr(
+                            &setup.dir2_count,
+                            Some(Dimension::DIMENSIONLESS),
+                            Unit::Dimensionless,
+                        )?
+                        .round()
+                        .clamp(1.0, 64.0) as usize;
+                    let s2 = self.eval_inline_length_mm(&setup.dir2_spacing)?.max(0.1);
+                    let d2 = if let Some((_, d, _)) = &setup.axis2_ref {
+                        *d
+                    } else {
+                        match setup.dir2_axis.trim().to_ascii_uppercase().as_str() {
+                            "X" => [1.0, 0.0, 0.0],
+                            "Z" => [0.0, 0.0, 1.0],
+                            _ => [0.0, 1.0, 0.0],
+                        }
+                    };
+                    Some((c2, s2, d2))
+                } else {
+                    None
+                };
+                let src_fids: Vec<u64> =
+                    setup.source_feature_ids.iter().map(|(id, _)| *id).collect();
+                let _ = self.append_linear_pattern_feature_full(
+                    setup.source_body_id.map(BodyId),
+                    count,
+                    spacing_mm,
+                    dir,
+                    dir2,
+                    &setup.skip_instances,
+                    &src_fids,
+                )?;
+            }
+            ToolSetupKind::CircularPattern => {
+                let count_val = self.eval_inline_expr(
+                    &setup.primary_value,
+                    Some(Dimension::DIMENSIONLESS),
+                    Unit::Dimensionless,
+                )?;
+                let count = count_val.round().clamp(2.0, 64.0) as usize;
+                let angle_raw = setup.secondary_value.trim().replace('°', " deg");
+                let angle_deg = self
+                    .eval_inline_expr(&angle_raw, Some(Dimension::ANGLE), Unit::Deg)?
+                    .clamp(-360.0, 360.0);
+                let step_angle_deg = if setup.equal_spacing {
+                    if (angle_deg.abs() - 360.0).abs() <= 1e-6 {
+                        angle_deg / (count as f64)
+                    } else {
+                        angle_deg / ((count - 1) as f64)
+                    }
+                } else {
+                    angle_deg
+                };
+                let (axis_origin, axis_dir) = if let Some((orig, dir, _)) = &setup.axis_ref {
+                    (*orig, *dir)
+                } else {
+                    let dir = match setup.axis.trim().to_ascii_uppercase().as_str() {
+                        "X" => [1.0, 0.0, 0.0],
+                        "Y" => [0.0, 1.0, 0.0],
+                        _ => [0.0, 0.0, 1.0],
+                    };
+                    ([0.0, 0.0, 0.0], dir)
+                };
+                let src_fids: Vec<u64> =
+                    setup.source_feature_ids.iter().map(|(id, _)| *id).collect();
+                let _ = self.append_circular_pattern_feature_with(
+                    setup.source_body_id.map(BodyId),
+                    count,
+                    angle_deg,
+                    Some(step_angle_deg),
+                    axis_origin,
+                    axis_dir,
+                    &setup.skip_instances,
+                    &src_fids,
+                )?;
             }
             ToolSetupKind::Mirror => {
-                let plane = match setup.axis.trim().to_ascii_lowercase().as_str() {
-                    "xy" => "xy",
-                    "xz" => "xz",
-                    _ => "yz",
+                let src_fids: Vec<u64> =
+                    setup.source_feature_ids.iter().map(|(id, _)| *id).collect();
+                if let Some((orig, norm, _)) = &setup.plane_ref {
+                    let _ = self.append_mirror_feature_with(
+                        setup.source_body_id.map(BodyId),
+                        Some((*orig, *norm)),
+                        "yz",
+                        setup.keep_original,
+                        setup.merge,
+                        &src_fids,
+                    )?;
+                } else {
+                    let plane = match setup.axis.trim().to_ascii_lowercase().as_str() {
+                        "xy" => "xy",
+                        "xz" => "xz",
+                        _ => "yz",
+                    };
+                    let _ = self.append_mirror_feature_with(
+                        setup.source_body_id.map(BodyId),
+                        None,
+                        plane,
+                        setup.keep_original,
+                        setup.merge,
+                        &src_fids,
+                    )?;
+                }
+            }
+            ToolSetupKind::Hole => {
+                let diameter_mm = self.eval_inline_length_mm(&setup.primary_value)?.max(0.2);
+                let depth_str = if setup.secondary_value.trim().is_empty()
+                    || setup.secondary_value.trim().eq_ignore_ascii_case("through")
+                {
+                    None
+                } else {
+                    Some(self.eval_inline_length_mm(&setup.secondary_value)?.max(0.2))
                 };
-                let _ = self.append_mirror_feature_on(plane)?;
+                let _ = self.append_standard_hole_feature(
+                    setup.source_body_id.map(BodyId),
+                    setup.face_anchor.as_deref(),
+                    setup.point_mm,
+                    &setup.hole_standard,
+                    &setup.hole_kind,
+                    &setup.hole_size,
+                    &setup.hole_fit,
+                    diameter_mm,
+                    depth_str,
+                )?;
             }
             ToolSetupKind::Boolean => {
                 let op = match setup.mode.trim().to_ascii_lowercase().as_str() {

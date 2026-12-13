@@ -1959,6 +1959,33 @@ pub fn Viewport() -> Element {
                                     div { class: "error-hint mono", "• {dep}" }
                                 }
                             }
+                            div {
+                                style: "display: flex; flex-direction: row; justify-content: flex-end; gap: 6px; margin-top: 10px;",
+                                button {
+                                    id: "cascade.cancel",
+                                    class: "secondary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        app.cascade_dialog = None;
+                                        app.cascade_blocked_feature = None;
+                                    },
+                                    "Cancel"
+                                }
+                                button {
+                                    id: "cascade.suppress_dependents",
+                                    class: "primary-btn",
+                                    onclick: move |_| {
+                                        let mut app = state.write();
+                                        if let Err(err) = app.dispatch_human_action(
+                                            &StudioAction::SidebarSuppressBlockedDependents,
+                                        ) {
+                                            app.toast = Some((true, format!("{err}")));
+                                        }
+                                        sync_bridge(&bridge.read(), &app);
+                                    },
+                                    "Suppress Dependents"
+                                }
+                            }
                         }
                     }
                 }

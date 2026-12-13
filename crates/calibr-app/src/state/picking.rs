@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use cadr::brep::{EdgeId, FaceId};
+use cadr::brep::{EdgeId, FaceId, Surface};
 use calibr::model::BodyId;
 use calibr::view::{HoverState, OrbitCamera, PickEntity, PickHit, ProjectionMode, SceneBvh};
 
-use super::{InspectorPanel, MassPropsCache, SimCollectorTarget, StudioState};
+use super::inspector::format_persistent_ref_anchor;
+use super::{InspectorPanel, MassPropsCache, PartCollectorTarget, SimCollectorTarget, StudioState};
 use crate::document::compute_scene_mass_props;
 use crate::error::AppError;
 
@@ -148,7 +149,18 @@ impl StudioState {
         if let Some(&hit) = self.last_pick_hits.first() {
             let total = self.last_pick_hits.len();
             self.apply_pick_hit(hit, Some((0, total)));
-            if let Some(target) = self.active_sim_collector
+            if let Some(target) = self.active_part_collector {
+                let hits = self.last_pick_hits.clone();
+                if self.apply_part_collector_hits(target, &hits) {
+                    let keep_open = matches!(
+                        target,
+                        PartCollectorTarget::BuilderFaces | PartCollectorTarget::BuilderEdges
+                    );
+                    if !keep_open {
+                        self.active_part_collector = None;
+                    }
+                }
+            } else if let Some(target) = self.active_sim_collector
                 && self.inspector == InspectorPanel::SimSetup
                 && let Some(face_hit) = self
                     .last_pick_hits
@@ -403,5 +415,265 @@ impl StudioState {
             summary: summary.clone(),
         });
         summary
+    }
+
+    pub(crate) fn resolve_edge_ptn_anchor(
+        &self,
+        bid: BodyId,
+        eid: EdgeId,
+        fallback_pt: [f64; 3],
+    ) -> String {
+        if let Some(eval) = self.last_eval.as_ref()
+            && let Some(body) = eval.bodies.get(&bid)
+            && let Some(pref) = body
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.edge_result_ref(eid))
+        {
+            return format_persistent_ref_anchor(&pref);
+        }
+        format!(
+            "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
+            fallback_pt[0], fallback_pt[1], fallback_pt[2]
+        )
+    }
+
+    fn resolve_face_collector_pair(
+        &self,
+        bid: BodyId,
+        fid: FaceId,
+        fallback_pt: [f64; 3],
+    ) -> (String, String) {
+        let anchor = self.resolve_face_ptn_anchor(bid, fid).unwrap_or_else(|| {
+            format!(
+                "near:[{:.3} mm, {:.3} mm, {:.3} mm]",
+                fallback_pt[0], fallback_pt[1], fallback_pt[2]
+            )
+        });
+        let label = format!("Body {} Face #{}", bid.0, fid.index());
+        (anchor, label)
+    }
+
+    fn resolve_axis_from_hits(&self, hits: &[PickHit]) -> Option<([f64; 3], [f64; 3], String)> {
+        let eval = self.last_eval.as_ref();
+        for hit in hits {
+            match hit.entity {
+                PickEntity::Edge(eid) => {
+                    if let Some(body) = eval.and_then(|e| e.bodies.get(&hit.body_id))
+                        && let Some(edge) = body.solid.model.edges.get(eid)
+                        && let (Some(vs), Some(ve)) = (
+                            body.solid.model.vertices.get(edge.start),
+                            body.solid.model.vertices.get(edge.end),
+                        )
+                    {
+                        let d = [
+                            ve.point[0] - vs.point[0],
+                            ve.point[1] - vs.point[1],
+                            ve.point[2] - vs.point[2],
+                        ];
+                        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                        if len > 1e-6 {
+                            let dir = [d[0] / len, d[1] / len, d[2] / len];
+                            let lbl = format!("Body {} Edge #{}", hit.body_id.0, eid.index());
+                            return Some((vs.point, dir, lbl));
+                        }
+                    }
+                }
+                PickEntity::Face(fid) => {
+                    if let Some(body) = eval.and_then(|e| e.bodies.get(&hit.body_id))
+                        && let Some(face) = body.solid.model.faces.get(fid)
+                    {
+                        match face.surface {
+                            Surface::Cylinder { origin, axis, .. } => {
+                                let lbl = format!("Cyl Axis F#{}", fid.index());
+                                return Some((origin, axis, lbl));
+                            }
+                            Surface::Plane { origin, normal, .. } => {
+                                let lbl = format!("Normal F#{}", fid.index());
+                                return Some((origin, normal, lbl));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn resolve_plane_from_hits(&self, hits: &[PickHit]) -> Option<([f64; 3], [f64; 3], String)> {
+        let eval = self.last_eval.as_ref();
+        for hit in hits {
+            if let PickEntity::Face(fid) = hit.entity
+                && let Some(body) = eval.and_then(|e| e.bodies.get(&hit.body_id))
+                && let Some(face) = body.solid.model.faces.get(fid)
+                && let Surface::Plane { origin, normal, .. } = face.surface
+            {
+                let lbl = format!("Body {} Face #{}", hit.body_id.0, fid.index());
+                return Some((origin, normal, lbl));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn apply_part_collector_hits(
+        &mut self,
+        target: PartCollectorTarget,
+        hits: &[PickHit],
+    ) -> bool {
+        let Some(&first) = hits.first() else {
+            return false;
+        };
+        let face_hit = hits
+            .iter()
+            .find(|h| matches!(h.entity, PickEntity::Face(_)))
+            .copied();
+        let edge_hit = hits
+            .iter()
+            .find(|h| matches!(h.entity, PickEntity::Edge(_)))
+            .copied();
+        let vertex_hit = hits
+            .iter()
+            .find(|h| matches!(h.entity, PickEntity::Vertex(_)))
+            .copied();
+        let axis_picked = self.resolve_axis_from_hits(hits);
+        let plane_picked = self.resolve_plane_from_hits(hits);
+
+        match target {
+            PartCollectorTarget::TargetBody => {
+                if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                    fb.target_body_id = Some(first.body_id.0);
+                    return true;
+                }
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.source_body_id = Some(first.body_id.0);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::BuilderFace => {
+                let (bid, fid, pt) = match face_hit {
+                    Some(fh) => match fh.entity {
+                        PickEntity::Face(fid) => (fh.body_id, fid, fh.point),
+                        _ => return false,
+                    },
+                    None => return false,
+                };
+                let (anchor, label) = self.resolve_face_collector_pair(bid, fid, pt);
+                if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                    fb.target_face_anchor = Some(anchor);
+                    fb.target_face_label = label;
+                    if matches!(fb.kind, super::FeatureBuilderKind::Hole) {
+                        fb.target_vertex_point = Some(pt);
+                        fb.target_vertex_label =
+                            format!("[{:.1}, {:.1}, {:.1}]", pt[0], pt[1], pt[2]);
+                    }
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::BuilderFaces => {
+                let (bid, fid, pt) = match face_hit {
+                    Some(fh) => match fh.entity {
+                        PickEntity::Face(fid) => (fh.body_id, fid, fh.point),
+                        _ => return false,
+                    },
+                    None => return false,
+                };
+                let (anchor, label) = self.resolve_face_collector_pair(bid, fid, pt);
+                if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                    if !fb.target_faces.iter().any(|(a, _)| a == &anchor) {
+                        fb.target_faces.push((anchor, label));
+                    }
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::BuilderPoint => {
+                let pt = vertex_hit.unwrap_or(first).point;
+                if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                    fb.target_vertex_point = Some(pt);
+                    fb.target_vertex_label = format!("[{:.2}, {:.2}, {:.2}]", pt[0], pt[1], pt[2]);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::BuilderEdges => {
+                let Some(eh) = edge_hit else {
+                    return false;
+                };
+                let PickEntity::Edge(eid) = eh.entity else {
+                    return false;
+                };
+                let anchor = self.resolve_edge_ptn_anchor(eh.body_id, eid, eh.point);
+                let label = format!("Body {} Edge #{}", eh.body_id.0, eid.index());
+                if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                    if !fb.target_edges.iter().any(|(a, _)| a == &anchor) {
+                        fb.target_edges.push((anchor, label));
+                    }
+                    fb.edge_mode = "selected".to_string();
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::BuilderAxis => {
+                let Some(ax) = axis_picked else {
+                    return false;
+                };
+                if let InspectorPanel::FeatureBuilder(ref mut fb) = self.inspector {
+                    fb.axis_ref = Some(ax);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolAxis => {
+                let Some(ax) = axis_picked else {
+                    return false;
+                };
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.axis_ref = Some(ax);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolAxis2 => {
+                let Some(ax) = axis_picked else {
+                    return false;
+                };
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.axis2_ref = Some(ax);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolPlane => {
+                let Some(pl) = plane_picked else {
+                    return false;
+                };
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.plane_ref = Some(pl);
+                    return true;
+                }
+                false
+            }
+            PartCollectorTarget::ToolFace => {
+                let Some(fh) = face_hit else {
+                    return false;
+                };
+                let PickEntity::Face(fid) = fh.entity else {
+                    return false;
+                };
+                let (anchor, label) = self.resolve_face_collector_pair(fh.body_id, fid, fh.point);
+                if let InspectorPanel::ToolSetup(ref mut setup) = self.inspector {
+                    setup.face_anchor = Some(anchor);
+                    setup.face_label = label;
+                    setup.point_mm = Some(fh.point);
+                    return true;
+                }
+                false
+            }
+        }
     }
 }

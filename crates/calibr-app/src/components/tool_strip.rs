@@ -411,6 +411,16 @@ pub fn visible_tool_labels_for_state(state: &StudioState) -> Vec<&'static str> {
 
 const EXTRA_COMPAT_TOOLS: &[ToolSpec] = &[
     ToolSpec {
+        icon: CadIcon::PatternLinear,
+        label: "Linear Pattern",
+        flyout: false,
+    },
+    ToolSpec {
+        icon: CadIcon::PatternCircular,
+        label: "Circular Pattern",
+        flyout: false,
+    },
+    ToolSpec {
         icon: CadIcon::Heal,
         label: "STEP",
         flyout: true,
@@ -1021,8 +1031,11 @@ pub fn execute_toolbar_action(
         "Shell" | "Hollow" => {
             app.open_feature_builder(FeatureBuilderKind::Shell);
         }
-        "Pattern" | "Array" => {
+        "Pattern" | "Linear Pattern" | "Array" => {
             app.open_tool_setup(crate::state::ToolSetupKind::LinearPattern);
+        }
+        "Circular Pattern" => {
+            app.open_tool_setup(crate::state::ToolSetupKind::CircularPattern);
         }
         "Mirror" => {
             app.open_tool_setup(crate::state::ToolSetupKind::Mirror);
@@ -1381,57 +1394,77 @@ pub fn ToolStrip() -> Element {
                 }
                 div { class: "tool-group",
                     for tool in *group {
-                        {
-                            let tool_id = if tool.label == "Cancel" && in_sketch {
-                                "tool.cancel-sketch".to_owned()
-                            } else {
-                                format!("tool.{}", ui_semantic_slug(tool.label))
-                            };
-                            let tool_id_mount = tool_id.clone();
-                            let btn_cls = if tool.label == "Finish Sketch" {
-                                "tool-btn tool-finish-sketch"
-                            } else if tool.label == "Cancel" {
-                                "tool-btn tool-cancel-sketch"
-                            } else if active_tool == Some(tool.icon) {
-                                "tool-btn active"
-                            } else {
-                                "tool-btn"
-                            };
-                            let icon_px = if in_sketch { 13 } else { 17 };
-                            rsx! {
-                                button {
-                                    key: "{tool.label}",
-                                    id: "{tool_id}",
-                                    class: "{btn_cls}",
-                                    onmounted: move |evt| {
-                                        register_mounted_node(
-                                            mounted_nodes,
-                                            state,
-                                            tool_id_mount.clone(),
-                                            evt.data(),
-                                        );
-                                    },
-                                    onclick: move |_| {
-                                        let mut app = state.write();
-                                        if let Err(err) = app.dispatch_human_action(
-                                            &StudioAction::ToolInvoke {
-                                                label: tool.label.to_owned(),
-                                            },
-                                        ) {
-                                            app.toast = Some((true, format!("{err}")));
+                        if !in_sketch && tool.label == "Pattern" {
+                            PopoverSelect {
+                                key: "{tool.label}",
+                                id: "tool.pattern".to_owned(),
+                                label: "Pattern".to_owned(),
+                                options: vec![
+                                    SelectOption::new("Linear Pattern", "Linear Pattern")
+                                        .with_semantic_id("tool.linear-pattern"),
+                                    SelectOption::new("Circular Pattern", "Circular Pattern")
+                                        .with_semantic_id("tool.circular-pattern"),
+                                ],
+                                selected: String::new(),
+                                compact: true,
+                                preferred_width: Some(156.0),
+                                on_select: move |pattern_label: String| {
+                                    dispatch_toolbar_tool(state, bridge, pattern_label);
+                                },
+                            }
+                        } else {
+                            {
+                                let tool_id = if tool.label == "Cancel" && in_sketch {
+                                    "tool.cancel-sketch".to_owned()
+                                } else {
+                                    format!("tool.{}", ui_semantic_slug(tool.label))
+                                };
+                                let tool_id_mount = tool_id.clone();
+                                let btn_cls = if tool.label == "Finish Sketch" {
+                                    "tool-btn tool-finish-sketch"
+                                } else if tool.label == "Cancel" {
+                                    "tool-btn tool-cancel-sketch"
+                                } else if active_tool == Some(tool.icon) {
+                                    "tool-btn active"
+                                } else {
+                                    "tool-btn"
+                                };
+                                let icon_px = if in_sketch { 13 } else { 17 };
+                                rsx! {
+                                    button {
+                                        key: "{tool.label}",
+                                        id: "{tool_id}",
+                                        class: "{btn_cls}",
+                                        onmounted: move |evt| {
+                                            register_mounted_node(
+                                                mounted_nodes,
+                                                state,
+                                                tool_id_mount.clone(),
+                                                evt.data(),
+                                            );
+                                        },
+                                        onclick: move |_| {
+                                            let mut app = state.write();
+                                            if let Err(err) = app.dispatch_human_action(
+                                                &StudioAction::ToolInvoke {
+                                                    label: tool.label.to_owned(),
+                                                },
+                                            ) {
+                                                app.toast = Some((true, format!("{err}")));
+                                            }
+                                            sync_bridge(&bridge.read(), &app);
+                                        },
+                                        if tool.label == "Finish Sketch" {
+                                            span { class: "tool-glyph-ok", "✓" }
+                                        } else if tool.label == "Cancel" {
+                                            span { class: "tool-glyph-cancel", "×" }
+                                        } else {
+                                            CadIconSvg { icon: tool.icon, size: icon_px }
                                         }
-                                        sync_bridge(&bridge.read(), &app);
-                                    },
-                                    if tool.label == "Finish Sketch" {
-                                        span { class: "tool-glyph-ok", "✓" }
-                                    } else if tool.label == "Cancel" {
-                                        span { class: "tool-glyph-cancel", "×" }
-                                    } else {
-                                        CadIconSvg { icon: tool.icon, size: icon_px }
-                                    }
-                                    span { "{tool.label}" }
-                                    if tool.flyout {
-                                        span { class: "tool-caret", "▾" }
+                                        span { "{tool.label}" }
+                                        if tool.flyout {
+                                            span { class: "tool-caret", "▾" }
+                                        }
                                     }
                                 }
                             }

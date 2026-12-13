@@ -396,8 +396,12 @@
   flex-direction: row;
   align-items: center;
   gap: 4px;
-  height: 12px;
-  padding: 0 2px;
+  height: 20px;
+  padding: 0 4px;
+}
+
+.rollback-bar.is-tail {
+  opacity: 0.72;
 }
 
 .rollback-line {
@@ -407,11 +411,54 @@
   border-radius: 1px;
 }
 
-.rollback-tag {
+.rollback-tag,
+.rollback-step-btn {
   font-size: 1.25rem;
   font-weight: 500;
   color: var(--warning);
   text-transform: uppercase;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  padding: 0 3px;
+  cursor: pointer;
+}
+
+.rollback-step-btn:hover,
+.rollback-tag:hover {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-subtle);
+}
+
+.virtual-tree-row.suppressed {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+
+.virtual-tree-row.rolled-back {
+  opacity: 0.42;
+}
+
+.virtual-tree-row.is-parent-highlight {
+  background-color: rgba(56, 189, 248, 0.14);
+  box-shadow: inset 2px 0 0 #38bdf8;
+}
+
+.virtual-tree-row.is-child-highlight {
+  background-color: rgba(251, 191, 36, 0.14);
+  box-shadow: inset 2px 0 0 #fbbf24;
+}
+
+.tree-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  font-size: 1.35rem;
+  background-color: var(--bg-base);
+  color: var(--text-primary);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
 }
 
 .body-swatch {

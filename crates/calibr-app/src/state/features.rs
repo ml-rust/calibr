@@ -727,4 +727,428 @@ impl StudioState {
         self.toast = Some((false, format!("Added {label}")));
         Ok(fid)
     }
+
+    pub(super) fn resolve_top_planar_face_anchor(&self, bid: BodyId) -> Option<String> {
+        let eval = self.last_eval.as_ref()?;
+        let body = eval.bodies.get(&bid)?;
+        let mut best: Option<(f64, cadr::brep::FaceId)> = None;
+        for fid in body.solid.face_ids() {
+            if let Ok(sig) = body.solid.face_signature(fid)
+                && sig.kind == cadr::brep::SurfaceKind::Plane
+            {
+                let score = sig.centroid[2];
+                if best.is_none_or(|(b_z, _)| score > b_z) {
+                    best = Some((score, fid));
+                }
+            }
+        }
+        best.and_then(|(_, fid)| self.resolve_face_ptn_anchor(bid, fid))
+    }
+
+    /// Appends a parameterized `shell` feature using picked PTN face anchors when provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_shell_feature_on(
+        &mut self,
+        body_id: Option<BodyId>,
+        thickness_mm: f64,
+        open_face_anchors: &[String],
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = body_id.unwrap_or_else(|| self.active_body_id());
+        let label = format!("Shell {thickness_mm:.1}mm #{}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("thickness".to_string(), format!("{thickness_mm:.2} mm"));
+        if !open_face_anchors.is_empty() {
+            params.insert(
+                "faces".to_string(),
+                format!("[{}]", open_face_anchors.join(", ")),
+            );
+        } else if let Some(top_anchor) = self.resolve_top_planar_face_anchor(target_body) {
+            params.insert("faces".to_string(), top_anchor);
+        } else {
+            let (bmin, bmax) = self
+                .body_bounding_box(target_body)
+                .or_else(|| self.scene.bounding_box())
+                .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
+            let cx = 0.5 * (bmin[0] + bmax[0]);
+            let cy = 0.5 * (bmin[1] + bmax[1]);
+            let top_z = bmax[2];
+            params.insert(
+                "open_faces".to_string(),
+                format!("near:[{cx:.2} mm, {cy:.2} mm, {top_z:.2} mm]"),
+            );
+            params.insert("face_tol".to_string(), "1.0 mm".to_string());
+        }
+        let mut decl = FeatureDecl::new(fid, "shell", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a parameterized `draft` feature with optional pull vector and neutral PTN face anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if patching or B-Rep evaluation fails.
+    pub fn append_draft_feature_on(
+        &mut self,
+        body_id: Option<BodyId>,
+        angle_deg: f64,
+        pull_direction: [f64; 3],
+        neutral_face_anchor: Option<&str>,
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = body_id.unwrap_or_else(|| self.active_body_id());
+        let label = format!("Draft {angle_deg:.1}° #{}", fid.0);
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert("angle_deg".to_string(), format!("{angle_deg:.2}"));
+        params.insert(
+            "pull_direction".to_string(),
+            format!(
+                "[{:.4}, {:.4}, {:.4}]",
+                pull_direction[0], pull_direction[1], pull_direction[2]
+            ),
+        );
+        if let Some(anchor) = neutral_face_anchor.filter(|s| !s.trim().is_empty()) {
+            params.insert("neutral_face".to_string(), anchor.to_string());
+        }
+        let mut decl = FeatureDecl::new(fid, "draft", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a 1D or 2D `linear_pattern` feature with optional skip instances and source features.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_linear_pattern_feature_full(
+        &mut self,
+        body_id: Option<BodyId>,
+        count: usize,
+        spacing_mm: f64,
+        direction: [f64; 3],
+        direction2: Option<(usize, f64, [f64; 3])>,
+        skip_instances: &str,
+        source_features: &[u64],
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = body_id.unwrap_or_else(|| self.active_body_id());
+        let spacing = spacing_mm.max(0.1);
+        let inst_count = count.clamp(1, 64);
+        let label = format!("Linear Pattern {}", fid.0);
+        let mut deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        for &sf in source_features {
+            let sfid = FeatureId(sf);
+            if !deps.contains(&sfid) {
+                deps.push(sfid);
+            }
+        }
+        let mut params = BTreeMap::new();
+        params.insert(
+            "direction".to_string(),
+            format!(
+                "[{:.4}, {:.4}, {:.4}]",
+                direction[0], direction[1], direction[2]
+            ),
+        );
+        params.insert("count".to_string(), inst_count.to_string());
+        params.insert("spacing".to_string(), format!("{spacing:.2} mm"));
+        if let Some((c2, s2, d2)) = direction2 {
+            params.insert(
+                "direction2".to_string(),
+                format!("[{:.4}, {:.4}, {:.4}]", d2[0], d2[1], d2[2]),
+            );
+            params.insert("count2".to_string(), c2.clamp(1, 64).to_string());
+            params.insert("spacing2".to_string(), format!("{:.2} mm", s2.max(0.1)));
+        }
+        if !skip_instances.trim().is_empty() {
+            params.insert(
+                "skip_instances".to_string(),
+                format!("\"{}\"", skip_instances.trim().replace('"', "")),
+            );
+        }
+        if !source_features.is_empty() {
+            let list: Vec<String> = source_features.iter().map(u64::to_string).collect();
+            params.insert(
+                "source_features".to_string(),
+                format!("\"{}\"", list.join(",")),
+            );
+        }
+        let mut decl = FeatureDecl::new(fid, "linear_pattern", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `circular_pattern` feature around an axis with optional skip instances.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_circular_pattern_feature_with(
+        &mut self,
+        body_id: Option<BodyId>,
+        count: usize,
+        total_angle_deg: f64,
+        step_angle_deg: Option<f64>,
+        axis_origin: [f64; 3],
+        axis_dir: [f64; 3],
+        skip_instances: &str,
+        source_features: &[u64],
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = body_id.unwrap_or_else(|| self.active_body_id());
+        let inst_count = count.clamp(2, 64);
+        let label = format!("Circular Pattern {}", fid.0);
+        let mut deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        for &sf in source_features {
+            let sfid = FeatureId(sf);
+            if !deps.contains(&sfid) {
+                deps.push(sfid);
+            }
+        }
+        let mut params = BTreeMap::new();
+        params.insert(
+            "axis_origin".to_string(),
+            format!(
+                "[{:.4} mm, {:.4} mm, {:.4} mm]",
+                axis_origin[0], axis_origin[1], axis_origin[2]
+            ),
+        );
+        params.insert(
+            "axis_dir".to_string(),
+            format!(
+                "[{:.4}, {:.4}, {:.4}]",
+                axis_dir[0], axis_dir[1], axis_dir[2]
+            ),
+        );
+        params.insert("count".to_string(), inst_count.to_string());
+        params.insert("angle".to_string(), format!("{total_angle_deg:.2} deg"));
+        if let Some(step_deg) = step_angle_deg {
+            params.insert("step_angle".to_string(), format!("{step_deg:.6} deg"));
+        }
+        if !skip_instances.trim().is_empty() {
+            params.insert(
+                "skip_instances".to_string(),
+                format!("\"{}\"", skip_instances.trim().replace('"', "")),
+            );
+        }
+        if !source_features.is_empty() {
+            let list: Vec<String> = source_features.iter().map(u64::to_string).collect();
+            params.insert(
+                "source_features".to_string(),
+                format!("\"{}\"", list.join(",")),
+            );
+        }
+        let mut decl = FeatureDecl::new(fid, "circular_pattern", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends a `mirror` feature across an explicit plane or datum plane selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    pub fn append_mirror_feature_with(
+        &mut self,
+        body_id: Option<BodyId>,
+        plane_override: Option<([f64; 3], [f64; 3])>,
+        fallback_plane: &str,
+        keep_original: bool,
+        merge: bool,
+        source_features: &[u64],
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = body_id.unwrap_or_else(|| self.active_body_id());
+        let label = format!("Mirror {}", fid.0);
+        let mut deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        for &sf in source_features {
+            let sfid = FeatureId(sf);
+            if !deps.contains(&sfid) {
+                deps.push(sfid);
+            }
+        }
+        let mut params = BTreeMap::new();
+        if let Some((orig, norm)) = plane_override {
+            params.insert(
+                "plane_origin".to_string(),
+                format!("[{:.4} mm, {:.4} mm, {:.4} mm]", orig[0], orig[1], orig[2]),
+            );
+            params.insert(
+                "plane_normal".to_string(),
+                format!("[{:.4}, {:.4}, {:.4}]", norm[0], norm[1], norm[2]),
+            );
+        } else {
+            let norm_plane = match fallback_plane.trim().to_ascii_lowercase().as_str() {
+                "xy" => "xy",
+                "xz" => "xz",
+                _ => "yz",
+            };
+            params.insert("plane".to_string(), norm_plane.to_string());
+        }
+        params.insert("keep_original".to_string(), keep_original.to_string());
+        params.insert("merge".to_string(), merge.to_string());
+        if !source_features.is_empty() {
+            let list: Vec<String> = source_features.iter().map(u64::to_string).collect();
+            params.insert(
+                "source_features".to_string(),
+                format!("\"{}\"", list.join(",")),
+            );
+        }
+        let mut decl = FeatureDecl::new(fid, "mirror", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
+
+    /// Appends an ISO Metric / ANSI Unified standard or custom `hole` feature on `on_face`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the CST patch or evaluation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_standard_hole_feature(
+        &mut self,
+        body_id: Option<BodyId>,
+        face_anchor: Option<&str>,
+        point_mm: Option<[f64; 3]>,
+        standard: &str,
+        hole_kind: &str,
+        size: &str,
+        fit: &str,
+        diameter_mm: f64,
+        depth_mm: Option<f64>,
+    ) -> Result<FeatureId, AppError> {
+        let fid = self.next_feature_id();
+        let target_body = body_id.unwrap_or_else(|| self.active_body_id());
+        let deps: Vec<FeatureId> = self
+            .latest_feature_id_for_body(target_body)
+            .into_iter()
+            .collect();
+        let use_standard = !standard.trim().is_empty()
+            && !standard.eq_ignore_ascii_case("custom")
+            && !standard.eq_ignore_ascii_case("none");
+        let label = if use_standard {
+            format!("Hole {} {} #{}", size.trim(), hole_kind.trim(), fid.0)
+        } else {
+            format!("Hole Ø{diameter_mm:.1}mm #{}", fid.0)
+        };
+        let mut params = BTreeMap::new();
+        if let Some(anchor) = face_anchor
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| self.resolve_top_planar_face_anchor(target_body))
+        {
+            params.insert("on_face".to_string(), format!("\"{anchor}\""));
+            if let Some(pt) = point_mm {
+                params.insert(
+                    "entry_point".to_string(),
+                    format!("[{:.3} mm, {:.3} mm, {:.3} mm]", pt[0], pt[1], pt[2]),
+                );
+            }
+        } else {
+            let (bmin, bmax) = self
+                .body_bounding_box(target_body)
+                .or_else(|| self.scene.bounding_box())
+                .unwrap_or(([0.0, 0.0, 0.0], [40.0, 40.0, 20.0]));
+            let pt = point_mm.unwrap_or([
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                bmax[2],
+            ]);
+            params.insert(
+                "entry_point".to_string(),
+                format!("[{:.3} mm, {:.3} mm, {:.3} mm]", pt[0], pt[1], pt[2]),
+            );
+            params.insert("direction".to_string(), "[0, 0, -1]".to_string());
+        }
+        if use_standard {
+            params.insert("standard".to_string(), format!("\"{}\"", standard.trim()));
+            params.insert("size".to_string(), format!("\"{}\"", size.trim()));
+            params.insert("kind".to_string(), format!("\"{}\"", hole_kind.trim()));
+            params.insert("fit".to_string(), format!("\"{}\"", fit.trim()));
+        } else {
+            params.insert(
+                "diameter".to_string(),
+                format!("{:.3} mm", diameter_mm.max(0.2)),
+            );
+        }
+        if let Some(d) = depth_mm {
+            params.insert("depth".to_string(), format!("{:.3} mm", d.max(0.2)));
+        } else {
+            params.insert("depth".to_string(), "through".to_string());
+        }
+        let mut decl = FeatureDecl::new(fid, "hole", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Add {label}"))?;
+        self.toast = Some((false, format!("Added {label}")));
+        Ok(fid)
+    }
 }

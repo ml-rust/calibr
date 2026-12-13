@@ -358,6 +358,31 @@ impl FeatureBuilderKind {
     }
 }
 
+/// Active Class B B-Rep selection collector in `FeatureBuilder` or `ToolSetup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PartCollectorTarget {
+    /// Target planar face (`UpToFace`, `OffsetFromSurface`, `Hole` entry face, `Draft` neutral face).
+    BuilderFace,
+    /// Multi-face open collector (`Shell` open faces).
+    BuilderFaces,
+    /// Target B-Rep vertex or 3D entry point (`UpToVertex`, `Hole` entry point).
+    BuilderPoint,
+    /// Target B-Rep edge(s) (`Fillet`, `Chamfer`).
+    BuilderEdges,
+    /// Reference edge/cylinder axis in `FeatureBuilder` (`Revolve` axis, `Draft` pull direction).
+    BuilderAxis,
+    /// Target B-Rep body (`Extrude`/`Cut` merge target, `ToolSetup` source/target body).
+    TargetBody,
+    /// Primary linear direction or rotation axis picked from a B-Rep edge or cylindrical face.
+    ToolAxis,
+    /// Secondary linear direction picked from a B-Rep edge or planar face normal.
+    ToolAxis2,
+    /// Symmetry plane picked from a planar B-Rep face (`Mirror`).
+    ToolPlane,
+    /// Entry face collector in `ToolSetupKind::Hole`.
+    ToolFace,
+}
+
 /// Interactive right-inspector state for configuring and applying a new 3D parametric feature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureBuilderState {
@@ -369,7 +394,7 @@ pub struct FeatureBuilderState {
     pub secondary_value: String,
     /// Optional tertiary numeric/expression input text (starter length or revolve height).
     pub tertiary_value: String,
-    /// Symmetric toggle for `Extrude`/`Cut` or through-all toggle for `Hole`.
+    /// Symmetric toggle for `Extrude`/`Cut`/`Revolve` or through-all toggle for `Hole`.
     pub symmetric: bool,
     /// Boolean merge toggle for `Extrude` when an existing solid body is present.
     pub merge: bool,
@@ -377,6 +402,54 @@ pub struct FeatureBuilderState {
     pub edge_mode: String,
     /// Live target summary displayed inside the Feature Builder card.
     pub target_summary: String,
+    /// Explicit target body ID chosen via Body collector (`None` uses active body).
+    pub target_body_id: Option<u64>,
+    /// Termination end condition (`"Blind"`, `"Through All"`, `"Up to Next"`, `"Up to Face"`, `"Up to Vertex"`, `"Offset from Surface"`).
+    pub end_condition: String,
+    /// Picked B-Rep face anchor or `near:[...]` selector for `UpToFace`, `OffsetFromSurface`, `Hole`, or `Draft` neutral face.
+    pub target_face_anchor: Option<String>,
+    /// Human-readable label for `target_face_anchor`.
+    pub target_face_label: String,
+    /// Multi-face collector entries `(selector_str, display_label)` for `Shell` open faces and `Draft` target faces.
+    pub target_faces: Vec<(String, String)>,
+    /// Picked B-Rep vertex or 3D point `[x, y, z]` in mm for `UpToVertex` or `Hole` entry point.
+    pub target_vertex_point: Option<[f64; 3]>,
+    /// Human-readable label for `target_vertex_point`.
+    pub target_vertex_label: String,
+    /// Multi-edge collector entries `(anchor_str, display_label)` for `Fillet`/`Chamfer`.
+    pub target_edges: Vec<(String, String)>,
+    /// Picked B-Rep edge/cylinder axis `(origin_mm, dir, label)` for `Extrude`/`Revolve`/`Draft` direction.
+    pub axis_ref: Option<([f64; 3], [f64; 3], String)>,
+    /// `UnitExprInput` text for `OffsetFromSurface` offset in mm.
+    pub offset_from_surface_mm: String,
+    /// `UnitExprInput` text for `Extrude`/`Cut` draft taper angle in deg.
+    pub draft_angle_deg: String,
+    /// Thin-wall feature toggle for `Extrude`/`Cut`/`Revolve`.
+    pub thin_feature: bool,
+    /// `UnitExprInput` text for thin-wall thickness in mm.
+    pub thin_wall_mm: String,
+    /// Direction 2 extrusion toggle for `Extrude`/`Cut`.
+    pub direction2_enabled: bool,
+    /// Direction 2 extrusion depth expression in mm.
+    pub direction2_distance: String,
+    /// Tangent-chain propagation toggle for `Fillet`/`Chamfer`.
+    pub tangent_chain: bool,
+    /// Chamfer sizing mode (`"Two Distances"` or `"Distance & Angle"`).
+    pub chamfer_mode: String,
+    /// Chamfer bevel angle in degrees for `"Distance & Angle"` mode.
+    pub chamfer_angle_deg: String,
+    /// Variable-radius linear law toggle for `Fillet`.
+    pub variable_radius_enabled: bool,
+    /// End radius expression in mm for variable-radius `Fillet`.
+    pub variable_radius_end: String,
+    /// Hole Wizard standard (`"Custom"`, `"ISO Metric"`, `"ANSI Unified"`).
+    pub hole_standard: String,
+    /// Hole Wizard type (`"Simple"`, `"Clearance"`, `"Tapped"`, `"Counterbore"`, `"Countersink"`).
+    pub hole_kind: String,
+    /// Hole Wizard fastener size (`"M6"`, `"1/4-20"`, etc.).
+    pub hole_size: String,
+    /// Hole Wizard clearance fit (`"Close"`, `"Normal"`, `"Loose"`).
+    pub hole_fit: String,
 }
 
 /// Contextual right inspector panel state (`Hidden` and `ExportModal` consume `0 px` dock width).
@@ -748,6 +821,8 @@ pub(crate) struct DocumentSessionSnapshot {
     pub(crate) sim_setup: SimSetupState,
     pub(crate) material_library_modal: super::MaterialLibraryModalState,
     pub(crate) active_sim_collector: Option<SimCollectorTarget>,
+    pub(crate) active_part_collector: Option<PartCollectorTarget>,
+    pub(crate) collapsed_features: BTreeSet<u64>,
     pub(crate) pending_sketch_plane_pick: bool,
     pub(crate) sketch_plane_offset_mm: f64,
     pub(crate) open_popover_id: Option<String>,

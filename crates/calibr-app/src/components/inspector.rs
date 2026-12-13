@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 
+use calibr::features::{HoleStandardSystem, standard_sizes};
 use calibr::model::{Dimension, Unit};
 use calibr::sim::{BearingProfile, ElementOrder, TorqueCoupling};
 use calibr::view::FeaPlotMode;
@@ -20,9 +21,9 @@ use crate::components::render_studio_panel::RenderStudioPanel;
 use crate::components::root::{LiveMountedNodes, register_mounted_node};
 use crate::components::widgets::{NumericSlider, PopoverSelect, SelectOption, UnitExprInput};
 use crate::state::{
-    FeatureBuilderKind, InspectorPanel, SimCollectorTarget, SimLoadDirection, SimLoadItem,
-    SimLoadKind, SimStudyKind, SimSupportItem, SimSupportKind, SimTargetRegion, StudioState,
-    ToolSetupKind, explode_axis_from_label, explode_axis_label,
+    FeatureBuilderKind, InspectorPanel, PartCollectorTarget, SimCollectorTarget, SimLoadDirection,
+    SimLoadItem, SimLoadKind, SimStudyKind, SimSupportItem, SimSupportKind, SimTargetRegion,
+    StudioState, ToolSetupKind, explode_axis_from_label, explode_axis_label,
 };
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
 
@@ -36,6 +37,7 @@ pub fn Inspector() -> Element {
         panel,
         sim_setup,
         active_sim_collector,
+        active_part_collector,
         pull_direction,
         min_draft_deg,
         explode_steps,
@@ -57,6 +59,7 @@ pub fn Inspector() -> Element {
             app.inspector.clone(),
             app.sim_setup.clone(),
             app.active_sim_collector,
+            app.active_part_collector,
             app.scene.pull_direction,
             app.scene.min_draft_deg,
             app.explode_steps.clone(),
@@ -232,14 +235,31 @@ pub fn Inspector() -> Element {
                         let show_revolve_dims = fb.kind == FeatureBuilderKind::Revolve
                             && !fb.target_summary.contains("Active sketch");
                         let show_hole_depth = fb.kind == FeatureBuilderKind::Hole && !fb.symmetric;
-                        let show_chamfer_d2 = fb.kind == FeatureBuilderKind::Chamfer;
+                        let is_extrude_cut = matches!(
+                            fb.kind,
+                            FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut
+                        );
+                        let is_hole_custom = fb.kind == FeatureBuilderKind::Hole
+                            && fb.hole_standard.eq_ignore_ascii_case("Custom");
+                        let is_hole_standard =
+                            fb.kind == FeatureBuilderKind::Hole && !is_hole_custom;
+                        let show_primary = fb.kind != FeatureBuilderKind::Hole
+                            || is_hole_custom;
+                        let show_extrude_blind = !is_extrude_cut
+                            || fb.end_condition.eq_ignore_ascii_case("Blind");
+                        let show_chamfer_d2 = fb.kind == FeatureBuilderKind::Chamfer
+                            && fb.chamfer_mode.eq_ignore_ascii_case("Two Distances");
+                        let show_chamfer_angle = fb.kind == FeatureBuilderKind::Chamfer
+                            && fb.chamfer_mode.eq_ignore_ascii_case("Distance & Angle");
                         let show_edge_modes = matches!(
                             fb.kind,
                             FeatureBuilderKind::Fillet | FeatureBuilderKind::Chamfer
                         );
                         let show_symmetric = matches!(
                             fb.kind,
-                            FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut
+                            FeatureBuilderKind::Extrude
+                                | FeatureBuilderKind::Cut
+                                | FeatureBuilderKind::Revolve
                         );
                         let show_merge = fb.kind == FeatureBuilderKind::Extrude;
                         let show_through_all = fb.kind == FeatureBuilderKind::Hole;
@@ -260,26 +280,246 @@ pub fn Inspector() -> Element {
                         };
                         let tertiary_label = if show_blank_dims { "Length" } else { "Height" };
 
+                        let body_chip_label = fb
+                            .target_body_id
+                            .map_or_else(String::new, |id| format!("Body #{id}"));
+                        let face_chip_label = if fb.target_face_anchor.is_some() {
+                            if fb.target_face_label.is_empty() {
+                                "Picked Face".to_string()
+                            } else {
+                                fb.target_face_label.clone()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let vertex_chip_label = if fb.target_vertex_point.is_some() {
+                            fb.target_vertex_label.clone()
+                        } else {
+                            String::new()
+                        };
+                        let axis_chip_label = fb
+                            .axis_ref
+                            .as_ref()
+                            .map(|(_, _, l)| l.clone())
+                            .unwrap_or_default();
+
+                        let end_cond_opts = vec![
+                            plain_opt("Blind"),
+                            plain_opt("Through All"),
+                            plain_opt("Up to Next"),
+                            plain_opt("Up to Face"),
+                            plain_opt("Up to Vertex"),
+                            plain_opt("Offset from Surface"),
+                        ];
+                        let chamfer_mode_opts = vec![
+                            plain_opt("Two Distances"),
+                            plain_opt("Distance & Angle"),
+                        ];
+                        let hole_std_opts = hole_standard_select_options();
+                        let hole_kind_opts = vec![
+                            plain_opt("Clearance"),
+                            plain_opt("Tapped"),
+                            plain_opt("Counterbore"),
+                            plain_opt("Countersink"),
+                        ];
+                        let hole_fit_opts = vec![
+                            plain_opt("Close"),
+                            plain_opt("Normal"),
+                            plain_opt("Loose"),
+                        ];
+                        let hole_size_opts = hole_size_select_options(&fb.hole_standard);
+
                         rsx! {
                             div { class: "inspector-card",
                                 div {
                                     class: "inspector-target-summary",
                                     "{fb.target_summary}"
                                 }
-                                UnitExprInput {
-                                    id: Some("feature.primary".to_owned()),
-                                    label: primary_label.to_owned(),
-                                    value: strip_matching_unit_suffix(&fb.primary_value, primary_unit),
-                                    unit: primary_unit.to_owned(),
-                                    on_input: move |next_val: String| {
-                                        let mut app = state.write();
-                                        if let InspectorPanel::FeatureBuilder(b) = &mut app.inspector {
-                                            b.primary_value = next_val;
+                                if !scene_bodies.is_empty() {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "feature.collector.body",
+                                        "Target Body",
+                                        PartCollectorTarget::TargetBody,
+                                        active_part_collector,
+                                        &body_chip_label,
+                                        "Active Body (click to pick)...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                                                b.target_body_id = None;
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if is_extrude_cut {
+                                    PopoverSelect {
+                                        id: "feature.end_condition".to_owned(),
+                                        label: "End Condition".to_owned(),
+                                        options: end_cond_opts,
+                                        selected: fb.end_condition.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_cond: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                b.end_condition = next_cond;
+                                            }
+                                        },
+                                    }
+                                    if fb.end_condition.eq_ignore_ascii_case("Up to Face")
+                                        || fb.end_condition.eq_ignore_ascii_case("Offset from Surface")
+                                    {
+                                        {render_single_part_collector(
+                                            state,
+                                            mounted_nodes,
+                                            "feature.collector.face",
+                                            "Target Face",
+                                            PartCollectorTarget::BuilderFace,
+                                            active_part_collector,
+                                            &face_chip_label,
+                                            "Click 3D face in viewport...",
+                                            Callback::new(move |_| {
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                                                    b.target_face_anchor = None;
+                                                    b.target_face_label.clear();
+                                                }
+                                            }),
+                                        )}
+                                    }
+                                    if fb.end_condition.eq_ignore_ascii_case("Offset from Surface") {
+                                        UnitExprInput {
+                                            id: Some("feature.offset_from_surface".to_owned()),
+                                            label: "Surface Offset".to_owned(),
+                                            value: strip_matching_unit_suffix(&fb.offset_from_surface_mm, "mm"),
+                                            unit: "mm".to_owned(),
+                                            on_input: move |next_val: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                    b.offset_from_surface_mm = next_val;
+                                                }
+                                            },
                                         }
-                                    },
+                                    }
+                                    if fb.end_condition.eq_ignore_ascii_case("Up to Vertex") {
+                                        {render_single_part_collector(
+                                            state,
+                                            mounted_nodes,
+                                            "feature.collector.vertex",
+                                            "Target Vertex",
+                                            PartCollectorTarget::BuilderPoint,
+                                            active_part_collector,
+                                            &vertex_chip_label,
+                                            "Click 3D vertex in viewport...",
+                                            Callback::new(move |_| {
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                                                    b.target_vertex_point = None;
+                                                    b.target_vertex_label.clear();
+                                                }
+                                            }),
+                                        )}
+                                    }
+                                }
+                                if fb.kind == FeatureBuilderKind::Hole {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "feature.collector.face",
+                                        "Entry Face",
+                                        PartCollectorTarget::BuilderFace,
+                                        active_part_collector,
+                                        &face_chip_label,
+                                        "Click face (or top face)...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                                                b.target_face_anchor = None;
+                                                b.target_face_label.clear();
+                                            }
+                                        }),
+                                    )}
+                                    PopoverSelect {
+                                        id: "feature.hole_standard".to_owned(),
+                                        label: "Hole Standard".to_owned(),
+                                        options: hole_std_opts,
+                                        selected: fb.hole_standard.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_std: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                b.hole_standard = next_std.clone();
+                                                if next_std.eq_ignore_ascii_case("ISO Metric") {
+                                                    b.hole_size = "M6".to_string();
+                                                } else if next_std.eq_ignore_ascii_case("ANSI Unified") {
+                                                    b.hole_size = "1/4-20".to_string();
+                                                }
+                                            }
+                                        },
+                                    }
+                                    if is_hole_standard {
+                                        PopoverSelect {
+                                            id: "feature.hole_kind".to_owned(),
+                                            label: "Hole Type".to_owned(),
+                                            options: hole_kind_opts,
+                                            selected: fb.hole_kind.clone(),
+                                            compact: true,
+                                            preferred_width: Some(220.0),
+                                            on_select: move |next_kind: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                    b.hole_kind = next_kind;
+                                                }
+                                            },
+                                        }
+                                        PopoverSelect {
+                                            id: "feature.hole_size".to_owned(),
+                                            label: "Fastener Size".to_owned(),
+                                            options: hole_size_opts,
+                                            selected: fb.hole_size.clone(),
+                                            compact: true,
+                                            preferred_width: Some(220.0),
+                                            on_select: move |next_sz: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                    b.hole_size = next_sz;
+                                                }
+                                            },
+                                        }
+                                        if fb.hole_kind.eq_ignore_ascii_case("Clearance") {
+                                            PopoverSelect {
+                                                id: "feature.hole_fit".to_owned(),
+                                                label: "Clearance Fit".to_owned(),
+                                                options: hole_fit_opts,
+                                                selected: fb.hole_fit.clone(),
+                                                compact: true,
+                                                preferred_width: Some(220.0),
+                                                on_select: move |next_fit: String| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                        b.hole_fit = next_fit;
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                                if show_primary && show_extrude_blind {
+                                    UnitExprInput {
+                                        id: Some("feature.primary".to_owned()),
+                                        label: primary_label.to_owned(),
+                                        value: strip_matching_unit_suffix(&fb.primary_value, primary_unit),
+                                        unit: primary_unit.to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(b) = &mut app.inspector {
+                                                b.primary_value = next_val;
+                                            }
+                                        },
+                                    }
                                 }
                                 if show_blank_dims || show_revolve_dims || show_hole_depth || show_chamfer_d2 {
                                     UnitExprInput {
+                                        id: Some("feature.secondary".to_owned()),
                                         label: secondary_label.to_owned(),
                                         value: strip_matching_unit_suffix(&fb.secondary_value, "mm"),
                                         unit: "mm".to_owned(),
@@ -308,7 +548,130 @@ pub fn Inspector() -> Element {
                                         },
                                     }
                                 }
-                                if show_symmetric || show_merge {
+                                if fb.kind == FeatureBuilderKind::Chamfer {
+                                    PopoverSelect {
+                                        id: "feature.chamfer_mode".to_owned(),
+                                        label: "Chamfer Mode".to_owned(),
+                                        options: chamfer_mode_opts,
+                                        selected: fb.chamfer_mode.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_mode: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                b.chamfer_mode = next_mode;
+                                            }
+                                        },
+                                    }
+                                    if show_chamfer_angle {
+                                        UnitExprInput {
+                                            id: Some("feature.chamfer_angle".to_owned()),
+                                            label: "Bevel Angle".to_owned(),
+                                            value: strip_matching_unit_suffix(&fb.chamfer_angle_deg, "deg"),
+                                            unit: "deg".to_owned(),
+                                            on_input: move |next_val: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                    b.chamfer_angle_deg = next_val;
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if is_extrude_cut {
+                                    UnitExprInput {
+                                        id: Some("feature.draft_angle".to_owned()),
+                                        label: "Draft Angle".to_owned(),
+                                        value: strip_matching_unit_suffix(&fb.draft_angle_deg, "deg"),
+                                        unit: "deg".to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                b.draft_angle_deg = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if fb.kind == FeatureBuilderKind::Revolve
+                                    || fb.kind == FeatureBuilderKind::Draft
+                                {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "feature.collector.axis",
+                                        if fb.kind == FeatureBuilderKind::Draft {
+                                            "Pull Direction"
+                                        } else {
+                                            "Revolve Axis"
+                                        },
+                                        PartCollectorTarget::BuilderAxis,
+                                        active_part_collector,
+                                        &axis_chip_label,
+                                        "Click edge or cylinder...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                                                b.axis_ref = None;
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if fb.kind == FeatureBuilderKind::Draft {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "feature.collector.face",
+                                        "Neutral Plane",
+                                        PartCollectorTarget::BuilderFace,
+                                        active_part_collector,
+                                        &face_chip_label,
+                                        "Click neutral planar face...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector {
+                                                b.target_face_anchor = None;
+                                                b.target_face_label.clear();
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if fb.kind == FeatureBuilderKind::Shell {
+                                    {render_multi_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "feature.collector.faces",
+                                        "Open Faces",
+                                        PartCollectorTarget::BuilderFaces,
+                                        active_part_collector,
+                                        &fb.target_faces,
+                                        "Click faces to open...",
+                                        Callback::new(move |idx: usize| {
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector
+                                                && idx < b.target_faces.len()
+                                            {
+                                                b.target_faces.remove(idx);
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if show_edge_modes {
+                                    {render_multi_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "feature.collector.edges",
+                                        "Target Edges",
+                                        PartCollectorTarget::BuilderEdges,
+                                        active_part_collector,
+                                        &fb.target_edges,
+                                        "Click B-Rep edges in viewport...",
+                                        Callback::new(move |idx: usize| {
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = state.write().inspector
+                                                && idx < b.target_edges.len()
+                                            {
+                                                b.target_edges.remove(idx);
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if show_symmetric || show_merge || is_extrude_cut || fb.kind == FeatureBuilderKind::Revolve {
                                     div { class: "checkbox-group",
                                         if show_symmetric {
                                             button {
@@ -366,11 +729,76 @@ pub fn Inspector() -> Element {
                                                 span { class: "checkbox-label", "Merge with Body" }
                                             }
                                         }
+                                        if is_extrude_cut {
+                                            button {
+                                                id: "feature.direction2",
+                                                class: "checkbox-row",
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                        b.direction2_enabled = !b.direction2_enabled;
+                                                    }
+                                                },
+                                                span {
+                                                    class: if fb.direction2_enabled { "checkbox-box checked" } else { "checkbox-box" },
+                                                    if fb.direction2_enabled { "✓" }
+                                                }
+                                                span { class: "checkbox-label", "Direction 2" }
+                                            }
+                                        }
+                                        if is_extrude_cut || fb.kind == FeatureBuilderKind::Revolve {
+                                            button {
+                                                id: "feature.thin_feature",
+                                                class: "checkbox-row",
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                        b.thin_feature = !b.thin_feature;
+                                                    }
+                                                },
+                                                span {
+                                                    class: if fb.thin_feature { "checkbox-box checked" } else { "checkbox-box" },
+                                                    if fb.thin_feature { "✓" }
+                                                }
+                                                span { class: "checkbox-label", "Thin Feature" }
+                                            }
+                                        }
+                                    }
+                                }
+                                if is_extrude_cut && fb.direction2_enabled {
+                                    UnitExprInput {
+                                        id: Some("feature.direction2_distance".to_owned()),
+                                        label: "Dir 2 Depth".to_owned(),
+                                        value: strip_matching_unit_suffix(&fb.direction2_distance, "mm"),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                b.direction2_distance = next_val;
+                                            }
+                                        },
+                                    }
+                                }
+                                if (is_extrude_cut || fb.kind == FeatureBuilderKind::Revolve)
+                                    && fb.thin_feature
+                                {
+                                    UnitExprInput {
+                                        id: Some("feature.thin_wall".to_owned()),
+                                        label: "Wall Thickness".to_owned(),
+                                        value: strip_matching_unit_suffix(&fb.thin_wall_mm, "mm"),
+                                        unit: "mm".to_owned(),
+                                        on_input: move |next_val: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                b.thin_wall_mm = next_val;
+                                            }
+                                        },
                                     }
                                 }
                                 if show_through_all {
                                     div { class: "checkbox-group",
                                         button {
+                                            id: "feature.through_all",
                                             class: "checkbox-row",
                                             onclick: move |_| {
                                                 let mut app = state.write();
@@ -389,6 +817,54 @@ pub fn Inspector() -> Element {
                                     }
                                 }
                                 if show_edge_modes {
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "feature.tangent_chain",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                    b.tangent_chain = !b.tangent_chain;
+                                                }
+                                            },
+                                            span {
+                                                class: if fb.tangent_chain { "checkbox-box checked" } else { "checkbox-box" },
+                                                if fb.tangent_chain { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Tangent Chain" }
+                                        }
+                                        if fb.kind == FeatureBuilderKind::Fillet {
+                                            button {
+                                                id: "feature.variable_radius",
+                                                class: "checkbox-row",
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                        b.variable_radius_enabled = !b.variable_radius_enabled;
+                                                    }
+                                                },
+                                                span {
+                                                    class: if fb.variable_radius_enabled { "checkbox-box checked" } else { "checkbox-box" },
+                                                    if fb.variable_radius_enabled { "✓" }
+                                                }
+                                                span { class: "checkbox-label", "Variable Radius" }
+                                            }
+                                        }
+                                    }
+                                    if fb.kind == FeatureBuilderKind::Fillet && fb.variable_radius_enabled {
+                                        UnitExprInput {
+                                            id: Some("feature.variable_radius_end".to_owned()),
+                                            label: "End Radius".to_owned(),
+                                            value: strip_matching_unit_suffix(&fb.variable_radius_end, "mm"),
+                                            unit: "mm".to_owned(),
+                                            on_input: move |next_val: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::FeatureBuilder(ref mut b) = app.inspector {
+                                                    b.variable_radius_end = next_val;
+                                                }
+                                            },
+                                        }
+                                    }
                                     div { class: "segmented-control",
                                         for (mode_key, mode_label) in [
                                             ("sharp", "Sharp Edges"),
@@ -2855,8 +3331,13 @@ pub fn Inspector() -> Element {
                         }
                     },
                     InspectorPanel::ToolSetup(ts) => {
+                        let is_tool_hole_custom = ts.kind == ToolSetupKind::Hole
+                            && ts.hole_standard.eq_ignore_ascii_case("Custom");
                         let primary_spec: Option<(&str, &str)> = match ts.kind {
-                            ToolSetupKind::LinearPattern => Some(("Count", "")),
+                            ToolSetupKind::LinearPattern | ToolSetupKind::CircularPattern => {
+                                Some(("Count", ""))
+                            }
+                            ToolSetupKind::Hole if is_tool_hole_custom => Some(("Diameter", "mm")),
                             ToolSetupKind::AddBox | ToolSetupKind::SheetBaseFlange => {
                                 Some(("Width", "mm"))
                             }
@@ -2879,6 +3360,14 @@ pub fn Inspector() -> Element {
                         };
                         let secondary_spec: Option<(&str, &str)> = match ts.kind {
                             ToolSetupKind::LinearPattern => Some(("Spacing", "mm")),
+                            ToolSetupKind::CircularPattern => {
+                                if ts.equal_spacing {
+                                    Some(("Total Angle", "deg"))
+                                } else {
+                                    Some(("Step Angle", "deg"))
+                                }
+                            }
+                            ToolSetupKind::Hole => Some(("Depth", "mm")),
                             ToolSetupKind::AddBox | ToolSetupKind::SheetBaseFlange => {
                                 Some(("Depth", "mm"))
                             }
@@ -2894,9 +3383,9 @@ pub fn Inspector() -> Element {
                             _ => None,
                         };
                         let axis_options: &[&str] = match ts.kind {
-                            ToolSetupKind::LinearPattern | ToolSetupKind::MeshPlaneCut => {
-                                &["X", "Y", "Z"]
-                            }
+                            ToolSetupKind::LinearPattern
+                            | ToolSetupKind::CircularPattern
+                            | ToolSetupKind::MeshPlaneCut => &["X", "Y", "Z"],
                             ToolSetupKind::Mirror => &["YZ", "XZ", "XY"],
                             _ => &[],
                         };
@@ -2921,6 +3410,40 @@ pub fn Inspector() -> Element {
                         };
                         let current_axis = ts.axis.clone();
                         let current_mode = ts.mode.clone();
+                        let is_part_tool = matches!(
+                            ts.kind,
+                            ToolSetupKind::LinearPattern
+                                | ToolSetupKind::CircularPattern
+                                | ToolSetupKind::Mirror
+                                | ToolSetupKind::Hole
+                        );
+                        let ts_body_chip = ts
+                            .source_body_id
+                            .map_or_else(String::new, |id| format!("Body #{id}"));
+                        let ts_axis_chip = ts
+                            .axis_ref
+                            .as_ref()
+                            .map(|(_, _, l)| l.clone())
+                            .unwrap_or_default();
+                        let ts_axis2_chip = ts
+                            .axis2_ref
+                            .as_ref()
+                            .map(|(_, _, l)| l.clone())
+                            .unwrap_or_default();
+                        let ts_plane_chip = ts
+                            .plane_ref
+                            .as_ref()
+                            .map(|(_, _, l)| l.clone())
+                            .unwrap_or_default();
+                        let ts_face_chip = if ts.face_anchor.is_some() {
+                            if ts.face_label.is_empty() {
+                                "Picked Face".to_string()
+                            } else {
+                                ts.face_label.clone()
+                            }
+                        } else {
+                            String::new()
+                        };
 
                         rsx! {
                             div { class: "inspector-card",
@@ -2931,10 +3454,159 @@ pub fn Inspector() -> Element {
                                 if primary_spec.is_none()
                                     && axis_options.is_empty()
                                     && mode_options.is_empty()
+                                    && !is_part_tool
                                 {
                                     div { class: "readout-row",
                                         span { class: "readout-label", "Action" }
                                         span { class: "readout-value", "{ts.kind.title()}" }
+                                    }
+                                }
+                                if is_part_tool && !scene_bodies.is_empty() {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.body",
+                                        "Target Body",
+                                        PartCollectorTarget::TargetBody,
+                                        active_part_collector,
+                                        &ts_body_chip,
+                                        "Active Body (click to pick)...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                setup.source_body_id = None;
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if matches!(ts.kind, ToolSetupKind::LinearPattern | ToolSetupKind::CircularPattern) {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.axis",
+                                        if ts.kind == ToolSetupKind::CircularPattern {
+                                            "Rotation Axis"
+                                        } else {
+                                            "Direction 1 Ref"
+                                        },
+                                        PartCollectorTarget::ToolAxis,
+                                        active_part_collector,
+                                        &ts_axis_chip,
+                                        "Click edge or cylinder axis...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                setup.axis_ref = None;
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if ts.kind == ToolSetupKind::Mirror {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.plane",
+                                        "Mirror Plane",
+                                        PartCollectorTarget::ToolPlane,
+                                        active_part_collector,
+                                        &ts_plane_chip,
+                                        "Click planar face (or use YZ/XZ/XY)...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                setup.plane_ref = None;
+                                            }
+                                        }),
+                                    )}
+                                }
+                                if ts.kind == ToolSetupKind::Hole {
+                                    {render_single_part_collector(
+                                        state,
+                                        mounted_nodes,
+                                        "tool_setup.collector.face",
+                                        "Entry Face",
+                                        PartCollectorTarget::ToolFace,
+                                        active_part_collector,
+                                        &ts_face_chip,
+                                        "Click face in viewport...",
+                                        Callback::new(move |_| {
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                setup.face_anchor = None;
+                                                setup.face_label.clear();
+                                                setup.point_mm = None;
+                                            }
+                                        }),
+                                    )}
+                                    PopoverSelect {
+                                        id: "tool_setup.hole_standard".to_owned(),
+                                        label: "Hole Standard".to_owned(),
+                                        options: hole_standard_select_options(),
+                                        selected: ts.hole_standard.clone(),
+                                        compact: true,
+                                        preferred_width: Some(220.0),
+                                        on_select: move |next_std: String| {
+                                            let mut app = state.write();
+                                            if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                setup.hole_standard = next_std.clone();
+                                                if next_std.eq_ignore_ascii_case("ISO Metric") {
+                                                    setup.hole_size = "M6".to_string();
+                                                } else if next_std.eq_ignore_ascii_case("ANSI Unified") {
+                                                    setup.hole_size = "1/4-20".to_string();
+                                                }
+                                            }
+                                        },
+                                    }
+                                    if !is_tool_hole_custom {
+                                        PopoverSelect {
+                                            id: "tool_setup.hole_kind".to_owned(),
+                                            label: "Hole Type".to_owned(),
+                                            options: vec![
+                                                plain_opt("Clearance"),
+                                                plain_opt("Tapped"),
+                                                plain_opt("Counterbore"),
+                                                plain_opt("Countersink"),
+                                            ],
+                                            selected: ts.hole_kind.clone(),
+                                            compact: true,
+                                            preferred_width: Some(220.0),
+                                            on_select: move |next_kind: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.hole_kind = next_kind;
+                                                }
+                                            },
+                                        }
+                                        PopoverSelect {
+                                            id: "tool_setup.hole_size".to_owned(),
+                                            label: "Fastener Size".to_owned(),
+                                            options: hole_size_select_options(&ts.hole_standard),
+                                            selected: ts.hole_size.clone(),
+                                            compact: true,
+                                            preferred_width: Some(220.0),
+                                            on_select: move |next_sz: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.hole_size = next_sz;
+                                                }
+                                            },
+                                        }
+                                        if ts.hole_kind.eq_ignore_ascii_case("Clearance") {
+                                            PopoverSelect {
+                                                id: "tool_setup.hole_fit".to_owned(),
+                                                label: "Clearance Fit".to_owned(),
+                                                options: vec![
+                                                    plain_opt("Close"),
+                                                    plain_opt("Normal"),
+                                                    plain_opt("Loose"),
+                                                ],
+                                                selected: ts.hole_fit.clone(),
+                                                compact: true,
+                                                preferred_width: Some(220.0),
+                                                on_select: move |next_fit: String| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                        setup.hole_fit = next_fit;
+                                                    }
+                                                },
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some((lbl, unit)) = primary_spec {
@@ -3023,6 +3695,138 @@ pub fn Inspector() -> Element {
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::LinearPattern {
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "tool_setup.dir2_enabled",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.dir2_enabled = !setup.dir2_enabled;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.dir2_enabled { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.dir2_enabled { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Direction 2" }
+                                        }
+                                    }
+                                    if ts.dir2_enabled {
+                                        {render_single_part_collector(
+                                            state,
+                                            mounted_nodes,
+                                            "tool_setup.collector.axis2",
+                                            "Direction 2 Ref",
+                                            PartCollectorTarget::ToolAxis2,
+                                            active_part_collector,
+                                            &ts_axis2_chip,
+                                            "Click edge for Dir 2...",
+                                            Callback::new(move |_| {
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = state.write().inspector {
+                                                    setup.axis2_ref = None;
+                                                }
+                                            }),
+                                        )}
+                                        UnitExprInput {
+                                            id: Some("tool_setup.dir2_count".to_owned()),
+                                            label: "Dir 2 Count".to_owned(),
+                                            value: ts.dir2_count.clone(),
+                                            unit: String::new(),
+                                            on_input: move |next_val: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.dir2_count = next_val;
+                                                }
+                                            },
+                                        }
+                                        UnitExprInput {
+                                            id: Some("tool_setup.dir2_spacing".to_owned()),
+                                            label: "Dir 2 Spacing".to_owned(),
+                                            value: strip_matching_unit_suffix(&ts.dir2_spacing, "mm"),
+                                            unit: "mm".to_owned(),
+                                            on_input: move |next_val: String| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.dir2_spacing = next_val;
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::CircularPattern {
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "tool_setup.equal_spacing",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                    app.inspector
+                                                {
+                                                    setup.equal_spacing = !setup.equal_spacing;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.equal_spacing { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.equal_spacing { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Equal Spacing" }
+                                        }
+                                    }
+                                }
+                                if matches!(ts.kind, ToolSetupKind::LinearPattern | ToolSetupKind::CircularPattern) {
+                                    div { class: "field-row",
+                                        span { class: "field-label", "Skip" }
+                                        input {
+                                            id: "tool_setup.skip_instances",
+                                            class: "expr-input",
+                                            value: "{ts.skip_instances}",
+                                            placeholder: "e.g. 1:1 or 2",
+                                            oninput: move |evt| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.skip_instances = evt.value();
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                                if ts.kind == ToolSetupKind::Mirror {
+                                    div { class: "checkbox-group",
+                                        button {
+                                            id: "tool_setup.keep_original",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.keep_original = !setup.keep_original;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.keep_original { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.keep_original { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Keep Original" }
+                                        }
+                                        button {
+                                            id: "tool_setup.merge",
+                                            class: "checkbox-row",
+                                            onclick: move |_| {
+                                                let mut app = state.write();
+                                                if let InspectorPanel::ToolSetup(ref mut setup) = app.inspector {
+                                                    setup.merge = !setup.merge;
+                                                }
+                                            },
+                                            span {
+                                                class: if ts.merge { "checkbox-box checked" } else { "checkbox-box" },
+                                                if ts.merge { "✓" }
+                                            }
+                                            span { class: "checkbox-label", "Merge Result" }
                                         }
                                     }
                                 }
@@ -3487,6 +4291,143 @@ fn strip_matching_unit_suffix(raw: &str, unit: &str) -> String {
         }
     }
     trimmed.to_owned()
+}
+
+fn plain_opt(label: &str) -> SelectOption {
+    SelectOption::new(label, label)
+}
+
+fn hole_standard_select_options() -> Vec<SelectOption> {
+    vec![
+        plain_opt("Custom"),
+        plain_opt("ISO Metric"),
+        plain_opt("ANSI Unified"),
+    ]
+}
+
+fn hole_size_select_options(standard: &str) -> Vec<SelectOption> {
+    let sys = if standard.eq_ignore_ascii_case("ANSI Unified") {
+        HoleStandardSystem::AnsiUnified
+    } else {
+        HoleStandardSystem::IsoMetric
+    };
+    standard_sizes(sys).into_iter().map(plain_opt).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_single_part_collector(
+    mut state: Signal<StudioState>,
+    mounted_nodes: LiveMountedNodes,
+    sem_id: &'static str,
+    label: &'static str,
+    target: PartCollectorTarget,
+    active_collector: Option<PartCollectorTarget>,
+    chip_label: &str,
+    placeholder: &'static str,
+    on_clear: Callback<()>,
+) -> Element {
+    let is_active = active_collector == Some(target);
+    let chip_text = chip_label.to_owned();
+    rsx! {
+        div {
+            id: "{sem_id}",
+            "data-semantic-id": "{sem_id}",
+            class: if is_active { "collector-row active" } else { "collector-row" },
+            onmounted: move |evt| {
+                register_mounted_node(mounted_nodes, state, sem_id.to_owned(), evt.data());
+            },
+            onclick: move |_| {
+                let mut app = state.write();
+                if app.active_part_collector == Some(target) {
+                    app.active_part_collector = None;
+                } else {
+                    app.active_part_collector = Some(target);
+                    app.toast = Some((false, format!("Click in 3D viewport to pick {label}")));
+                }
+            },
+            span { class: "field-label", "{label}" }
+            div { class: "collector-chips",
+                if chip_text.is_empty() {
+                    span { class: "collector-placeholder", "{placeholder}" }
+                } else {
+                    span { class: "collector-chip",
+                        span { "{chip_text}" }
+                        button {
+                            class: "collector-chip-remove",
+                            title: "Clear",
+                            onclick: move |evt| {
+                                evt.stop_propagation();
+                                on_clear.call(());
+                            },
+                            "×"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_multi_part_collector(
+    mut state: Signal<StudioState>,
+    mounted_nodes: LiveMountedNodes,
+    sem_id: &'static str,
+    label: &'static str,
+    target: PartCollectorTarget,
+    active_collector: Option<PartCollectorTarget>,
+    entries: &[(String, String)],
+    placeholder: &'static str,
+    on_remove: Callback<usize>,
+) -> Element {
+    let is_active = active_collector == Some(target);
+    let items: Vec<(usize, String)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (_, lbl))| (i, lbl.clone()))
+        .collect();
+    rsx! {
+        div {
+            id: "{sem_id}",
+            "data-semantic-id": "{sem_id}",
+            class: if is_active { "collector-row active" } else { "collector-row" },
+            onmounted: move |evt| {
+                register_mounted_node(mounted_nodes, state, sem_id.to_owned(), evt.data());
+            },
+            onclick: move |_| {
+                let mut app = state.write();
+                if app.active_part_collector == Some(target) {
+                    app.active_part_collector = None;
+                } else {
+                    app.active_part_collector = Some(target);
+                    app.toast = Some((false, format!("Click entities in 3D viewport for {label}")));
+                }
+            },
+            span { class: "field-label", "{label}" }
+            div { class: "collector-chips",
+                if items.is_empty() {
+                    span { class: "collector-placeholder", "{placeholder}" }
+                } else {
+                    for (idx, chip) in items {
+                        span {
+                            key: "{sem_id}-chip-{idx}",
+                            class: "collector-chip",
+                            span { "{chip}" }
+                            button {
+                                class: "collector-chip-remove",
+                                title: "Remove",
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    on_remove.call(idx);
+                                },
+                                "×"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

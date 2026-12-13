@@ -660,12 +660,16 @@ impl StudioState {
         self.sketch_dim_edit = None;
         self.pending_sketch_plane_pick = false;
         self.active_sim_collector = None;
+        self.active_part_collector = None;
+        self.renaming_feature = None;
+        self.hovered_feature_id = None;
         self.command_palette = None;
         self.active_mode_pill_open = false;
         self.nav_menu_open = false;
         self.open_popover_id = None;
         self.tooltip = None;
         self.cascade_dialog = None;
+        self.cascade_blocked_feature = None;
         self.toast = None;
         self.context_menu = None;
         self.dim_hud = None;
@@ -833,6 +837,8 @@ impl StudioState {
             sim_setup: self.sim_setup.clone(),
             material_library_modal: self.material_library_modal.clone(),
             active_sim_collector: self.active_sim_collector,
+            active_part_collector: self.active_part_collector,
+            collapsed_features: self.collapsed_features.clone(),
             pending_sketch_plane_pick: self.pending_sketch_plane_pick,
             sketch_plane_offset_mm: self.sketch_plane_offset_mm,
             open_popover_id: self.open_popover_id.clone(),
@@ -900,6 +906,10 @@ impl StudioState {
         self.sim_setup = snap.sim_setup;
         self.material_library_modal = snap.material_library_modal;
         self.active_sim_collector = snap.active_sim_collector;
+        self.active_part_collector = snap.active_part_collector;
+        self.collapsed_features = snap.collapsed_features;
+        self.renaming_feature = None;
+        self.hovered_feature_id = None;
         self.pending_sketch_plane_pick = snap.pending_sketch_plane_pick;
         self.sketch_plane_offset_mm = snap.sketch_plane_offset_mm;
         self.open_popover_id = snap.open_popover_id;
@@ -1050,6 +1060,8 @@ impl StudioState {
             sim_setup: super::SimSetupState::default(),
             material_library_modal: super::MaterialLibraryModalState::default(),
             active_sim_collector: None,
+            active_part_collector: None,
+            collapsed_features: BTreeSet::new(),
             pending_sketch_plane_pick: false,
             sketch_plane_offset_mm: 0.0,
             open_popover_id: None,

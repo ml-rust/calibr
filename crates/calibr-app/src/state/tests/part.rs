@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use cadr::brep::{BrepModel, TessellationLod};
 use calibr::assembly::{InstanceId, JointId, KinematicJoint};
-use calibr::model::{BodyId, ConfigId, PatchOp};
+use calibr::model::{BodyId, ConfigId, FeatureId, PatchOp};
 use calibr::sketch::{IconCullConfig, Sketch2d, SketchSegmentKind, extract_profiles};
 use calibr::view::{DisplayMaterial, GizmoKind, NavPreset, ProjectionMode, StandardView};
+use calibr_axp::StudioAction;
 
 use crate::components::icons::CadIcon;
 use crate::components::tool_strip::execute_toolbar_action;
@@ -16,7 +17,8 @@ use crate::state::fea_solve::mesh_aabb;
 use crate::state::part_types::explode_axis_index;
 use crate::state::{
     BodyTreeRow, DimHudState, DraftingCommand, FeatureBuilderKind, InspectorPanel, MakerShapeKind,
-    StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile, palette_items_for_profile,
+    PartCollectorTarget, StudioState, ToolSetupKind, WorkspaceMode, WorkspaceProfile,
+    palette_items_for_profile,
 };
 use crate::viewport_bridge::{
     ViewportSnapshot, build_overlay_3d_lines, build_sketch_preview_3d_lines,
@@ -3044,5 +3046,240 @@ fn sketch_inline_dim_edit_driven_toggle_and_constraint_glyph_delete() -> Result<
             .get_constraint(glyph_cid)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn g1d2_feature_tree_rename_undo_suppress_cascade_reorder_and_rollback() -> Result<(), AppError> {
+    let mut state = sample_box_state()?;
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // Add dependent feature #2 (Hole on Body 1) and independent feature #3 (Body 2 box).
+    let hole_fid = state.append_standard_hole_feature(
+        Some(BodyId(1)),
+        None,
+        None,
+        "ISO Metric",
+        "Clearance",
+        "M6",
+        "Normal",
+        6.6,
+        None,
+    )?;
+    state.append_maker_box_with(12.0, 12.0, 12.0)?;
+    assert!(state.features.len() >= 3);
+
+    // 1) Rename feature 1 + undo + redo.
+    let orig_name = state.features[0].label.clone();
+    let _ = state.dispatch_human_action(&StudioAction::SidebarRenameFeature {
+        feature_id: 1,
+        name: "Base Plate".to_string(),
+    })?;
+    assert_eq!(state.features[0].label, "Base Plate");
+    assert!(state.undo()?);
+    assert_eq!(state.features[0].label, orig_name);
+    assert!(state.redo()?);
+    assert_eq!(state.features[0].label, "Base Plate");
+
+    // 2) Suppress feature 1 without cascade -> triggers cascade_dialog + blocked dependents.
+    let _ = state.dispatch_human_action(&StudioAction::SidebarSetFeatureSuppressed {
+        feature_id: 1,
+        suppressed: true,
+        cascade: false,
+    })?;
+    assert!(state.cascade_dialog.is_some());
+    assert!(
+        state
+            .cascade_blocked_feature
+            .as_ref()
+            .is_some_and(|(id, deps)| *id == 1 && deps.contains(&hole_fid.0))
+    );
+
+    // 3) Confirm Suppress Dependents -> clears modal and suppresses feature 1 + hole_fid.
+    let _ = state.dispatch_human_action(&StudioAction::SidebarSuppressBlockedDependents)?;
+    assert!(state.cascade_dialog.is_none());
+    assert!(
+        state
+            .features
+            .iter()
+            .find(|f| f.id == 1)
+            .is_some_and(|f| f.suppressed)
+    );
+    assert!(
+        state
+            .features
+            .iter()
+            .find(|f| f.id == hole_fid.0)
+            .is_some_and(|f| f.suppressed)
+    );
+
+    // Unsuppress dependent with cascade=true restores both.
+    let _ = state.dispatch_human_action(&StudioAction::SidebarSetFeatureSuppressed {
+        feature_id: hole_fid.0,
+        suppressed: false,
+        cascade: true,
+    })?;
+    assert!(
+        state
+            .features
+            .iter()
+            .find(|f| f.id == hole_fid.0)
+            .is_some_and(|f| !f.suppressed)
+    );
+
+    // 4) Rollback to feature 1 marks downstream features rolled_back, then clear restores them.
+    let _ = state.dispatch_human_action(&StudioAction::SidebarSetRollback {
+        feature_id: Some(1),
+    })?;
+    assert_eq!(state.rollback_index, Some(0));
+    assert!(state.features.iter().skip(1).all(|f| f.rolled_back));
+    let _ = state.dispatch_human_action(&StudioAction::SidebarSetRollback { feature_id: None })?;
+    assert_eq!(state.rollback_index, None);
+    assert!(state.features.iter().all(|f| !f.rolled_back));
+
+    // 5) Reorder independent feature 3 before feature 1 via PatchOp::MoveFeatureBefore.
+    let third_fid = state
+        .features
+        .last()
+        .map(|f| f.id)
+        .ok_or_else(|| AppError::Cli("missing third feature".to_string()))?;
+    let _ = state.dispatch_human_action(&StudioAction::SidebarMoveFeatureBefore {
+        feature_id: third_fid,
+        before_feature_id: Some(1),
+    })?;
+    assert_eq!(state.features[0].id, third_fid);
+    Ok(())
+}
+
+#[test]
+fn g1d2_part_collectors_hole_wizard_extrude_end_conditions_and_patterns() -> Result<(), AppError> {
+    let mut state = sample_box_state()?;
+    let _ = state.evaluate_and_sync_scene()?;
+
+    // 1) Open FeatureBuilder(Hole), activate Face collector, pick top face via viewport center, apply ISO M6 Counterbore.
+    state.open_feature_builder(FeatureBuilderKind::Hole);
+    state.active_part_collector = Some(PartCollectorTarget::BuilderFace);
+    state.pick_at(640.0, 360.0);
+    if let InspectorPanel::FeatureBuilder(ref fb) = state.inspector {
+        assert!(
+            fb.target_face_anchor.is_some(),
+            "viewport pick with active BuilderFace collector must populate PTN face anchor"
+        );
+    }
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "hole_standard".to_string(),
+        value: "ISO Metric".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "hole_kind".to_string(),
+        value: "Counterbore".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "hole_size".to_string(),
+        value: "M6".to_string(),
+    })?;
+    let hole_fid = state.apply_feature_builder()?;
+    assert!(
+        state
+            .history
+            .doc
+            .features()
+            .iter()
+            .any(|d| d.id == hole_fid && d.kind == "hole")
+    );
+
+    // 2) Active sketch + Extrude with OffsetFromSurface + Direction 2 + Thin Feature.
+    let mut sk = Sketch2d::default();
+    let _ = sk.add_line([5.0, 5.0], [15.0, 5.0], false, false)?;
+    let _ = sk.add_line([15.0, 5.0], [15.0, 15.0], false, false)?;
+    let _ = sk.add_line([15.0, 15.0], [5.0, 15.0], false, false)?;
+    let _ = sk.add_line([5.0, 15.0], [5.0, 5.0], false, false)?;
+    state.active_sketch = Some((sk, IconCullConfig::default()));
+    state.open_feature_builder(FeatureBuilderKind::Extrude);
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "end_condition".to_string(),
+        value: "Offset from Surface".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "offset_from_surface".to_string(),
+        value: "2.0 mm".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "direction2".to_string(),
+        value: "true".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "direction2_distance".to_string(),
+        value: "4.0 mm".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "thin_feature".to_string(),
+        value: "true".to_string(),
+    })?;
+    let _ = state.dispatch_human_action(&StudioAction::FeatureBuilderSetParam {
+        key: "thin_wall".to_string(),
+        value: "1.5 mm".to_string(),
+    })?;
+    let ext_fid = state.apply_feature_builder()?;
+    let ext_decl = state
+        .history
+        .doc
+        .features()
+        .into_iter()
+        .find(|d| d.id == ext_fid)
+        .ok_or_else(|| AppError::Cli("missing extrude decl".to_string()))?;
+    assert!(ext_decl.params.contains_key("surface_offset"));
+    assert!(ext_decl.params.contains_key("direction2_distance"));
+    assert!(ext_decl.params.contains_key("thin_wall_mm"));
+
+    // 3) ToolSetup CircularPattern (equal_spacing true + false) + LinearPattern (Direction 2 + skip_instances).
+    // Use disjoint axes/spacings and undo between patterns so instances do not compound into overlapping booleans.
+    execute_toolbar_action(&mut state, "Circular Pattern", CadIcon::PatternCircular)?;
+    assert!(matches!(
+        state.inspector,
+        InspectorPanel::ToolSetup(ref ts) if ts.kind == ToolSetupKind::CircularPattern && ts.equal_spacing
+    ));
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.axis_ref = Some(([-100.0, 0.0, 0.0], [0.0, 0.0, 1.0], "Offset Z".to_string()));
+        ts.primary_value = "4".to_string();
+        ts.secondary_value = "360 deg".to_string();
+        ts.skip_instances = "2".to_string();
+    }
+    state.apply_tool_setup()?;
+    let _ = state.undo()?;
+
+    execute_toolbar_action(&mut state, "Circular Pattern", CadIcon::PatternCircular)?;
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.equal_spacing = false;
+        ts.axis_ref = Some(([-120.0, 0.0, 0.0], [0.0, 0.0, 1.0], "Offset Z".to_string()));
+        ts.primary_value = "3".to_string();
+        ts.secondary_value = "45 deg".to_string();
+    }
+    state.apply_tool_setup()?;
+    let cp_manual_decl = state
+        .history
+        .doc
+        .features()
+        .into_iter()
+        .rfind(|d| d.kind == "circular_pattern")
+        .ok_or_else(|| AppError::Cli("missing circular_pattern decl".to_string()))?;
+    assert_eq!(
+        cp_manual_decl.params.get("step_angle").map(String::as_str),
+        Some("45.000000 deg")
+    );
+    let _ = state.undo()?;
+
+    execute_toolbar_action(&mut state, "Pattern", CadIcon::PatternLinear)?;
+    if let InspectorPanel::ToolSetup(ref mut ts) = state.inspector {
+        ts.primary_value = "2".to_string();
+        ts.secondary_value = "120 mm".to_string();
+        ts.dir2_enabled = true;
+        ts.dir2_count = "2".to_string();
+        ts.dir2_spacing = "80 mm".to_string();
+        ts.skip_instances = "1:1".to_string();
+    }
+    state.apply_tool_setup()?;
+    assert!(!state.bodies.is_empty());
+    let _ = FeatureId(1);
     Ok(())
 }

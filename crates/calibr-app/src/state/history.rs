@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use calibr::model::{CstPatch, FeatureId, ModelStore, PatchOp};
+use calibr::model::{CstPatch, FeatureDag, FeatureId, ModelError, ModelStore, PatchOp};
 
 use super::{InspectorPanel, StudioState};
 use crate::document::{CommandHistory, open_session_model_store_guarded};
@@ -285,5 +285,139 @@ impl StudioState {
             },
         ));
         Ok(())
+    }
+
+    /// Renames feature `feature_id` via [`PatchOp::RenameFeature`] and re-evaluates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the new name is empty, the feature is missing, or patching fails.
+    pub fn rename_feature(&mut self, feature_id: FeatureId, name: &str) -> Result<(), AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Cli("feature name must not be empty".to_string()));
+        }
+        let patch = CstPatch::single(PatchOp::RenameFeature {
+            feature_id,
+            name: trimmed.to_string(),
+        });
+        self.apply_cst_patch(
+            patch,
+            format!("Rename Feature {} to {trimmed}", feature_id.0),
+        )?;
+        self.renaming_feature = None;
+        self.toast = Some((false, format!("Renamed feature to `{trimmed}`")));
+        Ok(())
+    }
+
+    /// Suppresses or unsuppresses `feature_id`, triggering `cascade_dialog` when active dependents exist
+    /// and `cascade` is `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the feature is missing, blocked without cascade (populates `cascade_dialog`),
+    /// or re-evaluation fails.
+    pub fn set_feature_suppressed(
+        &mut self,
+        feature_id: FeatureId,
+        suppressed: bool,
+        cascade: bool,
+    ) -> Result<(), AppError> {
+        self.ensure_history_seeded();
+        let mut dag = FeatureDag::from_document(&self.history.doc)?;
+        match dag.set_suppressed(feature_id, suppressed, cascade) {
+            Ok(changed) => {
+                self.cascade_dialog = None;
+                self.cascade_blocked_feature = None;
+                if changed.is_empty() {
+                    return Ok(());
+                }
+                let ops: Vec<PatchOp> = changed
+                    .iter()
+                    .map(|&fid| PatchOp::SetFeatureSuppressed {
+                        feature_id: fid,
+                        suppressed,
+                    })
+                    .collect();
+                let verb = if suppressed { "Suppress" } else { "Unsuppress" };
+                let feat_label = self
+                    .history
+                    .doc
+                    .features()
+                    .iter()
+                    .find(|d| d.id == feature_id)
+                    .map_or_else(|| format!("Feature {}", feature_id.0), |d| d.name.clone());
+                self.apply_cst_patch(CstPatch::new(ops), format!("{verb} {feat_label}"))?;
+                self.toast = Some((false, format!("{verb}ed `{feat_label}`")));
+                Ok(())
+            }
+            Err(ModelError::FeatureHasActiveDependents { dependents, .. }) => {
+                let blocked_name = self
+                    .history
+                    .doc
+                    .features()
+                    .iter()
+                    .find(|d| d.id == feature_id)
+                    .map_or_else(|| format!("Feature {}", feature_id.0), |d| d.name.clone());
+                let dep_labels: Vec<String> = dependents
+                    .iter()
+                    .map(|fid| {
+                        self.history
+                            .doc
+                            .features()
+                            .iter()
+                            .find(|d| d.id == *fid)
+                            .map_or_else(|| format!("Feature {}", fid.0), |d| d.name.clone())
+                    })
+                    .collect();
+                self.cascade_blocked_feature =
+                    Some((feature_id.0, dependents.iter().map(|fid| fid.0).collect()));
+                self.cascade_dialog = Some((blocked_name, dep_labels));
+                self.bump_scene_revision();
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Confirms cascading suppression for `self.cascade_blocked_feature` from `cascade_dialog`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if no blocked feature is pending or suppression fails.
+    pub fn suppress_blocked_dependents(&mut self) -> Result<(), AppError> {
+        let Some((blocked_id, _)) = self.cascade_blocked_feature.clone() else {
+            self.cascade_dialog = None;
+            return Ok(());
+        };
+        self.set_feature_suppressed(FeatureId(blocked_id), true, true)
+    }
+
+    /// Reorders `feature_id` before `before` (or to the end when `None`) via [`PatchOp::MoveFeatureBefore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if reordering violates dependencies or re-evaluation fails.
+    pub fn move_feature_before(
+        &mut self,
+        feature_id: FeatureId,
+        before: Option<FeatureId>,
+    ) -> Result<(), AppError> {
+        if before == Some(feature_id) {
+            return Ok(());
+        }
+        let patch = CstPatch::single(PatchOp::MoveFeatureBefore { feature_id, before });
+        let label = format!("Reorder Feature {}", feature_id.0);
+        self.apply_cst_patch(patch, label)?;
+        self.toast = Some((false, format!("Reordered Feature {}", feature_id.0)));
+        Ok(())
+    }
+
+    /// Toggles collapsed/expanded child-row visibility for `feature_id` in the Features tree.
+    pub fn toggle_feature_expanded(&mut self, feature_id: u64) {
+        if !self.collapsed_features.remove(&feature_id) {
+            self.collapsed_features.insert(feature_id);
+        }
+        self.bump_scene_revision();
     }
 }

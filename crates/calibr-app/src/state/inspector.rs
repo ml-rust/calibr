@@ -294,7 +294,21 @@ impl StudioState {
         };
 
         self.active_tool = Some(kind.icon());
+        self.active_part_collector = None;
         let merge = kind == FeatureBuilderKind::Extrude && has_body;
+        let pre_body = self
+            .scene
+            .selection
+            .selected_bodies
+            .iter()
+            .next()
+            .map(|b| b.0);
+        let pre_edges = self.selected_edge_collector_entries(target_body);
+        let pre_faces = self.selected_face_collector_entries(target_body);
+        let (target_face_anchor, target_face_label) = pre_faces
+            .first()
+            .cloned()
+            .map_or((None, String::new()), |(a, l)| (Some(a), l));
         self.inspector = InspectorPanel::FeatureBuilder(FeatureBuilderState {
             kind,
             primary_value,
@@ -304,6 +318,30 @@ impl StudioState {
             merge,
             edge_mode: default_edge_mode,
             target_summary,
+            target_body_id: pre_body,
+            end_condition: "Blind".to_string(),
+            target_face_anchor,
+            target_face_label,
+            target_faces: pre_faces,
+            target_vertex_point: None,
+            target_vertex_label: String::new(),
+            target_edges: pre_edges,
+            axis_ref: None,
+            offset_from_surface_mm: "2.0 mm".to_string(),
+            draft_angle_deg: "0.0 deg".to_string(),
+            thin_feature: false,
+            thin_wall_mm: "1.5 mm".to_string(),
+            direction2_enabled: false,
+            direction2_distance: "10.0 mm".to_string(),
+            tangent_chain: false,
+            chamfer_mode: "Two Distances".to_string(),
+            chamfer_angle_deg: "45.0 deg".to_string(),
+            variable_radius_enabled: false,
+            variable_radius_end: "3.0 mm".to_string(),
+            hole_standard: "Custom".to_string(),
+            hole_kind: "Clearance".to_string(),
+            hole_size: "M6".to_string(),
+            hole_fit: "Normal".to_string(),
         });
         self.toast = Some((
             false,
@@ -320,6 +358,7 @@ impl StudioState {
             self.inspector = InspectorPanel::Hidden;
         }
         self.active_tool = None;
+        self.active_part_collector = None;
         self.text_input_focused = false;
         self.focused_semantic_id = None;
     }
@@ -345,16 +384,28 @@ impl StudioState {
         let has_body = !self.scene.bodies.is_empty()
             || !self.bodies.is_empty()
             || !self.history.doc.features().is_empty();
-        let target_body = self.active_body_id();
+        let target_body = builder
+            .target_body_id
+            .map(BodyId)
+            .unwrap_or_else(|| self.active_body_id());
         let fid = match builder.kind {
             FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut => {
                 let cut = builder.kind == FeatureBuilderKind::Cut;
-                let depth_mm = self.eval_inline_length_mm(&builder.primary_value)?;
-                if !depth_mm.is_finite() || depth_mm <= 0.0 {
-                    return Err(AppError::Cli(format!(
-                        "Extrude depth must be positive, got {depth_mm}"
-                    )));
-                }
+                let end_cond_lower = builder.end_condition.trim().to_ascii_lowercase();
+                let needs_depth = matches!(end_cond_lower.as_str(), "" | "blind");
+                let depth_mm = if needs_depth {
+                    let d = self.eval_inline_length_mm(&builder.primary_value)?;
+                    if !d.is_finite() || d <= 0.0 {
+                        return Err(AppError::Cli(format!(
+                            "Extrude depth must be positive, got {d}"
+                        )));
+                    }
+                    d
+                } else {
+                    self.eval_inline_length_mm(&builder.primary_value)
+                        .unwrap_or(20.0)
+                        .max(0.1)
+                };
                 if cut && !has_body {
                     let msg = "Cut Extrude requires an existing solid body — sketch & extrude a solid first".to_string();
                     self.toast = Some((true, msg.clone()));
@@ -379,6 +430,79 @@ impl StudioState {
                     params.insert("sketch".to_string(), quote_cst_string(&sk_name));
                     params.insert("region".to_string(), region_idx.to_string());
                     params.insert("distance".to_string(), format!("{depth_mm:.3} mm"));
+                    match end_cond_lower.as_str() {
+                        "through all" | "through_all" | "through" => {
+                            params.insert("end_condition".to_string(), "through_all".to_string());
+                        }
+                        "up to next" | "up_to_next" | "next" => {
+                            params.insert("end_condition".to_string(), "up_to_next".to_string());
+                        }
+                        "up to face" | "up_to_face" => {
+                            let face_sel = builder
+                                .target_face_anchor
+                                .clone()
+                                .or_else(|| self.resolve_top_planar_face_anchor(target_body))
+                                .ok_or_else(|| {
+                                    AppError::Cli(
+                                        "Up to Face requires selecting a target B-Rep face"
+                                            .to_string(),
+                                    )
+                                })?;
+                            params.insert("up_to_face".to_string(), quote_cst_string(&face_sel));
+                        }
+                        "up to vertex" | "up_to_vertex" => {
+                            let pt = builder.target_vertex_point.ok_or_else(|| {
+                                AppError::Cli(
+                                    "Up to Vertex requires selecting a target vertex".to_string(),
+                                )
+                            })?;
+                            params.insert(
+                                "up_to_vertex".to_string(),
+                                quote_cst_string(&format!(
+                                    "near:[{:.4} mm, {:.4} mm, {:.4} mm]",
+                                    pt[0], pt[1], pt[2]
+                                )),
+                            );
+                            params.insert("face_tol".to_string(), "0.5 mm".to_string());
+                        }
+                        "offset from surface" | "offset_from_surface" => {
+                            let face_sel = builder
+                                .target_face_anchor
+                                .clone()
+                                .or_else(|| self.resolve_top_planar_face_anchor(target_body))
+                                .ok_or_else(|| {
+                                    AppError::Cli(
+                                        "Offset from Surface requires selecting a target B-Rep face"
+                                            .to_string(),
+                                    )
+                                })?;
+                            let offset_mm = self
+                                .eval_inline_length_mm(&builder.offset_from_surface_mm)
+                                .unwrap_or(2.0);
+                            params.insert("up_to_face".to_string(), quote_cst_string(&face_sel));
+                            params
+                                .insert("surface_offset".to_string(), format!("{offset_mm:.3} mm"));
+                        }
+                        _ => {}
+                    }
+                    if builder.direction2_enabled {
+                        let d2_mm = self
+                            .eval_inline_length_mm(&builder.direction2_distance)
+                            .unwrap_or(10.0)
+                            .max(0.1);
+                        params.insert("direction2_distance".to_string(), format!("{d2_mm:.3} mm"));
+                    }
+                    if let Ok(draft_deg) = self.eval_inline_angle_deg(&builder.draft_angle_deg, 0.0)
+                        && draft_deg.abs() > 1e-4
+                    {
+                        params.insert("draft_deg".to_string(), format!("{draft_deg:.2} deg"));
+                    }
+                    if builder.thin_feature
+                        && let Ok(wall_mm) = self.eval_inline_length_mm(&builder.thin_wall_mm)
+                        && wall_mm > 0.0
+                    {
+                        params.insert("thin_wall_mm".to_string(), format!("{wall_mm:.3} mm"));
+                    }
                     if builder.symmetric {
                         params.insert("symmetric".to_string(), "true".to_string());
                     }
@@ -610,13 +734,20 @@ impl StudioState {
                     let mut params = BTreeMap::new();
                     params.insert("sketch".to_string(), quote_cst_string(&sk_name));
                     params.insert("region".to_string(), region_idx.to_string());
-                    let min_u = profile_min_u(&profile);
-                    let axis_u = if min_u > 0.5 { 0.0 } else { min_u - 1.0 };
-                    let axis_origin = [
-                        profile.plane_origin[0] + profile.u_axis[0] * axis_u,
-                        profile.plane_origin[1] + profile.u_axis[1] * axis_u,
-                        profile.plane_origin[2] + profile.u_axis[2] * axis_u,
-                    ];
+                    let (axis_origin, axis_dir) = if let Some((orig, dir, _)) = &builder.axis_ref {
+                        (*orig, *dir)
+                    } else {
+                        let min_u = profile_min_u(&profile);
+                        let axis_u = if min_u > 0.5 { 0.0 } else { min_u - 1.0 };
+                        (
+                            [
+                                profile.plane_origin[0] + profile.u_axis[0] * axis_u,
+                                profile.plane_origin[1] + profile.u_axis[1] * axis_u,
+                                profile.plane_origin[2] + profile.u_axis[2] * axis_u,
+                            ],
+                            profile.v_axis,
+                        )
+                    };
                     params.insert("angle".to_string(), format!("{angle_deg:.2} deg"));
                     params.insert(
                         "axis_origin".to_string(),
@@ -629,9 +760,18 @@ impl StudioState {
                         "axis_dir".to_string(),
                         format!(
                             "[{:.6}, {:.6}, {:.6}]",
-                            profile.v_axis[0], profile.v_axis[1], profile.v_axis[2]
+                            axis_dir[0], axis_dir[1], axis_dir[2]
                         ),
                     );
+                    if builder.symmetric {
+                        params.insert("symmetric".to_string(), "true".to_string());
+                    }
+                    if builder.thin_feature
+                        && let Ok(wall_mm) = self.eval_inline_length_mm(&builder.thin_wall_mm)
+                        && wall_mm > 0.0
+                    {
+                        params.insert("thin_wall_mm".to_string(), format!("{wall_mm:.3} mm"));
+                    }
                     let mut decl = FeatureDecl::new(fid, "revolve", label.clone())
                         .with_deps(vec![sk_fid])
                         .with_params(params);
@@ -739,56 +879,38 @@ impl StudioState {
                     self.toast = Some((true, msg.clone()));
                     return Err(AppError::Cli(msg));
                 }
-                let diameter_mm = self.eval_inline_length_mm(&builder.primary_value)?;
-                if !diameter_mm.is_finite() || diameter_mm <= 0.0 {
+                let diameter_mm = self
+                    .eval_inline_length_mm(&builder.primary_value)
+                    .unwrap_or(8.0);
+                if builder.hole_standard.eq_ignore_ascii_case("Custom")
+                    && (!diameter_mm.is_finite() || diameter_mm <= 0.0)
+                {
                     return Err(AppError::Cli(format!(
                         "Hole diameter must be positive, got {diameter_mm}"
                     )));
                 }
-                let depth_str = if builder.symmetric
+                let depth_opt = if builder.symmetric
                     || builder.secondary_value.trim().is_empty()
                     || builder
                         .secondary_value
                         .trim()
                         .eq_ignore_ascii_case("through")
                 {
-                    "through".to_string()
+                    None
                 } else {
-                    let d = self.eval_inline_length_mm(&builder.secondary_value)?;
-                    format!("{d:.2} mm")
+                    Some(self.eval_inline_length_mm(&builder.secondary_value)?)
                 };
-                let fid = self.next_feature_id();
-                let (bmin, bmax) = self
-                    .body_bounding_box(target_body)
-                    .or_else(|| self.scene.bounding_box())
-                    .unwrap_or(([0.0, 0.0, 0.0], [80.0, 40.0, 16.0]));
-                let cx = 0.5 * (bmin[0] + bmax[0]);
-                let cy = 0.5 * (bmin[1] + bmax[1]);
-                let top_z = bmax[2];
-                let label = format!("Hole D{diameter_mm:.1} #{}", fid.0);
-                let deps: Vec<FeatureId> = self
-                    .latest_feature_id_for_body(target_body)
-                    .into_iter()
-                    .collect();
-                let mut params = BTreeMap::new();
-                params.insert("diameter".to_string(), format!("{diameter_mm:.2} mm"));
-                params.insert("depth".to_string(), depth_str);
-                params.insert(
-                    "entry_point".to_string(),
-                    format!("[{cx:.2} mm, {cy:.2} mm, {top_z:.2} mm]"),
-                );
-                params.insert("direction".to_string(), "[0, 0, -1]".to_string());
-                let mut decl = FeatureDecl::new(fid, "hole", label.clone())
-                    .with_deps(deps)
-                    .with_params(params);
-                decl.body = Some(target_body);
-                let patch = CstPatch::single(PatchOp::InsertFeature {
-                    before: self.insert_before_feature(),
-                    feature: Box::new(decl),
-                });
-                self.apply_cst_patch(patch, format!("Add {label}"))?;
-                self.toast = Some((false, format!("Added {label}")));
-                fid
+                self.append_standard_hole_feature(
+                    Some(target_body),
+                    builder.target_face_anchor.as_deref(),
+                    builder.target_vertex_point,
+                    &builder.hole_standard,
+                    &builder.hole_kind,
+                    &builder.hole_size,
+                    &builder.hole_fit,
+                    diameter_mm,
+                    depth_opt,
+                )?
             }
             FeatureBuilderKind::Fillet => {
                 if !has_body {
@@ -804,7 +926,11 @@ impl StudioState {
                         "Fillet radius must be positive, got {radius_mm}"
                     )));
                 }
-                let edges_param = self.resolve_builder_edges_param(target_body, &builder.edge_mode);
+                let edges_param = self.resolve_builder_edges_param(
+                    target_body,
+                    &builder.edge_mode,
+                    &builder.target_edges,
+                );
                 let fid = self.next_feature_id();
                 let label = format!("Fillet R{radius_mm:.1} #{}", fid.0);
                 let deps: Vec<FeatureId> = self
@@ -812,8 +938,34 @@ impl StudioState {
                     .into_iter()
                     .collect();
                 let mut params = BTreeMap::new();
-                params.insert("radius".to_string(), format!("{radius_mm:.3} mm"));
-                params.insert("edges".to_string(), edges_param);
+                if builder.variable_radius_enabled
+                    && let Some(first_edge) = builder
+                        .target_edges
+                        .first()
+                        .map(|(a, _)| a.clone())
+                        .or_else(|| {
+                            self.selected_edge_anchors_for_body(target_body)
+                                .into_iter()
+                                .next()
+                        })
+                {
+                    let end_r = self
+                        .eval_inline_length_mm(&builder.variable_radius_end)
+                        .unwrap_or(radius_mm)
+                        .max(0.1);
+                    params.insert(
+                        "variable_radii".to_string(),
+                        quote_cst_string(&format!(
+                            "{first_edge} = linear({radius_mm:.3} mm, {end_r:.3} mm)"
+                        )),
+                    );
+                } else {
+                    params.insert("radius".to_string(), format!("{radius_mm:.3} mm"));
+                    params.insert("edges".to_string(), edges_param);
+                }
+                if builder.tangent_chain {
+                    params.insert("tangent_chain".to_string(), "true".to_string());
+                }
                 let mut decl = FeatureDecl::new(fid, "fillet", label.clone())
                     .with_deps(deps)
                     .with_params(params);
@@ -840,7 +992,11 @@ impl StudioState {
                         "Chamfer distance must be positive, got {d1_mm}"
                     )));
                 }
-                let edges_param = self.resolve_builder_edges_param(target_body, &builder.edge_mode);
+                let edges_param = self.resolve_builder_edges_param(
+                    target_body,
+                    &builder.edge_mode,
+                    &builder.target_edges,
+                );
                 let fid = self.next_feature_id();
                 let label = format!("Chamfer C{d1_mm:.1} #{}", fid.0);
                 let deps: Vec<FeatureId> = self
@@ -848,12 +1004,24 @@ impl StudioState {
                     .into_iter()
                     .collect();
                 let mut params = BTreeMap::new();
-                if !builder.secondary_value.trim().is_empty() {
+                if builder
+                    .chamfer_mode
+                    .eq_ignore_ascii_case("Distance & Angle")
+                {
+                    let angle_deg = self
+                        .eval_inline_angle_deg(&builder.chamfer_angle_deg, 45.0)?
+                        .clamp(1.0, 89.0);
+                    params.insert("distance".to_string(), format!("{d1_mm:.3} mm"));
+                    params.insert("angle".to_string(), format!("{angle_deg:.2} deg"));
+                } else if !builder.secondary_value.trim().is_empty() {
                     let d2_mm = self.eval_inline_length_mm(&builder.secondary_value)?;
                     params.insert("d1".to_string(), format!("{d1_mm:.3} mm"));
                     params.insert("d2".to_string(), format!("{d2_mm:.3} mm"));
                 } else {
                     params.insert("distance".to_string(), format!("{d1_mm:.3} mm"));
+                }
+                if builder.tangent_chain {
+                    params.insert("tangent_chain".to_string(), "true".to_string());
                 }
                 params.insert("edges".to_string(), edges_param);
                 let mut decl = FeatureDecl::new(fid, "chamfer", label.clone())
@@ -877,7 +1045,17 @@ impl StudioState {
                     return Err(AppError::Cli(msg));
                 }
                 let thickness_mm = self.eval_inline_length_mm(&builder.primary_value)?;
-                self.append_shell_feature(thickness_mm)?
+                let mut face_anchors: Vec<String> = builder
+                    .target_faces
+                    .iter()
+                    .map(|(anchor, _)| anchor.clone())
+                    .collect();
+                if face_anchors.is_empty()
+                    && let Some(single) = &builder.target_face_anchor
+                {
+                    face_anchors.push(single.clone());
+                }
+                self.append_shell_feature_on(Some(target_body), thickness_mm, &face_anchors)?
             }
             FeatureBuilderKind::Draft => {
                 if !has_body {
@@ -888,7 +1066,16 @@ impl StudioState {
                     return Err(AppError::Cli(msg));
                 }
                 let angle_deg = self.eval_inline_angle_deg(&builder.primary_value, 2.0)?;
-                self.append_draft_feature(angle_deg)?
+                let pull_dir = builder
+                    .axis_ref
+                    .as_ref()
+                    .map_or([0.0, 0.0, 1.0], |(_, d, _)| *d);
+                self.append_draft_feature_on(
+                    Some(target_body),
+                    angle_deg,
+                    pull_dir,
+                    builder.target_face_anchor.as_deref(),
+                )?
             }
         };
 
@@ -921,7 +1108,16 @@ impl StudioState {
         }
     }
 
-    fn resolve_builder_edges_param(&self, target_body: BodyId, edge_mode: &str) -> String {
+    fn resolve_builder_edges_param(
+        &self,
+        target_body: BodyId,
+        edge_mode: &str,
+        picked_edges: &[(String, String)],
+    ) -> String {
+        if !picked_edges.is_empty() {
+            let list: Vec<&str> = picked_edges.iter().map(|(a, _)| a.as_str()).collect();
+            return format!("[{}]", list.join(", "));
+        }
         let mode = edge_mode.trim().to_ascii_lowercase();
         if mode == "selected" {
             let anchors = self.selected_edge_anchors_for_body(target_body);
@@ -934,6 +1130,58 @@ impl StudioState {
             return "all".to_string();
         }
         "sharp".to_string()
+    }
+
+    fn selected_edge_collector_entries(&self, target_body: BodyId) -> Vec<(String, String)> {
+        let Some(eval) = self.last_eval.as_ref() else {
+            return Vec::new();
+        };
+        let Some(body_state) = eval.bodies.get(&target_body) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for &(bid, eid) in &self.scene.selection.selected_edges {
+            if bid != target_body {
+                continue;
+            }
+            if let Some(pref) = body_state
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.edge_result_ref(eid))
+            {
+                let anchor = format_persistent_ref_anchor(&pref);
+                let label = format!("Body {} Edge #{}", bid.0, eid.index());
+                entries.push((anchor, label));
+            }
+        }
+        entries
+    }
+
+    fn selected_face_collector_entries(&self, target_body: BodyId) -> Vec<(String, String)> {
+        let Some(eval) = self.last_eval.as_ref() else {
+            return Vec::new();
+        };
+        let Some(body_state) = eval.bodies.get(&target_body) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for &(bid, fid) in &self.scene.selection.selected_faces {
+            if bid != target_body {
+                continue;
+            }
+            if let Some(pref) = body_state
+                .history
+                .iter()
+                .rev()
+                .find_map(|h| h.face_result_ref(fid))
+            {
+                let anchor = format_persistent_ref_anchor(&pref);
+                let label = format!("Body {} Face #{}", bid.0, fid.index());
+                entries.push((anchor, label));
+            }
+        }
+        entries
     }
 
     fn selected_edge_anchors_for_body(&self, target_body: BodyId) -> Vec<String> {

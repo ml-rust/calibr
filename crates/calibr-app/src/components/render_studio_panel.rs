@@ -5,6 +5,7 @@ use calibr::view::HdriEnvironment;
 use calibr_axp::StudioAction;
 use dioxus_native::prelude::*;
 
+use crate::components::widgets::NumericSlider;
 use crate::render_studio::RenderQualityPreset;
 use crate::state::StudioState;
 use crate::viewport_bridge::{SharedViewportBridge, sync_bridge};
@@ -134,53 +135,65 @@ fn environment_card(
                     }
                 }
             }
-            div { class: "field-row",
-                span { class: "field-label", "HDRI Rot (°)" }
-                input {
-                    class: "field-input",
-                    r#type: "range",
-                    min: "0",
-                    max: "360",
-                    step: "5",
-                    value: "{rot_deg:.0}",
-                    oninput: move |evt: FormEvent| {
-                        if let Ok(v) = evt.value().trim().parse::<f32>()
-                            && v.is_finite()
-                        {
-                            let mut app = state.write();
-                            if !app.render_studio.running {
-                                app.render_studio.hdri_rotation_deg = v.clamp(0.0, 360.0);
-                                app.bump_scene_revision();
-                                sync_bridge(&bridge.read(), &app);
-                            }
+            NumericSlider {
+                id: "render.hdri_rotation".to_owned(),
+                label: "HDRI Rot".to_owned(),
+                value: f64::from(rot_deg),
+                min: 0.0,
+                max: 360.0,
+                step: 5.0,
+                unit: "°",
+                disabled: view.running,
+                on_preview: move |v: f64| {
+                    if v.is_finite() {
+                        let mut app = state.write();
+                        if !app.render_studio.running {
+                            app.render_studio.hdri_rotation_deg = (v as f32).clamp(0.0, 360.0);
+                            app.bump_scene_revision();
+                            sync_bridge(&bridge.read(), &app);
                         }
-                    },
-                }
-                span { class: "field-value mono", "{rot_deg:.0}°" }
+                    }
+                },
+                on_commit: move |v: f64| {
+                    if v.is_finite() {
+                        let mut app = state.write();
+                        if !app.render_studio.running {
+                            app.render_studio.hdri_rotation_deg = (v as f32).clamp(0.0, 360.0);
+                            app.bump_scene_revision();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    }
+                },
             }
-            div { class: "field-row",
-                span { class: "field-label", "Exposure" }
-                input {
-                    class: "field-input",
-                    r#type: "range",
-                    min: "0.2",
-                    max: "3.0",
-                    step: "0.05",
-                    value: "{exposure:.2}",
-                    oninput: move |evt: FormEvent| {
-                        if let Ok(v) = evt.value().trim().parse::<f32>()
-                            && v.is_finite()
-                        {
-                            let mut app = state.write();
-                            if !app.render_studio.running {
-                                app.render_studio.exposure = v.clamp(0.2, 3.0);
-                                app.bump_scene_revision();
-                                sync_bridge(&bridge.read(), &app);
-                            }
+            NumericSlider {
+                id: "render.exposure".to_owned(),
+                label: "Exposure".to_owned(),
+                value: f64::from(exposure),
+                min: 0.2,
+                max: 3.0,
+                step: 0.05,
+                unit: "EV",
+                disabled: view.running,
+                on_preview: move |v: f64| {
+                    if v.is_finite() {
+                        let mut app = state.write();
+                        if !app.render_studio.running {
+                            app.render_studio.exposure = (v as f32).clamp(0.2, 3.0);
+                            app.bump_scene_revision();
+                            sync_bridge(&bridge.read(), &app);
                         }
-                    },
-                }
-                span { class: "field-value mono", "{exposure:.2}" }
+                    }
+                },
+                on_commit: move |v: f64| {
+                    if v.is_finite() {
+                        let mut app = state.write();
+                        if !app.render_studio.running {
+                            app.render_studio.exposure = (v as f32).clamp(0.2, 3.0);
+                            app.bump_scene_revision();
+                            sync_bridge(&bridge.read(), &app);
+                        }
+                    }
+                },
             }
             div { class: "chip-row",
                 button {

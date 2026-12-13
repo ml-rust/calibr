@@ -1,6 +1,8 @@
 //! Interactive pre-execution `ToolSetup` state, defaults, and Apply dispatch for multi-parameter tools.
 
-use calibr::model::{Dimension, Unit};
+use std::collections::BTreeSet;
+
+use calibr::model::{BodyId, Dimension, Unit};
 use serde::{Deserialize, Serialize};
 
 use super::{InspectorPanel, StudioState};
@@ -456,7 +458,27 @@ impl StudioState {
                 let _ = self.append_mirror_feature_on(plane)?;
             }
             ToolSetupKind::Boolean => {
-                let _ = self.group_maker_selection()?;
+                let op = match setup.mode.trim().to_ascii_lowercase().as_str() {
+                    "" | "union" | "add" | "fuse" => "union",
+                    "cut" | "difference" | "diff" | "subtract" => "cut",
+                    "intersect" | "intersection" | "common" => "intersect",
+                    other => {
+                        return Err(AppError::Cli(format!("unsupported boolean mode `{other}`")));
+                    }
+                };
+                let bodies = self.available_boolean_body_ids();
+                if bodies.len() >= 2 {
+                    let (target_body, tool_body) = self.resolve_boolean_body_pair(&bodies);
+                    let _ = self.append_boolean_feature(op, target_body, tool_body)?;
+                } else if op == "union" {
+                    let _ = self.group_maker_selection()?;
+                } else {
+                    return Err(AppError::Cli(format!(
+                        "Boolean `{}` requires at least 2 bodies (found {})",
+                        setup.mode.trim(),
+                        bodies.len()
+                    )));
+                }
             }
             ToolSetupKind::AddBox => {
                 let w = self.eval_inline_length_mm(&setup.primary_value)?.max(0.5);
@@ -588,6 +610,152 @@ impl StudioState {
                 let _ = self.sheet_unfold_flat_pattern()?;
             }
         }
+        Ok(())
+    }
+
+    fn available_boolean_body_ids(&self) -> Vec<BodyId> {
+        if !self.scene.bodies.is_empty() {
+            return self.scene.bodies.keys().copied().collect();
+        }
+        if !self.bodies.is_empty() {
+            return self.bodies.iter().map(|b| BodyId(b.id)).collect();
+        }
+        self.history
+            .doc
+            .features()
+            .into_iter()
+            .filter_map(|f| f.body)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn resolve_boolean_body_pair(&self, bodies: &[BodyId]) -> (BodyId, BodyId) {
+        let selected: Vec<BodyId> = self
+            .scene
+            .selection
+            .selected_bodies
+            .iter()
+            .copied()
+            .filter(|id| bodies.contains(id))
+            .collect();
+        if selected.len() >= 2 {
+            return (selected[0], selected[1]);
+        }
+        if let Some(&target) = selected.first()
+            && let Some(tool) = bodies.iter().rev().copied().find(|&b| b != target)
+        {
+            return (target, tool);
+        }
+        let len = bodies.len();
+        (bodies[len - 2], bodies[len - 1])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::compute_scene_mass_props;
+    use calibr::model::CstDocument;
+
+    fn two_overlapping_boxes_state() -> Result<StudioState, AppError> {
+        let src = concat!(
+            "calibr 1\n",
+            "units mm\n",
+            "lifecycle in_work\n",
+            "body 1 \"Target Block\"\n",
+            "body 2 \"Tool Block\"\n",
+            "feature 1 box \"Base Box\" body=1 {\n",
+            "    origin = [0 mm, 0 mm, 0 mm]\n",
+            "    width = 40 mm\n",
+            "    depth = 30 mm\n",
+            "    height = 20 mm\n",
+            "}\n",
+            "feature 2 box \"Tool Box\" body=2 {\n",
+            "    origin = [20 mm, 5 mm, 2 mm]\n",
+            "    width = 30 mm\n",
+            "    depth = 20 mm\n",
+            "    height = 16 mm\n",
+            "}\n",
+        );
+        let mut state = StudioState::blank();
+        state.history.doc = CstDocument::parse(src)?;
+        let _ = state.evaluate_and_sync_scene()?;
+        Ok(state)
+    }
+
+    #[test]
+    fn tool_setup_boolean_dispatches_union_cut_and_intersect_cst_features() -> Result<(), AppError>
+    {
+        for (mode_label, expected_op, expected_vol_cm3) in [
+            ("Union", "union", 24.0 + 9.6 - 6.4),
+            ("Cut", "cut", 24.0 - 6.4),
+            ("Intersect", "intersect", 6.4),
+        ] {
+            let mut state = two_overlapping_boxes_state()?;
+            assert_eq!(state.bodies.len(), 2);
+
+            state.open_tool_setup(ToolSetupKind::Boolean);
+            if let InspectorPanel::ToolSetup(ref mut setup) = state.inspector {
+                setup.mode = mode_label.to_string();
+            }
+            state.apply_tool_setup()?;
+
+            assert_eq!(state.inspector, InspectorPanel::Hidden);
+            assert_eq!(
+                state.bodies.len(),
+                1,
+                "boolean {mode_label} should consume tool body"
+            );
+
+            let features = state.history.doc.features();
+            let last = features
+                .last()
+                .ok_or_else(|| AppError::Cli("missing boolean feature".to_owned()))?;
+            assert_eq!(last.kind, "boolean");
+            assert_eq!(last.params.get("op").map(String::as_str), Some(expected_op));
+            assert_eq!(last.params.get("target").map(String::as_str), Some("1"));
+            assert_eq!(last.params.get("tool").map(String::as_str), Some("2"));
+
+            let (vol_cm3, _, _) = compute_scene_mass_props(&state.scene);
+            assert!(
+                (vol_cm3 - expected_vol_cm3).abs() < 0.25,
+                "mode={mode_label}: expected volume ~{expected_vol_cm3:.2} cm^3, got {vol_cm3:.2}"
+            );
+        }
+
+        // Single-body fallback: Union emits Maker group, Cut/Intersect return explicit error.
+        let mut single = StudioState::default();
+        let _ = single.evaluate_and_sync_scene()?;
+        assert_eq!(single.bodies.len(), 1);
+
+        for bad_mode in ["Cut", "Intersect"] {
+            single.open_tool_setup(ToolSetupKind::Boolean);
+            if let InspectorPanel::ToolSetup(ref mut setup) = single.inspector {
+                setup.mode = bad_mode.to_string();
+            }
+            let Err(err) = single.apply_tool_setup() else {
+                return Err(AppError::Cli(format!(
+                    "{bad_mode} with <2 bodies must return AppError"
+                )));
+            };
+            assert!(
+                err.to_string().contains("at least 2 bodies"),
+                "unexpected error for {bad_mode}: {err}"
+            );
+        }
+
+        single.open_tool_setup(ToolSetupKind::Boolean);
+        single.apply_tool_setup()?;
+        assert_eq!(
+            single
+                .history
+                .doc
+                .features()
+                .last()
+                .map(|f| f.kind.as_str()),
+            Some("group")
+        );
         Ok(())
     }
 }

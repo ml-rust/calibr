@@ -140,6 +140,71 @@ impl StudioState {
         Ok(is_now_hole)
     }
 
+    /// Appends a parametric `boolean` feature (`"union"`, `"cut"`, or `"intersect"`) combining
+    /// `target_body` and `tool_body` and evaluates live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the operation mode is invalid, bodies match, or the CST patch / evaluation fails.
+    pub fn append_boolean_feature(
+        &mut self,
+        op: &str,
+        target_body: BodyId,
+        tool_body: BodyId,
+    ) -> Result<FeatureId, AppError> {
+        let norm_op = match op.trim().to_ascii_lowercase().as_str() {
+            "" | "union" | "add" | "fuse" => "union",
+            "cut" | "difference" | "diff" | "subtract" => "cut",
+            "intersect" | "intersection" | "common" => "intersect",
+            other => {
+                return Err(AppError::Cli(format!(
+                    "unsupported boolean operation `{other}`"
+                )));
+            }
+        };
+        if target_body == tool_body {
+            return Err(AppError::Cli(format!(
+                "boolean `{norm_op}` requires two distinct bodies (got Body {})",
+                target_body.0
+            )));
+        }
+        let fid = self.next_feature_id();
+        let op_title = match norm_op {
+            "cut" => "Cut",
+            "intersect" => "Intersect",
+            _ => "Union",
+        };
+        let label = format!("Boolean {op_title} {}", fid.0);
+        let mut deps = Vec::new();
+        for body in [target_body, tool_body] {
+            if let Some(dep_fid) = self.latest_feature_id_for_body(body)
+                && !deps.contains(&dep_fid)
+            {
+                deps.push(dep_fid);
+            }
+        }
+        let mut params = BTreeMap::new();
+        params.insert("op".to_string(), norm_op.to_string());
+        params.insert("target".to_string(), target_body.0.to_string());
+        params.insert("tool".to_string(), tool_body.0.to_string());
+        params.insert("consume_tool".to_string(), "true".to_string());
+        let mut decl = FeatureDecl::new(fid, "boolean", label.clone())
+            .with_deps(deps)
+            .with_params(params);
+        decl.body = Some(target_body);
+        let patch = CstPatch::single(PatchOp::InsertFeature {
+            before: self.insert_before_feature(),
+            feature: Box::new(decl),
+        });
+        self.apply_cst_patch(patch, format!("Boolean {op_title}"))?;
+        self.scene.selection.selected_bodies.remove(&tool_body);
+        for row in &mut self.features {
+            row.is_selected = row.id == fid.0;
+        }
+        self.toast = Some((false, format!("Applied {label}")));
+        Ok(fid)
+    }
+
     /// Appends a Maker boolean `group` feature (`Ctrl+G`) through [`CommandHistory`](crate::document::CommandHistory) and evaluates live.
     ///
     /// # Errors

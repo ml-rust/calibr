@@ -2100,6 +2100,7 @@ pub fn Inspector() -> Element {
                                 }
                                 if let Some((lbl, unit)) = secondary_spec {
                                     UnitExprInput {
+                                        id: Some("tool_setup.secondary".to_owned()),
                                         label: lbl.to_owned(),
                                         value: strip_matching_unit_suffix(&ts.secondary_value, unit),
                                         unit: unit.to_owned(),
@@ -2115,6 +2116,7 @@ pub fn Inspector() -> Element {
                                 }
                                 if let Some((lbl, unit)) = tertiary_spec {
                                     UnitExprInput {
+                                        id: Some("tool_setup.tertiary".to_owned()),
                                         label: lbl.to_owned(),
                                         value: strip_matching_unit_suffix(&ts.tertiary_value, unit),
                                         unit: unit.to_owned(),
@@ -2131,22 +2133,40 @@ pub fn Inspector() -> Element {
                                 if !axis_options.is_empty() {
                                     div { class: "segmented-control",
                                         for opt in axis_options {
-                                            button {
-                                                key: "tool-axis-{opt}",
-                                                class: if current_axis.eq_ignore_ascii_case(opt) {
-                                                    "seg-btn active"
-                                                } else {
-                                                    "seg-btn"
-                                                },
-                                                onclick: move |_| {
-                                                    let mut app = state.write();
-                                                    if let InspectorPanel::ToolSetup(ref mut setup) =
-                                                        app.inspector
-                                                    {
-                                                        setup.axis = (*opt).to_owned();
+                                            {
+                                                let axis_id = format!(
+                                                    "tool_setup.axis.{}",
+                                                    opt.trim().to_ascii_lowercase().replace(' ', "_")
+                                                );
+                                                let axis_id_mount = axis_id.clone();
+                                                rsx! {
+                                                    button {
+                                                        key: "tool-axis-{opt}",
+                                                        id: "{axis_id}",
+                                                        class: if current_axis.eq_ignore_ascii_case(opt) {
+                                                            "seg-btn active"
+                                                        } else {
+                                                            "seg-btn"
+                                                        },
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                axis_id_mount.clone(),
+                                                                evt.data(),
+                                                            );
+                                                        },
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                                app.inspector
+                                                            {
+                                                                setup.axis = (*opt).to_owned();
+                                                            }
+                                                        },
+                                                        "{opt}"
                                                     }
-                                                },
-                                                "{opt}"
+                                                }
                                             }
                                         }
                                     }
@@ -2154,22 +2174,40 @@ pub fn Inspector() -> Element {
                                 if !mode_options.is_empty() {
                                     div { class: "segmented-control",
                                         for opt in mode_options {
-                                            button {
-                                                key: "tool-mode-{opt}",
-                                                class: if current_mode.eq_ignore_ascii_case(opt) {
-                                                    "seg-btn active"
-                                                } else {
-                                                    "seg-btn"
-                                                },
-                                                onclick: move |_| {
-                                                    let mut app = state.write();
-                                                    if let InspectorPanel::ToolSetup(ref mut setup) =
-                                                        app.inspector
-                                                    {
-                                                        setup.mode = (*opt).to_owned();
+                                            {
+                                                let mode_id = format!(
+                                                    "tool_setup.mode.{}",
+                                                    opt.trim().to_ascii_lowercase().replace(' ', "_")
+                                                );
+                                                let mode_id_mount = mode_id.clone();
+                                                rsx! {
+                                                    button {
+                                                        key: "tool-mode-{opt}",
+                                                        id: "{mode_id}",
+                                                        class: if current_mode.eq_ignore_ascii_case(opt) {
+                                                            "seg-btn active"
+                                                        } else {
+                                                            "seg-btn"
+                                                        },
+                                                        onmounted: move |evt| {
+                                                            register_mounted_node(
+                                                                mounted_nodes,
+                                                                state,
+                                                                mode_id_mount.clone(),
+                                                                evt.data(),
+                                                            );
+                                                        },
+                                                        onclick: move |_| {
+                                                            let mut app = state.write();
+                                                            if let InspectorPanel::ToolSetup(ref mut setup) =
+                                                                app.inspector
+                                                            {
+                                                                setup.mode = (*opt).to_owned();
+                                                            }
+                                                        },
+                                                        "{opt}"
                                                     }
-                                                },
-                                                "{opt}"
+                                                }
                                             }
                                         }
                                     }

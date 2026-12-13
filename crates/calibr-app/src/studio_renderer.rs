@@ -666,6 +666,55 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
         | (u16::from(state.active_sketch.is_some()) << 15);
     dom_h.update(&dom_flags.to_le_bytes());
     dom_h.update(&state.sketch_plane_offset_mm.to_bits().to_le_bytes());
+    dom_h.update(&state.explode_factor.to_bits().to_le_bytes());
+    if let Some(step_id) = state.explode_selected_step {
+        dom_h.update(&[1]);
+        dom_h.update(&(step_id as u64).to_le_bytes());
+    } else {
+        dom_h.update(&[0]);
+    }
+    if let Some(body_id) = state.explode_draft_body_id {
+        dom_h.update(&[1]);
+        dom_h.update(&body_id.to_le_bytes());
+    } else {
+        dom_h.update(&[0]);
+    }
+    hash_str(&mut dom_h, &state.explode_draft_axis);
+    hash_str(&mut dom_h, &state.explode_draft_distance_text);
+    dom_h.update(&(state.explode_steps.len() as u64).to_le_bytes());
+    for step in &state.explode_steps {
+        dom_h.update(&(step.id as u64).to_le_bytes());
+        hash_str(&mut dom_h, &step.label);
+        dom_h.update(&step.body_id.to_le_bytes());
+        hash_f64_slice(&mut dom_h, &step.axis);
+        dom_h.update(&step.distance_mm.to_bits().to_le_bytes());
+    }
+    dom_h.update(&(state.collapsed_bodies.len() as u64).to_le_bytes());
+    for &bid in &state.collapsed_bodies {
+        dom_h.update(&bid.to_le_bytes());
+    }
+    dom_h.update(&(state.hole_bodies.len() as u64).to_le_bytes());
+    for &bid in &state.hole_bodies {
+        dom_h.update(&bid.to_le_bytes());
+    }
+    let cam = &state.scene.camera;
+    hash_f64_slice(
+        &mut dom_h,
+        &[cam.focal_length_mm, cam.f_stop, cam.focus_distance_mm],
+    );
+    dom_h.update(&[
+        u8::from(state.design_study.running),
+        u8::from(state.render_studio.running),
+    ]);
+    dom_h.update(&state.render_studio.samples_completed.to_le_bytes());
+    if let Some((rw, rh, ref bytes)) = state.render_studio.last_frame_rgba {
+        dom_h.update(&[1]);
+        dom_h.update(&rw.to_le_bytes());
+        dom_h.update(&rh.to_le_bytes());
+        dom_h.update(&(bytes.len() as u64).to_le_bytes());
+    } else {
+        dom_h.update(&[0]);
+    }
 
     hash_str(&mut dom_h, &state.doc_title);
     hash_str(&mut dom_h, &state.active_config);
@@ -699,6 +748,14 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     let _ = serde_json::to_writer(&mut w, &state.copilot.active_tab);
     let _ = serde_json::to_writer(&mut w, &state.copilot.popup);
     let _ = serde_json::to_writer(&mut w, &state.active_sim_collector);
+    let _ = serde_json::to_writer(&mut w, &state.scene.shading);
+    let _ = serde_json::to_writer(&mut w, &state.scene.hdri_env);
+    let _ = serde_json::to_writer(&mut w, &cam.projection);
+    let _ = serde_json::to_writer(&mut w, &state.design_study);
+    let _ = serde_json::to_writer(&mut w, &state.ergo);
+    let _ = serde_json::to_writer(&mut w, &state.ergo.report);
+    let _ = serde_json::to_writer(&mut w, &state.print_preflight);
+    let _ = serde_json::to_writer(&mut w, &state.render_studio);
     let sim = &state.sim_setup;
     let _ = serde_json::to_writer(&mut w, &sim.study_kind);
     let _ = serde_json::to_writer(&mut w, &sim.element_order);
@@ -856,13 +913,7 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     hash_f64_slice(&mut base_h, &cam.up);
     hash_f64_slice(
         &mut base_h,
-        &[
-            cam.fov_y,
-            cam.ortho_half_height,
-            cam.near,
-            cam.far,
-            state.explode_factor,
-        ],
+        &[cam.fov_y, cam.ortho_half_height, cam.near, cam.far],
     );
     let vp_flags = u8::from(state.viewcube_hovered)
         | (u8::from(state.show_contrast_matrix) << 1)
@@ -872,8 +923,6 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     base_h.update(&(state.active_measures.len() as u64).to_le_bytes());
     base_h.update(&(state.active_gizmo_handles.len() as u64).to_le_bytes());
     let mut bw = HasherWriter(&mut base_h);
-    let _ = serde_json::to_writer(&mut bw, &state.scene.shading);
-    let _ = serde_json::to_writer(&mut bw, &cam.projection);
     let _ = serde_json::to_writer(&mut bw, &state.overlay);
     if let Some(anchor) = state.sketch_draw_anchor {
         hash_f64_slice(&mut base_h, &anchor);
@@ -1911,6 +1960,184 @@ mod tests {
         state.open_popover_id = Some("topbar.workspace-switcher".to_owned());
         let d_pop = state_render_digests(&state, vp).0;
         assert_ne!(d_sheet, d_pop, "open_popover_id must invalidate dom_h");
+        Ok(())
+    }
+
+    #[test]
+    fn state_render_digests_invalidates_dom_on_hud_explode_tree_and_panel_states()
+    -> Result<(), String> {
+        use crate::render_studio::RenderQualityPreset;
+        use crate::state::ExplodeStepEntry;
+        use crate::study::StudyMethodKind;
+        use calibr::view::{HdriEnvironment, ProjectionMode, ShadingMode};
+        use calibr_ergo::PostureMode;
+
+        let mut state = StudioState::default();
+        state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+        let vp = [0, 0, 1280, 720];
+
+        let d0 = state_render_digests(&state, vp);
+        assert_eq!(
+            d0,
+            state_render_digests(&state, vp),
+            "digest must be deterministic"
+        );
+        let mut prev = d0.0;
+
+        state.scene.shading = ShadingMode::Wireframe;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "scene.shading must invalidate dom_h");
+        prev = d;
+
+        state.scene.camera.projection = ProjectionMode::Orthographic;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "camera.projection must invalidate dom_h");
+        prev = d;
+
+        state.explode_factor = 0.45;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "explode_factor must invalidate dom_h");
+        prev = d;
+
+        state.explode_steps.push(ExplodeStepEntry {
+            id: 1,
+            label: "Block".to_owned(),
+            body_id: 1,
+            axis: [1.0, 0.0, 0.0],
+            distance_mm: 40.0,
+        });
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "explode_steps must invalidate dom_h");
+        prev = d;
+
+        state.explode_selected_step = Some(1);
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "explode_selected_step must invalidate dom_h");
+        prev = d;
+
+        state.explode_draft_body_id = Some(1);
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "explode_draft_body_id must invalidate dom_h");
+        prev = d;
+
+        state.explode_draft_axis = "+Y".to_owned();
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "explode_draft_axis must invalidate dom_h");
+        prev = d;
+
+        state.explode_draft_distance_text = "75 mm".to_owned();
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "explode_draft_distance_text must invalidate dom_h");
+        prev = d;
+
+        state.collapsed_bodies.insert(1);
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "collapsed_bodies must invalidate dom_h");
+        prev = d;
+
+        state.hole_bodies.insert(1);
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "hole_bodies must invalidate dom_h");
+        prev = d;
+
+        state.render_studio.preset = RenderQualityPreset::Production;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "render_studio must invalidate dom_h");
+        prev = d;
+
+        state.scene.hdri_env = HdriEnvironment::OvercastOutdoor;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "scene.hdri_env must invalidate dom_h");
+        prev = d;
+
+        state.scene.camera.focal_length_mm = 85.0;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "camera.focal_length_mm must invalidate dom_h");
+        prev = d;
+
+        state.scene.camera.f_stop = 2.8;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "camera.f_stop must invalidate dom_h");
+        prev = d;
+
+        state.scene.camera.focus_distance_mm = 240.0;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "camera.focus_distance_mm must invalidate dom_h");
+        prev = d;
+
+        state.design_study.method = StudyMethodKind::Nsga2;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "design_study must invalidate dom_h");
+        prev = d;
+
+        state.ergo.posture = PostureMode::Seated;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "ergo must invalidate dom_h");
+        prev = d;
+
+        state.recompute_ergonomics();
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "ergo.report must invalidate dom_h");
+        prev = d;
+
+        state.print_preflight.config.max_overhang_deg = 30.0;
+        let d = state_render_digests(&state, vp).0;
+        assert_ne!(prev, d, "print_preflight must invalidate dom_h");
+        let _ = prev;
+        Ok(())
+    }
+
+    #[test]
+    fn tool_setup_inspector_exposes_semantic_ids_for_all_controls() -> Result<(), String> {
+        use crate::state::ToolSetupKind;
+
+        let mut state = StudioState::default();
+        state.open_tool_setup(ToolSetupKind::AddBox);
+        let box_renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        for id in [
+            "tool_setup.primary",
+            "tool_setup.secondary",
+            "tool_setup.tertiary",
+            "tool_setup.apply",
+            "tool_setup.cancel",
+        ] {
+            assert!(
+                box_renderer.element_rect_physical(id).is_some(),
+                "expected '{id}' for AddBox ToolSetup"
+            );
+        }
+
+        state.open_tool_setup(ToolSetupKind::LinearPattern);
+        let pattern_renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        for id in [
+            "tool_setup.primary",
+            "tool_setup.secondary",
+            "tool_setup.axis.x",
+            "tool_setup.axis.y",
+            "tool_setup.axis.z",
+            "tool_setup.apply",
+            "tool_setup.cancel",
+        ] {
+            assert!(
+                pattern_renderer.element_rect_physical(id).is_some(),
+                "expected '{id}' for LinearPattern ToolSetup"
+            );
+        }
+
+        state.open_tool_setup(ToolSetupKind::Boolean);
+        let bool_renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        for id in [
+            "tool_setup.mode.union",
+            "tool_setup.mode.cut",
+            "tool_setup.mode.intersect",
+            "tool_setup.apply",
+            "tool_setup.cancel",
+        ] {
+            assert!(
+                bool_renderer.element_rect_physical(id).is_some(),
+                "expected '{id}' for Boolean ToolSetup"
+            );
+        }
         Ok(())
     }
 

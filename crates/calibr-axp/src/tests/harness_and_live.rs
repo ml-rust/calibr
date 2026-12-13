@@ -1709,6 +1709,7 @@ fn studio_action_oneof_schema_bijection_and_validation() -> TestResult {
         },
         StudioAction::SketchStart {
             plane: Some("xy".to_owned()),
+            offset_mm: None,
             body_id: None,
             face_index: None,
         },

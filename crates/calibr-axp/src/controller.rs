@@ -448,6 +448,9 @@ pub enum StudioAction {
         /// Optional plane name (`"xy"`, `"xz"`, `"yz"`, or `"selected_face"`).
         #[serde(default)]
         plane: Option<String>,
+        /// Optional signed offset in mm along the plane normal (`0.0` when omitted).
+        #[serde(default)]
+        offset_mm: Option<f64>,
         /// Optional target body identifier when sketching on a planar B-Rep face.
         #[serde(default)]
         body_id: Option<u64>,

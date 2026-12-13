@@ -818,6 +818,7 @@ pub(crate) fn studio_action_input_schema() -> Value {
                     "plane",
                     json!({ "type": ["string", "null"], "enum": ["xy", "xz", "yz", "selected_face"] }),
                 ),
+                ("offset_mm", json!({ "type": ["number", "null"] })),
                 (
                     "body_id",
                     json!({ "type": ["integer", "null"], "minimum": 1 }),

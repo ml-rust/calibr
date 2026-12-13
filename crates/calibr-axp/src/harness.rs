@@ -39,8 +39,8 @@ pub const SESSION_MAGIC: &[u8; 8] = b"CALRSES2";
 pub const CALIBR_CAD_SKILL: &str = "\
 Calibr CAD assistant. Use tools or delegate_worker (modeler|analyst_and_mfg).
 1. Consult first on open-ended requests or pure questions; do NOT mutate until specs are given/confirmed.
-2. Never print CST; call calibr_doc_apply_cst (dry_run:false, skip dry runs). Put mm on EVERY number/point, 1 key=value/line.
-3. Never put 2 boxes on 1 body. Use distinct body IDs or ONE extrude polygon (plane=\"yz\"/\"xz\"/\"xy\"). On plane=\"xz\" (-Y normal), cut needs symmetric=true and origin_uv=(x,z).
+2. Never print CST; call calibr_doc_apply_cst (dry_run:false, skip dry runs).
+3. Additive primitives or extrudes targeting the same `body=N` auto-union; use `merge=false` or distinct `body=N` for separate bodies.
 CST:
 calibr 1
 units mm
@@ -48,16 +48,15 @@ lifecycle in_work
 body 1 \"Stand\"
 feature 1 extrude \"Profile\" body=1 {
   plane = \"yz\"
-  points = \"[(0 mm,0 mm),(90 mm,0 mm),(90 mm,22 mm),(82 mm,22 mm),(82 mm,10 mm),(66 mm,10 mm),(38 mm,92 mm),(28 mm,92 mm),(56 mm,10 mm),(0 mm,10 mm)]\"
-  distance = 76 mm
+  points = \"[(0,0),(90,0),(90,22),(82,22),(82,10),(66,10),(38,92),(28,92),(56,10),(0,10)]\"
+  distance = 76
 }
 feature 2 cut \"Slot\" body=1 deps=1 {
   plane = \"xz\"
-  origin_uv = (30 mm,16 mm)
-  width = 16 mm
-  height = 26 mm
-  distance = 120 mm
-  symmetric = true
+  origin_uv = (30, 16)
+  width = 16
+  height = 26
+  distance = 120
 }
 Reply concisely (<120 words, EN/BM) as one assistant (\"I built...\"). Never mention internal workers, tools, jobs, dry runs, or unasked-for caveats.";
 
@@ -66,7 +65,7 @@ const WORKER_SYSTEM_PROMPT: &str = "\
 You are a focused Calibr engineering specialist worker.
 Execute ONLY the assigned task using your scoped typed tools, then return a concise summary \
 with exact revision tags, numeric results, and output paths.
-Inside `.calibr` CST `{ ... }` blocks, put ONE `key = value` per line and always include units (e.g. `origin = (0 mm, 58 mm, 10 mm)`, `width = 80 mm`).";
+Inside `.calibr` CST `{ ... }` blocks, bare numbers inherit the document `units` header and multiple `key = value` pairs may be separated by newlines, `;`, or `,`.";
 
 /// Modeler specialist worker capability scope.
 pub const MODELER_CAPABILITIES: &[&str] = &[

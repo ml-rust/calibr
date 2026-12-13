@@ -70,6 +70,8 @@ pub const STATE_URI_WORKSPACE_FILES: &str = "state://workspace/files";
 pub const STATE_URI_DOCUMENT_CST: &str = "state://document/cst";
 /// State URI for live B-Rep topology summary (bodies, faces, edges, geometric signatures, and PTN tags).
 pub const STATE_URI_MODEL_TOPOLOGY: &str = "state://model/topology";
+/// State URI for live FEA simulation study setup, multi-item supports/loads, mesh controls, and solver results.
+pub const STATE_URI_SIM_STUDY: &str = "state://studio/sim_study";
 
 /// Default maximum number of undo entries retained in [`CommandHistory`].
 pub const DEFAULT_UNDO_CAPACITY: usize = 128;
@@ -440,6 +442,8 @@ pub struct LiveEngineSync {
     pub eval_revision: u64,
     /// Monotonic live scene/viewport revision stamp.
     pub scene_revision: u64,
+    /// Optional serialized live FEA simulation study snapshot for `state://studio/sim_study`.
+    pub sim_study: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +488,7 @@ pub(crate) struct SessionInner {
     pub(crate) live_undo_depth: Option<usize>,
     pub(crate) live_redo_depth: Option<usize>,
     pub(crate) last_live_sync_stamp: Option<LiveSyncStamp>,
+    pub(crate) sim_study: Option<Value>,
 }
 
 impl SessionInner {
@@ -658,6 +663,7 @@ impl CadSessionEngine {
             live_undo_depth: None,
             live_redo_depth: None,
             last_live_sync_stamp: None,
+            sim_study: None,
         }));
 
         state_store.register_provider(
@@ -721,6 +727,7 @@ impl CadSessionEngine {
             live_undo_depth: None,
             live_redo_depth: None,
             last_live_sync_stamp: None,
+            sim_study: None,
         }));
 
         state_store.register_provider(
@@ -774,6 +781,7 @@ impl CadSessionEngine {
             let selection_changed = guard.selection_summary != sync.selection_summary;
             let depth_changed = guard.live_undo_depth != Some(sync.undo_depth)
                 || guard.live_redo_depth != Some(sync.redo_depth);
+            let sim_study_changed = sync.sim_study.is_some() && guard.sim_study != sync.sim_study;
 
             if !doc_changed
                 && !eval_changed
@@ -782,6 +790,7 @@ impl CadSessionEngine {
                 && !view_changed
                 && !selection_changed
                 && !depth_changed
+                && !sim_study_changed
             {
                 guard.last_live_sync_stamp = Some(new_stamp);
                 return false;
@@ -811,6 +820,9 @@ impl CadSessionEngine {
             }
             if selection_changed {
                 guard.selection_summary = sync.selection_summary;
+            }
+            if sim_study_changed {
+                guard.sim_study = sync.sim_study;
             }
             guard.live_undo_depth = Some(sync.undo_depth);
             guard.live_redo_depth = Some(sync.redo_depth);
@@ -853,6 +865,9 @@ impl CadSessionEngine {
             if depth_changed {
                 dirty.insert(STATE_URI_PROJECT_SUMMARY);
                 dirty.insert(STATE_URI_DOCUMENT_HISTORY);
+            }
+            if sim_study_changed {
+                dirty.insert(STATE_URI_SIM_STUDY);
             }
             let uris: Vec<&str> = dirty.into_iter().collect();
             guard.uri_revs.bump_many(&uris)

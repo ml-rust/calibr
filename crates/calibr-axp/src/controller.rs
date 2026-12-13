@@ -609,6 +609,228 @@ pub enum StudioAction {
         /// Plot mode slug (`"von_mises"`, `"displacement"`, or `"fos"`).
         mode: String,
     },
+    /// Adds a structural support item (`Fixed`, `Roller`, `Pin`, `PrescribedDisplacement`, `Symmetry`, or `ElasticWinkler`).
+    SimAddSupport {
+        /// Support formulation slug (`"fixed"`, `"roller"`, `"pin"`, `"prescribed_displacement"`, `"symmetry"`, `"elastic_winkler"`).
+        #[serde(default)]
+        kind: Option<String>,
+        /// Optional named face set (for example `"X-min"`, `"Face 1 (Body 1)"`).
+        #[serde(default)]
+        face_set: Option<String>,
+        /// Optional target body identifier when specifying a face directly.
+        #[serde(default)]
+        body_id: Option<u64>,
+        /// Optional target face index when specifying a face directly.
+        #[serde(default)]
+        face_index: Option<u32>,
+        /// Optional display name for the support item.
+        #[serde(default)]
+        name: Option<String>,
+        /// Optional localized patch kind (`"circular"` or `"rect"`).
+        #[serde(default)]
+        patch_kind: Option<String>,
+        /// Optional patch center `[x, y, z]` in millimeters.
+        #[serde(default)]
+        center_mm: Option<[f64; 3]>,
+        /// Optional circular patch diameter in millimeters (`> 0`).
+        #[serde(default)]
+        diameter_mm: Option<f64>,
+        /// Optional rectangular patch width in millimeters (`> 0`).
+        #[serde(default)]
+        width_mm: Option<f64>,
+        /// Optional rectangular patch height in millimeters (`> 0`).
+        #[serde(default)]
+        height_mm: Option<f64>,
+        /// Optional rectangular patch tangent U vector.
+        #[serde(default)]
+        tangent_u: Option<[f64; 3]>,
+        /// Optional explicit unit normal override for `roller` or `symmetry`.
+        #[serde(default)]
+        normal: Option<[f64; 3]>,
+        /// Optional cylindrical `pin` radial restraint toggle.
+        #[serde(default)]
+        radial_fixed: Option<bool>,
+        /// Optional cylindrical `pin` axial restraint toggle.
+        #[serde(default)]
+        axial_fixed: Option<bool>,
+        /// Optional cylindrical `pin` tangential restraint toggle.
+        #[serde(default)]
+        tangential_fixed: Option<bool>,
+        /// Optional axis origin `[x, y, z]` in millimeters for `pin`.
+        #[serde(default)]
+        axis_origin_mm: Option<[f64; 3]>,
+        /// Optional axis direction vector for `pin`.
+        #[serde(default)]
+        axis_dir: Option<[f64; 3]>,
+        /// Optional restrained axis toggles `[x, y, z]` for `prescribed_displacement`.
+        #[serde(default)]
+        fix_xyz: Option<[bool; 3]>,
+        /// Optional prescribed displacements `[ux, uy, uz]` in millimeters.
+        #[serde(default)]
+        disp_mm: Option<[f64; 3]>,
+        /// Optional normal Winkler foundation stiffness in `N/mm^3`.
+        #[serde(default)]
+        k_n_n_mm3: Option<f64>,
+        /// Optional tangential Winkler foundation stiffness in `N/mm^3`.
+        #[serde(default)]
+        k_t_n_mm3: Option<f64>,
+    },
+    /// Removes a structural support item by zero-based `index` or `id` (defaults to active support).
+    SimRemoveSupport {
+        /// Optional zero-based support index to remove.
+        #[serde(default)]
+        index: Option<usize>,
+        /// Optional support item identifier to remove.
+        #[serde(default)]
+        id: Option<u64>,
+    },
+    /// Selects the active structural support item by zero-based `index`.
+    SimSelectSupport {
+        /// Zero-based index into `sim_setup.supports`.
+        index: usize,
+    },
+    /// Adds a structural load item (`DistributedForce`, `Pressure`, `PointForce`, `Torque`, `Hydrostatic`, `Bearing`, `RemoteForce`, `Gravity`, or `Centrifugal`).
+    SimAddLoad {
+        /// Load formulation slug (`"distributed_force"`, `"pressure"`, `"point_force"`, `"torque"`, `"hydrostatic"`, `"bearing"`, `"remote_force"`, `"gravity"`, `"centrifugal"`).
+        #[serde(default)]
+        kind: Option<String>,
+        /// Optional named face set (for example `"X-max"`, `"Face 2 (Body 1)"`).
+        #[serde(default)]
+        face_set: Option<String>,
+        /// Optional target body identifier when specifying a face directly.
+        #[serde(default)]
+        body_id: Option<u64>,
+        /// Optional target face index when specifying a face directly.
+        #[serde(default)]
+        face_index: Option<u32>,
+        /// Optional display name for the load item.
+        #[serde(default)]
+        name: Option<String>,
+        /// Optional localized patch kind (`"circular"` or `"rect"`).
+        #[serde(default)]
+        patch_kind: Option<String>,
+        /// Optional patch center `[x, y, z]` in millimeters.
+        #[serde(default)]
+        center_mm: Option<[f64; 3]>,
+        /// Optional circular patch diameter in millimeters (`> 0`).
+        #[serde(default)]
+        diameter_mm: Option<f64>,
+        /// Optional rectangular patch width in millimeters (`> 0`).
+        #[serde(default)]
+        width_mm: Option<f64>,
+        /// Optional rectangular patch height in millimeters (`> 0`).
+        #[serde(default)]
+        height_mm: Option<f64>,
+        /// Optional rectangular patch tangent U vector.
+        #[serde(default)]
+        tangent_u: Option<[f64; 3]>,
+        /// Optional 3D point coordinates `[x, y, z]` in millimeters for `point_force`.
+        #[serde(default)]
+        point_mm: Option<[f64; 3]>,
+        /// Optional force vector `[Fx, Fy, Fz]` in Newtons.
+        #[serde(default)]
+        force_n: Option<[f64; 3]>,
+        /// Optional uniform pressure or hydrostatic reference pressure `p0` in MPa.
+        #[serde(default)]
+        pressure_mpa: Option<f64>,
+        /// Optional rotational torque magnitude in `N·m`.
+        #[serde(default)]
+        torque_nm: Option<f64>,
+        /// Optional reference or pilot point `[x, y, z]` in millimeters.
+        #[serde(default)]
+        ref_point_mm: Option<[f64; 3]>,
+        /// Optional axis direction vector (`torque`, `bearing`, `centrifugal`).
+        #[serde(default)]
+        axis_dir: Option<[f64; 3]>,
+        /// Optional remote moment vector `[Mx, My, Mz]` in `N·m`.
+        #[serde(default)]
+        moment_nm: Option<[f64; 3]>,
+        /// Optional gravity acceleration vector `[gx, gy, gz]` in `m/s^2`.
+        #[serde(default)]
+        gravity_m_s2: Option<[f64; 3]>,
+        /// Optional fluid mass density in `kg/m^3` for `hydrostatic`.
+        #[serde(default)]
+        fluid_density_kg_m3: Option<f64>,
+        /// Optional compressive-only flag for `hydrostatic`.
+        #[serde(default)]
+        compressive_only: Option<bool>,
+        /// Optional bearing radial load direction vector.
+        #[serde(default)]
+        bearing_load_dir: Option<[f64; 3]>,
+        /// Optional bearing resultant force in Newtons.
+        #[serde(default)]
+        bearing_total_force_n: Option<f64>,
+        /// Optional angular velocity `omega` in `rad/s` for `centrifugal`.
+        #[serde(default)]
+        omega_rad_s: Option<f64>,
+        /// Optional angular acceleration `alpha` in `rad/s^2` for `centrifugal`.
+        #[serde(default)]
+        alpha_rad_s2: Option<f64>,
+        /// Optional RBE coupling mode (`"consistent_couple"`, `"rigid_rbe2"`, `"distributing_rbe3"`, `"deformable_rbe3"`).
+        #[serde(default)]
+        coupling: Option<String>,
+    },
+    /// Removes a structural load item by zero-based `index` or `id` (defaults to active load).
+    SimRemoveLoad {
+        /// Optional zero-based load index to remove.
+        #[serde(default)]
+        index: Option<usize>,
+        /// Optional load item identifier to remove.
+        #[serde(default)]
+        id: Option<u64>,
+    },
+    /// Selects the active structural load item by zero-based `index`.
+    SimSelectLoad {
+        /// Zero-based index into `sim_setup.loads`.
+        index: usize,
+    },
+    /// Adds or replaces a local tetrahedral mesh refinement control on a face, patch, or 3D point.
+    SimSetMeshControl {
+        /// Optional named face set (for example `"X-max"`, `"Face 2 (Body 1)"`).
+        #[serde(default)]
+        face_set: Option<String>,
+        /// Optional target body identifier when specifying a face directly.
+        #[serde(default)]
+        body_id: Option<u64>,
+        /// Optional target face index when specifying a face directly.
+        #[serde(default)]
+        face_index: Option<u32>,
+        /// Optional localized patch kind (`"circular"` or `"rect"`).
+        #[serde(default)]
+        patch_kind: Option<String>,
+        /// Optional patch center `[x, y, z]` in millimeters.
+        #[serde(default)]
+        center_mm: Option<[f64; 3]>,
+        /// Optional circular patch diameter in millimeters (`> 0`).
+        #[serde(default)]
+        diameter_mm: Option<f64>,
+        /// Optional rectangular patch width in millimeters (`> 0`).
+        #[serde(default)]
+        width_mm: Option<f64>,
+        /// Optional rectangular patch height in millimeters (`> 0`).
+        #[serde(default)]
+        height_mm: Option<f64>,
+        /// Optional rectangular patch tangent U vector.
+        #[serde(default)]
+        tangent_u: Option<[f64; 3]>,
+        /// Optional 3D refinement point `[x, y, z]` in millimeters.
+        #[serde(default)]
+        point_mm: Option<[f64; 3]>,
+        /// Target local element edge length in millimeters (`> 0`).
+        target_edge_mm: f64,
+        /// Optional Lipschitz growth rate (`> 1.0`, default `1.35`).
+        #[serde(default)]
+        growth_rate: Option<f64>,
+        /// Optional explicit spherical refinement radius in millimeters.
+        #[serde(default)]
+        radius_mm: Option<f64>,
+        /// Optional display name for the mesh control.
+        #[serde(default)]
+        name: Option<String>,
+        /// When `true`, clears existing mesh controls before inserting this control.
+        #[serde(default)]
+        clear: Option<bool>,
+    },
 }
 
 impl StudioAction {
@@ -732,6 +954,13 @@ impl StudioAction {
             Self::SimSetElementOrder { .. } => "sim_set_element_order",
             Self::SimSetStudyKind { .. } => "sim_set_study_kind",
             Self::SimSetPlotMode { .. } => "sim_set_plot_mode",
+            Self::SimAddSupport { .. } => "sim_add_support",
+            Self::SimRemoveSupport { .. } => "sim_remove_support",
+            Self::SimSelectSupport { .. } => "sim_select_support",
+            Self::SimAddLoad { .. } => "sim_add_load",
+            Self::SimRemoveLoad { .. } => "sim_remove_load",
+            Self::SimSelectLoad { .. } => "sim_select_load",
+            Self::SimSetMeshControl { .. } => "sim_set_mesh_control",
         }
     }
 }

@@ -19,9 +19,9 @@ use crate::engine::{
     ActiveViewSnapshot, CAD_FILE_EXTENSIONS, CadSessionEngine, MAX_WORKSPACE_FILES,
     STATE_URI_DOCUMENT_CST, STATE_URI_DOCUMENT_HISTORY, STATE_URI_DRAWING_REVIEW,
     STATE_URI_FEATURES_TIMELINE, STATE_URI_MODEL_TOPOLOGY, STATE_URI_PROJECT_SUMMARY,
-    STATE_URI_SELECTION_ACTIVE, STATE_URI_SKETCH_DIAGNOSTICS, STATE_URI_SOLVER_STATUS,
-    STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES, SelectionSummary, SessionInner,
-    SolverStatus,
+    STATE_URI_SELECTION_ACTIVE, STATE_URI_SIM_STUDY, STATE_URI_SKETCH_DIAGNOSTICS,
+    STATE_URI_SOLVER_STATUS, STATE_URI_VIEWPORT_CAMERA, STATE_URI_WORKSPACE_FILES,
+    SelectionSummary, SessionInner, SolverStatus,
 };
 use crate::review::review_drawing;
 
@@ -42,6 +42,7 @@ pub(crate) const DOC_MUTATION_URIS: &[&str] = &[
     STATE_URI_DOCUMENT_HISTORY,
     STATE_URI_DOCUMENT_CST,
     STATE_URI_MODEL_TOPOLOGY,
+    STATE_URI_SIM_STUDY,
 ];
 
 pub(crate) const RESET_MUTATION_URIS: &[&str] = &[
@@ -54,6 +55,7 @@ pub(crate) const RESET_MUTATION_URIS: &[&str] = &[
     STATE_URI_DOCUMENT_HISTORY,
     STATE_URI_DOCUMENT_CST,
     STATE_URI_MODEL_TOPOLOGY,
+    STATE_URI_SIM_STUDY,
 ];
 
 /// Monotonic per-URI revision counters starting at `1` for each lazy engine state URI.
@@ -70,6 +72,7 @@ pub(crate) struct UriRevisions {
     pub(crate) workspace_files: u64,
     pub(crate) document_cst: u64,
     pub(crate) model_topology: u64,
+    pub(crate) sim_study: u64,
 }
 
 impl Default for UriRevisions {
@@ -86,6 +89,7 @@ impl Default for UriRevisions {
             workspace_files: 1,
             document_cst: 1,
             model_topology: 1,
+            sim_study: 1,
         }
     }
 }
@@ -148,6 +152,7 @@ impl UriRevisions {
                 JSON_CONTENT_TYPE,
                 &mut self.model_topology,
             ),
+            STATE_URI_SIM_STUDY => (STATE_URI_SIM_STUDY, JSON_CONTENT_TYPE, &mut self.sim_study),
             _ => return None,
         };
         *slot = slot.saturating_add(1);
@@ -217,6 +222,7 @@ impl UriRevisions {
                 JSON_CONTENT_TYPE,
                 self.model_topology,
             ),
+            (STATE_URI_SIM_STUDY, JSON_CONTENT_TYPE, self.sim_study),
         ];
         all.into_iter()
             .filter(|(uri, _, _)| prefix.is_none_or(|p| uri.starts_with(p)))
@@ -487,6 +493,30 @@ impl StateProvider for CadEngineStateProvider {
                     )
                 };
                 let val = build_model_topology_from_eval(doc_rev, eval.as_deref());
+                (JSON_CONTENT_TYPE, rev, val)
+            }
+            STATE_URI_SIM_STUDY => {
+                let (rev, sim_study, status): (u64, Option<Value>, SolverStatus) = {
+                    let guard = inner.read().unwrap_or_else(PoisonError::into_inner);
+                    (
+                        guard.uri_revs.sim_study,
+                        guard.sim_study.clone(),
+                        guard.solver_status.clone(),
+                    )
+                };
+                let val = sim_study.unwrap_or_else(|| {
+                    json!({
+                        "study_kind": "Static",
+                        "element_order": "Tet4",
+                        "material_id": null,
+                        "supports": [],
+                        "loads": [],
+                        "mesh_controls": [],
+                        "active_support_idx": 0,
+                        "active_load_idx": 0,
+                        "last_fea": status.last_fea,
+                    })
+                });
                 (JSON_CONTENT_TYPE, rev, val)
             }
             _ => return None,

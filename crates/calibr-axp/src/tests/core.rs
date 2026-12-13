@@ -2310,6 +2310,7 @@ async fn live_engine_sync_skips_redundant_updates_and_preserves_revision_on_came
         doc_hash,
         eval_revision: 1,
         scene_revision: 1,
+        sim_study: None,
     };
 
     assert!(host.engine().sync_from_live_state(sync.clone()));

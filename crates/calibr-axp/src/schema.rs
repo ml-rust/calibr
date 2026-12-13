@@ -61,6 +61,24 @@ fn vec3_schema() -> Value {
     })
 }
 
+fn nullable_vec3_schema() -> Value {
+    json!({
+        "type": ["array", "null"],
+        "items": { "type": "number" },
+        "minItems": 3,
+        "maxItems": 3
+    })
+}
+
+fn nullable_bool3_schema() -> Value {
+    json!({
+        "type": ["array", "null"],
+        "items": { "type": "boolean" },
+        "minItems": 3,
+        "maxItems": 3
+    })
+}
+
 fn sketch_point_ref_schema() -> Value {
     json!({
         "type": ["object", "null"],
@@ -77,7 +95,7 @@ fn expr_or_num_schema() -> Value {
     json!({ "type": ["string", "number"] })
 }
 
-/// Returns the strict 111-variant `oneOf` JSON Schema for `calibr.ui.action`.
+/// Returns the strict 123-variant `oneOf` JSON Schema for `calibr.ui.action`.
 #[must_use]
 pub(crate) fn studio_action_input_schema() -> Value {
     let branches = vec![
@@ -1064,6 +1082,233 @@ pub(crate) fn studio_action_input_schema() -> Value {
                 json!({ "type": "string", "enum": ["von_mises", "displacement", "fos"] }),
             )]),
             &["mode"],
+        ),
+        branch(
+            "sim_add_support",
+            "Add a structural support item (fixed, roller, pin, prescribed_displacement, symmetry, or elastic_winkler).",
+            props(&[
+                (
+                    "kind",
+                    json!({
+                        "type": ["string", "null"],
+                        "enum": ["fixed", "roller", "pin", "prescribed_displacement", "symmetry", "elastic_winkler"]
+                    }),
+                ),
+                ("face_set", json!({ "type": ["string", "null"] })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "face_index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                ("name", json!({ "type": ["string", "null"] })),
+                (
+                    "patch_kind",
+                    json!({ "type": ["string", "null"], "enum": ["circular", "rect"] }),
+                ),
+                ("center_mm", nullable_vec3_schema()),
+                (
+                    "diameter_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "width_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "height_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                ("tangent_u", nullable_vec3_schema()),
+                ("normal", nullable_vec3_schema()),
+                ("radial_fixed", json!({ "type": ["boolean", "null"] })),
+                ("axial_fixed", json!({ "type": ["boolean", "null"] })),
+                ("tangential_fixed", json!({ "type": ["boolean", "null"] })),
+                ("axis_origin_mm", nullable_vec3_schema()),
+                ("axis_dir", nullable_vec3_schema()),
+                ("fix_xyz", nullable_bool3_schema()),
+                ("disp_mm", nullable_vec3_schema()),
+                (
+                    "k_n_n_mm3",
+                    json!({ "type": ["number", "null"], "minimum": 0 }),
+                ),
+                (
+                    "k_t_n_mm3",
+                    json!({ "type": ["number", "null"], "minimum": 0 }),
+                ),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_remove_support",
+            "Remove a structural support item by zero-based index or identifier.",
+            props(&[
+                (
+                    "index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                ("id", json!({ "type": ["integer", "null"], "minimum": 1 })),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_select_support",
+            "Select the active structural support item by zero-based index.",
+            props(&[("index", json!({ "type": "integer", "minimum": 0 }))]),
+            &["index"],
+        ),
+        branch(
+            "sim_add_load",
+            "Add a structural load item (distributed_force, pressure, point_force, torque, hydrostatic, bearing, remote_force, gravity, or centrifugal).",
+            props(&[
+                (
+                    "kind",
+                    json!({
+                        "type": ["string", "null"],
+                        "enum": [
+                            "distributed_force",
+                            "pressure",
+                            "point_force",
+                            "torque",
+                            "hydrostatic",
+                            "bearing",
+                            "remote_force",
+                            "gravity",
+                            "centrifugal"
+                        ]
+                    }),
+                ),
+                ("face_set", json!({ "type": ["string", "null"] })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "face_index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                ("name", json!({ "type": ["string", "null"] })),
+                (
+                    "patch_kind",
+                    json!({ "type": ["string", "null"], "enum": ["circular", "rect"] }),
+                ),
+                ("center_mm", nullable_vec3_schema()),
+                (
+                    "diameter_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "width_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "height_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                ("tangent_u", nullable_vec3_schema()),
+                ("point_mm", nullable_vec3_schema()),
+                ("force_n", nullable_vec3_schema()),
+                ("pressure_mpa", json!({ "type": ["number", "null"] })),
+                ("torque_nm", json!({ "type": ["number", "null"] })),
+                ("ref_point_mm", nullable_vec3_schema()),
+                ("axis_dir", nullable_vec3_schema()),
+                ("moment_nm", nullable_vec3_schema()),
+                ("gravity_m_s2", nullable_vec3_schema()),
+                (
+                    "fluid_density_kg_m3",
+                    json!({ "type": ["number", "null"], "minimum": 0 }),
+                ),
+                ("compressive_only", json!({ "type": ["boolean", "null"] })),
+                ("bearing_load_dir", nullable_vec3_schema()),
+                (
+                    "bearing_total_force_n",
+                    json!({ "type": ["number", "null"] }),
+                ),
+                ("omega_rad_s", json!({ "type": ["number", "null"] })),
+                ("alpha_rad_s2", json!({ "type": ["number", "null"] })),
+                (
+                    "coupling",
+                    json!({
+                        "type": ["string", "null"],
+                        "enum": [
+                            "consistent_couple",
+                            "rigid_rbe2",
+                            "distributing_rbe3",
+                            "deformable_rbe3"
+                        ]
+                    }),
+                ),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_remove_load",
+            "Remove a structural load item by zero-based index or identifier.",
+            props(&[
+                (
+                    "index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                ("id", json!({ "type": ["integer", "null"], "minimum": 1 })),
+            ]),
+            &[],
+        ),
+        branch(
+            "sim_select_load",
+            "Select the active structural load item by zero-based index.",
+            props(&[("index", json!({ "type": "integer", "minimum": 0 }))]),
+            &["index"],
+        ),
+        branch(
+            "sim_set_mesh_control",
+            "Add or replace a local tetrahedral mesh refinement control on a face, patch, or 3D point.",
+            props(&[
+                ("face_set", json!({ "type": ["string", "null"] })),
+                (
+                    "body_id",
+                    json!({ "type": ["integer", "null"], "minimum": 1 }),
+                ),
+                (
+                    "face_index",
+                    json!({ "type": ["integer", "null"], "minimum": 0 }),
+                ),
+                (
+                    "patch_kind",
+                    json!({ "type": ["string", "null"], "enum": ["circular", "rect"] }),
+                ),
+                ("center_mm", nullable_vec3_schema()),
+                (
+                    "diameter_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "width_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "height_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                ("tangent_u", nullable_vec3_schema()),
+                ("point_mm", nullable_vec3_schema()),
+                (
+                    "target_edge_mm",
+                    json!({ "type": "number", "exclusiveMinimum": 0 }),
+                ),
+                (
+                    "growth_rate",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 1 }),
+                ),
+                (
+                    "radius_mm",
+                    json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+                ),
+                ("name", json!({ "type": ["string", "null"] })),
+                ("clear", json!({ "type": ["boolean", "null"] })),
+            ]),
+            &["target_edge_mm"],
         ),
     ];
 

@@ -1783,7 +1783,7 @@ mod tests {
     }
 
     #[test]
-    fn tutorial_1440p60_validates_and_passes_all_steps_without_video()
+    fn mounting_bracket_1440p60_tutorial_validates_and_replays_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
         let traj_path =
             repo_root().join("scenarios/tutorials/mounting_bracket_1440p60.trajectory.json");
@@ -1794,7 +1794,30 @@ mod tests {
         assert_eq!(traj.motion_fps, Some(60));
         assert_eq!(traj.pace_wpm, Some(140));
         assert_eq!(traj.theme.as_deref(), Some("light"));
-        assert_eq!(traj.steps.len(), 11);
+        assert_eq!(traj.steps.len(), 27);
+        assert!(
+            traj.steps
+                .iter()
+                .all(|step| !matches!(step.action, StudioAction::DocApplyCst { .. })),
+            "honest UI tutorial must contain zero doc_apply_cst steps"
+        );
+
+        let drawing_enter_idx = traj
+            .steps
+            .iter()
+            .position(|step| {
+                matches!(
+                    &step.action,
+                    StudioAction::WorkspaceSet { workspace }
+                        if workspace.eq_ignore_ascii_case("drawing")
+                )
+            })
+            .ok_or("missing drawing workspace entry step")?;
+        let drawing_gen_idx = traj
+            .steps
+            .iter()
+            .position(|step| matches!(step.action, StudioAction::DrawingGenerate { .. }))
+            .ok_or("missing drawing_generate step")?;
 
         let schedules = build_step_schedules(&traj);
         for (step, sched) in traj.steps.iter().zip(schedules.iter()) {
@@ -1803,28 +1826,34 @@ mod tests {
                 sched.total_ticks
             );
             assert!(sched.hold_ticks >= sched.frame_ticks.min(sched.total_ticks));
-            if step.target_semantic_id.is_some() {
-                let tr = step
-                    .transition
-                    .ok_or("targeted tutorial step missing transition")?;
-                assert!((500..=750).contains(&tr.glide_ms));
-                assert_eq!(tr.click_ms, 750);
-                let max_glide = effective_glide_ticks(*sched, tr.glide_ms, 2000.0);
-                assert_eq!(max_glide, 770 * MIN_TICK_UNIT);
-                let (travel, settle) =
-                    split_glide_travel_and_settle_ticks(max_glide, sched.frame_ticks);
-                assert_eq!(travel, 550 * MIN_TICK_UNIT);
-                assert_eq!(settle, GLIDE_HOVER_SETTLE_TICKS);
-                let spent = travel + settle + sched.click_ticks + sched.camera_ticks;
-                let remaining_hold = sched.total_ticks.saturating_sub(spent);
-                assert!(remaining_hold >= sched.frame_ticks);
-                assert_eq!(spent + remaining_hold, sched.total_ticks);
-            }
+            let target_id = step.target_semantic_id.as_deref().ok_or_else(|| {
+                format!("tutorial step `{}` missing target_semantic_id", step.title)
+            })?;
+            assert!(
+                !target_id.trim().is_empty(),
+                "tutorial step `{}` has blank target_semantic_id",
+                step.title
+            );
+            let tr = step
+                .transition
+                .ok_or("targeted tutorial step missing transition")?;
+            assert_eq!(tr.glide_ms, 450);
+            assert_eq!(tr.click_ms, 650);
+            let max_glide = effective_glide_ticks(*sched, tr.glide_ms, 2000.0);
+            assert_eq!(max_glide, 770 * MIN_TICK_UNIT);
+            let (travel, settle) =
+                split_glide_travel_and_settle_ticks(max_glide, sched.frame_ticks);
+            assert_eq!(travel, 550 * MIN_TICK_UNIT);
+            assert_eq!(settle, GLIDE_HOVER_SETTLE_TICKS);
+            let spent = travel + settle + sched.click_ticks + sched.camera_ticks;
+            let remaining_hold = sched.total_ticks.saturating_sub(spent);
+            assert!(remaining_hold >= sched.frame_ticks);
+            assert_eq!(spent + remaining_hold, sched.total_ticks);
         }
         let total_ms = schedules.last().map_or(0, |s| s.end_ms());
         assert!(
-            (50_000..=75_000).contains(&total_ms),
-            "expected human-paced 1440p60 tutorial duration in [50s, 75s], got {total_ms} ms"
+            (60_000..=140_000).contains(&total_ms),
+            "expected human-paced 1440p60 UI tutorial duration in [60s, 140s], got {total_ms} ms"
         );
 
         let out_dir = std::env::temp_dir().join(format!(
@@ -1844,10 +1873,18 @@ mod tests {
             report.steps
         );
         assert_eq!(report.failed_steps, 0);
-        assert_eq!(report.total_steps, 11);
+        assert_eq!(report.total_steps, 27);
         for step in &report.steps {
             verify_non_black_png(&out_dir.join(&step.frame_path))?;
         }
+        let step_drawing_enter_png =
+            fs::read(out_dir.join(&report.steps[drawing_enter_idx].frame_path))?;
+        let step_drawing_gen_png =
+            fs::read(out_dir.join(&report.steps[drawing_gen_idx].frame_path))?;
+        assert_ne!(
+            step_drawing_enter_png, step_drawing_gen_png,
+            "drawing entry frame and drawing_generate frame must be visually distinct"
+        );
         let _ = fs::remove_dir_all(&out_dir);
         Ok(())
     }

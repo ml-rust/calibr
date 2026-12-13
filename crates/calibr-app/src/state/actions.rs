@@ -639,6 +639,9 @@ impl StudioState {
                     "symmetric" | "through_all" => {
                         fb.symmetric = parse_bool_flag(value)?;
                     }
+                    "merge" => {
+                        fb.merge = parse_bool_flag(value)?;
+                    }
                     "edge_mode" => {
                         let norm = value.trim().to_ascii_lowercase();
                         if !matches!(norm.as_str(), "sharp" | "selected" | "all") {
@@ -650,7 +653,7 @@ impl StudioState {
                     }
                     other => {
                         return Err(AppError::Cli(format!(
-                            "unknown feature builder parameter '{other}'; expected primary, secondary, tertiary, symmetric, through_all, or edge_mode"
+                            "unknown feature builder parameter '{other}'; expected primary, secondary, tertiary, symmetric, merge, through_all, or edge_mode"
                         )));
                     }
                 }
@@ -2065,6 +2068,7 @@ impl StudioState {
             }
             StudioAction::SketchStart {
                 plane,
+                offset_mm,
                 body_id,
                 face_index,
             } => {
@@ -2077,7 +2081,7 @@ impl StudioState {
                         ));
                     }
                 };
-                self.sketch_start(plane.as_deref(), body_face)?;
+                self.sketch_start_with_offset(plane.as_deref(), *offset_mm, body_face)?;
                 let (seg_count, con_count, dof_label) = self.active_sketch.as_ref().map_or(
                     (0, 0, self.sketch_dof_label.clone()),
                     |(sk, _)| {

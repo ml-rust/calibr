@@ -335,6 +335,8 @@ pub struct FeatureBuilderState {
     pub tertiary_value: String,
     /// Symmetric toggle for `Extrude`/`Cut` or through-all toggle for `Hole`.
     pub symmetric: bool,
+    /// Boolean merge toggle for `Extrude` when an existing solid body is present.
+    pub merge: bool,
     /// Edge selection mode for `Fillet`/`Chamfer` (`"sharp"`, `"selected"`, or `"all"`).
     pub edge_mode: String,
     /// Live target summary displayed inside the Feature Builder card.

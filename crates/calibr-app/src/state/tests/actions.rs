@@ -16,7 +16,7 @@ use calibr_axp::{
 use serde_json::json;
 
 use crate::components::tool_strip::{resolve_toolbar_spec, visible_tool_labels};
-use crate::document::blank_cst_document;
+use crate::document::{blank_cst_document, compute_scene_mass_props};
 use crate::error::AppError;
 use crate::state::{
     FeatureBuilderKind, InspectorPanel, StudioState, WorkspaceMode, WorkspaceProfile,
@@ -92,10 +92,7 @@ impl ObservableState {
 fn is_heavy_eval_tool(label: &str) -> bool {
     matches!(
         label,
-        "Run FEA"
-            | "Von Mises"
-            | "Mesh"
-            | "DFM"
+        "DFM"
             | "Mold Draft"
             | "Base View"
             | "Section View"
@@ -265,7 +262,7 @@ fn every_workspace_profile_and_toolbar_button_dispatches_via_unified_action_bus(
                             && matches!(label, "Extend" | "Thicken")
                         {
                             surface_base.clone()
-                        } else if matches!(label, "Mesh" | "Run FEA" | "Von Mises" | "Boolean") {
+                        } else if matches!(label, "Boolean") {
                             fea_bracket_base.clone()
                         } else {
                             bracket_base.clone()
@@ -1780,6 +1777,7 @@ fn sketch_start_constraint_ops_finish_and_extrude() -> Result<(), Box<dyn std::e
     let mut state = StudioState::default();
     let start_res = state.dispatch_action(&StudioAction::SketchStart {
         plane: Some("xy".to_owned()),
+        offset_mm: None,
         body_id: None,
         face_index: None,
     })?;
@@ -2075,5 +2073,135 @@ async fn ensure_axp_host_wires_live_viewport_host_for_viewport_and_studio_screen
     assert_ne!(vp_bytes.bytes, st_bytes.bytes);
 
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn sim_toolbar_buttons_open_setup_without_auto_executing_solver_or_mesher() -> Result<(), AppError>
+{
+    let mut state = StudioState::default();
+    let _ = state.evaluate_and_sync_scene()?;
+    state.dispatch_action(&StudioAction::WorkspaceSet {
+        workspace: "sim".to_owned(),
+    })?;
+
+    for tool_label in ["FEA", "Mesh", "Fixture", "Load", "Von Mises"] {
+        state.inspector = InspectorPanel::Hidden;
+        let _ = state.dispatch_action(&StudioAction::ToolInvoke {
+            label: tool_label.to_owned(),
+        })?;
+        assert_eq!(
+            state.inspector,
+            InspectorPanel::SimSetup,
+            "toolbar '{tool_label}' must open SimSetup"
+        );
+        assert!(
+            state.sim_setup.last_fea_result.is_none(),
+            "toolbar '{tool_label}' must not run FEA solver"
+        );
+        assert!(
+            state.sim_mesh_wireframe_lines.is_empty(),
+            "toolbar '{tool_label}' must not auto-generate mesh"
+        );
+        assert!(state.scene.scalar_legend.is_none());
+        assert_eq!(state.sim_setup.fixed_set, "X-min");
+        assert_eq!(state.sim_setup.load_set, "X-max");
+    }
+
+    let _ = state.dispatch_action(&StudioAction::ToolInvoke {
+        label: "Probe".to_owned(),
+    })?;
+    assert!(state.sim_setup.probe_mode);
+    assert!(state.active_measures.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ui_sketch_extrude_merge_and_xz_cut_build_watertight_l_bracket_without_doc_apply_cst()
+-> Result<(), AppError> {
+    let mut state = StudioState::blank();
+
+    // 1. Base flange: XY [0,0]..[80,40], Extrude 10 mm -> 32,000 mm³.
+    let _ = state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: None,
+        body_id: None,
+        face_index: None,
+    })?;
+    assert_eq!(state.scene.camera.projection, ProjectionMode::Orthographic);
+    let _ = state.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [0.0, 0.0],
+        max: [80.0, 40.0],
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchFinish { discard: false })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderOpen {
+        kind: "extrude".to_owned(),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "primary".to_owned(),
+        value: "10 mm".to_owned(),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderApply)?;
+    assert_eq!(state.bodies.len(), 1);
+
+    // 2. Vertical leg: XY @ +10 mm [0,0]..[12,40], Extrude 50 mm with merge=true -> 56,000 mm³.
+    let _ = state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xy".to_owned()),
+        offset_mm: Some(10.0),
+        body_id: None,
+        face_index: None,
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [0.0, 0.0],
+        max: [12.0, 40.0],
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchFinish { discard: false })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderOpen {
+        kind: "extrude".to_owned(),
+    })?;
+    assert!(
+        matches!(&state.inspector, InspectorPanel::FeatureBuilder(fb) if fb.merge),
+        "expected Extrude FeatureBuilder to default merge=true when body exists"
+    );
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "merge".to_owned(),
+        value: "true".to_owned(),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "primary".to_owned(),
+        value: "50 mm".to_owned(),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderApply)?;
+    assert_eq!(state.bodies.len(), 1, "merged L-bracket must remain 1 body");
+
+    // 3. Front slot: XZ [30,2]..[50,8], Cut 15 mm -> 54,200 mm³.
+    let _ = state.dispatch_action(&StudioAction::SketchStart {
+        plane: Some("xz".to_owned()),
+        offset_mm: None,
+        body_id: None,
+        face_index: None,
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchDrawRect {
+        min: [30.0, 2.0],
+        max: [50.0, 8.0],
+    })?;
+    let _ = state.dispatch_action(&StudioAction::SketchFinish { discard: false })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderOpen {
+        kind: "cut".to_owned(),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderSetParam {
+        key: "primary".to_owned(),
+        value: "15 mm".to_owned(),
+    })?;
+    let _ = state.dispatch_action(&StudioAction::FeatureBuilderApply)?;
+
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.scene.bodies.len(), 1);
+    let (vol_cm3, _, _) = compute_scene_mass_props(&state.scene);
+    let vol_mm3 = vol_cm3 * 1000.0;
+    assert!(
+        (53_800.0..=54_600.0).contains(&vol_mm3),
+        "expected L-bracket volume ~54,200 mm³, got {vol_mm3:.1} mm³"
+    );
     Ok(())
 }

@@ -226,6 +226,7 @@ pub fn Inspector() -> Element {
                             fb.kind,
                             FeatureBuilderKind::Extrude | FeatureBuilderKind::Cut
                         );
+                        let show_merge = fb.kind == FeatureBuilderKind::Extrude;
                         let show_through_all = fb.kind == FeatureBuilderKind::Hole;
                         let edge_mode = fb.edge_mode.clone();
 
@@ -320,19 +321,53 @@ pub fn Inspector() -> Element {
                                         }
                                     }
                                 }
-                                if show_symmetric {
+                                if show_symmetric || show_merge {
                                     div { class: "chip-row",
-                                        button {
-                                            class: if fb.symmetric { "mode-chip active" } else { "mode-chip" },
-                                            onclick: move |_| {
-                                                let mut app = state.write();
-                                                if let InspectorPanel::FeatureBuilder(b) =
-                                                    &mut app.inspector
-                                                {
-                                                    b.symmetric = !b.symmetric;
-                                                }
-                                            },
-                                            "Symmetric"
+                                        if show_symmetric {
+                                            button {
+                                                id: "feature.symmetric",
+                                                class: if fb.symmetric { "mode-chip active" } else { "mode-chip" },
+                                                onmounted: move |evt| {
+                                                    register_mounted_node(
+                                                        mounted_nodes,
+                                                        state,
+                                                        "feature.symmetric",
+                                                        evt.data(),
+                                                    );
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(b) =
+                                                        &mut app.inspector
+                                                    {
+                                                        b.symmetric = !b.symmetric;
+                                                    }
+                                                },
+                                                "Symmetric"
+                                            }
+                                        }
+                                        if show_merge {
+                                            button {
+                                                id: "feature.merge",
+                                                class: if fb.merge { "mode-chip active" } else { "mode-chip" },
+                                                onmounted: move |evt| {
+                                                    register_mounted_node(
+                                                        mounted_nodes,
+                                                        state,
+                                                        "feature.merge",
+                                                        evt.data(),
+                                                    );
+                                                },
+                                                onclick: move |_| {
+                                                    let mut app = state.write();
+                                                    if let InspectorPanel::FeatureBuilder(b) =
+                                                        &mut app.inspector
+                                                    {
+                                                        b.merge = !b.merge;
+                                                    }
+                                                },
+                                                "Merge with Body"
+                                            }
                                         }
                                     }
                                 }

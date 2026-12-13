@@ -795,16 +795,50 @@ impl StudioState {
         plane: Option<&str>,
         body_face: Option<(u64, u32)>,
     ) -> Result<(), AppError> {
+        self.sketch_start_with_offset(plane, None, body_face)
+    }
+
+    /// Starts or resets an interactive 2D sketch on a standard plane with optional signed normal
+    /// `offset_mm`, `"selected_face"`, or explicit `(body_id, face_index)` planar B-Rep face.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if `plane` is unknown, `offset_mm` is non-finite, or selecting the
+    /// target face fails.
+    pub fn sketch_start_with_offset(
+        &mut self,
+        plane: Option<&str>,
+        offset_mm: Option<f64>,
+        body_face: Option<(u64, u32)>,
+    ) -> Result<(), AppError> {
         if let Some((body_id, face_index)) = body_face {
             self.select_face(body_id, face_index, false)?;
             let _ = self.start_sketch_on_selected_face()?;
             return Ok(());
         }
+        let offset = offset_mm.unwrap_or(0.0);
+        if !offset.is_finite() {
+            return Err(AppError::Cli(
+                "sketch_start offset_mm must be finite".to_owned(),
+            ));
+        }
         let norm = plane.map(|s| s.trim().to_ascii_lowercase());
         let (sketch_plane, view, label) = match norm.as_deref() {
-            None | Some("xy") => (SketchPlane::xy(), StandardView::Top, "XY"),
-            Some("xz") => (SketchPlane::xz(), StandardView::Front, "XZ"),
-            Some("yz") => (SketchPlane::yz(), StandardView::Right, "YZ"),
+            None | Some("xy") => {
+                let mut sp = SketchPlane::xy();
+                sp.origin[2] = offset;
+                (sp, StandardView::Top, "XY")
+            }
+            Some("xz") => {
+                let mut sp = SketchPlane::xz();
+                sp.origin[1] = offset;
+                (sp, StandardView::Front, "XZ")
+            }
+            Some("yz") => {
+                let mut sp = SketchPlane::yz();
+                sp.origin[0] = offset;
+                (sp, StandardView::Right, "YZ")
+            }
             Some("selected_face") => {
                 let _ = self.start_sketch_on_selected_face()?;
                 return Ok(());
@@ -820,9 +854,21 @@ impl StudioState {
         self.sketch_draw_anchor = None;
         self.sketch_hover_point = None;
         self.sketch_scribble_points.clear();
-        self.snap_view(view);
+        if self.scene.bodies.is_empty()
+            && matches!(norm.as_deref(), None | Some("xy"))
+            && offset.abs() <= 1e-9
+        {
+            self.frame_blank_sketch_camera();
+        } else {
+            self.snap_view(view);
+        }
         self.refresh_sketch_dof();
-        self.toast = Some((false, format!("Sketch started on {label} plane")));
+        let msg = if offset.abs() > 1e-9 {
+            format!("Sketch started on {label} @ {offset:.1} mm")
+        } else {
+            format!("Sketch started on {label} plane")
+        };
+        self.toast = Some((false, msg));
         Ok(())
     }
 

@@ -201,12 +201,14 @@ impl StudioState {
         };
 
         self.active_tool = Some(kind.icon());
+        let merge = kind == FeatureBuilderKind::Extrude && has_body;
         self.inspector = InspectorPanel::FeatureBuilder(FeatureBuilderState {
             kind,
             primary_value,
             secondary_value,
             tertiary_value,
             symmetric,
+            merge,
             edge_mode: default_edge_mode,
             target_summary,
         });
@@ -293,6 +295,23 @@ impl StudioState {
                     };
 
                     let (patch_ops, bid) = if cut {
+                        let deps: Vec<FeatureId> = self
+                            .latest_feature_id_for_body(target_body)
+                            .into_iter()
+                            .collect();
+                        let mut decl = FeatureDecl::new(fid, "extrude", label.clone())
+                            .with_deps(deps)
+                            .with_params(params);
+                        decl.body = Some(target_body);
+                        (
+                            vec![PatchOp::InsertFeature {
+                                before: None,
+                                feature: Box::new(decl),
+                            }],
+                            target_body,
+                        )
+                    } else if builder.merge && has_body {
+                        params.insert("merge".to_string(), "true".to_string());
                         let deps: Vec<FeatureId> = self
                             .latest_feature_id_for_body(target_body)
                             .into_iter()

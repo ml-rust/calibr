@@ -1,7 +1,5 @@
 //! Windowed multi-column [`VirtualDataGrid`] primitive with inline cell editing.
 
-use std::rc::Rc;
-
 use dioxus_native::prelude::dioxus_html::input_data::keyboard_types::{
     Key as KbKey, NamedKey as KbNamedKey,
 };
@@ -125,8 +123,6 @@ pub fn VirtualDataGrid(props: VirtualDataGridProps) -> Element {
         props.overscan,
     );
 
-    let columns_for_nav = Rc::new(props.columns.clone());
-    let rows_for_nav = Rc::new(props.rows.clone());
     let row_count = props.rows.len();
     let on_cell_edit = props.on_cell_edit;
 
@@ -208,8 +204,38 @@ pub fn VirtualDataGrid(props: VirtualDataGridProps) -> Element {
                                                         .unwrap_or_else(|| cell_val.clone());
                                                     let row_id_blur = row_id.clone();
                                                     let col_key_blur = col_key.clone();
-                                                    let cols_snapshot = Rc::clone(&columns_for_nav);
-                                                    let rows_snapshot = Rc::clone(&rows_for_nav);
+                                                    let fwd_target = next_editable_cell(
+                                                        &props.columns,
+                                                        row_count,
+                                                        row_idx,
+                                                        col_idx,
+                                                        false,
+                                                    )
+                                                    .map(|(nr, nc)| {
+                                                        let next_val = props
+                                                            .rows
+                                                            .get(nr)
+                                                            .and_then(|r| r.cells.get(nc))
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        (nr, nc, next_val)
+                                                    });
+                                                    let rev_target = next_editable_cell(
+                                                        &props.columns,
+                                                        row_count,
+                                                        row_idx,
+                                                        col_idx,
+                                                        true,
+                                                    )
+                                                    .map(|(nr, nc)| {
+                                                        let next_val = props
+                                                            .rows
+                                                            .get(nr)
+                                                            .and_then(|r| r.cells.get(nc))
+                                                            .cloned()
+                                                            .unwrap_or_default();
+                                                        (nr, nc, next_val)
+                                                    });
                                                     rsx! {
                                                         input {
                                                             class: if col.numeric {
@@ -287,18 +313,12 @@ pub fn VirtualDataGrid(props: VirtualDataGridProps) -> Element {
                                                                                 value: val,
                                                                             });
                                                                         }
-                                                                        if let Some((nr, nc)) = next_editable_cell(
-                                                                            &cols_snapshot,
-                                                                            row_count,
-                                                                            row_idx,
-                                                                            col_idx,
-                                                                            reverse,
-                                                                        ) {
-                                                                            let next_val = rows_snapshot
-                                                                                .get(nr)
-                                                                                .and_then(|r| r.cells.get(nc))
-                                                                                .cloned()
-                                                                                .unwrap_or_default();
+                                                                        let target = if reverse {
+                                                                            rev_target.clone()
+                                                                        } else {
+                                                                            fwd_target.clone()
+                                                                        };
+                                                                        if let Some((nr, nc, next_val)) = target {
                                                                             editing_cell.set(Some((nr, nc, next_val)));
                                                                         } else if let Some(mut s) = state_ctx {
                                                                             s.write().text_input_focused = false;

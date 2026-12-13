@@ -363,6 +363,8 @@ pub enum Unit {
     Pascal,
     /// Megapascals (`1e6 Pa`).
     MegaPascal,
+    /// Gigapascals (`1e9 Pa`).
+    GigaPascal,
 }
 
 impl Unit {
@@ -383,7 +385,7 @@ impl Unit {
             Self::Kelvin | Self::DeltaKelvin | Self::DeltaCelsius => Dimension::TEMPERATURE,
             Self::Second => Dimension::TIME,
             Self::Newton => Dimension::FORCE,
-            Self::Pascal | Self::MegaPascal => Dimension::PRESSURE,
+            Self::Pascal | Self::MegaPascal | Self::GigaPascal => Dimension::PRESSURE,
         }
     }
 
@@ -408,6 +410,7 @@ impl Unit {
             Self::Deg => std::f64::consts::PI / 180.0,
             Self::Lb => 0.453_592_37,
             Self::MegaPascal => 1e6,
+            Self::GigaPascal => 1e9,
         }
     }
 
@@ -433,6 +436,7 @@ impl Unit {
             Self::Newton => "N",
             Self::Pascal => "Pa",
             Self::MegaPascal => "MPa",
+            Self::GigaPascal => "GPa",
         }
     }
 }
@@ -462,6 +466,7 @@ pub fn parse_unit(input: &str) -> Result<Unit, ModelError> {
         "N" => return Ok(Unit::Newton),
         "Pa" => return Ok(Unit::Pascal),
         "MPa" => return Ok(Unit::MegaPascal),
+        "GPa" => return Ok(Unit::GigaPascal),
         _ => {}
     }
     match trimmed.to_ascii_lowercase().as_str() {
@@ -483,6 +488,7 @@ pub fn parse_unit(input: &str) -> Result<Unit, ModelError> {
         "n" => Ok(Unit::Newton),
         "pa" => Ok(Unit::Pascal),
         "mpa" => Ok(Unit::MegaPascal),
+        "gpa" => Ok(Unit::GigaPascal),
         _ => Err(ModelError::InvalidUnit(trimmed.to_string())),
     }
 }
@@ -721,6 +727,7 @@ mod tests {
         assert!(!Unit::Newton.is_length());
         assert!(!Unit::Pascal.is_length());
         assert!(!Unit::MegaPascal.is_length());
+        assert!(!Unit::GigaPascal.is_length());
 
         assert_eq!(parse_unit("K")?, Unit::Kelvin);
         assert_eq!(parse_unit("dK")?, Unit::DeltaKelvin);
@@ -729,9 +736,12 @@ mod tests {
         assert_eq!(parse_unit("N")?, Unit::Newton);
         assert_eq!(parse_unit("Pa")?, Unit::Pascal);
         assert_eq!(parse_unit("MPa")?, Unit::MegaPascal);
+        assert_eq!(parse_unit("GPa")?, Unit::GigaPascal);
 
         let stress = Quantity::from_unit(250.0, Unit::MegaPascal)?;
         assert!((to_unit(stress, Unit::Pascal)? - 250_000_000.0).abs() < 1e-6);
+        let modulus = Quantity::from_unit(70.0, Unit::GigaPascal)?;
+        assert!((to_unit(modulus, Unit::MegaPascal)? - 70_000.0).abs() < 1e-6);
 
         let area = Quantity::from_unit(10.0, Unit::Mm)?
             .checked_mul(Quantity::from_unit(10.0, Unit::Mm)?)?;

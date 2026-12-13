@@ -1094,6 +1094,7 @@ const fn unit_to_u8(u: Unit) -> u8 {
         Unit::Newton => 15,
         Unit::Pascal => 16,
         Unit::MegaPascal => 17,
+        Unit::GigaPascal => 18,
     }
 }
 
@@ -1117,6 +1118,7 @@ fn u8_to_unit(tag: u8) -> Result<Unit, ModelError> {
         15 => Ok(Unit::Newton),
         16 => Ok(Unit::Pascal),
         17 => Ok(Unit::MegaPascal),
+        18 => Ok(Unit::GigaPascal),
         other => Err(ModelError::Archive(format!("unknown Unit tag {other}"))),
     }
 }

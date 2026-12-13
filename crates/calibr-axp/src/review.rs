@@ -471,6 +471,7 @@ fn expected_unit_label(unit: Unit) -> &'static str {
         Unit::Newton => "N",
         Unit::Pascal => "PA",
         Unit::MegaPascal => "MPA",
+        Unit::GigaPascal => "GPA",
         Unit::Dimensionless => "DIMENSIONLESS",
     }
 }

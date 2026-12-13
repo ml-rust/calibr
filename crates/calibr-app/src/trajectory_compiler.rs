@@ -13,13 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::automation::compute_ui_tree;
 use crate::render_studio::encode_rgba8_to_png;
-use crate::state::StudioState;
+use crate::state::{StudioState, compute_layout};
 use crate::studio_renderer::{
     PersistentStudioRenderer, SyntheticPointer, resolve_pointer_from_ui_tree,
 };
 
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 720;
+const DEFAULT_UI_SCALE: f32 = 1.0;
 const SSIM_C1: f64 = 6.5025;
 const SSIM_C2: f64 = 58.5225;
 const SSIM_BLOCK_SIZE: usize = 8;
@@ -147,11 +148,15 @@ pub fn compile_trajectory(
         )
     })?;
 
-    let [width, height] = trajectory
+    let [phys_res_w, phys_res_h] = trajectory
         .resolution
         .unwrap_or([DEFAULT_WIDTH, DEFAULT_HEIGHT]);
+    let scale = DEFAULT_UI_SCALE;
+    let (logical_w, logical_h) = logical_size_from_physical(phys_res_w, phys_res_h, scale)?;
 
     let mut state = StudioState::blank();
+    let init_metrics = compute_layout(&state, logical_w, logical_h);
+    state.set_viewport_size(init_metrics.viewport_rect[2], init_metrics.viewport_rect[3]);
     if let Some(initial_cst) = &trajectory.initial_cst {
         state
             .dispatch_action(&StudioAction::DocApplyCst {
@@ -160,7 +165,7 @@ pub fn compile_trajectory(
             .map_err(|err| format!("failed to apply trajectory initial_cst: {err}"))?;
     }
 
-    let mut renderer = PersistentStudioRenderer::new(&state, width, height, 1.0)?;
+    let mut renderer = PersistentStudioRenderer::new(&state, logical_w, logical_h, scale)?;
     let (phys_w, phys_h) = renderer.physical_dimensions();
 
     #[cfg(feature = "video-export")]
@@ -172,6 +177,9 @@ pub fn compile_trajectory(
     for (idx, step) in trajectory.steps.iter().enumerate() {
         let mut checks = BTreeMap::new();
         let mut failure_reasons = Vec::new();
+
+        let step_metrics = compute_layout(&state, logical_w, logical_h);
+        state.set_viewport_size(step_metrics.viewport_rect[2], step_metrics.viewport_rect[3]);
 
         if let Some(cam) = &step.camera
             && let Err(err) = apply_trajectory_camera(&mut state, cam)
@@ -201,20 +209,24 @@ pub fn compile_trajectory(
             .is_some_and(all_bodies_watertight);
         let workspace = state.workspace.label().to_owned();
 
-        let pointer =
-            resolve_step_pointer(&state, width, height, step.target_semantic_id.as_deref());
         let motion = step.motion.unwrap_or(false);
-        let rgba = renderer.render_frame(&state, motion, pointer)?.to_vec();
+        let rgba = if let Some(target_id) = step.target_semantic_id.as_deref() {
+            let _ = renderer.render_frame(&state, motion, None)?;
+            let pointer = resolve_step_pointer(&renderer, &state, phys_w, phys_h, scale, target_id);
+            renderer.render_frame(&state, motion, pointer)?
+        } else {
+            renderer.render_frame(&state, motion, None)?
+        };
 
         let rel_frame = format!("frames/step-{:02}.png", idx + 1);
         let frame_abs = opts.out_dir.join(&rel_frame);
-        let png_bytes = encode_rgba8_to_png(phys_w, phys_h, &rgba)?;
+        let png_bytes = encode_rgba8_to_png(phys_w, phys_h, rgba)?;
         fs::write(&frame_abs, &png_bytes)
             .map_err(|err| format!("failed to write frame `{}`: {err}", frame_abs.display()))?;
 
         #[cfg(feature = "video-export")]
         if let Some((ref mut recorder, _)) = video_state {
-            recorder.write_rgba_frame(&rgba, step.duration_ms, false)?;
+            recorder.write_rgba_frame(rgba, step.duration_ms, false)?;
         }
 
         let mut measured_ssim = None;
@@ -226,7 +238,7 @@ pub fn compile_trajectory(
                 volume_mm3,
                 watertight,
                 &workspace,
-                &rgba,
+                rgba,
                 phys_w,
                 phys_h,
                 opts.reference_frames_dir.as_deref(),
@@ -434,14 +446,50 @@ fn all_bodies_watertight(eval: &PartEvaluation) -> bool {
         })
 }
 
+fn logical_size_from_physical(phys_w: u32, phys_h: u32, scale: f32) -> Result<(u32, u32), String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "trajectory ui_scale must be positive and finite, got {scale}"
+        ));
+    }
+    if !phys_w.is_multiple_of(2) || !phys_h.is_multiple_of(2) {
+        return Err(format!(
+            "trajectory physical resolution [{phys_w}, {phys_h}] must have even width and height"
+        ));
+    }
+    let logical_w = (phys_w as f32 / scale).round() as u32;
+    let logical_h = (phys_h as f32 / scale).round() as u32;
+    if logical_w == 0 || logical_h == 0 {
+        return Err(format!(
+            "trajectory resolution [{phys_w}, {phys_h}] at ui_scale {scale} produces zero logical size"
+        ));
+    }
+    let roundtrip_w = (logical_w as f32 * scale).round() as u32;
+    let roundtrip_h = (logical_h as f32 * scale).round() as u32;
+    if roundtrip_w != phys_w || roundtrip_h != phys_h {
+        return Err(format!(
+            "trajectory resolution [{phys_w}, {phys_h}] is not an exact multiple of ui_scale {scale} (logical [{logical_w}, {logical_h}] round-trips to [{roundtrip_w}, {roundtrip_h}])"
+        ));
+    }
+    Ok((logical_w, logical_h))
+}
+
 fn resolve_step_pointer(
+    renderer: &PersistentStudioRenderer,
     state: &StudioState,
-    width: u32,
-    height: u32,
-    target_semantic_id: Option<&str>,
+    phys_w: u32,
+    phys_h: u32,
+    scale: f32,
+    semantic_id: &str,
 ) -> Option<SyntheticPointer> {
-    let semantic_id = target_semantic_id?;
-    let tree = compute_ui_tree(state, (0, 0), (width.max(1), height.max(1)), 1.0);
+    if let Some([x, y, w, h]) = renderer.element_rect_physical(semantic_id) {
+        return Some(SyntheticPointer {
+            x: x + w * 0.5,
+            y: y + h * 0.5,
+            click_progress: Some(0.4),
+        });
+    }
+    let tree = compute_ui_tree(state, (0, 0), (phys_w.max(1), phys_h.max(1)), scale);
     resolve_pointer_from_ui_tree(&tree, semantic_id, Some(0.4))
 }
 
@@ -902,6 +950,16 @@ mod tests {
             return Err(format!("out-of-range time field in SRT timestamp `{ts}`").into());
         }
         Ok((hh * 3_600 + mm * 60 + ss) * 1_000 + ms)
+    }
+
+    #[test]
+    fn logical_size_from_physical_validates_even_and_roundtrip() -> Result<(), String> {
+        assert_eq!(logical_size_from_physical(1280, 720, 1.0)?, (1280, 720));
+        assert_eq!(logical_size_from_physical(2560, 1440, 2.0)?, (1280, 720));
+        assert!(logical_size_from_physical(1281, 720, 1.0).is_err());
+        assert!(logical_size_from_physical(1000, 720, 3.0).is_err());
+        assert!(logical_size_from_physical(1280, 720, 0.0).is_err());
+        Ok(())
     }
 
     #[test]

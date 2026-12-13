@@ -296,6 +296,18 @@ pub fn compile_trajectory(
     let schedules = build_step_schedules(trajectory);
 
     let mut state = StudioState::blank();
+    if let Some(theme) = trajectory.theme.as_deref() {
+        let mode = match theme {
+            "light" => calibr::view::ThemeMode::Light,
+            "dark" => calibr::view::ThemeMode::Dark,
+            other => {
+                return Err(format!(
+                    "unsupported trajectory theme `{other}`; expected \"light\" or \"dark\""
+                ));
+            }
+        };
+        state.apply_resolved_theme(mode);
+    }
     let init_metrics = compute_layout(&state, logical_w, logical_h);
     state.set_viewport_size(init_metrics.viewport_rect[2], init_metrics.viewport_rect[3]);
     if let Some(initial_cst) = &trajectory.initial_cst {
@@ -1474,6 +1486,7 @@ mod tests {
             ui_scale: None,
             motion_fps: None,
             pace_wpm: None,
+            theme: None,
             initial_cst: None,
             steps: vec![
                 TrajectoryStep {
@@ -1545,6 +1558,7 @@ mod tests {
             ui_scale: Some(2.0),
             motion_fps: Some(60),
             pace_wpm: Some(140),
+            theme: None,
             initial_cst: None,
             steps: vec![
                 TrajectoryStep {
@@ -1779,6 +1793,7 @@ mod tests {
         assert_eq!(traj.ui_scale, Some(2.0));
         assert_eq!(traj.motion_fps, Some(60));
         assert_eq!(traj.pace_wpm, Some(140));
+        assert_eq!(traj.theme.as_deref(), Some("light"));
         assert_eq!(traj.steps.len(), 11);
 
         let schedules = build_step_schedules(&traj);
@@ -1834,6 +1849,85 @@ mod tests {
             verify_non_black_png(&out_dir.join(&step.frame_path))?;
         }
         let _ = fs::remove_dir_all(&out_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn compile_trajectory_light_theme_renders_brighter_than_dark_theme()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use calibr_axp::{TRAJECTORY_SCHEMA_VERSION, TrajectoryStep};
+
+        let mean_luma = |png_path: &Path| -> Result<f64, Box<dyn std::error::Error>> {
+            let bytes = fs::read(png_path)?;
+            let mut reader = png::Decoder::new(Cursor::new(&bytes)).read_info()?;
+            let buf_len = reader.output_buffer_size().ok_or("PNG buffer overflow")?;
+            let mut pixels = vec![0u8; buf_len];
+            let info = reader.next_frame(&mut pixels)?;
+            let luma = rgba_to_luma(&pixels[..info.buffer_size()]);
+            let sum: f64 = luma.iter().sum();
+            Ok(sum / (luma.len().max(1) as f64))
+        };
+
+        let make_traj = |theme: &str| Trajectory {
+            schema_version: TRAJECTORY_SCHEMA_VERSION,
+            id: format!("theme_check_{theme}"),
+            title: "Theme Check".to_owned(),
+            description: "Compare rendered luminance across light and dark themes.".to_owned(),
+            resolution: Some([640, 360]),
+            ui_scale: Some(1.0),
+            motion_fps: Some(60),
+            pace_wpm: None,
+            theme: Some(theme.to_owned()),
+            initial_cst: None,
+            steps: vec![TrajectoryStep {
+                chapter: "01 Setup".to_owned(),
+                title: "Part Workspace".to_owned(),
+                narration: "Open Part workspace.".to_owned(),
+                action: StudioAction::WorkspaceSet {
+                    workspace: "part".to_owned(),
+                },
+                target_semantic_id: None,
+                camera: None,
+                duration_ms: 800,
+                motion: Some(false),
+                transition: None,
+                assert: None,
+            }],
+        };
+
+        let out_light =
+            std::env::temp_dir().join(format!("calibr_theme_light_{}", std::process::id()));
+        let out_dark =
+            std::env::temp_dir().join(format!("calibr_theme_dark_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_light);
+        let _ = fs::remove_dir_all(&out_dark);
+
+        let light_report = compile_trajectory(
+            &make_traj("light"),
+            &CompileTrajectoryOptions {
+                out_dir: out_light.clone(),
+                video: TrajectoryVideoMode::None,
+                reference_frames_dir: None,
+            },
+        )?;
+        let dark_report = compile_trajectory(
+            &make_traj("dark"),
+            &CompileTrajectoryOptions {
+                out_dir: out_dark.clone(),
+                video: TrajectoryVideoMode::None,
+                reference_frames_dir: None,
+            },
+        )?;
+
+        let light_luma = mean_luma(&out_light.join(&light_report.steps[0].frame_path))?;
+        let dark_luma = mean_luma(&out_dark.join(&dark_report.steps[0].frame_path))?;
+        assert!(
+            light_luma > dark_luma + 60.0 && light_luma > 150.0,
+            "expected light theme luminance ({light_luma:.1}) significantly brighter than dark ({dark_luma:.1})"
+        );
+
+        let _ = fs::remove_dir_all(&out_light);
+        let _ = fs::remove_dir_all(&out_dark);
         Ok(())
     }
 

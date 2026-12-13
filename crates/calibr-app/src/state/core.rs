@@ -299,13 +299,7 @@ impl StudioState {
         {
             self.restore_3d_camera();
         }
-        if mode == WorkspaceMode::Drawing {
-            if self.scene.drawing_sheet.is_none() && !self.history.doc.features().is_empty() {
-                let _ = self.rebuild_drawing_sheet(false, true, true);
-            } else if self.scene.drawing_sheet.is_some() {
-                self.bump_scene_revision();
-            }
-        } else if prev_workspace == WorkspaceMode::Drawing {
+        if mode == WorkspaceMode::Drawing || prev_workspace == WorkspaceMode::Drawing {
             self.bump_scene_revision();
         }
         if mode == WorkspaceMode::Render {

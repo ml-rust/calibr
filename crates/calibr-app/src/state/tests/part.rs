@@ -1468,8 +1468,10 @@ fn sketch_rect_with_inner_circle_hole_extrude_produces_exact_volume() -> Result<
 }
 
 #[test]
-fn entering_drawing_workspace_auto_builds_sheet_hides_drafting_bar_and_3d_overlays()
+fn entering_drawing_workspace_stays_empty_until_drawing_generate_and_hides_3d_overlays()
 -> Result<(), AppError> {
+    use calibr_axp::StudioAction;
+
     let mut state = StudioState::blank();
     state.open_sample("mounting-bracket")?;
     assert!(state.scene.drawing_sheet.is_none());
@@ -1479,9 +1481,23 @@ fn entering_drawing_workspace_auto_builds_sheet_hides_drafting_bar_and_3d_overla
     // Even under Drafting2d profile, Drawing workspace never shows the 2D sketch command bar.
     state.set_profile(WorkspaceProfile::Drafting2d);
     assert!(!state.is_drafting_bar_visible());
+    assert!(
+        state.scene.drawing_sheet.is_none(),
+        "entering Drawing tab must not eagerly project a drawing_sheet"
+    );
+
+    let _ = state
+        .dispatch_action(&StudioAction::DrawingGenerate {
+            include_section: false,
+            include_dims: Some(true),
+            show_title_block: Some(true),
+            export_format: None,
+            export_path: None,
+        })
+        .map_err(|e| AppError::Render(e.to_string()))?;
 
     let sheet = state.scene.drawing_sheet.as_ref().ok_or_else(|| {
-        AppError::Render("expected auto-built drawing_sheet on Drawing entry".to_string())
+        AppError::Render("expected drawing_sheet after DrawingGenerate".to_string())
     })?;
     assert_eq!(sheet.views.len(), 4);
     assert!(sheet.views.iter().all(|v| !v.visible_segments.is_empty()));

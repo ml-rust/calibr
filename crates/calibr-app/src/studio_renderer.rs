@@ -16,8 +16,11 @@ use dioxus_native::prelude::VirtualDom;
 use crate::components::root::{MountedRootHandle, mount_persistent_studio_document};
 use crate::components::{StudioRoot, StudioRootProps};
 use crate::screenshots::{build_bundled_font_ctx, unpremultiply_rgba8};
-use crate::state::{InitialStudioState, StudioState, compute_layout};
-use crate::viewport_bridge::{SharedViewportBridge, new_shared_bridge, sync_bridge};
+use crate::state::{InitialStudioState, StudioState, WorkspaceMode, compute_layout};
+use crate::viewport_bridge::{
+    SharedViewportBridge, ViewportSnapshot, build_overlay_scene, new_shared_bridge,
+    render_snapshot_rgba8_with_overlay, sync_bridge,
+};
 
 /// Screen-space synthetic pointer cursor and optional click-ripple state in physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +57,12 @@ pub fn resolve_pointer_from_ui_tree(
     })
 }
 
+struct DomOverlayCache {
+    dom_digest: [u8; 32],
+    viewport_rect: [u32; 4],
+    rgba_pm: Vec<u8>,
+}
+
 /// Persistent single-instance Dioxus + Blitz + Vello CPU renderer for Calibr Studio frames.
 ///
 /// Reuses one `DioxusDocument`, one `FontContext`, one `VelloCpuImageRenderer`, one
@@ -65,6 +74,9 @@ pub struct PersistentStudioRenderer {
     bridge: SharedViewportBridge,
     rgba: Vec<u8>,
     output_rgba: Vec<u8>,
+    overlay_black_rgba: Vec<u8>,
+    overlay_white_rgba: Vec<u8>,
+    dom_overlay: Option<DomOverlayCache>,
     logical_width: u32,
     logical_height: u32,
     phys_width: u32,
@@ -75,6 +87,7 @@ pub struct PersistentStudioRenderer {
     last_base_motion: Option<bool>,
     base_generation: u64,
     cached_output_key: Option<(u64, PointerCacheKey)>,
+    last_pointer_dirty_rect: Option<[u32; 4]>,
     settle_count: u64,
     raster_count: u64,
 }
@@ -178,6 +191,9 @@ impl PersistentStudioRenderer {
             bridge,
             rgba: Vec::with_capacity(pixel_bytes),
             output_rgba: Vec::with_capacity(pixel_bytes),
+            overlay_black_rgba: Vec::with_capacity(pixel_bytes),
+            overlay_white_rgba: Vec::with_capacity(pixel_bytes),
+            dom_overlay: None,
             logical_width: width,
             logical_height: height,
             phys_width,
@@ -188,6 +204,7 @@ impl PersistentStudioRenderer {
             last_base_motion: None,
             base_generation: 0,
             cached_output_key: None,
+            last_pointer_dirty_rect: None,
             settle_count: 1,
             raster_count: 0,
         })
@@ -257,6 +274,19 @@ impl PersistentStudioRenderer {
         let base_changed = dom_changed
             || self.last_base_digest != Some(base_digest)
             || self.last_base_motion != Some(motion);
+        let expected_bytes = (self.phys_width as usize)
+            .saturating_mul(self.phys_height as usize)
+            .saturating_mul(4);
+        let can_use_viewport_fast_path = !dom_changed
+            && base_changed
+            && motion
+            && self.last_base_digest.is_some()
+            && self.rgba.len() == expected_bytes
+            && state.workspace != WorkspaceMode::Drawing
+            && self
+                .dom_overlay
+                .as_ref()
+                .is_some_and(|ov| ov.dom_digest == dom_digest);
 
         if base_changed {
             let mut guard = self
@@ -269,6 +299,7 @@ impl PersistentStudioRenderer {
             }
         }
 
+        let mut fast_pathed = false;
         if dom_changed {
             let next_state = prepare_render_state(state, metrics.viewport_rect);
             *self.mounted.pending_state.borrow_mut() = Some(next_state);
@@ -282,9 +313,31 @@ impl PersistentStudioRenderer {
         } else if base_changed {
             let next_state = prepare_render_state(state, metrics.viewport_rect);
             sync_bridge(&self.bridge, &next_state);
+            if can_use_viewport_fast_path && let Some(ov) = self.dom_overlay.as_ref() {
+                let [_, _, vw, vh] = ov.viewport_rect;
+                let snap = ViewportSnapshot::from_state(&next_state);
+                let overlay_scene = build_overlay_scene(&snap, vw, vh, self.scale, true);
+                if let Some(vp_rgba) =
+                    render_snapshot_rgba8_with_overlay(&snap, &overlay_scene, vw, vh, 1)
+                {
+                    blit_subrect_with_premultiplied_overlay(
+                        &mut self.rgba,
+                        self.phys_width,
+                        ov.viewport_rect,
+                        &vp_rgba,
+                        &ov.rgba_pm,
+                    );
+                    self.last_base_digest = Some(base_digest);
+                    self.last_base_motion = Some(motion);
+                    self.base_generation = self.base_generation.saturating_add(1);
+                    self.cached_output_key = None;
+                    self.last_pointer_dirty_rect = None;
+                    fast_pathed = true;
+                }
+            }
         }
 
-        if base_changed {
+        if base_changed && !fast_pathed {
             let phys_w = self.phys_width;
             let phys_h = self.phys_height;
             let scale = f64::from(self.scale);
@@ -301,7 +354,19 @@ impl PersistentStudioRenderer {
             self.last_base_motion = Some(motion);
             self.base_generation = self.base_generation.saturating_add(1);
             self.cached_output_key = None;
+            self.last_pointer_dirty_rect = None;
             self.raster_count = self.raster_count.saturating_add(1);
+
+            if state.workspace == WorkspaceMode::Drawing {
+                self.dom_overlay = None;
+            } else if dom_changed
+                || self
+                    .dom_overlay
+                    .as_ref()
+                    .is_none_or(|ov| ov.dom_digest != dom_digest)
+            {
+                self.refresh_dom_overlay(dom_digest)?;
+            }
         }
 
         match pointer {
@@ -309,9 +374,24 @@ impl PersistentStudioRenderer {
             Some(ptr) => {
                 let key = (self.base_generation, PointerCacheKey::from(ptr));
                 if self.cached_output_key != Some(key) {
-                    self.output_rgba.resize(self.rgba.len(), 0);
-                    self.output_rgba.copy_from_slice(&self.rgba);
-                    composite_synthetic_pointer(
+                    let can_patch = self
+                        .cached_output_key
+                        .is_some_and(|(cached_gen, _)| cached_gen == self.base_generation)
+                        && self.output_rgba.len() == self.rgba.len();
+                    if can_patch {
+                        if let Some(prev_rect) = self.last_pointer_dirty_rect {
+                            restore_rect_rgba8(
+                                &mut self.output_rgba,
+                                &self.rgba,
+                                self.phys_width,
+                                prev_rect,
+                            );
+                        }
+                    } else {
+                        self.output_rgba.resize(self.rgba.len(), 0);
+                        self.output_rgba.copy_from_slice(&self.rgba);
+                    }
+                    self.last_pointer_dirty_rect = composite_synthetic_pointer(
                         &mut self.output_rgba,
                         self.phys_width,
                         self.phys_height,
@@ -323,6 +403,139 @@ impl PersistentStudioRenderer {
                 Ok(&self.output_rgba)
             }
         }
+    }
+
+    fn refresh_dom_overlay(&mut self, dom_digest: [u8; 32]) -> Result<(), String> {
+        let Some(rect_f) = self.element_rect_physical("viewport.surface") else {
+            self.dom_overlay = None;
+            return Ok(());
+        };
+        let bridge_phys = self
+            .bridge
+            .lock()
+            .map_err(|_| "viewport bridge lock poisoned".to_string())?
+            .last_phys_size;
+        let vx = (rect_f[0].round().max(0.0) as u32).min(self.phys_width);
+        let vy = (rect_f[1].round().max(0.0) as u32).min(self.phys_height);
+        let raw_vw = if bridge_phys.0 > 0 {
+            bridge_phys.0
+        } else {
+            rect_f[2].round().max(0.0) as u32
+        };
+        let raw_vh = if bridge_phys.1 > 0 {
+            bridge_phys.1
+        } else {
+            rect_f[3].round().max(0.0) as u32
+        };
+        let vw = raw_vw.min(self.phys_width.saturating_sub(vx));
+        let vh = raw_vh.min(self.phys_height.saturating_sub(vy));
+        if vw == 0 || vh == 0 {
+            self.dom_overlay = None;
+            return Ok(());
+        }
+
+        let phys_w = self.phys_width;
+        let phys_h = self.phys_height;
+        let scale = f64::from(self.scale);
+
+        {
+            let mut guard = self
+                .bridge
+                .lock()
+                .map_err(|_| "viewport bridge lock poisoned".to_string())?;
+            guard.solid_bg_override = Some([0, 0, 0, 255]);
+        }
+        {
+            let mut inner = self.doc.inner.borrow_mut();
+            self.renderer.render_to_vec(
+                |painter| {
+                    blitz_paint::paint_scene(painter, &mut inner, scale, phys_w, phys_h, 0, 0);
+                },
+                &mut self.overlay_black_rgba,
+            );
+        }
+
+        {
+            let mut guard = self
+                .bridge
+                .lock()
+                .map_err(|_| "viewport bridge lock poisoned".to_string())?;
+            guard.solid_bg_override = Some([255, 255, 255, 255]);
+        }
+        {
+            let mut inner = self.doc.inner.borrow_mut();
+            self.renderer.render_to_vec(
+                |painter| {
+                    blitz_paint::paint_scene(painter, &mut inner, scale, phys_w, phys_h, 0, 0);
+                },
+                &mut self.overlay_white_rgba,
+            );
+        }
+
+        {
+            let mut guard = self
+                .bridge
+                .lock()
+                .map_err(|_| "viewport bridge lock poisoned".to_string())?;
+            guard.solid_bg_override = None;
+        }
+
+        let overlay_bytes = (vw as usize).saturating_mul(vh as usize).saturating_mul(4);
+        let mut rgba_pm = self.dom_overlay.take().map_or_else(Vec::new, |mut ov| {
+            ov.rgba_pm.clear();
+            ov.rgba_pm
+        });
+        rgba_pm.resize(overlay_bytes, 0);
+        let full_stride = (phys_w as usize).saturating_mul(4);
+        let sub_stride = (vw as usize).saturating_mul(4);
+        for row in 0..vh as usize {
+            let full_off = (vy as usize)
+                .saturating_add(row)
+                .saturating_mul(full_stride)
+                .saturating_add((vx as usize).saturating_mul(4));
+            let sub_off = row.saturating_mul(sub_stride);
+            let Some(b_row) = self.overlay_black_rgba.get(full_off..full_off + sub_stride) else {
+                continue;
+            };
+            let Some(w_row) = self.overlay_white_rgba.get(full_off..full_off + sub_stride) else {
+                continue;
+            };
+            let Some(dst_row) = rgba_pm.get_mut(sub_off..sub_off + sub_stride) else {
+                continue;
+            };
+            for ((b_px, w_px), dst_px) in b_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(w_row.as_chunks::<4>().0.iter())
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let dr = w_px[0].saturating_sub(b_px[0]);
+                let dg = w_px[1].saturating_sub(b_px[1]);
+                let db = w_px[2].saturating_sub(b_px[2]);
+                let a = ((255_u16.saturating_sub(u16::from(dr))
+                    + 255_u16.saturating_sub(u16::from(dg))
+                    + 255_u16.saturating_sub(u16::from(db))
+                    + 1)
+                    / 3)
+                .min(255) as u8;
+                if a == 0 {
+                    *dst_px = [0, 0, 0, 0];
+                } else {
+                    dst_px[0] = b_px[0].min(a);
+                    dst_px[1] = b_px[1].min(a);
+                    dst_px[2] = b_px[2].min(a);
+                    dst_px[3] = a;
+                }
+            }
+        }
+
+        self.dom_overlay = Some(DomOverlayCache {
+            dom_digest,
+            viewport_rect: [vx, vy, vw, vh],
+            rgba_pm,
+        });
+        Ok(())
     }
 }
 
@@ -558,18 +771,103 @@ fn state_render_digests(state: &StudioState, viewport_rect: [u32; 4]) -> ([u8; 3
     (dom_digest, *base_h.finalize().as_bytes())
 }
 
-/// Composites an anti-aliased pointer arrow and optional expanding click-ripple onto straight RGBA8 `rgba`.
+fn restore_rect_rgba8(dst: &mut [u8], src: &[u8], width: u32, rect: [u32; 4]) {
+    let [rx, ry, rw, rh] = rect;
+    if rw == 0 || rh == 0 || width == 0 {
+        return;
+    }
+    let row_bytes = (rw as usize).saturating_mul(4);
+    let stride = (width as usize).saturating_mul(4);
+    for row in ry..ry.saturating_add(rh) {
+        let start = (row as usize)
+            .saturating_mul(stride)
+            .saturating_add((rx as usize).saturating_mul(4));
+        let end = start.saturating_add(row_bytes);
+        if let (Some(dst_slice), Some(src_slice)) = (dst.get_mut(start..end), src.get(start..end)) {
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+}
+
+fn blit_subrect_with_premultiplied_overlay(
+    dst: &mut [u8],
+    dst_width: u32,
+    rect: [u32; 4],
+    vp_rgba: &[u8],
+    overlay_pm: &[u8],
+) {
+    let [vx, vy, vw, vh] = rect;
+    if vw == 0 || vh == 0 || dst_width == 0 {
+        return;
+    }
+    let dst_stride = (dst_width as usize).saturating_mul(4);
+    let sub_stride = (vw as usize).saturating_mul(4);
+    for row in 0..vh as usize {
+        let dst_off = (vy as usize)
+            .saturating_add(row)
+            .saturating_mul(dst_stride)
+            .saturating_add((vx as usize).saturating_mul(4));
+        let sub_off = row.saturating_mul(sub_stride);
+        let Some(dst_row) = dst.get_mut(dst_off..dst_off + sub_stride) else {
+            continue;
+        };
+        let Some(src_row) = vp_rgba.get(sub_off..sub_off + sub_stride) else {
+            continue;
+        };
+        let Some(ov_row) = overlay_pm.get(sub_off..sub_off + sub_stride) else {
+            continue;
+        };
+        for ((dst_px, src_px), ov_px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.as_chunks::<4>().0.iter())
+            .zip(ov_row.as_chunks::<4>().0.iter())
+        {
+            let a = ov_px[3];
+            if a == 0 {
+                *dst_px = *src_px;
+            } else if a == 255 {
+                dst_px[0] = ov_px[0];
+                dst_px[1] = ov_px[1];
+                dst_px[2] = ov_px[2];
+                dst_px[3] = 255;
+            } else {
+                let inv = 255_u16 - u16::from(a);
+                dst_px[0] =
+                    (u16::from(ov_px[0]) + (u16::from(src_px[0]) * inv + 127) / 255).min(255) as u8;
+                dst_px[1] =
+                    (u16::from(ov_px[1]) + (u16::from(src_px[1]) * inv + 127) / 255).min(255) as u8;
+                dst_px[2] =
+                    (u16::from(ov_px[2]) + (u16::from(src_px[2]) * inv + 127) / 255).min(255) as u8;
+                dst_px[3] = 255;
+            }
+        }
+    }
+}
+
+/// Composites an anti-aliased pointer arrow and optional expanding click-ripple onto straight
+/// RGBA8 `rgba`, returning the physical dirty bounding rect `[x, y, width, height]` touched.
 fn composite_synthetic_pointer(
     rgba: &mut [u8],
     width: u32,
     height: u32,
     scale: f32,
     pointer: SyntheticPointer,
-) {
+) -> Option<[u32; 4]> {
     if width == 0 || height == 0 || !pointer.x.is_finite() || !pointer.y.is_finite() {
-        return;
+        return None;
     }
     let s = scale.clamp(0.75, 3.0);
+    let mut dirty_bounds: Option<[i32; 4]> = None;
+    let mut expand_dirty = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        if x0 <= x1 && y0 <= y1 {
+            dirty_bounds = Some(match dirty_bounds {
+                None => [x0, y0, x1, y1],
+                Some([bx0, by0, bx1, by1]) => [bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)],
+            });
+        }
+    };
 
     // 1. Expanding anti-aliased click-ripple ring beneath the arrow cursor.
     if let Some(progress) = pointer.click_progress
@@ -585,6 +883,7 @@ fn composite_synthetic_pointer(
             let y0 = ((pointer.y - pad).floor() as i32).max(0);
             let x1 = ((pointer.x + pad).ceil() as i32).min(width as i32 - 1);
             let y1 = ((pointer.y + pad).ceil() as i32).min(height as i32 - 1);
+            expand_dirty(x0, y0, x1, y1);
             for py in y0..=y1 {
                 for px in x0..=x1 {
                     let dx = (px as f32 + 0.5) - pointer.x;
@@ -615,6 +914,7 @@ fn composite_synthetic_pointer(
     let min_y = ((pointer.y - 3.0 * s).floor() as i32).max(0);
     let max_x = ((pointer.x + 14.5 * s).ceil() as i32).min(width as i32 - 1);
     let max_y = ((pointer.y + 21.5 * s).ceil() as i32).min(height as i32 - 1);
+    expand_dirty(min_x, min_y, max_x, max_y);
 
     let outline_w = 1.25 * s;
     for py in min_y..=max_y {
@@ -644,6 +944,15 @@ fn composite_synthetic_pointer(
             }
         }
     }
+
+    dirty_bounds.map(|[x0, y0, x1, y1]| {
+        [
+            x0 as u32,
+            y0 as u32,
+            (x1 - x0 + 1) as u32,
+            (y1 - y0 + 1) as u32,
+        ]
+    })
 }
 
 fn sd_polygon(p: [f32; 2], verts: &[[f32; 2]; 7]) -> f32 {
@@ -892,6 +1201,113 @@ mod tests {
                 && center_2x[1] <= part_2x[1] + part_2x[3]
         );
         assert!(center_2x[0] < asm_2x[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_rect_pointer_compositing_is_bit_exact_across_sequential_moves() -> Result<(), String> {
+        let state = StudioState::blank();
+        for scale in [1.0_f32, 2.0_f32] {
+            let mut renderer = PersistentStudioRenderer::new(&state, 480, 320, scale)?;
+            let (phys_w, phys_h) = renderer.physical_dimensions();
+            let base = renderer.render_frame(&state, true, None)?.to_vec();
+            let rasters0 = renderer.raster_count();
+            let settles0 = renderer.settle_count();
+
+            let sequence = [
+                SyntheticPointer {
+                    x: 120.0 * scale,
+                    y: 90.0 * scale,
+                    click_progress: None,
+                },
+                SyntheticPointer {
+                    x: 2.0,
+                    y: 2.0,
+                    click_progress: Some(0.15),
+                },
+                SyntheticPointer {
+                    x: 240.0 * scale,
+                    y: 160.0 * scale,
+                    click_progress: Some(0.85),
+                },
+                SyntheticPointer {
+                    x: -100.0,
+                    y: -100.0,
+                    click_progress: None,
+                },
+                SyntheticPointer {
+                    x: (phys_w as f32) - 4.0,
+                    y: (phys_h as f32) - 5.0,
+                    click_progress: Some(0.45),
+                },
+            ];
+
+            for ptr in sequence {
+                let got = renderer.render_frame(&state, true, Some(ptr))?;
+                let mut expected = base.clone();
+                let _ = composite_synthetic_pointer(&mut expected, phys_w, phys_h, scale, ptr);
+                assert_eq!(
+                    got,
+                    expected.as_slice(),
+                    "dirty-rect pointer compositing differed from full copy at scale={scale} ptr={ptr:?}"
+                );
+                assert_eq!(renderer.raster_count(), rasters0);
+                assert_eq!(renderer.settle_count(), settles0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_rect_only_camera_motion_keeps_raster_count_and_preserves_dom_hud()
+    -> Result<(), String> {
+        let mut state = StudioState::default();
+        let _ = state.evaluate_and_sync_scene().map_err(|e| e.to_string())?;
+        let mut renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+
+        let frame0 = renderer.render_frame(&state, true, None)?.to_vec();
+        let rasters0 = renderer.raster_count();
+        let settles0 = renderer.settle_count();
+        assert_eq!(rasters0, 1);
+
+        let hud_fit = renderer
+            .element_rect_physical("hud.fit")
+            .ok_or_else(|| "missing hud.fit element rect".to_owned())?;
+
+        // Orbit camera during motion=true: hits viewport-rect-only fast path without Blitz paint_scene.
+        state.orbit_by(35.0, 20.0);
+        let frame1 = renderer.render_frame(&state, true, None)?.to_vec();
+        assert_eq!(renderer.raster_count(), rasters0);
+        assert_eq!(renderer.settle_count(), settles0);
+        assert_ne!(frame1, frame0, "3D viewport pixels should update on orbit");
+
+        // Compare against a fresh full Blitz rasterization of the same orbited state.
+        let mut ref_renderer = PersistentStudioRenderer::new(&state, 1280, 720, 1.0)?;
+        let ref_frame = ref_renderer.render_frame(&state, true, None)?.to_vec();
+        let x0 = (hud_fit[0].ceil() as usize).saturating_add(1);
+        let y0 = (hud_fit[1].ceil() as usize).saturating_add(1);
+        let x1 = ((hud_fit[0] + hud_fit[2]).floor() as usize).saturating_sub(1);
+        let y1 = ((hud_fit[1] + hud_fit[3]).floor() as usize).saturating_sub(1);
+        assert!(x1 > x0 && y1 > y0, "invalid hud.fit interior bounds");
+
+        let mut max_diff = 0u8;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y * 1280 + x) * 4;
+                for c in 0..3 {
+                    let diff = frame1[off + c].abs_diff(ref_frame[off + c]);
+                    max_diff = max_diff.max(diff);
+                }
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "floating hud.fit pixels diverged from full render by {max_diff} (> 2)"
+        );
+
+        // Settled frame (motion=false) runs full supersample=2 render as before.
+        let _settled = renderer.render_frame(&state, false, None)?;
+        assert_eq!(renderer.raster_count(), rasters0 + 1);
         Ok(())
     }
 }

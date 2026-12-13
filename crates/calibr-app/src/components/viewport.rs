@@ -595,6 +595,7 @@ pub fn Viewport() -> Element {
                     sync_bridge(&bridge.read(), &app);
                 },
                 object {
+                    id: "viewport.surface",
                     class: "viewport-surface",
                     data: widget_attr,
                 }

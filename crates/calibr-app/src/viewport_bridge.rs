@@ -192,10 +192,14 @@ pub struct ViewportBridgeState {
     pub gpu_device: Option<DeviceHandle>,
     /// Last painted CSS logical dimensions `(width, height)` matching DOM pointer coordinates.
     pub last_size: (u32, u32),
+    /// Last painted physical framebuffer dimensions `(width, height)` of the viewport widget.
+    pub(crate) last_phys_size: (u32, u32),
     /// Active HiDPI / UI-zoom scale factor reported by Blitz layout.
     pub last_scale: f64,
     /// CPU rasterization supersample factor (`1` during motion, `2` for crisp stills).
     pub cpu_supersample: u32,
+    /// Optional solid RGBA8 fill override used during black-vs-white DOM overlay extraction.
+    pub(crate) solid_bg_override: Option<[u8; 4]>,
     /// Whether a redraw is pending for the next paint cycle.
     pub dirty: bool,
     /// Real measured duration of the most recent viewport render in milliseconds.
@@ -234,8 +238,10 @@ pub fn new_shared_bridge(state: &StudioState) -> SharedViewportBridge {
         studio_snapshot_provider: None,
         gpu_device: None,
         last_size: state.viewport_size,
+        last_phys_size: (0, 0),
         last_scale: 1.0,
         cpu_supersample: 2,
+        solid_bg_override: None,
         dirty: true,
         last_render_ms: state.last_render_ms,
     }))
@@ -691,7 +697,7 @@ pub fn render_snapshot_rgba8(
     render_snapshot_rgba8_with_overlay(snap, &overlay, width, height, supersample)
 }
 
-fn render_snapshot_rgba8_with_overlay(
+pub(crate) fn render_snapshot_rgba8_with_overlay(
     snap: &ViewportSnapshot,
     overlay: &OverlayScene,
     width: u32,
@@ -1069,17 +1075,30 @@ impl Widget for CalibrViewportWidget {
         let dpi_scale = scale_f as f32;
 
         // O(1) Arc clone instead of cloning the full CadScene on every paint.
-        let snap = match self.bridge.lock() {
+        let (snap, solid_bg_override) = match self.bridge.lock() {
             Ok(mut guard) => {
                 guard.last_size = logical_size;
+                guard.last_phys_size = (width, height);
                 guard.last_scale = scale_f;
                 guard.dirty = false;
-                Arc::clone(&guard.latest)
+                (Arc::clone(&guard.latest), guard.solid_bg_override)
             }
             Err(_) => return out,
         };
 
         let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+
+        if let Some(bg) = solid_bg_override {
+            out.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Paint::Solid(Color::from_rgba8(bg[0], bg[1], bg[2], bg[3])),
+                None,
+                &bounds,
+                AntiAliasing::Disabled,
+            );
+            return out;
+        }
 
         let use_gpu = snap.scene.drawing_sheet.is_none();
         if use_gpu

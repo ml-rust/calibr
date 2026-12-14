@@ -39,7 +39,8 @@ pub use gpu::{
     normalize_sample_count, partition_visible_bodies, plan_tdr_safe_tiles,
 };
 pub use measure::{
-    MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_targets,
+    MeasurePrecision, MeasureResult, MeasureTarget, format_distance, measure_single_target,
+    measure_targets,
 };
 pub use overlay::{
     BadgeKind, OverlayPrimitive, OverlayScene, ToolpathMoveKind, ToolpathSegment3d,
